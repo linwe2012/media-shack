@@ -1,4 +1,5 @@
 pub mod analysis;
+pub mod app_service;
 pub mod cache;
 pub mod catalog;
 pub mod cleanup;
@@ -26,6 +27,7 @@ pub mod tools;
 pub mod updater;
 pub mod verify;
 
+pub use app_service::AppService;
 pub use queue_rescan::{
     capture_file_identity_with_hash_cache, reconcile_queue_rescan_identities,
     QueueRescanIdentityReport,

@@ -1,0 +1,1591 @@
+use super::{new_default_tab, AppService};
+use crate::cleanup::{build_cleanup_candidates, build_cleanup_candidates_for_jobs};
+use crate::db::JobRowSummary;
+use crate::models::*;
+use crate::planner::{
+    apply_output_regex_to_stem, build_track_plan, derive_destination_root_from_job, probe_file,
+    resolve_destination_path_with_config,
+};
+use crate::platform::{disk_space_for_path, TabDriveStatus};
+use crate::queue_ops::{
+    batch_resolve_staged_publish_in_scheduler, build_staged_output_info,
+    check_close_status_in_scheduler, check_queue_preflight_in_db, delete_job_outputs_in_scheduler,
+    dequeue_jobs_in_db, dequeue_jobs_with_cleanup_in_db, enqueue_jobs_in_db,
+    execute_single_job_resolution, replace_original_with_completed_output_in_db,
+    resume_job_in_scheduler, retry_job_with_preset_in_scheduler, retry_jobs_in_scheduler,
+    retry_jobs_tolerant_in_scheduler, revert_jobs_to_original_in_scheduler,
+    start_all_ready_queues_in_scheduler, start_queue_in_scheduler, stop_all_queue_jobs_in_scheduler,
+    stop_all_queues_for_quit, stop_job_in_scheduler, suspend_job_in_scheduler,
+    suspended_job_count_in_scheduler, trash_selected_originals_in_scheduler,
+    update_pending_job_in_scheduler, BatchResolveResult, PendingJobPatch, StartQueueResponse,
+};
+use crate::scheduler::PendingSampleRequest;
+use chrono::Utc;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+pub type BatchJobOutcomes = Vec<(String, Result<String, String>)>;
+
+/// Lightweight workspace chrome & metadata snapshot (zero `jobs` loaded!).
+/// Runs in <1 ms even with 100k+ videos in SQLite; actual tab rows are fetched
+/// separately via `load_tab_rows(queue_id)` and cached per-tab in memory.
+#[derive(Debug, Clone)]
+pub struct UiMetaSnapshot {
+    pub queues: Vec<QueueTab>,
+    pub active_queue_id: String,
+    pub tab_job_summaries: HashMap<String, TabJobSummary>,
+    pub tab_meta: HashMap<String, TabWorkspaceMeta>,
+    pub job_decisions: HashMap<String, String>,
+    pub protected_sources: Vec<String>,
+    pub tab_dedupe_groups: HashMap<String, Vec<TabDedupeGroup>>,
+    pub profiles: Vec<Profile>,
+    pub named_presets: Vec<NamedPreset>,
+    pub volumes: Vec<VolumeSpaceInfo>,
+    pub tools: ToolStatus,
+    pub active_progress: Option<JobProgressEvent>,
+    pub active_progresses: Vec<JobProgressEvent>,
+    pub suspended_job_ids: Vec<String>,
+    pub active_speed_history: Vec<SpeedSample>,
+    pub power_assertion_active: bool,
+    pub parallel_encode_limit: usize,
+    pub auto_retry_interrupted_jobs: bool,
+    pub auto_resume_queue_on_launch: bool,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct QueueSettingsPatch {
+    pub recipe: EncodeRecipe,
+    pub priority: ProcessPriority,
+    pub recursive_import: bool,
+    pub destination_root: Option<String>,
+    #[serde(default)]
+    pub output_config: OutputConfig,
+    pub keep_awake: bool,
+    pub error_policy: ErrorPolicy,
+    pub min_savings_enabled: bool,
+    pub min_savings_pct: f64,
+    #[serde(default)]
+    pub min_savings_mb: f64,
+    pub cleanup_policy: CleanupPolicy,
+    pub full_decode_verify: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct JobComparisonAvailability {
+    pub job_id: String,
+    pub job_status: String,
+    pub is_encoding: bool,
+    pub source_path: String,
+    pub encoded_path: Option<String>,
+    pub original_available: bool,
+    pub encoded_available: bool,
+    pub can_compare: bool,
+    pub duration_secs: f64,
+    pub reason: Option<String>,
+}
+
+/// Canonical propagation of a tab's queue config onto an individual pending job.
+pub fn apply_queue_config_to_job(
+    q: &QueueTab,
+    job: &mut JobRecord,
+    reserved: &mut HashSet<String>,
+    ffprobe_opt: Option<&PathBuf>,
+    force_ready_on_ok: bool,
+    preserve_existing_dest_reservation: bool,
+) -> Result<(), String> {
+    if !preserve_existing_dest_reservation {
+        reserved.remove(&job.destination_path.to_ascii_lowercase());
+    }
+    job.recipe = q.recipe.clone();
+    job.output_mode = q.output_config.mode;
+    job.replace_behavior = q.output_config.replace_behavior;
+    job.min_savings_enabled = q.min_savings_enabled;
+    job.min_savings_pct = q.min_savings_pct;
+    job.min_savings_mb = q.min_savings_mb;
+    // Applying settings requires fresh cleanup consent if policy changed
+    job.cleanup_policy = q.cleanup_policy;
+    job.consent_id = None;
+
+    let dest_root = q
+        .destination_root
+        .as_deref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            derive_destination_root_from_job(
+                Path::new(&job.destination_path),
+                Path::new(&job.source_rel_path),
+            )
+        });
+    let new_dest = resolve_destination_path_with_config(
+        Path::new(&job.source_path),
+        Path::new(&job.source_rel_path),
+        &dest_root,
+        &job.recipe,
+        &q.output_config,
+        reserved,
+    )?;
+    job.destination_path = new_dest.to_string_lossy().to_string();
+    if let Some(dp) = Path::new(&job.destination_path).parent() {
+        if let Ok(vs) = disk_space_for_path(dp) {
+            job.dest_volume_id = Some(vs.volume_id);
+        }
+    }
+
+    // Recompute stream plan using cached probe when available (avoids stalling network shares)
+    let probe_res = if let Some(cached) = job.probe.clone() {
+        Ok(cached)
+    } else if let Some(fp_bin) = ffprobe_opt {
+        probe_file(fp_bin, Path::new(&job.source_path))
+    } else {
+        Err("ffprobe not available".to_string())
+    };
+    match probe_res {
+        Ok(probe) => {
+            let plan = build_track_plan(
+                Path::new(&job.source_path),
+                &probe,
+                &job.recipe,
+                &job.compat_overrides,
+            );
+            if plan.is_ready {
+                let was_queued = job.status == JobStatus::Queued;
+                job.status = if force_ready_on_ok {
+                    JobStatus::Ready
+                } else if was_queued {
+                    JobStatus::Queued
+                } else {
+                    JobStatus::Ready
+                };
+                job.status_reason = None;
+                job.error_stage = None;
+                job.error_message = None;
+            } else {
+                job.status = JobStatus::NeedsAttention;
+                job.error_stage = Some("planning".to_string());
+                job.error_message = plan.issues.first().map(|i| i.summary.clone());
+            }
+            job.probe = Some(probe);
+            job.plan = Some(plan);
+        }
+        Err(e) => {
+            if ffprobe_opt.is_some() {
+                job.status = JobStatus::NeedsAttention;
+                job.error_stage = Some("preflight".to_string());
+                job.error_message = Some(e);
+            }
+        }
+    }
+    Ok(())
+}
+
+impl AppService {
+    pub fn snapshot(&self) -> Result<AppSnapshot, String> {
+        self.scheduler.build_snapshot()
+    }
+
+    /// Lightweight metadata snapshot (<1 ms) without loading any `jobs` rows.
+    pub fn ui_meta_snapshot(&self) -> Result<UiMetaSnapshot, String> {
+        let db = &self.scheduler.db;
+        let queues = db.list_queues()?;
+        let mut active_queue_id: String = db.get_setting("active_queue_id")?.unwrap_or_default();
+        if !queues.iter().any(|q| q.id == active_queue_id) {
+            if let Some(first) = queues.first() {
+                active_queue_id = first.id.clone();
+                let _ = db.set_setting("active_queue_id", &active_queue_id);
+            }
+        }
+        let tab_job_summaries = db.list_tab_job_summaries()?;
+        let tab_meta: HashMap<String, TabWorkspaceMeta> = db.get_workspace_json("ws_tab_meta")?;
+        let job_decisions: HashMap<String, String> = db.get_workspace_json("ws_job_decisions")?;
+        let protected_sources: Vec<String> = db.get_workspace_json("ws_protected_sources")?;
+        let active_is_organize = queues
+            .iter()
+            .find(|q| q.id == active_queue_id)
+            .map(|q| q.tab_type == TabType::Organize)
+            .unwrap_or(false);
+        let mut tab_dedupe_groups: HashMap<String, Vec<TabDedupeGroup>> = HashMap::new();
+        if active_is_organize {
+            let mut all_dedupe: HashMap<String, Vec<TabDedupeGroup>> =
+                db.get_workspace_json("ws_tab_dedupe_groups")?;
+            if let Some(active_groups) = all_dedupe.remove(&active_queue_id) {
+                tab_dedupe_groups.insert(active_queue_id.clone(), active_groups);
+            }
+        }
+        let tools = self
+            .scheduler
+            .tool_status
+            .lock()
+            .map(|t| t.clone())
+            .unwrap_or(ToolStatus {
+                discovered: false,
+                capabilities: None,
+                error: None,
+                repair_hint: None,
+            });
+        let (active_progress, active_progresses) = self.scheduler.active_progress_snapshot();
+        let parallel_encode_limit = self.scheduler.get_parallel_encode_limit();
+        let (auto_retry_interrupted_jobs, auto_resume_queue_on_launch) =
+            self.scheduler.get_queue_recovery_settings();
+        let power_assertion_active = self
+            .scheduler
+            .power_assertion
+            .lock()
+            .map(|p| p.is_some())
+            .unwrap_or(false);
+
+        let profiles = db.list_profiles().unwrap_or_default();
+        let named_presets = db.list_named_presets().unwrap_or_default();
+        let volumes = self.scheduler.collect_volume_infos(&queues, &[]);
+
+        let active_speed_history = self
+            .scheduler
+            .active_speed_history
+            .lock()
+            .map(|h| h.clone())
+            .unwrap_or_default();
+
+        Ok(UiMetaSnapshot {
+            queues,
+            active_queue_id,
+            tab_job_summaries,
+            tab_meta,
+            job_decisions,
+            protected_sources,
+            tab_dedupe_groups,
+            profiles,
+            named_presets,
+            volumes,
+            tools,
+            active_progress,
+            active_progresses,
+            suspended_job_ids: self.scheduler.suspended_job_ids(),
+            active_speed_history,
+            power_assertion_active,
+            parallel_encode_limit,
+            auto_retry_interrupted_jobs,
+            auto_resume_queue_on_launch,
+        })
+    }
+
+    pub fn load_tab_rows(&self, queue_id: &str) -> Result<Vec<JobRowSummary>, String> {
+        self.scheduler.db.list_job_rows_for_queue(queue_id)
+    }
+
+    pub fn load_tab_queued_jobs(&self, queue_id: &str) -> Result<Vec<JobRecord>, String> {
+        self.scheduler.db.list_queued_jobs_for_queue(queue_id)
+    }
+
+    pub fn get_job(&self, job_id: &str) -> Result<Option<JobRecord>, String> {
+        self.scheduler.db.get_job(job_id)
+    }
+
+    pub fn get_tab_jobs_page(
+        &self,
+        queue_id: &str,
+        sort_by: Option<&str>,
+        sort_desc: bool,
+        search: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<TabJobsPage, String> {
+        let sort_col = sort_by.unwrap_or("position");
+        let lim = limit.clamp(1, 1000);
+        let (items, total_count, total_bytes) = self.scheduler.db.list_jobs_for_queue_page(
+            queue_id, sort_col, sort_desc, search, offset, lim,
+        )?;
+        Ok(TabJobsPage {
+            queue_id: queue_id.to_string(),
+            total_count,
+            total_bytes,
+            offset,
+            limit: lim,
+            items,
+        })
+    }
+
+    pub fn get_tab_job_rows_page(
+        &self,
+        queue_id: &str,
+        sort_by: Option<&str>,
+        sort_desc: bool,
+        search: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<TabJobRowsPage, String> {
+        let sort_col = sort_by.unwrap_or("position");
+        let lim = limit.clamp(1, 5000);
+        let (items, total_count, total_bytes) = self.scheduler.db.list_job_rows_for_queue_page(
+            queue_id, sort_col, sort_desc, search, offset, lim,
+        )?;
+        Ok(TabJobRowsPage {
+            queue_id: queue_id.to_string(),
+            total_count,
+            total_bytes,
+            offset,
+            limit: lim,
+            items,
+        })
+    }
+
+    pub fn create_queue_tab(
+        &self,
+        name: Option<String>,
+        tab_type: Option<TabType>,
+    ) -> Result<QueueTab, String> {
+        let queues = self.scheduler.db.list_queues()?;
+        let next_order = queues.iter().map(|q| q.tab_order).max().unwrap_or(-1) + 1;
+        let resolved_type = tab_type.unwrap_or(TabType::Encode);
+        let tab_name = name.unwrap_or_else(|| match resolved_type {
+            TabType::Explore => format!("Explore {}", queues.len() + 1),
+            TabType::Organize => format!("Organize {}", queues.len() + 1),
+            TabType::Repair => format!("Repair {}", queues.len() + 1),
+            TabType::Encode => format!("Queue {}", queues.len() + 1),
+        });
+        let q = new_default_tab(
+            Uuid::new_v4().to_string(),
+            tab_name,
+            next_order,
+            resolved_type,
+        );
+        self.scheduler.db.upsert_queue(&q)?;
+        self.scheduler.db.set_setting("active_queue_id", &q.id)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(q)
+    }
+
+    pub fn select_queue_tab(&self, queue_id: &str) -> Result<(), String> {
+        self.scheduler
+            .db
+            .set_setting("active_queue_id", &queue_id)?;
+        Ok(())
+    }
+
+    pub fn rename_queue_tab(&self, queue_id: &str, name: &str) -> Result<(), String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("Tab name cannot be empty.".to_string());
+        }
+        let mut q = self
+            .scheduler
+            .db
+            .get_queue(queue_id)?
+            .ok_or_else(|| "Queue not found".to_string())?;
+        q.name = trimmed.to_string();
+        self.scheduler.db.upsert_queue(&q)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(())
+    }
+
+    pub fn delete_queue_tab(&self, queue_id: &str) -> Result<(), String> {
+        let queues = self.scheduler.db.list_queues()?;
+        if queues.len() <= 1 {
+            return Err("At least one queue tab must remain open.".to_string());
+        }
+        let jobs = self.scheduler.db.list_jobs_for_queue(queue_id)?;
+        if jobs.iter().any(|j| {
+            matches!(
+                j.status,
+                JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing
+            )
+        }) {
+            return Err("Stop or cancel active job before closing this queue tab.".to_string());
+        }
+        self.scheduler.db.delete_queue(queue_id)?;
+        if let Ok(mut meta_map) = self
+            .scheduler
+            .db
+            .get_workspace_json::<HashMap<String, TabWorkspaceMeta>>("ws_tab_meta")
+        {
+            meta_map.remove(queue_id);
+            let _ = self
+                .scheduler
+                .db
+                .set_workspace_json("ws_tab_meta", &meta_map);
+        }
+        if let Ok(mut dedupe_map) = self
+            .scheduler
+            .db
+            .get_workspace_json::<HashMap<String, Vec<TabDedupeGroup>>>("ws_tab_dedupe_groups")
+        {
+            dedupe_map.remove(queue_id);
+            let _ = self
+                .scheduler
+                .db
+                .set_workspace_json("ws_tab_dedupe_groups", &dedupe_map);
+        }
+        self.scheduler.emit_snapshot_changed();
+        Ok(())
+    }
+
+    pub fn set_queue_tab_type(
+        &self,
+        queue_id: &str,
+        tab_type: TabType,
+    ) -> Result<QueueTab, String> {
+        let mut q = self
+            .scheduler
+            .db
+            .get_queue(queue_id)?
+            .ok_or_else(|| "Queue tab not found".to_string())?;
+        q.tab_type = tab_type;
+        self.scheduler.db.upsert_queue(&q)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(q)
+    }
+
+    pub fn set_tab_workspace_meta(
+        &self,
+        queue_id: &str,
+        meta: TabWorkspaceMeta,
+    ) -> Result<TabWorkspaceMeta, String> {
+        let mut map: HashMap<String, TabWorkspaceMeta> =
+            self.scheduler.db.get_workspace_json("ws_tab_meta")?;
+        map.insert(queue_id.to_string(), meta.clone());
+        self.scheduler.db.set_workspace_json("ws_tab_meta", &map)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(meta)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_queue_recipe(
+        &self,
+        queue_id: &str,
+        codec: VideoCodec,
+        container: ContainerFormat,
+        crf: u32,
+        effort: String,
+        ten_bit: bool,
+        cleanup_policy: CleanupPolicy,
+    ) -> Result<QueueTab, String> {
+        let mut q = self
+            .scheduler
+            .db
+            .get_queue(queue_id)?
+            .ok_or_else(|| "Queue tab not found".to_string())?;
+        let (min_crf, max_crf) = codec.crf_range();
+        q.recipe.codec = codec;
+        q.recipe.container = container;
+        q.recipe.crf = crf.clamp(min_crf, max_crf);
+        q.recipe.effort = effort;
+        q.recipe.ten_bit = ten_bit;
+        q.recipe.is_custom = !q.recipe.matches_builtin_defaults();
+        q.cleanup_policy = cleanup_policy;
+        self.scheduler.db.upsert_queue(&q)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(q)
+    }
+
+    pub fn update_queue_tab(&self, tab: &QueueTab) -> Result<QueueTab, String> {
+        let mut q = tab.clone();
+        let (min_crf, max_crf) = q.recipe.codec.crf_range();
+        q.recipe.crf = q.recipe.crf.clamp(min_crf, max_crf);
+        q.recipe.is_custom = !q.recipe.matches_builtin_defaults();
+        self.scheduler.db.upsert_queue(&q)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(q)
+    }
+
+    pub fn update_queue_settings(
+        &self,
+        queue_id: &str,
+        patch: QueueSettingsPatch,
+    ) -> Result<QueueTab, String> {
+        apply_output_regex_to_stem("check", &patch.output_config)?;
+        let mut q = self
+            .scheduler
+            .db
+            .get_queue(queue_id)?
+            .ok_or_else(|| "Queue not found".to_string())?;
+        let mut recipe = patch.recipe;
+        if recipe.family == PresetFamily::Archive {
+            let (min_crf, max_crf) = recipe.codec.crf_range();
+            recipe.crf = recipe.crf.clamp(min_crf, max_crf);
+        }
+        q.recipe = recipe;
+        q.priority = patch.priority;
+        q.recursive_import = patch.recursive_import;
+        q.destination_root = patch.destination_root;
+        q.output_config = patch.output_config;
+        q.keep_awake = patch.keep_awake;
+        q.error_policy = patch.error_policy;
+        q.min_savings_enabled = patch.min_savings_enabled;
+        q.min_savings_pct = patch.min_savings_pct.clamp(0.0, 95.0);
+        q.min_savings_mb = patch.min_savings_mb.clamp(0.0, 100_000.0);
+        q.cleanup_policy = patch.cleanup_policy;
+        q.full_decode_verify = patch.full_decode_verify;
+        self.scheduler.db.upsert_queue(&q)?;
+        self.scheduler.apply_priority_for_queue(&q.id, q.priority);
+        self.scheduler.emit_snapshot_changed();
+        Ok(q)
+    }
+
+    pub fn apply_profile_to_queue(
+        &self,
+        queue_id: &str,
+        profile_id: Option<&str>,
+    ) -> Result<QueueTab, String> {
+        let mut q = self
+            .scheduler
+            .db
+            .get_queue(queue_id)?
+            .ok_or_else(|| "Queue tab not found".to_string())?;
+        if let Some(pid) = profile_id {
+            let profiles = self.scheduler.db.list_profiles()?;
+            let p = profiles
+                .into_iter()
+                .find(|p| p.id == pid)
+                .ok_or_else(|| "Workflow profile not found".to_string())?;
+            q.profile_id = Some(p.id);
+            q.profile_name = Some(p.name);
+            q.recipe = p.recipe;
+            q.priority = p.priority;
+            q.recursive_import = p.recursive_import;
+            q.destination_root = p.destination_root;
+            q.output_config = p.output_config;
+            q.keep_awake = p.keep_awake;
+            q.error_policy = p.error_policy;
+            q.min_savings_enabled = p.min_savings_enabled;
+            q.min_savings_pct = p.min_savings_pct;
+            q.min_savings_mb = p.min_savings_mb;
+            q.cleanup_policy = p.cleanup_policy;
+            q.full_decode_verify = p.full_decode_verify;
+        } else {
+            q.profile_id = None;
+            q.profile_name = None;
+        }
+        self.scheduler.db.upsert_queue(&q)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(q)
+    }
+
+    pub fn apply_named_preset_to_queue(
+        &self,
+        queue_id: &str,
+        preset_id: &str,
+    ) -> Result<QueueTab, String> {
+        let mut q = self
+            .scheduler
+            .db
+            .get_queue(queue_id)?
+            .ok_or_else(|| "Queue tab not found".to_string())?;
+        let presets = self.scheduler.db.list_named_presets()?;
+        let preset = presets
+            .into_iter()
+            .find(|p| p.id == preset_id)
+            .ok_or_else(|| "Saved preset not found".to_string())?;
+        q.recipe = preset.recipe;
+        q.recipe.preset_name = Some(preset.name);
+        q.recipe.is_custom = !q.recipe.matches_builtin_defaults();
+        self.scheduler.db.upsert_queue(&q)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(q)
+    }
+
+    pub fn apply_recipe_to_waiting_jobs(&self, queue_id: &str) -> Result<usize, String> {
+        let q = self
+            .scheduler
+            .db
+            .get_queue(queue_id)?
+            .ok_or_else(|| "Queue tab not found".to_string())?;
+        let jobs = self.scheduler.db.list_jobs_for_queue(queue_id)?;
+        let mut reserved = self.scheduler.db.list_all_destination_paths()?;
+        let mut updated = 0usize;
+        for mut job in jobs {
+            if job.status.is_pending_editable() {
+                reserved.remove(&job.destination_path.to_ascii_lowercase());
+                job.recipe = q.recipe.clone();
+                job.cleanup_policy = q.cleanup_policy;
+                job.min_savings_enabled = q.min_savings_enabled;
+                job.min_savings_pct = q.min_savings_pct;
+                job.min_savings_mb = q.min_savings_mb;
+                job.output_mode = q.output_config.mode;
+                job.replace_behavior = q.output_config.replace_behavior;
+                let src = Path::new(&job.source_path);
+                let dest_root = q
+                    .destination_root
+                    .as_deref()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| {
+                        src.parent()
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .unwrap_or_else(|| Path::new("."))
+                            .to_path_buf()
+                    });
+                if let Ok(new_dest) = resolve_destination_path_with_config(
+                    src,
+                    Path::new(&job.source_rel_path),
+                    &dest_root,
+                    &job.recipe,
+                    &q.output_config,
+                    &mut reserved,
+                ) {
+                    job.destination_path = new_dest.to_string_lossy().to_string();
+                }
+                self.scheduler.db.upsert_job(&job)?;
+                updated += 1;
+            }
+        }
+        self.scheduler.emit_snapshot_changed();
+        Ok(updated)
+    }
+
+    pub fn apply_queue_settings_to_waiting(
+        &self,
+        queue_id: &str,
+        job_ids: Option<&[String]>,
+    ) -> Result<usize, String> {
+        let q = self
+            .scheduler
+            .db
+            .get_queue(queue_id)?
+            .ok_or_else(|| "Queue not found".to_string())?;
+        apply_output_regex_to_stem("check", &q.output_config)?;
+        let (_, ffprobe_opt) = self.tool_paths();
+        let all_jobs = self.scheduler.db.list_all_jobs()?;
+        let mut reserved: HashSet<String> = all_jobs
+            .iter()
+            .map(|j| j.destination_path.to_ascii_lowercase())
+            .collect();
+        let id_filter: Option<HashSet<&str>> =
+            job_ids.map(|v| v.iter().map(|s| s.as_str()).collect());
+        let mut updated = 0usize;
+
+        for mut job in self.scheduler.db.list_jobs_for_queue(queue_id)? {
+            if job.status == JobStatus::Listed || !job.status.is_pending_editable() {
+                continue;
+            }
+            if let Some(ref set) = id_filter {
+                if !set.contains(job.id.as_str()) {
+                    continue;
+                }
+            }
+            apply_queue_config_to_job(
+                &q,
+                &mut job,
+                &mut reserved,
+                ffprobe_opt.as_ref(),
+                false,
+                false,
+            )?;
+            self.scheduler.previews.mark_sample_stale_if_matching(&job.id);
+            job.updated_at = Utc::now().timestamp();
+            self.scheduler.db.upsert_job(&job)?;
+            updated += 1;
+        }
+        self.scheduler.emit_snapshot_changed();
+        Ok(updated)
+    }
+
+    pub fn forward_resources_to_tab(
+        &self,
+        from_queue_id: &str,
+        target_queue_id: Option<&str>,
+        new_tab_mode: TabType,
+        job_ids: &[String],
+    ) -> Result<QueueTab, String> {
+        if job_ids.is_empty() {
+            return Err("Select at least one item to forward.".to_string());
+        }
+        let from_q = self
+            .scheduler
+            .db
+            .get_queue(from_queue_id)?
+            .ok_or_else(|| "Source tab not found".to_string())?;
+
+        let dest_tab = if let Some(tid) = target_queue_id {
+            self.scheduler
+                .db
+                .get_queue(tid)?
+                .ok_or_else(|| "Destination tab not found".to_string())?
+        } else {
+            let queues = self.scheduler.db.list_queues()?;
+            let next_order = queues.iter().map(|q| q.tab_order).max().unwrap_or(-1) + 1;
+            let name = format!("{} -> {:?}", from_q.name, new_tab_mode);
+            let q = new_default_tab(Uuid::new_v4().to_string(), name, next_order, new_tab_mode);
+            self.scheduler.db.upsert_queue(&q)?;
+            q
+        };
+
+        let mut meta_map: HashMap<String, TabWorkspaceMeta> = self
+            .scheduler
+            .db
+            .get_workspace_json("ws_tab_meta")
+            .unwrap_or_default();
+        let entry = meta_map.entry(dest_tab.id.clone()).or_default();
+        entry.forwarded_from = Some(from_q.name.clone());
+        if entry.resource_source.is_none() {
+            entry.resource_source = Some(format!("Forwarded from {}", from_q.name));
+        }
+        let _ = self
+            .scheduler
+            .db
+            .set_workspace_json("ws_tab_meta", &meta_map);
+
+        let existing = self.scheduler.db.list_jobs_for_queue(&dest_tab.id)?;
+        let dest_recipe_json = serde_json::to_string(&dest_tab.recipe).unwrap_or_default();
+        let mut existing_keys: HashSet<String> = existing
+            .iter()
+            .map(|j| {
+                if dest_tab.tab_type == TabType::Encode {
+                    format!(
+                        "{}|{}",
+                        j.source_path.to_ascii_lowercase(),
+                        serde_json::to_string(&j.recipe).unwrap_or_default()
+                    )
+                } else {
+                    j.source_path.to_ascii_lowercase()
+                }
+            })
+            .collect();
+        let mut next_pos = self.scheduler.db.next_job_position(&dest_tab.id)?;
+        let now = Utc::now().timestamp();
+        let batch_id = Uuid::new_v4().to_string();
+
+        let mut to_insert = Vec::new();
+        for jid in job_ids {
+            let Some(src_job) = self.scheduler.db.get_job(jid)? else {
+                continue;
+            };
+            let dedup_key = if dest_tab.tab_type == TabType::Encode {
+                format!(
+                    "{}|{}",
+                    src_job.source_path.to_ascii_lowercase(),
+                    dest_recipe_json
+                )
+            } else {
+                src_job.source_path.to_ascii_lowercase()
+            };
+            if !existing_keys.insert(dedup_key) {
+                continue;
+            }
+            let mut cloned = src_job.clone();
+            cloned.id = Uuid::new_v4().to_string();
+            cloned.queue_id = dest_tab.id.clone();
+            cloned.batch_id = batch_id.clone();
+            cloned.position = next_pos;
+            cloned.status = JobStatus::Listed;
+            cloned.cleanup_policy = dest_tab.cleanup_policy;
+            cloned.recipe = dest_tab.recipe.clone();
+            cloned.created_at = now;
+            cloned.updated_at = now;
+            next_pos += 1;
+            to_insert.push(cloned);
+        }
+        if !to_insert.is_empty() {
+            self.scheduler.db.upsert_jobs_batch(&to_insert)?;
+        }
+
+        self.scheduler
+            .db
+            .set_setting("active_queue_id", &dest_tab.id)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(dest_tab)
+    }
+
+    pub fn enqueue_jobs(
+        &self,
+        queue_id: &str,
+        job_ids: &[String],
+        consent_confirmed: Option<bool>,
+    ) -> Result<StartQueueResponse, String> {
+        let _guard = self.scheduler.cleanup_lock.lock();
+        let (_, ffprobe_opt) = self.tool_paths();
+        let (resp, updated_ids) = enqueue_jobs_in_db(
+            &self.scheduler.db,
+            ffprobe_opt.as_ref(),
+            queue_id,
+            job_ids,
+            consent_confirmed,
+        )?;
+        for id in &updated_ids {
+            self.scheduler.previews.mark_sample_stale_if_matching(id);
+        }
+        if resp.started {
+            self.scheduler.wake_scheduler();
+            self.scheduler.emit_snapshot_changed();
+        }
+        Ok(resp)
+    }
+
+    pub fn dequeue_jobs(&self, job_ids: &[String]) -> Result<usize, String> {
+        let _guard = self.scheduler.cleanup_lock.lock();
+        let removed = dequeue_jobs_in_db(&self.scheduler.db, job_ids)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(removed)
+    }
+
+    pub fn dequeue_jobs_with_cleanup(
+        &self,
+        job_ids: &[String],
+        delete_outputs: Option<bool>,
+    ) -> Result<usize, String> {
+        let _guard = self.scheduler.cleanup_lock.lock();
+        let removed = dequeue_jobs_with_cleanup_in_db(&self.scheduler.db, job_ids, delete_outputs)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(removed)
+    }
+
+    pub fn check_rows_drive_status(rows: &[JobRowSummary]) -> TabDriveStatus {
+        crate::platform::check_paths_drive_status_iter(rows.iter().map(|r| r.source_path.as_str()))
+    }
+
+    pub fn check_tab_drive_status(&self, queue_id: &str) -> Result<TabDriveStatus, String> {
+        let rows = self.scheduler.db.list_job_rows_for_queue(queue_id)?;
+        Ok(Self::check_rows_drive_status(&rows))
+    }
+
+    pub fn start_queue(
+        &self,
+        queue_id: &str,
+        consent_confirmed: Option<bool>,
+        selected_job_ids: Option<Vec<String>>,
+    ) -> Result<StartQueueResponse, String> {
+        start_queue_in_scheduler(&self.scheduler, queue_id, consent_confirmed, selected_job_ids)
+    }
+
+    pub fn start_all_ready_queues(
+        &self,
+        consent_confirmed: Option<bool>,
+    ) -> Result<StartQueueResponse, String> {
+        start_all_ready_queues_in_scheduler(&self.scheduler, consent_confirmed)
+    }
+
+    pub fn check_close_status(&self) -> Result<bool, String> {
+        check_close_status_in_scheduler(&self.scheduler)
+    }
+
+    pub fn suspended_job_count(&self) -> usize {
+        suspended_job_count_in_scheduler(&self.scheduler)
+    }
+
+    pub fn suspend_job_encode(&self, job_id: &str) -> Result<bool, String> {
+        suspend_job_in_scheduler(&self.scheduler, job_id)
+    }
+
+    pub fn resume_job_encode(&self, job_id: &str) -> Result<bool, String> {
+        resume_job_in_scheduler(&self.scheduler, job_id)
+    }
+
+    pub fn stop_for_quit(&self) -> Result<(), String> {
+        stop_all_queues_for_quit(&self.scheduler)
+    }
+
+    pub fn pause_after_current(&self, queue_id: &str) -> Result<(), String> {
+        let mut q = self
+            .scheduler
+            .db
+            .get_queue(queue_id)?
+            .ok_or_else(|| "Queue not found".to_string())?;
+        let has_active = self
+            .scheduler
+            .db
+            .list_jobs_for_queue(queue_id)?
+            .iter()
+            .any(|j| matches!(j.status, JobStatus::Encoding | JobStatus::Verifying));
+        if has_active {
+            if q.pause_after_current {
+                q.pause_after_current = false;
+                q.waiting_reason = None;
+            } else {
+                q.pause_after_current = true;
+                q.waiting_reason = Some("Pausing after current file".to_string());
+            }
+        } else {
+            q.is_paused = true;
+            q.pause_after_current = false;
+            q.waiting_reason = Some("Paused by you".to_string());
+        }
+        self.scheduler.db.upsert_queue(&q)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(())
+    }
+
+    pub fn cancel_current_file(&self) -> Result<(), String> {
+        self.scheduler.cancel_active_job(None);
+        Ok(())
+    }
+
+    pub fn cancel_job_file(&self, job_id: &str) -> Result<(), String> {
+        stop_job_in_scheduler(&self.scheduler, job_id)
+    }
+
+    pub fn stop_all_queue_jobs(&self, queue_id: &str) -> Result<usize, String> {
+        stop_all_queue_jobs_in_scheduler(&self.scheduler, queue_id)
+    }
+
+    pub fn get_parallel_encode_limit(&self) -> usize {
+        self.scheduler.get_parallel_encode_limit()
+    }
+
+    pub fn set_parallel_encode_limit(&self, limit: usize) -> Result<usize, String> {
+        self.scheduler.set_parallel_encode_limit(limit)
+    }
+
+    pub fn get_queue_recovery_settings(&self) -> (bool, bool) {
+        self.scheduler.get_queue_recovery_settings()
+    }
+
+    pub fn set_queue_recovery_settings(
+        &self,
+        auto_retry_interrupted: bool,
+        auto_resume_queue: bool,
+    ) -> Result<(bool, bool), String> {
+        self.scheduler
+            .set_queue_recovery_settings(auto_retry_interrupted, auto_resume_queue)
+    }
+
+    pub fn reorder_jobs(&self, queue_id: &str, ordered_job_ids: &[String]) -> Result<(), String> {
+        self.scheduler.db.reorder_jobs(queue_id, ordered_job_ids)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(())
+    }
+
+    pub fn remove_pending_jobs(&self, job_ids: &[String]) -> Result<usize, String> {
+        let mut removed = 0usize;
+        for jid in job_ids {
+            if let Some(job) = self.scheduler.db.get_job(jid)? {
+                if !matches!(
+                    job.status,
+                    JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing
+                ) {
+                    self.scheduler.db.delete_job(jid)?;
+                    removed += 1;
+                }
+            }
+        }
+        self.scheduler.emit_snapshot_changed();
+        Ok(removed)
+    }
+
+    pub fn retry_jobs(&self, job_ids: &[String]) -> Result<usize, String> {
+        retry_jobs_in_scheduler(&self.scheduler, job_ids)
+    }
+
+    pub fn retry_jobs_tolerant(&self, job_ids: &[String]) -> Result<usize, String> {
+        retry_jobs_tolerant_in_scheduler(&self.scheduler, job_ids)
+    }
+
+    pub fn retry_job_with_preset(
+        &self,
+        job_id: &str,
+        preset_id: &str,
+        preset_kind: Option<&str>,
+    ) -> Result<JobRecord, String> {
+        retry_job_with_preset_in_scheduler(&self.scheduler, job_id, preset_id, preset_kind)
+    }
+
+    pub fn update_pending_job(
+        &self,
+        job_id: &str,
+        patch: PendingJobPatch,
+    ) -> Result<JobRecord, String> {
+        update_pending_job_in_scheduler(&self.scheduler, job_id, patch)
+    }
+
+    pub fn set_job_decision(&self, job_id: &str, decision: &str) -> Result<(), String> {
+        let _guard = self.scheduler.cleanup_lock.lock();
+        let job = self
+            .scheduler
+            .db
+            .get_job(job_id)?
+            .ok_or_else(|| "Resource item not found".to_string())?;
+        let mut dec_map: HashMap<String, String> = self
+            .scheduler
+            .db
+            .get_workspace_json_strict("ws_job_decisions")?;
+        if decision == "unreviewed" {
+            dec_map.remove(job_id);
+        } else {
+            dec_map.insert(job_id.to_string(), decision.to_string());
+        }
+        self.scheduler
+            .db
+            .set_workspace_json("ws_job_decisions", &dec_map)?;
+        crate::cleanup::sync_protection_entry(
+            &self.scheduler.db,
+            Path::new(&job.source_path),
+            decision == "protected",
+            Some(job_id),
+        )?;
+        let _ = self
+            .scheduler
+            .db
+            .invalidate_reviewed_plans_for_queue(&job.queue_id);
+        self.scheduler.emit_snapshot_changed();
+        Ok(())
+    }
+
+    pub fn save_named_preset(
+        &self,
+        name: &str,
+        recipe: &EncodeRecipe,
+    ) -> Result<NamedPreset, String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("Preset name cannot be empty.".to_string());
+        }
+        let p = self.scheduler.db.save_named_preset(trimmed, recipe)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(p)
+    }
+
+    pub fn delete_named_preset(&self, id: &str) -> Result<(), String> {
+        self.scheduler.db.delete_named_preset(id)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(())
+    }
+
+    pub fn save_profile_from_queue(
+        &self,
+        queue_id: &str,
+        name: &str,
+        existing_profile_id: Option<&str>,
+    ) -> Result<Profile, String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("Profile name cannot be empty.".to_string());
+        }
+        let mut q = self
+            .scheduler
+            .db
+            .get_queue(queue_id)?
+            .ok_or_else(|| "Queue not found".to_string())?;
+        let now = Utc::now().timestamp();
+        let existing = existing_profile_id.and_then(|pid| {
+            self.scheduler
+                .db
+                .list_profiles()
+                .ok()
+                .and_then(|list| list.into_iter().find(|p| p.id == pid))
+        });
+
+        let profile = Profile {
+            id: existing
+                .as_ref()
+                .map(|p| p.id.clone())
+                .unwrap_or_else(|| Uuid::new_v4().to_string()),
+            name: trimmed.to_string(),
+            recipe: q.recipe.clone(),
+            priority: q.priority,
+            recursive_import: q.recursive_import,
+            destination_root: q.destination_root.clone(),
+            output_config: q.output_config.clone(),
+            keep_awake: q.keep_awake,
+            error_policy: q.error_policy,
+            min_savings_enabled: q.min_savings_enabled,
+            min_savings_pct: q.min_savings_pct,
+            min_savings_mb: q.min_savings_mb,
+            cleanup_policy: q.cleanup_policy,
+            full_decode_verify: q.full_decode_verify,
+            created_at: existing.as_ref().map(|p| p.created_at).unwrap_or(now),
+            updated_at: now,
+        };
+
+        self.scheduler.db.save_profile(&profile)?;
+        q.profile_id = Some(profile.id.clone());
+        q.profile_name = Some(profile.name.clone());
+        self.scheduler.db.upsert_queue(&q)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(profile)
+    }
+
+    pub fn delete_profile(&self, profile_id: &str) -> Result<(), String> {
+        self.scheduler.db.delete_profile(profile_id)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(())
+    }
+
+    pub fn check_queue_preflight(
+        &self,
+        queue_id: &str,
+        output_config_override: Option<OutputConfig>,
+        destination_root_override: Option<String>,
+    ) -> Result<QueuePreflightReport, String> {
+        check_queue_preflight_in_db(
+            &self.scheduler.db,
+            queue_id,
+            output_config_override,
+            destination_root_override,
+        )
+    }
+
+    pub fn get_staged_output_info(&self, job_id: &str) -> Result<StagedOutputInfo, String> {
+        build_staged_output_info(&self.scheduler.db, job_id)
+    }
+
+    pub fn resolve_staged_publish(
+        &self,
+        job_id: &str,
+        action: &str,
+        target_path: Option<&str>,
+        keep_original_backup: bool,
+    ) -> Result<JobRecord, String> {
+        let _guard = self.scheduler.cleanup_lock.lock();
+        let job = execute_single_job_resolution(
+            &self.scheduler,
+            job_id,
+            action,
+            target_path,
+            keep_original_backup,
+        )?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(job)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn batch_resolve_staged_publish(
+        &self,
+        job_ids: &[String],
+        action: &str,
+        target_dir: Option<&str>,
+        path_template: Option<&str>,
+        regex_find: Option<&str>,
+        regex_replace: Option<&str>,
+        keep_original_backup: bool,
+    ) -> Result<BatchResolveResult, String> {
+        batch_resolve_staged_publish_in_scheduler(
+            &self.scheduler,
+            job_ids,
+            action,
+            target_dir,
+            path_template,
+            regex_find,
+            regex_replace,
+            keep_original_backup,
+        )
+    }
+
+    pub fn replace_original_with_completed_output(
+        &self,
+        job_id: &str,
+    ) -> Result<JobRecord, String> {
+        let _guard = self.scheduler.cleanup_lock.lock();
+        let job = replace_original_with_completed_output_in_db(&self.scheduler.db, job_id)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(job)
+    }
+
+    pub fn trash_selected_originals(
+        &self,
+        job_ids: &[String],
+        allow_permanent_delete: bool,
+    ) -> Result<BatchJobOutcomes, String> {
+        trash_selected_originals_in_scheduler(&self.scheduler, job_ids, allow_permanent_delete)
+    }
+
+    pub fn revert_jobs_to_original(&self, job_ids: &[String]) -> Result<BatchJobOutcomes, String> {
+        revert_jobs_to_original_in_scheduler(&self.scheduler, job_ids)
+    }
+
+    pub fn delete_job_outputs(
+        &self,
+        job_ids: &[String],
+        move_to_trash: bool,
+    ) -> Result<BatchJobOutcomes, String> {
+        delete_job_outputs_in_scheduler(&self.scheduler, job_ids, move_to_trash)
+    }
+
+    pub fn get_cleanup_candidates(&self, queue_id: &str) -> Result<Vec<CleanupCandidate>, String> {
+        build_cleanup_candidates(&self.scheduler.db, queue_id)
+    }
+
+    pub fn get_cleanup_candidates_for_jobs(
+        &self,
+        queue_id: &str,
+        selected_job_ids: Option<&[String]>,
+    ) -> Result<Vec<CleanupCandidate>, String> {
+        build_cleanup_candidates_for_jobs(&self.scheduler.db, queue_id, selected_job_ids)
+    }
+
+    pub fn load_checked_jobs(&self, queue_id: &str) -> HashSet<String> {
+        let map: HashMap<String, Vec<String>> = self
+            .scheduler
+            .db
+            .get_workspace_json("ws_checked_jobs")
+            .unwrap_or_default();
+        map.get(queue_id)
+            .map(|v| v.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn save_checked_jobs(&self, queue_id: &str, ids: &HashSet<String>) {
+        if queue_id.is_empty() {
+            return;
+        }
+        let mut map: HashMap<String, Vec<String>> = self
+            .scheduler
+            .db
+            .get_workspace_json("ws_checked_jobs")
+            .unwrap_or_default();
+        if ids.is_empty() {
+            map.remove(queue_id);
+        } else {
+            map.insert(queue_id.to_string(), ids.iter().cloned().collect());
+        }
+        let _ = self
+            .scheduler
+            .db
+            .set_workspace_json("ws_checked_jobs", &map);
+    }
+
+    pub fn request_sample_preview(
+        &self,
+        job_id: &str,
+        start_secs: Option<f64>,
+    ) -> Result<SamplePreviewState, String> {
+        let job = self
+            .scheduler
+            .db
+            .get_job(job_id)?
+            .ok_or_else(|| "Job not found".to_string())?;
+        let waiting_reason = if self.scheduler.has_active_encode() {
+            Some("Waiting for active encode to finish (shares encoder budget)".to_string())
+        } else {
+            None
+        };
+        let pending_state = SamplePreviewState {
+            job_id: job.id.clone(),
+            start_secs: start_secs.unwrap_or(0.0),
+            duration_secs: 15.0,
+            status: if waiting_reason.is_some() {
+                "queued".to_string()
+            } else {
+                "encoding".to_string()
+            },
+            progress_pct: 0.0,
+            measured_bytes: None,
+            elapsed_secs: None,
+            projected_bytes: None,
+            projected_secs: None,
+            stale: false,
+            original_sample_path: None,
+            encoded_sample_path: None,
+            recipe_snapshot: job.recipe.clone(),
+            error: None,
+            waiting_reason,
+        };
+        if let Ok(mut st) = self.scheduler.previews.sample_state.lock() {
+            *st = Some(pending_state.clone());
+        }
+        if let Ok(mut ps) = self.scheduler.pending_sample.lock() {
+            *ps = Some(PendingSampleRequest {
+                job_id: job_id.to_string(),
+                start_secs,
+            });
+        }
+        self.scheduler.wake_scheduler();
+        self.scheduler.emit_snapshot_changed();
+        Ok(pending_state)
+    }
+
+    pub fn get_sample_preview_state(&self) -> Option<SamplePreviewState> {
+        self.scheduler
+            .previews
+            .sample_state
+            .lock()
+            .ok()
+            .and_then(|s| s.clone())
+    }
+
+    pub fn get_job_comparison_availability(
+        &self,
+        job_id: &str,
+    ) -> Result<JobComparisonAvailability, String> {
+        let job = self
+            .scheduler
+            .db
+            .get_job(job_id)?
+            .ok_or_else(|| format!("Job not found: {job_id}"))?;
+        let is_encoding = job.status == JobStatus::Encoding;
+        let is_mock = job.source_path.starts_with("mock://");
+        let source_exists = !is_mock && Path::new(&job.source_path).is_file();
+        let encoded_path = job
+            .staged_path
+            .as_ref()
+            .filter(|p| !p.is_empty() && Path::new(p).is_file())
+            .cloned()
+            .or_else(|| {
+                if job.status == JobStatus::Completed
+                    && !job.destination_path.is_empty()
+                    && Path::new(&job.destination_path).is_file()
+                {
+                    Some(job.destination_path.clone())
+                } else {
+                    None
+                }
+            });
+        let same_file = !is_encoding
+            && source_exists
+            && encoded_path.as_ref().is_some_and(|ep| {
+                let sp = Path::new(&job.source_path);
+                let ep_p = Path::new(ep);
+                if sp == ep_p {
+                    true
+                } else {
+                    match (sp.canonicalize(), ep_p.canonicalize()) {
+                        (Ok(a), Ok(b)) => a == b,
+                        _ => false,
+                    }
+                }
+            });
+        let original_available = source_exists && (is_encoding || !same_file);
+        let encoded_available = is_encoding || encoded_path.is_some();
+        let can_compare = if is_encoding {
+            source_exists
+        } else {
+            original_available && encoded_path.is_some()
+        };
+        let duration_secs = job
+            .probe
+            .as_ref()
+            .and_then(|p| p.format.duration_secs)
+            .unwrap_or(0.0);
+        let reason = if is_mock {
+            Some("Synthetic mock video has no disk media to compare.".to_string())
+        } else if !is_encoding && encoded_path.is_none() {
+            Some("Encoded output is not available yet.".to_string())
+        } else if !original_available {
+            Some("Original video is no longer available on disk (it may have been moved to Trash or replaced).".to_string())
+        } else {
+            None
+        };
+        let job_status = serde_json::to_value(&job.status)
+            .ok()
+            .and_then(|v| v.as_str().map(|s| s.to_string()))
+            .unwrap_or_else(|| "unknown".to_string());
+        Ok(JobComparisonAvailability {
+            job_id: job.id,
+            job_status,
+            is_encoding,
+            source_path: job.source_path,
+            encoded_path,
+            original_available,
+            encoded_available,
+            can_compare,
+            duration_secs,
+            reason,
+        })
+    }
+
+    pub fn extract_inline_preview_frame(
+        &self,
+        source_path: &str,
+        timestamp_secs: f64,
+    ) -> Result<PathBuf, String> {
+        if source_path.starts_with("mock://") {
+            return Err(
+                "Synthetic mock video (virtual filesystem — no disk media to play).".to_string(),
+            );
+        }
+        let src = Path::new(source_path);
+        if !src.is_file() {
+            return Err("Source file not found on disk.".to_string());
+        }
+        let ext = src
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp" | "gif") {
+            return Ok(src.to_path_buf());
+        }
+        let ffmpeg_bin = self
+            .scheduler
+            .tool_status
+            .lock()
+            .ok()
+            .and_then(|t| {
+                t.capabilities
+                    .as_ref()
+                    .map(|c| PathBuf::from(&c.ffmpeg_path))
+            })
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("ffmpeg"));
+
+        let cache_posters = crate::cache::get_cache_preferences(&self.scheduler.db).posters;
+        let cache_dir = crate::cache::posters_dir(&self.scheduler.db);
+        let _ = std::fs::create_dir_all(&cache_dir);
+        let source_meta =
+            std::fs::metadata(src).map_err(|e| format!("Cannot inspect preview source: {e}"))?;
+        let source_mtime = source_meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let ds = (timestamp_secs.max(0.0) * 10.0).round() as u64;
+        let ds_str = ds.to_string();
+        let bytes_str = source_meta.len().to_string();
+        let mtime_str = source_mtime.to_string();
+        let cache_key = crate::cache::cache_key_hex(&[
+            "gpui_frame_v2",
+            source_path,
+            &bytes_str,
+            &mtime_str,
+            &ds_str,
+        ]);
+        let out_path = if cache_posters {
+            cache_dir.join(format!("gpui_{cache_key}.jpg"))
+        } else {
+            cache_dir.join("_live_frame.jpg")
+        };
+        if cache_posters
+            && out_path.is_file()
+            && std::fs::metadata(&out_path)
+                .map(|m| m.len() > 0)
+                .unwrap_or(false)
+        {
+            let bytes = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+            crate::cache::register_cache_entry(
+                &self.scheduler.db,
+                &cache_key,
+                "posters",
+                &out_path,
+                Some("source"),
+                Some(source_path),
+                bytes,
+            );
+            return Ok(out_path);
+        }
+        let mut cmd = std::process::Command::new(&ffmpeg_bin);
+        cmd.args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-ss",
+            &format!("{:.2}", timestamp_secs.max(0.0)),
+            "-i",
+            source_path,
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=640:-2",
+            "-q:v",
+            "5",
+        ])
+        .arg(&out_path);
+        crate::analysis::apply_no_window(&mut cmd);
+        let out = cmd
+            .output()
+            .map_err(|e| format!("Failed to run ffmpeg: {e}"))?;
+        if !out.status.success() || !out_path.is_file() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if stderr.is_empty() {
+                "Unable to decode video frame.".to_string()
+            } else {
+                stderr
+            });
+        }
+        if cache_posters {
+            let bytes = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+            crate::cache::register_cache_entry(
+                &self.scheduler.db,
+                &cache_key,
+                "posters",
+                &out_path,
+                Some("source"),
+                Some(source_path),
+                bytes,
+            );
+        }
+        Ok(out_path)
+    }
+
+    pub fn cached_poster_path(&self, source_path: &str) -> Option<PathBuf> {
+        if source_path.is_empty() || source_path.starts_with("mock://") {
+            return None;
+        }
+        let src = Path::new(source_path);
+        if crate::preview::is_image_source_path(src) && src.is_file() {
+            return Some(src.to_path_buf());
+        }
+        crate::preview::try_get_cached_poster_offline(
+            &self.scheduler.db,
+            &self.scheduler.previews.preview_dir,
+            None,
+            src,
+            None,
+            None,
+        )
+        .map(|info| info.abs_path)
+    }
+
+    pub fn warm_poster_for_source_result(
+        &self,
+        source_path: &str,
+        duration_secs: Option<f64>,
+    ) -> Result<PathBuf, String> {
+        if source_path.is_empty() || source_path.starts_with("mock://") {
+            return Err("Mock media has no poster image.".to_string());
+        }
+        let src = Path::new(source_path);
+        if crate::preview::is_image_source_path(src) && src.is_file() {
+            return Ok(src.to_path_buf());
+        }
+        if let Some(p) = self.cached_poster_path(source_path) {
+            return Ok(p);
+        }
+        let ffmpeg_bin = self
+            .scheduler
+            .tool_status
+            .lock()
+            .ok()
+            .and_then(|t| {
+                t.capabilities
+                    .as_ref()
+                    .map(|c| PathBuf::from(&c.ffmpeg_path))
+            })
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("ffmpeg"));
+        let cache_posters = crate::cache::get_cache_preferences(&self.scheduler.db).posters;
+        let info = crate::preview::ensure_smart_poster_cached(
+            &ffmpeg_bin,
+            &self.scheduler.previews.preview_dir,
+            src,
+            duration_secs,
+            cache_posters,
+            &|| false,
+        )?;
+        if cache_posters {
+            crate::cache::register_cache_entry(
+                &self.scheduler.db,
+                &info.cache_key,
+                "posters",
+                &info.abs_path,
+                Some("source"),
+                Some(source_path),
+                info.size_bytes,
+            );
+        }
+        Ok(info.abs_path)
+    }
+
+    pub fn warm_poster_for_source(
+        &self,
+        source_path: &str,
+        duration_secs: Option<f64>,
+    ) -> Option<PathBuf> {
+        self.warm_poster_for_source_result(source_path, duration_secs)
+            .ok()
+    }
+
+    pub fn extract_storyboard_frames(
+        &self,
+        source_path: &str,
+        duration_secs: f64,
+    ) -> Result<Vec<(f64, PathBuf)>, String> {
+        if source_path.starts_with("mock://") {
+            return Err("Mock media has no frames on disk.".to_string());
+        }
+        let dur = duration_secs.max(1.0);
+        let mut out = Vec::with_capacity(6);
+        for i in 0..6 {
+            let ts = (dur * ((i as f64) + 0.5) / 6.0).min((dur - 0.1).max(0.0));
+            let path = self.extract_inline_preview_frame(source_path, ts)?;
+            out.push((ts, path));
+        }
+        Ok(out)
+    }
+}

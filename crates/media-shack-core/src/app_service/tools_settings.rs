@@ -1,0 +1,430 @@
+use super::AppService;
+use crate::analysis::{clear_analysis_cache, evict_cache_to_budget, get_cache_stats, CacheStats};
+use crate::cache::{
+    clear_all_caches, clear_cache_category, get_cache_overview, save_cache_preferences,
+    CacheClearResult, CacheOverview, CachePreferences,
+};
+use crate::models::{JobStatus, ToolStatus};
+use crate::platform::{open_in_default_player, reveal_in_file_manager};
+use crate::resources::{
+    download_resource_with_progress, get_resource_catalog_status, ResourceCatalogStatus,
+    ResourceDownloadOutcome,
+};
+use crate::tools::OptionalToolsInfo;
+use crate::updater::{
+    check_latest_release_for_product, download_release_asset, open_github_url,
+    prepare_and_launch_self_update, UpdateCheckResult, UpdateDownloadProgress,
+    UpdateDownloadResult, UpdateTargetProduct,
+};
+use chrono::Utc;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct AppUiSettings {
+    pub theme: String,
+    pub accent: String,
+    pub window_material: String,
+    pub glass_style: String,
+    pub titlebar_alpha: u8,
+    pub bg_alpha: u8,
+    pub show_status_bar: bool,
+    pub show_inline_preview: bool,
+    pub preview_muted: bool,
+    pub confirm_replace_larger: bool,
+    /// GPUI-specific preview player mode: "internal_mpv" | "external"
+    pub preview_player: String,
+    /// Configurable table font size in pixels (default 11px)
+    pub table_font_size: u8,
+    pub auto_update_check: bool,
+    pub allow_external_files: bool,
+    pub faces_enabled: bool,
+    pub llm_enabled: bool,
+    pub llm_provider: String,
+    pub llm_endpoint: String,
+    pub llm_model: String,
+    pub ocr_aliases: Vec<(String, String)>,
+}
+
+impl Default for AppUiSettings {
+    fn default() -> Self {
+        Self {
+            theme: "dark".to_string(),
+            accent: "sage".to_string(),
+            window_material: if cfg!(target_os = "macos") {
+                "blur".to_string()
+            } else {
+                "opaque".to_string()
+            },
+            glass_style: "regular".to_string(),
+            titlebar_alpha: 65,
+            bg_alpha: if cfg!(target_os = "macos") { 0 } else { 25 },
+            show_status_bar: true,
+            show_inline_preview: true,
+            preview_muted: false,
+            confirm_replace_larger: true,
+            preview_player: "internal_mpv".to_string(),
+            table_font_size: 11,
+            auto_update_check: true,
+            allow_external_files: !cfg!(debug_assertions),
+            faces_enabled: false,
+            llm_enabled: false,
+            llm_provider: "ollama".to_string(),
+            llm_endpoint: "http://localhost:11434".to_string(),
+            llm_model: "qwen2.5:7b".to_string(),
+            ocr_aliases: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DevSandboxState {
+    pub is_dev_build: bool,
+    pub sandbox_enabled: bool,
+}
+
+impl AppService {
+    pub fn get_ui_filters(&self) -> Result<serde_json::Value, String> {
+        self.scheduler.db.get_workspace_json("ws_ui_filters")
+    }
+
+    pub fn save_ui_filters(&self, section: &str, value: serde_json::Value) -> Result<(), String> {
+        let mut all: serde_json::Map<String, serde_json::Value> =
+            self.scheduler.db.get_workspace_json("ws_ui_filters")?;
+        all.insert(section.to_string(), value);
+        self.scheduler
+            .db
+            .set_workspace_json("ws_ui_filters", &serde_json::Value::Object(all))
+    }
+
+    pub fn load_ui_settings(&self) -> AppUiSettings {
+        self.scheduler
+            .db
+            .get_setting::<AppUiSettings>("ui_settings")
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    }
+
+    pub fn save_ui_settings(&self, settings: &AppUiSettings) -> Result<(), String> {
+        self.scheduler.db.set_setting("ui_settings", settings)
+    }
+
+    pub fn get_dev_sandbox_state(&self) -> Result<DevSandboxState, String> {
+        let is_dev_build = cfg!(debug_assertions);
+        if !is_dev_build {
+            return Ok(DevSandboxState {
+                is_dev_build: false,
+                sandbox_enabled: false,
+            });
+        }
+        let allow_external = self
+            .scheduler
+            .db
+            .get_setting::<String>("dev_allow_external_files")?
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        Ok(DevSandboxState {
+            is_dev_build: true,
+            sandbox_enabled: !allow_external,
+        })
+    }
+
+    pub fn set_dev_sandbox_enabled(&self, enabled: bool) -> Result<DevSandboxState, String> {
+        let is_dev_build = cfg!(debug_assertions);
+        if !is_dev_build {
+            return Ok(DevSandboxState {
+                is_dev_build: false,
+                sandbox_enabled: false,
+            });
+        }
+        let allow_val = if enabled { "0" } else { "1" }.to_string();
+        self.scheduler
+            .db
+            .set_setting("dev_allow_external_files", &allow_val)?;
+        Ok(DevSandboxState {
+            is_dev_build: true,
+            sandbox_enabled: enabled,
+        })
+    }
+
+    pub fn recheck_tools(&self) -> ToolStatus {
+        let status = self.scheduler.refresh_tools(true);
+        self.scheduler.emit_snapshot_changed();
+        status
+    }
+
+    pub fn detect_optional_tools(&self) -> OptionalToolsInfo {
+        crate::tools::discover_optional_tools(&self.scheduler.db)
+    }
+
+    pub fn locate_ffmpeg_tools(
+        &self,
+        ffmpeg_path: Option<&str>,
+        ffprobe_path: Option<&str>,
+        tools_dir: Option<&str>,
+        reset_to_auto: bool,
+    ) -> Result<ToolStatus, String> {
+        crate::tools::apply_tool_location_settings(
+            &self.scheduler.db,
+            ffmpeg_path,
+            ffprobe_path,
+            tools_dir,
+            reset_to_auto,
+        )?;
+        let ts = self.scheduler.refresh_tools(true);
+        self.scheduler.emit_snapshot_changed();
+        Ok(ts)
+    }
+
+    pub fn reset_ffmpeg_tools_to_auto(&self) -> Result<ToolStatus, String> {
+        self.locate_ffmpeg_tools(None, None, None, true)
+    }
+
+    pub fn set_volume_reserve(
+        &self,
+        volume_id: &str,
+        mount_hint: &str,
+        reserve_bytes: u64,
+    ) -> Result<(), String> {
+        self.scheduler
+            .db
+            .set_volume_reserve(volume_id, mount_hint, reserve_bytes)?;
+        self.scheduler.recheck_volumes_and_resume();
+        Ok(())
+    }
+
+    pub fn recheck_volumes(&self) {
+        self.scheduler.recheck_volumes_and_resume();
+    }
+
+    pub fn backup_catalog_snapshot(&self) -> Result<String, String> {
+        let backup_dir = self.scheduler.db.app_data_dir.join("backups");
+        let ts = Utc::now().format("%Y%m%d-%H%M%S");
+        let dest = backup_dir.join(format!("media_shack_backup_{ts}.db"));
+        self.scheduler.db.backup_database(&dest)?;
+        Ok(dest.to_string_lossy().to_string())
+    }
+
+    pub fn reveal_output(&self, path: &str) -> Result<(), String> {
+        reveal_in_file_manager(Path::new(path))
+    }
+
+    pub fn reveal_folder(&self, path: &str) -> Result<(), String> {
+        let p = Path::new(path);
+        let target = if p.is_file() {
+            p.parent().unwrap_or(p)
+        } else {
+            p
+        };
+        reveal_in_file_manager(target)
+    }
+
+    pub fn reveal_staged_file(&self, job_id: &str) -> Result<(), String> {
+        let info = self.get_staged_output_info(job_id)?;
+        if let Some(ref sp) = info.staged_path {
+            let p = Path::new(sp);
+            if p.exists() {
+                return reveal_in_file_manager(p);
+            }
+            if let Some(parent) = p.parent() {
+                if parent.exists() {
+                    return reveal_in_file_manager(parent);
+                }
+            }
+        }
+        Err("Staged file no longer exists on disk.".to_string())
+    }
+
+    pub fn open_external_url(&self, url: &str) -> Result<(), String> {
+        open_github_url(url)
+    }
+
+    pub fn open_in_default_player(&self, source_path: &str) -> Result<(), String> {
+        if source_path.starts_with("mock://") {
+            return Err("Mock video has no file on disk.".to_string());
+        }
+        open_in_default_player(Path::new(source_path))
+    }
+
+    pub fn clear_hash_cache(&self) -> Result<usize, String> {
+        let deleted = self.scheduler.db.clear_hash_cache()?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(deleted)
+    }
+
+    pub fn cache_get_stats(&self) -> Result<CacheStats, String> {
+        get_cache_stats(&self.scheduler.db)
+    }
+
+    pub fn cache_evict(&self, max_bytes: u64) -> Result<u64, String> {
+        evict_cache_to_budget(&self.scheduler.db, max_bytes)
+    }
+
+    pub fn cache_clear(&self) -> Result<u64, String> {
+        clear_analysis_cache(&self.scheduler.db)
+    }
+
+    pub fn get_cache_overview(&self) -> Result<CacheOverview, String> {
+        get_cache_overview(&self.scheduler.db)
+    }
+
+    pub fn save_cache_preferences(
+        &self,
+        prefs: &CachePreferences,
+    ) -> Result<CacheOverview, String> {
+        save_cache_preferences(&self.scheduler.db, prefs)?;
+        get_cache_overview(&self.scheduler.db)
+    }
+
+    pub fn clear_cache_category(&self, category_id: &str) -> Result<CacheClearResult, String> {
+        let res = clear_cache_category(&self.scheduler.db, category_id)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(res)
+    }
+
+    pub fn clear_all_caches(&self) -> Result<CacheClearResult, String> {
+        let res = clear_all_caches(&self.scheduler.db)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(res)
+    }
+
+    pub fn get_resource_catalog(&self) -> ResourceCatalogStatus {
+        let cached = self.scheduler.tool_status.lock().ok().map(|g| g.clone());
+        get_resource_catalog_status(&self.scheduler.db, cached.as_ref())
+    }
+
+    pub fn download_resource(
+        &self,
+        resource_id: &str,
+        force: bool,
+    ) -> Result<ResourceDownloadOutcome, String> {
+        self.download_resource_with_progress(resource_id, force, None)
+    }
+
+    pub fn download_resource_with_progress(
+        &self,
+        resource_id: &str,
+        force: bool,
+        progress_cb: Option<&dyn Fn(&crate::intelligence::ModelDownloadProgress)>,
+    ) -> Result<ResourceDownloadOutcome, String> {
+        let out = download_resource_with_progress(
+            &self.scheduler.db,
+            resource_id,
+            force,
+            progress_cb,
+        )?;
+        let _ = self.scheduler.refresh_tools(true);
+        self.scheduler.emit_snapshot_changed();
+        Ok(out)
+    }
+
+    pub fn check_for_updates(
+        &self,
+        current_version: &str,
+        product: UpdateTargetProduct,
+    ) -> Result<UpdateCheckResult, String> {
+        check_latest_release_for_product(current_version, product)
+    }
+
+    pub fn download_and_install_update_with_callback<F>(
+        &self,
+        download_url: &str,
+        asset_name: &str,
+        auto_launch: bool,
+        self_install: bool,
+        force_quit_active: bool,
+        on_progress: F,
+    ) -> Result<UpdateDownloadResult, String>
+    where
+        F: Fn(UpdateDownloadProgress) + Send + Sync + 'static,
+    {
+        if self_install {
+            let has_active = self.scheduler.has_active_encode();
+            let any_running = self
+                .scheduler
+                .db
+                .list_queues()?
+                .iter()
+                .filter(|q| q.is_running && !q.is_paused)
+                .any(|q| {
+                    self.scheduler
+                        .db
+                        .list_jobs_for_queue(&q.id)
+                        .map(|jobs| {
+                            jobs.iter().any(|j| {
+                                matches!(
+                                    j.status,
+                                    JobStatus::Queued
+                                        | JobStatus::Probing
+                                        | JobStatus::Ready
+                                        | JobStatus::Encoding
+                                        | JobStatus::Verifying
+                                        | JobStatus::Publishing
+                                )
+                            })
+                        })
+                        .unwrap_or(false)
+                });
+            if (has_active || any_running) && !force_quit_active {
+                return Err(
+                    "An encode or active queue is currently running. Pause or finish it before installing the update."
+                        .to_string(),
+                );
+            }
+            if force_quit_active {
+                self.scheduler.cancel_active_job(None);
+                for mut q in self.scheduler.db.list_queues()? {
+                    if q.is_running {
+                        q.is_running = false;
+                        q.is_paused = true;
+                        q.waiting_reason = Some("Paused for update".to_string());
+                        let _ = self.scheduler.db.upsert_queue(&q);
+                    }
+                }
+            }
+        }
+
+        let res = if self_install {
+            prepare_and_launch_self_update(&self.app_data_dir, download_url, asset_name, on_progress)?
+        } else {
+            download_release_asset(
+                &self.app_data_dir,
+                download_url,
+                asset_name,
+                auto_launch,
+                on_progress,
+            )?
+        };
+
+        if !res.downloaded_path.trim().is_empty() {
+            let _ = self
+                .scheduler
+                .db
+                .set_setting("pending_update_installer_path", &res.downloaded_path);
+        }
+        Ok(res)
+    }
+
+    pub fn download_and_install_update(
+        &self,
+        download_url: &str,
+        asset_name: &str,
+        force_quit_active: bool,
+        progress_slot: Arc<Mutex<Option<UpdateDownloadProgress>>>,
+    ) -> Result<UpdateDownloadResult, String> {
+        self.download_and_install_update_with_callback(
+            download_url,
+            asset_name,
+            true,
+            true,
+            force_quit_active,
+            move |prog| {
+                if let Ok(mut guard) = progress_slot.lock() {
+                    *guard = Some(prog);
+                }
+            },
+        )
+    }
+}
