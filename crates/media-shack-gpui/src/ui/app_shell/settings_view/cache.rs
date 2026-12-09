@@ -42,7 +42,6 @@ impl SettingsView {
                             .as_ref()
                             .map(|o| o.preferences.clone())
                             .unwrap_or_default();
-                        let cache_busy = cache_busy;
 
                         div()
                             .flex()

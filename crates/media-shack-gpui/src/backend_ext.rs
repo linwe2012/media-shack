@@ -1,10 +1,27 @@
 use crate::backend::Backend;
 use gpui_kit::{ImageSource, RenderImage};
 use image::{Frame, RgbaImage};
+use media_shack_core::analysis::{BlackFrozenReport, CacheStats};
+use media_shack_core::catalog::{
+    AssetDetail, CatalogFilter, CatalogPage, CatalogStats, LibraryRoot, VolumeRecord,
+};
+use media_shack_core::duplicates::{DuplicateGroup, DuplicateScanSummary};
+use media_shack_core::integrity::IntegrityCheckRecord;
+use media_shack_core::intelligence::{
+    FaceEngineStatus, FaceGroupRecord, FaceObservationRecord, LlmConfig, LlmOrganizationProposal,
+    OcrDetectionRecord, SemanticSearchHit, TagSuggestionRecord, VisionEngineStatus,
+};
 pub use media_shack_core::metadata_interop::{ConflictPolicy, MetadataSyncReport};
 use media_shack_core::models::*;
+use media_shack_core::organize::{
+    BatchOpExecResult, CollectionRecord, FileOpPreviewResult, OperationHistoryRecord,
+    RenameOptions, TagRecord,
+};
 use media_shack_core::preview::compute_frame_delta_jpeg;
-use media_shack_core::updater::UpdateCheckResult;
+use media_shack_core::queue_ops::{BatchResolveResult, PendingJobPatch, StartQueueResponse};
+use media_shack_core::recovery;
+use media_shack_core::tasks::{ResourceBudgets, TaskRecord};
+use media_shack_core::updater::{UpdateCheckResult, UpdateDownloadProgress, UpdateDownloadResult};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -85,14 +102,115 @@ pub fn cached_image_source(app_data_dir: &Path, path: PathBuf) -> ImageSource {
     ImageSource::from(path)
 }
 
+fn decode_data_url_to_bgra(data_url: &str) -> Option<RgbaImage> {
+    let b64 = data_url.split_once("base64,")?.1;
+    let bytes = decode_base64_str(b64).ok()?;
+    decode_image_bytes_to_bgra(&bytes)
+}
+
+fn decode_data_url_to_render_image(data_url: &str) -> Option<Arc<RenderImage>> {
+    let bgra = decode_data_url_to_bgra(data_url)?;
+    Some(Arc::new(RenderImage::new(vec![Frame::new(bgra)])))
+}
+
+fn build_frames_from_live_bundle(
+    b: LiveComparisonBundle,
+    include_delta: bool,
+    delta_gain: f64,
+    viz_mode: crate::mpv_player::DeltaVizMode,
+) -> DecodedComparisonFrames {
+    let orig_bgra = b
+        .orig_data_url
+        .as_deref()
+        .and_then(decode_data_url_to_bgra)
+        .map(Arc::new);
+    let enc_bgra = b
+        .enc_data_url
+        .as_deref()
+        .and_then(decode_data_url_to_bgra)
+        .map(Arc::new);
+    let orig_image = orig_bgra
+        .as_ref()
+        .map(|img| crate::mpv_player::render_image_from_bgra((**img).clone()));
+    let enc_image = enc_bgra
+        .as_ref()
+        .map(|img| crate::mpv_player::render_image_from_bgra((**img).clone()));
+    let (delta_image, mae_pct, psnr_db) = if include_delta {
+        if let (Some(orig), Some(enc)) = (orig_bgra.as_ref(), enc_bgra.as_ref()) {
+            let (d_img, mae, psnr) =
+                crate::mpv_player::compute_frame_delta_bgra(orig, enc, delta_gain, viz_mode);
+            (Some(d_img), Some(mae), Some(psnr))
+        } else {
+            (
+                b.delta_data_url
+                    .as_deref()
+                    .and_then(decode_data_url_to_render_image),
+                b.mae_pct,
+                b.psnr_db,
+            )
+        }
+    } else {
+        (None, b.mae_pct, b.psnr_db)
+    };
+    DecodedComparisonFrames {
+        info: b.info,
+        matched_ts_secs: b.matched_ts_secs,
+        orig_bgra,
+        enc_bgra,
+        orig_image,
+        enc_image,
+        delta_image,
+        mae_pct,
+        psnr_db,
+    }
+}
+
+fn decode_base64_str(input: &str) -> Result<Vec<u8>, ()> {
+    let mut out = Vec::with_capacity((input.len() * 3) / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in input.bytes() {
+        if b == b'=' || b.is_ascii_whitespace() {
+            continue;
+        }
+        let val = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return Err(()),
+        };
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
 impl Backend {
     pub fn image_source_for_path(&self, path: PathBuf) -> ImageSource {
         cached_image_source(&self.app_data_dir, path)
     }
 
     // =========================================================================
-    // GPUI-specific signature adapters (all 1-to-1 methods live on AppService via Deref)
+    // Phase 1: Queue, Tabs, Presets, Profiles, Filters, Preflight & Staging
     // =========================================================================
+
+    pub fn rename_queue_tab(&self, queue_id: &str, name: &str) -> Result<(), String> {
+        self.service.rename_queue_tab(queue_id, name)
+    }
+
+    pub fn get_ui_filters(&self) -> Result<serde_json::Value, String> {
+        self.service.get_ui_filters()
+    }
+
+    pub fn save_ui_filters(&self, section: &str, value: serde_json::Value) -> Result<(), String> {
+        self.service.save_ui_filters(section, value)
+    }
 
     pub fn start_import_scan(
         &self,
@@ -112,10 +230,229 @@ impl Backend {
         )
     }
 
+    pub fn cancel_import_scan(&self) {
+        self.service.cancel_import_scan();
+    }
+
+    pub fn commit_staged_import(
+        &self,
+        queue_id: &str,
+        destination_root: &str,
+        recipe: EncodeRecipe,
+        items: Vec<CommitImportItem>,
+    ) -> Result<Vec<JobRecord>, String> {
+        self.service
+            .commit_staged_import(queue_id, destination_root, recipe, items)
+    }
+
+    pub fn resume_pending_probes(&self, initial_delay_ms: u64) -> Result<usize, String> {
+        self.service.resume_pending_probes(initial_delay_ms)
+    }
+
+    pub fn enqueue_jobs(
+        &self,
+        queue_id: &str,
+        job_ids: &[String],
+        consent_confirmed: Option<bool>,
+    ) -> Result<StartQueueResponse, String> {
+        self.service
+            .enqueue_jobs(queue_id, job_ids, consent_confirmed)
+    }
+
+    pub fn dequeue_jobs(&self, job_ids: &[String]) -> Result<usize, String> {
+        self.service.dequeue_jobs(job_ids)
+    }
+
     pub fn check_rows_drive_status(
         rows: &[crate::db::JobRowSummary],
     ) -> media_shack_core::platform::TabDriveStatus {
         media_shack_core::AppService::check_rows_drive_status(rows)
+    }
+
+    pub fn check_tab_drive_status(
+        &self,
+        queue_id: &str,
+    ) -> Result<media_shack_core::platform::TabDriveStatus, String> {
+        self.service.check_tab_drive_status(queue_id)
+    }
+
+    pub fn start_all_ready_queues(
+        &self,
+        consent_confirmed: Option<bool>,
+    ) -> Result<StartQueueResponse, String> {
+        self.service.start_all_ready_queues(consent_confirmed)
+    }
+
+    pub fn reorder_jobs(&self, queue_id: &str, ordered_job_ids: &[String]) -> Result<(), String> {
+        self.service.reorder_jobs(queue_id, ordered_job_ids)
+    }
+
+    pub fn remove_pending_jobs(&self, job_ids: &[String]) -> Result<usize, String> {
+        self.service.remove_pending_jobs(job_ids)
+    }
+
+    pub fn retry_jobs(&self, job_ids: &[String]) -> Result<usize, String> {
+        self.service.retry_jobs(job_ids)
+    }
+
+    pub fn retry_jobs_tolerant(&self, job_ids: &[String]) -> Result<usize, String> {
+        self.service.retry_jobs_tolerant(job_ids)
+    }
+
+    pub fn retry_job_with_preset(
+        &self,
+        job_id: &str,
+        preset_id: &str,
+        preset_kind: Option<&str>,
+    ) -> Result<JobRecord, String> {
+        self.service
+            .retry_job_with_preset(job_id, preset_id, preset_kind)
+    }
+
+    pub fn update_pending_job(
+        &self,
+        job_id: &str,
+        patch: PendingJobPatch,
+    ) -> Result<JobRecord, String> {
+        self.service.update_pending_job(job_id, patch)
+    }
+
+    pub fn save_named_preset(
+        &self,
+        name: &str,
+        recipe: &EncodeRecipe,
+    ) -> Result<NamedPreset, String> {
+        self.service.save_named_preset(name, recipe)
+    }
+
+    pub fn delete_named_preset(&self, id: &str) -> Result<(), String> {
+        self.service.delete_named_preset(id)
+    }
+
+    pub fn save_profile_from_queue(
+        &self,
+        queue_id: &str,
+        name: &str,
+        existing_profile_id: Option<&str>,
+    ) -> Result<Profile, String> {
+        self.service
+            .save_profile_from_queue(queue_id, name, existing_profile_id)
+    }
+
+    pub fn delete_profile(&self, profile_id: &str) -> Result<(), String> {
+        self.service.delete_profile(profile_id)
+    }
+
+    pub fn check_queue_preflight(
+        &self,
+        queue_id: &str,
+        output_config_override: Option<OutputConfig>,
+        destination_root_override: Option<String>,
+    ) -> Result<QueuePreflightReport, String> {
+        self.service.check_queue_preflight(
+            queue_id,
+            output_config_override,
+            destination_root_override,
+        )
+    }
+
+    pub fn get_staged_output_info(&self, job_id: &str) -> Result<StagedOutputInfo, String> {
+        self.service.get_staged_output_info(job_id)
+    }
+
+    pub fn resolve_staged_publish(
+        &self,
+        job_id: &str,
+        action: &str,
+        target_path: Option<&str>,
+        keep_original_backup: bool,
+    ) -> Result<JobRecord, String> {
+        self.service
+            .resolve_staged_publish(job_id, action, target_path, keep_original_backup)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn batch_resolve_staged_publish(
+        &self,
+        job_ids: &[String],
+        action: &str,
+        target_dir: Option<&str>,
+        path_template: Option<&str>,
+        regex_find: Option<&str>,
+        regex_replace: Option<&str>,
+        keep_original_backup: bool,
+    ) -> Result<BatchResolveResult, String> {
+        self.service.batch_resolve_staged_publish(
+            job_ids,
+            action,
+            target_dir,
+            path_template,
+            regex_find,
+            regex_replace,
+            keep_original_backup,
+        )
+    }
+
+    pub fn replace_original_with_completed_output(
+        &self,
+        job_id: &str,
+    ) -> Result<JobRecord, String> {
+        self.service.replace_original_with_completed_output(job_id)
+    }
+
+    pub fn trash_selected_originals(
+        &self,
+        job_ids: &[String],
+        allow_permanent_delete: bool,
+    ) -> Result<BatchJobOutcomes, String> {
+        self.service
+            .trash_selected_originals(job_ids, allow_permanent_delete)
+    }
+
+    pub fn revert_jobs_to_original(&self, job_ids: &[String]) -> Result<BatchJobOutcomes, String> {
+        self.service.revert_jobs_to_original(job_ids)
+    }
+
+    pub fn delete_job_outputs(
+        &self,
+        job_ids: &[String],
+        move_to_trash: bool,
+    ) -> Result<BatchJobOutcomes, String> {
+        self.service.delete_job_outputs(job_ids, move_to_trash)
+    }
+
+    pub fn rename_job_source(&self, job_id: &str, new_name: &str) -> Result<JobRecord, String> {
+        self.service.rename_job_source(job_id, new_name)
+    }
+
+    pub fn delete_job_sources(
+        &self,
+        job_ids: &[String],
+        move_to_trash: bool,
+    ) -> Result<BatchJobOutcomes, String> {
+        self.service.delete_job_sources(job_ids, move_to_trash)
+    }
+
+    pub fn dequeue_jobs_with_cleanup(
+        &self,
+        job_ids: &[String],
+        delete_outputs: Option<bool>,
+    ) -> Result<usize, String> {
+        self.service
+            .dequeue_jobs_with_cleanup(job_ids, delete_outputs)
+    }
+
+    pub fn get_cleanup_candidates(&self, queue_id: &str) -> Result<Vec<CleanupCandidate>, String> {
+        self.service.get_cleanup_candidates(queue_id)
+    }
+
+    pub fn get_cleanup_candidates_for_jobs(
+        &self,
+        queue_id: &str,
+        selected_job_ids: Option<&[String]>,
+    ) -> Result<Vec<CleanupCandidate>, String> {
+        self.service
+            .get_cleanup_candidates_for_jobs(queue_id, selected_job_ids)
     }
 
     pub fn locate_ffmpeg_tools(
@@ -128,9 +465,59 @@ impl Backend {
             .locate_ffmpeg_tools(ffmpeg_path, ffprobe_path, tools_dir, false)
     }
 
+    pub fn reset_ffmpeg_tools_to_auto(&self) -> Result<ToolStatus, String> {
+        self.service.reset_ffmpeg_tools_to_auto()
+    }
+
+    pub fn set_volume_reserve(
+        &self,
+        volume_id: &str,
+        mount_hint: &str,
+        reserve_bytes: u64,
+    ) -> Result<(), String> {
+        self.service
+            .set_volume_reserve(volume_id, mount_hint, reserve_bytes)
+    }
+
+    pub fn recheck_volumes(&self) {
+        self.service.recheck_volumes()
+    }
+
+    pub fn reveal_output(&self, path: &str) -> Result<(), String> {
+        self.service.reveal_output(path)
+    }
+
+    pub fn reveal_folder(&self, path: &str) -> Result<(), String> {
+        self.service.reveal_folder(path)
+    }
+
+    pub fn reveal_staged_file(&self, job_id: &str) -> Result<(), String> {
+        self.service.reveal_staged_file(job_id)
+    }
+
+    pub fn open_external_url(&self, url: &str) -> Result<(), String> {
+        self.service.open_external_url(url)
+    }
+
+    pub fn clear_hash_cache(&self) -> Result<usize, String> {
+        self.service.clear_hash_cache()
+    }
+
     // =========================================================================
-    // GPUI Live Comparison & Dual-Instance libmpv Playback
+    // Phase 2: Sample Preview, GPUI Live Comparison & Storyboard Frames
     // =========================================================================
+
+    pub fn request_sample_preview(
+        &self,
+        job_id: &str,
+        start_secs: Option<f64>,
+    ) -> Result<SamplePreviewState, String> {
+        self.service.request_sample_preview(job_id, start_secs)
+    }
+
+    pub fn get_sample_preview_state(&self) -> Option<SamplePreviewState> {
+        self.service.get_sample_preview_state()
+    }
 
     fn live_encode_elapsed_secs(&self, job_id: &str) -> f64 {
         self.scheduler
@@ -298,62 +685,6 @@ impl Backend {
         }
         self.frame_grabber.release();
         self.scheduler.previews.stop_live_preview();
-    }
-
-    /// Reads the latest raw JPEG frames directly from `PreviewManager` without
-    /// base64-encoding or decoding data URLs.
-    fn build_frames_from_preview_manager(
-        &self,
-        include_delta: bool,
-        delta_gain: f64,
-        viz_mode: crate::mpv_player::DeltaVizMode,
-    ) -> DecodedComparisonFrames {
-        let pm = &self.scheduler.previews;
-        pm.touch_live_read();
-        let info = pm.live_info.lock().ok().and_then(|g| g.clone());
-        let enc_opt = pm.latest_live_jpeg.lock().ok().and_then(|g| g.clone());
-        let orig_opt = pm.latest_live_orig_jpeg.lock().ok().and_then(|g| g.clone());
-
-        let (matched_ts_secs, enc_bgra) = match enc_opt {
-            Some((_, ts, bytes)) if !bytes.is_empty() => {
-                (Some(ts), decode_image_bytes_to_bgra(&bytes).map(Arc::new))
-            }
-            _ => (info.as_ref().map(|i| i.media_time_secs), None),
-        };
-        let orig_bgra = match orig_opt {
-            Some((_, _, bytes)) if !bytes.is_empty() => {
-                decode_image_bytes_to_bgra(&bytes).map(Arc::new)
-            }
-            _ => None,
-        };
-        let orig_image = orig_bgra
-            .as_ref()
-            .map(|img| crate::mpv_player::render_image_from_bgra((**img).clone()));
-        let enc_image = enc_bgra
-            .as_ref()
-            .map(|img| crate::mpv_player::render_image_from_bgra((**img).clone()));
-        let (delta_image, mae_pct, psnr_db) = if include_delta {
-            if let (Some(orig), Some(enc)) = (orig_bgra.as_ref(), enc_bgra.as_ref()) {
-                let (d_img, mae, psnr) =
-                    crate::mpv_player::compute_frame_delta_bgra(orig, enc, delta_gain, viz_mode);
-                (Some(d_img), Some(mae), Some(psnr))
-            } else {
-                (None, None, None)
-            }
-        } else {
-            (None, None, None)
-        };
-        DecodedComparisonFrames {
-            info,
-            matched_ts_secs,
-            orig_bgra,
-            enc_bgra,
-            orig_image,
-            enc_image,
-            delta_image,
-            mae_pct,
-            psnr_db,
-        }
     }
 
     fn capture_live_frame_via_libmpv(
@@ -533,16 +864,21 @@ impl Backend {
 
         let (ffmpeg_opt, _) = self.service.tool_paths();
         let ffmpeg_path = ffmpeg_opt.ok_or_else(|| "ffmpeg not configured".to_string())?;
-        let _ = self.scheduler.previews.seek_live_preview_for_session(
+        let b = self.scheduler.previews.seek_live_preview_for_session(
             ffmpeg_path,
             job_id.to_string(),
             Some(session_id),
             Some(request_id),
             ts_secs,
-            false,
+            include_delta,
             delta_gain,
         )?;
-        Ok(self.build_frames_from_preview_manager(include_delta, delta_gain, viz_mode))
+        Ok(build_frames_from_live_bundle(
+            b,
+            include_delta,
+            delta_gain,
+            viz_mode,
+        ))
     }
 
     pub fn get_live_comparison_bundle(
@@ -562,7 +898,11 @@ impl Backend {
             );
         }
 
-        self.build_frames_from_preview_manager(include_delta, delta_gain, viz_mode)
+        let b = self
+            .scheduler
+            .previews
+            .get_live_comparison_bundle(include_delta, delta_gain);
+        build_frames_from_live_bundle(b, include_delta, delta_gain, viz_mode)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -666,9 +1006,520 @@ impl Backend {
         })
     }
 
+    pub fn get_job_comparison_availability(
+        &self,
+        job_id: &str,
+    ) -> Result<JobComparisonAvailability, String> {
+        self.service.get_job_comparison_availability(job_id)
+    }
+
+    pub fn extract_storyboard_frames(
+        &self,
+        source_path: &str,
+        duration_secs: f64,
+    ) -> Result<Vec<(f64, PathBuf)>, String> {
+        self.service
+            .extract_storyboard_frames(source_path, duration_secs)
+    }
+
     // =========================================================================
-    // Metadata Interop & GPUI Update Target
+    // Phase 3: Repair & Archival Integrity
     // =========================================================================
+
+    pub fn get_tab_repair_items(&self) -> HashMap<String, TabRepairItemState> {
+        self.service.get_tab_repair_items()
+    }
+
+    pub fn update_repair_tab_meta(
+        &self,
+        queue_id: &str,
+        refs: Vec<String>,
+        video_only: bool,
+        deep_scan: bool,
+        timeout_secs: u64,
+    ) -> Result<(), String> {
+        self.service
+            .update_repair_tab_meta(queue_id, refs, video_only, deep_scan, timeout_secs)
+    }
+
+    pub fn run_tab_repair_diagnosis(
+        &self,
+        queue_id: &str,
+        job_id: &str,
+    ) -> Result<TabRepairItemState, String> {
+        self.service.run_tab_repair_diagnosis(queue_id, job_id)
+    }
+
+    pub fn run_tab_repair_execute(
+        &self,
+        queue_id: &str,
+        job_ids: &[String],
+    ) -> Result<usize, String> {
+        self.service.run_tab_repair_execute(queue_id, job_ids)
+    }
+
+    pub fn export_tab_repair_report(
+        &self,
+        job_id: &str,
+        dest_path: &str,
+        format: &str,
+    ) -> Result<(), String> {
+        self.service
+            .export_tab_repair_report(job_id, dest_path, format)
+    }
+
+    pub fn run_standalone_repair_diagnosis(
+        &self,
+        input_path: &str,
+    ) -> Result<recovery::DiagnosisReport, String> {
+        self.service.run_standalone_repair_diagnosis(input_path)
+    }
+
+    pub fn run_standalone_repair_execute(
+        &self,
+        input_path: &str,
+        reference_paths: &[String],
+        video_only: bool,
+        deep_scan: bool,
+        timeout_secs: u64,
+    ) -> Result<recovery::RecoveryReport, String> {
+        self.service.run_standalone_repair_execute(
+            input_path,
+            reference_paths,
+            video_only,
+            deep_scan,
+            timeout_secs,
+        )
+    }
+
+    pub fn verify_file_integrity(
+        &self,
+        file_key: &str,
+        full_decode: bool,
+    ) -> Result<IntegrityCheckRecord, String> {
+        self.service.verify_file_integrity(file_key, full_decode)
+    }
+
+    pub fn verify_files_integrity_batch(
+        &self,
+        file_keys: &[String],
+        full_decode: bool,
+    ) -> Result<TaskRecord, String> {
+        self.service
+            .verify_files_integrity_batch(file_keys, full_decode)
+    }
+
+    pub fn export_checksum_manifest(
+        &self,
+        dest_path: &str,
+        format: &str,
+        file_keys: Option<&[String]>,
+    ) -> Result<usize, String> {
+        self.service
+            .export_checksum_manifest(dest_path, format, file_keys)
+    }
+
+    pub fn list_integrity_history(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<IntegrityCheckRecord>, String> {
+        self.service.list_integrity_history(limit)
+    }
+
+    pub fn create_par2_parity(
+        &self,
+        target_path: &str,
+        redundancy_pct: u32,
+    ) -> Result<String, String> {
+        self.service.create_par2_parity(target_path, redundancy_pct)
+    }
+
+    // =========================================================================
+    // Phase 4: Dedupe/Trash, Organize, Catalog, Intelligence, Tasks & Updates
+    // =========================================================================
+
+    pub fn run_tab_dedupe_scan(
+        &self,
+        queue_id: &str,
+        also_sha256: bool,
+        include_perceptual: bool,
+        min_similarity_pct: Option<f64>,
+    ) -> Result<Vec<TabDedupeGroup>, String> {
+        self.service.run_tab_dedupe_scan(
+            queue_id,
+            also_sha256,
+            include_perceptual,
+            min_similarity_pct,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_tab_dedupe_scan_with_progress(
+        &self,
+        queue_id: &str,
+        also_sha256: bool,
+        include_perceptual: bool,
+        min_similarity_pct: Option<f64>,
+        progress: Option<Arc<Mutex<OrganizeOpProgress>>>,
+        cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+        pause_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<Vec<TabDedupeGroup>, String> {
+        self.service.run_tab_dedupe_scan_with_progress(
+            queue_id,
+            also_sha256,
+            include_perceptual,
+            min_similarity_pct,
+            progress,
+            cancel_flag,
+            pause_flag,
+        )
+    }
+
+    pub fn preview_tab_trash(
+        &self,
+        queue_id: Option<&str>,
+        item_ids: &[String],
+        removal_reason: RemovalReason,
+    ) -> Result<TrashPreviewPlan, String> {
+        self.service
+            .preview_tab_trash(queue_id, item_ids, removal_reason)
+    }
+
+    pub fn execute_tab_trash_plan(&self, plan_id: &str) -> Result<TrashBatchResult, String> {
+        self.service.execute_tab_trash_plan(plan_id)
+    }
+
+    pub fn tab_get_organize_overview(&self, queue_id: &str) -> Result<TabOrganizeOverview, String> {
+        self.service.tab_get_organize_overview(queue_id)
+    }
+
+    pub fn tab_extract_watermarks(&self, queue_id: &str) -> Result<usize, String> {
+        self.service.tab_extract_watermarks(queue_id)
+    }
+
+    pub fn tab_extract_watermarks_with_progress(
+        &self,
+        queue_id: &str,
+        progress: Option<Arc<Mutex<OrganizeOpProgress>>>,
+        cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+        pause_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<(usize, usize), String> {
+        self.service.tab_extract_watermarks_with_progress(
+            queue_id,
+            progress,
+            cancel_flag,
+            pause_flag,
+        )
+    }
+
+    pub fn get_visual_tag_custom_vocab(&self) -> Vec<String> {
+        self.service.get_visual_tag_custom_vocab()
+    }
+
+    pub fn set_visual_tag_custom_vocab(&self, tags: &[String]) -> Result<Vec<String>, String> {
+        self.service.set_visual_tag_custom_vocab(tags)
+    }
+
+    pub fn accept_candidate_tag(&self, asset_id: &str, tag_name: &str) -> Result<(), String> {
+        self.service.accept_candidate_tag(asset_id, tag_name)
+    }
+
+    pub fn dismiss_candidate_tag(&self, asset_id: &str, tag_name: &str) -> Result<(), String> {
+        self.service.dismiss_candidate_tag(asset_id, tag_name)
+    }
+
+    pub fn tab_suggest_tags(
+        &self,
+        queue_id: &str,
+        auto_index_visual: bool,
+    ) -> Result<Vec<TagSuggestionRecord>, String> {
+        self.service.tab_suggest_tags(queue_id, auto_index_visual)
+    }
+
+    pub fn tab_suggest_tags_with_progress(
+        &self,
+        queue_id: &str,
+        auto_index_visual: bool,
+        progress: Option<Arc<Mutex<OrganizeOpProgress>>>,
+    ) -> Result<Vec<TagSuggestionRecord>, String> {
+        self.service
+            .tab_suggest_tags_with_progress(queue_id, auto_index_visual, progress)
+    }
+
+    pub fn tab_tag_resources(
+        &self,
+        job_ids: &[String],
+        tag_names: &[String],
+    ) -> Result<usize, String> {
+        self.service.tab_tag_resources(job_ids, tag_names)
+    }
+
+    pub fn tab_tag_resources_with_source(
+        &self,
+        job_ids: &[String],
+        tag_names: &[String],
+        source: &str,
+    ) -> Result<usize, String> {
+        self.service
+            .tab_tag_resources_with_source(job_ids, tag_names, source)
+    }
+
+    pub fn tab_untag_resource(&self, job_id: &str, tag_name: &str) -> Result<(), String> {
+        self.service.tab_untag_resource(job_id, tag_name)
+    }
+
+    pub fn tab_run_face_grouping(&self, queue_id: &str) -> Result<usize, String> {
+        self.service.tab_run_face_grouping(queue_id)
+    }
+
+    pub fn tab_run_face_grouping_with_progress(
+        &self,
+        queue_id: &str,
+        progress: Option<Arc<Mutex<OrganizeOpProgress>>>,
+    ) -> Result<usize, String> {
+        self.service
+            .tab_run_face_grouping_with_progress(queue_id, progress)
+    }
+
+    pub fn tab_label_face_and_tag(
+        &self,
+        queue_id: &str,
+        group_id: &str,
+        label: &str,
+    ) -> Result<usize, String> {
+        self.service
+            .tab_label_face_and_tag(queue_id, group_id, label)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn tab_move_by_tag(
+        &self,
+        queue_id: &str,
+        tag_name: &str,
+        dest_dir: &str,
+        copy_only: bool,
+        dry_run: bool,
+        preserve_subfolders: bool,
+        collision_policy: &str,
+        plan_id: Option<&str>,
+    ) -> Result<MoveByTagResult, String> {
+        self.service.tab_move_by_tag(
+            queue_id,
+            tag_name,
+            dest_dir,
+            copy_only,
+            dry_run,
+            preserve_subfolders,
+            collision_policy,
+            plan_id,
+        )
+    }
+
+    pub fn catalog_add_root(&self, path: &str, label: Option<&str>) -> Result<LibraryRoot, String> {
+        self.service.catalog_add_root(path, label)
+    }
+
+    pub fn catalog_add_root_with_options(
+        &self,
+        path: &str,
+        label: Option<&str>,
+        recursive: bool,
+        exclusions: Vec<String>,
+        follow_symlinks: bool,
+        target_level: i32,
+    ) -> Result<LibraryRoot, String> {
+        self.service.catalog_add_root_with_options(
+            path,
+            label,
+            recursive,
+            exclusions,
+            follow_symlinks,
+            target_level,
+        )
+    }
+
+    pub fn catalog_list_roots(&self) -> Result<Vec<LibraryRoot>, String> {
+        self.service.catalog_list_roots()
+    }
+
+    pub fn catalog_remove_root(&self, root_id: &str, remove_entries: bool) -> Result<(), String> {
+        self.service.catalog_remove_root(root_id, remove_entries)
+    }
+
+    pub fn catalog_scan_root(&self, root_id: &str) -> Result<TaskRecord, String> {
+        self.service.catalog_scan_root(root_id)
+    }
+
+    pub fn catalog_refresh_volumes(&self) -> Result<Vec<VolumeRecord>, String> {
+        self.service.catalog_refresh_volumes()
+    }
+
+    pub fn catalog_query(&self, filter: &CatalogFilter) -> Result<CatalogPage, String> {
+        self.service.catalog_query(filter)
+    }
+
+    pub fn catalog_get_asset_detail(&self, file_key: &str) -> Result<AssetDetail, String> {
+        self.service.catalog_get_asset_detail(file_key)
+    }
+
+    pub fn catalog_get_stats(&self) -> Result<CatalogStats, String> {
+        self.service.catalog_get_stats()
+    }
+
+    pub fn catalog_update_asset_metadata(
+        &self,
+        asset_id: &str,
+        title: Option<&str>,
+        description: Option<&str>,
+        creator: Option<&str>,
+        recorded_at: Option<&str>,
+    ) -> Result<(), String> {
+        self.service
+            .catalog_update_asset_metadata(asset_id, title, description, creator, recorded_at)
+    }
+
+    pub fn list_tags(&self) -> Result<Vec<TagRecord>, String> {
+        self.service.list_tags()
+    }
+
+    pub fn add_tag_alias(&self, tag_id: &str, alias: &str) -> Result<(), String> {
+        self.service.add_tag_alias(tag_id, alias)
+    }
+
+    pub fn merge_tags(&self, source_tag_id: &str, target_tag_id: &str) -> Result<usize, String> {
+        self.service.merge_tags(source_tag_id, target_tag_id)
+    }
+
+    pub fn assign_tags_bulk(&self, asset_ids: &[String], tags: &[String]) -> Result<usize, String> {
+        self.service.assign_tags_bulk(asset_ids, tags)
+    }
+
+    pub fn collections_list(&self) -> Result<Vec<CollectionRecord>, String> {
+        self.service.collections_list()
+    }
+
+    pub fn collections_save(
+        &self,
+        id: Option<&str>,
+        name: &str,
+        description: Option<&str>,
+        filter: &CatalogFilter,
+    ) -> Result<CollectionRecord, String> {
+        self.service
+            .collections_save(id, name, description, filter)
+    }
+
+    pub fn collections_delete(&self, id: &str) -> Result<(), String> {
+        self.service.collections_delete(id)
+    }
+
+    pub fn collections_evaluate(&self, id: &str) -> Result<CatalogPage, String> {
+        self.service.collections_evaluate(id)
+    }
+
+    pub fn organize_preview_rename(
+        &self,
+        file_keys: &[String],
+        opts: &RenameOptions,
+    ) -> Result<FileOpPreviewResult, String> {
+        self.service.organize_preview_rename(file_keys, opts)
+    }
+
+    pub fn organize_preview_move_copy(
+        &self,
+        file_keys: &[String],
+        dest_root: &str,
+        folder_template: Option<&str>,
+        is_copy: bool,
+    ) -> Result<FileOpPreviewResult, String> {
+        self.service
+            .organize_preview_move_copy(file_keys, dest_root, folder_template, is_copy)
+    }
+
+    pub fn organize_execute_batch(
+        &self,
+        plan_id: &str,
+        summary: &str,
+    ) -> Result<BatchOpExecResult, String> {
+        self.service.organize_execute_batch(plan_id, summary)
+    }
+
+    pub fn organize_list_history(&self) -> Result<Vec<OperationHistoryRecord>, String> {
+        self.service.organize_list_history()
+    }
+
+    pub fn organize_undo(&self, operation_id: &str) -> Result<BatchOpExecResult, String> {
+        self.service.organize_undo(operation_id)
+    }
+
+    pub fn get_similario_settings(&self) -> media_shack_core::duplicates::SimilarioSettings {
+        self.service.get_similario_settings()
+    }
+
+    pub fn set_similario_settings(
+        &self,
+        settings: &media_shack_core::duplicates::SimilarioSettings,
+    ) -> Result<media_shack_core::duplicates::SimilarioSettings, String> {
+        self.service.set_similario_settings(settings)
+    }
+
+    pub fn duplicates_run_scan(
+        &self,
+        also_sha256: bool,
+        include_perceptual: bool,
+    ) -> Result<DuplicateScanSummary, String> {
+        self.service
+            .duplicates_run_scan(also_sha256, include_perceptual)
+    }
+
+    pub fn duplicates_run_scan_with_progress(
+        &self,
+        also_sha256: bool,
+        include_perceptual: bool,
+        progress: Option<Arc<Mutex<OrganizeOpProgress>>>,
+        cancel_override: Option<Arc<std::sync::atomic::AtomicBool>>,
+        pause_override: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<DuplicateScanSummary, String> {
+        self.service.duplicates_run_scan_with_progress(
+            also_sha256,
+            include_perceptual,
+            progress,
+            cancel_override,
+            pause_override,
+        )
+    }
+
+    pub fn duplicates_list_groups(
+        &self,
+        match_kind: Option<&str>,
+    ) -> Result<Vec<DuplicateGroup>, String> {
+        self.service.duplicates_list_groups(match_kind)
+    }
+
+    pub fn duplicates_dismiss_edge(&self, edge_id: &str) -> Result<(), String> {
+        self.service.duplicates_dismiss_edge(edge_id)
+    }
+
+    pub fn duplicates_merge_tags(
+        &self,
+        from_asset_ids: &[String],
+        into_asset_id: &str,
+    ) -> Result<usize, String> {
+        self.service
+            .duplicates_merge_tags(from_asset_ids, into_asset_id)
+    }
+
+    pub fn metadata_sync_os_tags(
+        &self,
+        file_keys: &[String],
+        mode: &str,
+    ) -> Result<Vec<MetadataSyncReport>, String> {
+        self.service.metadata_sync_os_tags(file_keys, mode)
+    }
+
+    pub fn metadata_export_sidecars(&self, file_keys: &[String]) -> Result<usize, String> {
+        self.service.metadata_export_sidecars(file_keys)
+    }
 
     pub fn metadata_import_sidecar(
         &self,
@@ -708,11 +1559,235 @@ impl Backend {
         )
     }
 
+    pub fn transcode_enqueue_from_catalog(
+        &self,
+        queue_id: &str,
+        file_keys: &[String],
+    ) -> Result<usize, String> {
+        self.service
+            .transcode_enqueue_from_catalog(queue_id, file_keys)
+    }
+
+    pub fn ocr_list_detections(
+        &self,
+        review_status: Option<&str>,
+    ) -> Result<Vec<OcrDetectionRecord>, String> {
+        self.service.ocr_list_detections(review_status)
+    }
+
+    pub fn ocr_review_batch(
+        &self,
+        detection_ids: &[String],
+        approve: bool,
+        tag_prefix: Option<&str>,
+    ) -> Result<usize, String> {
+        self.service
+            .ocr_review_batch(detection_ids, approve, tag_prefix)
+    }
+
+    pub fn ocr_list_creator_aliases(&self) -> Result<HashMap<String, String>, String> {
+        self.service.ocr_list_creator_aliases()
+    }
+
+    pub fn ocr_save_creator_alias(&self, alias: &str, canonical: &str) -> Result<(), String> {
+        self.service.ocr_save_creator_alias(alias, canonical)
+    }
+
+    pub fn vision_get_engine_status(&self) -> Result<VisionEngineStatus, String> {
+        self.service.vision_get_engine_status()
+    }
+
+    pub fn vision_set_engine_mode(&self, mode: &str) -> Result<VisionEngineStatus, String> {
+        self.service.vision_set_engine_mode(mode)
+    }
+
+    pub fn vision_download_model(&self) -> Result<VisionEngineStatus, String> {
+        self.service.vision_download_model()
+    }
+
+    pub fn semantic_index_files(&self, file_keys: &[String]) -> Result<usize, String> {
+        self.service.semantic_index_files(file_keys)
+    }
+
+    pub fn semantic_search(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<SemanticSearchHit>, String> {
+        self.service.semantic_search(query, limit)
+    }
+
+    pub fn dismiss_tag_suggestion(&self, asset_id: &str, tag_name: &str) -> Result<(), String> {
+        self.service.dismiss_tag_suggestion(asset_id, tag_name)
+    }
+
+    pub fn faces_get_enabled(&self) -> Result<bool, String> {
+        self.service.faces_get_enabled()
+    }
+
+    pub fn faces_set_enabled(&self, enabled: bool) -> Result<(), String> {
+        self.service.faces_set_enabled(enabled)
+    }
+
+    pub fn faces_get_engine_status(&self) -> Result<FaceEngineStatus, String> {
+        self.service.faces_get_engine_status()
+    }
+
+    pub fn faces_set_engine_mode(&self, mode: &str) -> Result<FaceEngineStatus, String> {
+        self.service.faces_set_engine_mode(mode)
+    }
+
+    pub fn faces_download_models(&self) -> Result<FaceEngineStatus, String> {
+        self.service.faces_download_models()
+    }
+
+    pub fn faces_list_groups(&self) -> Result<Vec<FaceGroupRecord>, String> {
+        self.service.faces_list_groups()
+    }
+
+    pub fn faces_list_observations(
+        &self,
+        group_id: &str,
+    ) -> Result<Vec<FaceObservationRecord>, String> {
+        self.service.faces_list_observations(group_id)
+    }
+
+    pub fn faces_merge_groups(&self, source_id: &str, target_id: &str) -> Result<(), String> {
+        self.service.faces_merge_groups(source_id, target_id)
+    }
+
+    pub fn faces_split_observation(&self, observation_id: &str) -> Result<String, String> {
+        self.service.faces_split_observation(observation_id)
+    }
+
+    pub fn faces_exclude_observation(&self, observation_id: &str) -> Result<(), String> {
+        self.service.faces_exclude_observation(observation_id)
+    }
+
+    pub fn faces_purge_all_biometrics(&self) -> Result<usize, String> {
+        self.service.faces_purge_all_biometrics()
+    }
+
+    pub fn analyze_black_frozen(&self, file_key: &str) -> Result<BlackFrozenReport, String> {
+        self.service.analyze_black_frozen(file_key)
+    }
+
+    pub fn llm_get_config(&self) -> Result<LlmConfig, String> {
+        self.service.llm_get_config()
+    }
+
+    pub fn llm_save_config(&self, cfg: &LlmConfig) -> Result<(), String> {
+        self.service.llm_save_config(cfg)
+    }
+
+    pub fn llm_propose_organization(
+        &self,
+        instruction: &str,
+        file_keys: &[String],
+    ) -> Result<LlmOrganizationProposal, String> {
+        self.service
+            .llm_propose_organization(instruction, file_keys)
+    }
+
+    pub fn tasks_list(&self) -> Result<Vec<TaskRecord>, String> {
+        self.service.tasks_list()
+    }
+
+    pub fn tasks_pause(&self, task_id: &str) -> Result<(), String> {
+        self.service.tasks_pause(task_id)
+    }
+
+    pub fn tasks_resume(&self, task_id: &str) -> Result<(), String> {
+        self.service.tasks_resume(task_id)
+    }
+
+    pub fn tasks_cancel(&self, task_id: &str) -> Result<(), String> {
+        self.service.tasks_cancel(task_id)
+    }
+
+    pub fn tasks_cancel_all(&self) -> Result<usize, String> {
+        self.service.tasks_cancel_all()
+    }
+
+    pub fn tasks_set_priority(&self, task_id: &str, priority: i32) -> Result<(), String> {
+        self.service.tasks_set_priority(task_id, priority)
+    }
+
+    pub fn tasks_get_budgets(&self) -> Result<ResourceBudgets, String> {
+        self.service.tasks_get_budgets()
+    }
+
+    pub fn tasks_save_budgets(&self, budgets: ResourceBudgets) -> Result<ResourceBudgets, String> {
+        self.service.tasks_save_budgets(budgets)
+    }
+
+    pub fn tasks_get_policy(&self) -> Result<media_shack_core::tasks::BackgroundTaskPolicy, String> {
+        self.service.tasks_get_policy()
+    }
+
+    pub fn tasks_save_policy(
+        &self,
+        policy: media_shack_core::tasks::BackgroundTaskPolicy,
+    ) -> Result<media_shack_core::tasks::BackgroundTaskPolicy, String> {
+        self.service.tasks_save_policy(policy)
+    }
+
+    pub fn tasks_pause_all(&self) -> Result<usize, String> {
+        self.service.tasks_pause_all()
+    }
+
+    pub fn tasks_resume_all(&self) -> Result<usize, String> {
+        self.service.tasks_resume_all()
+    }
+
+    pub fn tasks_stop_category(&self, category: &str) -> Result<usize, String> {
+        self.service.tasks_stop_category(category)
+    }
+
+    pub fn cache_get_stats(&self) -> Result<CacheStats, String> {
+        self.service.cache_get_stats()
+    }
+
+    pub fn cache_evict(&self, max_bytes: u64) -> Result<u64, String> {
+        self.service.cache_evict(max_bytes)
+    }
+
+    pub fn cache_clear(&self) -> Result<u64, String> {
+        self.service.cache_clear()
+    }
+
     pub fn check_for_updates(&self) -> Result<UpdateCheckResult, String> {
         self.service.check_for_updates(
             env!("CARGO_PKG_VERSION"),
             crate::updater::UpdateTargetProduct::Gpui,
         )
+    }
+
+    pub fn download_and_install_update(
+        &self,
+        download_url: &str,
+        asset_name: &str,
+        force_quit_active: bool,
+        progress_slot: Arc<Mutex<Option<UpdateDownloadProgress>>>,
+    ) -> Result<UpdateDownloadResult, String> {
+        self.service.download_and_install_update(
+            download_url,
+            asset_name,
+            force_quit_active,
+            progress_slot,
+        )
+    }
+
+    pub fn get_resource_catalog(&self) -> media_shack_core::resources::ResourceCatalogStatus {
+        self.service.get_resource_catalog()
+    }
+
+    pub fn download_resource(
+        &self,
+        resource_id: &str,
+        force: bool,
+    ) -> Result<media_shack_core::resources::ResourceDownloadOutcome, String> {
+        self.service.download_resource(resource_id, force)
     }
 }
 
@@ -724,8 +1799,6 @@ mod tests {
     use media_shack_core::platform::capture_file_identity;
     use media_shack_core::queue_ops::{enqueue_jobs_in_db, revert_jobs_to_original_in_scheduler};
     use media_shack_core::scheduler::Scheduler;
-    use std::collections::HashMap;
-    use std::sync::Mutex;
     use uuid::Uuid;
 
     struct TestTempDir(PathBuf);
