@@ -775,6 +775,7 @@ impl MediaShackApp {
         let sel_vis_chk = Arc::clone(sel_vis_arc);
         let wait_ids_up = Arc::clone(waiting_ids_arc);
         let wait_ids_dn = Arc::clone(waiting_ids_arc);
+        let jid_rctx = job.id.clone();
 
         div()
             .flex()
@@ -805,6 +806,13 @@ impl MediaShackApp {
                     })
                     .hover(|s| s.bg(Palette::surface_elevated()))
                     .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.open_queue_job_context_menu(ev.position, jid_rctx.clone(), cx);
+                        }),
+                    )
                     .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                         this.queue_ui.open_menu_job_id = None;
                         this.queue_ui.priority_menu_open = false;

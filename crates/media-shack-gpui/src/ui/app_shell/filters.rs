@@ -765,6 +765,9 @@ impl MediaShackApp {
                         self.transcode.custom_flags_menu_open = false;
                         changed = true;
                     }
+                    if self.context_menu.take().is_some() {
+                        changed = true;
+                    }
                     if self.queue_ui.open_menu_job_id.take().is_some() {
                         changed = true;
                     }

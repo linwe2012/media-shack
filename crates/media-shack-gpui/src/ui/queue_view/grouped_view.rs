@@ -543,6 +543,7 @@ impl MediaShackApp {
             let can_move_down = wait_pos.is_some_and(|(pos, total)| pos + 1 < total);
 
             let jid_chk = job.id.clone();
+            let jid_lctx = job.id.clone();
             let jid_up = job.id.clone();
             let jid_dn = job.id.clone();
             let sel_vis_chk = Arc::clone(sel_vis_arc);
@@ -552,12 +553,20 @@ impl MediaShackApp {
             // Col 1 slot: checkbox + optional rank
             left_slots.push(
                 div()
+                    .id(SharedString::from(format!("qp-gleft-{group_idx}-{v_idx}")))
                     .flex()
                     .items_center()
                     .h(px(VARIANT_ROW_H))
                     .gap(px(6.0))
                     .bg(slot_bg)
                     .when(!is_last, |d| d.border_b_1().border_color(Palette::border()))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.open_queue_job_context_menu(ev.position, jid_lctx.clone(), cx);
+                        }),
+                    )
                     .child(
                         div()
                             .w(px(26.0))
@@ -1086,6 +1095,7 @@ impl MediaShackApp {
             }
 
             let jid_sel_right = job.id.clone();
+            let jid_rctx = job.id.clone();
             let jid_log_toggle = job.id.clone();
             let jid_delta = job.id.clone();
             let jid_stop = job.id.clone();
@@ -1111,6 +1121,13 @@ impl MediaShackApp {
                     .hover(|s| s.bg(Palette::surface_elevated()))
                     .cursor_pointer()
                     .when(!is_last, |d| d.border_b_1().border_color(Palette::border()))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.open_queue_job_context_menu(ev.position, jid_rctx.clone(), cx);
+                        }),
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.queue_ui.open_menu_job_id = None;
                         this.selected_job_id = Some(jid_sel_right.clone());

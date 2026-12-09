@@ -701,6 +701,7 @@ impl MediaShackApp {
 
                                 let id_chk = id.clone();
                                 let id_row = id.clone();
+                                let id_rctx = id.clone();
                                 let id_prot = id.clone();
                                 let id_bal = id.clone();
                                 let id_cmp = id.clone();
@@ -726,6 +727,18 @@ impl MediaShackApp {
                                     .when(!is_checked && !is_active_row, |el| {
                                         el.hover(|s| s.bg(Palette::hover_bg()))
                                     })
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            this.open_tab_job_context_menu(
+                                                ev.position,
+                                                id_rctx.clone(),
+                                                Some(job_ix),
+                                                cx,
+                                            );
+                                        }),
+                                    )
                                     .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                                         if ev.modifiers().shift {
                                             this.toggle_filtered_job_selection(&id_row, true);
@@ -2681,6 +2694,7 @@ impl MediaShackApp {
                                             .cloned();
                                         let decision = decisions.get(&id).map(String::as_str).unwrap_or("unreviewed");
                                         let id_card = id.clone();
+                                        let id_gctx = id.clone();
                                         let id_chk = id.clone();
                                         let id_p = id.clone();
                                         let id_b = id.clone();
@@ -2705,6 +2719,18 @@ impl MediaShackApp {
                                                 } else {
                                                     Palette::border()
                                                 })
+                                                .on_mouse_down(
+                                                    MouseButton::Right,
+                                                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.open_tab_job_context_menu(
+                                                            ev.position,
+                                                            id_gctx.clone(),
+                                                            Some(job_ix),
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )
                                                 .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                                                     if ev.modifiers().shift {
                                                         this.toggle_filtered_job_selection(&id_card, true);
