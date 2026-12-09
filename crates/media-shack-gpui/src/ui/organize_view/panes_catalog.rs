@@ -335,7 +335,7 @@ impl MediaShackApp {
                                     .gap(px(8.0))
                                     .when_some(crop_ok, |d, cp| {
                                         d.child(
-                                            img(cp)
+                                            img(self.backend.image_source_for_path(cp))
                                                 .w(px(36.0))
                                                 .h(px(36.0))
                                                 .rounded(px(6.0))
@@ -547,7 +547,7 @@ impl MediaShackApp {
                                                     .min_w_0()
                                                     .when_some(ocrop, |d2, cp| {
                                                         d2.child(
-                                                            img(cp)
+                                                            img(self.backend.image_source_for_path(cp))
                                                                 .w(px(28.0))
                                                                 .h(px(28.0))
                                                                 .rounded(px(4.0))
@@ -1871,7 +1871,7 @@ impl MediaShackApp {
                             .gap(px(8.0))
                             .when_some(crop_ok, |d, cp| {
                                 d.child(
-                                    img(cp)
+                                    img(self.backend.image_source_for_path(cp))
                                         .w(px(32.0))
                                         .h(px(32.0))
                                         .rounded(px(6.0))

@@ -873,7 +873,7 @@ impl MediaShackApp {
                                 .child(rep.honest_summary.clone()),
                         )
                         .when_some(sheet_path, |d2, sp| {
-                            d2.child(img(sp).w_full().h(px(140.0)).object_fit(ObjectFit::Contain))
+                            d2.child(img(self.backend.image_source_for_path(sp)).w_full().h(px(140.0)).object_fit(ObjectFit::Contain))
                         })
                         .child(
                             div()

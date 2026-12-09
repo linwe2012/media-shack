@@ -15,6 +15,7 @@ pub struct CachePreferences {
     pub storyboards: bool,
     pub analysis_frames: bool,
     pub file_hashes: bool,
+    pub encrypt_image_caches: bool,
 }
 
 impl Default for CachePreferences {
@@ -25,6 +26,7 @@ impl Default for CachePreferences {
             storyboards: true,
             analysis_frames: true,
             file_hashes: true,
+            encrypt_image_caches: false,
         }
     }
 }
@@ -605,6 +607,7 @@ pub fn clear_cache_category(db: &Database, category_id: &str) -> Result<CacheCle
     let (freed_bytes, removed_items) = match category_id {
         "posters" => {
             clear_namespace_index(db, "posters");
+            clear_namespace_index(db, "posters_enc");
             let (b1, f1) = clear_dir_contents(&posters_dir(db));
             let (b2, f2) = clear_dir_contents(&legacy_gpui_preview_cache_dir());
             (b1.saturating_add(b2), f1 + f2)
@@ -615,10 +618,12 @@ pub fn clear_cache_category(db: &Database, category_id: &str) -> Result<CacheCle
         }
         "storyboards" => {
             clear_namespace_index(db, "storyboards");
+            clear_namespace_index(db, "storyboards_enc");
             clear_storyboard_and_samples(db)
         }
         "analysis_frames" => {
             clear_namespace_index(db, "analysis_frames");
+            clear_namespace_index(db, "analysis_frames_enc");
             let (_, files) = walk_dir_stats(&analysis_cache_dir(db));
             let freed = clear_analysis_cache(db)?;
             (freed, files)
@@ -689,6 +694,7 @@ mod tests {
                 && def.storyboards
                 && def.analysis_frames
                 && def.file_hashes
+                && !def.encrypt_image_caches
         );
 
         let updated = CachePreferences {
@@ -697,6 +703,7 @@ mod tests {
             storyboards: false,
             analysis_frames: true,
             file_hashes: false,
+            encrypt_image_caches: true,
         };
         save_cache_preferences(&db, &updated).unwrap();
         assert_eq!(get_cache_preferences(&db), updated);

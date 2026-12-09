@@ -99,6 +99,7 @@ export interface SettingsCachePreferences {
   storyboards: boolean;
   analysis_frames: boolean;
   file_hashes: boolean;
+  encrypt_image_caches: boolean;
 }
 
 export interface SettingsCacheCategory {

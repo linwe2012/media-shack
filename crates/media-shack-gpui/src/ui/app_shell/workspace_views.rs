@@ -893,7 +893,7 @@ impl MediaShackApp {
                                                         .justify_center()
                                                         .when_some(poster_path.clone(), |box_el, p| {
                                                             box_el.child(
-                                                                img(p)
+                                                                img(this.backend.image_source_for_path(p))
                                                                     .w_full()
                                                                     .h_full()
                                                                     .object_fit(ObjectFit::Cover),
@@ -3184,7 +3184,7 @@ impl MediaShackApp {
                                                         .justify_center()
                                                         .when_some(poster_path.clone(), |el, p| {
                                                             el.child(
-                                                                img(p)
+                                                                img(this.backend.image_source_for_path(p))
                                                                     .w_full()
                                                                     .h_full()
                                                                     .object_fit(ObjectFit::Cover),

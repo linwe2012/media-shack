@@ -428,26 +428,51 @@ pub fn extract_sampled_frames(
     }
 
     if !frames.is_empty() {
+        let cache_prefs = crate::cache::get_cache_preferences(db);
+        let encrypt_caches = cache_prefs.encrypt_image_caches;
         let best_frame = select_best_sampled_frame(&frames, |p| {
-            crate::preview::score_image_file(p)
-                .map(|s| s.composite)
+            crate::cache_crypto::load_cached_image(&db.app_data_dir, p)
+                .ok()
+                .map(|img| crate::preview::score_thumbnail_image(&img).composite)
                 .unwrap_or(-1.0)
         });
 
         if let Some(best) = best_frame {
-            let thumb_path = cache_subdir.join("thumb.jpg");
-            if let Ok(img) = image::open(&best.path) {
-                let _ = img.thumbnail(320, 180).save(&thumb_path);
+            let thumb_path = if encrypt_caches {
+                cache_subdir.join(format!("thumb.{}", crate::cache_crypto::ENCRYPTED_EXT))
+            } else {
+                cache_subdir.join("thumb.jpg")
+            };
+            if let Ok(img) = crate::cache_crypto::load_cached_image(&db.app_data_dir, Path::new(&best.path)) {
+                let thumb_img = img.thumbnail(320, 180);
+                if encrypt_caches {
+                    let mut buf = Vec::new();
+                    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 85);
+                    if enc.encode_image(&thumb_img.to_rgb8()).is_ok() {
+                        let _ = crate::cache_crypto::write_cache_file_atomic(
+                            &db.app_data_dir,
+                            &thumb_path,
+                            &buf,
+                            true,
+                        );
+                    }
+                } else {
+                    let _ = thumb_img.save(&thumb_path);
+                }
                 // Also populate the shared poster cache through the single atomic publisher
-                if media_type == "video" && crate::cache::get_cache_preferences(db).posters {
+                if media_type == "video" && cache_prefs.posters {
                     let preview_dir = db.app_data_dir.join("previews");
-                    if let Ok(info) =
-                        crate::preview::publish_poster_image(&preview_dir, &src, &img, false)
-                    {
+                    if let Ok(info) = crate::preview::publish_poster_image_with_crypto(
+                        &preview_dir,
+                        &src,
+                        &img,
+                        false,
+                        encrypt_caches,
+                    ) {
                         crate::cache::register_cache_entry(
                             db,
                             &info.cache_key,
-                            "posters",
+                            crate::preview::poster_namespace(encrypt_caches),
                             &info.abs_path,
                             Some("file"),
                             Some(file_key),
@@ -477,7 +502,7 @@ pub fn extract_sampled_frames(
             let mut high_diff = false;
             let mut prev: Option<Vec<u8>> = None;
             for f in &frames {
-                if let Ok(im) = image::open(&f.path) {
+                if let Ok(im) = crate::cache_crypto::load_cached_image(&db.app_data_dir, Path::new(&f.path)) {
                     let g = im
                         .resize_exact(16, 16, image::imageops::FilterType::Triangle)
                         .to_luma8()
@@ -616,7 +641,7 @@ pub fn detect_black_and_frozen_frames(
     let mut prev_luma: Option<(f64, Vec<u8>)> = None;
 
     for f in &frames {
-        let Ok(img) = image::open(&f.path) else {
+        let Ok(img) = crate::cache_crypto::load_cached_image(&db.app_data_dir, Path::new(&f.path)) else {
             continue;
         };
         let small = img

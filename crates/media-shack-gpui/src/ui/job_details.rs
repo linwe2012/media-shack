@@ -1167,7 +1167,7 @@ impl MediaShackApp {
                                 }))
                                 .when_some(path_opt.as_ref(), |d, p| {
                                     d.child(
-                                        img(p.clone())
+                                        img(self.backend.image_source_for_path(p.clone()))
                                             .w_full()
                                             .h_full()
                                             .object_fit(ObjectFit::Cover),

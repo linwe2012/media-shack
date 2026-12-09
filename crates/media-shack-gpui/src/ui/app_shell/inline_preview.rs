@@ -755,7 +755,7 @@ impl MediaShackApp {
                     .when(render_img.is_none(), |el| {
                         el.when_some(frame_path.clone(), |el2, p| {
                             el2.child(
-                                img(p)
+                                img(self.backend.image_source_for_path(p))
                                     .w_full()
                                     .h_full()
                                     .object_fit(ObjectFit::Contain)
@@ -1473,7 +1473,7 @@ impl MediaShackApp {
                         })
                         .when(render_img.is_none(), |el| {
                             el.when_some(frame_path.clone(), |el2, p| {
-                                el2.child(img(p).w_full().h_full().object_fit(ObjectFit::Contain))
+                                el2.child(img(self.backend.image_source_for_path(p)).w_full().h_full().object_fit(ObjectFit::Contain))
                             })
                         })
                         .when(has_visual && !playing && !is_mock, |el| {

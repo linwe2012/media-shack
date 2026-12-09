@@ -2001,7 +2001,9 @@ impl AppService {
             .filter(|p| p.is_file())
             .unwrap_or_else(|| PathBuf::from("ffmpeg"));
 
-        let cache_posters = crate::cache::get_cache_preferences(&self.scheduler.db).posters;
+        let cache_prefs = crate::cache::get_cache_preferences(&self.scheduler.db);
+        let cache_posters = cache_prefs.posters;
+        let encrypt = cache_prefs.encrypt_image_caches;
         let cache_dir = crate::cache::posters_dir(&self.scheduler.db);
         let _ = std::fs::create_dir_all(&cache_dir);
         let source_meta =
@@ -2023,10 +2025,16 @@ impl AppService {
             &mtime_str,
             &ds_str,
         ]);
-        let out_path = if cache_posters {
-            cache_dir.join(format!("gpui_{cache_key}.jpg"))
+        let ext = if encrypt {
+            crate::cache_crypto::ENCRYPTED_EXT
         } else {
-            cache_dir.join("_live_frame.jpg")
+            "jpg"
+        };
+        let ns = crate::preview::poster_namespace(encrypt);
+        let out_path = if cache_posters {
+            cache_dir.join(format!("gpui_{cache_key}.{ext}"))
+        } else {
+            cache_dir.join(format!("_live_frame.{ext}"))
         };
         if cache_posters
             && out_path.is_file()
@@ -2038,7 +2046,7 @@ impl AppService {
             crate::cache::register_cache_entry(
                 &self.scheduler.db,
                 &cache_key,
-                "posters",
+                ns,
                 &out_path,
                 Some("source"),
                 Some(source_path),
@@ -2047,6 +2055,58 @@ impl AppService {
             return Ok(out_path);
         }
         let mut cmd = std::process::Command::new(&ffmpeg_bin);
+        if encrypt {
+            cmd.args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-ss",
+                &format!("{:.2}", timestamp_secs.max(0.0)),
+                "-i",
+                source_path,
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale=640:-2,format=yuvj420p",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "mjpeg",
+                "-q:v",
+                "5",
+                "pipe:1",
+            ]);
+            crate::analysis::apply_no_window(&mut cmd);
+            let out = cmd
+                .output()
+                .map_err(|e| format!("Failed to run ffmpeg: {e}"))?;
+            if !out.status.success() || out.stdout.len() < 256 {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(if stderr.is_empty() {
+                    "Unable to decode video frame.".to_string()
+                } else {
+                    stderr
+                });
+            }
+            let bytes = crate::cache_crypto::write_cache_file_atomic(
+                &self.scheduler.db.app_data_dir,
+                &out_path,
+                &out.stdout,
+                true,
+            )?;
+            if cache_posters {
+                crate::cache::register_cache_entry(
+                    &self.scheduler.db,
+                    &cache_key,
+                    ns,
+                    &out_path,
+                    Some("source"),
+                    Some(source_path),
+                    bytes,
+                );
+            }
+            return Ok(out_path);
+        }
         cmd.args([
             "-y",
             "-hide_banner",
@@ -2081,7 +2141,7 @@ impl AppService {
             crate::cache::register_cache_entry(
                 &self.scheduler.db,
                 &cache_key,
-                "posters",
+                ns,
                 &out_path,
                 Some("source"),
                 Some(source_path),
@@ -2137,20 +2197,23 @@ impl AppService {
             })
             .filter(|p| p.is_file())
             .unwrap_or_else(|| PathBuf::from("ffmpeg"));
-        let cache_posters = crate::cache::get_cache_preferences(&self.scheduler.db).posters;
-        let info = crate::preview::ensure_smart_poster_cached(
+        let cache_prefs = crate::cache::get_cache_preferences(&self.scheduler.db);
+        let cache_posters = cache_prefs.posters;
+        let encrypt = cache_prefs.encrypt_image_caches;
+        let info = crate::preview::ensure_smart_poster_cached_with_crypto(
             &ffmpeg_bin,
             &self.scheduler.previews.preview_dir,
             src,
             duration_secs,
             cache_posters,
+            encrypt,
             &|| false,
         )?;
         if cache_posters {
             crate::cache::register_cache_entry(
                 &self.scheduler.db,
                 &info.cache_key,
-                "posters",
+                crate::preview::poster_namespace(encrypt),
                 &info.abs_path,
                 Some("source"),
                 Some(source_path),

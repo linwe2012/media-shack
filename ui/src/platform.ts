@@ -26,6 +26,7 @@ import {
 import { updatePeopleView, type FaceGroup, type FaceObservation } from './people-view.svelte';
 import { controlChecked, controlValue } from './dom-controls';
 import type { AppSnapshot } from './app-domain';
+import type { TrashPreviewPlan } from './file-commands';
 import {
   settingsView as settingsRune,
   updateSettingsView,
@@ -64,8 +65,6 @@ interface WindowMaterialInfo {
 interface IntegrityCheck { status: string; details: string | null; }
 interface MetadataSyncReport { target: string; status: string; message: string; }
 interface BlackFrozenReport { sampled_frames: number; black_ratio: number; frozen_intervals: Array<[number, number]>; }
-interface TrashPreviewItem { filename: string; parent_dir: string; size_bytes: number; eligible: boolean; reason: string | null; }
-interface TrashPreviewPlan { items: TrashPreviewItem[]; trash_supported: boolean; trash_support_error: string | null; eligible_count: number; total_bytes: number; blocked_count: number; plan_id: string; }
 interface TrashResult { outcomes: Array<{ moved: boolean; filename: string; error: string | null }>; moved_count: number; failed_count: number; }
 interface LlmProposal { summary: string; suggested_tags: Array<[string, string[]]>; rename_preview: FileOperationPreview | null; move_preview: FileOperationPreview | null; }
 interface OrganizationExecuteResult { errors: string[]; succeeded: number; failed: number; }
@@ -162,9 +161,17 @@ export function startPlatform() {
   onAppEvent('ms-face-label', ({ id, label }) => {
     void invoke('faces_label_group', { groupId: id, label }).then(refreshPeopleView);
   });
-  onAppEvent('ms-face-merge', ({ id }) => {
-    const target = prompt('Target group ID to merge into:', state.faceGroups.find((group) => group.id !== id)?.id || '');
-    if (target) void invoke('faces_merge_groups', { sourceGroupId: id, targetGroupId: target }).then(refreshPeopleView);
+  onAppEvent('ms-face-merge', async ({ id }) => {
+    const defaultTarget = state.faceGroups.find((group) => group.id !== id)?.id || '';
+    const target = await promptInAppModal('Merge Face Group', 'Target group ID to merge into:', defaultTarget, 'Merge');
+    if (target) {
+      void invoke('faces_merge_groups', { sourceGroupId: id, targetGroupId: target })
+        .then(() => {
+          showToast('Merged face groups.', 'success');
+          return refreshPeopleView();
+        })
+        .catch((err) => showToast(`Failed to merge face groups: ${String(err)}`, 'err'));
+    }
   });
   onAppEvent('ms-face-split', ({ id }) => {
     void invoke('faces_split_observation', { observationId: id }).then(refreshPeopleView);
@@ -776,7 +783,7 @@ export function startPlatform() {
         onPlay: (path) => { void invoke("open_output_player", { path }); },
         onVerify: async (fk) => {
           const res = await invoke<IntegrityCheck[]>("integrity_verify_files", { fileKeys: [fk], fullDecode: false });
-          alert(res[0] ? `${res[0].status}: ${res[0].details}` : "Checked");
+          showToast(res[0] ? `${res[0].status}: ${res[0].details}` : "Integrity check complete.", res[0]?.status === "ok" ? "success" : "info");
           refreshLibrary();
           loadInspector(fk);
         },
@@ -831,11 +838,11 @@ export function startPlatform() {
         },
         onSyncOs: async (fk, policy) => {
           const rep = await invoke<MetadataSyncReport>("metadata_sync_os_tags", { fileKey: fk, direction: "push", policy });
-          alert(`${rep.target}: ${rep.status} — ${rep.message}`);
+          showToast(`${rep.target}: ${rep.status} — ${rep.message}`, rep.status === "error" ? "err" : "info");
         },
         onPullOs: async (fk, policy) => {
           const rep = await invoke<MetadataSyncReport>("metadata_sync_os_tags", { fileKey: fk, direction: "pull", policy });
-          alert(`${rep.target}: ${rep.status} — ${rep.message}`);
+          showToast(`${rep.target}: ${rep.status} — ${rep.message}`, rep.status === "error" ? "err" : "info");
           refreshLibrary();
           loadInspector(fk);
         },
@@ -847,17 +854,17 @@ export function startPlatform() {
               title: entry.title,
               creator: entry.creator,
             });
-            alert(msg);
+            showToast(msg, "success");
             refreshLibrary();
-          } catch (err) { alert(err); }
+          } catch (err) { showToast(String(err), "err"); }
         },
         onExportSidecars: async (fk) => {
           const files = await invoke<string[]>("metadata_export_sidecars", { fileKey: fk, writeJson: true, writeXmp: true });
-          alert(`Exported:\n${files.join("\n")}`);
+          showToast(`Exported sidecars: ${files.join(", ")}`, "success");
         },
         onImportSidecar: async (fk, policy) => {
           const rep = await invoke<MetadataSyncReport>("metadata_import_sidecar", { fileKey: fk, policy });
-          alert(`${rep.status}: ${rep.message}`);
+          showToast(`${rep.status}: ${rep.message}`, rep.status === "error" ? "err" : "info");
           refreshLibrary();
           loadInspector(fk);
         },
@@ -890,8 +897,8 @@ export function startPlatform() {
         { label: `Assign Tags (${keys.length})…`, onSelect: () => { void promptBulkTag(); } },
         { label: "Verify Integrity (BLAKE3 + Probe)", onSelect: () => { void invoke<IntegrityCheck[]>("integrity_verify_files", { fileKeys: keys, fullDecode: false }).then(() => refreshLibrary()); } },
         { label: "Analyze OCR & Watermarks", onSelect: () => { void invoke("ocr_analyze_files", { fileKeys: keys }).then(() => refreshLibrary()); } },
-        { label: "Index Semantic Search", onSelect: () => { void invoke("semantic_index_files", { fileKeys: keys }).then((n) => alert(`Indexed ${n} frame vectors.`)); } },
-        { label: "Detect Black / Frozen Frames", onSelect: () => { void invoke<BlackFrozenReport>("analyze_black_frozen", { fileKey: item.file_key }).then((r) => alert(`Sampled ${r.sampled_frames} frames · Black ratio ${(r.black_ratio * 100).toFixed(0)}% · Frozen segments: ${r.frozen_intervals.length}`)); } },
+        { label: "Index Semantic Search", onSelect: () => { void invoke("semantic_index_files", { fileKeys: keys }).then((n) => showToast(`Indexed ${n} frame vectors.`, "success")); } },
+        { label: "Detect Black / Frozen Frames", onSelect: () => { void invoke<BlackFrozenReport>("analyze_black_frozen", { fileKey: item.file_key }).then((r) => showToast(`Sampled ${r.sampled_frames} frames · Black ratio ${(r.black_ratio * 100).toFixed(0)}% · Frozen segments: ${r.frozen_intervals.length}`, "info")); } },
         { label: "Send to Organize", onSelect: () => openOrganizeSubtab("batch") },
         { label: "Send to Transcode Queue", onSelect: () => { void sendSelectionToTranscode(); } },
         { label: "Send to Repair", onSelect: () => { control("inp-rep-damaged").value = item.path; openOrganizeSubtab("integrity"); } },
@@ -903,10 +910,10 @@ export function startPlatform() {
 
   async function promptBulkTag() {
     const keys = Array.from(state.selectedFileKeys);
-    if (!keys.length) return alert("Select one or more items in the Library first.");
+    if (!keys.length) return showToast("Select one or more items in the Library first.", "warn");
     const entryMap = new Map(state.catalogPage.items.map((e) => [e.file_key, e]));
     const assetIds = keys.map((k) => entryMap.get(k)?.asset_id).filter(Boolean);
-    const raw = prompt(`Assign comma-separated tags to ${assetIds.length} items:`, "status:Archived");
+    const raw = await promptInAppModal("Assign Tags", `Comma-separated tags for ${assetIds.length} item(s):`, "status:Archived", "Assign");
     if (!raw) return;
     await invoke("tags_assign_bulk", {
       assetIds,
@@ -914,17 +921,18 @@ export function startPlatform() {
       source: "manual",
       confidence: 1.0,
     });
+    showToast(`Assigned tags to ${assetIds.length} item(s).`, "success");
     refreshLibrary();
   }
 
   async function sendSelectionToTranscode() {
     const keys = Array.from(state.selectedFileKeys);
-    if (!keys.length) return alert("Select video items in the Library first.");
+    if (!keys.length) return showToast("Select video items in the Library first.", "warn");
     const snap = await invoke<AppSnapshot>("get_snapshot");
     const qid = snap.active_queue_id || snap.queues[0]?.id;
     if (!qid) return;
     const n = await invoke("transcode_enqueue_from_catalog", { queueId: qid, fileKeys: keys });
-    alert(`Added ${n} video(s) to Transcode list.`);
+    showToast(`Added ${n} video(s) to Transcode list.`, "success");
     emitAppEvent("ms-open-tab-encode");
   }
 
@@ -1040,31 +1048,37 @@ export function startPlatform() {
     refreshLibrary();
   };
   $("btn-manage-tags").onclick = async () => {
-    const action = prompt("Tag action: 1=Merge source tag into target tag, 2=Add alias to tag", "1");
-    if (action === "1") {
-      const src = prompt("Source tag name to merge from:", "");
-      const dst = prompt("Target tag name to merge into:", "");
-      if (!src || !dst) return;
+    const action = await chooseInAppModal("Manage Tags", "Choose a catalog tag operation:", [
+      { value: "merge", label: "Merge Tags", cls: "btn btn-primary" },
+      { value: "alias", label: "Add Alias" },
+    ]);
+    if (action === "merge") {
+      const src = await promptInAppModal("Merge Tags (1/2)", "Source tag name to merge from:", "", "Next");
+      if (!src) return;
+      const dst = await promptInAppModal("Merge Tags (2/2)", `Target tag name to merge "${src}" into:`, "", "Merge");
+      if (!dst) return;
       const t1 = state.tags.find((t) => t.name.toLowerCase() === src.trim().toLowerCase());
       const t2 = state.tags.find((t) => t.name.toLowerCase() === dst.trim().toLowerCase());
-      if (!t1 || !t2) return alert("Both tags must exist in catalog.");
+      if (!t1 || !t2) return showToast("Both tags must exist in catalog.", "warn");
       const n = await invoke("tags_merge", { sourceTagId: t1.id, targetTagId: t2.id });
-      alert(`Merged ${t1.name} into ${t2.name} (${n} asset links updated).`);
+      showToast(`Merged ${t1.name} into ${t2.name} (${n} asset links updated).`, "success");
       refreshLibrary();
-    } else if (action === "2") {
-      const target = prompt("Existing tag name:", "");
-      const alias = prompt("Alias to add:", "");
-      if (!target || !alias) return;
+    } else if (action === "alias") {
+      const target = await promptInAppModal("Add Tag Alias (1/2)", "Existing tag name:", "", "Next");
+      if (!target) return;
+      const alias = await promptInAppModal("Add Tag Alias (2/2)", `Alias to add to "${target}":`, "", "Add Alias");
+      if (!alias) return;
       const t = state.tags.find((x) => x.name.toLowerCase() === target.trim().toLowerCase());
-      if (!t) return alert("Tag not found.");
+      if (!t) return showToast("Tag not found.", "warn");
       await invoke("tags_add_alias", { tagId: t.id, alias });
-      alert(`Added alias '${alias}' to '${t.name}'.`);
+      showToast(`Added alias '${alias}' to '${t.name}'.`, "success");
     }
   };
   $("btn-flt-save-col").onclick = async () => {
-    const name = prompt("Virtual collection name:");
+    const name = await promptInAppModal("Save Virtual Collection", "Virtual collection name:", "", "Save");
     if (!name) return;
     await invoke("collections_save", { id: null, name, description: null, filter: state.filter });
+    showToast(`Saved virtual collection "${name}".`, "success");
     refreshLibrary();
   };
   $("btn-lib-view-mode").onclick = () => {
@@ -1072,9 +1086,9 @@ export function startPlatform() {
     $("btn-lib-view-mode").textContent = state.viewMode === "table" ? "Grid" : "Table";
     renderLibraryItems();
   };
-  $("btn-lib-columns").onclick = () => {
+  $("btn-lib-columns").onclick = async () => {
     const all = ["filename", "media_type", "resolution", "codec", "duration", "size", "bitrate", "integrity", "tags", "path"];
-    const next = prompt(`Visible columns (comma-separated from: ${all.join(", ")}):`, state.columns.join(","));
+    const next = await promptInAppModal("Visible Columns", `Comma-separated from: ${all.join(", ")}`, state.columns.join(","), "Apply");
     if (!next) return;
     state.columns = next.split(",").map((s) => s.trim()).filter((c): c is LibraryColumn => all.includes(c));
     localStorage.setItem("ms_lib_cols", JSON.stringify(state.columns));
@@ -1085,11 +1099,16 @@ export function startPlatform() {
   $("btn-lib-send-transcode").onclick = sendSelectionToTranscode;
   $("btn-lib-analyze-menu").onclick = async () => {
     const keys = Array.from(state.selectedFileKeys);
-    if (!keys.length) return alert("Select files in Library first.");
-    const choice = prompt("Enter analysis action: 1=OCR+Watermarks, 2=Semantic Embeddings, 3=Integrity Verify", "1");
-    if (choice === "1") await invoke("ocr_analyze_files", { fileKeys: keys });
-    if (choice === "2") await invoke("semantic_index_files", { fileKeys: keys });
-    if (choice === "3") await invoke<IntegrityCheck[]>("integrity_verify_files", { fileKeys: keys, fullDecode: false });
+    if (!keys.length) return showToast("Select files in Library first.", "warn");
+    const choice = await chooseInAppModal("Analyze Selected Files", `Choose an analysis action for ${keys.length} selected file(s):`, [
+      { value: "ocr", label: "OCR & Watermarks", cls: "btn btn-primary" },
+      { value: "semantic", label: "Semantic Embeddings" },
+      { value: "integrity", label: "Integrity Verify" },
+    ]);
+    if (!choice) return;
+    if (choice === "ocr") await invoke("ocr_analyze_files", { fileKeys: keys });
+    if (choice === "semantic") await invoke("semantic_index_files", { fileKeys: keys });
+    if (choice === "integrity") await invoke<IntegrityCheck[]>("integrity_verify_files", { fileKeys: keys, fullDecode: false });
     refreshLibrary();
   };
   $("btn-lib-select-all").onclick = () => {
@@ -1266,7 +1285,7 @@ export function startPlatform() {
     if (!kept) return;
     const fromIds = group.members.filter((member) => member.entry.file_key !== kept.entry.file_key).map((member) => member.entry.asset_id);
     const count = await invoke<number>("duplicates_merge_tags", { fromAssetIds: fromIds, intoAssetId: kept.entry.asset_id });
-    alert(`Merged ${count} tag assignment(s) into ${kept.entry.filename}.`);
+    showToast(`Merged ${count} tag assignment(s) into ${kept.entry.filename}.`, "success");
   });
   onAppEvent("ms-duplicate-dismiss", async () => {
     const group = getSelectedDuplicateGroup();
@@ -1302,24 +1321,25 @@ export function startPlatform() {
         itemIds: fileKeys,
         removalReason: "library_duplicate_copy",
       });
-      const listLines = plan.items.map((item) => `• ${item.filename} (${item.parent_dir}) — ${fmtBytes(item.size_bytes)} [${item.eligible ? "Ready" : `BLOCKED: ${item.reason || "Protected"}`}]`).join("\n");
-      const supportWarn = !plan.trash_supported && plan.trash_support_error
-        ? `\nWARNING — OS Trash unavailable: ${plan.trash_support_error}\n`
-        : "";
       if (plan.eligible_count === 0) {
-        alert(`No checked files can be moved to OS Trash.${supportWarn}\n${listLines}`);
+        const reason = !plan.trash_supported && plan.trash_support_error
+          ? `OS Trash unavailable: ${plan.trash_support_error}`
+          : "All checked files are protected or blocked.";
+        showToast(`No checked files can be moved to OS Trash. ${reason}`, "warn");
         return;
       }
-      const confirmed = confirm(
-        `Scope: Library Duplicate Group (${group.match_kind})\nMove ${plan.eligible_count} file(s) (${fmtBytes(plan.total_bytes)}) to recoverable OS Trash?${plan.blocked_count ? ` (${plan.blocked_count} blocked/protected will be kept)` : ""}${supportWarn}\n\n${listLines}`
-      );
+      const confirmed = await confirmTrashPlanModal(`Move Duplicates to OS Trash (${group.match_kind})`, plan);
       if (!confirmed) return;
       const result = await invoke<TrashResult>("execute_tab_trash_plan", { planId: plan.plan_id });
       const errors = result.outcomes.filter((outcome) => !outcome.moved).map((outcome) => `${outcome.filename}: ${outcome.error || "Kept"}`);
-      if (errors.length) alert(`Moved ${result.moved_count} to OS Trash; ${result.failed_count} kept:\n${errors.join("\n")}`);
+      if (errors.length) {
+        showToast(`Moved ${result.moved_count} to OS Trash; ${result.failed_count} kept (${errors[0]}).`, "warn");
+      } else {
+        showToast(`Moved ${result.moved_count} duplicate(s) to OS Trash.`, "success");
+      }
       refreshDuplicates();
     } catch (error) {
-      alert(String(error));
+      showToast(String(error), "err");
     }
   });
 
@@ -1348,7 +1368,7 @@ export function startPlatform() {
   };
   platformUi.batchOrganize.onAskLlm = async () => {
     const keys = Array.from(state.selectedFileKeys);
-    if (!keys.length) return alert("Select files in Library first.");
+    if (!keys.length) return showToast("Select files in Library first.", "warn");
     try {
       const prop = await invoke<LlmProposal>("llm_propose_organization", {
         instruction: platformUi.batchOrganize.llmInstruction,
@@ -1357,13 +1377,21 @@ export function startPlatform() {
       latestLlmSuggestedTags = prop.suggested_tags || [];
       platformUi.batchOrganize.llmSuggestedTagsCount = latestLlmSuggestedTags.length;
       if (prop.rename_preview && prop.move_preview) {
-        const useMove = confirm("Proposal includes both Rename and Move previews. Click OK to preview Move, or Cancel to preview Rename.");
-        state.orgPreview = useMove ? prop.move_preview : prop.rename_preview;
+        const choice = await chooseInAppModal(
+          "Choose Preview Mode",
+          "Proposal includes both Rename and Move previews. Which preview would you like to inspect?",
+          [
+            { value: "rename", label: "Preview Rename" },
+            { value: "move", label: "Preview Move", cls: "btn btn-primary" },
+          ],
+        );
+        if (!choice) return;
+        state.orgPreview = choice === "move" ? prop.move_preview : prop.rename_preview;
       } else {
         state.orgPreview = prop.rename_preview || prop.move_preview;
       }
       renderOrgPreviewTable(prop.summary);
-    } catch (err) { alert(err); }
+    } catch (err) { showToast(String(err), "err"); }
   };
   platformUi.batchOrganize.onApplyLlmTags = async () => {
     const entryMap = new Map(state.catalogPage.items.map((e) => [e.file_key, e]));
@@ -1371,16 +1399,16 @@ export function startPlatform() {
       const e = entryMap.get(fk);
       if (e) await invoke("tags_assign_bulk", { assetIds: [e.asset_id], tagNames: tnames, source: "ai_suggested", confidence: 0.85 });
     }
-    alert("Applied AI-suggested tags (manual tags remain protected).");
+    showToast("Applied AI-suggested tags (manual tags remain protected).", "success");
     refreshLibrary();
   };
   platformUi.batchOrganize.onUndoHistory = async (operationId: string) => {
     try {
       const res = await invoke<{ succeeded: number }>("organize_undo", { operationId });
-      alert(`Undid ${res.succeeded} item(s).`);
+      showToast(`Undid ${res.succeeded} item(s).`, "success");
       renderOrganizeView();
       refreshLibrary();
-    } catch (err) { alert(err); }
+    } catch (err) { showToast(String(err), "err"); }
   };
 
   $("btn-org-mode-rename").onclick = () => { state.orgMode = "rename"; state.orgPreview = null; renderOrganizeView(); };
@@ -1408,7 +1436,7 @@ export function startPlatform() {
 
   $("btn-org-preview").onclick = async () => {
     const keys = Array.from(state.selectedFileKeys);
-    if (!keys.length) return alert("Select files in Library first.");
+    if (!keys.length) return showToast("Select files in Library first.", "warn");
     const bo = platformUi.batchOrganize;
     try {
       if (state.orgMode === "rename") {
@@ -1430,7 +1458,7 @@ export function startPlatform() {
         });
       } else if (state.orgMode === "move") {
         const dest = bo.moveDest.trim();
-        if (!dest) return alert("Choose a destination directory.");
+        if (!dest) return showToast("Choose a destination directory.", "warn");
         state.orgPreview = await invoke<FileOperationPreview>("organize_preview_move_copy", {
           fileKeys: keys,
           destRoot: dest,
@@ -1440,7 +1468,7 @@ export function startPlatform() {
         });
       }
       renderOrgPreviewTable();
-    } catch (err) { alert(err); }
+    } catch (err) { showToast(String(err), "err"); }
   };
 
   function renderOrgPreviewTable(note: string | null = null) {
@@ -1497,7 +1525,13 @@ export function startPlatform() {
     }
   };
   $("btn-people-purge").onclick = async () => {
-    if (!confirm("Permanently delete all locally stored face crops, embeddings, and person groups?")) return;
+    const ok = await confirmInAppModal(
+      "Purge All Biometrics?",
+      "Permanently delete all locally stored face crops, embeddings, and person groups? This cannot be undone.",
+      "Purge All Biometrics",
+      { danger: true },
+    );
+    if (!ok) return;
     const purgeBtn = $("btn-people-purge") as HTMLButtonElement | null;
     if (purgeBtn?.disabled) return;
     if (purgeBtn) purgeBtn.disabled = true;
@@ -1536,12 +1570,12 @@ export function startPlatform() {
   };
   $("btn-rep-diagnose").onclick = async () => {
     const path = control("inp-rep-damaged").value.trim();
-    if (!path) return alert("Select a damaged video file first.");
+    if (!path) return showToast("Select a damaged video file first.", "warn");
     try {
       const d = await invoke<RepairDiagnosis>("repair_diagnose", { path, fileKey: state.activeFileKey });
       setRepairDiagnosis(d);
       refreshRepairView();
-    } catch (err) { alert(err); }
+    } catch (err) { showToast(String(err), "err"); }
   };
   $("btn-rep-run").onclick = async () => {
     const damagedPath = control("inp-rep-damaged").value.trim();
@@ -1887,7 +1921,7 @@ export function startPlatform() {
     } catch (e) {
       state.updateError = String(e);
       if (state.currentView !== "settings") {
-        alert(`Update failed: ${state.updateError}`);
+        showToast(`Update failed: ${state.updateError}`, "err");
       }
     } finally {
       state.updateDownloading = false;
@@ -1917,7 +1951,12 @@ export function startPlatform() {
     };
   }
 
-  function confirmInAppModal(title: string, message: string, confirmLabel: string): Promise<boolean> {
+  function confirmInAppModal(
+    title: string,
+    message: string,
+    confirmLabel: string,
+    opts?: { danger?: boolean; cancelLabel?: string },
+  ): Promise<boolean> {
     return new Promise((resolve) => {
       let settled = false;
       const finish = (ok: boolean) => {
@@ -1933,8 +1972,100 @@ export function startPlatform() {
           paragraphs: [{ segments: [{ text: message }] }],
         },
         buttons: [
+          { label: opts?.cancelLabel ?? "Cancel", cls: "btn btn-secondary", onClick: () => finish(false) },
+          { label: confirmLabel, cls: opts?.danger ? "btn btn-danger" : "btn btn-primary", onClick: () => finish(true) },
+        ],
+        wide: false,
+        close: () => finish(false),
+      };
+    });
+  }
+
+  function promptInAppModal(
+    title: string,
+    label: string,
+    initialValue = "",
+    confirmLabel = "Confirm",
+  ): Promise<string | null> {
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (val: string | null) => {
+        if (settled) return;
+        settled = true;
+        chromeState.modal = null;
+        resolve(val);
+      };
+      const body = {
+        kind: "prompt" as const,
+        label,
+        value: initialValue,
+        submit: async () => {
+          const current = chromeState.modal?.body.kind === "prompt" ? chromeState.modal.body.value : body.value;
+          const trimmed = current.trim();
+          finish(trimmed.length > 0 ? trimmed : null);
+        },
+      };
+      chromeState.modal = {
+        title,
+        body,
+        buttons: [
+          { label: "Cancel", cls: "btn btn-secondary", onClick: () => finish(null) },
+          { label: confirmLabel, cls: "btn btn-primary", onClick: () => void body.submit() },
+        ],
+        wide: false,
+        close: () => finish(null),
+      };
+    });
+  }
+
+  function chooseInAppModal<T extends string>(
+    title: string,
+    message: string,
+    choices: Array<{ value: T; label: string; cls?: string }>,
+  ): Promise<T | null> {
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (val: T | null) => {
+        if (settled) return;
+        settled = true;
+        chromeState.modal = null;
+        resolve(val);
+      };
+      chromeState.modal = {
+        title,
+        body: {
+          kind: "message",
+          paragraphs: [{ segments: [{ text: message }] }],
+        },
+        buttons: [
+          { label: "Cancel", cls: "btn btn-secondary", onClick: () => finish(null) },
+          ...choices.map((c) => ({
+            label: c.label,
+            cls: c.cls ?? "btn btn-secondary",
+            onClick: () => finish(c.value),
+          })),
+        ],
+        wide: false,
+        close: () => finish(null),
+      };
+    });
+  }
+
+  function confirmTrashPlanModal(title: string, plan: TrashPreviewPlan): Promise<boolean> {
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        chromeState.modal = null;
+        resolve(ok);
+      };
+      chromeState.modal = {
+        title,
+        body: { kind: "trashPlan", plan },
+        buttons: [
           { label: "Cancel", cls: "btn btn-secondary", onClick: () => finish(false) },
-          { label: confirmLabel, cls: "btn btn-primary", onClick: () => finish(true) },
+          { label: "Move to OS Trash", cls: "btn btn-danger", onClick: () => finish(true) },
         ],
         wide: false,
         close: () => finish(false),
@@ -2108,10 +2239,10 @@ export function startPlatform() {
   });
   onAppEvent("ms-settings-open-releases", () => {
     const url = state.updateCheck?.html_url || "https://github.com/linwe2012/media-shack/releases";
-    void invoke("open_external_url", { url }).catch((error) => alert(String(error)));
+    void invoke("open_external_url", { url }).catch((error) => showToast(String(error), "err"));
   });
   onAppEvent("ms-settings-reveal-update", () => {
-    if (state.updateDownloadedPath) void invoke("reveal_output", { path: state.updateDownloadedPath }).catch((error) => alert(String(error)));
+    if (state.updateDownloadedPath) void invoke("reveal_output", { path: state.updateDownloadedPath }).catch((error) => showToast(String(error), "err"));
   });
   onAppEvent("ms-settings-open-tools", () => emitAppEvent("ms-open-tools-modal"));
   onAppEvent("ms-settings-resource-download", async (detail) => {
@@ -2313,13 +2444,22 @@ export function startPlatform() {
       storyboards: true,
       analysis_frames: true,
       file_hashes: true,
+      encrypt_image_caches: false,
     };
     const nextPrefs: SettingsCachePreferences = { ...cur, [id]: enabled };
     try {
       const cacheOverview = await invoke<SettingsCacheOverview>("cache_save_preferences", { preferences: nextPrefs });
-      updateSettingsView({ cacheOverview, cacheMessage: null });
+      const cacheMessage = id === "encrypt_image_caches"
+        ? (enabled
+          ? "File cache encryption enabled. Existing thumbnails and posters are being encrypted in the background."
+          : "File cache encryption disabled. Existing encrypted caches are being decrypted in the background.")
+        : null;
+      updateSettingsView({ cacheOverview, cacheMessage });
       if (id === "posters" && !enabled) {
         void invoke("stop_tab_poster_warm").catch(() => {});
+      }
+      if (id === "encrypt_image_caches") {
+        void refreshTasksView().catch(() => {});
       }
     } catch (err) {
       updateSettingsView({ cacheMessage: String(err) });

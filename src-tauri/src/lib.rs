@@ -4,9 +4,9 @@ pub mod commands;
 pub mod stress_tools;
 
 pub use media_shack_core::{
-    analysis, cache, catalog, cleanup, db, duplicates, integrity, intelligence, metadata_interop,
-    models, organize, planner, platform, preview, queue_ops, recovery, repair, runner, scanner,
-    scheduler, tasks, tools, updater, verify, video_ops,
+    analysis, cache, cache_crypto, catalog, cleanup, db, duplicates, integrity, intelligence,
+    metadata_interop, models, organize, planner, platform, preview, queue_ops, recovery, repair,
+    runner, scanner, scheduler, tasks, tools, updater, verify, video_ops,
 };
 
 use commands::AppState;
@@ -89,7 +89,21 @@ pub fn run() {
             };
 
             if let Some(file_path) = target_file {
-                if let Ok(mut file) = std::fs::File::open(&file_path) {
+                if crate::cache_crypto::is_encrypted_path(&file_path) {
+                    if let Ok(bytes) = crate::cache_crypto::read_cache_file_bytes(
+                        &state.scheduler.db.app_data_dir,
+                        &file_path,
+                    ) {
+                        let mime = crate::cache_crypto::sniff_image_mime(&bytes)
+                            .unwrap_or("image/jpeg");
+                        return tauri::http::Response::builder()
+                            .status(200)
+                            .header("Content-Type", mime)
+                            .header("Content-Length", bytes.len().to_string())
+                            .body(bytes)
+                            .unwrap();
+                    }
+                } else if let Ok(mut file) = std::fs::File::open(&file_path) {
                     if let Ok(meta) = file.metadata() {
                         let total_len = meta.len() as usize;
                         let ext = file_path
@@ -163,12 +177,17 @@ pub fn run() {
             let candidate = cache_root.join(decoded);
             if let (Ok(root_c), Ok(cand_c)) = (cache_root.canonicalize(), candidate.canonicalize()) {
                 if cand_c.starts_with(&root_c) && cand_c.is_file() {
-                    if let Ok(bytes) = std::fs::read(&cand_c) {
-                        let mime = match cand_c.extension().and_then(|e| e.to_str()) {
-                            Some("png") => "image/png",
-                            Some("webp") => "image/webp",
-                            _ => "image/jpeg",
-                        };
+                    if let Ok(bytes) = crate::cache_crypto::read_cache_file_bytes(
+                        &state.scheduler.db.app_data_dir,
+                        &cand_c,
+                    ) {
+                        let mime = crate::cache_crypto::sniff_image_mime(&bytes).unwrap_or_else(
+                            || match cand_c.extension().and_then(|e| e.to_str()) {
+                                Some("png") => "image/png",
+                                Some("webp") => "image/webp",
+                                _ => "image/jpeg",
+                            },
+                        );
                         return tauri::http::Response::builder()
                             .status(200)
                             .header("Content-Type", mime)

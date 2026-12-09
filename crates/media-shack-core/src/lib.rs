@@ -1,6 +1,7 @@
 pub mod analysis;
 pub mod app_service;
 pub mod cache;
+pub mod cache_crypto;
 pub mod catalog;
 pub mod cleanup;
 pub mod db;

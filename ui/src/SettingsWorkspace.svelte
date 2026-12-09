@@ -2,6 +2,9 @@
   import { onMount } from 'svelte';
   import { settingsView, type SettingsCachePreferences } from './settings-view.svelte';
   import SwitchRow from './components/SwitchRow.svelte';
+  import SegmentedControl from './components/SegmentedControl.svelte';
+  import ProgressBar from './components/ProgressBar.svelte';
+  import DropdownMenu from './components/DropdownMenu.svelte';
   import { emitAppEvent as emit } from './chrome/events';
 
   const swatches = ['#3B82F6', '#8B5CF6', '#EC4899', '#14B8A6'];
@@ -35,26 +38,58 @@
     { key: 'amber', label: 'Amber', color: '#F59E0B' },
     { key: 'sage', label: 'Sage', color: '#5FA78E' },
   ] as const;
+
+  const windowMaterialOptions = $derived.by(() => {
+    const opts: Array<{ value: 'opaque' | 'blur' | 'mica' | 'liquid_glass'; label: string; title?: string }> = [
+      { value: 'opaque', label: 'Opaque' },
+    ];
+    if (settingsView.windowMaterialPlatform === 'windows') {
+      opts.push({
+        value: 'blur',
+        label: 'Acrylic',
+        title: 'Windows translucent Acrylic frosted glass backdrop (falls back to Blur on older builds)',
+      });
+      if (settingsView.supportsMica) {
+        opts.push({
+          value: 'mica',
+          label: 'Mica',
+          title: 'Windows 11 Mica wallpaper-tinted translucent material',
+        });
+      }
+    } else {
+      opts.push({
+        value: 'blur',
+        label: 'Classic Blur',
+        title: 'Classic macOS NSVisualEffectView frosted blur',
+      });
+      if (settingsView.supportsLiquidGlass) {
+        opts.push({
+          value: 'liquid_glass',
+          label: 'Liquid Glass',
+          title: 'macOS 26+ NSGlassEffectView Liquid Glass',
+        });
+      }
+    }
+    return opts;
+  });
 </script>
 
 {#if settingsView.isDevBuild}
   <div class="card-panel settings-card settings-sandbox-card" class:sandbox-on={settingsView.devSandboxEnabled} class:sandbox-off={!settingsView.devSandboxEnabled}>
-    <label class="settings-toggle-row" for="st-dev-sandbox-mode" style="cursor:pointer;">
-      <div class="settings-toggle-copy">
+    <SwitchRow
+      variant="row"
+      id="st-dev-sandbox-mode"
+      subtitle="When enabled, blocks external local file & folder access in this dev build (isolated dev DB). Turn off to load real local media into the dev DB."
+      checked={settingsView.devSandboxEnabled}
+      onchange={(enabled) => emit('ms-settings-dev-sandbox', { enabled })}
+    >
+      {#snippet titleContent()}
         <div class="inline-row" style="gap:6px;">
-          <span class="settings-card-title">Sandbox Mode</span>
+          <label for="st-dev-sandbox-mode" class="settings-card-title" style="cursor:pointer;">Sandbox Mode</label>
           <span class="badge" class:badge-active={settingsView.devSandboxEnabled} class:badge-warn={!settingsView.devSandboxEnabled}>Dev Only</span>
         </div>
-        <div class="muted settings-card-sub">When enabled, blocks external local file &amp; folder access in this dev build (isolated dev DB). Turn off to load real local media into the dev DB.</div>
-      </div>
-      <input
-        id="st-dev-sandbox-mode"
-        type="checkbox"
-        class="switch-chk"
-        checked={settingsView.devSandboxEnabled}
-        onchange={(event) => emit('ms-settings-dev-sandbox', { enabled: event.currentTarget.checked })}
-      />
-    </label>
+      {/snippet}
+    </SwitchRow>
   </div>
 {/if}
 
@@ -115,75 +150,28 @@
       <div class="settings-appearance-row" style="margin-top:0;">
         <div class="field-block settings-field">
           <span class="field-label">Window Material ({settingsView.windowMaterialPlatform === 'windows' ? 'Windows' : 'macOS'})</span>
-          <div class="mode-switcher settings-seg" role="group" aria-label="Window Material">
-            <button
-              type="button"
-              class="tab-mode-btn"
-              class:active={settingsView.windowMaterial === 'opaque'}
-              aria-pressed={settingsView.windowMaterial === 'opaque'}
-              onclick={() => emit('ms-settings-window-material', { mode: 'opaque' })}
-            >Opaque</button>
-            {#if settingsView.windowMaterialPlatform === 'windows'}
-              <button
-                type="button"
-                class="tab-mode-btn"
-                class:active={settingsView.windowMaterial === 'blur'}
-                aria-pressed={settingsView.windowMaterial === 'blur'}
-                onclick={() => emit('ms-settings-window-material', { mode: 'blur' })}
-                title="Windows translucent Acrylic frosted glass backdrop (falls back to Blur on older builds)"
-              >Acrylic</button>
-              {#if settingsView.supportsMica}
-                <button
-                  type="button"
-                  class="tab-mode-btn"
-                  class:active={settingsView.windowMaterial === 'mica'}
-                  aria-pressed={settingsView.windowMaterial === 'mica'}
-                  onclick={() => emit('ms-settings-window-material', { mode: 'mica' })}
-                  title="Windows 11 Mica wallpaper-tinted translucent material"
-                >Mica</button>
-              {/if}
-            {:else}
-              <button
-                type="button"
-                class="tab-mode-btn"
-                class:active={settingsView.windowMaterial === 'blur'}
-                aria-pressed={settingsView.windowMaterial === 'blur'}
-                onclick={() => emit('ms-settings-window-material', { mode: 'blur' })}
-                title="Classic macOS NSVisualEffectView frosted blur"
-              >Classic Blur</button>
-              {#if settingsView.supportsLiquidGlass}
-                <button
-                  type="button"
-                  class="tab-mode-btn"
-                  class:active={settingsView.windowMaterial === 'liquid_glass'}
-                  aria-pressed={settingsView.windowMaterial === 'liquid_glass'}
-                  onclick={() => emit('ms-settings-window-material', { mode: 'liquid_glass' })}
-                  title="macOS 26+ NSGlassEffectView Liquid Glass"
-                >Liquid Glass</button>
-              {/if}
-            {/if}
-          </div>
+          <SegmentedControl
+            className="settings-seg"
+            ariaLabel="Window Material"
+            options={windowMaterialOptions}
+            value={settingsView.windowMaterial}
+            onchange={(mode) => emit('ms-settings-window-material', { mode })}
+          />
         </div>
 
         {#if settingsView.windowMaterial === 'liquid_glass'}
           <div class="field-block settings-field">
             <span class="field-label">Glass Style</span>
-            <div class="mode-switcher settings-seg" role="group" aria-label="Liquid Glass Style">
-              <button
-                type="button"
-                class="tab-mode-btn"
-                class:active={settingsView.windowGlassStyle === 'regular'}
-                aria-pressed={settingsView.windowGlassStyle === 'regular'}
-                onclick={() => emit('ms-settings-glass-style', { style: 'regular' })}
-              >Regular</button>
-              <button
-                type="button"
-                class="tab-mode-btn"
-                class:active={settingsView.windowGlassStyle === 'clear'}
-                aria-pressed={settingsView.windowGlassStyle === 'clear'}
-                onclick={() => emit('ms-settings-glass-style', { style: 'clear' })}
-              >Clear</button>
-            </div>
+            <SegmentedControl
+              className="settings-seg"
+              ariaLabel="Liquid Glass Style"
+              options={[
+                { value: 'regular', label: 'Regular' },
+                { value: 'clear', label: 'Clear' },
+              ]}
+              value={settingsView.windowGlassStyle}
+              onchange={(style) => emit('ms-settings-glass-style', { style })}
+            />
           </div>
         {/if}
       </div>
@@ -281,17 +269,14 @@
       <div class="check-title">Table Font Size</div>
       <div class="check-sub">Adjust text size for queue, explore, and library tables (default 11px)</div>
     </div>
-    <div class="seg-group" role="group" aria-label="Table Font Size">
-      {#each [10, 11, 12, 13, 14] as sz (sz)}
-        <button
-          type="button"
-          class="seg-btn"
-          class:active={settingsView.tableFontSize === sz}
-          aria-pressed={settingsView.tableFontSize === sz}
-          onclick={() => emit('ms-settings-table-font-size', { size: sz })}
-        >{sz}px</button>
-      {/each}
-    </div>
+    <SegmentedControl
+      variant="grid"
+      className="seg-group"
+      ariaLabel="Table Font Size"
+      options={[10, 11, 12, 13, 14].map((sz) => ({ value: String(sz), label: `${sz}px` }))}
+      value={String(settingsView.tableFontSize)}
+      onchange={(v) => emit('ms-settings-table-font-size', { size: Number(v) })}
+    />
   </div>
 </div>
 
@@ -354,12 +339,10 @@
       {#if hasExtraUpdateActions}
         <div class="update-more-wrap">
           <button class="btn btn-secondary btn-sm icon-only-btn" type="button" title="More update options" aria-label="More update options" aria-expanded={updateMenuOpen} onclick={(event) => { event.stopPropagation(); updateMenuOpen = !updateMenuOpen; }}>⋯</button>
-          {#if updateMenuOpen}
-            <div class="update-more-menu" role="menu" tabindex="-1">
-              {#if canDownload && !settingsView.updateDownloading}<button class="update-more-item" type="button" role="menuitem" onclick={() => { updateMenuOpen = false; emit('ms-settings-download-update', { autoInstall: false }); }}>Open Installer</button>{/if}
-              {#if settingsView.updateDownloadedPath}<button class="update-more-item" type="button" role="menuitem" onclick={() => { updateMenuOpen = false; emit('ms-settings-reveal-update'); }}>Reveal Installer</button>{/if}
-            </div>
-          {/if}
+          <DropdownMenu open={updateMenuOpen} align="right" ariaLabel="More update options" className="update-more-menu">
+            {#if canDownload && !settingsView.updateDownloading}<button class="update-more-item" type="button" role="menuitem" onclick={() => { updateMenuOpen = false; emit('ms-settings-download-update', { autoInstall: false }); }}>Open Installer</button>{/if}
+            {#if settingsView.updateDownloadedPath}<button class="update-more-item" type="button" role="menuitem" onclick={() => { updateMenuOpen = false; emit('ms-settings-reveal-update'); }}>Reveal Installer</button>{/if}
+          </DropdownMenu>
         </div>
       {/if}
     </div>
@@ -375,7 +358,13 @@
         {:else if progress.status === 'installing'}Applying update and restarting Media Shack…
         {:else}Downloading {update?.asset_name ?? ''}: {formatBytes(progress.downloaded_bytes)}{#if progress.total_bytes} / {formatBytes(progress.total_bytes)}{/if}{#if percent != null} ({percent.toFixed(0)}%){/if}{/if}
       </div>
-      <div class="update-progress-track"><div class="update-progress-fill" style={`width:${percent?.toFixed(1) ?? 35}%;`}></div></div>
+      <ProgressBar
+        pct={percent ?? 35}
+        indeterminate={percent == null}
+        height={6}
+        ariaLabel="Software update download progress"
+        className="update-progress-track"
+      />
     </div>
   {/if}
   {#if settingsView.updateDownloadedPath && !settingsView.updateDownloading}
@@ -568,22 +557,16 @@
         {#if settingsView.ocrEngine}
           {@const ocrIsAi = settingsView.ocrEngine.mode !== 'heuristic_only'}
           <div class="inline-row" style="gap:8px;margin-top:6px;flex-wrap:wrap;align-items:center;">
-            <div class="mode-switcher settings-seg" role="group" aria-label="OCR Engine Method">
-              <button
-                type="button"
-                class="tab-mode-btn"
-                class:active={ocrIsAi}
-                aria-pressed={ocrIsAi}
-                onclick={() => emit('ms-settings-ocr-mode', { mode: 'rust_ai' })}
-              >AI (PP-OCRv6)</button>
-              <button
-                type="button"
-                class="tab-mode-btn"
-                class:active={!ocrIsAi}
-                aria-pressed={!ocrIsAi}
-                onclick={() => emit('ms-settings-ocr-mode', { mode: 'heuristic_only' })}
-              >Classical</button>
-            </div>
+            <SegmentedControl
+              className="settings-seg"
+              ariaLabel="OCR Engine Method"
+              options={[
+                { value: 'rust_ai', label: 'AI (PP-OCRv6)' },
+                { value: 'heuristic_only', label: 'Classical' },
+              ]}
+              value={ocrIsAi ? 'rust_ai' : 'heuristic_only'}
+              onchange={(mode) => emit('ms-settings-ocr-mode', { mode })}
+            />
             {#if ocrIsAi}
               {#if !settingsView.ocrEngine.rust_models_ready}
                 {#if settingsView.ocrDownloading}
@@ -633,22 +616,16 @@
         {#if settingsView.visionEngine}
           {@const visionIsAi = settingsView.visionEngine.mode !== 'fast_rust'}
           <div class="inline-row" style="gap:8px;margin-top:6px;flex-wrap:wrap;align-items:center;">
-            <div class="mode-switcher settings-seg" role="group" aria-label="Visual Tagging Method">
-              <button
-                type="button"
-                class="tab-mode-btn"
-                class:active={visionIsAi}
-                aria-pressed={visionIsAi}
-                onclick={() => emit('ms-settings-vision-mode', { mode: 'rust_ai' })}
-              >AI (SigLIP 2)</button>
-              <button
-                type="button"
-                class="tab-mode-btn"
-                class:active={!visionIsAi}
-                aria-pressed={!visionIsAi}
-                onclick={() => emit('ms-settings-vision-mode', { mode: 'fast_rust' })}
-              >Classical</button>
-            </div>
+            <SegmentedControl
+              className="settings-seg"
+              ariaLabel="Visual Tagging Method"
+              options={[
+                { value: 'rust_ai', label: 'AI (SigLIP 2)' },
+                { value: 'fast_rust', label: 'Classical' },
+              ]}
+              value={visionIsAi ? 'rust_ai' : 'fast_rust'}
+              onchange={(mode) => emit('ms-settings-vision-mode', { mode })}
+            />
             {#if visionIsAi}
               {#if !settingsView.visionEngine.rust_model_ready}
                 {#if settingsView.visionDownloading}
@@ -701,41 +678,27 @@
           {@const selectedReady = faceIsQuality ? settingsView.faceEngine.quality_models_ready : settingsView.faceEngine.fast_models_ready}
           {@const selectedBytes = faceIsQuality ? settingsView.faceEngine.quality_models_bytes : settingsView.faceEngine.fast_models_bytes}
           <div class="inline-row" style="gap:8px;margin-top:6px;flex-wrap:wrap;align-items:center;">
-            <div class="mode-switcher settings-seg" role="group" aria-label="Face Grouping Method">
-              <button
-                type="button"
-                class="tab-mode-btn"
-                class:active={faceIsAi}
-                aria-pressed={faceIsAi}
-                onclick={() => emit('ms-settings-face-mode', { mode: faceIsQuality ? 'ai_quality' : 'ai_fast' })}
-              >AI</button>
-              <button
-                type="button"
-                class="tab-mode-btn"
-                class:active={!faceIsAi}
-                aria-pressed={!faceIsAi}
-                onclick={() => emit('ms-settings-face-mode', { mode: 'classical' })}
-              >Classical</button>
-            </div>
+            <SegmentedControl
+              className="settings-seg"
+              ariaLabel="Face Grouping Method"
+              options={[
+                { value: 'ai', label: 'AI' },
+                { value: 'classical', label: 'Classical' },
+              ]}
+              value={faceIsAi ? 'ai' : 'classical'}
+              onchange={(v) => emit('ms-settings-face-mode', { mode: v === 'classical' ? 'classical' : (faceIsQuality ? 'ai_quality' : 'ai_fast') })}
+            />
             {#if faceIsAi}
-              <div class="mode-switcher settings-seg" role="group" aria-label="Face AI Model Tier">
-                <button
-                  type="button"
-                  class="tab-mode-btn"
-                  class:active={!faceIsQuality}
-                  aria-pressed={!faceIsQuality}
-                  title="YuNet detector + MobileFaceNet 512-dim recognizer (~14 MB)"
-                  onclick={() => emit('ms-settings-face-mode', { mode: 'ai_fast' })}
-                >Fast (YuNet + MobileFaceNet)</button>
-                <button
-                  type="button"
-                  class="tab-mode-btn"
-                  class:active={faceIsQuality}
-                  aria-pressed={faceIsQuality}
-                  title="YuNet detector + ArcFace ResNet-50 512-dim recognizer (~175 MB)"
-                  onclick={() => emit('ms-settings-face-mode', { mode: 'ai_quality' })}
-                >Best Quality (YuNet + ArcFace)</button>
-              </div>
+              <SegmentedControl
+                className="settings-seg"
+                ariaLabel="Face AI Model Tier"
+                options={[
+                  { value: 'ai_fast', label: 'Fast (YuNet + MobileFaceNet)', title: 'YuNet detector + MobileFaceNet 512-dim recognizer (~14 MB)' },
+                  { value: 'ai_quality', label: 'Best Quality (YuNet + ArcFace)', title: 'YuNet detector + ArcFace ResNet-50 512-dim recognizer (~175 MB)' },
+                ]}
+                value={faceIsQuality ? 'ai_quality' : 'ai_fast'}
+                onchange={(mode) => emit('ms-settings-face-mode', { mode })}
+              />
               {#if !selectedReady}
                 {#if settingsView.faceDownloading}
                   {@const dl = settingsView.faceDownloadProgress}
@@ -870,6 +833,15 @@
         </div>
       {/each}
     </div>
+    <div class="hairline-h settings-divider"></div>
+    <SwitchRow
+      variant="row"
+      id="st-cache-encrypt-images"
+      title="Encrypt cached thumbnails &amp; posters"
+      subtitle="Encrypt cached video posters, storyboard frames, and analysis thumbnails on disk (ChaCha20-Poly1305). Existing caches migrate in the background."
+      checked={settingsView.cacheOverview.preferences.encrypt_image_caches}
+      onchange={(enabled) => emit('ms-settings-cache-toggle', { id: 'encrypt_image_caches', enabled })}
+    />
   {:else}
     <div class="settings-empty-inline">Loading cache statistics…</div>
   {/if}

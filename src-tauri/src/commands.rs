@@ -864,7 +864,15 @@ pub async fn get_comparison_frame(
         });
 
         let storyboards_dir = previews.preview_dir.join("storyboards");
-        let cache_storyboards = crate::cache::get_cache_preferences(&db).storyboards;
+        let cache_prefs = crate::cache::get_cache_preferences(&db);
+        let cache_storyboards = cache_prefs.storyboards;
+        let encrypt_caches = cache_prefs.encrypt_image_caches;
+        let storyboard_ns = if encrypt_caches {
+            "storyboards_enc"
+        } else {
+            "storyboards"
+        };
+        let storyboard_ext = if encrypt_caches { "msenc" } else { "jpg" };
         let cache_target = if !full_resolution && cache_storyboards {
             matched_job.map(|job| {
                 let meta = std::fs::metadata(target).ok();
@@ -897,7 +905,7 @@ pub async fn get_comparison_frame(
                 (
                     key.clone(),
                     job.id.clone(),
-                    storyboards_dir.join(format!("{key}.jpg")),
+                    storyboards_dir.join(format!("{key}.{storyboard_ext}")),
                 )
             })
         } else {
@@ -906,16 +914,19 @@ pub async fn get_comparison_frame(
 
         if let Some((ref key, ref jid, ref cp)) = cache_target {
             if cp.is_file() {
-                if let Ok(cached) = std::fs::read(cp) {
+                if let Ok(cached) = crate::cache_crypto::read_cache_file_bytes(&db.app_data_dir, cp) {
                     if !cached.is_empty() {
+                        let disk_len = std::fs::metadata(cp)
+                            .map(|m| m.len())
+                            .unwrap_or(cached.len() as u64);
                         crate::cache::register_cache_entry(
                             &db,
                             key,
-                            "storyboards",
+                            storyboard_ns,
                             cp,
                             Some("job"),
                             Some(jid),
-                            cached.len() as u64,
+                            disk_len,
                         );
                         return Ok(cached);
                     }
@@ -943,15 +954,25 @@ pub async fn get_comparison_frame(
         if let Some((ref key, ref jid, ref cp)) = cache_target {
             if !decoded.is_empty() {
                 let _ = std::fs::create_dir_all(&storyboards_dir);
-                if std::fs::write(cp, &decoded).is_ok() {
+                if crate::cache_crypto::write_cache_file_atomic(
+                    &db.app_data_dir,
+                    cp,
+                    &decoded,
+                    encrypt_caches,
+                )
+                .is_ok()
+                {
+                    let disk_len = std::fs::metadata(cp)
+                        .map(|m| m.len())
+                        .unwrap_or(decoded.len() as u64);
                     crate::cache::register_cache_entry(
                         &db,
                         key,
-                        "storyboards",
+                        storyboard_ns,
                         cp,
                         Some("job"),
                         Some(jid),
-                        decoded.len() as u64,
+                        disk_len,
                     );
                 }
             }
@@ -2408,7 +2429,8 @@ pub fn read_local_media_preview(
     if !allowed {
         return Err("Unauthorized media preview path.".to_string());
     }
-    let bytes = std::fs::read(&canon).map_err(|e| format!("Failed reading image preview: {e}"))?;
+    let bytes = crate::cache_crypto::read_cache_file_bytes(&state.scheduler.db.app_data_dir, &canon)
+        .map_err(|e| format!("Failed reading image preview: {e}"))?;
     Ok(Response::new(bytes))
 }
 
@@ -4120,8 +4142,8 @@ pub async fn prepare_inline_video_preview(
 static ACTIVE_POSTER_WARM_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 use crate::preview::{
-    ensure_smart_poster_cached, is_image_source_path, prune_poster_cache,
-    try_get_cached_poster_offline, POSTER_PREEMPTED_ERR,
+    ensure_smart_poster_cached_with_crypto, is_image_source_path, poster_namespace,
+    prune_poster_cache, try_get_cached_poster_offline, POSTER_PREEMPTED_ERR,
 };
 
 static PRIORITY_POSTER_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -4216,19 +4238,22 @@ fn ensure_job_poster_cached(
         return Err("Mock media has no poster image.".to_string());
     }
     let duration = job.probe.as_ref().and_then(|p| p.format.duration_secs);
-    let info = ensure_smart_poster_cached(
+    let encrypt = crate::cache::get_cache_preferences(db).encrypt_image_caches;
+    let info = ensure_smart_poster_cached_with_crypto(
         ffmpeg_path,
         preview_dir,
         Path::new(&job.source_path),
         duration,
         prune_cache,
+        encrypt,
         should_cancel,
     )?;
     if register_in_db {
+        let ns = poster_namespace(encrypt);
         crate::cache::register_cache_entry(
             db,
             &info.cache_key,
-            "posters",
+            ns,
             &info.abs_path,
             Some("source"),
             Some(&job.source_path),
@@ -4237,7 +4262,7 @@ fn ensure_job_poster_cached(
         crate::cache::register_cache_entry(
             db,
             &info.cache_key,
-            "posters",
+            ns,
             &info.abs_path,
             Some("job"),
             Some(&job.id),

@@ -1485,26 +1485,54 @@ pub fn poster_candidate_timestamps(duration_secs: Option<f64>) -> Vec<f64> {
     }
 }
 
-pub fn poster_cache_target_from_meta(
+pub fn poster_namespace(encrypted: bool) -> &'static str {
+    if encrypted {
+        "posters_enc"
+    } else {
+        "posters"
+    }
+}
+
+fn app_data_dir_from_preview_dir(preview_dir: &Path) -> &Path {
+    preview_dir.parent().unwrap_or(preview_dir)
+}
+
+pub fn poster_cache_target_from_meta_for_mode(
     preview_dir: &Path,
     source_path: &Path,
     file_size: u64,
     mtime_secs: u64,
+    encrypted: bool,
 ) -> (PathBuf, PathBuf, String, String) {
     let src_str = source_path.to_string_lossy();
     let len_str = file_size.to_string();
     let mtime_str = mtime_secs.to_string();
     let hash = crate::cache::cache_key_hex(&[&src_str, &len_str, &mtime_str, POSTER_CACHE_VERSION]);
     let cache_dir = preview_dir.join("posters");
-    let fname = format!("poster_{hash}.jpg");
+    let ext = if encrypted {
+        crate::cache_crypto::ENCRYPTED_EXT
+    } else {
+        "jpg"
+    };
+    let fname = format!("poster_{hash}.{ext}");
     let final_path = cache_dir.join(&fname);
     let rel_path = format!("posters/{fname}");
     (cache_dir, final_path, rel_path, hash)
 }
 
-pub fn poster_cache_target(
+pub fn poster_cache_target_from_meta(
     preview_dir: &Path,
     source_path: &Path,
+    file_size: u64,
+    mtime_secs: u64,
+) -> (PathBuf, PathBuf, String, String) {
+    poster_cache_target_from_meta_for_mode(preview_dir, source_path, file_size, mtime_secs, false)
+}
+
+pub fn poster_cache_target_for_mode(
+    preview_dir: &Path,
+    source_path: &Path,
+    encrypted: bool,
 ) -> Result<(PathBuf, PathBuf, String, String), String> {
     let meta =
         std::fs::metadata(source_path).map_err(|e| format!("Cannot read source metadata: {e}"))?;
@@ -1514,12 +1542,20 @@ pub fn poster_cache_target(
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    Ok(poster_cache_target_from_meta(
+    Ok(poster_cache_target_from_meta_for_mode(
         preview_dir,
         source_path,
         meta.len(),
         mtime_secs,
+        encrypted,
     ))
+}
+
+pub fn poster_cache_target(
+    preview_dir: &Path,
+    source_path: &Path,
+) -> Result<(PathBuf, PathBuf, String, String), String> {
+    poster_cache_target_for_mode(preview_dir, source_path, false)
 }
 
 pub fn try_get_cached_poster_for_path(
@@ -1529,31 +1565,75 @@ pub fn try_get_cached_poster_for_path(
     if !source_path.is_file() || is_image_source_path(source_path) {
         return None;
     }
-    let (_, final_path, rel_path, cache_key) =
-        poster_cache_target(preview_dir, source_path).ok()?;
-    let existing = std::fs::metadata(&final_path).ok()?;
-    if existing.is_file() && existing.len() >= 256 {
-        // Validate cached image decodability; evict corrupt files so callers regenerate cleanly.
-        if image::open(&final_path).is_ok() {
-            return Some(CachedPosterInfo {
-                abs_path: final_path,
-                rel_path,
-                cache_key,
-                size_bytes: existing.len(),
-                cached: true,
-            });
+    let app_data_dir = app_data_dir_from_preview_dir(preview_dir);
+    for encrypted in [true, false] {
+        let (_, final_path, rel_path, cache_key) =
+            poster_cache_target_for_mode(preview_dir, source_path, encrypted).ok()?;
+        let Ok(existing) = std::fs::metadata(&final_path) else {
+            continue;
+        };
+        if existing.is_file() && existing.len() >= 256 {
+            if crate::cache_crypto::load_cached_image(app_data_dir, &final_path).is_ok() {
+                return Some(CachedPosterInfo {
+                    abs_path: final_path,
+                    rel_path,
+                    cache_key,
+                    size_bytes: existing.len(),
+                    cached: true,
+                });
+            }
+            let _ = std::fs::remove_file(&final_path);
         }
-        let _ = std::fs::remove_file(&final_path);
     }
     None
 }
 
-/// Resolve a cached poster JPEG from local disk even when the original media drive is dismounted.
-/// 1. When mounted (`source_path.is_file()`), validates freshness via live metadata and backfills SQLite index.
-/// 2. When offline (or not matched by live metadata), queries SQLite `cache_entries` / `cache_entry_owners`
-///    by `source_path` and `job_id`.
-/// 3. Falls back to reconstructing the hash from stored `(input_bytes, mtime_secs)` so posters generated
-///    before SQLite owner indexing also work offline immediately.
+fn maybe_migrate_poster_on_read(
+    db: &crate::db::Database,
+    preview_dir: &Path,
+    info: CachedPosterInfo,
+    encrypt: bool,
+) -> CachedPosterInfo {
+    if !encrypt || crate::cache_crypto::is_encrypted_path(&info.abs_path) {
+        return info;
+    }
+    let Ok(raw) = std::fs::read(&info.abs_path) else {
+        return info;
+    };
+    if crate::cache_crypto::is_encrypted_bytes(&raw) {
+        return info;
+    }
+    let enc_path = info
+        .abs_path
+        .with_extension(crate::cache_crypto::ENCRYPTED_EXT);
+    let Ok(size_bytes) =
+        crate::cache_crypto::write_cache_file_atomic(&db.app_data_dir, &enc_path, &raw, true)
+    else {
+        return info;
+    };
+    let _ = std::fs::remove_file(&info.abs_path);
+    let rel_path = enc_path
+        .strip_prefix(preview_dir)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| {
+            let fname = enc_path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            format!("posters/{fname}")
+        });
+    CachedPosterInfo {
+        abs_path: enc_path,
+        rel_path,
+        cache_key: info.cache_key,
+        size_bytes,
+        cached: true,
+    }
+}
+
+/// Resolve a cached poster from local disk even when the original media drive is dismounted.
+/// Supports both plaintext `.jpg` and encrypted `.msenc` posters, and opportunistically
+/// encrypts plaintext posters on read when `encrypt_image_caches` is enabled.
 pub fn try_get_cached_poster_offline(
     db: &crate::db::Database,
     preview_dir: &Path,
@@ -1566,14 +1646,17 @@ pub fn try_get_cached_poster_offline(
     if src_str.is_empty() || src_str.starts_with("mock://") || is_image_source_path(source_path) {
         return None;
     }
+    let encrypt = crate::cache::get_cache_preferences(db).encrypt_image_caches;
 
     // 1. Live metadata hit (when drive is mounted): guarantees freshness and backfills SQLite owners.
     if source_path.is_file() {
         if let Some(info) = try_get_cached_poster_for_path(preview_dir, source_path) {
+            let info = maybe_migrate_poster_on_read(db, preview_dir, info, encrypt);
+            let ns = poster_namespace(crate::cache_crypto::is_encrypted_path(&info.abs_path));
             crate::cache::register_cache_entry(
                 db,
                 &info.cache_key,
-                "posters",
+                ns,
                 &info.abs_path,
                 Some("source"),
                 Some(&src_str),
@@ -1583,7 +1666,7 @@ pub fn try_get_cached_poster_offline(
                 crate::cache::register_cache_entry(
                     db,
                     &info.cache_key,
-                    "posters",
+                    ns,
                     &info.abs_path,
                     Some("job"),
                     Some(jid),
@@ -1595,12 +1678,24 @@ pub fn try_get_cached_poster_offline(
     }
 
     // 2. Direct SQLite owner -> cache_key -> local cached file lookup (works when drive is unmounted).
-    let db_hit = crate::cache::lookup_cached_entry_for_owner(db, "posters", "source", &src_str)
-        .or_else(|| {
-            job_id.and_then(|jid| {
-                crate::cache::lookup_cached_entry_for_owner(db, "posters", "job", jid)
-            })
-        });
+    let namespaces = if encrypt {
+        ["posters_enc", "posters"]
+    } else {
+        ["posters", "posters_enc"]
+    };
+    let mut db_hit = None;
+    for ns in namespaces {
+        db_hit = crate::cache::lookup_cached_entry_for_owner(db, ns, "source", &src_str).or_else(
+            || {
+                job_id.and_then(|jid| {
+                    crate::cache::lookup_cached_entry_for_owner(db, ns, "job", jid)
+                })
+            },
+        );
+        if db_hit.is_some() {
+            break;
+        }
+    }
     if let Some((cache_key, abs_path, size_bytes)) = db_hit {
         let rel_path = abs_path
             .strip_prefix(preview_dir)
@@ -1612,48 +1707,83 @@ pub fn try_get_cached_poster_offline(
                     .unwrap_or_default();
                 format!("posters/{fname}")
             });
-        return Some(CachedPosterInfo {
+        let info = CachedPosterInfo {
             abs_path,
             rel_path,
             cache_key,
             size_bytes,
             cached: true,
-        });
+        };
+        let info = maybe_migrate_poster_on_read(db, preview_dir, info, encrypt);
+        if encrypt && crate::cache_crypto::is_encrypted_path(&info.abs_path) {
+            crate::cache::register_cache_entry(
+                db,
+                &info.cache_key,
+                "posters_enc",
+                &info.abs_path,
+                Some("source"),
+                Some(&src_str),
+                info.size_bytes,
+            );
+            if let Some(jid) = job_id {
+                crate::cache::register_cache_entry(
+                    db,
+                    &info.cache_key,
+                    "posters_enc",
+                    &info.abs_path,
+                    Some("job"),
+                    Some(jid),
+                    info.size_bytes,
+                );
+            }
+        }
+        return Some(info);
     }
 
     // 3. Fallback for pre-indexed posters: reconstruct content-addressed path from stored job metadata.
     if let (Some(bytes), Some(mt)) = (input_bytes, mtime_secs) {
-        let (_, final_path, rel_path, cache_key) =
-            poster_cache_target_from_meta(preview_dir, source_path, bytes, mt);
-        if let Ok(existing) = std::fs::metadata(&final_path) {
-            if existing.is_file() && existing.len() >= 256 {
-                crate::cache::register_cache_entry(
-                    db,
-                    &cache_key,
-                    "posters",
-                    &final_path,
-                    Some("source"),
-                    Some(&src_str),
-                    existing.len(),
-                );
-                if let Some(jid) = job_id {
+        for enc_mode in [true, false] {
+            let (_, final_path, rel_path, cache_key) = poster_cache_target_from_meta_for_mode(
+                preview_dir,
+                source_path,
+                bytes,
+                mt,
+                enc_mode,
+            );
+            if let Ok(existing) = std::fs::metadata(&final_path) {
+                if existing.is_file() && existing.len() >= 256 {
+                    let info = CachedPosterInfo {
+                        abs_path: final_path,
+                        rel_path,
+                        cache_key,
+                        size_bytes: existing.len(),
+                        cached: true,
+                    };
+                    let info = maybe_migrate_poster_on_read(db, preview_dir, info, encrypt);
+                    let ns =
+                        poster_namespace(crate::cache_crypto::is_encrypted_path(&info.abs_path));
                     crate::cache::register_cache_entry(
                         db,
-                        &cache_key,
-                        "posters",
-                        &final_path,
-                        Some("job"),
-                        Some(jid),
-                        existing.len(),
+                        &info.cache_key,
+                        ns,
+                        &info.abs_path,
+                        Some("source"),
+                        Some(&src_str),
+                        info.size_bytes,
                     );
+                    if let Some(jid) = job_id {
+                        crate::cache::register_cache_entry(
+                            db,
+                            &info.cache_key,
+                            ns,
+                            &info.abs_path,
+                            Some("job"),
+                            Some(jid),
+                            info.size_bytes,
+                        );
+                    }
+                    return Some(info);
                 }
-                return Some(CachedPosterInfo {
-                    abs_path: final_path,
-                    rel_path,
-                    cache_key,
-                    size_bytes: existing.len(),
-                    cached: true,
-                });
             }
         }
     }
@@ -1679,7 +1809,7 @@ pub fn prune_poster_cache(cache_dir: &Path, keep_file: &Path, max_total_bytes: u
         }
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-        if name.ends_with(".tmp.jpg") {
+        if name.ends_with(".tmp.jpg") || name.contains(".tmp.") {
             if now
                 .duration_since(modified)
                 .map(|d| d.as_secs() > 300)
@@ -1689,7 +1819,7 @@ pub fn prune_poster_cache(cache_dir: &Path, keep_file: &Path, max_total_bytes: u
             }
             continue;
         }
-        if !name.ends_with(".jpg") {
+        if !name.ends_with(".jpg") && !name.ends_with(".msenc") {
             continue;
         }
         let len = meta.len();
@@ -1865,15 +1995,102 @@ fn extract_poster_jpeg_ffmpeg(
     Ok(())
 }
 
+/// Extract a single poster JPEG frame directly to memory (`image2pipe` / `mjpeg`) so
+/// encrypted cache mode never writes plaintext poster bytes to disk.
+fn extract_poster_jpeg_bytes_ffmpeg(
+    ffmpeg_path: &Path,
+    source_path: &Path,
+    seek_secs: f64,
+    should_cancel: &dyn Fn() -> bool,
+) -> Result<Vec<u8>, String> {
+    if should_cancel() {
+        return Err(POSTER_PREEMPTED_ERR.to_string());
+    }
+    let mut args: Vec<String> = vec!["-hide_banner".into(), "-v".into(), "error".into()];
+    if seek_secs > 0.05 {
+        args.push("-ss".into());
+        args.push(format!("{seek_secs:.2}"));
+    }
+    args.extend([
+        "-i".into(),
+        source_path.to_string_lossy().to_string(),
+        "-an".into(),
+        "-sn".into(),
+        "-dn".into(),
+        "-frames:v".into(),
+        "1".into(),
+        "-vf".into(),
+        "scale='min(480,iw)':-2,format=yuvj420p".into(),
+        "-f".into(),
+        "image2pipe".into(),
+        "-vcodec".into(),
+        "mjpeg".into(),
+        "-q:v".into(),
+        "5".into(),
+        "pipe:1".into(),
+    ]);
+
+    let mut cmd = Command::new(ffmpeg_path);
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed launching FFmpeg for poster: {e}"))?;
+
+    let stdout_handle = child.stdout.take().map(|mut so| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = so.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let (status, stderr_buf) =
+        wait_child_with_cancel_and_timeout(child, POSTER_EXTRACT_TIMEOUT, should_cancel)?;
+    let stdout_buf = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    if !status.success() {
+        let tail = stderr_buf
+            .lines()
+            .rev()
+            .take(2)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join(" | ");
+        return Err(if tail.is_empty() {
+            "FFmpeg poster extraction failed.".to_string()
+        } else {
+            tail
+        });
+    }
+    if stdout_buf.len() < 256 {
+        return Err("Extracted poster image was empty.".to_string());
+    }
+    Ok(stdout_buf)
+}
+
 /// Consolidated multi-point poster extractor shared by Tauri UI, GPUI, and Catalog.
 /// Seeks up to 5 keyframe timestamps, scores brightness/contrast/edge sharpness,
-/// rejects black/flat frames, and caches the winning `<=480px` JPEG under `preview_dir/posters`.
-pub fn ensure_smart_poster_cached(
+/// rejects black/flat frames, and caches the winning `<=480px` JPEG under `preview_dir/posters`
+/// (plaintext `.jpg` or encrypted `.msenc` when `encrypt` is true, with zero plaintext disk writes).
+pub fn ensure_smart_poster_cached_with_crypto(
     ffmpeg_path: &Path,
     preview_dir: &Path,
     source_path: &Path,
     duration_secs: Option<f64>,
     prune_cache: bool,
+    encrypt: bool,
     should_cancel: &dyn Fn() -> bool,
 ) -> Result<CachedPosterInfo, String> {
     if !source_path.is_file() {
@@ -1883,7 +2100,8 @@ pub fn ensure_smart_poster_cached(
         return Err("Source file is already an image.".to_string());
     }
 
-    let (cache_dir, final_path, rel_path, hash) = poster_cache_target(preview_dir, source_path)?;
+    let (cache_dir, final_path, rel_path, hash) =
+        poster_cache_target_for_mode(preview_dir, source_path, encrypt)?;
     std::fs::create_dir_all(&cache_dir)
         .map_err(|e| format!("Cannot create poster cache dir: {e}"))?;
 
@@ -1904,6 +2122,97 @@ pub fn ensure_smart_poster_cached(
     }
 
     let candidates = poster_candidate_timestamps(duration_secs);
+
+    if encrypt {
+        let app_data_dir = app_data_dir_from_preview_dir(preview_dir);
+        let mut best: Option<(Vec<u8>, FrameQualityScore)> = None;
+        let mut last_err: Option<String> = None;
+
+        for ts in candidates.iter().copied() {
+            if should_cancel() {
+                return Err(POSTER_PREEMPTED_ERR.to_string());
+            }
+            match extract_poster_jpeg_bytes_ffmpeg(ffmpeg_path, source_path, ts, should_cancel) {
+                Ok(bytes) => {
+                    let score = image::load_from_memory(&bytes)
+                        .ok()
+                        .map(|img| score_thumbnail_image(&img))
+                        .unwrap_or(FrameQualityScore {
+                            mean_luma: 0.0,
+                            std_luma: 0.0,
+                            edge_energy: 0.0,
+                            is_usable: false,
+                            composite: 0.0,
+                        });
+                    let is_better = best
+                        .as_ref()
+                        .map(|(_, prev)| score.composite > prev.composite)
+                        .unwrap_or(true);
+                    if is_better {
+                        best = Some((bytes, score));
+                    }
+                    if score.is_usable
+                        && (38.0..=220.0).contains(&score.mean_luma)
+                        && score.std_luma >= 28.0
+                        && score.edge_energy >= 9.0
+                    {
+                        break;
+                    }
+                }
+                Err(err) if err == POSTER_PREEMPTED_ERR => return Err(err),
+                Err(err) => {
+                    let timed_out = err == POSTER_TIMEOUT_ERR;
+                    last_err = Some(err);
+                    if timed_out {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if best.is_none() {
+            match extract_poster_jpeg_bytes_ffmpeg(ffmpeg_path, source_path, 0.0, should_cancel) {
+                Ok(bytes) => {
+                    let score = image::load_from_memory(&bytes)
+                        .ok()
+                        .map(|img| score_thumbnail_image(&img))
+                        .unwrap_or(FrameQualityScore {
+                            mean_luma: 0.0,
+                            std_luma: 0.0,
+                            edge_energy: 0.0,
+                            is_usable: false,
+                            composite: 0.0,
+                        });
+                    best = Some((bytes, score));
+                }
+                Err(err) => return Err(last_err.unwrap_or(err)),
+            }
+        }
+
+        let (best_bytes, _) = best.ok_or_else(|| {
+            last_err.unwrap_or_else(|| "Failed to extract a video poster frame.".to_string())
+        })?;
+        if image::load_from_memory(&best_bytes).is_err() {
+            return Err("Extracted poster image failed validation.".to_string());
+        }
+        let size_bytes = crate::cache_crypto::write_cache_file_atomic(
+            app_data_dir,
+            &final_path,
+            &best_bytes,
+            true,
+        )?;
+        if prune_cache {
+            prune_poster_cache(&cache_dir, &final_path, 150 * 1024 * 1024);
+        }
+        return Ok(CachedPosterInfo {
+            abs_path: final_path,
+            rel_path,
+            cache_key: hash,
+            size_bytes,
+            cached: false,
+        });
+    }
+
     let run_id = uuid::Uuid::new_v4();
     let mut best: Option<(PathBuf, FrameQualityScore)> = None;
     let mut last_err: Option<String> = None;
@@ -2004,6 +2313,25 @@ pub fn ensure_smart_poster_cached(
     })
 }
 
+pub fn ensure_smart_poster_cached(
+    ffmpeg_path: &Path,
+    preview_dir: &Path,
+    source_path: &Path,
+    duration_secs: Option<f64>,
+    prune_cache: bool,
+    should_cancel: &dyn Fn() -> bool,
+) -> Result<CachedPosterInfo, String> {
+    ensure_smart_poster_cached_with_crypto(
+        ffmpeg_path,
+        preview_dir,
+        source_path,
+        duration_secs,
+        prune_cache,
+        false,
+        should_cancel,
+    )
+}
+
 /// Validate a completed poster temp file (size >= 256 bytes and decodable image), atomically
 /// rename it into `final_path`, and optionally prune the poster cache directory.
 /// Shared publication path for both `preview::ensure_smart_poster_cached` and `analysis::extract_sampled_frames`.
@@ -2047,15 +2375,17 @@ pub fn publish_poster_from_temp_file(
     Ok(final_size)
 }
 
-/// Encode a `DynamicImage` into a unique temp file inside the poster cache directory, validate it,
-/// and atomically publish it to the canonical poster cache path for `source_path`.
-pub fn publish_poster_image(
+/// Encode a `DynamicImage` and atomically publish it to the canonical poster cache path
+/// (plaintext `.jpg` or encrypted `.msenc` when `encrypt` is true).
+pub fn publish_poster_image_with_crypto(
     preview_dir: &Path,
     source_path: &Path,
     img: &image::DynamicImage,
     prune_cache: bool,
+    encrypt: bool,
 ) -> Result<CachedPosterInfo, String> {
-    let (cache_dir, final_path, rel_path, hash) = poster_cache_target(preview_dir, source_path)?;
+    let (cache_dir, final_path, rel_path, hash) =
+        poster_cache_target_for_mode(preview_dir, source_path, encrypt)?;
     if final_path.is_file() {
         if let Ok(meta) = std::fs::metadata(&final_path) {
             if meta.len() >= 256 {
@@ -2071,9 +2401,32 @@ pub fn publish_poster_image(
     }
     std::fs::create_dir_all(&cache_dir)
         .map_err(|e| format!("Failed creating poster cache dir: {e}"))?;
+    let poster_img = img.thumbnail(480, 480);
+    if encrypt {
+        let mut jpeg_buf = Vec::new();
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg_buf, 85);
+        enc.encode_image(&poster_img.to_rgb8())
+            .map_err(|e| format!("Failed encoding poster JPEG: {e}"))?;
+        let app_data_dir = app_data_dir_from_preview_dir(preview_dir);
+        let size_bytes = crate::cache_crypto::write_cache_file_atomic(
+            app_data_dir,
+            &final_path,
+            &jpeg_buf,
+            true,
+        )?;
+        if prune_cache {
+            prune_poster_cache(&cache_dir, &final_path, 150 * 1024 * 1024);
+        }
+        return Ok(CachedPosterInfo {
+            abs_path: final_path,
+            rel_path,
+            cache_key: hash,
+            size_bytes,
+            cached: false,
+        });
+    }
     let run_id = uuid::Uuid::new_v4().simple().to_string();
     let temp_path = cache_dir.join(format!("poster_{hash}_{run_id}.tmp.jpg"));
-    let poster_img = img.thumbnail(480, 480);
     if let Err(e) = poster_img.save(&temp_path) {
         let _ = std::fs::remove_file(&temp_path);
         return Err(format!("Failed writing poster temp file: {e}"));
@@ -2086,6 +2439,17 @@ pub fn publish_poster_image(
         size_bytes,
         cached: false,
     })
+}
+
+/// Encode a `DynamicImage` into a unique temp file inside the poster cache directory, validate it,
+/// and atomically publish it to the canonical poster cache path for `source_path`.
+pub fn publish_poster_image(
+    preview_dir: &Path,
+    source_path: &Path,
+    img: &image::DynamicImage,
+    prune_cache: bool,
+) -> Result<CachedPosterInfo, String> {
+    publish_poster_image_with_crypto(preview_dir, source_path, img, prune_cache, false)
 }
 
 #[cfg(test)]

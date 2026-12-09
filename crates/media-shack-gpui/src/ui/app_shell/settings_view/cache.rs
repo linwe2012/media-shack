@@ -444,6 +444,85 @@ impl SettingsView {
                                             }),
                                     )
                             }))
+                            // File Cache Encryption toggle row
+                            .child({
+                                let enc_enabled = prefs_snapshot.encrypt_image_caches;
+                                let prefs_for_enc = prefs_snapshot.clone();
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(14.0))
+                                    .py(px(7.0))
+                                    .border_b_1()
+                                    .border_color(Palette::border())
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(Palette::text())
+                                                    .child("Encrypt cached thumbnails & posters"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(Palette::muted())
+                                                    .child("Encrypt cached posters, storyboards, and analysis frames on disk using a local per-user key. Existing cached images migrate in the background."),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_end()
+                                            .w(px(164.0))
+                                            .flex_shrink_0()
+                                            .child(
+                                                div()
+                                                    .id("st-cache-tog-encrypt-images")
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .cursor_pointer()
+                                                    .on_click(self.app_listener_local(cx, move |this, _, _, _cx| {
+                                                        if this.settings.cache_busy {
+                                                            return;
+                                                        }
+                                                        let mut next = prefs_for_enc.clone();
+                                                        next.encrypt_image_caches = !enc_enabled;
+                                                        match this.backend.save_cache_preferences(&next) {
+                                                            Ok(ov) => {
+                                                                this.settings.cache_overview = Some(ov);
+                                                                this.settings.settings_banner_is_error = false;
+                                                                this.settings.settings_banner = Some(if next.encrypt_image_caches {
+                                                                    "Cache encryption enabled. Existing cached posters and thumbnails are being encrypted in the background.".to_string()
+                                                                } else {
+                                                                    "Cache encryption disabled. Existing encrypted caches are being decrypted in the background.".to_string()
+                                                                });
+                                                            }
+                                                            Err(e) => {
+                                                                this.settings.settings_banner_is_error = true;
+                                                                this.settings.settings_banner = Some(e);
+                                                            }
+                                                        }
+                                                    }))
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(Palette::muted())
+                                                            .child(if enc_enabled { "On" } else { "Off" }),
+                                                    )
+                                                    .child(render_toggle_pill(enc_enabled)),
+                                            ),
+                                    )
+                            })
                             // In-memory GPUI scalar row cache row
                             .child(
                                 div()

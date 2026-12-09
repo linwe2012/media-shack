@@ -274,8 +274,124 @@ impl AppService {
         &self,
         prefs: &CachePreferences,
     ) -> Result<CacheOverview, String> {
+        let prev = crate::cache::get_cache_preferences(&self.scheduler.db);
         save_cache_preferences(&self.scheduler.db, prefs)?;
+        if prev.encrypt_image_caches != prefs.encrypt_image_caches {
+            let _ = self.spawn_cache_encryption_migration(prefs.encrypt_image_caches);
+        }
         get_cache_overview(&self.scheduler.db)
+    }
+
+    pub fn spawn_cache_encryption_migration(&self, encrypt: bool) -> Result<(), String> {
+        let label = if encrypt {
+            "Encrypt cached thumbnails & posters"
+        } else {
+            "Decrypt cached thumbnails & posters"
+        };
+        let task = self.task_manager.enqueue_task(
+            "cache_encryption_migration",
+            "cache",
+            Vec::new(),
+            2,
+            "disk_io",
+            serde_json::json!({ "encrypt": encrypt, "label": label }),
+        )?;
+        let (cancel, _pause) = self.task_manager.register_control_flags(&task.id);
+        let db = self.scheduler.db.clone();
+        let tm = self.task_manager.clone();
+        let sched = self.scheduler.clone();
+        let tid = task.id.clone();
+        let attempt_gen = task.attempt_generation;
+        sched.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
+        std::thread::spawn(move || {
+            let Some(_permit) = tm.acquire_resource_permit("disk_io", Some(&cancel)) else {
+                let _ = tm.update_task_progress_for_attempt(
+                    &tid,
+                    attempt_gen,
+                    "canceled",
+                    0.0,
+                    Some("Canceled before start"),
+                    None,
+                );
+                sched.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
+                return;
+            };
+            let start_msg = if encrypt {
+                "Encrypting cached posters & thumbnails…"
+            } else {
+                "Decrypting cached posters & thumbnails…"
+            };
+            let _ = tm.update_task_progress_for_attempt(
+                &tid,
+                attempt_gen,
+                "running",
+                5.0,
+                Some(start_msg),
+                None,
+            );
+            sched.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
+            let verb = if encrypt { "Encrypting" } else { "Decrypting" };
+            let mut last_pct = 5usize;
+            match crate::cache_crypto::migrate_image_caches(&db, encrypt, Some(&cancel), |done, total| {
+                if let Some(raw_pct) = (done * 100).checked_div(total) {
+                    let pct = raw_pct.clamp(5, 99);
+                    if pct >= last_pct + 5 || done == total {
+                        last_pct = pct;
+                        let msg = format!("{verb} cached images ({done}/{total})…");
+                        let _ = tm.update_task_progress_for_attempt(
+                            &tid,
+                            attempt_gen,
+                            "running",
+                            pct as f64,
+                            Some(&msg),
+                            None,
+                        );
+                        sched.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
+                    }
+                }
+            }) {
+                Ok(rep) => {
+                    let verb_past = if encrypt { "Encrypted" } else { "Decrypted" };
+                    let summary = if rep.cancelled {
+                        format!(
+                            "Canceled after {verb_past} {} cached image(s)",
+                            rep.converted
+                        )
+                    } else if rep.converted == 0 {
+                        "All cached images already match setting".to_string()
+                    } else {
+                        format!("{verb_past} {} cached image(s)", rep.converted)
+                    };
+                    let st = if rep.cancelled {
+                        "canceled"
+                    } else {
+                        "completed"
+                    };
+                    let _ = tm.update_task_progress_for_attempt(
+                        &tid,
+                        attempt_gen,
+                        st,
+                        if rep.cancelled { last_pct as f64 } else { 100.0 },
+                        Some(&summary),
+                        None,
+                    );
+                    sched.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
+                    sched.emit_snapshot_changed();
+                }
+                Err(e) => {
+                    let _ = tm.update_task_progress_for_attempt(
+                        &tid,
+                        attempt_gen,
+                        "failed",
+                        0.0,
+                        None,
+                        Some(&e),
+                    );
+                    sched.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
+                }
+            }
+        });
+        Ok(())
     }
 
     pub fn clear_cache_category(&self, category_id: &str) -> Result<CacheClearResult, String> {

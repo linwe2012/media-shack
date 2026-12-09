@@ -5435,36 +5435,30 @@ dependencies = [
 
 [[package]]
 name = "media-shack"
-version = "0.4.32"
+version = "0.4.36"
 dependencies = [
  "blake3",
  "chrono",
  "image",
- "libc",
  "media-shack-core",
  "objc2 0.6.5",
- "rayon",
- "regex",
  "rusqlite",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tauri",
  "tauri-build",
  "tauri-plugin-decorum",
  "tauri-plugin-dialog",
  "tempfile",
  "tokio",
- "ureq",
  "uuid",
  "window-vibrancy",
  "windows 0.58.0",
- "windows-sys 0.59.0",
 ]
 
 [[package]]
 name = "media-shack-core"
-version = "0.4.32"
+version = "0.4.36"
 dependencies = [
  "blake3",
  "chrono",
@@ -5474,6 +5468,7 @@ dependencies = [
  "pure-onnx-ocr",
  "rayon",
  "regex",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",
@@ -5490,7 +5485,7 @@ dependencies = [
 
 [[package]]
 name = "media-shack-gpui"
-version = "0.4.32"
+version = "0.4.36"
 dependencies = [
  "chrono",
  "gpui-kit",
