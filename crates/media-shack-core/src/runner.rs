@@ -848,6 +848,45 @@ Conversion failed!
 
     #[cfg(unix)]
     #[test]
+    fn cargo_test_harness_runs_the_requested_supervised_command() {
+        use crate::models::ProcessPriority;
+        use crate::platform::spawn_supervised_ffmpeg;
+        use std::io::Read;
+        use std::path::Path;
+
+        let args = vec![
+            "-c".to_string(),
+            "printf supervisor-command-ran".to_string(),
+        ];
+        let mut supervised =
+            spawn_supervised_ffmpeg(Path::new("/bin/sh"), &args, ProcessPriority::Normal)
+                .expect("spawn supervised shell");
+        let mut stdout = Vec::new();
+        supervised
+            .stdout
+            .take()
+            .expect("stdout pipe")
+            .read_to_end(&mut stdout)
+            .expect("read child stdout");
+        let status = supervised.child.wait().expect("wait for child");
+        let mut stderr = Vec::new();
+        supervised
+            .stderr
+            .take()
+            .expect("stderr pipe")
+            .read_to_end(&mut stderr)
+            .expect("read child stderr");
+
+        assert!(
+            status.success(),
+            "child failed: {}",
+            String::from_utf8_lossy(&stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&stdout), "supervisor-command-ran");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn kill_group_terminates_supervised_child_and_closes_pipes_promptly() {
         use crate::models::ProcessPriority;
         use crate::platform::spawn_supervised_ffmpeg;

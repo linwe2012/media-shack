@@ -15,6 +15,7 @@
   import EmptyMediaActions from './components/EmptyMediaActions.svelte';
   import EncodeQueueRows from './EncodeQueueRows.svelte';
   import DriveOfflineBanner from './encode/DriveOfflineBanner.svelte';
+  import MissingFfmpegBanner from './components/MissingFfmpegBanner.svelte';
   import EncodeBanners from './encode/EncodeBanners.svelte';
   import EncodeLoadMoreBar from './encode/EncodeLoadMoreBar.svelte';
   import FilterRulesDrawer from './encode/FilterRulesDrawer.svelte';
@@ -483,6 +484,7 @@
           </div>
 
           <DriveOfflineBanner />
+          <MissingFfmpegBanner />
 
           <!-- Mode A: Explore & Triage -->
           <ExploreWorkspace />

@@ -2272,6 +2272,150 @@ impl MediaShackApp {
             .into_any_element()
     }
 
+    fn render_missing_ffmpeg_banner(&self, cx: &mut Context<Self>) -> AnyElement {
+        let downloading = self.settings.resource_downloading.as_deref() == Some("ffmpeg")
+            || self.settings.resource_downloading.as_deref() == Some("all_missing");
+        let err_text = if !downloading {
+            self.settings.resource_download_error.clone()
+        } else {
+            None
+        };
+        let dl_text = if downloading {
+            if let Some(prog) =
+                crate::intelligence::get_model_download_progress("ffmpeg").filter(|p| p.active)
+            {
+                let pct = prog
+                    .percent
+                    .map(|p| format!("{p:.0}%"))
+                    .unwrap_or_else(|| "…".to_string());
+                let size = match prog.total_bytes {
+                    Some(total) => format!(
+                        "{} / {}",
+                        format_bytes(prog.downloaded_bytes),
+                        format_bytes(total)
+                    ),
+                    None => format_bytes(prog.downloaded_bytes),
+                };
+                format!("Downloading FFmpeg & ffprobe ({pct}) · {size}")
+            } else {
+                "Downloading FFmpeg & ffprobe…".to_string()
+            }
+        } else if let Some(ref e) = err_text {
+            format!("FFmpeg download failed: {e}")
+        } else {
+            "FFmpeg & ffprobe not found — download once (~75–205 MB) to enable previews, probing, encoding, and repair."
+                .to_string()
+        };
+        let is_err = err_text.is_some();
+        let accent = if is_err {
+            Palette::danger()
+        } else {
+            Palette::warn()
+        };
+        let bg = if is_err {
+            Palette::danger_soft()
+        } else {
+            Palette::warn_soft()
+        };
+
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .min_h(px(32.0))
+            .gap(px(8.0))
+            .px(px(10.0))
+            .py(px(4.0))
+            .rounded(px(8.0))
+            .bg(bg)
+            .border_1()
+            .border_color(accent)
+            .text_xs()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(accent)
+                    .child(dl_text),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .flex_shrink_0()
+                    .child({
+                        let mut btn = div()
+                            .id("bn-download-ffmpeg")
+                            .px(px(8.0))
+                            .py(px(2.0))
+                            .rounded(px(6.0))
+                            .bg(if downloading {
+                                Palette::surface_elevated()
+                            } else {
+                                Palette::accent()
+                            })
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if downloading {
+                                Palette::muted()
+                            } else {
+                                Palette::accent_fg()
+                            });
+                        if !downloading {
+                            btn = btn
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.start_resource_download("ffmpeg", false, cx);
+                                }));
+                        }
+                        btn.child(if downloading {
+                            "Downloading…"
+                        } else if is_err {
+                            "Retry Download"
+                        } else {
+                            "Download FFmpeg (~75 MB)"
+                        })
+                    })
+                    .child(
+                        div()
+                            .id("bn-locate-ffmpeg")
+                            .px(px(8.0))
+                            .py(px(2.0))
+                            .rounded(px(6.0))
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(Palette::border_strong())
+                            .bg(Palette::surface())
+                            .text_color(Palette::text())
+                            .hover(|s| s.bg(Palette::hover_bg()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.tools_modal_open = true;
+                                cx.notify();
+                            }))
+                            .child("Locate Manually…"),
+                    )
+                    .child(
+                        div()
+                            .id("bn-dismiss-ffmpeg")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .rounded(px(5.0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(Palette::hover_bg()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.ffmpeg_banner_dismissed = true;
+                                cx.notify();
+                            }))
+                            .child(lucide_icon(IconName::X, 12.0, accent)),
+                    ),
+            )
+            .into_any_element()
+    }
+
     pub(in crate::ui) fn render_workspace_main(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let total_count = self.filter.cached_active_count;
         let active_tab = self.active_tab();
@@ -2297,6 +2441,12 @@ impl MediaShackApp {
 
         if let Some(probes_banner) = self.render_pending_probes_banner(cx) {
             container = container.child(probes_banner);
+        }
+
+        if self.meta.as_ref().is_some_and(|s| !s.tools.discovered)
+            && !self.settings.ffmpeg_banner_dismissed
+        {
+            container = container.child(self.render_missing_ffmpeg_banner(cx));
         }
 
         if self.has_paused_waiting_jobs() {

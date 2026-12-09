@@ -821,6 +821,7 @@ impl MediaShackApp {
                 ui_settings,
                 optional_tools,
                 tools_modal_open: false,
+                ffmpeg_banner_dismissed: false,
                 update_checking: false,
                 update_badge_text: "Up to date".to_string(),
                 settings_banner: None,

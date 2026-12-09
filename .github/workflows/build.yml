@@ -133,6 +133,7 @@ jobs:
         with:
           shared-key: "${{ matrix.name }}"
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Cache pinned Cargo Tauri CLI (2.12.6)
         id: tauri-cli-cache
@@ -256,7 +257,7 @@ jobs:
           key: tauri-bundler-windows-v1
 
       - name: Build native Tauri bundle
-        run: cargo tauri build --target ${{ matrix.rust_target }} --config src-tauri/tauri.bundle.json --ci
+        run: cargo tauri build --target ${{ matrix.rust_target }} --config ${{ runner.os == 'Windows' && 'src-tauri/tauri.bundle.windows.json' || 'src-tauri/tauri.bundle.json' }} --ci ${{ matrix.build_gpui && '-- -p media-shack -p media-shack-gpui' || '' }}
 
       - name: Package Windows portable zip
         if: runner.os == 'Windows'
@@ -264,22 +265,18 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $target = '${{ matrix.rust_target }}'
-          cargo build --release -p media-shack --target $target --bin video-recover
-          if ($LASTEXITCODE -ne 0) { throw "video-recover release build failed" }
-
           $ver = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
           $relDir = "target/$target/release"
+          if (-not (Test-Path "$relDir/video-recover.exe")) { throw "video-recover release binary missing after Tauri build" }
           $stage = "$env:RUNNER_TEMP/portable-stage"
           if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
-          New-Item -ItemType Directory -Force -Path "$stage/binaries" | Out-Null
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "src-tauri/binaries/libmpv/libmpv-2.dll" "$stage/libmpv-2.dll" -Force
-          New-Item -ItemType Directory -Force -Path "$stage/workers" | Out-Null
 
           Copy-Item "$relDir/media-shack.exe" "$stage/media-shack.exe" -Force
           Copy-Item "$relDir/video-recover.exe" "$stage/video-recover.exe" -Force
-          Copy-Item "src-tauri/binaries/ffmpeg-$target.exe" "$stage/binaries/ffmpeg.exe" -Force
-          Copy-Item "src-tauri/binaries/ffprobe-$target.exe" "$stage/binaries/ffprobe.exe" -Force
           if (Test-Path "workers/ml_worker.py") {
+            New-Item -ItemType Directory -Force -Path "$stage/workers" | Out-Null
             Copy-Item "workers/ml_worker.py" "$stage/workers/ml_worker.py" -Force
           }
 
@@ -290,7 +287,8 @@ jobs:
 
           - Executable: media-shack.exe
           - CLI Recovery Tool: video-recover.exe
-          - Bundled Sidecars: binaries\ffmpeg.exe, binaries\ffprobe.exe, workers\ml_worker.py
+          - Bundled Libraries: libmpv-2.dll
+          - FFmpeg & ffprobe: Downloaded on demand inside the app (stored in .\data\tools\bin\), or auto-detected from binaries\ or PATH
           - Persistent Data & Cache: .\data\ (created on first launch; preserved on update)
 
           Updating:
@@ -310,8 +308,6 @@ jobs:
           set -euo pipefail
           TARGET="${{ matrix.rust_target }}"
           VER="$(node -p "require('./src-tauri/tauri.conf.json').version")"
-          cargo build --release -p media-shack-gpui --target "$TARGET"
-          cargo build --release -p media-shack --target "$TARGET" --bin video-recover
 
           REL_DIR="target/${TARGET}/release"
           OUT_DIR="${REL_DIR}/bundle/gpui"
@@ -373,25 +369,19 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $target = '${{ matrix.rust_target }}'
-          cargo build --release -p media-shack-gpui --target $target
-          if ($LASTEXITCODE -ne 0) { throw "media-shack-gpui release build failed" }
-
           $ver = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
           $relDir = "target/$target/release"
           $stage = "$env:RUNNER_TEMP/gpui-stage"
           if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
-          New-Item -ItemType Directory -Force -Path "$stage/binaries" | Out-Null
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
-          New-Item -ItemType Directory -Force -Path "$stage/workers" | Out-Null
           Copy-Item "$relDir/media-shack-gpui.exe" "$stage/media-shack-gpui.exe" -Force
-          if (Test-Path "$relDir/video-recover.exe") {
-            Copy-Item "$relDir/video-recover.exe" "$stage/video-recover.exe" -Force
-          }
-          Copy-Item "src-tauri/binaries/ffmpeg-$target.exe" "$stage/binaries/ffmpeg.exe" -Force
-          Copy-Item "src-tauri/binaries/ffprobe-$target.exe" "$stage/binaries/ffprobe.exe" -Force
+          if (-not (Test-Path "$relDir/video-recover.exe")) { throw "video-recover release binary missing after Tauri build" }
+          Copy-Item "$relDir/video-recover.exe" "$stage/video-recover.exe" -Force
           Copy-Item "src-tauri/binaries/libmpv/libmpv-2.dll" "$stage/libmpv-2.dll" -Force
           if (-not (Test-Path "$stage/libmpv-2.dll")) { throw "libmpv-2.dll missing from GPUI Windows stage" }
           if (Test-Path "workers/ml_worker.py") {
+            New-Item -ItemType Directory -Force -Path "$stage/workers" | Out-Null
             Copy-Item "workers/ml_worker.py" "$stage/workers/ml_worker.py" -Force
           }
 
@@ -401,8 +391,9 @@ jobs:
           =============================================
 
           - Executable: media-shack-gpui.exe
+          - CLI Recovery Tool: video-recover.exe
           - Bundled Libraries: libmpv-2.dll
-          - Bundled Sidecars: binaries\ffmpeg.exe, binaries\ffprobe.exe, workers\ml_worker.py
+          - FFmpeg & ffprobe: Downloaded on demand inside the app (stored in .\data\tools\bin\), or auto-detected from binaries\ or PATH
           - Persistent Data & Cache: .\data\ (isolated from Tauri edition)
 
           First Launch (Downloaded Zip):
@@ -451,6 +442,7 @@ jobs:
         with:
           shared-key: "test-macos-arm64"
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Compute monthly cache key for bundled media tools
         id: media-cache-date
