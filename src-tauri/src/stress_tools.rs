@@ -159,6 +159,7 @@ pub async fn create_mock_organize_stress_tab(
                     mtime_ns: now * 1_000_000_000,
                     head_hash,
                     link_count: 1,
+                    sampled_blake3: None,
                     full_blake3: Some(full_blake3),
                 }),
                 destination_path: format!("{}.hevc.mkv", source_path),

@@ -232,6 +232,7 @@ pub fn capture_file_identity_impl(path: &Path) -> Result<SourceFingerprint, Stri
         mtime_ns,
         head_hash,
         link_count: meta.nlink(),
+        sampled_blake3: None,
         full_blake3: None,
     })
 }
@@ -284,6 +285,7 @@ pub fn capture_file_identity_impl(path: &Path) -> Result<SourceFingerprint, Stri
         mtime_ns,
         head_hash,
         link_count: info.nNumberOfLinks as u64,
+        sampled_blake3: None,
         full_blake3: None,
     })
 }
