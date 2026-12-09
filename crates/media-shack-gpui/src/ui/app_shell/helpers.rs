@@ -70,6 +70,7 @@ pub(super) fn mode_icon_name(mode: TabType) -> IconName {
     match mode {
         TabType::Explore => IconName::Search,
         TabType::Encode => IconName::Zap,
+        TabType::Edit => IconName::SlidersHorizontal,
         TabType::Organize => IconName::FolderOpen,
         TabType::Repair => IconName::Wrench,
     }
@@ -83,6 +84,7 @@ pub(super) fn mode_accent_color(mode: TabType) -> Rgba {
         return match mode {
             TabType::Explore => rgb(0x0284C7),
             TabType::Encode => rgb(0x059669),
+            TabType::Edit => rgb(0x7C3AED),
             TabType::Organize => rgb(0xB45309),
             TabType::Repair => rgb(0xE11D48),
         };
@@ -90,6 +92,7 @@ pub(super) fn mode_accent_color(mode: TabType) -> Rgba {
     match mode {
         TabType::Explore => rgb(0x38BDF8),
         TabType::Encode => rgb(0x34D399),
+        TabType::Edit => rgb(0xA78BFA),
         TabType::Organize => rgb(0xFBBF24),
         TabType::Repair => rgb(0xFB7185),
     }
@@ -99,6 +102,7 @@ pub(super) fn mode_full_label(mode: TabType) -> &'static str {
     match mode {
         TabType::Explore => "Explore & Triage",
         TabType::Encode => "Transcode Queue",
+        TabType::Edit => "Edit Videos",
         TabType::Organize => "Organize & Deduplicate",
         TabType::Repair => "Repair Videos",
     }

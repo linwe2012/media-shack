@@ -328,6 +328,7 @@ impl MediaShackApp {
                                     }))
                                     .child(match active_mode {
                                         TabType::Explore => "File & Triage",
+                                        TabType::Edit => "Edit Clip",
                                         TabType::Organize => "Collection File",
                                         TabType::Repair => "Damaged Clip",
                                         TabType::Encode => "File",
@@ -2544,6 +2545,10 @@ impl MediaShackApp {
             return container.child(self.render_organize_workspace(cx));
         }
 
+        if active_mode == TabType::Edit && !self.transcode.stats_view_active && total_count > 0 {
+            return container.child(self.render_edit_workspace(cx));
+        }
+
         if total_count == 0 && self.loading_tab_id.is_some() {
             let tab_name = active_tab
                 .map(|t| t.name.clone())
@@ -2589,6 +2594,7 @@ impl MediaShackApp {
             let empty_modes = [
                 (TabType::Explore, "Explore", IconName::Search),
                 (TabType::Encode, "Transcode", IconName::Zap),
+                (TabType::Edit, "Edit", IconName::SlidersHorizontal),
                 (TabType::Organize, "Organize", IconName::FolderOpen),
                 (TabType::Repair, "Repair", IconName::Wrench),
             ];

@@ -16,7 +16,7 @@
 
   $effect(() => {
     const current = v;
-    if (!current || current.mode !== "organize") return;
+    if (!current || (current.mode !== "organize" && current.mode !== "edit")) return;
     tagDraft = "";
     videoLoading = true;
     videoFailed = false;
@@ -58,7 +58,7 @@
       <span class="muted" style="font-size:12px;">{v.message}</span>
     </div>
 
-  {:else if v.mode === "organize"}
+  {:else if v.mode === "edit" || v.mode === "organize"}
     <div class="setup-card">
       <div class="setup-card-head">
         <span class="setup-kicker">Preview</span>
@@ -151,6 +151,7 @@
       <div class="muted tabular-nums" style="font-size:11.5px;">{v.bytesLabel} · {v.metaSummary}</div>
     </div>
 
+    {#if v.mode === "organize"}
     <div class="setup-card">
       <span class="setup-kicker">Tags ({v.tags.length})</span>
       <div class="inline-row" style="gap:4px;flex-wrap:wrap;">
@@ -195,6 +196,7 @@
         </button>
       </div>
     </div>
+    {/if}
 
   {:else if v.mode === "repair"}
     <div class="setup-card">

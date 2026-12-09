@@ -26,6 +26,7 @@ pub mod tasks;
 pub mod tools;
 pub mod updater;
 pub mod verify;
+pub mod video_ops;
 
 pub use app_service::AppService;
 pub use queue_rescan::{

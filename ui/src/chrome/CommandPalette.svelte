@@ -125,6 +125,16 @@
       },
     },
     {
+      id: 'mode-edit',
+      label: 'Switch to Edit Mode',
+      category: 'Workspace',
+      keywords: 'edit merge concat m2ts ts rotate flip lossless video',
+      run: () => {
+        emit('ms-request-switch-view', { view: 'transcode' });
+        clickEl('[data-tab-mode="edit"]');
+      },
+    },
+    {
       id: 'mode-organize',
       label: 'Switch to Organize Mode',
       category: 'Workspace',

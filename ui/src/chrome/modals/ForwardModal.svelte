@@ -107,8 +107,8 @@
       </div>
       <div class="field-block">
         <span class="field-label">Action Mode</span>
-        <div class="mode-switcher" style="width:100%;display:grid;grid-template-columns:repeat(4,1fr);">
-          {#each (["explore", "encode", "organize", "repair"] as const) as m (m)}
+        <div class="mode-switcher" style="width:100%;display:grid;grid-template-columns:repeat(5,1fr);">
+          {#each (["explore", "encode", "edit", "organize", "repair"] as const) as m (m)}
             <button
               type="button"
               class="tab-mode-btn"

@@ -1,7 +1,7 @@
 import type { LivePreviewInfo, SamplePreviewState } from "./preview/preview-types";
 
 /** Values serialized by the Tauri commands in `src-tauri/src/models.rs`. */
-export type TabType = "explore" | "encode" | "organize" | "repair";
+export type TabType = "explore" | "encode" | "edit" | "organize" | "repair";
 export type JobStatus =
   | "listed" | "queued" | "probing" | "ready" | "needs_attention"
   | "encoding" | "verifying" | "publishing" | "completed"

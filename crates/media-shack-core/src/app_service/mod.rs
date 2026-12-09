@@ -10,6 +10,7 @@ pub mod organize_ai;
 pub mod queue;
 pub mod repair_integrity;
 pub mod tools_settings;
+pub mod video_ops;
 
 use crate::db::Database;
 use crate::models::*;
@@ -22,10 +23,16 @@ use std::sync::{Arc, Mutex};
 
 pub use import_probe::{
     enqueue_background_probes, heal_stale_ffprobe_errors, CommitImportItem, DeltaScanReport,
-    ImportPhase, ImportProgressSnapshot, ImportRealReport, ProbeStatsProgress,
+    ImportPhase, ImportProgressSnapshot, ImportRealReport, ProbeStatsProgress, RescanProgressEvent,
 };
-pub use organize_ai::{LiveExtractedTag, LiveFeedEntry, OrganizeOpKind, OrganizeOpProgress};
-pub use queue::{BatchJobOutcomes, JobComparisonAvailability, QueueSettingsPatch, UiMetaSnapshot};
+pub use organize_ai::{
+    LiveExtractedTag, LiveFeedEntry, OrganizeOpKind, OrganizeOpProgress, TabDedupeProgress,
+    TabTagExtractProgress,
+};
+pub use queue::{
+    BatchJobOutcomes, BatchResolveProgress, JobComparisonAvailability, QueueSettingsPatch,
+    ReviewOriginalsProgress, UiMetaSnapshot,
+};
 pub use tools_settings::{AppUiSettings, DevSandboxState};
 
 /// Central application façade owning the shared `Scheduler`, `TaskManager`, and active scan registry.
@@ -34,6 +41,8 @@ pub struct AppService {
     pub task_manager: Arc<TaskManager>,
     pub app_data_dir: PathBuf,
     pub active_scans: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    pub active_video_ops: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    pub repair_items_lock: Arc<Mutex<()>>,
 }
 
 impl AppService {
@@ -47,6 +56,8 @@ impl AppService {
             task_manager,
             app_data_dir,
             active_scans: Arc::new(Mutex::new(HashMap::new())),
+            active_video_ops: Arc::new(Mutex::new(HashMap::new())),
+            repair_items_lock: Arc::new(Mutex::new(())),
         }
     }
 

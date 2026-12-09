@@ -616,6 +616,8 @@ pub enum TabType {
     #[serde(alias = "transcode")]
     #[default]
     Encode,
+    #[serde(alias = "video_tools")]
+    Edit,
     #[serde(alias = "dedupe")]
     Organize,
     Repair,

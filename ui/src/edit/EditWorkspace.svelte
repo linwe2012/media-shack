@@ -1,0 +1,933 @@
+<script lang="ts">
+  import type { ContainerFormat, JobRecord, VideoTransform } from "../app-domain";
+  import { showToast } from "../chrome/chrome.svelte";
+  import { formatBytes, formatDuration } from "../format-media";
+  import ProgressBar from "../components/ProgressBar.svelte";
+  import SegmentedControl from "../components/SegmentedControl.svelte";
+  import SwitchRow from "../components/SwitchRow.svelte";
+  import {
+    editWorkspaceState,
+    isMpegTsPath,
+    naturalCompareStrings,
+    type EditSubTool,
+    type MergeMode,
+    type MergePreflightReport,
+    type RotateMode,
+    type VideoOpResult,
+  } from "./edit-workspace.svelte";
+
+  const queue = $derived(editWorkspaceState.queue);
+  const jobs = $derived(editWorkspaceState.jobs);
+  const hooks = $derived(editWorkspaceState.hooks);
+  const liveProgress = $derived(
+    editWorkspaceState.progress && queue && editWorkspaceState.progress.queue_id === queue.id
+      ? editWorkspaceState.progress
+      : null,
+  );
+
+  // Merge state (preserved across tool switches)
+  let lastQueueId = $state<string | null>(null);
+  let orderedIds = $state<string[]>([]);
+  let includedIds = $state<Set<string>>(new Set());
+  let mergeMode = $state<MergeMode>("auto");
+  let mergeContainer = $state<ContainerFormat>("mkv");
+  let addChapters = $state(true);
+  let mergeOutputPath = $state("");
+  let preflight = $state<MergePreflightReport | null>(null);
+  let analyzing = $state(false);
+  let analyzeError = $state<string | null>(null);
+  let lastAnalyzedSig = $state("");
+
+  // Rotate / Flip state (preserved across tool switches)
+  let rotateJobId = $state<string | null>(null);
+  let rotateTransform = $state<VideoTransform>("rotate_90_cw");
+  let rotateMode = $state<RotateMode>("lossless_metadata");
+  let rotateContainer = $state<ContainerFormat>("mkv");
+  let rotateOutputPath = $state("");
+
+  // Shared execution state
+  let runningKind = $state<EditSubTool | null>(null);
+  let canceling = $state(false);
+  let lastResult = $state<VideoOpResult | null>(null);
+  let lastError = $state<string | null>(null);
+
+  const jobById = $derived.by(() => {
+    const map = new Map<string, JobRecord>();
+    for (const j of jobs) map.set(j.id, j);
+    return map;
+  });
+
+  $effect(() => {
+    const qid = queue?.id ?? null;
+    const currentIds = jobs.map((j) => j.id);
+    const currentSet = new Set(currentIds);
+
+    if (qid !== lastQueueId) {
+      lastQueueId = qid;
+      const naturallySorted = [...jobs]
+        .sort((a, b) => naturalCompareStrings(a.source_path, b.source_path))
+        .map((j) => j.id);
+      orderedIds = naturallySorted;
+      includedIds = new Set(naturallySorted);
+      preflight = null;
+      analyzeError = null;
+      lastAnalyzedSig = "";
+      mergeOutputPath = "";
+      rotateOutputPath = "";
+      lastResult = null;
+      lastError = null;
+      rotateJobId = editWorkspaceState.selectedJobId && currentSet.has(editWorkspaceState.selectedJobId)
+        ? editWorkspaceState.selectedJobId
+        : (naturallySorted[0] ?? null);
+      return;
+    }
+
+    const kept = orderedIds.filter((id) => currentSet.has(id));
+    const keptSet = new Set(kept);
+    const added = jobs
+      .filter((j) => !keptSet.has(j.id))
+      .sort((a, b) => naturalCompareStrings(a.source_path, b.source_path))
+      .map((j) => j.id);
+
+    if (added.length > 0 || kept.length !== orderedIds.length) {
+      orderedIds = [...kept, ...added];
+      const nextInc = new Set(Array.from(includedIds).filter((id) => currentSet.has(id)));
+      for (const id of added) nextInc.add(id);
+      includedIds = nextInc;
+    }
+
+    if (!rotateJobId || !currentSet.has(rotateJobId)) {
+      rotateJobId =
+        editWorkspaceState.selectedJobId && currentSet.has(editWorkspaceState.selectedJobId)
+          ? editWorkspaceState.selectedJobId
+          : (orderedIds[0] ?? null);
+    }
+  });
+
+  $effect(() => {
+    const extSel = editWorkspaceState.selectedJobId;
+    if (extSel && jobById.has(extSel)) {
+      rotateJobId = extSel;
+    }
+  });
+
+  const orderedClips = $derived(
+    orderedIds.map((id) => jobById.get(id)).filter((j): j is JobRecord => Boolean(j)),
+  );
+
+  const selectedMergeClips = $derived(
+    orderedClips.filter((j) => includedIds.has(j.id)),
+  );
+
+  const selectedMergePaths = $derived(selectedMergeClips.map((j) => j.source_path));
+  const mergePathsSig = $derived(selectedMergePaths.join("\n"));
+  const allSelectedAreTs = $derived(
+    selectedMergeClips.length > 0 && selectedMergeClips.every((c) => isMpegTsPath(c.source_path)),
+  );
+
+  const rotateJob = $derived(rotateJobId ? (jobById.get(rotateJobId) ?? null) : null);
+  const rotateIsTs = $derived(rotateJob ? isMpegTsPath(rotateJob.source_path) : false);
+  const rotateIsFlip = $derived(
+    rotateTransform === "flip_horizontal" || rotateTransform === "flip_vertical",
+  );
+  const rotateSourceRotation = $derived.by(() => {
+    const vStream = rotateJob?.probe?.streams.find(
+      (s) => s.codec_type === "video" && s.disposition.attached_pic === 0,
+    );
+    return vStream?.rotation ?? null;
+  });
+
+  $effect(() => {
+    if (editWorkspaceState.activeTool !== "merge") return;
+    const paths = selectedMergePaths;
+    const sig = mergePathsSig;
+    if (paths.length < 2) {
+      preflight = null;
+      analyzeError = null;
+      lastAnalyzedSig = "";
+      return;
+    }
+    if (sig === lastAnalyzedSig || !hooks) return;
+    const timer = setTimeout(() => {
+      void runPreflightCheck(paths, sig);
+    }, 220);
+    return () => clearTimeout(timer);
+  });
+
+  async function runPreflightCheck(paths: string[], sig: string): Promise<void> {
+    if (!hooks || paths.length < 2) return;
+    analyzing = true;
+    analyzeError = null;
+    try {
+      const report = await hooks.invoke<MergePreflightReport>("edit_analyze_merge", {
+        inputPaths: paths,
+      });
+      if (mergePathsSig !== sig) return;
+      preflight = report;
+      lastAnalyzedSig = sig;
+      if (!mergeOutputPath.trim() && report.suggested_output_path) {
+        mergeContainer = report.recommended_container;
+      }
+    } catch (err) {
+      if (mergePathsSig === sig) {
+        analyzeError = String(err);
+      }
+    } finally {
+      if (mergePathsSig === sig) {
+        analyzing = false;
+      }
+    }
+  }
+
+  function fileNameOf(path: string): string {
+    return path.split(/[\\/]/).pop() || path;
+  }
+
+  function toggleClip(id: string): void {
+    const next = new Set(includedIds);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    includedIds = next;
+  }
+
+  function selectAllClips(): void {
+    includedIds = new Set(orderedIds);
+  }
+
+  function clearClipSelection(): void {
+    includedIds = new Set();
+  }
+
+  function sortNaturally(): void {
+    orderedIds = [...orderedClips]
+      .sort((a, b) => naturalCompareStrings(a.source_path, b.source_path))
+      .map((j) => j.id);
+    showToast("Sorted clips in natural numeric order.", "info");
+  }
+
+  function moveClip(index: number, delta: -1 | 1): void {
+    const target = index + delta;
+    if (target < 0 || target >= orderedIds.length) return;
+    const next = [...orderedIds];
+    const [moved] = next.splice(index, 1);
+    next.splice(target, 0, moved);
+    orderedIds = next;
+  }
+
+  async function browseMergeOutput(): Promise<void> {
+    if (!hooks) return;
+    const def = mergeOutputPath.trim() || preflight?.suggested_output_path || `merged.${mergeContainer}`;
+    const picked = await hooks.saveDialog(def);
+    if (picked) mergeOutputPath = picked;
+  }
+
+  async function browseRotateOutput(): Promise<void> {
+    if (!hooks || !rotateJob) return;
+    const base = rotateJob.source_path.replace(/\.[^.\\/]+$/, "");
+    const def = rotateOutputPath.trim() || `${base}.rotated.${rotateContainer}`;
+    const picked = await hooks.saveDialog(def);
+    if (picked) rotateOutputPath = picked;
+  }
+
+  async function startMerge(): Promise<void> {
+    if (!hooks || !queue || runningKind || selectedMergePaths.length < 2) return;
+    runningKind = "merge";
+    canceling = false;
+    lastResult = null;
+    lastError = null;
+    editWorkspaceState.progress = {
+      op_id: "",
+      queue_id: queue.id,
+      kind: "merge",
+      stage: "Preparing merge…",
+      percent: 0,
+      out_time_secs: 0,
+      total_duration_secs: preflight?.total_duration_secs ?? null,
+      bytes_written: 0,
+    };
+    try {
+      const res = await hooks.invoke<VideoOpResult>("edit_run_merge", {
+        req: {
+          queue_id: queue.id,
+          input_paths: selectedMergePaths,
+          output_path: mergeOutputPath.trim() ? mergeOutputPath.trim() : null,
+          container: mergeContainer,
+          mode: mergeMode,
+          add_chapters: addChapters,
+        },
+      });
+      lastResult = res;
+      showToast(`Merged ${selectedMergePaths.length} clips into ${fileNameOf(res.output_path)}`, "success");
+    } catch (err) {
+      const msg = String(err);
+      lastError = msg;
+      showToast(msg, msg.toLowerCase().includes("cancel") ? "info" : "warn");
+    } finally {
+      runningKind = null;
+      canceling = false;
+      editWorkspaceState.progress = null;
+    }
+  }
+
+  async function startRotate(): Promise<void> {
+    if (!hooks || !queue || !rotateJob || runningKind || rotateTransform === "none") return;
+    runningKind = "rotate";
+    canceling = false;
+    lastResult = null;
+    lastError = null;
+    editWorkspaceState.progress = {
+      op_id: "",
+      queue_id: queue.id,
+      kind: "rotate",
+      stage: rotateMode === "lossless_metadata" && !rotateIsFlip ? "Updating rotation metadata…" : "Baking video transform…",
+      percent: 0,
+      out_time_secs: 0,
+      total_duration_secs: rotateJob.probe?.format.duration_secs ?? null,
+      bytes_written: 0,
+    };
+    try {
+      const res = await hooks.invoke<VideoOpResult>("edit_run_rotate", {
+        req: {
+          queue_id: queue.id,
+          input_path: rotateJob.source_path,
+          output_path: rotateOutputPath.trim() ? rotateOutputPath.trim() : null,
+          transform: rotateTransform,
+          mode: rotateIsFlip ? "bake_pixels" : rotateMode,
+          container: rotateContainer,
+        },
+      });
+      lastResult = res;
+      showToast(`Saved ${fileNameOf(res.output_path)}`, "success");
+    } catch (err) {
+      const msg = String(err);
+      lastError = msg;
+      showToast(msg, msg.toLowerCase().includes("cancel") ? "info" : "warn");
+    } finally {
+      runningKind = null;
+      canceling = false;
+      editWorkspaceState.progress = null;
+    }
+  }
+
+  async function cancelActiveOp(): Promise<void> {
+    if (!hooks || !runningKind || canceling) return;
+    canceling = true;
+    try {
+      const opId = liveProgress?.op_id || null;
+      await hooks.invoke<boolean>("edit_cancel_op", { opId });
+    } catch (err) {
+      showToast(String(err), "warn");
+    }
+  }
+
+  function revealFile(path: string): void {
+    void hooks?.invoke("reveal_output", { path }).catch((err) => showToast(String(err), "warn"));
+  }
+
+  function openInPlayer(path: string): void {
+    void hooks?.invoke("open_output_player", { path }).catch((err) => showToast(String(err), "warn"));
+  }
+</script>
+
+<div class="edit-ws">
+  <div class="edit-ws-header">
+    <div>
+      <h2 class="edit-ws-title">Edit Videos</h2>
+      <p class="muted edit-ws-sub">
+        Fast, lossless stream merging for TS/M2TS/MP4 clips and instant metadata rotation or pixel-baked flip.
+      </p>
+    </div>
+    <SegmentedControl
+      ariaLabel="Edit Tool"
+      options={[
+        { value: "merge", label: "Merge Clips" },
+        { value: "rotate", label: "Rotate / Flip" },
+      ]}
+      value={editWorkspaceState.activeTool}
+      onchange={(v) => {
+        editWorkspaceState.activeTool = v as EditSubTool;
+      }}
+    />
+  </div>
+
+  {#if liveProgress && runningKind}
+    <div class="edit-card edit-progress-card" role="status" aria-live="polite">
+      <div class="edit-row-between">
+        <div>
+          <strong style="font-size:12.5px;">{liveProgress.stage}</strong>
+          <span class="muted tabular-nums" style="font-size:11.5px;margin-left:8px;">
+            {Math.round(liveProgress.percent)}%
+            {#if liveProgress.out_time_secs > 0}
+              · {formatDuration(liveProgress.out_time_secs)}{#if liveProgress.total_duration_secs} / {formatDuration(liveProgress.total_duration_secs)}{/if}
+            {/if}
+            {#if liveProgress.bytes_written > 0}
+              · {formatBytes(liveProgress.bytes_written)}
+            {/if}
+          </span>
+        </div>
+        <button
+          type="button"
+          class="btn btn-sm btn-secondary"
+          disabled={canceling}
+          onclick={() => { void cancelActiveOp(); }}
+        >
+          {canceling ? "Canceling…" : "Cancel"}
+        </button>
+      </div>
+      <ProgressBar
+        pct={liveProgress.percent}
+        indeterminate={liveProgress.percent <= 0}
+        ariaLabel="Video edit progress"
+      />
+    </div>
+  {/if}
+
+  {#if lastResult}
+    <div class="edit-card edit-result-card" role="status">
+      <div class="edit-row-between" style="gap:10px;flex-wrap:wrap;">
+        <div class="min-w-0">
+          <div class="inline-row" style="gap:6px;">
+            <span class="badge badge-ok">Completed</span>
+            <strong class="truncate" style="font-size:12.5px;">{fileNameOf(lastResult.output_path)}</strong>
+          </div>
+          <div class="mono muted truncate" style="font-size:11px;margin-top:3px;" title={lastResult.output_path}>
+            {lastResult.output_path}
+          </div>
+          <div class="muted tabular-nums" style="font-size:11px;margin-top:2px;">
+            {formatBytes(lastResult.output_bytes)}
+            {#if lastResult.duration_secs} · {formatDuration(lastResult.duration_secs)}{/if}
+            · finished in {lastResult.elapsed_secs.toFixed(1)}s
+          </div>
+        </div>
+        <div class="inline-row" style="gap:6px;flex-shrink:0;">
+          <button type="button" class="btn btn-sm btn-secondary" onclick={() => revealFile(lastResult!.output_path)}>
+            Reveal File
+          </button>
+          <button type="button" class="btn btn-sm btn-secondary" onclick={() => openInPlayer(lastResult!.output_path)}>
+            Open in Player
+          </button>
+        </div>
+      </div>
+      {#if lastResult.warnings.length > 0}
+        <ul class="edit-warning-list">
+          {#each lastResult.warnings as w}
+            <li>{w}</li>
+          {/each}
+        </ul>
+      {/if}
+    </div>
+  {/if}
+
+  {#if lastError}
+    <div class="edit-card edit-error-card" role="alert">
+      <strong style="font-size:12px;">Operation failed</strong>
+      <div style="font-size:11.5px;margin-top:2px;">{lastError}</div>
+    </div>
+  {/if}
+
+  {#if editWorkspaceState.activeTool === "merge"}
+    <div class="edit-grid">
+      <div class="edit-card edit-clips-card">
+        <div class="edit-row-between" style="gap:8px;flex-wrap:wrap;">
+          <div class="inline-row" style="gap:8px;">
+            <span class="setup-kicker" style="margin:0;">Clip Sequence ({selectedMergeClips.length} / {orderedClips.length})</span>
+            {#if allSelectedAreTs}
+              <span class="badge badge-ok">TS / M2TS Stream</span>
+            {/if}
+          </div>
+          <div class="inline-row" style="gap:6px;">
+            <button type="button" class="btn btn-sm btn-ghost" onclick={sortNaturally} title="Sort clips numerically (e.g. 00001.MTS → 00002.MTS)">
+              Natural Sort
+            </button>
+            <button type="button" class="btn btn-sm btn-ghost" onclick={selectAllClips}>All</button>
+            <button type="button" class="btn btn-sm btn-ghost" onclick={clearClipSelection}>Clear</button>
+          </div>
+        </div>
+
+        <div class="edit-clip-list" role="list">
+          {#each orderedClips as clip, idx (clip.id)}
+            {@const checked = includedIds.has(clip.id)}
+            {@const insp = preflight?.clips.find((c) => c.path === clip.source_path)}
+            {@const vid = clip.probe?.streams.find((s) => s.codec_type === "video" && s.disposition.attached_pic === 0)}
+            {@const isSel = editWorkspaceState.selectedJobId === clip.id}
+            <div
+              class="edit-clip-row"
+              class:is-selected={isSel}
+              class:is-unchecked={!checked}
+              role="listitem"
+            >
+              <input
+                type="checkbox"
+                checked={checked}
+                aria-label={`Include ${fileNameOf(clip.source_path)}`}
+                onchange={() => toggleClip(clip.id)}
+              />
+              <span class="edit-clip-idx mono muted">{idx + 1}</span>
+              <button
+                type="button"
+                class="edit-clip-main"
+                onclick={() => hooks?.selectJob(clip.id)}
+              >
+                <span class="truncate" style="font-weight:600;font-size:12.5px;">{fileNameOf(clip.source_path)}</span>
+                <span class="muted tabular-nums" style="font-size:11px;">
+                  {formatBytes(clip.input_bytes)}
+                  {#if clip.probe?.format.duration_secs} · {formatDuration(clip.probe.format.duration_secs)}{/if}
+                  {#if vid?.codec_name} · {vid.codec_name.toUpperCase()}{/if}
+                  {#if vid?.width && vid?.height} · {vid.width}×{vid.height}{/if}
+                </span>
+              </button>
+              {#if insp}
+                {#if insp.error}
+                  <span class="badge badge-err" title={insp.error}>Error</span>
+                {:else if !insp.compatible}
+                  <span class="badge badge-warn" title={insp.warnings.join(" · ")}>Mismatch</span>
+                {:else}
+                  <span class="badge badge-ok">Ready</span>
+                {/if}
+              {/if}
+              <div class="inline-row" style="gap:2px;flex-shrink:0;">
+                <button
+                  type="button"
+                  class="btn btn-sm btn-ghost"
+                  disabled={idx === 0}
+                  title="Move up"
+                  aria-label="Move clip up"
+                  onclick={() => moveClip(idx, -1)}
+                >↑</button>
+                <button
+                  type="button"
+                  class="btn btn-sm btn-ghost"
+                  disabled={idx === orderedClips.length - 1}
+                  title="Move down"
+                  aria-label="Move clip down"
+                  onclick={() => moveClip(idx, 1)}
+                >↓</button>
+              </div>
+            </div>
+          {/each}
+        </div>
+
+        {#if analyzing}
+          <div class="muted" style="font-size:11.5px;">Probing clip compatibility with ffprobe…</div>
+        {:else if analyzeError}
+          <div style="color:var(--err);font-size:11.5px;">Preflight check failed: {analyzeError}</div>
+        {:else if preflight}
+          <div class="edit-preflight-summary">
+            <div class="inline-row" style="gap:8px;flex-wrap:wrap;font-size:11.5px;">
+              <span class="badge" class:badge-ok={preflight.all_compatible} class:badge-warn={!preflight.all_compatible}>
+                {preflight.all_compatible ? "Lossless copy ready" : "Compatibility warnings"}
+              </span>
+              <span class="muted tabular-nums">
+                Total: {formatDuration(preflight.total_duration_secs)} · {formatBytes(preflight.total_bytes)}
+              </span>
+            </div>
+            {#if preflight.blocking_errors.length > 0}
+              <ul class="edit-warning-list is-err">
+                {#each preflight.blocking_errors as e}
+                  <li>{e}</li>
+                {/each}
+              </ul>
+            {/if}
+            {#if preflight.warnings.length > 0}
+              <ul class="edit-warning-list">
+                {#each preflight.warnings as w}
+                  <li>{w}</li>
+                {/each}
+              </ul>
+            {/if}
+          </div>
+        {/if}
+      </div>
+
+      <div class="edit-card edit-options-card">
+        <span class="setup-kicker" style="margin:0;">Merge Settings</span>
+
+        <div class="field-block">
+          <span class="field-label">Concatenation Method</span>
+          <SegmentedControl
+            variant="grid"
+            columns={3}
+            ariaLabel="Concatenation Method"
+            options={[
+              { value: "auto", label: "Auto" },
+              { value: "seamless_ts", label: "Seamless TS" },
+              { value: "standard_concat", label: "Concat Demuxer" },
+            ]}
+            value={mergeMode}
+            onchange={(v) => { mergeMode = v as MergeMode; }}
+          />
+          <span class="muted" style="font-size:11px;">
+            {#if mergeMode === "seamless_ts" || (mergeMode === "auto" && allSelectedAreTs && !addChapters)}
+              Joins MPEG-TS / M2TS packets directly without frame boundary glitches.
+            {:else}
+              Uses FFmpeg concat demuxer with stream copy and timestamp normalization.
+            {/if}
+          </span>
+        </div>
+
+        <div class="field-block">
+          <span class="field-label">Output Container</span>
+          <SegmentedControl
+            variant="grid"
+            columns={2}
+            ariaLabel="Merge Output Container"
+            options={[
+              { value: "mkv", label: "MKV (Recommended)" },
+              { value: "mp4", label: "MP4 (+faststart)" },
+            ]}
+            value={mergeContainer}
+            onchange={(v) => { mergeContainer = v as ContainerFormat; }}
+          />
+        </div>
+
+        <SwitchRow
+          variant="card"
+          title="Generate chapter markers"
+          subtitle="Adds a chapter at each clip boundary (uses Concat Demuxer)"
+          checked={addChapters}
+          disabled={mergeMode === "seamless_ts"}
+          onchange={(checked) => { addChapters = checked; }}
+        />
+
+        <div class="field-block">
+          <label class="field-label" for="edit-merge-out">Output File (optional)</label>
+          <div class="inline-row" style="gap:6px;">
+            <input
+              id="edit-merge-out"
+              type="text"
+              class="full-input mono"
+              placeholder={preflight?.suggested_output_path || "Auto-named next to first clip"}
+              bind:value={mergeOutputPath}
+            />
+            <button type="button" class="btn btn-sm btn-secondary" onclick={() => { void browseMergeOutput(); }}>
+              Browse…
+            </button>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          class="btn btn-primary"
+          style="width:100%;justify-content:center;margin-top:4px;"
+          disabled={Boolean(runningKind) || selectedMergePaths.length < 2 || Boolean(preflight && preflight.blocking_errors.length > 0)}
+          onclick={() => { void startMerge(); }}
+        >
+          {runningKind === "merge"
+            ? "Merging…"
+            : `Merge ${selectedMergePaths.length} Clip${selectedMergePaths.length === 1 ? "" : "s"}`}
+        </button>
+      </div>
+    </div>
+
+  {:else}
+    <div class="edit-grid">
+      <div class="edit-card edit-clips-card">
+        <span class="setup-kicker" style="margin:0;">Select Clip to Rotate / Flip ({orderedClips.length})</span>
+        <div class="edit-clip-list" role="listbox" aria-label="Clips to rotate">
+          {#each orderedClips as clip (clip.id)}
+            {@const isSel = rotateJobId === clip.id}
+            {@const vid = clip.probe?.streams.find((s) => s.codec_type === "video" && s.disposition.attached_pic === 0)}
+            <button
+              type="button"
+              role="option"
+              aria-selected={isSel}
+              class="edit-clip-row edit-clip-pick"
+              class:is-selected={isSel}
+              onclick={() => {
+                rotateJobId = clip.id;
+                rotateOutputPath = "";
+                hooks?.selectJob(clip.id);
+              }}
+            >
+              <span class="edit-clip-main">
+                <span class="truncate" style="font-weight:600;font-size:12.5px;">{fileNameOf(clip.source_path)}</span>
+                <span class="muted tabular-nums" style="font-size:11px;">
+                  {formatBytes(clip.input_bytes)}
+                  {#if vid?.width && vid?.height} · {vid.width}×{vid.height}{/if}
+                  {#if vid?.codec_name} · {vid.codec_name.toUpperCase()}{/if}
+                  {#if vid?.rotation} · Current rot {vid.rotation}°{/if}
+                </span>
+              </span>
+              {#if isMpegTsPath(clip.source_path)}
+                <span class="badge">TS/M2TS</span>
+              {/if}
+            </button>
+          {/each}
+        </div>
+      </div>
+
+      <div class="edit-card edit-options-card">
+        <span class="setup-kicker" style="margin:0;">Transform Settings</span>
+
+        {#if rotateJob}
+          <div class="edit-target-pill">
+            <div class="truncate" style="font-weight:600;font-size:12px;">{fileNameOf(rotateJob.source_path)}</div>
+            <div class="muted" style="font-size:11px;">
+              Existing display rotation: <strong>{rotateSourceRotation ?? 0}°</strong>
+            </div>
+          </div>
+        {/if}
+
+        <div class="field-block">
+          <span class="field-label">Rotation / Flip</span>
+          <SegmentedControl
+            variant="grid"
+            columns={3}
+            ariaLabel="Rotation or Flip Direction"
+            options={[
+              { value: "rotate_90_cw", label: "90° CW" },
+              { value: "rotate_180", label: "180°" },
+              { value: "rotate_90_ccw", label: "270° CCW" },
+              { value: "flip_horizontal", label: "Flip H" },
+              { value: "flip_vertical", label: "Flip V" },
+            ]}
+            value={rotateTransform}
+            onchange={(v) => { rotateTransform = v as VideoTransform; }}
+          />
+        </div>
+
+        <div class="field-block">
+          <span class="field-label">Method</span>
+          <SegmentedControl
+            variant="grid"
+            columns={2}
+            ariaLabel="Rotation Method"
+            options={[
+              { value: "lossless_metadata", label: "Lossless Metadata", disabled: rotateIsFlip },
+              { value: "bake_pixels", label: "Bake Pixels (HEVC)" },
+            ]}
+            value={rotateIsFlip ? "bake_pixels" : rotateMode}
+            onchange={(v) => { rotateMode = v as RotateMode; }}
+          />
+          {#if rotateIsFlip}
+            <div class="edit-info-notice">
+              Horizontal and vertical flips cannot be stored as rotation metadata — Media Shack will bake the flipped pixels using HEVC.
+            </div>
+          {:else if rotateMode === "lossless_metadata" && rotateIsTs}
+            <div class="edit-info-notice">
+              MPEG-TS / M2TS cannot store display rotation metadata. Media Shack will losslessly remux streams into <strong>.{rotateContainer}</strong> with the rotation tag.
+            </div>
+          {/if}
+        </div>
+
+        <div class="field-block">
+          <span class="field-label">Output Container</span>
+          <SegmentedControl
+            variant="grid"
+            columns={2}
+            ariaLabel="Rotate Output Container"
+            options={[
+              { value: "mkv", label: "MKV" },
+              { value: "mp4", label: "MP4 (+faststart)" },
+            ]}
+            value={rotateContainer}
+            onchange={(v) => { rotateContainer = v as ContainerFormat; }}
+          />
+        </div>
+
+        <div class="field-block">
+          <label class="field-label" for="edit-rotate-out">Output File (optional)</label>
+          <div class="inline-row" style="gap:6px;">
+            <input
+              id="edit-rotate-out"
+              type="text"
+              class="full-input mono"
+              placeholder="Auto-named next to source clip"
+              bind:value={rotateOutputPath}
+            />
+            <button type="button" class="btn btn-sm btn-secondary" disabled={!rotateJob} onclick={() => { void browseRotateOutput(); }}>
+              Browse…
+            </button>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          class="btn btn-primary"
+          style="width:100%;justify-content:center;margin-top:4px;"
+          disabled={Boolean(runningKind) || !rotateJob}
+          onclick={() => { void startRotate(); }}
+        >
+          {runningKind === "rotate" ? "Applying…" : "Apply Rotation"}
+        </button>
+      </div>
+    </div>
+  {/if}
+</div>
+
+<style>
+  .edit-ws {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 14px 16px 20px;
+    height: 100%;
+    overflow-y: auto;
+    box-sizing: border-box;
+  }
+
+  .edit-ws-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  .edit-ws-title {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 700;
+  }
+
+  .edit-ws-sub {
+    margin: 2px 0 0;
+    font-size: 12px;
+  }
+
+  .edit-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1.35fr) minmax(290px, 1fr);
+    gap: 12px;
+    align-items: start;
+  }
+
+  @media (max-width: 900px) {
+    .edit-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  .edit-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-width: 0;
+  }
+
+  .edit-progress-card {
+    border-color: var(--accent-border);
+    background: var(--surface-2);
+  }
+
+  .edit-result-card {
+    border-color: rgba(16, 185, 129, 0.45);
+    background: rgba(16, 185, 129, 0.06);
+  }
+
+  .edit-error-card {
+    border-color: rgba(239, 68, 68, 0.45);
+    background: rgba(239, 68, 68, 0.08);
+    color: var(--err);
+  }
+
+  .edit-row-between {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .edit-clip-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-height: 460px;
+    overflow-y: auto;
+  }
+
+  .edit-clip-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 9px;
+    border-radius: 9px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    transition: border-color 120ms ease, background 120ms ease;
+  }
+
+  .edit-clip-row.is-selected {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+  }
+
+  .edit-clip-row.is-unchecked {
+    opacity: 0.6;
+  }
+
+  .edit-clip-pick {
+    width: 100%;
+    text-align: left;
+    cursor: pointer;
+    color: inherit;
+    font: inherit;
+  }
+
+  .edit-clip-idx {
+    font-size: 11px;
+    width: 18px;
+    text-align: right;
+    flex-shrink: 0;
+  }
+
+  .edit-clip-main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    text-align: left;
+    background: transparent;
+    border: none;
+    padding: 0;
+    color: inherit;
+    cursor: pointer;
+  }
+
+  .edit-preflight-summary {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+  }
+
+  .edit-warning-list {
+    margin: 4px 0 0 16px;
+    padding: 0;
+    font-size: 11.5px;
+    color: var(--warn);
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .edit-warning-list.is-err {
+    color: var(--err);
+  }
+
+  .edit-target-pill {
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .edit-info-notice {
+    margin-top: 6px;
+    padding: 7px 9px;
+    border-radius: 8px;
+    background: rgba(167, 139, 250, 0.12);
+    border: 1px solid rgba(167, 139, 250, 0.35);
+    font-size: 11.5px;
+    line-height: 1.4;
+  }
+</style>

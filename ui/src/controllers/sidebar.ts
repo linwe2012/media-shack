@@ -73,6 +73,7 @@ export function createSidebarController(ctx: AppContext): SidebarController {
 
     const labels = ({
       encode: ["Queue Setup", "Preview"],
+      edit: ["Edit Guide", "Preview"],
       explore: ["Tab Resources", "Inspect & Decide"],
       organize: ["Rules", "Preview"],
       repair: ["Repair Policy", "Diagnosis"],
@@ -363,6 +364,15 @@ export function createSidebarController(ctx: AppContext): SidebarController {
         protectedBytesLabel: fmtBytes(protB),
         compressBytesLabel: fmtBytes(compB),
       };
+    } else if (mode === "edit") {
+      const totalB = jobs.reduce((a, b) => a + (b.input_bytes || 0), 0);
+      const tsCount = jobs.filter((j) => /\.(m2ts|mts|ts|m2t)$/i.test(j.source_path)).length;
+      sidebarState.modeConfig = {
+        mode: "edit",
+        clipCount: jobs.length,
+        tsClipCount: tsCount,
+        totalBytesLabel: fmtBytes(totalB),
+      };
     } else if (mode === "organize") {
       const sideTab = ctx.getOrganizeSideTab();
       const existingOv = ctx.getOrganizeOverview();
@@ -461,6 +471,32 @@ export function createSidebarController(ctx: AppContext): SidebarController {
   function renderModeInspectPanel(q: QueueTab, mode: WorkspaceMode, jobs: JobRecord[]) {
     const j = ctx.findJobById(ctx.getSelectedJobId(), q, jobs);
     const snapshot = ctx.getSnapshot();
+
+    if (mode === "edit") {
+      if (!j) {
+        sidebarState.modeInspect = { mode: "empty", message: "Select a clip in Edit to preview it inline." };
+        return;
+      }
+      const isImg = isImagePath(j.source_path);
+      const isMock = String(j.source_path || "").startsWith("mock://");
+      const info = jobVideoInfo(j);
+      sidebarState.modeInspect = {
+        mode: "edit",
+        jobId: j.id,
+        fileName: jobFileName(j),
+        sourcePath: j.source_path,
+        bytesLabel: fmtBytes(j.input_bytes),
+        isImage: isImg,
+        isMock,
+        mediaUrl: jobMediaStreamUrl(j.id),
+        metaSummary: isImg ? "Image" : `${info.res} · ${info.codec} · ${fmtDuration(info.dur)}`,
+        loadPoster: (jobId) => ctx.getJobPosterForJob(jobId),
+        onOpenExternal: () => {
+          void ctx.invoke("open_output_player", { path: j.source_path }).catch((err) => showToast(String(err), "warn"));
+        },
+      };
+      return;
+    }
 
     if (mode === "organize") {
       if (!j) {

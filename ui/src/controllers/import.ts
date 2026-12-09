@@ -332,6 +332,11 @@ export function createImportController(ctx: AppContext): ImportController {
       if (repDone.length > 0) return { jobIds: repDone.map((j) => j.id), targetMode: "encode", label: "verified repaired outputs", useOutputFile: true };
       return { jobIds: sel ? [sel.id] : [], targetMode: "encode", label: "selected clip", useOutputFile: false };
     }
+    if (mode === "edit") {
+      const sel = jobs.find((j) => j.id === ctx.getSelectedJobId());
+      const picked = sel ? [sel] : jobs;
+      return { jobIds: picked.map((j) => j.id), targetMode: "encode", label: sel ? "selected clip" : "clips in Edit tab", useOutputFile: false };
+    }
     if (mode === "organize") {
       const s = ctx.getOrgSelectedSet(q.id);
       const picked = jobs.filter((j) => s.has(j.id));
@@ -382,7 +387,7 @@ export function createImportController(ctx: AppContext): ImportController {
     const selectedTargetId = preferredExisting ? preferredExisting.id : "__new__";
     const selectedNewMode = destMode;
     const defaultNewName = (m: string) =>
-      m === "encode" ? `${q.name} · Compress` : m === "repair" ? `${q.name} · Repair` : m === "organize" ? `${q.name} · Organize` : `${q.name} · Explore`;
+      m === "encode" ? `${q.name} · Compress` : m === "edit" ? `${q.name} · Edit` : m === "repair" ? `${q.name} · Repair` : m === "organize" ? `${q.name} · Organize` : `${q.name} · Explore`;
     const tabJobCounts = new Map<string, number>();
     if (snapshot.tab_job_summaries) {
       for (const [qid, sum] of Object.entries(snapshot.tab_job_summaries)) {

@@ -3,6 +3,8 @@
   import { emitAppEvent } from "../chrome/events";
   import { settingsView, type SettingsModelDownloadProgress } from "../settings-view.svelte";
   import { sidebarState } from "./sidebar-state.svelte";
+  import SwitchRow from "../components/SwitchRow.svelte";
+  import SegmentedControl from "../components/SegmentedControl.svelte";
 
   const cfg = $derived(sidebarState.modeConfig);
   let clearingCache = $state(false);
@@ -51,6 +53,34 @@
       </p>
     </div>
 
+  {:else if cfg.mode === "edit"}
+    <div class="setup-card">
+      <span class="setup-kicker">Edit Tab Summary</span>
+      <div class="seg-pair-grid tabular-nums">
+        <div style="padding:7px;border-radius:8px;background:var(--surface);border:1px solid var(--border);">
+          <div class="muted" style="font-size:10px;">Loaded Clips</div>
+          <div style="font-size:12.5px;font-weight:700;">{cfg.clipCount}</div>
+        </div>
+        <div style="padding:7px;border-radius:8px;background:var(--surface);border:1px solid var(--border);">
+          <div class="muted" style="font-size:10px;">TS / M2TS Clips</div>
+          <div style="font-size:12.5px;font-weight:700;">{cfg.tsClipCount}</div>
+        </div>
+      </div>
+      <div style="padding:7px;border-radius:8px;background:var(--surface);border:1px solid var(--border);">
+        <div class="muted" style="font-size:10px;">Total Source Size</div>
+        <div style="font-size:12px;font-weight:600;" class="tabular-nums">{cfg.totalBytesLabel}</div>
+      </div>
+    </div>
+    <div class="setup-card">
+      <span class="setup-kicker">Lossless Workflow Tips</span>
+      <p class="muted" style="font-size:11.5px;line-height:1.45;margin:0;">
+        <strong>Merge Clips:</strong> Uses seamless TS/M2TS stream concat for camcorder or Blu-ray segments (<code>00000.MTS → 00001.MTS</code>), or concat demuxer with optional chapter markers for mixed containers.
+      </p>
+      <p class="muted" style="font-size:11.5px;line-height:1.45;margin:6px 0 0;">
+        <strong>Rotate / Flip:</strong> Instant metadata rotation keeps every bit of original video quality (automatically remuxing TS/M2TS to MKV or MP4). Switch to <strong>Bake Pixels</strong> when flipping or targeting legacy players.
+      </p>
+    </div>
+
   {:else if cfg.mode === "organize"}
     {@const ocrEng = settingsView.ocrEngine}
     {@const ocrAiActive = Boolean(ocrEng && ocrEng.active_engine === "rust_ai")}
@@ -62,26 +92,22 @@
       {@const pctRange = Math.max(0, Math.min(100, Math.round(((cfg.dedupePerceptualPct - 60) / (99 - 60)) * 100)))}
       <div class="setup-card">
         <span class="setup-kicker">Duplicate &amp; Similar Scan Rules</span>
-        <label class="check-row-card" style="cursor:pointer;">
-          <span class="check-title">Exact BLAKE3 + SHA-256 hash</span>
-          <input
-            type="checkbox"
-            id="cfg-ded-sha"
-            class="switch-chk"
-            checked={cfg.dedupeAlsoSha256}
-            onchange={(e) => cfg.onToggleSha256((e.currentTarget as HTMLInputElement).checked)}
-          />
-        </label>
-        <label class="check-row-card" style="cursor:pointer;">
-          <span class="check-title">Perceptual match</span>
-          <input
-            type="checkbox"
-            id="cfg-ded-perc"
-            class="switch-chk"
-            checked={cfg.dedupePerceptual}
-            onchange={(e) => cfg.onTogglePerceptual((e.currentTarget as HTMLInputElement).checked)}
-          />
-        </label>
+        <SwitchRow
+          variant="card"
+          id="cfg-ded-sha"
+          title="Exact BLAKE3 + SHA-256 hash"
+          style="cursor:pointer;"
+          checked={cfg.dedupeAlsoSha256}
+          onchange={(checked) => cfg.onToggleSha256(checked)}
+        />
+        <SwitchRow
+          variant="card"
+          id="cfg-ded-perc"
+          title="Perceptual match"
+          style="cursor:pointer;"
+          checked={cfg.dedupePerceptual}
+          onchange={(checked) => cfg.onTogglePerceptual(checked)}
+        />
         <div class="field-block" style="margin-top:6px;{cfg.dedupePerceptual ? '' : 'opacity:0.5;pointer-events:none;'}">
           <div class="setup-row-between">
             <span class="field-label">Perceptual Match Threshold</span>
@@ -191,9 +217,17 @@
           {/if}
         </div>
         <div class="muted" style="font-size:11.5px;margin-top:4px;">Native Rust AI OCR (PP-OCRv6, 50+ languages) or fast classical corner-overlay heuristics.</div>
-        <div class="mode-switcher settings-seg" style="margin-top:8px;" role="group" aria-label="OCR Engine Method">
-          <button type="button" class="tab-mode-btn" class:active={ocrIsAi} onclick={() => emitAppEvent("ms-settings-ocr-mode", { mode: "rust_ai" })}>AI (PP-OCRv6)</button>
-          <button type="button" class="tab-mode-btn" class:active={!ocrIsAi} onclick={() => emitAppEvent("ms-settings-ocr-mode", { mode: "heuristic_only" })}>Classical</button>
+        <div style="margin-top:8px;">
+          <SegmentedControl
+            className="settings-seg"
+            ariaLabel="OCR Engine Method"
+            options={[
+              { value: "rust_ai", label: "AI (PP-OCRv6)" },
+              { value: "heuristic_only", label: "Classical" },
+            ]}
+            value={ocrIsAi ? "rust_ai" : "heuristic_only"}
+            onchange={(mode) => emitAppEvent("ms-settings-ocr-mode", { mode })}
+          />
         </div>
         {#if ocrIsAi}
           <div style="margin-top:8px;">
@@ -236,9 +270,17 @@
           {/if}
         </div>
         <div class="muted" style="font-size:11.5px;margin-top:4px;">On-device SigLIP2 zero-shot scene &amp; subject tagging, or fast Rust color/motion tags.</div>
-        <div class="mode-switcher settings-seg" style="margin-top:8px;" role="group" aria-label="Visual Tagging Method">
-          <button type="button" class="tab-mode-btn" class:active={visionIsAi} onclick={() => emitAppEvent("ms-settings-vision-mode", { mode: "rust_ai" })}>AI (SigLIP2)</button>
-          <button type="button" class="tab-mode-btn" class:active={!visionIsAi} onclick={() => emitAppEvent("ms-settings-vision-mode", { mode: "fast_rust" })}>Fast Rust</button>
+        <div style="margin-top:8px;">
+          <SegmentedControl
+            className="settings-seg"
+            ariaLabel="Visual Tagging Method"
+            options={[
+              { value: "rust_ai", label: "AI (SigLIP2)" },
+              { value: "fast_rust", label: "Fast Rust" },
+            ]}
+            value={visionIsAi ? "rust_ai" : "fast_rust"}
+            onchange={(mode) => emitAppEvent("ms-settings-vision-mode", { mode })}
+          />
         </div>
         {#if visionIsAi}
           <div style="margin-top:8px;">
@@ -286,27 +328,39 @@
             <span class="badge">Checking…</span>
           {/if}
         </div>
-        <label class="check-row-card" style="cursor:pointer;margin-top:6px;">
-          <div class="min-w-0">
-            <div class="check-title" style="font-size:12px;">Anonymous Face Grouping</div>
-            <div class="check-sub" style="font-size:11px;">Enable opt-in local face clustering across all tabs</div>
-          </div>
-          <input
-            type="checkbox"
-            id="side-set-faces-enabled"
-            class="switch-chk"
-            checked={settingsView.facesEnabled}
-            onchange={(e) => emitAppEvent("ms-settings-faces-enabled", { enabled: (e.currentTarget as HTMLInputElement).checked })}
+        <SwitchRow
+          variant="card"
+          id="side-set-faces-enabled"
+          title="Anonymous Face Grouping"
+          subtitle="Enable opt-in local face clustering across all tabs"
+          style="cursor:pointer;margin-top:6px;"
+          checked={settingsView.facesEnabled}
+          onchange={(enabled) => emitAppEvent("ms-settings-faces-enabled", { enabled })}
+        />
+        <div style="margin-top:8px;">
+          <SegmentedControl
+            className="settings-seg"
+            ariaLabel="Face Grouping Method"
+            options={[
+              { value: "ai", label: "AI" },
+              { value: "classical", label: "Classical" },
+            ]}
+            value={faceIsAi ? "ai" : "classical"}
+            onchange={(v) => emitAppEvent("ms-settings-face-mode", { mode: v === "classical" ? "classical" : (faceIsQuality ? "ai_quality" : "ai_fast") })}
           />
-        </label>
-        <div class="mode-switcher settings-seg" style="margin-top:8px;" role="group" aria-label="Face Grouping Method">
-          <button type="button" class="tab-mode-btn" class:active={faceIsAi} onclick={() => emitAppEvent("ms-settings-face-mode", { mode: faceIsQuality ? "ai_quality" : "ai_fast" })}>AI</button>
-          <button type="button" class="tab-mode-btn" class:active={!faceIsAi} onclick={() => emitAppEvent("ms-settings-face-mode", { mode: "classical" })}>Classical</button>
         </div>
         {#if faceIsAi}
-          <div class="mode-switcher settings-seg" style="margin-top:6px;" role="group" aria-label="Face AI Model Tier">
-            <button type="button" class="tab-mode-btn" class:active={!faceIsQuality} onclick={() => emitAppEvent("ms-settings-face-mode", { mode: "ai_fast" })}>Fast (MobileFaceNet)</button>
-            <button type="button" class="tab-mode-btn" class:active={faceIsQuality} onclick={() => emitAppEvent("ms-settings-face-mode", { mode: "ai_quality" })}>Best (ArcFace)</button>
+          <div style="margin-top:6px;">
+            <SegmentedControl
+              className="settings-seg"
+              ariaLabel="Face AI Model Tier"
+              options={[
+                { value: "ai_fast", label: "Fast (MobileFaceNet)" },
+                { value: "ai_quality", label: "Best (ArcFace)" },
+              ]}
+              value={faceIsQuality ? "ai_quality" : "ai_fast"}
+              onchange={(mode) => emitAppEvent("ms-settings-face-mode", { mode })}
+            />
           </div>
           <div style="margin-top:8px;">
             {#if faceEng && !faceSelectedReady}
@@ -416,26 +470,22 @@
           {/if}
         </div>
       </div>
-      <label class="check-row-card" style="cursor:pointer;">
-        <span class="check-title">Deep bitstream &amp; candidate scan</span>
-        <input
-          type="checkbox"
-          id="rp-deep"
-          class="switch-chk"
-          checked={cfg.deepScan}
-          onchange={(e) => cfg.onSavePolicy({ deepScan: (e.currentTarget as HTMLInputElement).checked, videoOnly: cfg.videoOnly, timeoutSecs: cfg.timeoutSecs })}
-        />
-      </label>
-      <label class="check-row-card" style="cursor:pointer;">
-        <span class="check-title">Prioritize video-only (omit corrupt audio)</span>
-        <input
-          type="checkbox"
-          id="rp-vonly"
-          class="switch-chk"
-          checked={cfg.videoOnly}
-          onchange={(e) => cfg.onSavePolicy({ deepScan: cfg.deepScan, videoOnly: (e.currentTarget as HTMLInputElement).checked, timeoutSecs: cfg.timeoutSecs })}
-        />
-      </label>
+      <SwitchRow
+        variant="card"
+        id="rp-deep"
+        title="Deep bitstream & candidate scan"
+        style="cursor:pointer;"
+        checked={cfg.deepScan}
+        onchange={(deepScan) => cfg.onSavePolicy({ deepScan, videoOnly: cfg.videoOnly, timeoutSecs: cfg.timeoutSecs })}
+      />
+      <SwitchRow
+        variant="card"
+        id="rp-vonly"
+        title="Prioritize video-only (omit corrupt audio)"
+        style="cursor:pointer;"
+        checked={cfg.videoOnly}
+        onchange={(videoOnly) => cfg.onSavePolicy({ deepScan: cfg.deepScan, videoOnly, timeoutSecs: cfg.timeoutSecs })}
+      />
       <div class="field-block">
         <span class="field-label">Timeout per file (seconds)</span>
         <input

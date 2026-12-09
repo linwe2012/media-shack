@@ -2802,6 +2802,7 @@ impl MediaShackApp {
         let from_qid = self.active_queue_id();
         let targets = [
             (TabType::Encode, "New Transcode Tab", IconName::Zap),
+            (TabType::Edit, "New Edit Tab", IconName::SlidersHorizontal),
             (TabType::Explore, "New Explore Tab", IconName::Search),
             (TabType::Organize, "New Organize Tab", IconName::FolderOpen),
             (TabType::Repair, "New Repair Tab", IconName::Wrench),

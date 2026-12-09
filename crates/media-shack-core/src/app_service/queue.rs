@@ -86,6 +86,25 @@ pub struct JobComparisonAvailability {
     pub reason: Option<String>,
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ReviewOriginalsProgress {
+    pub total: usize,
+    pub done: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub current_file: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct BatchResolveProgress {
+    pub total: usize,
+    pub done: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub current_file: String,
+    pub phase: String,
+}
+
 /// Canonical propagation of a tab's queue config onto an individual pending job.
 pub fn apply_queue_config_to_job(
     q: &QueueTab,
@@ -339,6 +358,7 @@ impl AppService {
         let resolved_type = tab_type.unwrap_or(TabType::Encode);
         let tab_name = name.unwrap_or_else(|| match resolved_type {
             TabType::Explore => format!("Explore {}", queues.len() + 1),
+            TabType::Edit => format!("Edit {}", queues.len() + 1),
             TabType::Organize => format!("Organize {}", queues.len() + 1),
             TabType::Repair => format!("Repair {}", queues.len() + 1),
             TabType::Encode => format!("Queue {}", queues.len() + 1),
@@ -676,6 +696,240 @@ impl AppService {
         }
         self.scheduler.emit_snapshot_changed();
         Ok(updated)
+    }
+
+    /// Extended forwarding helper supporting custom tab names, forwarding encoded/repaired
+    /// outputs (`use_output_file`), and decision-driven recipe defaults.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_resources_to_tab_with_options(
+        &self,
+        from_queue_id: &str,
+        target_queue_id: Option<&str>,
+        new_tab_name: Option<&str>,
+        new_tab_mode: Option<TabType>,
+        job_ids: &[String],
+        use_output_file: bool,
+    ) -> Result<QueueTab, String> {
+        let from_q = self
+            .scheduler
+            .db
+            .get_queue(from_queue_id)?
+            .ok_or_else(|| "Source tab not found".to_string())?;
+        let dec_map: HashMap<String, String> =
+            self.scheduler.db.get_workspace_json("ws_job_decisions")?;
+        let repair_map: HashMap<String, TabRepairItemState> = self.get_tab_repair_items();
+
+        let dest_tab = if let Some(tid) = target_queue_id {
+            self.scheduler
+                .db
+                .get_queue(tid)?
+                .ok_or_else(|| "Destination tab not found".to_string())?
+        } else {
+            let queues = self.scheduler.db.list_queues()?;
+            let next_order = queues.iter().map(|q| q.tab_order).max().unwrap_or(-1) + 1;
+            let mode = new_tab_mode.unwrap_or(TabType::Encode);
+            let tname = new_tab_name
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("{} · Forwarded", from_q.name));
+            let mut q = new_default_tab(Uuid::new_v4().to_string(), tname, next_order, mode);
+            q.profile_id = from_q.profile_id.clone();
+            q.profile_name = from_q.profile_name.clone();
+            q.destination_root = from_q.destination_root.clone();
+            q.min_savings_enabled = from_q.min_savings_enabled;
+            q.min_savings_pct = from_q.min_savings_pct;
+            q.min_savings_mb = from_q.min_savings_mb;
+            self.scheduler.db.upsert_queue(&q)?;
+            q
+        };
+
+        let mut meta_map: HashMap<String, TabWorkspaceMeta> =
+            self.scheduler.db.get_workspace_json("ws_tab_meta")?;
+        let dest_meta = meta_map.entry(dest_tab.id.clone()).or_default();
+        dest_meta.forwarded_from = Some(from_q.name.clone());
+        if dest_meta.resource_source.is_none() {
+            dest_meta.resource_source = Some(format!("Forwarded from {}", from_q.name));
+        }
+        self.scheduler
+            .db
+            .set_workspace_json("ws_tab_meta", &meta_map)?;
+
+        let existing_in_dest = self.scheduler.db.list_jobs_for_queue(&dest_tab.id)?;
+        let mut existing_keys: HashSet<String> = existing_in_dest
+            .iter()
+            .map(|j| {
+                if dest_tab.tab_type == TabType::Encode {
+                    format!(
+                        "{}|{}",
+                        j.source_path.to_ascii_lowercase(),
+                        serde_json::to_string(&j.recipe).unwrap_or_default()
+                    )
+                } else {
+                    j.source_path.to_ascii_lowercase()
+                }
+            })
+            .collect();
+        let mut reserved = self.scheduler.db.list_all_destination_paths()?;
+        let mut next_pos = self.scheduler.db.next_job_position(&dest_tab.id)?;
+        let batch_id = Uuid::new_v4().to_string();
+        let now = Utc::now().timestamp();
+        let (_, ffprobe_opt) = self.tool_paths();
+
+        for jid in job_ids {
+            let Some(src_job) = self.scheduler.db.get_job(jid)? else {
+                continue;
+            };
+            let resolved_src_str = if use_output_file {
+                if let Some(rep) = repair_map.get(jid).and_then(|r| r.output_path.as_ref()) {
+                    rep.clone()
+                } else if src_job.status == JobStatus::Completed
+                    && Path::new(&src_job.destination_path).exists()
+                {
+                    src_job.destination_path.clone()
+                } else {
+                    src_job.source_path.clone()
+                }
+            } else {
+                src_job.source_path.clone()
+            };
+
+            let decision = dec_map.get(jid).cloned();
+            let recipe = match decision.as_deref() {
+                Some("compress_compact") => EncodeRecipe::default_for(
+                    PresetFamily::Archive,
+                    PresetVariant::Balanced,
+                    VideoCodec::Av1,
+                    ContainerFormat::Mkv,
+                ),
+                Some("compress_balanced") => EncodeRecipe::archive_balanced_default(),
+                _ => dest_tab.recipe.clone(),
+            };
+
+            let dedup_key = if dest_tab.tab_type == TabType::Encode {
+                format!(
+                    "{}|{}",
+                    resolved_src_str.to_ascii_lowercase(),
+                    serde_json::to_string(&recipe).unwrap_or_default()
+                )
+            } else {
+                resolved_src_str.to_ascii_lowercase()
+            };
+            if !existing_keys.insert(dedup_key) {
+                continue;
+            }
+
+            let src_path = PathBuf::from(&resolved_src_str);
+            let rel_path = Path::new(&resolved_src_str)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| src_job.source_rel_path.clone());
+            let input_bytes = std::fs::metadata(&src_path)
+                .map(|m| m.len())
+                .unwrap_or(src_job.input_bytes);
+            let fp = crate::platform::capture_file_identity(&src_path)
+                .ok()
+                .or(src_job.source_fingerprint.clone());
+
+            let dest_root = dest_tab
+                .destination_root
+                .as_ref()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    src_path
+                        .parent()
+                        .unwrap_or_else(|| Path::new("."))
+                        .to_path_buf()
+                });
+            let final_dest = resolve_destination_path_with_config(
+                &src_path,
+                Path::new(&rel_path),
+                &dest_root,
+                &recipe,
+                &dest_tab.output_config,
+                &mut reserved,
+            )?;
+            let dest_vol_id = disk_space_for_path(final_dest.parent().unwrap_or(&dest_root))
+                .ok()
+                .map(|v| v.volume_id);
+
+            let fresh_probe = if use_output_file || src_job.probe.is_none() {
+                ffprobe_opt
+                    .as_ref()
+                    .and_then(|fp_bin| probe_file(fp_bin, &src_path).ok())
+                    .or(src_job.probe.clone())
+            } else {
+                src_job.probe.clone()
+            };
+
+            let recomputed_plan = fresh_probe
+                .as_ref()
+                .map(|pr| build_track_plan(&src_path, pr, &recipe, &CompatOverrides::default()));
+
+            let (status, error_stage, error_message) = if let Some(ref pl) = recomputed_plan {
+                if pl.is_ready {
+                    (JobStatus::Listed, None, None)
+                } else {
+                    (
+                        JobStatus::NeedsAttention,
+                        Some("planning".to_string()),
+                        pl.issues.first().map(|i| i.summary.clone()),
+                    )
+                }
+            } else {
+                (JobStatus::Listed, None, None)
+            };
+
+            let new_job = JobRecord {
+                id: Uuid::new_v4().to_string(),
+                queue_id: dest_tab.id.clone(),
+                batch_id: batch_id.clone(),
+                position: next_pos,
+                source_path: resolved_src_str,
+                source_rel_path: rel_path,
+                source_root: src_path.parent().map(|p| p.to_string_lossy().to_string()),
+                source_fingerprint: fp,
+                destination_path: final_dest.to_string_lossy().to_string(),
+                dest_volume_id: dest_vol_id,
+                output_mode: dest_tab.output_config.mode,
+                replace_behavior: dest_tab.output_config.replace_behavior,
+                staged_path: None,
+                staged_bytes: None,
+                recipe,
+                compat_overrides: CompatOverrides::default(),
+                status,
+                status_reason: None,
+                probe: fresh_probe,
+                plan: recomputed_plan,
+                input_bytes,
+                output_bytes: None,
+                output_fingerprint: None,
+                error_stage,
+                error_message,
+                diagnostics: None,
+                cleanup_policy: dest_tab.cleanup_policy,
+                cleanup_outcome: CleanupOutcome::None,
+                cleanup_error: None,
+                consent_id: None,
+                full_decode_verified: false,
+                min_savings_enabled: dest_tab.min_savings_enabled,
+                min_savings_pct: dest_tab.min_savings_pct,
+                min_savings_mb: dest_tab.min_savings_mb,
+                tool_versions: None,
+                current_attempt_id: None,
+                encode_elapsed_secs: None,
+                created_at: now,
+                updated_at: now,
+                completed_at: None,
+            };
+            next_pos += 1;
+            self.scheduler.db.upsert_job(&new_job)?;
+        }
+
+        self.scheduler
+            .db
+            .set_setting("active_queue_id", &dest_tab.id)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(dest_tab)
     }
 
     pub fn forward_resources_to_tab(
@@ -1157,6 +1411,198 @@ impl AppService {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn batch_resolve_staged_publish_with_progress(
+        &self,
+        job_ids: &[String],
+        action: &str,
+        target_dir: Option<&str>,
+        path_template: Option<&str>,
+        regex_find: Option<&str>,
+        regex_replace: Option<&str>,
+        keep_original_backup: bool,
+        mut on_progress: impl FnMut(&BatchResolveProgress),
+    ) -> Result<BatchResolveResult, String> {
+        let _guard = self.scheduler.cleanup_lock.lock();
+        let custom_tmpl = path_template
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let custom_regex_find = regex_find
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let custom_cfg = OutputConfig {
+            mode: if action == "fault_tolerant_replace" {
+                OutputMode::ReplaceOriginal
+            } else {
+                OutputMode::TemplateFolder
+            },
+            replace_behavior: ReplaceBehavior::AutoDeleteOriginal,
+            path_template: custom_tmpl.clone(),
+            regex_find: custom_regex_find.clone(),
+            regex_replace: regex_replace.map(str::to_string),
+            ..OutputConfig::default()
+        };
+        if custom_regex_find.is_some() {
+            apply_output_regex_to_stem("check", &custom_cfg)?;
+        }
+
+        let mut reserved = self.scheduler.db.list_all_destination_paths()?;
+        let total = job_ids.len();
+        let mut succeeded = 0usize;
+        let mut failed = 0usize;
+        let mut results = Vec::with_capacity(total);
+
+        for (idx, jid) in job_ids.iter().enumerate() {
+            let job_opt = self.scheduler.db.get_job(jid)?;
+            let current_file = job_opt
+                .as_ref()
+                .map(|j| {
+                    Path::new(&j.source_path)
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| j.source_rel_path.clone())
+                })
+                .unwrap_or_else(|| jid.clone());
+
+            on_progress(&BatchResolveProgress {
+                total,
+                done: idx,
+                succeeded,
+                failed,
+                current_file: current_file.clone(),
+                phase: if action == "fault_tolerant_replace" {
+                    "Replacing & verifying".to_string()
+                } else if action == "discard_staged" {
+                    "Discarding staged file".to_string()
+                } else {
+                    "Publishing & verifying".to_string()
+                },
+            });
+
+            let computed_target: Option<String> = match job_opt {
+                Some(job) => {
+                    reserved.remove(&job.destination_path.to_ascii_lowercase());
+                    if custom_tmpl.is_some() || custom_regex_find.is_some() || target_dir.is_some()
+                    {
+                        let src_p = Path::new(&job.source_path);
+                        let dest_root = target_dir
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| {
+                                src_p
+                                    .parent()
+                                    .unwrap_or_else(|| Path::new("."))
+                                    .to_path_buf()
+                            });
+                        let rel_p = if target_dir.is_some() && custom_tmpl.is_none() {
+                            src_p
+                                .file_name()
+                                .map(PathBuf::from)
+                                .unwrap_or_else(|| PathBuf::from(&job.source_rel_path))
+                        } else {
+                            PathBuf::from(&job.source_rel_path)
+                        };
+                        match resolve_destination_path_with_config(
+                            src_p,
+                            &rel_p,
+                            &dest_root,
+                            &job.recipe,
+                            &custom_cfg,
+                            &mut reserved,
+                        ) {
+                            Ok(p) => Some(p.to_string_lossy().to_string()),
+                            Err(e) => {
+                                failed += 1;
+                                results.push(crate::queue_ops::BatchResolveItemResult {
+                                    job_id: jid.clone(),
+                                    ok: false,
+                                    destination_path: None,
+                                    error: Some(e),
+                                });
+                                on_progress(&BatchResolveProgress {
+                                    total,
+                                    done: idx + 1,
+                                    succeeded,
+                                    failed,
+                                    current_file,
+                                    phase: "Failed".to_string(),
+                                });
+                                continue;
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                }
+                None => {
+                    failed += 1;
+                    results.push(crate::queue_ops::BatchResolveItemResult {
+                        job_id: jid.clone(),
+                        ok: false,
+                        destination_path: None,
+                        error: Some("Job not found".to_string()),
+                    });
+                    on_progress(&BatchResolveProgress {
+                        total,
+                        done: idx + 1,
+                        succeeded,
+                        failed,
+                        current_file,
+                        phase: "Failed".to_string(),
+                    });
+                    continue;
+                }
+            };
+
+            match execute_single_job_resolution(
+                &self.scheduler,
+                jid,
+                action,
+                computed_target.as_deref(),
+                keep_original_backup,
+            ) {
+                Ok(updated_job) => {
+                    succeeded += 1;
+                    results.push(crate::queue_ops::BatchResolveItemResult {
+                        job_id: jid.clone(),
+                        ok: true,
+                        destination_path: Some(updated_job.destination_path),
+                        error: None,
+                    });
+                }
+                Err(e) => {
+                    failed += 1;
+                    results.push(crate::queue_ops::BatchResolveItemResult {
+                        job_id: jid.clone(),
+                        ok: false,
+                        destination_path: computed_target,
+                        error: Some(e),
+                    });
+                }
+            }
+            self.scheduler.emit_snapshot_changed();
+            on_progress(&BatchResolveProgress {
+                total,
+                done: idx + 1,
+                succeeded,
+                failed,
+                current_file,
+                phase: "Completed item".to_string(),
+            });
+        }
+
+        Ok(BatchResolveResult {
+            total,
+            succeeded,
+            failed,
+            results,
+        })
+    }
+
     pub fn replace_original_with_completed_output(
         &self,
         job_id: &str,
@@ -1180,8 +1626,142 @@ impl AppService {
         trash_selected_originals_in_scheduler(&self.scheduler, job_ids, allow_permanent_delete)
     }
 
+    pub fn trash_selected_originals_with_progress(
+        &self,
+        job_ids: &[String],
+        allow_permanent_delete: bool,
+        mut on_progress: impl FnMut(&ReviewOriginalsProgress),
+    ) -> Result<BatchJobOutcomes, String> {
+        let _guard = self.scheduler.cleanup_lock.lock();
+        let (ffmpeg_opt, _) = self.tool_paths();
+        let total = job_ids.len();
+        let mut results = Vec::with_capacity(total);
+        let mut succeeded = 0usize;
+        let mut failed = 0usize;
+
+        for (idx, jid) in job_ids.iter().enumerate() {
+            let Some(job) = self.scheduler.db.get_job(jid)? else {
+                failed += 1;
+                results.push((jid.clone(), Err("Job record not found.".to_string())));
+                continue;
+            };
+            let current_file = Path::new(&job.source_path)
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| job.source_rel_path.clone());
+            on_progress(&ReviewOriginalsProgress {
+                total,
+                done: idx,
+                succeeded,
+                failed,
+                current_file: current_file.clone(),
+            });
+
+            let src_p = Path::new(&job.source_path);
+            match crate::cleanup::is_file_protected(
+                &self.scheduler.db,
+                Some(src_p),
+                job.source_fingerprint.as_ref(),
+            ) {
+                Ok(true) => {
+                    failed += 1;
+                    results.push((
+                        jid.clone(),
+                        Err(
+                            "Protected source ★ — original is locked against cleanup across tabs."
+                                .to_string(),
+                        ),
+                    ));
+                    continue;
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    failed += 1;
+                    results.push((
+                        jid.clone(),
+                        Err(format!(
+                            "Cannot verify protection state ({e}); kept safely."
+                        )),
+                    ));
+                    continue;
+                }
+            }
+            let res = crate::cleanup::execute_cleanup_for_job_with_options(
+                &self.scheduler.db,
+                ffmpeg_opt.as_deref(),
+                jid,
+                false,
+                allow_permanent_delete,
+            )
+            .map(|_| "Deleted original".to_string());
+            if res.is_ok() {
+                succeeded += 1;
+            } else {
+                failed += 1;
+            }
+            results.push((jid.clone(), res));
+            self.scheduler.emit_snapshot_changed();
+            on_progress(&ReviewOriginalsProgress {
+                total,
+                done: idx + 1,
+                succeeded,
+                failed,
+                current_file,
+            });
+        }
+        Ok(results)
+    }
+
     pub fn revert_jobs_to_original(&self, job_ids: &[String]) -> Result<BatchJobOutcomes, String> {
         revert_jobs_to_original_in_scheduler(&self.scheduler, job_ids)
+    }
+
+    pub fn revert_jobs_to_original_with_progress(
+        &self,
+        job_ids: &[String],
+        mut on_progress: impl FnMut(&ReviewOriginalsProgress),
+    ) -> Result<BatchJobOutcomes, String> {
+        let _guard = self.scheduler.cleanup_lock.lock();
+        let total = job_ids.len();
+        let mut results = Vec::with_capacity(total);
+        let mut succeeded = 0usize;
+        let mut failed = 0usize;
+
+        for (idx, jid) in job_ids.iter().enumerate() {
+            let Some(job) = self.scheduler.db.get_job(jid)? else {
+                failed += 1;
+                results.push((jid.clone(), Err("Job record not found.".to_string())));
+                continue;
+            };
+            let current_file = Path::new(&job.source_path)
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| job.source_rel_path.clone());
+            on_progress(&ReviewOriginalsProgress {
+                total,
+                done: idx,
+                succeeded,
+                failed,
+                current_file: current_file.clone(),
+            });
+
+            let res = crate::queue_ops::revert_single_job_in_db(&self.scheduler.db, jid);
+            if res.is_ok() {
+                succeeded += 1;
+            } else {
+                failed += 1;
+            }
+            results.push((jid.clone(), res));
+            self.scheduler.emit_snapshot_changed();
+            on_progress(&ReviewOriginalsProgress {
+                total,
+                done: idx + 1,
+                succeeded,
+                failed,
+                current_file,
+            });
+        }
+        Ok(results)
     }
 
     pub fn delete_job_outputs(

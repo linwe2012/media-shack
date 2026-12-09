@@ -13,6 +13,8 @@
   import QueueSetup from './setup/QueueSetup.svelte';
   import AddMediaButtons from './components/AddMediaButtons.svelte';
   import EmptyMediaActions from './components/EmptyMediaActions.svelte';
+  import ProgressBar from './components/ProgressBar.svelte';
+  import SegmentedControl from './components/SegmentedControl.svelte';
   import EncodeQueueRows from './EncodeQueueRows.svelte';
   import DriveOfflineBanner from './encode/DriveOfflineBanner.svelte';
   import MissingFfmpegBanner from './components/MissingFfmpegBanner.svelte';
@@ -22,6 +24,7 @@
   import ColFilterPopover from './encode/ColFilterPopover.svelte';
   import EncodeStatsView from './encode/EncodeStatsView.svelte';
   import QueuePageView from './encode/QueuePageView.svelte';
+  import EditWorkspace from './edit/EditWorkspace.svelte';
   import RepairWorkspace from './repair/RepairWorkspace.svelte';
   import ModeConfigPanel from './sidebar/ModeConfigPanel.svelte';
   import ModeInspectPanel from './sidebar/ModeInspectPanel.svelte';
@@ -294,6 +297,10 @@
               <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M3.75 13.5l10.5-11.25L12 10.5h8.25L9.75 21.75 12 13.5H3.75z"/></svg>
               <span>Transcode</span>
             </button>
+            <button data-tab-mode="edit" role="tab" aria-selected={actions.mode === "edit"} class="tab-mode-btn" class:active={actions.mode === "edit"} type="button">
+              <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d={MODES.edit.iconPath}/></svg>
+              <span>Edit</span>
+            </button>
             <button data-tab-mode="organize" role="tab" aria-selected={actions.mode === "organize"} class="tab-mode-btn" class:active={actions.mode === "organize"} type="button">
               <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M3.75 9.776c.112-.017.227-.026.344-.026h15.812c.117 0 .232.009.344.026m-16.5 0a2.25 2.25 0 0 0-1.883 2.542l.857 6a2.25 2.25 0 0 0 2.227 1.932H19.05a2.25 2.25 0 0 0 2.227-1.932l.857-6a2.25 2.25 0 0 0-1.883-2.542m-16.5 0V6A2.25 2.25 0 0 1 6 3.75h3.879a1.5 1.5 0 0 1 1.06.44l2.122 2.12a1.5 1.5 0 0 0 1.06.44H18A2.25 2.25 0 0 1 20.25 9v.776"/></svg>
               <span>Organize</span>
@@ -427,9 +434,13 @@
                   {/if}
                 </div>
                 {#if chromeState.lineage.rescanPercent !== null}
-                  <div class="stats-prog-track" style="margin-top:4px;">
-                    <div class="stats-prog-fill" style:width={`${Math.max(4, Math.min(100, chromeState.lineage.rescanPercent))}%`}></div>
-                  </div>
+                  <ProgressBar
+                    pct={Math.max(4, Math.min(100, chromeState.lineage.rescanPercent))}
+                    height={4}
+                    ariaLabel="Folder rescan progress"
+                    className="stats-prog-track"
+                    style="margin-top:4px;"
+                  />
                 {/if}
               </div>
             {/if}
@@ -447,7 +458,12 @@
                 <button type="button" class="btn btn-ghost btn-sm" onclick={() => chromeState.importScan?.cancel()}>Cancel</button>
               </div>
             </div>
-            <div class="stats-prog-track"><div class="stats-prog-fill" style:width={`${Math.max(4, chromeState.importScan?.percent ?? 0)}%`}></div></div>
+            <ProgressBar
+              pct={Math.max(4, chromeState.importScan?.percent ?? 0)}
+              height={4}
+              ariaLabel="Import scan progress"
+              className="stats-prog-track"
+            />
           </div>
 
           <!-- Empty State Drop Zone -->
@@ -831,6 +847,11 @@
             </div>
           </section>
 
+          <!-- Mode B2: Edit Videos (Merge Clips / Rotate & Flip) -->
+          <section id="mode-view-edit" class="mode-view hidden" aria-label="Edit Videos">
+            <EditWorkspace />
+          </section>
+
           <!-- Mode C: Organize (Tab Tools + Catalog Library, Duplicates, Batch Rename, Integrity, Tasks) -->
           <section id="mode-view-organize" class="mode-view hidden" aria-label="Organize Resources">
             <div class="org-split-layout">
@@ -1151,7 +1172,12 @@
               <span class="status-bar-encode-verb">{verb}</span>
               <span class="status-bar-primary truncate" style="max-width:200px;">{oldest.fileName}</span>
               {#if oldest.percent !== null}
-                <span class="footer-progress-track"><span class="footer-progress-fill" style:width={`${Math.max(3, Math.min(100, oldest.percent))}%`}></span></span>
+                <ProgressBar
+                  pct={Math.max(3, Math.min(100, oldest.percent))}
+                  height={4}
+                  ariaLabel="Current encode progress"
+                  className="footer-progress-track"
+                />
                 <span class="status-bar-encode-pct">{Math.round(oldest.percent)}%</span>
               {/if}
               {#if chromeState.runningEncodes.length > 1}
@@ -1195,9 +1221,12 @@
                           <strong>{item.percent !== null ? `${Math.round(item.percent)}%` : item.status}</strong>
                         </span>
                       </div>
-                      <div class="status-encode-item-bar">
-                        <div class="status-encode-item-fill" style:width={`${Math.max(3, Math.min(100, item.percent ?? 5))}%`}></div>
-                      </div>
+                      <ProgressBar
+                        pct={Math.max(3, Math.min(100, item.percent ?? 5))}
+                        height={4}
+                        ariaLabel={`${item.fileName} progress`}
+                        className="status-encode-item-bar"
+                      />
                     </button>
                   {/each}
                 </div>
@@ -1292,7 +1321,7 @@
                               {/if}
                             </span>
                           </div>
-                          {#if chromeState.posterWarm.active}<div class="status-encode-item-bar"><div class="status-encode-item-fill" style:width={`${pwPct}%`}></div></div>{/if}
+                          {#if chromeState.posterWarm.active}<ProgressBar pct={pwPct} height={4} ariaLabel="Preview thumbnails progress" className="status-encode-item-bar" />{/if}
                           <div class="bg-preview-job-list" aria-label="All preview jobs">
                             {#each chromeState.posterWarm.job_files as [jobId, fileName] (jobId)}
                               {@const failure = chromeState.posterWarm.error_jobs?.find(([id]) => id === jobId)?.[1]}
@@ -1329,7 +1358,7 @@
                             <span class="bg-task-item-name truncate">{chromeState.probeProgress.label}{chromeState.probeProgress.file ? ` · ${chromeState.probeProgress.file}` : ''}</span>
                             <span class="bg-task-item-actions tabular-nums"><span class="muted">{chromeState.probeProgress.percent}%</span></span>
                           </div>
-                          <div class="status-encode-item-bar"><div class="status-encode-item-fill" style:width={`${Math.max(3, chromeState.probeProgress.percent)}%`}></div></div>
+                          <ProgressBar pct={Math.max(3, chromeState.probeProgress.percent)} height={4} ariaLabel="Media probing progress" className="status-encode-item-bar" />
                         </div>
                       {/if}
                       {#each chromeState.footerTasks as ftask (ftask.id)}
@@ -1338,7 +1367,7 @@
                             <span class="bg-task-item-name truncate">{ftask.label}{ftask.detail ? ` · ${ftask.detail}` : ''}</span>
                             {#if ftask.percent !== null}<span class="bg-task-item-actions tabular-nums"><span class="muted">{Math.round(ftask.percent)}%</span></span>{/if}
                           </div>
-                          {#if ftask.percent !== null}<div class="status-encode-item-bar"><div class="status-encode-item-fill" style:width={`${Math.max(3, Math.min(100, ftask.percent))}%`}></div></div>{/if}
+                          {#if ftask.percent !== null}<ProgressBar pct={Math.max(3, Math.min(100, ftask.percent))} height={4} ariaLabel={`${ftask.label} progress`} className="status-encode-item-bar" />{/if}
                         </div>
                       {/each}
                       {#if chromeState.footer.bgLoadingText}
@@ -1363,7 +1392,7 @@
                               <button type="button" class="btn btn-sm btn-danger-outline" onclick={() => emitAppEvent('ms-task-cancel', { taskId: task.id })}>Stop</button>
                             </span>
                           </div>
-                          <div class="status-encode-item-bar"><div class="status-encode-item-fill" style:width={`${Math.max(3, Math.min(100, task.progress_pct))}%`}></div></div>
+                          <ProgressBar pct={Math.max(3, Math.min(100, task.progress_pct))} height={4} ariaLabel={`${task.task_type} progress`} className="status-encode-item-bar" />
                         </div>
                       {/each}
                     </div>
@@ -1553,20 +1582,16 @@
                     <span class="muted tabular-nums">{chromeState.messages.length}</span>
                   </div>
                   <div class="status-lineage-pop-actions">
-                    <div class="msg-center-filters">
-                      <button
-                        type="button"
-                        class="msg-center-filter"
-                        class:active={messageFilter === 'all'}
-                        onclick={() => { messageFilter = 'all'; }}
-                      >All</button>
-                      <button
-                        type="button"
-                        class="msg-center-filter"
-                        class:active={messageFilter === 'errors'}
-                        onclick={() => { messageFilter = 'errors'; }}
-                      >Errors</button>
-                    </div>
+                    <SegmentedControl
+                      size="sm"
+                      ariaLabel="Filter messages"
+                      options={[
+                        { value: 'all', label: 'All' },
+                        { value: 'errors', label: 'Errors' },
+                      ]}
+                      value={messageFilter}
+                      onchange={(v) => { messageFilter = v; }}
+                    />
                     {#if chromeState.messages.length > 0}
                       <button type="button" class="btn btn-sm btn-ghost" onclick={clearMessages}>Clear</button>
                     {/if}

@@ -28,6 +28,7 @@ impl MediaShackApp {
 
         let (tab_left_label, tab_right_label) = match active_mode {
             TabType::Encode => ("Queue Setup", "Preview"),
+            TabType::Edit => ("Edit Guide", "Preview"),
             TabType::Explore => ("Triage Setup", "Preview"),
             TabType::Organize => ("Organize Setup", "Preview"),
             TabType::Repair => ("Repair Setup", "Diagnosis"),
@@ -137,6 +138,10 @@ impl MediaShackApp {
                         .when(
                             self.sidebar_tab == SidebarTab::Setup && active_mode == TabType::Encode,
                             |el| self.render_encode_setup_panel(el, active_tab.clone(), cx),
+                        )
+                        .when(
+                            self.sidebar_tab == SidebarTab::Setup && active_mode == TabType::Edit,
+                            |el| self.render_edit_setup_panel(el, cx),
                         )
                         .when(
                             self.sidebar_tab == SidebarTab::Setup

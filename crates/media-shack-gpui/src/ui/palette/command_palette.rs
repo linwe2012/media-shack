@@ -124,6 +124,18 @@ pub(super) fn build_palette_actions(query: &str) -> Vec<PaletteAction> {
             },
         },
         PaletteAction {
+            id: "mode-edit",
+            label: "Switch to Edit Mode".to_string(),
+            category: "Workspace",
+            keywords: "merge concat m2ts mts ts rotate flip lossless",
+            shortcut: "",
+            run: |app, _w, cx| {
+                app.settings.settings_open = false;
+                app.library_view_active = false;
+                app.switch_active_tab_mode(TabType::Edit, cx);
+            },
+        },
+        PaletteAction {
             id: "mode-organize",
             label: "Switch to Organize Mode".to_string(),
             category: "Workspace",

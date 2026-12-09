@@ -9,6 +9,12 @@ export type ModeConfigView =
       compressBytesLabel: string;
     }
   | {
+      mode: "edit";
+      clipCount: number;
+      tsClipCount: number;
+      totalBytesLabel: string;
+    }
+  | {
       mode: "organize";
       sideTab: string;
       dedupeAlsoSha256: boolean;
@@ -46,6 +52,19 @@ export type ModeInspectView =
   | {
       mode: "empty";
       message: string;
+    }
+  | {
+      mode: "edit";
+      jobId: string;
+      fileName: string;
+      sourcePath: string;
+      bytesLabel: string;
+      isImage: boolean;
+      isMock: boolean;
+      mediaUrl: string;
+      metaSummary: string;
+      loadPoster: (jobId: string) => Promise<{ url: string; sizeBytes: number; cached: boolean }>;
+      onOpenExternal: () => void;
     }
   | {
       mode: "organize";

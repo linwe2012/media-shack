@@ -12,6 +12,7 @@ import { formatBytes as fmtBytes, formatDuration as fmtDuration } from "./format
 import type { AppSnapshot, QueueTab, JobRecord, JobProgressEvent, SpeedSample, PreflightReport, CommandArgs, JobDecision, TabOrganizeOverview, OutputConfig, VolumeSpaceInfo, TabWorkspaceMeta, TabJobsPage, TabDedupePage, JobListRow, TabJobRowsPage } from "./app-domain";
 import { encodeState, type ColFilterPopoverView } from './encode/encode-state.svelte';
 import { queuePageState } from './encode/queue-page-state.svelte';
+import { editWorkspaceState, type VideoOpProgress } from './edit/edit-workspace.svelte';
 import { repairWorkspaceState } from './repair/repair-workspace.svelte';
 import { sidebarState } from './sidebar/sidebar-state.svelte';
 import { organizeState, type OrganizeLargestEntry, type OrganizePagerView, type OrganizeSentinelView, type OrganizeSideTabId, type OrganizeTagExtractProgress } from './organize/organize-state.svelte';
@@ -1858,6 +1859,10 @@ export function startApp() {
       actions.startHidden = actions.queueActive || actions.statsActive;
       persistCheckedJobsForQueue(q.id);
       Object.assign(actions, updateEncodeStartControl(q, jobs));
+    } else if (mode === "edit") {
+      actions.startHidden = true;
+      actions.startDisabled = true;
+      actions.startLabel = "Edit";
     } else if (mode === "explore") {
       const compCount = jobs.filter((job) => ["compress_balanced", "compress_compact"].includes(jobDecision(job))).length;
       actions.startDisabled = compCount === 0;
@@ -1957,10 +1962,11 @@ export function startApp() {
     const views = {
       explore: $("mode-view-explore"),
       encode: $("mode-view-encode"),
+      edit: $("mode-view-edit"),
       organize: $("mode-view-organize"),
       repair: $("mode-view-repair"),
     };
-    Object.values(views).forEach((el) => el.classList.add("hidden"));
+    Object.values(views).forEach((el) => el?.classList.add("hidden"));
     if (mode !== "explore" || !jobs.length) {
       chromeState.explore = null;
       chromeState.forwardReady = null;
@@ -1982,6 +1988,27 @@ export function startApp() {
     if (mode === "explore") {
       views.explore.classList.remove("hidden");
       renderExploreView(q, jobs);
+    } else if (mode === "edit") {
+      views.edit?.classList.remove("hidden");
+      editWorkspaceState.queue = q;
+      editWorkspaceState.jobs = jobs;
+      editWorkspaceState.selectedJobId = selectedJobId;
+      editWorkspaceState.hooks = {
+        invoke,
+        saveDialog: async (defaultPath?: string) => {
+          const picked = await dialog.save({ defaultPath });
+          return typeof picked === "string" ? picked : null;
+        },
+        selectJob: (jobId: string) => {
+          selectedJobId = jobId;
+          editWorkspaceState.selectedJobId = jobId;
+          sidebarMode = "job";
+          renderSidebar();
+        },
+        addFiles: pickFiles,
+        addFolder: pickFolder,
+        openForwardModal: (jobIds, targetMode, label) => openForwardModal(jobIds ?? null, targetMode ?? null, label ?? null, false),
+      };
     } else if (mode === "organize") {
       views.organize.classList.remove("hidden");
       renderOrganizeView(q, jobs);
@@ -3323,6 +3350,11 @@ export function startApp() {
     if (e.payload?.job_id && e.payload?.progress) {
       repairLiveProgress.set(e.payload.job_id, e.payload.progress);
       if (activeMode(activeQueue()) === "repair") renderRepairView(activeQueue(), activeQueueJobs());
+    }
+  });
+  event.listen<VideoOpProgress>("video_op_progress", (e) => {
+    if (e.payload) {
+      editWorkspaceState.progress = e.payload;
     }
   });
 

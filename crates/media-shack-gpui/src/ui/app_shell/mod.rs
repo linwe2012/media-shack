@@ -1,5 +1,6 @@
 mod chrome;
 mod context_menu;
+mod edit_view;
 mod encode_setup;
 mod encode_strip;
 mod filters;
@@ -20,6 +21,7 @@ pub(in crate::ui) use helpers::{
 };
 pub(in crate::ui) use state::SidebarTab;
 
+use self::edit_view::EditUiState;
 use self::helpers::apply_face_consent_toggle;
 use self::state::*;
 use crate::backend::{
@@ -117,6 +119,7 @@ pub struct MediaShackApp {
     pub(in crate::ui) library_ui: LibraryUiState,
     pub(in crate::ui) tasks_ui: TasksUiState,
     pub(in crate::ui) queue_ui: QueuePageState,
+    pub(in crate::ui) edit_ui: EditUiState,
 }
 
 /// Lightweight initial workspace state gathered off the UI thread before
@@ -865,6 +868,7 @@ impl MediaShackApp {
             library_ui,
             tasks_ui: TasksUiState::default(),
             queue_ui: QueuePageState::default(),
+            edit_ui: EditUiState::default(),
         };
         if let Some(val) = initial_ui_filters.as_ref() {
             app.apply_persisted_ui_filters_value(val);
