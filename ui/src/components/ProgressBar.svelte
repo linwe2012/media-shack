@@ -6,6 +6,7 @@
     height?: number;
     ariaLabel?: string;
     className?: string;
+    style?: string;
   }
 
   let {
@@ -15,14 +16,16 @@
     height = 6,
     ariaLabel = 'Progress',
     className = '',
+    style = '',
   }: Props = $props();
 
   let clamped = $derived(Math.max(0, Math.min(100, Number.isFinite(pct) ? pct : 0)));
+  let trackStyle = $derived(style ? `height:${height}px;${style}` : `height:${height}px;`);
 </script>
 
 <div
   class={`progress-track ms-progress-track ${className}`.trim()}
-  style="height:{height}px;"
+  style={trackStyle}
   role="progressbar"
   aria-label={ariaLabel}
   aria-valuemin={0}

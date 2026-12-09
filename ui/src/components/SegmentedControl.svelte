@@ -1,16 +1,23 @@
-<script lang="ts">
-  export interface SegmentedOption<T extends string = string> {
-    value: T;
+<script lang="ts" module>
+  export interface SegmentedOption<V extends string = string> {
+    value: V;
     label: string;
     title?: string;
     disabled?: boolean;
   }
+</script>
 
-  interface Props<T extends string = string> {
+<script lang="ts" generics="T extends string = string">
+
+  interface Props {
     options: SegmentedOption<T>[];
     value: T;
     onchange: (value: T) => void;
     size?: 'md' | 'sm';
+    variant?: 'switcher' | 'grid';
+    columns?: 2 | 3 | 4 | 6;
+    id?: string;
+    dataSeg?: string;
     ariaLabel?: string;
     className?: string;
   }
@@ -20,20 +27,39 @@
     value,
     onchange,
     size = 'md',
+    variant = 'switcher',
+    columns,
+    id,
+    dataSeg,
     ariaLabel,
     className = '',
   }: Props = $props();
+
+  let containerClass = $derived(
+    variant === 'grid'
+      ? `${columns && columns !== 6 ? `seg-grid-${columns}` : ''} ${className}`.trim()
+      : `mode-switcher ${size === 'sm' ? 'mode-switcher-sm' : ''} ${className}`.trim()
+  );
+
+  let containerStyle = $derived(
+    variant === 'grid' && columns === 6
+      ? 'display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:3px;'
+      : undefined
+  );
 </script>
 
 <div
-  class={`mode-switcher ${size === 'sm' ? 'mode-switcher-sm' : ''} ${className}`.trim()}
+  {id}
+  class={containerClass}
+  style={containerStyle}
+  data-seg={dataSeg}
   role="group"
   aria-label={ariaLabel}
 >
   {#each options as opt (opt.value)}
     <button
       type="button"
-      class="tab-mode-btn"
+      class={variant === 'grid' ? 'seg-btn' : 'tab-mode-btn'}
       class:active={value === opt.value}
       disabled={opt.disabled}
       title={opt.title}

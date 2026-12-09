@@ -3,34 +3,52 @@
 
   interface Props {
     id?: string;
-    title: string;
+    title?: string;
     subtitle?: string;
     checked: boolean;
     disabled?: boolean;
-    variant?: 'tile' | 'row';
+    variant?: 'tile' | 'row' | 'card';
+    className?: string;
+    style?: string;
+    interactiveContent?: boolean;
     onchange: (checked: boolean) => void;
+    titleContent?: Snippet;
     subtitleContent?: Snippet;
   }
 
   let {
     id,
-    title,
+    title = '',
     subtitle,
     checked,
     disabled = false,
     variant = 'tile',
+    className = '',
+    style,
+    interactiveContent = false,
     onchange,
+    titleContent,
     subtitleContent,
   }: Props = $props();
+
+  let baseClass = $derived(
+    variant === 'tile'
+      ? 'check-row-card settings-toggle-tile'
+      : variant === 'card'
+        ? 'check-row-card'
+        : 'settings-toggle-row'
+  );
+  let rowClass = $derived(`${baseClass} ${className}`.trim());
+  let useDiv = $derived(interactiveContent || Boolean(titleContent));
 </script>
 
-<label
-  class={variant === 'tile'
-    ? 'check-row-card settings-toggle-tile'
-    : 'settings-toggle-row'}
->
+{#snippet inner()}
   <div class="min-w-0">
-    <div class="check-title">{title}</div>
+    {#if titleContent}
+      <div class="check-title">{@render titleContent()}</div>
+    {:else if title}
+      <div class="check-title">{title}</div>
+    {/if}
     {#if subtitleContent}
       <div class="check-sub">{@render subtitleContent()}</div>
     {:else if subtitle}
@@ -45,4 +63,14 @@
     {disabled}
     onchange={(event) => onchange(event.currentTarget.checked)}
   />
-</label>
+{/snippet}
+
+{#if useDiv}
+  <div class={rowClass} {style}>
+    {@render inner()}
+  </div>
+{:else}
+  <label class={rowClass} {style}>
+    {@render inner()}
+  </label>
+{/if}
