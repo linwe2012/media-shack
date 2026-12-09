@@ -10,9 +10,12 @@ pub use media_shack_core::{
 };
 
 use commands::AppState;
+use db::Database;
 use platform::acquire_instance_lock;
+use scheduler::Scheduler;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use tasks::TaskManager;
 use tauri::{Emitter, Manager};
 use tauri_plugin_decorum::WebviewWindowExt;
 
@@ -181,27 +184,47 @@ pub fn run() {
                 .unwrap()
         })
         .setup(|app| {
-            let app_data_dir: PathBuf =
-                platform::resolve_app_data_dir(app.path().app_data_dir().ok());
+            let app_data_dir: PathBuf = resolve_app_data_dir(app);
             let _ = std::fs::create_dir_all(&app_data_dir);
             let instance_lock = acquire_instance_lock(&app_data_dir)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::AlreadyExists, e))?;
-            let service = Arc::new(
-                media_shack_core::AppService::open(app_data_dir.clone())
-                    .map_err(std::io::Error::other)?,
+            let database = Database::open(&app_data_dir)
+                .map_err(std::io::Error::other)?;
+            let _ = crate::organize::seed_builtin_collections(&database);
+            let task_manager = Arc::new(TaskManager::new(database.clone()));
+            let _ = task_manager.reconcile_interrupted_tasks_on_launch();
+            let scheduler = Arc::new(Scheduler::new(database.clone()));
+
+            let sched_for_reconcile = scheduler.clone();
+            crate::catalog::start_catalog_reconciler(
+                database,
+                Arc::new(move || {
+                    sched_for_reconcile
+                        .tool_status
+                        .lock()
+                        .ok()
+                        .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffprobe_path)))
+                }),
             );
+
             let app_handle = app.handle().clone();
-            service.scheduler.set_event_sink(move |name, payload| {
+            scheduler.set_event_sink(move |name, payload| {
                 let _ = app_handle.emit(name, payload);
             });
-            service.start_background_services(500);
+            scheduler.start_background_loop();
+            let service = Arc::new(media_shack_core::AppService::new(
+                app_data_dir.clone(),
+                scheduler.clone(),
+                task_manager.clone(),
+            ));
+            let _ = service.resume_pending_probes(500);
 
             app.manage(AppState {
                 service: service.clone(),
-                scheduler: service.scheduler.clone(),
+                scheduler,
                 comparison_decoder: media_shack_core::mpv_decoder::MpvFramePairDecoder::new(),
                 comparison_decoder_users: Mutex::new(0),
-                task_manager: service.task_manager.clone(),
+                task_manager,
                 active_scans: service.active_scans.clone(),
                 _instance_lock: Arc::new(Mutex::new(Some(instance_lock))),
             });
@@ -681,7 +704,35 @@ fn clamp_window_to_work_area(window: &tauri::WebviewWindow) {
     }
 }
 
-
+fn resolve_app_data_dir(app: &tauri::App) -> PathBuf {
+    if let Some(custom) = std::env::var_os("MEDIA_SHACK_DATA_DIR") {
+        let p = PathBuf::from(custom);
+        if !p.as_os_str().is_empty() {
+            return p;
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            if exe_dir.join("portable.flag").is_file()
+                || exe_dir.join("portable.txt").is_file()
+                || exe_dir.join("data").is_dir()
+            {
+                return exe_dir.join("data");
+            }
+        }
+    }
+    let base = app
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| std::env::temp_dir().join("media-shack"));
+    #[cfg(debug_assertions)]
+    {
+        if let Some(name) = base.file_name().and_then(|n| n.to_str()) {
+            return base.with_file_name(format!("{name}-dev"));
+        }
+    }
+    base
+}
 
 fn parse_byte_range(header: &str, total_len: usize) -> Option<(usize, usize)> {
     if total_len == 0 {

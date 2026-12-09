@@ -169,7 +169,7 @@ impl MediaShackApp {
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { backend.edit_analyze_merge(inputs) })
+                .spawn(async move { backend.service.edit_analyze_merge(inputs) })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.edit_ui.preflight_busy = false;
@@ -256,7 +256,7 @@ impl MediaShackApp {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    let out = backend.edit_run_merge(req, move |prog| {
+                    let out = backend.service.edit_run_merge(req, move |prog| {
                         if let Ok(mut g) = worker_slot.lock() {
                             *g = Some(prog);
                         }
@@ -358,7 +358,7 @@ impl MediaShackApp {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    let out = backend.edit_run_rotate(req, move |prog| {
+                    let out = backend.service.edit_run_rotate(req, move |prog| {
                         if let Ok(mut g) = worker_slot.lock() {
                             *g = Some(prog);
                         }
@@ -390,7 +390,7 @@ impl MediaShackApp {
     }
 
     pub(in crate::ui) fn cancel_edit_op(&mut self, cx: &mut Context<Self>) {
-        if self.backend.edit_cancel_op(None) {
+        if self.backend.service.edit_cancel_op(None) {
             self.set_status("Canceling active Edit operation…");
             cx.notify();
         }

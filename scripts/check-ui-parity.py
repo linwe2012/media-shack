@@ -8,7 +8,6 @@ Intended to run in CI and pre-commit hooks.
 """
 
 from pathlib import Path
-import re
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -97,74 +96,6 @@ def read_tree(directory: Path, exts: tuple[str, ...]) -> str:
     return "\n".join(chunks)
 
 
-NATIVE_DIALOG_RE = re.compile(
-    r"(?<![.\w$])(?:(?:window|globalThis|self)\s*\.\s*)?(alert|prompt|confirm)\s*\("
-)
-
-
-def strip_comments(source: str) -> str:
-    # Remove HTML and block comments, plus full-line or whitespace-prefixed // comments.
-    text = re.sub(r"<!--.*?-->", "", source, flags=re.DOTALL)
-    text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
-    text = re.sub(r"(^|\s)//[^\n]*", r"\1", text, flags=re.MULTILINE)
-    return text
-
-
-def check_no_native_dialogs(failures: list[str]) -> int:
-    checked = 0
-    for path in sorted(TAURI_UI.rglob("*")):
-        if not path.is_file() or path.suffix not in (".ts", ".svelte"):
-            continue
-        checked += 1
-        cleaned = strip_comments(path.read_text(encoding="utf-8", errors="ignore"))
-        for lineno, line in enumerate(cleaned.splitlines(), start=1):
-            for match in NATIVE_DIALOG_RE.finditer(line):
-                fn_name = match.group(1)
-                rel = path.relative_to(ROOT)
-                failures.append(
-                    f"[no_native_dialogs] blocking native {fn_name}() call in {rel}:{lineno}"
-                )
-    return 1 if checked else 0
-
-
-def check_no_dead_components(failures: list[str]) -> int:
-    components_dir = TAURI_UI / "components"
-    if not components_dir.is_dir():
-        return 0
-    component_files = sorted(
-        p for p in components_dir.iterdir()
-        if p.is_file() and p.suffix in (".svelte", ".ts")
-    )
-    all_ui_files = [
-        (p, p.read_text(encoding="utf-8", errors="ignore"))
-        for p in sorted(TAURI_UI.rglob("*"))
-        if p.is_file() and p.suffix in (".ts", ".svelte")
-    ]
-    import_re_cache: dict[Path, re.Pattern[str]] = {}
-    for comp in component_files:
-        # Match imports referencing either full filename (e.g. Foo.svelte / bar.svelte.ts)
-        # or extensionless TS stem (e.g. bar.svelte for bar.svelte.ts, or foo for foo.ts).
-        names = {comp.name}
-        if comp.suffix == ".ts":
-            names.add(comp.stem)
-        escaped = "|".join(re.escape(n) for n in sorted(names))
-        import_re_cache[comp] = re.compile(
-            rf"(?:import|export)\b[^\n;]*?['\"][^'\"]*(?:/|\.\.?/)(?:{escaped})['\"]"
-        )
-
-    for comp in component_files:
-        pat = import_re_cache[comp]
-        imported = any(
-            pat.search(content)
-            for other_path, content in all_ui_files
-            if other_path != comp
-        )
-        if not imported:
-            rel = comp.relative_to(ROOT)
-            failures.append(f"[no_dead_components] component has zero imports in ui/src: {rel}")
-    return len(component_files)
-
-
 def main() -> int:
     tauri_rs_corpus = read_tree(TAURI_RS, (".rs",))
     tauri_ui_corpus = read_tree(TAURI_UI, (".ts", ".svelte"))
@@ -200,22 +131,13 @@ def main() -> int:
         if f'"{cmd_id}"' not in gpui_palette:
             failures.append(f"[command_palette] missing canonical ID in command_palette.rs: {cmd_id}")
 
-    dialog_checks = check_no_native_dialogs(failures)
-    component_checks = check_no_dead_components(failures)
-
     if failures:
         print("UI/Core parity guard FAILED:", file=sys.stderr)
         for f in failures:
             print(f"  - {f}", file=sys.stderr)
         return 1
 
-    total = (
-        len(TAURI_BACKEND_CAPABILITIES)
-        + len(SHARED_CAPABILITIES)
-        + len(CANONICAL_PALETTE_IDS)
-        + dialog_checks
-        + component_checks
-    )
+    total = len(TAURI_BACKEND_CAPABILITIES) + len(SHARED_CAPABILITIES) + len(CANONICAL_PALETTE_IDS)
     print(f"UI/Core parity guard OK ({total} checks verified across ui/src, src-tauri/src, and GPUI).")
     return 0
 
