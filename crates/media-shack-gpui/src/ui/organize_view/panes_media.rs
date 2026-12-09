@@ -168,6 +168,7 @@ impl MediaShackApp {
                                         as f32;
                                     let jid_chk = job.id.clone();
                                     let jid_sel = job.id.clone();
+                                    let jid_ctx = job.id.clone();
                                     let ord_row = Arc::clone(&ordered_ids_arc);
                                     let ord_chk = Arc::clone(&ordered_ids_arc);
                                     let tags = job_tags_arc
@@ -201,6 +202,18 @@ impl MediaShackApp {
                                             .when(!is_selected, |el| {
                                                 el.hover(|s| s.bg(Palette::hover_bg()))
                                             })
+                                            .on_mouse_down(
+                                                MouseButton::Right,
+                                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.open_tab_job_context_menu(
+                                                        ev.position,
+                                                        jid_ctx.clone(),
+                                                        Some(row_ix),
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
                                             .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                                                 if ev.modifiers().shift {
                                                     this.toggle_job_selection_with_shift(&jid_sel, true, &ord_row);

@@ -825,6 +825,9 @@ impl MediaShackApp {
                             .when(!lib.semantic_hits.is_empty(), |d| {
                                 d.children(lib.semantic_hits.iter().enumerate().map(|(i, h)| {
                                     let fk = h.file_key.clone();
+                                    let fk_ctx = h.file_key.clone();
+                                    let fn_ctx = h.filename.clone();
+                                    let path_ctx = h.path.clone();
                                     div()
                                         .id(SharedString::from(format!("lib-hit-{i}")))
                                         .flex()
@@ -835,6 +838,19 @@ impl MediaShackApp {
                                         .border_b_1()
                                         .border_color(Palette::border())
                                         .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Right,
+                                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                                cx.stop_propagation();
+                                                this.open_library_context_menu(
+                                                    ev.position,
+                                                    fk_ctx.clone(),
+                                                    fn_ctx.clone(),
+                                                    path_ctx.clone(),
+                                                    cx,
+                                                );
+                                            }),
+                                        )
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.library_ui.active_key = Some(fk.clone());
                                             this.library_ui.active_detail = this.backend.catalog_get_asset_detail(&fk).ok();
@@ -853,6 +869,9 @@ impl MediaShackApp {
                                     let checked = lib.selected_keys.contains(&e.file_key);
                                     let fk_row = e.file_key.clone();
                                     let fk_chk = e.file_key.clone();
+                                    let fk_ctx = e.file_key.clone();
+                                    let fn_ctx = e.filename.clone();
+                                    let path_ctx = e.path.clone();
                                     let ord_row = std::sync::Arc::clone(&ordered_keys);
                                     let ord_chk = std::sync::Arc::clone(&ordered_keys);
                                     div()
@@ -866,6 +885,19 @@ impl MediaShackApp {
                                         .border_color(Palette::border())
                                         .cursor_pointer()
                                         .bg(if checked { Palette::accent_soft() } else { Palette::surface() })
+                                        .on_mouse_down(
+                                            MouseButton::Right,
+                                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                                cx.stop_propagation();
+                                                this.open_library_context_menu(
+                                                    ev.position,
+                                                    fk_ctx.clone(),
+                                                    fn_ctx.clone(),
+                                                    path_ctx.clone(),
+                                                    cx,
+                                                );
+                                            }),
+                                        )
                                         .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                                             if ev.modifiers().shift {
                                                 if this.library_ui.last_checked_anchor.is_none() {

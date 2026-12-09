@@ -1,4 +1,5 @@
 mod chrome;
+mod context_menu;
 mod encode_setup;
 mod encode_strip;
 mod filters;
@@ -83,6 +84,7 @@ pub struct MediaShackApp {
     pub(in crate::ui) status_is_error: bool,
     pub(in crate::ui) confirm_quit_open: bool,
     pub(super) win_close_hovered: bool,
+    pub(in crate::ui) context_menu: Option<context_menu::ContextMenuState>,
     pub(in crate::ui) filter: FilterState,
     pub(in crate::ui) transcode: TranscodeState,
     pub(in crate::ui) preview: PreviewState,
@@ -608,6 +610,7 @@ impl MediaShackApp {
             status_is_error: false,
             confirm_quit_open: false,
             win_close_hovered: false,
+            context_menu: None,
             filter: FilterState {
                 search_mode: SearchMode::Name,
                 search_query: String::new(),
@@ -1425,6 +1428,22 @@ impl Render for MediaShackApp {
             .flex_col()
             .size_full()
             .track_focus(&self.filter.filter_focus_handle)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.context_menu.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    if this.context_menu.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 this.handle_filter_key_down(ev, window, cx);
             }))
@@ -1510,6 +1529,7 @@ impl Render for MediaShackApp {
             .when(self.settings.bg_tasks_popover_open && self.settings.ui_settings.show_status_bar, |el| {
                 el.child(self.render_bg_tasks_popover(cx))
             })
+            .children(self.render_context_menu(window, cx))
     }
 }
 
