@@ -345,6 +345,7 @@ pub(in crate::ui) struct SettingsState {
     pub(in crate::ui) ui_settings: AppUiSettings,
     pub(in crate::ui) optional_tools: OptionalToolsInfo,
     pub(in crate::ui) tools_modal_open: bool,
+    pub(in crate::ui) ffmpeg_banner_dismissed: bool,
     pub(in crate::ui) update_checking: bool,
     pub(in crate::ui) update_badge_text: String,
     pub(in crate::ui) settings_banner: Option<String>,

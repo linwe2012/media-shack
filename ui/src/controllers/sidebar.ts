@@ -842,7 +842,7 @@ export function createSidebarController(ctx: AppContext): SidebarController {
       toolsTone: capabilities ? "ok" : "err",
       toolsLabel: capabilities
         ? (verMatch ? `FFmpeg v${verMatch[1]}` : "FFmpeg ready")
-        : "Locate FFmpeg",
+        : "Install FFmpeg",
       keepAwake,
       powerTone,
       powerStatus,

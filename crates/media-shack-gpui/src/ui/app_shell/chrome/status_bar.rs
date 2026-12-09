@@ -67,7 +67,7 @@ impl MediaShackApp {
                 None => "FFmpeg ready".to_string(),
             }
         } else {
-            "Locate FFmpeg".to_string()
+            "Install FFmpeg".to_string()
         };
 
         // (label, optional_percent_0_to_100, accent_tone)
@@ -656,7 +656,11 @@ impl MediaShackApp {
                                 .cursor_pointer()
                                 .hover(|s| s.bg(Palette::text().opacity(0.08)))
                                 .text_color(Palette::text())
-                                .tooltip(shell_tooltip("Inspect or locate FFmpeg and ffprobe"))
+                                .tooltip(shell_tooltip(if tools_ok {
+                                    "Inspect or locate FFmpeg and ffprobe"
+                                } else {
+                                    "FFmpeg & ffprobe missing — click to download or locate"
+                                }))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.settings.tools_modal_open = true;
                                     cx.notify();
