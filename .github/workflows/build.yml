@@ -256,7 +256,7 @@ jobs:
           key: tauri-bundler-windows-v1
 
       - name: Build native Tauri bundle
-        run: cargo tauri build --target ${{ matrix.rust_target }} --config src-tauri/tauri.bundle.json --ci
+        run: cargo tauri build --target ${{ matrix.rust_target }} --config src-tauri/tauri.bundle.json --ci ${{ matrix.build_gpui && '-- -p media-shack -p media-shack-gpui' || '' }}
 
       - name: Package Windows portable zip
         if: runner.os == 'Windows'
@@ -264,11 +264,9 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $target = '${{ matrix.rust_target }}'
-          cargo build --release -p media-shack --target $target --bin video-recover
-          if ($LASTEXITCODE -ne 0) { throw "video-recover release build failed" }
-
           $ver = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
           $relDir = "target/$target/release"
+          if (-not (Test-Path "$relDir/video-recover.exe")) { throw "video-recover release binary missing after Tauri build" }
           $stage = "$env:RUNNER_TEMP/portable-stage"
           if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
           New-Item -ItemType Directory -Force -Path "$stage/binaries" | Out-Null
@@ -310,8 +308,6 @@ jobs:
           set -euo pipefail
           TARGET="${{ matrix.rust_target }}"
           VER="$(node -p "require('./src-tauri/tauri.conf.json').version")"
-          cargo build --release -p media-shack-gpui --target "$TARGET"
-          cargo build --release -p media-shack --target "$TARGET" --bin video-recover
 
           REL_DIR="target/${TARGET}/release"
           OUT_DIR="${REL_DIR}/bundle/gpui"
@@ -373,9 +369,6 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $target = '${{ matrix.rust_target }}'
-          cargo build --release -p media-shack-gpui --target $target
-          if ($LASTEXITCODE -ne 0) { throw "media-shack-gpui release build failed" }
-
           $ver = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
           $relDir = "target/$target/release"
           $stage = "$env:RUNNER_TEMP/gpui-stage"
@@ -384,9 +377,8 @@ jobs:
 
           New-Item -ItemType Directory -Force -Path "$stage/workers" | Out-Null
           Copy-Item "$relDir/media-shack-gpui.exe" "$stage/media-shack-gpui.exe" -Force
-          if (Test-Path "$relDir/video-recover.exe") {
-            Copy-Item "$relDir/video-recover.exe" "$stage/video-recover.exe" -Force
-          }
+          if (-not (Test-Path "$relDir/video-recover.exe")) { throw "video-recover release binary missing after Tauri build" }
+          Copy-Item "$relDir/video-recover.exe" "$stage/video-recover.exe" -Force
           Copy-Item "src-tauri/binaries/ffmpeg-$target.exe" "$stage/binaries/ffmpeg.exe" -Force
           Copy-Item "src-tauri/binaries/ffprobe-$target.exe" "$stage/binaries/ffprobe.exe" -Force
           Copy-Item "src-tauri/binaries/libmpv/libmpv-2.dll" "$stage/libmpv-2.dll" -Force
