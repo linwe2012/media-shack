@@ -307,7 +307,7 @@ impl AppService {
         &self,
         resource_id: &str,
         force: bool,
-        progress_cb: Option<&dyn Fn(&crate::intelligence::ModelDownloadProgress)>,
+        progress_cb: Option<&(dyn Fn(&crate::intelligence::ModelDownloadProgress) + Send + Sync)>,
     ) -> Result<ResourceDownloadOutcome, String> {
         let out = download_resource_with_progress(
             &self.scheduler.db,

@@ -6,13 +6,12 @@ use super::{
 };
 use crate::analysis::{extract_sampled_frames, SamplingMode};
 use crate::db::Database;
-use crate::organize::assign_tags_bulk;
 use chrono::Utc;
 use image::GenericImageView;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use uuid::Uuid;
 
 // ============================================================================
@@ -291,12 +290,12 @@ fn get_or_init_face_rec_model(model_path: &Path) -> Result<VisionTractRunnable, 
 
 #[derive(Debug, Clone)]
 pub(super) struct DetectedFaceBox {
-    x1: f32,
-    y1: f32,
-    x2: f32,
-    y2: f32,
-    score: f32,
-    landmarks: [(f32, f32); 5],
+    pub(super) x1: f32,
+    pub(super) y1: f32,
+    pub(super) x2: f32,
+    pub(super) y2: f32,
+    pub(super) score: f32,
+    pub(super) landmarks: [(f32, f32); 5],
 }
 
 fn box_iou(a: &DetectedFaceBox, b: &DetectedFaceBox) -> f32 {

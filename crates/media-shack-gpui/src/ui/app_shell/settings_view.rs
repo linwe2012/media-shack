@@ -1,5 +1,6 @@
+use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::Sizable;
 use super::helpers::*;
-use super::state::*;
 use super::MediaShackApp;
 use crate::backend::AppUiSettings;
 use crate::mpv_player::MpvPlayer;
@@ -12,7 +13,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 impl MediaShackApp {
-    pub(super) fn render_settings_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(in crate::ui) fn render_settings_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tools_ok = self
             .meta
             .as_ref()
@@ -82,7 +83,7 @@ impl MediaShackApp {
         let aliases = s.ocr_aliases.clone();
         let alias_count = aliases.len();
         let exiftool_sub = self
-            .optional_tools
+            .settings.optional_tools
             .exiftool_path
             .clone()
             .unwrap_or_else(|| "Extended camera EXIF & container metadata inspection".to_string());
@@ -2041,22 +2042,22 @@ impl MediaShackApp {
                     // 3.5. Cache Management Card
                     .child({
                         let total_bytes = self
-                            .cache_overview
+                            .settings.cache_overview
                             .as_ref()
                             .map(|o| o.total_bytes)
                             .unwrap_or(0);
                         let total_items = self
-                            .cache_overview
+                            .settings.cache_overview
                             .as_ref()
                             .map(|o| o.total_items)
                             .unwrap_or(0);
                         let categories = self
-                            .cache_overview
+                            .settings.cache_overview
                             .as_ref()
                             .map(|o| o.categories.clone())
                             .unwrap_or_default();
                         let prefs_snapshot = self
-                            .cache_overview
+                            .settings.cache_overview
                             .as_ref()
                             .map(|o| o.preferences.clone())
                             .unwrap_or_default();

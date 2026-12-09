@@ -1,3 +1,4 @@
+use gpui_kit::component::Sizable;
 use super::{org_label_with_hint, org_sb_tags_card, OrganizeSideTab};
 use crate::backend_ext::{OrganizeOpKind, OrganizeOpProgress};
 use crate::db::JobRowSummary;
@@ -7,19 +8,17 @@ use crate::ui::components::{choice_pill, lucide_icon, modal_btn, render_toggle_p
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
-use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::Size as ComponentSize;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 
 impl MediaShackApp {
     // =========================================================================
     // Right Sidebar Setup & Detail cards (merged subtab-contextual Tauri parity)
     // =========================================================================
-    pub(super) fn render_organize_setup_real(
+    pub(in crate::ui) fn render_organize_setup_real(
         &self,
         el: Stateful<Div>,
         active_tab: Option<QueueTab>,
@@ -1119,22 +1118,22 @@ impl MediaShackApp {
                     "Disabled".to_string()
                 };
                 let ocr_ai_active = self
-                    .ocr_engine
+                    .settings.ocr_engine
                     .as_ref()
                     .map(|e| e.active_engine == "rust_ai")
                     .unwrap_or(false);
                 let ocr_lbl = self
-                    .ocr_engine
+                    .settings.ocr_engine
                     .as_ref()
                     .map(|e| e.active_engine_label.clone())
                     .unwrap_or_else(|| "Checking…".to_string());
                 let vis_ai_active = self
-                    .vision_engine
+                    .settings.vision_engine
                     .as_ref()
                     .map(|e| e.active_engine == "rust_ai")
                     .unwrap_or(false);
                 let vis_lbl = self
-                    .vision_engine
+                    .settings.vision_engine
                     .as_ref()
                     .map(|e| e.active_engine_label.clone())
                     .unwrap_or_else(|| "Checking…".to_string());
@@ -1252,7 +1251,7 @@ impl MediaShackApp {
         )
     }
 
-    pub(super) fn render_organize_detail_real(
+    pub(in crate::ui) fn render_organize_detail_real(
         &self,
         job: &JobRowSummary,
         cx: &mut Context<Self>,

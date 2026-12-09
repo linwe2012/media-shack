@@ -1,0 +1,1641 @@
+mod chrome;
+mod encode_setup;
+mod encode_strip;
+mod filters;
+mod helpers;
+mod import_ops;
+mod inline_preview;
+mod posters;
+mod settings_view;
+mod sidebar;
+mod state;
+mod tools_modal;
+mod workspace_views;
+
+#[cfg(test)]
+pub(crate) use helpers::reorder_visible_swap;
+pub(in crate::ui) use helpers::{
+    format_bitrate, format_bytes_pub, format_duration_pub, format_thousands,
+};
+pub(in crate::ui) use state::SidebarTab;
+
+use self::helpers::apply_face_consent_toggle;
+use self::state::*;
+use crate::backend::{
+    AppUiSettings, Backend, BackendEvent, OptionalToolsInfo, UiMetaSnapshot,
+};
+use crate::db::JobRowSummary;
+use crate::models::{
+    EncodeRecipe, JobProgressEvent, JobStatus, QueueTab, TabType,
+};
+use crate::mpv_player::{MpvPlayer, MpvStatus};
+use crate::ui::library_view::LibraryUiState;
+use crate::ui::organize_view::OrganizeUiState;
+use crate::ui::preview_modal::{InlinePreviewCompareState, PreviewCompareState};
+use crate::ui::queue_view::QueuePageState;
+use crate::ui::repair_view::RepairUiState;
+use crate::ui::slider::{MediaSlider, MediaSliderEvent};
+use crate::ui::tasks_view::TasksUiState;
+use crate::ui::theme::Palette;
+use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::*;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub struct MediaShackApp {
+    pub(in crate::ui) backend: Arc<Backend>,
+    /// Lightweight metadata snapshot (<1 ms, zero `jobs` rows).
+    pub(in crate::ui) meta: Option<UiMetaSnapshot>,
+    /// Per-tab in-memory scalar row cache (~15–20 MB per 100k rows; zero JSON blobs).
+    /// Switching back to an already-opened tab hits RAM directly with zero SQLite queries.
+    pub(in crate::ui) tab_rows_cache: HashMap<String, Arc<Vec<JobRowSummary>>>,
+    pub(in crate::ui) loading_tab_id: Option<String>,
+    pub(super) last_load_ms: f64,
+    pub(super) last_from_cache: bool,
+    pub(in crate::ui) selected_job_id: Option<String>,
+    pub(in crate::ui) selected_job_index: Option<usize>,
+    pub(in crate::ui) selected_ids: HashSet<String>,
+    pub(super) tab_strip_scroll_handle: ScrollHandle,
+    pub(super) last_taskbar_progress: crate::ui::taskbar_progress::TaskbarProgressState,
+    pub(super) is_generating_stress: bool,
+    pub(super) is_rescanning: bool,
+    pub(super) lineage_expanded_tabs: HashSet<String>,
+    pub(super) lineage_popover_open: bool,
+    pub(super) armed_remove_source: Option<(String, std::time::Instant)>,
+    pub(in crate::ui) sidebar_open: bool,
+    pub(in crate::ui) sidebar_tab: SidebarTab,
+    pub(in crate::ui) library_view_active: bool,
+    pub(in crate::ui) tasks_modal_open: bool,
+    pub(in crate::ui) last_checked_anchor: Option<String>,
+    pub(super) tab_drive_status: Option<media_shack_core::platform::TabDriveStatus>,
+    pub(super) tab_drive_status_queue_id: Option<String>,
+    pub(super) tab_drive_checking: bool,
+    _slider_subs: Vec<Subscription>,
+    pub(in crate::ui) forward_menu_open: bool,
+    pub(super) reloading_ffprobe_tab: bool,
+    pub(super) import_progress: Option<crate::backend::ImportProgressSnapshot>,
+    pub(super) import_cancel: Option<Arc<AtomicBool>>,
+    pub(super) import_poll_tick: usize,
+    pub(in crate::ui) status_message: Option<String>,
+    pub(in crate::ui) status_is_error: bool,
+    pub(in crate::ui) confirm_quit_open: bool,
+    pub(super) win_close_hovered: bool,
+    pub(in crate::ui) filter: FilterState,
+    pub(in crate::ui) transcode: TranscodeState,
+    pub(in crate::ui) preview: PreviewState,
+    pub(in crate::ui) settings: SettingsState,
+    pub(in crate::ui) palette: PaletteState,
+    pub(in crate::ui) repair_ui: RepairUiState,
+    pub(in crate::ui) organize_ui: OrganizeUiState,
+    pub(in crate::ui) library_ui: LibraryUiState,
+    pub(in crate::ui) tasks_ui: TasksUiState,
+    pub(in crate::ui) queue_ui: QueuePageState,
+}
+
+/// Lightweight initial workspace state gathered off the UI thread before
+/// hydrating `MediaShackApp`, keeping window creation non-blocking.
+pub struct StartupBootBundle {
+    pub backend: Arc<Backend>,
+    pub ui_settings: AppUiSettings,
+    pub initial_llm_api_key: String,
+    pub initial_meta: Option<UiMetaSnapshot>,
+    pub initial_similario: media_shack_core::duplicates::SimilarioSettings,
+    pub initial_custom_vocab: Vec<String>,
+    pub initial_ui_filters: Option<serde_json::Value>,
+    pub initial_selected_ids: HashSet<String>,
+}
+
+impl StartupBootBundle {
+    pub fn collect(backend: Arc<Backend>) -> Self {
+        let mut ui_settings = backend.load_ui_settings();
+        if let Ok(db_faces) = backend.faces_get_enabled() {
+            ui_settings.faces_enabled = db_faces;
+        }
+        let mut initial_llm_api_key = String::new();
+        if let Ok(llm_cfg) = backend.llm_get_config() {
+            ui_settings.llm_enabled = llm_cfg.enabled;
+            if !llm_cfg.provider.is_empty() {
+                ui_settings.llm_provider = llm_cfg.provider;
+            }
+            if !llm_cfg.endpoint_url.is_empty() {
+                ui_settings.llm_endpoint = llm_cfg.endpoint_url;
+            }
+            if !llm_cfg.model_name.is_empty() {
+                ui_settings.llm_model = llm_cfg.model_name;
+            }
+            if let Some(k) = llm_cfg.api_key {
+                initial_llm_api_key = k;
+            }
+        }
+        let initial_meta = backend.ui_meta_snapshot().ok();
+        let initial_qid = initial_meta
+            .as_ref()
+            .map(|m| m.active_queue_id.clone())
+            .unwrap_or_default();
+        let initial_selected_ids = if initial_qid.is_empty() {
+            HashSet::new()
+        } else {
+            backend.load_checked_jobs(&initial_qid)
+        };
+        let initial_similario = backend.get_similario_settings();
+        let initial_custom_vocab = backend.get_visual_tag_custom_vocab();
+        let initial_ui_filters = backend.get_ui_filters().ok();
+        Self {
+            backend: backend.clone(),
+            ui_settings,
+            initial_llm_api_key,
+            initial_meta,
+            initial_similario,
+            initial_custom_vocab,
+            initial_ui_filters,
+            initial_selected_ids,
+        }
+    }
+}
+
+
+impl MediaShackApp {
+    pub fn new(backend: Arc<Backend>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::from_boot_bundle(StartupBootBundle::collect(backend), window, cx)
+    }
+
+    pub fn from_boot_bundle(
+        bundle: StartupBootBundle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let StartupBootBundle {
+            backend,
+            ui_settings,
+            initial_llm_api_key,
+            initial_meta,
+            initial_similario,
+            initial_custom_vocab,
+            initial_ui_filters,
+            initial_selected_ids,
+        } = bundle;
+
+        Palette::set_theme_mode(&ui_settings.theme, Some(cx));
+        Palette::set_accent_key(&ui_settings.accent, Some(cx));
+        Palette::set_window_material(
+            &ui_settings.window_material,
+            ui_settings.titlebar_alpha,
+            ui_settings.bg_alpha,
+        );
+        Palette::set_glass_style(&ui_settings.glass_style);
+        Palette::apply_window_appearance(window, cx);
+        let optional_tools = OptionalToolsInfo::default();
+        let ocr_engine = None;
+        let ocr_pending_count = 0;
+        let vision_engine = None;
+        let face_engine = None;
+        let cache_overview = None;
+        let initial_crf = initial_meta
+            .as_ref()
+            .and_then(|m| {
+                m.queues
+                    .iter()
+                    .find(|q| q.id == m.active_queue_id)
+                    .or_else(|| m.queues.first())
+            })
+            .map(|q| (q.recipe.crf, q.recipe.codec.crf_range().1))
+            .unwrap_or((20, 51));
+        let (initial_crf, initial_crf_max) = initial_crf;
+
+        let mpv_status = MpvStatus::pending();
+        let mpv_player = None;
+
+        let crf_slider =
+            cx.new(|_| MediaSlider::new(0.0, initial_crf_max as f32, 1.0, initial_crf as f32));
+        let titlebar_alpha_slider =
+            cx.new(|_| MediaSlider::new(0.0, 100.0, 1.0, ui_settings.titlebar_alpha as f32));
+        let bg_alpha_slider =
+            cx.new(|_| MediaSlider::new(0.0, 100.0, 1.0, ui_settings.bg_alpha as f32));
+        let preview_seek_slider = cx.new(|_| MediaSlider::new_compact(0.0, 60.0, 0.1, 0.0));
+
+        let sub_crf = cx.subscribe(&crf_slider, |this, _, event: &MediaSliderEvent, cx| {
+            let MediaSliderEvent::Change(val) = *event;
+            if let Some(mut tab) = this.active_tab().cloned() {
+                let (min_c, max_c) = tab.recipe.codec.crf_range();
+                let new_crf = (val.round() as u32).clamp(min_c, max_c);
+                if tab.recipe.crf != new_crf {
+                    tab.recipe.crf = new_crf;
+                    let _ = this.backend.update_queue_tab(&tab);
+                    this.reload_meta_only(cx);
+                }
+            }
+        });
+        let sub_tb = cx.subscribe_in(
+            &titlebar_alpha_slider,
+            window,
+            |this, _, event: &MediaSliderEvent, window, cx| {
+                let MediaSliderEvent::Change(val) = *event;
+                let pct = val.round().clamp(0.0, 100.0) as u8;
+                if this.settings.ui_settings.titlebar_alpha != pct {
+                    this.settings.ui_settings.titlebar_alpha = pct;
+                    Palette::set_window_material(
+                        &this.settings.ui_settings.window_material,
+                        this.settings.ui_settings.titlebar_alpha,
+                        this.settings.ui_settings.bg_alpha,
+                    );
+                    Palette::apply_window_appearance(window, cx);
+                    this.persist_settings();
+                    cx.notify();
+                }
+            },
+        );
+        let sub_bg = cx.subscribe_in(
+            &bg_alpha_slider,
+            window,
+            |this, _, event: &MediaSliderEvent, window, cx| {
+                let MediaSliderEvent::Change(val) = *event;
+                let pct = val.round().clamp(0.0, 100.0) as u8;
+                if this.settings.ui_settings.bg_alpha != pct {
+                    this.settings.ui_settings.bg_alpha = pct;
+                    Palette::set_window_material(
+                        &this.settings.ui_settings.window_material,
+                        this.settings.ui_settings.titlebar_alpha,
+                        this.settings.ui_settings.bg_alpha,
+                    );
+                    Palette::apply_window_appearance(window, cx);
+                    this.persist_settings();
+                    cx.notify();
+                }
+            },
+        );
+        let sub_seek = cx.subscribe(
+            &preview_seek_slider,
+            |this, _, event: &MediaSliderEvent, cx| {
+                let MediaSliderEvent::Change(val) = *event;
+                let target_secs = f64::from(val);
+                let job = this
+                    .selected_job_index
+                    .and_then(|ix| this.active_rows()?.get(ix))
+                    .or_else(|| {
+                        let first_ix = *this.filter.cached_filtered_indices.first()?;
+                        this.active_rows()?.get(first_ix)
+                    })
+                    .cloned();
+                if let Some(job) = job {
+                    if !job.source_path.starts_with("mock://") {
+                        let dur = if this.preview.preview_job_id.as_deref() == Some(job.id.as_str())
+                            && this.preview.preview_duration_secs > 0.0
+                        {
+                            this.preview.preview_duration_secs
+                        } else {
+                            job.duration_secs.unwrap_or(60.0).max(1.0)
+                        };
+                        this.seek_inline_preview(job.id, job.source_path, target_secs, dur, cx);
+                    }
+                }
+            },
+        );
+        let initial_progress = initial_meta
+            .as_ref()
+            .and_then(|s| s.active_progress.clone());
+        let initial_progresses: HashMap<String, JobProgressEvent> = initial_meta
+            .as_ref()
+            .map(|s| {
+                s.active_progresses
+                    .iter()
+                    .map(|p| (p.job_id.clone(), p.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let tab_rows_cache = HashMap::new();
+        let last_load_ms = 0.0;
+
+        let backend_poll = backend.clone();
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(120))
+                .await;
+            let events = backend_poll.drain_events();
+            if events.is_empty() {
+                continue;
+            }
+            let mut needs_meta = false;
+            let mut needs_tasks = false;
+            let mut latest_progress: Option<JobProgressEvent> = None;
+            for ev in events {
+                match ev {
+                    BackendEvent::SnapshotChanged => needs_meta = true,
+                    BackendEvent::JobProgress(p) => latest_progress = Some(p),
+                    BackendEvent::Other(name, _) => {
+                        if name == "task_updated"
+                            || name == "tasks_updated"
+                            || name == "catalog_updated"
+                        {
+                            needs_tasks = true;
+                        }
+                    }
+                }
+            }
+            let refreshed_meta = if needs_meta {
+                backend_poll.ui_meta_snapshot().ok()
+            } else {
+                None
+            };
+            let update_res = this.update(cx, |app, cx| {
+                if let Some(m) = refreshed_meta {
+                    let active_qid = m.active_queue_id.clone();
+                    let active_is_encoding = m
+                        .tab_job_summaries
+                        .get(&active_qid)
+                        .map(|s| s.active_count > 0)
+                        .unwrap_or(false);
+                    // Only invalidate the active tab cache if its count changed or it's actively encoding.
+                    // If the active tab is currently loading asynchronously, let that load finish
+                    // instead of spawning a duplicate `force = true` 100k SQLite query.
+                    let already_loading =
+                        app.loading_tab_id.as_deref() == Some(active_qid.as_str());
+                    let count_changed = app
+                        .tab_rows_cache
+                        .get(&active_qid)
+                        .map(|rows| {
+                            let expected = m
+                                .tab_job_summaries
+                                .get(&active_qid)
+                                .map(|s| s.total_count)
+                                .unwrap_or(0);
+                            rows.len() != expected
+                        })
+                        .unwrap_or(!already_loading);
+                    app.transcode.active_progress = m.active_progress.clone();
+                    app.transcode.active_progresses = m
+                        .active_progresses
+                        .iter()
+                        .map(|p| (p.job_id.clone(), p.clone()))
+                        .collect();
+                    app.sync_encode_run_order();
+                    app.meta = Some(m);
+                    app.sync_live_speed_history_from_meta();
+                    if app.transcode.queue_view_active
+                        || app.queue_ui.queued_jobs_cache.contains_key(&active_qid)
+                    {
+                        app.ensure_queue_jobs_loaded(&active_qid, true, cx);
+                    }
+                    if count_changed || active_is_encoding {
+                        app.ensure_tab_rows_loaded(&active_qid, true, cx);
+                    } else if !already_loading {
+                        app.rebuild_filtered_cache();
+                        if !app.preview.poster_warmed_tabs.contains(&active_qid) {
+                            app.ensure_posters_warmed_for_active_tab(cx);
+                        }
+                    }
+                }
+                if let Some(prog) = latest_progress {
+                    app.record_live_speed_point(&prog);
+                    if matches!(
+                        prog.status,
+                        JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing
+                    ) {
+                        app.transcode.active_progresses
+                            .insert(prog.job_id.clone(), prog.clone());
+                    } else {
+                        app.transcode.active_progresses.remove(&prog.job_id);
+                    }
+                    app.sync_encode_run_order();
+                    app.transcode.active_progress = Some(prog);
+                }
+                if needs_tasks && app.tasks_modal_open {
+                    app.refresh_tasks_and_cache(cx);
+                }
+                cx.notify();
+            });
+            if update_res.is_err() {
+                break;
+            }
+        })
+        .detach();
+
+        let initial_preview_muted = ui_settings.preview_muted;
+
+        let search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search files, paths, regex…"));
+        let palette_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Type a command or action…"));
+        let rename_tab_input = cx.new(|cx| InputState::new(window, cx).placeholder("Tab name"));
+        let save_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Name…"));
+        let init_tab_opt = initial_meta.as_ref().and_then(|m| {
+            m.queues
+                .iter()
+                .find(|q| q.id == m.active_queue_id)
+                .or_else(|| m.queues.first())
+        });
+        let init_tmpl = init_tab_opt
+            .and_then(|t| t.output_config.path_template.clone())
+            .unwrap_or_default();
+        let init_rxf = init_tab_opt
+            .and_then(|t| t.output_config.regex_find.clone())
+            .unwrap_or_default();
+        let init_rxr = init_tab_opt
+            .and_then(|t| t.output_config.regex_replace.clone())
+            .unwrap_or_default();
+        let init_custom_flags = init_tab_opt
+            .and_then(|t| t.recipe.custom_flags.clone())
+            .unwrap_or_default();
+        let custom_flags_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(r#"e.g. -vf "scale=-2:1080" -c:a aac -b:a 128k"#)
+                .default_value(init_custom_flags)
+        });
+        let output_tmpl_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Default: ${stem}.${tag}.${ext}")
+                .default_value(init_tmpl)
+        });
+        let regex_find_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Regex find on stem (optional)")
+                .default_value(init_rxf)
+        });
+        let regex_replace_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Regex replace (optional)")
+                .default_value(init_rxr)
+        });
+        let llm_endpoint_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("http://localhost:11434")
+                .default_value(ui_settings.llm_endpoint.clone())
+        });
+        let llm_model_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("qwen2.5:7b")
+                .default_value(ui_settings.llm_model.clone())
+        });
+        let llm_api_key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("API key (optional)")
+                .default_value(initial_llm_api_key)
+        });
+        let ocr_alias_from_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("OCR alias (e.g. @user_old)"));
+        let ocr_alias_to_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder("Canonical creator (e.g. UserName)"));
+        let job_edit_dest_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Destination output path"));
+        let batch_resolve_dest_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Optional target folder override"));
+        let text_rule_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Include path or text in video (Enter to add)…")
+        });
+
+        let organize_ui = OrganizeUiState::new(initial_similario, initial_custom_vocab, window, cx);
+        let library_ui = LibraryUiState::new(window, cx);
+
+        let sub_text_rule = cx.subscribe_in(
+            &text_rule_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.add_text_filter_rule(window, cx);
+                }
+            },
+        );
+
+        let sub_search = cx.subscribe(&search_input, |this, inp, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                let next_q = inp.read(cx).value().to_string();
+                if this.filter.search_query != next_q {
+                    this.filter.search_query = next_q;
+                    this.rebuild_filtered_cache();
+                    cx.notify();
+                }
+            }
+        });
+        let sub_pal = cx.subscribe_in(
+            &palette_input,
+            window,
+            |this, inp, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => {
+                    this.palette.palette_query = inp.read(cx).value().to_string();
+                    this.palette.palette_selected_idx = 0;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    let actions = this.palette_actions();
+                    if let Some(act) = actions
+                        .get(this.palette.palette_selected_idx)
+                        .or_else(|| actions.first())
+                    {
+                        let run = act.run;
+                        this.palette.palette_open = false;
+                        (run)(this, window, cx);
+                    }
+                }
+                _ => {}
+            },
+        );
+        let sub_ren = cx.subscribe(&rename_tab_input, |this, inp, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                if let Some(qid) = this.palette.rename_tab_id.clone() {
+                    let name = inp.read(cx).value().to_string();
+                    if let Err(e) = this.backend.rename_queue_tab(&qid, &name) {
+                        this.set_error(e);
+                    } else {
+                        this.palette.rename_tab_id = None;
+                        this.reload_meta_only(cx);
+                    }
+                    cx.notify();
+                }
+            }
+        });
+        let sub_lib_search =
+            cx.subscribe(&library_ui.search_input, |this, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.run_library_query(cx);
+                }
+            });
+        let sub_custom_flags =
+            cx.subscribe(&custom_flags_input, |this, inp, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    let raw = inp.read(cx).value().trim().to_string();
+                    let next_val = if raw.is_empty() { None } else { Some(raw) };
+                    if let Some(tab) = this.active_tab().cloned() {
+                        if tab.recipe.custom_flags != next_val {
+                            let mut next = tab;
+                            next.recipe.custom_flags = next_val;
+                            if this.backend.update_queue_tab(&next).is_ok() {
+                                this.reload_meta_only(cx);
+                            }
+                        }
+                    }
+                }
+            });
+
+        let mut app = Self {
+            backend: backend.clone(),
+            meta: initial_meta,
+            tab_rows_cache,
+            loading_tab_id: None,
+            last_load_ms,
+            last_from_cache: false,
+            selected_job_id: None,
+            selected_job_index: None,
+            selected_ids: initial_selected_ids,
+            tab_strip_scroll_handle: ScrollHandle::new(),
+            last_taskbar_progress: crate::ui::taskbar_progress::TaskbarProgressState::None,
+            is_generating_stress: false,
+            is_rescanning: false,
+            lineage_expanded_tabs: HashSet::new(),
+            lineage_popover_open: false,
+            armed_remove_source: None,
+            sidebar_open: true,
+            sidebar_tab: SidebarTab::Setup,
+            library_view_active: false,
+            tasks_modal_open: false,
+            last_checked_anchor: None,
+            tab_drive_status: None,
+            tab_drive_status_queue_id: None,
+            tab_drive_checking: false,
+            _slider_subs: vec![
+                sub_crf,
+                sub_tb,
+                sub_bg,
+                sub_seek,
+                sub_search,
+                sub_text_rule,
+                sub_pal,
+                sub_ren,
+                sub_lib_search,
+                sub_custom_flags,
+            ],
+            forward_menu_open: false,
+            reloading_ffprobe_tab: false,
+            import_progress: None,
+            import_cancel: None,
+            import_poll_tick: 0,
+            status_message: None,
+            status_is_error: false,
+            confirm_quit_open: false,
+            win_close_hovered: false,
+            filter: FilterState {
+                search_mode: SearchMode::Name,
+                search_query: String::new(),
+                search_input,
+                text_rules: Vec::new(),
+                text_include_match: TextIncludeMatch::All,
+                text_rule_seq: 1,
+                text_rule_draft_action: TextRuleAction::Include,
+                text_rule_draft_target: TextRuleTarget::Any,
+                text_rule_draft_mode: TextRuleMode::Text,
+                text_rule_input,
+                text_rule_errors: HashMap::new(),
+                filters_drawer_open: false,
+                filter_focus_handle: cx.focus_handle(),
+                active_filter_input: None,
+                size_input_text: String::new(),
+                size_unit_gb: true,
+                bitrate_input_text: String::new(),
+                res_input_text: String::new(),
+                dur_input_text: String::new(),
+                dur_unit: "m",
+                codec_filter: CodecFilter::All,
+                selected_codecs: HashSet::new(),
+                status_filter: "all",
+                size_min_mb: 0.0,
+                size_lt: false,
+                bitrate_mbps: 0.0,
+                bitrate_lt: false,
+                res_height: 0,
+                res_lt: false,
+                dur_secs: 0,
+                dur_lt: false,
+                explore_filter: ExploreFilter::All,
+                sort_by: SortBy::Order,
+                last_filter_ms: 0.0,
+                cached_filtered_indices: Vec::new(),
+                cached_active_count: 0,
+                cached_ready_count: 0,
+                cached_modern_count: 0,
+                cached_explore_counts: (0, 0, 0, 0, 0),
+                cached_codec_counts: (0, 0, 0, 0),
+                cached_status_counts: (0, 0, 0, 0, 0, 0),
+                cached_total_bytes: 0,
+                cached_max_bytes: 1,
+                cached_max_bitrate: 1.0,
+                cached_max_duration: 1.0,
+            },
+            transcode: TranscodeState {
+                active_progress: initial_progress,
+                active_progresses: initial_progresses,
+                encode_run_order: HashMap::new(),
+                next_encode_run_seq: 1,
+                running_encodes_popover_open: false,
+                dismissed_paused_banner_tabs: HashSet::new(),
+                view_display_mode: ViewDisplayMode::List,
+                show_row_num_col: true,
+                show_preview_col: true,
+                show_codec_col: true,
+                show_res_col: true,
+                show_dur_col: true,
+                show_size_col: true,
+                show_bitrate_col: true,
+                show_status_col: true,
+                video_col_widths: backend
+                    .get_ui_filters()
+                    .ok()
+                    .and_then(|v| v.get("gpui_video_cols_v1").cloned())
+                    .and_then(|v| serde_json::from_value::<VideoListColWidths>(v).ok())
+                    .map(VideoListColWidths::clamped)
+                    .unwrap_or_default(),
+                video_resizing_col: None,
+                columns_menu_open: false,
+                metric_bar_kind: MetricBarKind::Size,
+                metric_bar_menu_open: false,
+                scroll_handle: UniformListScrollHandle::new(),
+                gallery_scroll_handle: UniformListScrollHandle::new(),
+                crf_slider,
+                tune_menu_open: false,
+                aq_menu_open: false,
+                custom_flags_menu_open: false,
+                setup_advanced_open: false,
+                setup_help_open: HashSet::new(),
+                enc_actions_menu_open: false,
+                confirm_delete_preset_id: None,
+                custom_flags_input,
+                output_tmpl_input,
+                regex_find_input,
+                regex_replace_input,
+                stats_view_active: false,
+                stats_top_by_bitrate: false,
+                queue_view_active: false,
+                queue_checked_ids: HashSet::new(),
+                queue_checked_anchor: None,
+                preflight_report: None,
+                job_edit_id: None,
+                job_edit_dest_input,
+                job_edit_recipe: EncodeRecipe::archive_balanced_default(),
+                detail_job_id: None,
+                detail_job_record: None,
+                pending_cleanup_consent: None,
+                skip_confirm_replace_larger_session: false,
+                replace_larger_modal: None,
+                batch_resolve_open: false,
+                batch_resolve_confirm_perm_delete: false,
+                batch_resolve_job_ids: Vec::new(),
+                batch_resolve_dest_input,
+                batch_resolve_candidates: Vec::new(),
+                batch_resolve_loading: false,
+                batch_resolve_error: None,
+                batch_resolve_gen: 0,
+            },
+            preview: PreviewState {
+                mpv_initializing: true,
+                mpv_status,
+                mpv_player,
+                preview_job_id: None,
+                preview_playing: false,
+                preview_muted: initial_preview_muted,
+                preview_time_secs: 0.0,
+                preview_duration_secs: 0.0,
+                preview_render_image: None,
+                preview_frame_path: None,
+                preview_frame_loading: false,
+                preview_frame_error: None,
+                preview_playback_gen: 0,
+                preview_seek_gen: 0,
+                preview_seek_slider,
+                preview_compare_open: false,
+                preview_popup_open: false,
+                preview_jobs_popover_open: false,
+                storyboard_frames: None,
+                storyboard_loading: false,
+                storyboard_error: None,
+                compare_state: PreviewCompareState::default(),
+                inline_compare: InlinePreviewCompareState::default(),
+                poster_cache_paths: HashMap::new(),
+                poster_inflight_keys: HashSet::new(),
+                poster_retry_after: HashMap::new(),
+                poster_error_by_source: HashMap::new(),
+                poster_last_visible_range: 0..0,
+                poster_scroll_debounce_gen: 0,
+                poster_tab_preload_gen: 0,
+                poster_bg_loading_active: false,
+                poster_prewarm_active_qid: None,
+                poster_warmed_tabs: HashSet::new(),
+                poster_warm_total: 0,
+                poster_warm_done: 0,
+                poster_warm_sources: Vec::new(),
+                poster_retry_wake_at: None,
+                poster_retry_wake_gen: 0,
+            },
+            settings: SettingsState {
+                settings_open: false,
+                settings_tab_mounted: false,
+                ui_settings,
+                optional_tools,
+                tools_modal_open: false,
+                update_checking: false,
+                update_badge_text: "Up to date".to_string(),
+                settings_banner: None,
+                settings_banner_is_error: false,
+                titlebar_alpha_slider,
+                bg_alpha_slider,
+                llm_endpoint_input,
+                llm_model_input,
+                llm_api_key_input,
+                ocr_alias_from_input,
+                ocr_alias_to_input,
+                ocr_engine,
+                ocr_pending_count,
+                vision_engine,
+                face_engine,
+                ocr_downloading: false,
+                ocr_download_error: None,
+                resource_downloading: None,
+                resource_download_error: None,
+                cache_overview,
+                cache_busy: false,
+                bg_task_policy: backend.tasks_get_policy().unwrap_or_default(),
+                bg_tasks_popover_open: false,
+            },
+            palette: PaletteState {
+                palette_open: false,
+                palette_input,
+                palette_query: String::new(),
+                palette_selected_idx: 0,
+                rename_tab_id: None,
+                rename_tab_input,
+                save_name_kind: None,
+                save_name_input,
+            },
+            repair_ui: RepairUiState::default(),
+            organize_ui,
+            library_ui,
+            tasks_ui: TasksUiState::default(),
+            queue_ui: QueuePageState::default(),
+        };
+        if let Some(val) = initial_ui_filters.as_ref() {
+            app.apply_persisted_ui_filters_value(val);
+        }
+        app.load_persisted_queue_page_prefs();
+        app.sync_live_speed_history_from_meta();
+        let init_qid = app.active_queue_id();
+        if !init_qid.is_empty() {
+            if app
+                .active_tab()
+                .is_some_and(|t| t.tab_type == TabType::Organize)
+            {
+                app.refresh_organize_overview(&init_qid);
+            }
+            app.ensure_tab_rows_loaded(&init_qid, true, cx);
+            app.refresh_tab_drive_status(&init_qid, cx);
+        } else {
+            app.rebuild_filtered_cache();
+        }
+        app.spawn_deferred_startup_tasks(cx);
+        if app.settings.ui_settings.auto_update_check {
+            let backend_upd = app.backend.clone();
+            cx.spawn(async move |this, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { backend_upd.check_for_updates() })
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    if let Ok(info) = res {
+                        if info.update_available {
+                            app.settings.update_badge_text =
+                                format!("Update {} available", info.latest_version);
+                        } else {
+                            app.settings.update_badge_text = "Up to date".to_string();
+                        }
+                        app.tasks_ui.update_result = Some(info);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        app
+    }
+
+
+    pub(in crate::ui) fn spawn_deferred_startup_tasks(&mut self, cx: &mut Context<Self>) {
+        // 1. Initialize libmpv asynchronously (avoids blocking window open on 123 MB DLL load).
+        cx.spawn(async move |this, cx| {
+            let (status, player) = cx
+                .background_executor()
+                .spawn(async move { MpvPlayer::init_with_status() })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.settings.ui_settings.preview_muted {
+                    if let Some(ref mpv) = player {
+                        mpv.set_muted(true);
+                    }
+                }
+                app.preview.mpv_initializing = false;
+                app.preview.mpv_status = status;
+                app.preview.mpv_player = player;
+                cx.notify();
+            });
+        })
+        .detach();
+
+        // 2. Probe OCR/Vision/Face engines (notably avoids blocking startup on Python ml_worker.py).
+        let backend_ai = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let (ocr_engine, ocr_pending_count, vision_engine, face_engine) = cx
+                .background_executor()
+                .spawn(async move {
+                    let ocr = backend_ai.get_ocr_engine_status().ok();
+                    let pending = backend_ai
+                        .ocr_list_detections(Some("pending"))
+                        .map(|v| v.len())
+                        .unwrap_or(0);
+                    let vision = backend_ai.vision_get_engine_status().ok();
+                    let face = backend_ai.faces_get_engine_status().ok();
+                    (ocr, pending, vision, face)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.settings.ocr_engine = ocr_engine;
+                app.settings.ocr_pending_count = ocr_pending_count;
+                app.settings.vision_engine = vision_engine;
+                app.settings.face_engine = face_engine;
+                cx.notify();
+            });
+        })
+        .detach();
+
+        // 3. Probe optional helper tools and repair history off the UI thread.
+        let backend_tools = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let (optional_tools, repair_items, integrity_history) = cx
+                .background_executor()
+                .spawn(async move {
+                    let tools = backend_tools.detect_optional_tools();
+                    let items = backend_tools.get_tab_repair_items();
+                    let hist = backend_tools.list_integrity_history(50).ok();
+                    (tools, items, hist)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.settings.optional_tools = optional_tools;
+                app.repair_ui.items = repair_items;
+                if let Some(hist) = integrity_history {
+                    app.repair_ui.integrity_history = hist;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+
+        // 4. Warm cache overview directory stats in the background.
+        let backend_cache = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let ov = cx
+                .background_executor()
+                .spawn(async move { backend_cache.get_cache_overview().ok() })
+                .await;
+            if let Some(ov) = ov {
+                let _ = this.update(cx, |app, cx| {
+                    if app.settings.cache_overview.is_none() {
+                        app.settings.cache_overview = Some(ov);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn handle_window_should_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.confirm_quit_open {
+            return true;
+        }
+        let busy = self.backend.check_close_status().unwrap_or(false);
+        if busy {
+            self.confirm_quit_open = true;
+            cx.notify();
+            false
+        } else {
+            true
+        }
+    }
+
+    pub(in crate::ui) fn start_app_update_download(
+        &mut self,
+        dl_url: String,
+        asset_name: String,
+        expected_size: Option<u64>,
+        force_quit_active: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tasks_ui.updating {
+            return;
+        }
+        self.tasks_ui.updating = true;
+        self.tasks_ui.update_error = None;
+        self.tasks_ui.update_confirm_force = false;
+        self.tasks_ui.update_progress = Some(crate::updater::UpdateDownloadProgress {
+            downloaded_bytes: 0,
+            total_bytes: expected_size,
+            percent: expected_size.map(|_| 0.0),
+            status: "downloading".to_string(),
+        });
+        self.settings.settings_banner = Some(format!("Downloading {asset_name}…"));
+        cx.notify();
+
+        let progress_slot: Arc<Mutex<Option<crate::updater::UpdateDownloadProgress>>> =
+            Arc::new(Mutex::new(None));
+        let done_flag = Arc::new(AtomicBool::new(false));
+
+        let poll_slot = progress_slot.clone();
+        let poll_done = done_flag.clone();
+        cx.spawn(async move |this, cx| {
+            let mut last_bytes: Option<u64> = None;
+            let mut last_total: Option<u64> = None;
+            let mut last_status = String::new();
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+                if poll_done.load(Ordering::Acquire) {
+                    break;
+                }
+                let latest = poll_slot.lock().ok().and_then(|g| g.clone());
+                if let Some(prog) = latest {
+                    let changed = last_bytes != Some(prog.downloaded_bytes)
+                        || last_total != prog.total_bytes
+                        || last_status != prog.status;
+                    if changed {
+                        last_bytes = Some(prog.downloaded_bytes);
+                        last_total = prog.total_bytes;
+                        last_status = prog.status.clone();
+                        if this
+                            .update(cx, |app, cx| {
+                                if app.tasks_ui.updating {
+                                    app.tasks_ui.update_progress = Some(prog);
+                                    cx.notify();
+                                }
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .detach();
+
+        let backend = self.backend.clone();
+        let worker_slot = progress_slot.clone();
+        let worker_done = done_flag;
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let out = backend.download_and_install_update(
+                        &dl_url,
+                        &asset_name,
+                        force_quit_active,
+                        worker_slot,
+                    );
+                    worker_done.store(true, Ordering::Release);
+                    out
+                })
+                .await;
+            let final_prog = progress_slot.lock().ok().and_then(|g| g.clone());
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(outcome) => {
+                    app.tasks_ui.update_downloaded_path =
+                        (!outcome.downloaded_path.trim().is_empty())
+                            .then_some(outcome.downloaded_path.clone());
+                    app.tasks_ui.update_error = None;
+                    app.settings.settings_banner = Some(outcome.message.clone());
+                    if let Some(fp) = final_prog {
+                        app.tasks_ui.update_progress = Some(fp);
+                    }
+                    if outcome.requires_restart {
+                        app.tasks_ui.update_progress =
+                            Some(crate::updater::UpdateDownloadProgress {
+                                downloaded_bytes: app
+                                    .tasks_ui
+                                    .update_progress
+                                    .as_ref()
+                                    .map(|p| p.downloaded_bytes)
+                                    .unwrap_or(0),
+                                total_bytes: app
+                                    .tasks_ui
+                                    .update_progress
+                                    .as_ref()
+                                    .and_then(|p| p.total_bytes),
+                                percent: Some(100.0),
+                                status: "installing".to_string(),
+                            });
+                        app.backend.release_instance_lock();
+                        cx.notify();
+                        std::thread::spawn(|| {
+                            std::thread::sleep(Duration::from_secs(3));
+                            std::process::exit(0);
+                        });
+                        cx.spawn(async move |_, cx| {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(180))
+                                .await;
+                            cx.update(|cx| cx.quit());
+                        })
+                        .detach();
+                    } else {
+                        app.tasks_ui.updating = false;
+                        app.tasks_ui.update_progress = None;
+                        cx.notify();
+                    }
+                }
+                Err(err) => {
+                    app.tasks_ui.updating = false;
+                    app.tasks_ui.update_progress = None;
+                    if err.to_ascii_lowercase().contains("currently running") {
+                        app.tasks_ui.update_confirm_force = true;
+                    }
+                    app.tasks_ui.update_error = Some(err.clone());
+                    app.settings.settings_banner = Some(err);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(in crate::ui) fn set_status(&mut self, msg: impl Into<String>) {
+        self.status_message = Some(msg.into());
+        self.status_is_error = false;
+    }
+
+    pub(in crate::ui) fn set_error(&mut self, msg: impl Into<String>) {
+        self.status_message = Some(msg.into());
+        self.status_is_error = true;
+    }
+
+    /// Reloads ONLY lightweight metadata (<1 ms) without touching SQLite `jobs` rows.
+    pub(in crate::ui) fn reload_meta_only(&mut self, cx: &mut Context<Self>) {
+        match self.backend.ui_meta_snapshot() {
+            Ok(m) => {
+                self.transcode.active_progress = m.active_progress.clone();
+                self.transcode.active_progresses = m
+                    .active_progresses
+                    .iter()
+                    .map(|p| (p.job_id.clone(), p.clone()))
+                    .collect();
+                self.sync_encode_run_order();
+                self.meta = Some(m);
+                self.sync_live_speed_history_from_meta();
+                self.rebuild_filtered_cache();
+            }
+            Err(err) => {
+                self.set_error(err);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Ensures the given tab's compact scalar rows are in `tab_rows_cache`.
+    /// - Cache hit (`!force`): instant (<2 ms), zero SQLite queries!
+    /// - Cache miss (`force` or first open): loads scalar columns asynchronously on background thread.
+    pub(in crate::ui) fn ensure_tab_rows_loaded(
+        &mut self,
+        queue_id: &str,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if force {
+            self.preview.poster_warmed_tabs.remove(queue_id);
+        }
+        if !force && self.tab_rows_cache.contains_key(queue_id) {
+            self.loading_tab_id = None;
+            self.last_from_cache = true;
+            self.last_load_ms = 0.0;
+            self.rebuild_filtered_cache();
+            if self.active_queue_id() == queue_id {
+                self.ensure_posters_warmed_for_active_tab(cx);
+            }
+            cx.notify();
+            return;
+        }
+        let qid = queue_id.to_string();
+        self.loading_tab_id = Some(qid.clone());
+        self.last_from_cache = false;
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let started = Instant::now();
+            let qid_bg = qid.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move { backend.load_tab_rows(&qid_bg) })
+                .await;
+            let load_ms = started.elapsed().as_secs_f64() * 1000.0;
+            let _ = this.update(cx, |app, cx| {
+                if app.loading_tab_id.as_deref() == Some(qid.as_str()) {
+                    app.loading_tab_id = None;
+                }
+                match res {
+                    Ok(rows) => {
+                        app.tab_rows_cache.insert(qid.clone(), Arc::new(rows));
+                        app.last_load_ms = load_ms;
+                        app.last_from_cache = false;
+                        if app.active_queue_id() == qid {
+                            app.rebuild_filtered_cache();
+                            app.refresh_tab_drive_status(&qid, cx);
+                            app.ensure_posters_warmed_for_active_tab(cx);
+                        }
+                    }
+                    Err(err) => {
+                        app.status_message = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(in crate::ui) fn apply_bg_task_policy(
+        &mut self,
+        next: media_shack_core::tasks::BackgroundTaskPolicy,
+        cx: &mut Context<Self>,
+    ) {
+        if let Ok(saved) = self.backend.tasks_save_policy(next) {
+            self.settings.bg_task_policy = saved.clone();
+            if !saved.previews_enabled || saved.previews_paused {
+                self.preview.poster_tab_preload_gen = self.preview.poster_tab_preload_gen.wrapping_add(1);
+                self.preview.poster_bg_loading_active = false;
+                self.preview.poster_prewarm_active_qid = None;
+            } else {
+                self.ensure_posters_warmed_for_active_tab(cx);
+            }
+            self.refresh_tasks_and_cache(cx);
+            cx.notify();
+        }
+    }
+
+    /// Unified face-grouping consent handler used by both Settings and Organize toggles.
+    /// Displays only the saved authoritative value on success; on failure, syncs to the
+    /// authoritative stored state and surfaces an explicit error.
+    pub(in crate::ui) fn set_faces_enabled(&mut self, desired: bool, cx: &mut Context<Self>) {
+        match apply_face_consent_toggle(
+            self.settings.ui_settings.faces_enabled,
+            desired,
+            |v| self.backend.faces_set_enabled(v),
+            || self.backend.faces_get_enabled(),
+        ) {
+            Ok(saved) => {
+                self.settings.ui_settings.faces_enabled = saved;
+                self.persist_settings();
+                self.set_status(if saved {
+                    "Anonymous face grouping enabled."
+                } else {
+                    "Anonymous face grouping disabled."
+                });
+            }
+            Err((authoritative, err)) => {
+                self.settings.ui_settings.faces_enabled = authoritative;
+                self.persist_settings();
+                self.set_error(format!("Failed to update face grouping preference: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Open the Review / Publish Outputs modal and load cleanup candidates off the UI thread.
+    pub(in crate::ui) fn open_batch_resolve_modal(
+        &mut self,
+        job_ids: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.transcode.batch_resolve_job_ids = job_ids;
+        self.transcode.batch_resolve_confirm_perm_delete = false;
+        self.transcode.batch_resolve_open = true;
+        self.refresh_batch_resolve_candidates(cx);
+    }
+
+    /// Load cleanup candidates asynchronously off the GPUI render thread, bounded to the
+    /// selected job IDs when non-empty.
+    pub(in crate::ui) fn refresh_batch_resolve_candidates(&mut self, cx: &mut Context<Self>) {
+        let qid = self.active_queue_id();
+        let selected_ids: Vec<String> = self.transcode.batch_resolve_job_ids.clone();
+        let gen = self.transcode.batch_resolve_gen.wrapping_add(1);
+        self.transcode.batch_resolve_gen = gen;
+        self.transcode.batch_resolve_loading = true;
+        self.transcode.batch_resolve_error = None;
+        self.transcode.batch_resolve_candidates.clear();
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let filter = if selected_ids.is_empty() {
+                        None
+                    } else {
+                        Some(selected_ids.as_slice())
+                    };
+                    backend.get_cleanup_candidates_for_jobs(&qid, filter)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if !app.transcode.batch_resolve_open || app.transcode.batch_resolve_gen != gen {
+                    return;
+                }
+                app.transcode.batch_resolve_loading = false;
+                match res {
+                    Ok(candidates) => {
+                        app.transcode.batch_resolve_candidates = candidates;
+                        app.transcode.batch_resolve_error = None;
+                    }
+                    Err(err) => {
+                        app.transcode.batch_resolve_candidates.clear();
+                        app.transcode.batch_resolve_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(in crate::ui) fn active_tab(&self) -> Option<&QueueTab> {
+        let meta = self.meta.as_ref()?;
+        meta.queues
+            .iter()
+            .find(|q| q.id == meta.active_queue_id)
+            .or_else(|| meta.queues.first())
+    }
+
+    pub(in crate::ui) fn active_queue_id(&self) -> String {
+        self.active_tab()
+            .map(|t| t.id.clone())
+            .or_else(|| self.meta.as_ref().map(|m| m.active_queue_id.clone()))
+            .unwrap_or_default()
+    }
+
+    pub(in crate::ui) fn active_rows(&self) -> Option<&Arc<Vec<JobRowSummary>>> {
+        let qid = self.active_tab().map(|t| t.id.as_str())?;
+        self.tab_rows_cache.get(qid)
+    }
+
+    pub(in crate::ui) fn persist_settings(&self) {
+        let _ = self.backend.save_ui_settings(&self.settings.ui_settings);
+    }
+
+    pub(in crate::ui) fn sync_taskbar_progress(&mut self, window: &Window) {
+        use crate::ui::taskbar_progress::{set_window_taskbar_progress, TaskbarProgressState};
+        let next = if let Some(ref meta) = self.meta {
+            let mut active_pcts = Vec::new();
+            let mut paused_pcts = Vec::new();
+            for tab in &meta.queues {
+                if tab.tab_type != TabType::Encode {
+                    continue;
+                }
+                let Some(s) = meta.tab_job_summaries.get(&tab.id) else {
+                    continue;
+                };
+                let has_active = s.active_count > 0;
+                let has_remaining = s.queued_count > s.done_count;
+                let compute_pct = || -> u64 {
+                    if s.queued_count == 0 {
+                        return 0;
+                    }
+                    let tot_ok = if s.queued_bytes > 0 {
+                        ((s.done_bytes as f64 / s.queued_bytes as f64) * 100.0).clamp(0.0, 100.0)
+                    } else {
+                        ((s.done_count as f64 / s.queued_count as f64) * 100.0).clamp(0.0, 100.0)
+                    };
+                    let mut sum = 0.0f64;
+                    let mut n = 0usize;
+                    for p in self.transcode.active_progresses.values().filter(|p| p.queue_id == tab.id) {
+                        if let Some(d) = p.duration_secs.filter(|d| *d > 0.0) {
+                            sum += ((p.out_time_secs / d) * 100.0).clamp(0.0, 100.0);
+                            n += 1;
+                        }
+                    }
+                    if n == 0 {
+                        if let Some(p) = self.transcode.active_progress.as_ref().filter(|p| p.queue_id == tab.id) {
+                            if let Some(d) = p.duration_secs.filter(|d| *d > 0.0) {
+                                sum += ((p.out_time_secs / d) * 100.0).clamp(0.0, 100.0);
+                                n = 1;
+                            }
+                        }
+                    }
+                    let avg = if n > 0 { sum / n as f64 } else { 0.0 };
+                    let active_frac = (s.active_bytes as f64) * (avg / 100.0);
+                    let tot_act = if s.queued_bytes > 0 {
+                        ((active_frac / s.queued_bytes as f64) * 100.0)
+                            .clamp(0.0, (100.0 - tot_ok).max(0.0))
+                    } else {
+                        0.0
+                    };
+                    (tot_ok + tot_act).round().clamp(0.0, 100.0) as u64
+                };
+                if tab.is_running && !tab.is_paused && has_active {
+                    active_pcts.push(compute_pct());
+                } else if tab.is_paused && (has_active || has_remaining) {
+                    paused_pcts.push(compute_pct());
+                }
+            }
+            if !active_pcts.is_empty() {
+                let avg = active_pcts.iter().sum::<u64>() / active_pcts.len() as u64;
+                TaskbarProgressState::Normal(avg)
+            } else if !paused_pcts.is_empty() {
+                let avg = paused_pcts.iter().sum::<u64>() / paused_pcts.len() as u64;
+                TaskbarProgressState::Paused(avg)
+            } else {
+                TaskbarProgressState::None
+            }
+        } else {
+            TaskbarProgressState::None
+        };
+        if next != self.last_taskbar_progress {
+            self.last_taskbar_progress = next;
+            set_window_taskbar_progress(window, next);
+        }
+    }
+}
+
+impl Render for MediaShackApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_taskbar_progress(window);
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .size_full()
+            .track_focus(&self.filter.filter_focus_handle)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                this.handle_filter_key_down(ev, window, cx);
+            }))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                let dropped: Vec<std::path::PathBuf> = paths.paths().to_vec();
+                if dropped.is_empty() {
+                    return;
+                }
+                if cfg!(debug_assertions) && !this.settings.ui_settings.allow_external_files {
+                    this.set_error(
+                        "Sandbox Mode is enabled (Dev) — disable Sandbox Mode in Settings to drop real files.",
+                    );
+                    cx.notify();
+                    return;
+                }
+                if this.import_progress.is_some() {
+                    this.set_status("An import is already in progress.");
+                    cx.notify();
+                    return;
+                }
+                let qid = this.active_queue_id();
+                if qid.is_empty() {
+                    return;
+                }
+                let is_folder = dropped.len() == 1 && dropped[0].is_dir();
+                let label = if dropped.len() == 1 {
+                    dropped[0].to_string_lossy().to_string()
+                } else {
+                    format!("{} dropped item(s)", dropped.len())
+                };
+                this.start_real_import(qid, dropped, label, is_folder, cx);
+            }))
+            .text_color(Palette::text())
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .size_full()
+                    .when(self.palette.palette_open, |el| el.opacity(0.32))
+                    .child(self.render_tab_bar(window, cx))
+                    .when(!self.settings.settings_open && !self.library_view_active, |el| {
+                        el.child(self.render_action_bar(cx))
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .bg(Palette::canvas())
+                            .when(self.settings.settings_open, |el| el.child(self.render_settings_view(cx)))
+                            .when(!self.settings.settings_open && self.library_view_active, |el| {
+                                el.child(self.render_library_view(cx))
+                            })
+                            .when(!self.settings.settings_open && !self.library_view_active, |el| {
+                                el.child(self.render_workspace_main(cx))
+                                    .when(self.sidebar_open, |el| el.child(self.render_sidebar(cx)))
+                            }),
+                    )
+                    .when(self.settings.ui_settings.show_status_bar, |el| {
+                        el.child(self.render_status_bar(window, cx))
+                    }),
+            )
+            .children(self.render_phase1_modals(cx))
+            .when(self.settings.tools_modal_open, |el| {
+                el.child(self.render_tools_modal(cx))
+            })
+            .when(self.preview.preview_popup_open, |el| {
+                el.child(self.render_preview_popup_modal(cx))
+            })
+            .when(self.preview.preview_compare_open, |el| {
+                el.child(self.render_preview_compare_modal(cx))
+            })
+            .when(self.tasks_modal_open, |el| {
+                el.child(self.render_tasks_modal(cx))
+            })
+            .when(self.lineage_popover_open && self.settings.ui_settings.show_status_bar, |el| {
+                el.child(self.render_lineage_popover(cx))
+            })
+            .when(self.transcode.running_encodes_popover_open && self.settings.ui_settings.show_status_bar, |el| {
+                el.child(self.render_running_encodes_popover(cx))
+            })
+            .when(self.settings.bg_tasks_popover_open && self.settings.ui_settings.show_status_bar, |el| {
+                el.child(self.render_bg_tasks_popover(cx))
+            })
+    }
+}
+
+#[cfg(test)]
+mod app_shell_tests {
+    use super::helpers::{apply_face_consent_toggle, earliest_visible_poster_retry_deadline};
+    use std::collections::{HashMap, HashSet};
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    #[::core::prelude::v1::test]
+    fn face_consent_toggle_keeps_authoritative_value_on_failed_write() {
+        // Simulate failed On -> Off write while authoritative store still has `true`
+        let res = apply_face_consent_toggle(
+            true,
+            false,
+            |_| Err("SQLITE_BUSY: database is locked".to_string()),
+            || Ok(true),
+        );
+        assert_eq!(
+            res,
+            Err((true, "SQLITE_BUSY: database is locked".to_string()))
+        );
+
+        // Simulate successful On -> Off write
+        let ok_res = apply_face_consent_toggle(true, false, |_| Ok(()), || Ok(false));
+        assert_eq!(ok_res, Ok(false));
+    }
+
+    #[::core::prelude::v1::test]
+    fn poster_retry_wakeup_selects_earliest_visible_deadline_and_recovers_when_idle() {
+        let t0 = Instant::now();
+        let mut cached: HashMap<String, PathBuf> = HashMap::new();
+        let inflight: HashSet<String> = HashSet::new();
+        let mut retry_after: HashMap<String, Instant> = HashMap::new();
+
+        // Visible item A failed with a 30ms backoff; visible item B failed with a 5s backoff;
+        // off-screen item C has an earlier 5ms backoff that must NOT trigger a wake-up.
+        let d_a = t0 + Duration::from_millis(30);
+        let d_b = t0 + Duration::from_secs(5);
+        let d_c = t0 + Duration::from_millis(5);
+        retry_after.insert("/tmp/a.mp4".to_string(), d_a);
+        retry_after.insert("/tmp/b.mp4".to_string(), d_b);
+        retry_after.insert("/tmp/c.mp4".to_string(), d_c);
+
+        let visible = ["/tmp/a.mp4", "/tmp/b.mp4"];
+        let wake = earliest_visible_poster_retry_deadline(
+            visible.iter().copied(),
+            &cached,
+            &inflight,
+            &retry_after,
+        );
+        assert_eq!(wake, Some(d_a), "must pick earliest visible retry deadline");
+
+        // Wait until the wake deadline passes without scrolling; simulate extractor recovery.
+        std::thread::sleep(Duration::from_millis(40));
+        let now = Instant::now();
+        assert!(now >= d_a && now < d_b);
+        // Retry eligible visible item A and cache it.
+        let mut attempts = 0usize;
+        for src in visible {
+            if let Some(&until) = retry_after.get(src) {
+                if now >= until {
+                    attempts += 1;
+                    retry_after.remove(src);
+                    cached.insert(src.to_string(), PathBuf::from("/tmp/a.poster.jpg"));
+                }
+            }
+        }
+        assert_eq!(attempts, 1, "only expired visible poster should be retried");
+        assert!(
+            cached.contains_key("/tmp/a.mp4"),
+            "recovered visible poster must be cached"
+        );
+
+        // Next wake-up now targets remaining visible item B.
+        let next_wake = earliest_visible_poster_retry_deadline(
+            visible.iter().copied(),
+            &cached,
+            &inflight,
+            &retry_after,
+        );
+        assert_eq!(next_wake, Some(d_b));
+    }
+
+    #[test]
+    fn shift_range_selection_forward_reverse_and_deselect() {
+        let ordered: Vec<String> = (1..=6).map(|n| format!("j{n}")).collect();
+        let mut sel = HashSet::new();
+        let mut anchor: Option<String> = None;
+
+        // Plain click selects j2 and sets anchor.
+        super::MediaShackApp::apply_shift_range_selection(
+            &mut sel,
+            &mut anchor,
+            "j2",
+            false,
+            &ordered,
+        );
+        assert_eq!(sel, HashSet::from(["j2".to_string()]));
+        assert_eq!(anchor.as_deref(), Some("j2"));
+
+        // Shift+Click forward to j5 selects j2..=j5.
+        super::MediaShackApp::apply_shift_range_selection(
+            &mut sel,
+            &mut anchor,
+            "j5",
+            true,
+            &ordered,
+        );
+        assert_eq!(
+            sel,
+            HashSet::from(["j2", "j3", "j4", "j5"].map(String::from))
+        );
+        assert_eq!(anchor.as_deref(), Some("j5"));
+
+        // Shift+Click backward to j1 extends selection to j1..=j5.
+        super::MediaShackApp::apply_shift_range_selection(
+            &mut sel,
+            &mut anchor,
+            "j1",
+            true,
+            &ordered,
+        );
+        assert_eq!(
+            sel,
+            HashSet::from(["j1", "j2", "j3", "j4", "j5"].map(String::from))
+        );
+
+        // Uncheck j2, then Shift+Click checked j4 to deselect j2..=j4.
+        super::MediaShackApp::apply_shift_range_selection(
+            &mut sel,
+            &mut anchor,
+            "j2",
+            false,
+            &ordered,
+        );
+        assert!(!sel.contains("j2"));
+        super::MediaShackApp::apply_shift_range_selection(
+            &mut sel,
+            &mut anchor,
+            "j4",
+            true,
+            &ordered,
+        );
+        assert_eq!(sel, HashSet::from(["j1".to_string(), "j5".to_string()]));
+    }
+}

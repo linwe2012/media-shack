@@ -1,0 +1,2814 @@
+use gpui_kit::component::Sizable;
+use super::helpers::*;
+use super::state::*;
+use super::MediaShackApp;
+use crate::models::{JobStatus, TabType};
+use crate::ui::components::*;
+use crate::ui::theme::Palette;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::input::Input;
+use gpui_kit::component::Size as ComponentSize;
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::*;
+use std::time::Instant;
+
+impl MediaShackApp {
+    pub(in crate::ui) fn apply_persisted_ui_filters_value(&mut self, val: &serde_json::Value) {
+        {
+            if let Some(obj) = val.get("gpui").and_then(|v| v.as_object()) {
+                if let Some(m) = obj.get("search_mode").and_then(|v| v.as_str()) {
+                    self.filter.search_mode = match m {
+                        "path" => SearchMode::Path,
+                        "regex" => SearchMode::Regex,
+                        _ => SearchMode::Name,
+                    };
+                }
+                if let Some(mb) = obj.get("size_min_mb").and_then(|v| v.as_f64()) {
+                    self.filter.size_min_mb = mb;
+                    if mb >= 1024.0 {
+                        self.filter.size_unit_gb = true;
+                        self.filter.size_input_text = format!("{:.1}", mb / 1024.0)
+                            .trim_end_matches(".0")
+                            .to_string();
+                    } else if mb > 0.0 {
+                        self.filter.size_unit_gb = false;
+                        self.filter.size_input_text = format!("{:.0}", mb);
+                    }
+                }
+                if let Some(lt) = obj.get("size_lt").and_then(|v| v.as_bool()) {
+                    self.filter.size_lt = lt;
+                }
+                if let Some(br) = obj.get("bitrate_mbps").and_then(|v| v.as_f64()) {
+                    self.filter.bitrate_mbps = br;
+                    if br > 0.0 {
+                        self.filter.bitrate_input_text =
+                            format!("{:.1}", br).trim_end_matches(".0").to_string();
+                    }
+                }
+                if let Some(lt) = obj.get("bitrate_lt").and_then(|v| v.as_bool()) {
+                    self.filter.bitrate_lt = lt;
+                }
+                if let Some(rh) = obj.get("res_height").and_then(|v| v.as_u64()) {
+                    self.filter.res_height = rh as u32;
+                    if rh > 0 {
+                        self.filter.res_input_text = rh.to_string();
+                    }
+                }
+                if let Some(lt) = obj.get("res_lt").and_then(|v| v.as_bool()) {
+                    self.filter.res_lt = lt;
+                }
+                if let Some(ds) = obj.get("dur_secs").and_then(|v| v.as_u64()) {
+                    self.filter.dur_secs = ds as u32;
+                    if ds >= 3600 {
+                        self.filter.dur_unit = "h";
+                        self.filter.dur_input_text = format!("{}", ds / 3600);
+                    } else if ds >= 60 {
+                        self.filter.dur_unit = "m";
+                        self.filter.dur_input_text = format!("{}", ds / 60);
+                    } else if ds > 0 {
+                        self.filter.dur_unit = "s";
+                        self.filter.dur_input_text = ds.to_string();
+                    }
+                }
+                if let Some(lt) = obj.get("dur_lt").and_then(|v| v.as_bool()) {
+                    self.filter.dur_lt = lt;
+                }
+                if let Some(m) = obj.get("text_include_match").and_then(|v| v.as_str()) {
+                    self.filter.text_include_match = if m == "any" {
+                        TextIncludeMatch::Any
+                    } else {
+                        TextIncludeMatch::All
+                    };
+                }
+                if let Some(arr) = obj.get("text_rules").and_then(|v| v.as_array()) {
+                    self.filter.text_rules.clear();
+                    for item in arr {
+                        let Some(val) = item.get("value").and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let action = match item.get("action").and_then(|v| v.as_str()) {
+                            Some("exclude") => TextRuleAction::Exclude,
+                            _ => TextRuleAction::Include,
+                        };
+                        let target = match item.get("target").and_then(|v| v.as_str()) {
+                            Some("path") => TextRuleTarget::Path,
+                            Some("name") => TextRuleTarget::Name,
+                            _ => TextRuleTarget::Any,
+                        };
+                        let mode = match item.get("mode").and_then(|v| v.as_str()) {
+                            Some("regex") => TextRuleMode::Regex,
+                            _ => TextRuleMode::Text,
+                        };
+                        let id = self.filter.text_rule_seq;
+                        self.filter.text_rule_seq = self.filter.text_rule_seq.wrapping_add(1);
+                        self.filter.text_rules.push(TextFilterRule {
+                            id,
+                            action,
+                            target,
+                            mode,
+                            value: trimmed.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    pub(in crate::ui) fn persist_ui_filters(&self) {
+        let mode_str = match self.filter.search_mode {
+            SearchMode::Name => "name",
+            SearchMode::Path => "path",
+            SearchMode::Regex => "regex",
+        };
+        let rules_json: Vec<serde_json::Value> = self
+            .filter.text_rules
+            .iter()
+            .map(|r| {
+                serde_json::json!({
+                    "action": match r.action {
+                        TextRuleAction::Include => "include",
+                        TextRuleAction::Exclude => "exclude",
+                    },
+                    "target": match r.target {
+                        TextRuleTarget::Any => "any",
+                        TextRuleTarget::Path => "path",
+                        TextRuleTarget::Name => "name",
+                    },
+                    "mode": match r.mode {
+                        TextRuleMode::Text => "text",
+                        TextRuleMode::Regex => "regex",
+                    },
+                    "value": r.value,
+                })
+            })
+            .collect();
+        let inc_match_str = match self.filter.text_include_match {
+            TextIncludeMatch::All => "all",
+            TextIncludeMatch::Any => "any",
+        };
+        let _ = self.backend.save_ui_filters(
+            "gpui",
+            serde_json::json!({
+                "search_mode": mode_str,
+                "size_min_mb": self.filter.size_min_mb,
+                "size_lt": self.filter.size_lt,
+                "bitrate_mbps": self.filter.bitrate_mbps,
+                "bitrate_lt": self.filter.bitrate_lt,
+                "res_height": self.filter.res_height,
+                "res_lt": self.filter.res_lt,
+                "dur_secs": self.filter.dur_secs,
+                "dur_lt": self.filter.dur_lt,
+                "text_rules": rules_json,
+                "text_include_match": inc_match_str,
+            }),
+        );
+    }
+
+    pub(in crate::ui) fn text_rule_placeholder(&self) -> &'static str {
+        let exc = self.filter.text_rule_draft_action == TextRuleAction::Exclude;
+        if self.filter.text_rule_draft_mode == TextRuleMode::Regex {
+            if exc {
+                "Exclude regex pattern (e.g. sample|trailer)…"
+            } else {
+                "Include regex pattern (e.g. sample|trailer)…"
+            }
+        } else {
+            match (exc, self.filter.text_rule_draft_target) {
+                (true, TextRuleTarget::Path) => "Exclude folder or path text (e.g. /Archive/)…",
+                (false, TextRuleTarget::Path) => "Include folder or path text (e.g. /Archive/)…",
+                (true, TextRuleTarget::Name) => "Exclude text in file name (e.g. 1080p, sample)…",
+                (false, TextRuleTarget::Name) => "Include text in file name (e.g. 1080p, sample)…",
+                (true, TextRuleTarget::Any) => "Exclude path or text in video (Enter to add)…",
+                (false, TextRuleTarget::Any) => "Include path or text in video (Enter to add)…",
+            }
+        }
+    }
+
+    pub(in crate::ui) fn sync_text_rule_placeholder(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let ph = self.text_rule_placeholder();
+        self.filter.text_rule_input.update(cx, |s, cx| {
+            s.set_placeholder(ph, window, cx);
+        });
+    }
+
+    pub(in crate::ui) fn add_text_filter_rule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.filter.text_rule_input.read(cx).value().to_string();
+        let val = raw.trim().to_string();
+        if val.is_empty() {
+            return;
+        }
+        let val_lower = val.to_ascii_lowercase();
+        let dup = self.filter.text_rules.iter().any(|r| {
+            r.action == self.filter.text_rule_draft_action
+                && r.target == self.filter.text_rule_draft_target
+                && r.mode == self.filter.text_rule_draft_mode
+                && r.value.to_ascii_lowercase() == val_lower
+        });
+        if !dup {
+            let id = self.filter.text_rule_seq;
+            self.filter.text_rule_seq = self.filter.text_rule_seq.wrapping_add(1);
+            self.filter.text_rules.push(TextFilterRule {
+                id,
+                action: self.filter.text_rule_draft_action,
+                target: self.filter.text_rule_draft_target,
+                mode: self.filter.text_rule_draft_mode,
+                value: val,
+            });
+        }
+        self.filter.text_rule_input.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+        });
+        self.persist_ui_filters();
+        self.rebuild_filtered_cache();
+        cx.notify();
+    }
+
+    /// Recomputes filtered + sorted indices over the active tab's in-memory `Vec<JobRowSummary>`
+    /// so `render()` and `uniform_list` are strictly O(visible_rows).
+    pub(in crate::ui) fn rebuild_filtered_cache(&mut self) {
+        let started = Instant::now();
+        self.filter.cached_filtered_indices.clear();
+        self.filter.cached_active_count = 0;
+        self.filter.cached_ready_count = 0;
+        self.filter.cached_explore_counts = (0, 0, 0, 0, 0);
+        self.filter.cached_total_bytes = 0;
+        self.filter.cached_max_bytes = 1;
+        self.filter.cached_max_bitrate = 1.0;
+        self.filter.cached_max_duration = 1.0;
+        self.selected_job_index = None;
+        self.filter.text_rule_errors.clear();
+
+        let Some(meta) = self.meta.as_ref() else {
+            self.filter.last_filter_ms = 0.0;
+            return;
+        };
+        let active_tab = meta
+            .queues
+            .iter()
+            .find(|q| q.id == meta.active_queue_id)
+            .or_else(|| meta.queues.first());
+        let Some(tab) = active_tab else {
+            self.filter.last_filter_ms = 0.0;
+            return;
+        };
+        let Some(rows) = self.tab_rows_cache.get(&tab.id) else {
+            self.filter.cached_active_count = meta
+                .tab_job_summaries
+                .get(&tab.id)
+                .map(|s| s.total_count)
+                .unwrap_or(0);
+            self.filter.last_filter_ms = 0.0;
+            return;
+        };
+
+        let active_mode = tab.tab_type;
+        let sel_id = self.selected_job_id.as_deref();
+
+        let mut compiled_include_rules: Vec<(
+            TextRuleTarget,
+            crate::queue_ops::CompiledSearchPattern,
+        )> = Vec::new();
+        let mut compiled_exclude_rules: Vec<(
+            TextRuleTarget,
+            crate::queue_ops::CompiledSearchPattern,
+        )> = Vec::new();
+        for rule in &self.filter.text_rules {
+            match crate::queue_ops::CompiledSearchPattern::compile(
+                &rule.value,
+                rule.mode == TextRuleMode::Regex,
+            ) {
+                Ok(pat) => match rule.action {
+                    TextRuleAction::Include => compiled_include_rules.push((rule.target, pat)),
+                    TextRuleAction::Exclude => compiled_exclude_rules.push((rule.target, pat)),
+                },
+                Err(err) => {
+                    self.filter.text_rule_errors.insert(rule.id, err);
+                }
+            }
+        }
+        let has_text_rules =
+            !compiled_include_rules.is_empty() || !compiled_exclude_rules.is_empty();
+        let include_any = self.filter.text_include_match == TextIncludeMatch::Any;
+        let mut indices = Vec::with_capacity(rows.len());
+        let mut ready_count = 0usize;
+        let mut modern_count = 0usize;
+        let (mut c_all, mut c_unrev, mut c_comp, mut c_prot, mut c_rep) = (0, 0, 0, 0, 0);
+        let (mut cc_h264, mut cc_av1, mut cc_hevc, mut cc_prores) = (0, 0, 0, 0);
+        let (mut st_listed, mut st_sel, mut st_ready, mut st_done, mut st_attn, mut st_fail) =
+            (0, 0, 0, 0, 0, 0);
+        let mut total_bytes = 0u64;
+        let mut max_bytes = 1u64;
+        let mut max_bitrate = 1.0f64;
+        let mut max_duration = 1.0f64;
+
+        for (ix, j) in rows.iter().enumerate() {
+            if sel_id == Some(j.id.as_str()) {
+                self.selected_job_index = Some(ix);
+            }
+            if matches!(j.status, JobStatus::Ready | JobStatus::Queued) {
+                ready_count += 1;
+                st_ready += 1;
+            } else if j.status == JobStatus::Listed {
+                st_listed += 1;
+            } else if j.status == JobStatus::Completed {
+                st_done += 1;
+            } else if j.status == JobStatus::NeedsAttention {
+                st_attn += 1;
+            } else if matches!(
+                j.status,
+                JobStatus::Failed | JobStatus::Interrupted | JobStatus::Canceled
+            ) {
+                st_fail += 1;
+            }
+            if self.selected_ids.contains(&j.id) {
+                st_sel += 1;
+            }
+
+            let c = j.video_codec.as_str();
+            match c {
+                "H264" | "AVC1" => cc_h264 += 1,
+                "AV1" => {
+                    cc_av1 += 1;
+                    modern_count += 1;
+                }
+                "HEVC" | "H265" => {
+                    cc_hevc += 1;
+                    modern_count += 1;
+                }
+                "PRORES" => cc_prores += 1,
+                _ => {}
+            }
+
+            if active_mode == TabType::Explore {
+                c_all += 1;
+                let dec = meta
+                    .job_decisions
+                    .get(&j.id)
+                    .map(String::as_str)
+                    .unwrap_or("unreviewed");
+                match dec {
+                    "protected" => c_prot += 1,
+                    "compress_balanced" | "compress_compact" => c_comp += 1,
+                    "repair" => c_rep += 1,
+                    _ => c_unrev += 1,
+                }
+                let exp_ok = match self.filter.explore_filter {
+                    ExploreFilter::All => true,
+                    ExploreFilter::Unreviewed => dec == "unreviewed",
+                    ExploreFilter::Compress => {
+                        dec == "compress_balanced" || dec == "compress_compact"
+                    }
+                    ExploreFilter::Protected => dec == "protected",
+                    ExploreFilter::Repair => dec == "repair",
+                };
+                if !exp_ok {
+                    continue;
+                }
+            } else {
+                let codec_ok = if !self.filter.selected_codecs.is_empty() {
+                    let canon = match c {
+                        "H264" | "AVC1" => "H.264",
+                        "HEVC" | "H265" => "HEVC",
+                        "AV1" => "AV1",
+                        "PRORES" => "ProRes",
+                        _ => "",
+                    };
+                    self.filter.selected_codecs.contains(canon)
+                } else {
+                    match self.filter.codec_filter {
+                        CodecFilter::All => true,
+                        CodecFilter::H264 => c == "H264" || c == "AVC1",
+                        CodecFilter::Hevc => c == "HEVC" || c == "H265",
+                        CodecFilter::Av1 => c == "AV1",
+                        CodecFilter::ProRes => c == "PRORES",
+                        CodecFilter::NonModern => c != "HEVC" && c != "H265" && c != "AV1",
+                        CodecFilter::ModernOnly => c == "HEVC" || c == "H265" || c == "AV1",
+                    }
+                };
+                if !codec_ok {
+                    continue;
+                }
+
+                let status_ok = match self.filter.status_filter {
+                    "listed" => j.status == JobStatus::Listed,
+                    "selected" => self.selected_ids.contains(&j.id),
+                    "ready" => matches!(j.status, JobStatus::Ready | JobStatus::Queued),
+                    "completed" => j.status == JobStatus::Completed,
+                    "needs_attention" => j.status == JobStatus::NeedsAttention,
+                    "failed" => matches!(
+                        j.status,
+                        JobStatus::Failed | JobStatus::Interrupted | JobStatus::Canceled
+                    ),
+                    _ => true,
+                };
+                if !status_ok {
+                    continue;
+                }
+
+                if self.filter.size_min_mb > 0.0 {
+                    let thresh_bytes = (self.filter.size_min_mb * 1_048_576.0).round() as u64;
+                    let ok = if self.filter.size_lt {
+                        j.input_bytes < thresh_bytes
+                    } else {
+                        j.input_bytes >= thresh_bytes
+                    };
+                    if !ok {
+                        continue;
+                    }
+                }
+
+                if self.filter.bitrate_mbps > 0.0 {
+                    let mbps = j.bitrate_mbps().unwrap_or(0.0);
+                    let t = self.filter.bitrate_mbps;
+                    let ok = if self.filter.bitrate_lt {
+                        mbps > 0.0 && mbps < t
+                    } else {
+                        mbps >= t
+                    };
+                    if !ok {
+                        continue;
+                    }
+                }
+
+                if self.filter.res_height > 0 {
+                    let h = j.video_height.unwrap_or(0);
+                    let ok = if self.filter.res_lt {
+                        h > 0 && h < self.filter.res_height
+                    } else {
+                        h >= self.filter.res_height
+                    };
+                    if !ok {
+                        continue;
+                    }
+                }
+
+                if self.filter.dur_secs > 0 {
+                    let d = j.duration_secs.unwrap_or(0.0);
+                    let t = self.filter.dur_secs as f64;
+                    let ok = if self.filter.dur_lt {
+                        d > 0.0 && d < t
+                    } else {
+                        d >= t
+                    };
+                    if !ok {
+                        continue;
+                    }
+                }
+            }
+
+            if !self.filter.search_query.trim().is_empty() {
+                let target_str = match self.filter.search_mode {
+                    SearchMode::Name => j.filename_ref(),
+                    SearchMode::Path | SearchMode::Regex => j.source_rel_path.as_str(),
+                };
+                if !crate::queue_ops::matches_search_pattern(
+                    target_str,
+                    &self.filter.search_query,
+                    self.filter.search_mode == SearchMode::Regex,
+                ) {
+                    continue;
+                }
+            }
+            if active_mode != TabType::Explore && has_text_rules {
+                let matches_rule = |target: TextRuleTarget,
+                                    pat: &crate::queue_ops::CompiledSearchPattern|
+                 -> bool {
+                    match target {
+                        TextRuleTarget::Name => pat.is_match(j.filename_ref()),
+                        TextRuleTarget::Path => {
+                            pat.is_match(&j.source_path) || pat.is_match(&j.source_rel_path)
+                        }
+                        TextRuleTarget::Any => {
+                            pat.is_match(&j.source_path)
+                                || pat.is_match(&j.source_rel_path)
+                                || pat.is_match(j.filename_ref())
+                        }
+                    }
+                };
+                if compiled_exclude_rules
+                    .iter()
+                    .any(|(target, pat)| matches_rule(*target, pat))
+                {
+                    continue;
+                }
+                if !compiled_include_rules.is_empty() {
+                    let inc_ok = if include_any {
+                        compiled_include_rules
+                            .iter()
+                            .any(|(target, pat)| matches_rule(*target, pat))
+                    } else {
+                        compiled_include_rules
+                            .iter()
+                            .all(|(target, pat)| matches_rule(*target, pat))
+                    };
+                    if !inc_ok {
+                        continue;
+                    }
+                }
+            }
+            total_bytes = total_bytes.saturating_add(j.input_bytes);
+            if j.input_bytes > max_bytes {
+                max_bytes = j.input_bytes;
+            }
+            if let Some(mbps) = j.bitrate_mbps() {
+                if mbps > max_bitrate {
+                    max_bitrate = mbps;
+                }
+            }
+            if let Some(d) = j.duration_secs {
+                if d > max_duration {
+                    max_duration = d;
+                }
+            }
+            indices.push(ix);
+        }
+
+        match self.filter.sort_by {
+            SortBy::Order => {}
+            SortBy::SizeDesc => {
+                indices.sort_unstable_by(|&a, &b| rows[b].input_bytes.cmp(&rows[a].input_bytes))
+            }
+            SortBy::SizeAsc => {
+                indices.sort_unstable_by(|&a, &b| rows[a].input_bytes.cmp(&rows[b].input_bytes))
+            }
+            SortBy::BitrateDesc => indices.sort_unstable_by(|&a, &b| {
+                rows[b]
+                    .bitrate_mbps()
+                    .unwrap_or(0.0)
+                    .total_cmp(&rows[a].bitrate_mbps().unwrap_or(0.0))
+            }),
+            SortBy::BitrateAsc => indices.sort_unstable_by(|&a, &b| {
+                rows[a]
+                    .bitrate_mbps()
+                    .unwrap_or(0.0)
+                    .total_cmp(&rows[b].bitrate_mbps().unwrap_or(0.0))
+            }),
+            SortBy::DurationDesc => indices.sort_unstable_by(|&a, &b| {
+                rows[b]
+                    .duration_secs
+                    .unwrap_or(0.0)
+                    .total_cmp(&rows[a].duration_secs.unwrap_or(0.0))
+            }),
+            SortBy::DurationAsc => indices.sort_unstable_by(|&a, &b| {
+                rows[a]
+                    .duration_secs
+                    .unwrap_or(0.0)
+                    .total_cmp(&rows[b].duration_secs.unwrap_or(0.0))
+            }),
+            SortBy::NameAsc => indices
+                .sort_unstable_by(|&a, &b| rows[a].filename_ref().cmp(rows[b].filename_ref())),
+            SortBy::NameDesc => indices
+                .sort_unstable_by(|&a, &b| rows[b].filename_ref().cmp(rows[a].filename_ref())),
+            SortBy::CodecAsc => {
+                indices.sort_unstable_by(|&a, &b| rows[a].video_codec.cmp(&rows[b].video_codec))
+            }
+            SortBy::CodecDesc => {
+                indices.sort_unstable_by(|&a, &b| rows[b].video_codec.cmp(&rows[a].video_codec))
+            }
+            SortBy::ResDesc => indices.sort_unstable_by(|&a, &b| {
+                let pa = u64::from(rows[a].video_width.unwrap_or(0))
+                    * u64::from(rows[a].video_height.unwrap_or(0));
+                let pb = u64::from(rows[b].video_width.unwrap_or(0))
+                    * u64::from(rows[b].video_height.unwrap_or(0));
+                pb.cmp(&pa)
+            }),
+            SortBy::ResAsc => indices.sort_unstable_by(|&a, &b| {
+                let pa = u64::from(rows[a].video_width.unwrap_or(0))
+                    * u64::from(rows[a].video_height.unwrap_or(0));
+                let pb = u64::from(rows[b].video_width.unwrap_or(0))
+                    * u64::from(rows[b].video_height.unwrap_or(0));
+                pa.cmp(&pb)
+            }),
+        }
+
+        self.filter.cached_filtered_indices = indices;
+        self.filter.cached_active_count = rows.len();
+        self.filter.cached_ready_count = ready_count;
+        self.filter.cached_modern_count = modern_count;
+        self.filter.cached_explore_counts = (c_all, c_unrev, c_comp, c_prot, c_rep);
+        self.filter.cached_codec_counts = (cc_h264, cc_av1, cc_hevc, cc_prores);
+        self.filter.cached_status_counts = (st_listed, st_sel, st_ready, st_done, st_attn, st_fail);
+        self.filter.cached_total_bytes = total_bytes;
+        self.filter.cached_max_bytes = max_bytes;
+        self.filter.cached_max_bitrate = max_bitrate;
+        self.filter.cached_max_duration = max_duration;
+        self.filter.last_filter_ms = started.elapsed().as_secs_f64() * 1000.0;
+    }
+
+    pub(in crate::ui) fn apply_custom_filter_input(&mut self, field: CustomFilterField) {
+        match field {
+            CustomFilterField::Size => {
+                let val = self.filter.size_input_text.trim().parse::<f64>().unwrap_or(0.0);
+                self.filter.size_min_mb = if val > 0.0 {
+                    if self.filter.size_unit_gb {
+                        val * 1024.0
+                    } else {
+                        val
+                    }
+                } else {
+                    0.0
+                };
+            }
+            CustomFilterField::Bitrate => {
+                let val = self.filter.bitrate_input_text.trim().parse::<f64>().unwrap_or(0.0);
+                self.filter.bitrate_mbps = if val > 0.0 { val } else { 0.0 };
+            }
+            CustomFilterField::Resolution => {
+                let val = self.filter.res_input_text.trim().parse::<u32>().unwrap_or(0);
+                self.filter.res_height = val;
+            }
+            CustomFilterField::Duration => {
+                let val = self.filter.dur_input_text.trim().parse::<f64>().unwrap_or(0.0);
+                let mult = match self.filter.dur_unit {
+                    "h" => 3600.0,
+                    "s" => 1.0,
+                    _ => 60.0,
+                };
+                self.filter.dur_secs = if val > 0.0 {
+                    (val * mult).round() as u32
+                } else {
+                    0
+                };
+            }
+        }
+        self.persist_ui_filters();
+    }
+
+    pub(in crate::ui) fn handle_filter_key_down(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = ev.keystroke.key.as_str();
+        if (ev.keystroke.modifiers.platform || ev.keystroke.modifiers.control) && key == "p" {
+            if self.palette.palette_open {
+                self.palette.palette_open = false;
+                cx.notify();
+            } else {
+                self.open_palette(window, cx);
+            }
+            return;
+        }
+        if self.palette.palette_open {
+            match key {
+                "escape" => {
+                    self.palette.palette_open = false;
+                    cx.notify();
+                }
+                "down" => {
+                    let max_i = self.palette_actions().len().saturating_sub(1);
+                    self.palette.palette_selected_idx = (self.palette.palette_selected_idx + 1).min(max_i);
+                    cx.notify();
+                }
+                "up" => {
+                    self.palette.palette_selected_idx = self.palette.palette_selected_idx.saturating_sub(1);
+                    cx.notify();
+                }
+                "enter" => {
+                    let actions = self.palette_actions();
+                    if let Some(act) = actions
+                        .get(self.palette.palette_selected_idx)
+                        .or_else(|| actions.first())
+                    {
+                        let run = act.run;
+                        self.palette.palette_open = false;
+                        (run)(self, window, cx);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        let Some(field) = self.filter.active_filter_input else {
+            match key {
+                "escape" => {
+                    let mut changed = false;
+                    if self.settings.tools_modal_open {
+                        self.settings.tools_modal_open = false;
+                        changed = true;
+                    }
+                    if self.preview.preview_popup_open {
+                        self.close_preview_popup_modal(cx);
+                        changed = true;
+                    }
+                    if self.preview.preview_compare_open {
+                        self.close_preview_compare_modal(cx);
+                        changed = true;
+                    }
+                    if self.tasks_modal_open {
+                        self.tasks_modal_open = false;
+                        changed = true;
+                    }
+                    if self.palette.rename_tab_id.take().is_some() {
+                        changed = true;
+                    }
+                    if self.palette.save_name_kind.take().is_some() {
+                        changed = true;
+                    }
+                    if self.transcode.pending_cleanup_consent.take().is_some() {
+                        changed = true;
+                    }
+                    if self.transcode.replace_larger_modal.take().is_some() {
+                        changed = true;
+                    }
+                    if self.transcode.job_edit_id.take().is_some() {
+                        changed = true;
+                    }
+                    if self.transcode.batch_resolve_open {
+                        self.transcode.batch_resolve_open = false;
+                        changed = true;
+                    }
+                    if self.forward_menu_open {
+                        self.forward_menu_open = false;
+                        changed = true;
+                    }
+                    if self.transcode.enc_actions_menu_open {
+                        self.transcode.enc_actions_menu_open = false;
+                        changed = true;
+                    }
+                    if self.transcode.metric_bar_menu_open {
+                        self.transcode.metric_bar_menu_open = false;
+                        changed = true;
+                    }
+                    if self.transcode.tune_menu_open {
+                        self.transcode.tune_menu_open = false;
+                        changed = true;
+                    }
+                    if self.transcode.aq_menu_open {
+                        self.transcode.aq_menu_open = false;
+                        changed = true;
+                    }
+                    if self.transcode.custom_flags_menu_open {
+                        self.transcode.custom_flags_menu_open = false;
+                        changed = true;
+                    }
+                    if self.queue_ui.open_menu_job_id.take().is_some() {
+                        changed = true;
+                    }
+                    if self.queue_ui.priority_menu_open {
+                        self.queue_ui.priority_menu_open = false;
+                        changed = true;
+                    }
+                    if self.filter.filters_drawer_open {
+                        self.filter.filters_drawer_open = false;
+                        changed = true;
+                    }
+                    if self.lineage_popover_open {
+                        self.lineage_popover_open = false;
+                        changed = true;
+                    }
+                    if self.transcode.running_encodes_popover_open {
+                        self.transcode.running_encodes_popover_open = false;
+                        changed = true;
+                    }
+                    if self.settings.bg_tasks_popover_open {
+                        self.settings.bg_tasks_popover_open = false;
+                        changed = true;
+                    }
+                    if self.settings.settings_open {
+                        self.settings.settings_open = false;
+                        changed = true;
+                    }
+                    if self.library_view_active {
+                        self.library_view_active = false;
+                        changed = true;
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                }
+                "up" | "down"
+                    if !self.settings.settings_open && !self.filter.cached_filtered_indices.is_empty() =>
+                {
+                    if let Some(rows) = self.active_rows().cloned() {
+                        let cur_pos = self.selected_job_id.as_deref().and_then(|sid| {
+                            self.filter.cached_filtered_indices
+                                .iter()
+                                .position(|&ix| rows.get(ix).map(|r| r.id.as_str()) == Some(sid))
+                        });
+                        let len = self.filter.cached_filtered_indices.len();
+                        let next_pos = match (cur_pos, key) {
+                            (Some(p), "down") => (p + 1).min(len - 1),
+                            (Some(p), "up") => p.saturating_sub(1),
+                            (None, "down") => 0,
+                            (None, "up") => len - 1,
+                            _ => 0,
+                        };
+                        if let Some(&job_ix) = self.filter.cached_filtered_indices.get(next_pos) {
+                            if let Some(job) = rows.get(job_ix) {
+                                let id_nav = job.id.clone();
+                                self.selected_job_id = Some(id_nav.clone());
+                                self.selected_job_index = Some(job_ix);
+                                self.sync_inline_preview_for_selected(cx);
+                                self.ensure_detail_job_loaded(&id_nav, cx);
+                                cx.notify();
+                            }
+                        }
+                    }
+                }
+                "space" if !self.settings.settings_open => {
+                    if let Some(id) = self.selected_job_id.clone() {
+                        self.toggle_filtered_job_selection(&id, false);
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            }
+            return;
+        };
+        match key {
+            "escape" | "enter" => {
+                self.filter.active_filter_input = None;
+                cx.notify();
+            }
+            "tab" => {
+                let next = if ev.keystroke.modifiers.shift {
+                    match field {
+                        CustomFilterField::Size => CustomFilterField::Duration,
+                        CustomFilterField::Bitrate => CustomFilterField::Size,
+                        CustomFilterField::Resolution => CustomFilterField::Bitrate,
+                        CustomFilterField::Duration => CustomFilterField::Resolution,
+                    }
+                } else {
+                    match field {
+                        CustomFilterField::Size => CustomFilterField::Bitrate,
+                        CustomFilterField::Bitrate => CustomFilterField::Resolution,
+                        CustomFilterField::Resolution => CustomFilterField::Duration,
+                        CustomFilterField::Duration => CustomFilterField::Size,
+                    }
+                };
+                self.filter.active_filter_input = Some(next);
+                cx.notify();
+            }
+            "backspace" => {
+                let buf = match field {
+                    CustomFilterField::Size => &mut self.filter.size_input_text,
+                    CustomFilterField::Bitrate => &mut self.filter.bitrate_input_text,
+                    CustomFilterField::Resolution => &mut self.filter.res_input_text,
+                    CustomFilterField::Duration => &mut self.filter.dur_input_text,
+                };
+                buf.pop();
+                self.apply_custom_filter_input(field);
+                self.rebuild_filtered_cache();
+                cx.notify();
+            }
+            _ => {
+                let ch = ev
+                    .keystroke
+                    .key_char
+                    .as_deref()
+                    .or(Some(key))
+                    .and_then(|s| {
+                        let mut chars = s.chars();
+                        let c = chars.next()?;
+                        if chars.next().is_none() {
+                            Some(c)
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(c) = ch {
+                    let allow_dot = field != CustomFilterField::Resolution;
+                    let buf = match field {
+                        CustomFilterField::Size => &mut self.filter.size_input_text,
+                        CustomFilterField::Bitrate => &mut self.filter.bitrate_input_text,
+                        CustomFilterField::Resolution => &mut self.filter.res_input_text,
+                        CustomFilterField::Duration => &mut self.filter.dur_input_text,
+                    };
+                    if buf.len() < 8
+                        && (c.is_ascii_digit() || (allow_dot && c == '.' && !buf.contains('.')))
+                    {
+                        buf.push(c);
+                        self.apply_custom_filter_input(field);
+                        self.rebuild_filtered_cache();
+                        cx.notify();
+                    }
+                }
+            }
+        }
+    }
+
+    pub(in crate::ui) fn reset_all_filters(&mut self) {
+        self.filter.codec_filter = CodecFilter::All;
+        self.filter.selected_codecs.clear();
+        self.filter.status_filter = "all";
+        self.filter.size_min_mb = 0.0;
+        self.filter.size_lt = false;
+        self.filter.size_input_text.clear();
+        self.filter.bitrate_mbps = 0.0;
+        self.filter.bitrate_lt = false;
+        self.filter.bitrate_input_text.clear();
+        self.filter.res_height = 0;
+        self.filter.res_lt = false;
+        self.filter.res_input_text.clear();
+        self.filter.dur_secs = 0;
+        self.filter.dur_lt = false;
+        self.filter.dur_input_text.clear();
+        self.filter.text_rules.clear();
+        self.filter.text_rule_errors.clear();
+        self.filter.text_include_match = TextIncludeMatch::All;
+        self.filter.active_filter_input = None;
+        self.persist_ui_filters();
+    }
+
+    pub(in crate::ui) fn active_filter_count(&self) -> usize {
+        let mut n = self.filter.text_rules.len();
+        if self.filter.codec_filter != CodecFilter::All || !self.filter.selected_codecs.is_empty() {
+            n += 1;
+        }
+        if self.filter.status_filter != "all" {
+            n += 1;
+        }
+        if self.filter.size_min_mb > 0.0 {
+            n += 1;
+        }
+        if self.filter.bitrate_mbps > 0.0 {
+            n += 1;
+        }
+        if self.filter.res_height > 0 {
+            n += 1;
+        }
+        if self.filter.dur_secs > 0 {
+            n += 1;
+        }
+        n
+    }
+
+    pub(in crate::ui) fn render_filters_drawer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (cc_h264, cc_av1, cc_hevc, cc_prores) = self.filter.cached_codec_counts;
+        let (st_listed, st_sel, st_ready, st_done, st_attn, st_fail) = self.filter.cached_status_counts;
+        let match_count = self.filter.cached_filtered_indices.len();
+        let match_bytes = self.filter.cached_total_bytes;
+
+        let best_savings_on = self.filter.codec_filter == CodecFilter::NonModern
+            && self.filter.selected_codecs.is_empty()
+            && !self.filter.size_lt
+            && (self.filter.size_min_mb - 1024.0).abs() < 0.01;
+        let excl_modern_on =
+            self.filter.codec_filter == CodecFilter::NonModern && self.filter.selected_codecs.is_empty();
+        let br20_on = !self.filter.bitrate_lt && (self.filter.bitrate_mbps - 20.0).abs() < 0.01;
+        let modern_only_on =
+            self.filter.codec_filter == CodecFilter::ModernOnly && self.filter.selected_codecs.is_empty();
+
+        let codec_chips = [
+            ("H.264", cc_h264),
+            ("AV1", cc_av1),
+            ("HEVC", cc_hevc),
+            ("ProRes", cc_prores),
+        ];
+        let status_pills = [
+            ("all", "All", self.filter.cached_active_count),
+            ("listed", "Ready", st_listed),
+            ("selected", "Selected", st_sel),
+            ("ready", "In Queue", st_ready),
+            ("completed", "Completed", st_done),
+            ("needs_attention", "Needs Attention", st_attn),
+            ("failed", "Failed / Interrupted", st_fail),
+        ];
+        let size_presets: [(f64, &str, bool, &str); 5] = [
+            (0.0, "Any", true, ""),
+            (500.0, "500 MB", false, "500"),
+            (1024.0, "1 GB", true, "1"),
+            (2560.0, "2.5 GB", true, "2.5"),
+            (5120.0, "5 GB", true, "5"),
+        ];
+        let br_presets: [(f64, &str, &str); 4] = [
+            (0.0, "Any", ""),
+            (10.0, "10M", "10"),
+            (20.0, "20M", "20"),
+            (40.0, "40M", "40"),
+        ];
+        let res_presets: [(u32, &str); 4] =
+            [(0, "Any"), (720, "720p"), (1080, "1080p"), (2160, "4K")];
+        let dur_presets: [(u32, &str); 5] = [
+            (0, "Any"),
+            (60, "1m"),
+            (300, "5m"),
+            (900, "15m"),
+            (3600, "1h"),
+        ];
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .p(px(12.0))
+            .rounded(px(10.0))
+            .bg(Palette::surface())
+            .border_1()
+            .border_color(Palette::border_strong())
+            // Header: Filter & Smart Selection Rules | Clear all ×
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(Palette::text())
+                            .child("Filter & Smart Selection Rules"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("fr-clear-all")
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(Palette::accent_text())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.reset_all_filters();
+                                        this.rebuild_filtered_cache();
+                                        cx.notify();
+                                    }))
+                                    .child("Clear all"),
+                            )
+                            .child(
+                                div()
+                                    .id("fr-close")
+                                    .cursor_pointer()
+                                    .p(px(2.0))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.filter.filters_drawer_open = false;
+                                        cx.notify();
+                                    }))
+                                    .child(lucide_icon(IconName::X, 12.0, Palette::muted())),
+                            ),
+                    ),
+            )
+            // Smart Selection Pills Row
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .id("fr-smart-best")
+                            .px(px(9.0))
+                            .py(px(4.0))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .text_xs()
+                            .bg(if best_savings_on {
+                                Palette::accent_soft()
+                            } else {
+                                Palette::surface_elevated()
+                            })
+                            .border_1()
+                            .border_color(if best_savings_on {
+                                Palette::accent_border()
+                            } else {
+                                Palette::border()
+                            })
+                            .text_color(if best_savings_on {
+                                Palette::accent_text()
+                            } else {
+                                Palette::text()
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if best_savings_on {
+                                    this.reset_all_filters();
+                                } else {
+                                    this.filter.selected_codecs.clear();
+                                    this.filter.codec_filter = CodecFilter::NonModern;
+                                    this.filter.size_lt = false;
+                                    this.filter.size_min_mb = 1024.0;
+                                    this.filter.size_unit_gb = true;
+                                    this.filter.size_input_text = "1".to_string();
+                                }
+                                this.rebuild_filtered_cache();
+                                cx.notify();
+                            }))
+                            .child("Best Savings (≥1 GB)"),
+                    )
+                    .child(
+                        div()
+                            .id("fr-smart-nonmod")
+                            .px(px(9.0))
+                            .py(px(4.0))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .text_xs()
+                            .bg(if excl_modern_on {
+                                Palette::accent_soft()
+                            } else {
+                                Palette::surface_elevated()
+                            })
+                            .border_1()
+                            .border_color(if excl_modern_on {
+                                Palette::accent_border()
+                            } else {
+                                Palette::border()
+                            })
+                            .text_color(if excl_modern_on {
+                                Palette::accent_text()
+                            } else {
+                                Palette::text()
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.filter.selected_codecs.clear();
+                                this.filter.codec_filter = if excl_modern_on {
+                                    CodecFilter::All
+                                } else {
+                                    CodecFilter::NonModern
+                                };
+                                this.rebuild_filtered_cache();
+                                cx.notify();
+                            }))
+                            .child("Exclude HEVC & AV1"),
+                    )
+                    .child(
+                        div()
+                            .id("fr-smart-br20")
+                            .px(px(9.0))
+                            .py(px(4.0))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .text_xs()
+                            .bg(if br20_on {
+                                Palette::accent_soft()
+                            } else {
+                                Palette::surface_elevated()
+                            })
+                            .border_1()
+                            .border_color(if br20_on {
+                                Palette::accent_border()
+                            } else {
+                                Palette::border()
+                            })
+                            .text_color(if br20_on {
+                                Palette::accent_text()
+                            } else {
+                                Palette::text()
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.filter.bitrate_lt = false;
+                                this.filter.bitrate_mbps = if br20_on { 0.0 } else { 20.0 };
+                                this.filter.bitrate_input_text = if br20_on {
+                                    String::new()
+                                } else {
+                                    "20".to_string()
+                                };
+                                this.rebuild_filtered_cache();
+                                cx.notify();
+                            }))
+                            .child("Bitrate ≥20 Mbps"),
+                    )
+                    .child(
+                        div()
+                            .id("fr-smart-modonly")
+                            .px(px(9.0))
+                            .py(px(4.0))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .text_xs()
+                            .bg(if modern_only_on {
+                                Palette::warn_soft()
+                            } else {
+                                Palette::surface_elevated()
+                            })
+                            .border_1()
+                            .border_color(if modern_only_on {
+                                Palette::warn()
+                            } else {
+                                Palette::border()
+                            })
+                            .text_color(Palette::warn())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.filter.selected_codecs.clear();
+                                this.filter.codec_filter = if modern_only_on {
+                                    CodecFilter::All
+                                } else {
+                                    CodecFilter::ModernOnly
+                                };
+                                this.rebuild_filtered_cache();
+                                cx.notify();
+                            }))
+                            .child("HEVC / AV1 Only"),
+                    ),
+            )
+            .child(div().h(px(1.0)).w_full().bg(Palette::border()))
+            // Path & Text Rules (ported from Tauri)
+            .child({
+                let include_count = self
+                    .filter.text_rules
+                    .iter()
+                    .filter(|r| r.action == TextRuleAction::Include)
+                    .count();
+                let draft_is_exc = self.filter.text_rule_draft_action == TextRuleAction::Exclude;
+                let draft_is_regex = self.filter.text_rule_draft_mode == TextRuleMode::Regex;
+                let target_lbl = match self.filter.text_rule_draft_target {
+                    TextRuleTarget::Any => "Path & Name",
+                    TextRuleTarget::Path => "Path",
+                    TextRuleTarget::Name => "File Name",
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(7.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .text_xs()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::text())
+                                    .child(lucide_icon(
+                                        IconName::FolderOpen,
+                                        12.5,
+                                        Palette::muted(),
+                                    ))
+                                    .child("Path & Text Rules"),
+                            )
+                            .child(if include_count > 1 {
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .text_size(px(11.0))
+                                    .text_color(Palette::muted())
+                                    .child("Include match:")
+                                    .child(
+                                        div()
+                                            .id("fr-inc-match-all")
+                                            .cursor_pointer()
+                                            .text_color(
+                                                if self.filter.text_include_match == TextIncludeMatch::All
+                                                {
+                                                    Palette::accent_text()
+                                                } else {
+                                                    Palette::muted()
+                                                },
+                                            )
+                                            .font_weight(
+                                                if self.filter.text_include_match == TextIncludeMatch::All
+                                                {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                },
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.filter.text_include_match = TextIncludeMatch::All;
+                                                this.persist_ui_filters();
+                                                this.rebuild_filtered_cache();
+                                                cx.notify();
+                                            }))
+                                            .child("All"),
+                                    )
+                                    .child("·")
+                                    .child(
+                                        div()
+                                            .id("fr-inc-match-any")
+                                            .cursor_pointer()
+                                            .text_color(
+                                                if self.filter.text_include_match == TextIncludeMatch::Any
+                                                {
+                                                    Palette::accent_text()
+                                                } else {
+                                                    Palette::muted()
+                                                },
+                                            )
+                                            .font_weight(
+                                                if self.filter.text_include_match == TextIncludeMatch::Any
+                                                {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                },
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.filter.text_include_match = TextIncludeMatch::Any;
+                                                this.persist_ui_filters();
+                                                this.rebuild_filtered_cache();
+                                                cx.notify();
+                                            }))
+                                            .child("Any"),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(Palette::muted())
+                                    .child("Stack multiple include & exclude rules")
+                                    .into_any_element()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h(px(32.0))
+                                    .rounded(px(8.0))
+                                    .bg(Palette::canvas())
+                                    .border_1()
+                                    .border_color(Palette::border_strong())
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .id("fr-rule-action")
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .min_w(px(82.0))
+                                            .h_full()
+                                            .px(px(10.0))
+                                            .cursor_pointer()
+                                            .border_r_1()
+                                            .border_color(Palette::border())
+                                            .bg(if draft_is_exc {
+                                                Palette::danger_soft()
+                                            } else {
+                                                Palette::ok_soft()
+                                            })
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if draft_is_exc {
+                                                Palette::danger()
+                                            } else {
+                                                Palette::ok()
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.filter.text_rule_draft_action =
+                                                    match this.filter.text_rule_draft_action {
+                                                        TextRuleAction::Include => {
+                                                            TextRuleAction::Exclude
+                                                        }
+                                                        TextRuleAction::Exclude => {
+                                                            TextRuleAction::Include
+                                                        }
+                                                    };
+                                                this.sync_text_rule_placeholder(window, cx);
+                                                cx.notify();
+                                            }))
+                                            .child(if draft_is_exc {
+                                                "− Exclude"
+                                            } else {
+                                                "+ Include"
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("fr-rule-target")
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .h_full()
+                                            .px(px(10.0))
+                                            .cursor_pointer()
+                                            .bg(Palette::surface_elevated())
+                                            .border_r_1()
+                                            .border_color(Palette::border())
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(Palette::text())
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.filter.text_rule_draft_target = match this
+                                                    .filter.text_rule_draft_target
+                                                {
+                                                    TextRuleTarget::Any => TextRuleTarget::Path,
+                                                    TextRuleTarget::Path => TextRuleTarget::Name,
+                                                    TextRuleTarget::Name => TextRuleTarget::Any,
+                                                };
+                                                this.sync_text_rule_placeholder(window, cx);
+                                                cx.notify();
+                                            }))
+                                            .child(target_lbl),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .h_full()
+                                            .flex()
+                                            .items_center()
+                                            .child(
+                                                Input::new(&self.filter.text_rule_input)
+                                                    .with_size(ComponentSize::XSmall)
+                                                    .appearance(false)
+                                                    .h_full()
+                                                    .w_full()
+                                                    .px(px(8.0))
+                                                    .py_0()
+                                                    .bg(rgba(0x00000000))
+                                                    .border_0(),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("fr-rule-regex")
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .min_w(px(34.0))
+                                            .h_full()
+                                            .px(px(8.0))
+                                            .cursor_pointer()
+                                            .border_l_1()
+                                            .border_color(Palette::border())
+                                            .bg(if draft_is_regex {
+                                                Palette::accent_soft()
+                                            } else {
+                                                Palette::surface_elevated()
+                                            })
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if draft_is_regex {
+                                                Palette::accent_text()
+                                            } else {
+                                                Palette::muted()
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.filter.text_rule_draft_mode =
+                                                    match this.filter.text_rule_draft_mode {
+                                                        TextRuleMode::Text => TextRuleMode::Regex,
+                                                        TextRuleMode::Regex => TextRuleMode::Text,
+                                                    };
+                                                this.sync_text_rule_placeholder(window, cx);
+                                                cx.notify();
+                                            }))
+                                            .child(".*"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("fr-rule-add")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .h(px(32.0))
+                                    .px(px(12.0))
+                                    .rounded(px(8.0))
+                                    .cursor_pointer()
+                                    .bg(Palette::surface_elevated())
+                                    .border_1()
+                                    .border_color(Palette::border_strong())
+                                    .hover(|s| s.bg(Palette::seg_active()))
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::text())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.add_text_filter_rule(window, cx);
+                                    }))
+                                    .child("Add Rule"),
+                            ),
+                    )
+                    .when(!self.filter.text_rules.is_empty(), |el| {
+                        el.child(div().flex().flex_wrap().gap(px(6.0)).children(
+                            self.filter.text_rules.iter().map(|rule| {
+                                let rid = rule.id;
+                                let is_exc = rule.action == TextRuleAction::Exclude;
+                                let has_err = self.filter.text_rule_errors.contains_key(&rid);
+                                let scope_txt = match rule.target {
+                                    TextRuleTarget::Path => "Path",
+                                    TextRuleTarget::Name => "Name",
+                                    TextRuleTarget::Any => "Path & Name",
+                                };
+                                let val_txt = if rule.mode == TextRuleMode::Regex {
+                                    format!("/{}/", rule.value)
+                                } else {
+                                    format!("\"{}\"", rule.value)
+                                };
+                                let val_disp = if has_err {
+                                    format!("{val_txt} (invalid)")
+                                } else {
+                                    val_txt
+                                };
+                                div()
+                                    .id(SharedString::from(format!("fr-rule-pill-{rid}")))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .pl(px(4.0))
+                                    .pr(px(6.0))
+                                    .py(px(3.0))
+                                    .rounded(px(8.0))
+                                    .border_1()
+                                    .border_color(if has_err || is_exc {
+                                        Palette::danger()
+                                    } else {
+                                        Palette::ok()
+                                    })
+                                    .bg(if is_exc {
+                                        Palette::danger_soft()
+                                    } else {
+                                        Palette::ok_soft()
+                                    })
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("fr-rule-flip-{rid}")))
+                                            .px(px(6.0))
+                                            .py(px(2.0))
+                                            .rounded(px(5.0))
+                                            .cursor_pointer()
+                                            .bg(if is_exc {
+                                                Palette::danger_soft()
+                                            } else {
+                                                Palette::ok_soft()
+                                            })
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if is_exc {
+                                                Palette::danger()
+                                            } else {
+                                                Palette::ok()
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(r) =
+                                                    this.filter.text_rules.iter_mut().find(|r| r.id == rid)
+                                                {
+                                                    r.action = match r.action {
+                                                        TextRuleAction::Include => {
+                                                            TextRuleAction::Exclude
+                                                        }
+                                                        TextRuleAction::Exclude => {
+                                                            TextRuleAction::Include
+                                                        }
+                                                    };
+                                                    this.persist_ui_filters();
+                                                    this.rebuild_filtered_cache();
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child(if is_exc {
+                                                "− Exclude"
+                                            } else {
+                                                "+ Include"
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(Palette::muted())
+                                            .child(scope_txt),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(Palette::text())
+                                            .max_w(px(240.0))
+                                            .truncate()
+                                            .child(val_disp),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("fr-rule-del-{rid}")))
+                                            .w(px(16.0))
+                                            .h(px(16.0))
+                                            .rounded_full()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(Palette::hover_bg()))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.filter.text_rules.retain(|r| r.id != rid);
+                                                this.persist_ui_filters();
+                                                this.rebuild_filtered_cache();
+                                                cx.notify();
+                                            }))
+                                            .child(lucide_icon(
+                                                IconName::X,
+                                                10.5,
+                                                Palette::muted(),
+                                            )),
+                                    )
+                            }),
+                        ))
+                    })
+            })
+            .child(div().h(px(1.0)).w_full().bg(Palette::border()))
+            // Encodings in Queue + Job Status
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(16.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Palette::muted())
+                                            .child(lucide_icon(
+                                                IconName::Film,
+                                                12.0,
+                                                Palette::muted(),
+                                            ))
+                                            .child("Encodings in Queue"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("fr-codec-any")
+                                            .cursor_pointer()
+                                            .text_color(
+                                                if self.filter.selected_codecs.is_empty()
+                                                    && self.filter.codec_filter == CodecFilter::All
+                                                {
+                                                    Palette::accent_text()
+                                                } else {
+                                                    Palette::muted()
+                                                },
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.filter.selected_codecs.clear();
+                                                this.filter.codec_filter = CodecFilter::All;
+                                                this.rebuild_filtered_cache();
+                                                cx.notify();
+                                            }))
+                                            .child("Any"),
+                                    )
+                                    .child(div().text_color(Palette::muted()).child("·"))
+                                    .child(
+                                        div()
+                                            .id("fr-codec-nonmod")
+                                            .cursor_pointer()
+                                            .text_color(if excl_modern_on {
+                                                Palette::accent_text()
+                                            } else {
+                                                Palette::muted()
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.filter.selected_codecs.clear();
+                                                this.filter.codec_filter = CodecFilter::NonModern;
+                                                this.rebuild_filtered_cache();
+                                                cx.notify();
+                                            }))
+                                            .child("Non-HEVC/AV1"),
+                                    ),
+                            )
+                            .child(div().flex().flex_wrap().gap(px(6.0)).children(
+                                codec_chips.into_iter().map(|(name, cnt)| {
+                                    let on = self.filter.selected_codecs.contains(name);
+                                    div()
+                                        .id(SharedString::from(format!("fr-cc-{name}")))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded(px(6.0))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .bg(if on {
+                                            Palette::accent_soft()
+                                        } else {
+                                            Palette::surface_elevated()
+                                        })
+                                        .border_1()
+                                        .border_color(if on {
+                                            Palette::accent_border()
+                                        } else {
+                                            Palette::border()
+                                        })
+                                        .text_color(if on {
+                                            Palette::accent_text()
+                                        } else {
+                                            Palette::text()
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.filter.codec_filter = CodecFilter::All;
+                                            if this.filter.selected_codecs.contains(name) {
+                                                this.filter.selected_codecs.remove(name);
+                                            } else {
+                                                this.filter.selected_codecs.insert(name);
+                                            }
+                                            this.rebuild_filtered_cache();
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .w(px(13.0))
+                                                .h(px(13.0))
+                                                .rounded(px(3.5))
+                                                .border_1()
+                                                .border_color(if on {
+                                                    Palette::accent()
+                                                } else {
+                                                    Palette::border_strong()
+                                                })
+                                                .bg(if on {
+                                                    Palette::accent()
+                                                } else {
+                                                    rgba(0x00000000)
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .when(on, |c| {
+                                                    c.child(lucide_icon(
+                                                        IconName::Check,
+                                                        9.5,
+                                                        Palette::accent_fg(),
+                                                    ))
+                                                }),
+                                        )
+                                        .child(name)
+                                        .child(
+                                            div()
+                                                .text_color(Palette::muted())
+                                                .child(format!("({})", format_compact_count(cnt))),
+                                        )
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::muted())
+                                    .child(lucide_icon(IconName::Activity, 12.0, Palette::muted()))
+                                    .child("Job Status"),
+                            )
+                            .child(
+                                div().flex().flex_wrap().gap(px(5.0)).children(
+                                    status_pills
+                                        .into_iter()
+                                        .filter(|(k, _, cnt)| {
+                                            *k == "all" || *cnt > 0 || self.filter.status_filter == *k
+                                        })
+                                        .map(|(k, lbl, cnt)| {
+                                            let on = self.filter.status_filter == k;
+                                            div()
+                                                .id(SharedString::from(format!("fr-st-{k}")))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .px(px(8.0))
+                                                .py(px(3.0))
+                                                .rounded(px(6.0))
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .bg(if on {
+                                                    Palette::accent_soft()
+                                                } else {
+                                                    Palette::surface_elevated()
+                                                })
+                                                .border_1()
+                                                .border_color(if on {
+                                                    Palette::accent_border()
+                                                } else {
+                                                    Palette::border()
+                                                })
+                                                .text_color(if on {
+                                                    Palette::accent_text()
+                                                } else {
+                                                    Palette::text()
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.filter.status_filter = k;
+                                                    this.rebuild_filtered_cache();
+                                                    cx.notify();
+                                                }))
+                                                .child(lbl)
+                                                .child(div().text_color(Palette::muted()).child(
+                                                    format!("({})", format_compact_count(cnt)),
+                                                ))
+                                        }),
+                                ),
+                            ),
+                    ),
+            )
+            .child(div().h(px(1.0)).w_full().bg(Palette::border()))
+            // 4-Column Threshold Grid: File Size | Bitrate | Resolution | Duration (with custom numeric inputs)
+            .child(
+                div()
+                    .flex()
+                    .gap(px(10.0))
+                    // Column 1: File Size
+                    .child({
+                        let focused = self.filter.active_filter_input == Some(CustomFilterField::Size);
+                        let val_disp = if self.filter.size_input_text.is_empty() {
+                            if focused {
+                                "|".to_string()
+                            } else {
+                                "Custom…".to_string()
+                            }
+                        } else if focused {
+                            format!("{}|", self.filter.size_input_text)
+                        } else {
+                            self.filter.size_input_text.clone()
+                        };
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::muted())
+                                    .child("File Size"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(6.0))
+                                    .bg(Palette::canvas())
+                                    .border_1()
+                                    .border_color(if focused {
+                                        Palette::accent()
+                                    } else {
+                                        Palette::border()
+                                    })
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .id("fr-sz-op")
+                                            .px(px(7.0))
+                                            .py(px(3.0))
+                                            .cursor_pointer()
+                                            .bg(Palette::surface_elevated())
+                                            .border_r_1()
+                                            .border_color(Palette::border())
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Palette::accent_text())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.filter.size_lt = !this.filter.size_lt;
+                                                this.rebuild_filtered_cache();
+                                                cx.notify();
+                                            }))
+                                            .child(if self.filter.size_lt { "<" } else { "≥" }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("fr-sz-input")
+                                            .flex_1()
+                                            .min_w_0()
+                                            .px(px(7.0))
+                                            .py(px(3.0))
+                                            .cursor_text()
+                                            .text_xs()
+                                            .text_color(
+                                                if self.filter.size_input_text.is_empty() && !focused {
+                                                    Palette::muted()
+                                                } else {
+                                                    Palette::text()
+                                                },
+                                            )
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.filter.active_filter_input =
+                                                    Some(CustomFilterField::Size);
+                                                window.focus(&this.filter.filter_focus_handle, cx);
+                                                cx.notify();
+                                            }))
+                                            .child(val_disp),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("fr-sz-unit")
+                                            .px(px(7.0))
+                                            .py(px(3.0))
+                                            .cursor_pointer()
+                                            .bg(Palette::surface_elevated())
+                                            .border_l_1()
+                                            .border_color(Palette::border())
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(Palette::accent_text())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.filter.size_unit_gb = !this.filter.size_unit_gb;
+                                                this.apply_custom_filter_input(
+                                                    CustomFilterField::Size,
+                                                );
+                                                this.rebuild_filtered_cache();
+                                                cx.notify();
+                                            }))
+                                            .child(if self.filter.size_unit_gb { "GB" } else { "MB" }),
+                                    ),
+                            )
+                            .child(div().flex().flex_wrap().gap(px(4.0)).children(
+                                size_presets.into_iter().enumerate().map(
+                                    |(i, (mb, lbl, is_gb, txt))| {
+                                        let on = (self.filter.size_min_mb - mb).abs() < 0.01;
+                                        div()
+                                            .id(SharedString::from(format!("fr-sz-{i}")))
+                                            .px(px(7.0))
+                                            .py(px(2.0))
+                                            .rounded(px(5.0))
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .bg(if on {
+                                                Palette::accent_soft()
+                                            } else {
+                                                Palette::surface_elevated()
+                                            })
+                                            .text_color(if on {
+                                                Palette::accent_text()
+                                            } else {
+                                                Palette::muted()
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.filter.size_min_mb = mb;
+                                                this.filter.size_unit_gb = is_gb;
+                                                this.filter.size_input_text = txt.to_string();
+                                                this.filter.active_filter_input = None;
+                                                this.rebuild_filtered_cache();
+                                                cx.notify();
+                                            }))
+                                            .child(lbl)
+                                    },
+                                ),
+                            ))
+                    })
+                    // Column 2: Bitrate
+                    .child({
+                        let focused = self.filter.active_filter_input == Some(CustomFilterField::Bitrate);
+                        let val_disp = if self.filter.bitrate_input_text.is_empty() {
+                            if focused {
+                                "|".to_string()
+                            } else {
+                                "Custom…".to_string()
+                            }
+                        } else if focused {
+                            format!("{}|", self.filter.bitrate_input_text)
+                        } else {
+                            self.filter.bitrate_input_text.clone()
+                        };
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::muted())
+                                    .child("Bitrate"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(6.0))
+                                    .bg(Palette::canvas())
+                                    .border_1()
+                                    .border_color(if focused {
+                                        Palette::accent()
+                                    } else {
+                                        Palette::border()
+                                    })
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .id("fr-br-op")
+                                            .px(px(7.0))
+                                            .py(px(3.0))
+                                            .cursor_pointer()
+                                            .bg(Palette::surface_elevated())
+                                            .border_r_1()
+                                            .border_color(Palette::border())
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Palette::accent_text())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.filter.bitrate_lt = !this.filter.bitrate_lt;
+                                                this.rebuild_filtered_cache();
+                                                cx.notify();
+                                            }))
+                                            .child(if self.filter.bitrate_lt { "<" } else { "≥" }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("fr-br-input")
+                                            .flex_1()
+                                            .min_w_0()
+                                            .px(px(7.0))
+                                            .py(px(3.0))
+                                            .cursor_text()
+                                            .text_xs()
+                                            .text_color(
+                                                if self.filter.bitrate_input_text.is_empty() && !focused {
+                                                    Palette::muted()
+                                                } else {
+                                                    Palette::text()
+                                                },
+                                            )
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.filter.active_filter_input =
+                                                    Some(CustomFilterField::Bitrate);
+                                                window.focus(&this.filter.filter_focus_handle, cx);
+                                                cx.notify();
+                                            }))
+                                            .child(val_disp),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(3.0))
+                                            .bg(Palette::surface_elevated())
+                                            .border_l_1()
+                                            .border_color(Palette::border())
+                                            .text_xs()
+                                            .text_color(Palette::muted())
+                                            .child("Mbps"),
+                                    ),
+                            )
+                            .child(
+                                div().flex().flex_wrap().gap(px(4.0)).children(
+                                    br_presets.into_iter().enumerate().map(
+                                        |(i, (mbps, lbl, txt))| {
+                                            let on = (self.filter.bitrate_mbps - mbps).abs() < 0.01;
+                                            div()
+                                                .id(SharedString::from(format!("fr-br-{i}")))
+                                                .px(px(7.0))
+                                                .py(px(2.0))
+                                                .rounded(px(5.0))
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .bg(if on {
+                                                    Palette::accent_soft()
+                                                } else {
+                                                    Palette::surface_elevated()
+                                                })
+                                                .text_color(if on {
+                                                    Palette::accent_text()
+                                                } else {
+                                                    Palette::muted()
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.filter.bitrate_mbps = mbps;
+                                                    this.filter.bitrate_input_text = txt.to_string();
+                                                    this.filter.active_filter_input = None;
+                                                    this.rebuild_filtered_cache();
+                                                    cx.notify();
+                                                }))
+                                                .child(lbl)
+                                        },
+                                    ),
+                                ),
+                            )
+                    })
+                    // Column 3: Resolution
+                    .child({
+                        let focused =
+                            self.filter.active_filter_input == Some(CustomFilterField::Resolution);
+                        let val_disp = if self.filter.res_input_text.is_empty() {
+                            if focused {
+                                "|".to_string()
+                            } else {
+                                "Custom…".to_string()
+                            }
+                        } else if focused {
+                            format!("{}|", self.filter.res_input_text)
+                        } else {
+                            self.filter.res_input_text.clone()
+                        };
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::muted())
+                                    .child("Resolution"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(6.0))
+                                    .bg(Palette::canvas())
+                                    .border_1()
+                                    .border_color(if focused {
+                                        Palette::accent()
+                                    } else {
+                                        Palette::border()
+                                    })
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .id("fr-res-op")
+                                            .px(px(7.0))
+                                            .py(px(3.0))
+                                            .cursor_pointer()
+                                            .bg(Palette::surface_elevated())
+                                            .border_r_1()
+                                            .border_color(Palette::border())
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Palette::accent_text())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.filter.res_lt = !this.filter.res_lt;
+                                                this.rebuild_filtered_cache();
+                                                cx.notify();
+                                            }))
+                                            .child(if self.filter.res_lt { "<" } else { "≥" }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("fr-res-input")
+                                            .flex_1()
+                                            .min_w_0()
+                                            .px(px(7.0))
+                                            .py(px(3.0))
+                                            .cursor_text()
+                                            .text_xs()
+                                            .text_color(
+                                                if self.filter.res_input_text.is_empty() && !focused {
+                                                    Palette::muted()
+                                                } else {
+                                                    Palette::text()
+                                                },
+                                            )
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.filter.active_filter_input =
+                                                    Some(CustomFilterField::Resolution);
+                                                window.focus(&this.filter.filter_focus_handle, cx);
+                                                cx.notify();
+                                            }))
+                                            .child(val_disp),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(3.0))
+                                            .bg(Palette::surface_elevated())
+                                            .border_l_1()
+                                            .border_color(Palette::border())
+                                            .text_xs()
+                                            .text_color(Palette::muted())
+                                            .child("p"),
+                                    ),
+                            )
+                            .child(div().flex().flex_wrap().gap(px(4.0)).children(
+                                res_presets.into_iter().map(|(h, lbl)| {
+                                    let on = self.filter.res_height == h;
+                                    div()
+                                        .id(SharedString::from(format!("fr-res-{h}")))
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded(px(5.0))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .bg(if on {
+                                            Palette::accent_soft()
+                                        } else {
+                                            Palette::surface_elevated()
+                                        })
+                                        .text_color(if on {
+                                            Palette::accent_text()
+                                        } else {
+                                            Palette::muted()
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.filter.res_height = h;
+                                            this.filter.res_input_text =
+                                                if h > 0 { h.to_string() } else { String::new() };
+                                            this.filter.active_filter_input = None;
+                                            this.rebuild_filtered_cache();
+                                            cx.notify();
+                                        }))
+                                        .child(lbl)
+                                }),
+                            ))
+                    })
+                    // Column 4: Duration
+                    .child({
+                        let focused = self.filter.active_filter_input == Some(CustomFilterField::Duration);
+                        let val_disp = if self.filter.dur_input_text.is_empty() {
+                            if focused {
+                                "|".to_string()
+                            } else {
+                                "Custom…".to_string()
+                            }
+                        } else if focused {
+                            format!("{}|", self.filter.dur_input_text)
+                        } else {
+                            self.filter.dur_input_text.clone()
+                        };
+                        let dur_unit_lbl = match self.filter.dur_unit {
+                            "h" => "hr",
+                            "s" => "sec",
+                            _ => "min",
+                        };
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::muted())
+                                    .child("Duration"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(6.0))
+                                    .bg(Palette::canvas())
+                                    .border_1()
+                                    .border_color(if focused {
+                                        Palette::accent()
+                                    } else {
+                                        Palette::border()
+                                    })
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .id("fr-dur-op")
+                                            .px(px(7.0))
+                                            .py(px(3.0))
+                                            .cursor_pointer()
+                                            .bg(Palette::surface_elevated())
+                                            .border_r_1()
+                                            .border_color(Palette::border())
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Palette::accent_text())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.filter.dur_lt = !this.filter.dur_lt;
+                                                this.rebuild_filtered_cache();
+                                                cx.notify();
+                                            }))
+                                            .child(if self.filter.dur_lt { "<" } else { "≥" }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("fr-dur-input")
+                                            .flex_1()
+                                            .min_w_0()
+                                            .px(px(7.0))
+                                            .py(px(3.0))
+                                            .cursor_text()
+                                            .text_xs()
+                                            .text_color(
+                                                if self.filter.dur_input_text.is_empty() && !focused {
+                                                    Palette::muted()
+                                                } else {
+                                                    Palette::text()
+                                                },
+                                            )
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.filter.active_filter_input =
+                                                    Some(CustomFilterField::Duration);
+                                                window.focus(&this.filter.filter_focus_handle, cx);
+                                                cx.notify();
+                                            }))
+                                            .child(val_disp),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("fr-dur-unit")
+                                            .px(px(7.0))
+                                            .py(px(3.0))
+                                            .cursor_pointer()
+                                            .bg(Palette::surface_elevated())
+                                            .border_l_1()
+                                            .border_color(Palette::border())
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(Palette::accent_text())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.filter.dur_unit = match this.filter.dur_unit {
+                                                    "m" => "s",
+                                                    "s" => "h",
+                                                    _ => "m",
+                                                };
+                                                this.apply_custom_filter_input(
+                                                    CustomFilterField::Duration,
+                                                );
+                                                this.rebuild_filtered_cache();
+                                                cx.notify();
+                                            }))
+                                            .child(dur_unit_lbl),
+                                    ),
+                            )
+                            .child(div().flex().flex_wrap().gap(px(4.0)).children(
+                                dur_presets.into_iter().map(|(secs, lbl)| {
+                                    let on = self.filter.dur_secs == secs;
+                                    div()
+                                        .id(SharedString::from(format!("fr-dur-{secs}")))
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded(px(5.0))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .bg(if on {
+                                            Palette::accent_soft()
+                                        } else {
+                                            Palette::surface_elevated()
+                                        })
+                                        .text_color(if on {
+                                            Palette::accent_text()
+                                        } else {
+                                            Palette::muted()
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.filter.dur_secs = secs;
+                                            if secs == 0 {
+                                                this.filter.dur_input_text.clear();
+                                            } else if secs >= 3600 {
+                                                this.filter.dur_unit = "h";
+                                                this.filter.dur_input_text = format!("{}", secs / 3600);
+                                            } else {
+                                                this.filter.dur_unit = "m";
+                                                this.filter.dur_input_text = format!("{}", secs / 60);
+                                            }
+                                            this.filter.active_filter_input = None;
+                                            this.rebuild_filtered_cache();
+                                            cx.notify();
+                                        }))
+                                        .child(lbl)
+                                }),
+                            ))
+                    }),
+            )
+            .child(div().h(px(1.0)).w_full().bg(Palette::border()))
+            // Footer: Live Match Count + Select / + Add / Deselect Actions
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .text_xs()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .w(px(7.0))
+                                    .h(px(7.0))
+                                    .rounded_full()
+                                    .bg(Palette::accent()),
+                            )
+                            .child(
+                                div()
+                                    .text_color(Palette::text())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(format!("{} matches", format_thousands(match_count))),
+                            )
+                            .child(
+                                div()
+                                    .text_color(Palette::muted())
+                                    .child(format!("({})", format_bytes(match_bytes))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("fr-act-select")
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .bg(Palette::accent())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::accent_fg())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.selected_ids.clear();
+                                        if let Some(rows) = this.active_rows().cloned() {
+                                            for &ix in &this.filter.cached_filtered_indices {
+                                                if let Some(j) = rows.get(ix) {
+                                                    this.selected_ids.insert(j.id.clone());
+                                                }
+                                            }
+                                        }
+                                        this.persist_selected_ids();
+                                        this.rebuild_filtered_cache();
+                                        cx.notify();
+                                    }))
+                                    .child(format!("Select {}", format_compact_count(match_count))),
+                            )
+                            .child(
+                                div()
+                                    .id("fr-act-add")
+                                    .px(px(9.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .bg(Palette::surface_elevated())
+                                    .border_1()
+                                    .border_color(Palette::border())
+                                    .text_color(Palette::text())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(rows) = this.active_rows().cloned() {
+                                            for &ix in &this.filter.cached_filtered_indices {
+                                                if let Some(j) = rows.get(ix) {
+                                                    this.selected_ids.insert(j.id.clone());
+                                                }
+                                            }
+                                        }
+                                        this.persist_selected_ids();
+                                        this.rebuild_filtered_cache();
+                                        cx.notify();
+                                    }))
+                                    .child("+ Add"),
+                            )
+                            .child(
+                                div()
+                                    .id("fr-act-desel")
+                                    .px(px(9.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .bg(Palette::surface_elevated())
+                                    .border_1()
+                                    .border_color(Palette::border())
+                                    .text_color(Palette::muted())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(rows) = this.active_rows().cloned() {
+                                            for &ix in &this.filter.cached_filtered_indices {
+                                                if let Some(j) = rows.get(ix) {
+                                                    this.selected_ids.remove(&j.id);
+                                                }
+                                            }
+                                        }
+                                        this.persist_selected_ids();
+                                        this.rebuild_filtered_cache();
+                                        cx.notify();
+                                    }))
+                                    .child("Deselect"),
+                            ),
+                    ),
+            )
+    }
+
+    pub(in crate::ui) fn render_explore_filter_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (c_all, c_unrev, c_comp, c_prot, c_rep) = self.filter.cached_explore_counts;
+        let filters = [
+            (ExploreFilter::All, format!("All ({c_all})")),
+            (ExploreFilter::Unreviewed, format!("Unreviewed ({c_unrev})")),
+            (ExploreFilter::Compress, format!("To Compress ({c_comp})")),
+            (ExploreFilter::Protected, format!("Protected ({c_prot})")),
+            (ExploreFilter::Repair, format!("Repair ({c_rep})")),
+        ];
+
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .px(px(10.0))
+            .py(px(7.0))
+            .rounded(px(10.0))
+            .bg(Palette::surface())
+            .border_1()
+            .border_color(Palette::border())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .children(filters.into_iter().map(|(f, label)| {
+                        let active = self.filter.explore_filter == f;
+                        div()
+                            .id(SharedString::from(format!("exp-flt-{f:?}")))
+                            .px(px(9.0))
+                            .py(px(3.0))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .text_xs()
+                            .bg(if active {
+                                Palette::accent_soft()
+                            } else {
+                                Palette::surface_elevated()
+                            })
+                            .border_1()
+                            .border_color(if active {
+                                Palette::accent_border()
+                            } else {
+                                Palette::border()
+                            })
+                            .text_color(if active {
+                                Palette::accent_text()
+                            } else {
+                                Palette::muted()
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.filter.explore_filter = f;
+                                this.rebuild_filtered_cache();
+                                cx.notify();
+                            }))
+                            .child(label)
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        toolbar_seg_group()
+                            .child(
+                                div()
+                                    .id("exp-view-list")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .h(px(CTRL_BAR_INNER_HEIGHT))
+                                    .px(px(7.0))
+                                    .rounded(px(CTRL_BAR_INNER_RADIUS))
+                                    .cursor_pointer()
+                                    .bg(
+                                        if !self.transcode.stats_view_active
+                                            && self.transcode.view_display_mode == ViewDisplayMode::List
+                                        {
+                                            Palette::seg_active()
+                                        } else {
+                                            rgba(0x00000000)
+                                        },
+                                    )
+                                    .when(
+                                        self.transcode.stats_view_active
+                                            || self.transcode.view_display_mode != ViewDisplayMode::List,
+                                        |el| el.hover(|s| s.bg(Palette::hover_bg())),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.transcode.stats_view_active = false;
+                                        this.transcode.view_display_mode = ViewDisplayMode::List;
+                                        this.ensure_posters_warmed_for_active_tab(cx);
+                                        cx.notify();
+                                    }))
+                                    .child(lucide_icon(
+                                        IconName::List,
+                                        13.0,
+                                        if !self.transcode.stats_view_active
+                                            && self.transcode.view_display_mode == ViewDisplayMode::List
+                                        {
+                                            Palette::text()
+                                        } else {
+                                            Palette::muted()
+                                        },
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("exp-view-gallery")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .h(px(CTRL_BAR_INNER_HEIGHT))
+                                    .px(px(7.0))
+                                    .rounded(px(CTRL_BAR_INNER_RADIUS))
+                                    .cursor_pointer()
+                                    .bg(
+                                        if !self.transcode.stats_view_active
+                                            && self.transcode.view_display_mode == ViewDisplayMode::Gallery
+                                        {
+                                            Palette::seg_active()
+                                        } else {
+                                            rgba(0x00000000)
+                                        },
+                                    )
+                                    .when(
+                                        self.transcode.stats_view_active
+                                            || self.transcode.view_display_mode != ViewDisplayMode::Gallery,
+                                        |el| el.hover(|s| s.bg(Palette::hover_bg())),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.transcode.stats_view_active = false;
+                                        this.transcode.view_display_mode = ViewDisplayMode::Gallery;
+                                        this.ensure_posters_warmed_for_active_tab(cx);
+                                        cx.notify();
+                                    }))
+                                    .child(lucide_icon(
+                                        IconName::LayoutGrid,
+                                        13.0,
+                                        if !self.transcode.stats_view_active
+                                            && self.transcode.view_display_mode == ViewDisplayMode::Gallery
+                                        {
+                                            Palette::text()
+                                        } else {
+                                            Palette::muted()
+                                        },
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("exp-view-stats")
+                                    .flex()
+                                    .items_center()
+                                    .h(px(CTRL_BAR_INNER_HEIGHT))
+                                    .gap(px(4.0))
+                                    .px(px(8.0))
+                                    .rounded(px(CTRL_BAR_INNER_RADIUS))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(if self.transcode.stats_view_active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .bg(if self.transcode.stats_view_active {
+                                        Palette::seg_active()
+                                    } else {
+                                        rgba(0x00000000)
+                                    })
+                                    .text_color(if self.transcode.stats_view_active {
+                                        Palette::text()
+                                    } else {
+                                        Palette::muted()
+                                    })
+                                    .when(!self.transcode.stats_view_active, |el| {
+                                        el.hover(|s| {
+                                            s.bg(Palette::hover_bg()).text_color(Palette::text())
+                                        })
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.transcode.stats_view_active = true;
+                                        cx.notify();
+                                    }))
+                                    .child(lucide_icon(
+                                        IconName::ChartColumn,
+                                        12.0,
+                                        if self.transcode.stats_view_active {
+                                            Palette::text()
+                                        } else {
+                                            Palette::muted()
+                                        },
+                                    ))
+                                    .child("Stats & Graphs"),
+                            ),
+                    )
+                    .when(
+                        !self.transcode.stats_view_active && self.transcode.view_display_mode == ViewDisplayMode::List,
+                        |el| el.child(self.render_columns_picker("exp", cx)),
+                    )
+                    .when(
+                        !self.transcode.stats_view_active
+                            && self.transcode.view_display_mode == ViewDisplayMode::Gallery,
+                        |el| el.child(self.render_metric_bar_dropdown("exp", cx)),
+                    )
+                    .child(
+                        div()
+                            .id("exp-sort-toggle")
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(7.0))
+                            .cursor_pointer()
+                            .bg(Palette::surface_elevated())
+                            .border_1()
+                            .border_color(Palette::border())
+                            .text_xs()
+                            .text_color(Palette::text())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.filter.sort_by = if this.filter.sort_by == SortBy::BitrateDesc {
+                                    SortBy::SizeDesc
+                                } else {
+                                    SortBy::BitrateDesc
+                                };
+                                this.rebuild_filtered_cache();
+                                cx.notify();
+                            }))
+                            .child(if self.filter.sort_by == SortBy::BitrateDesc {
+                                "Sort: Highest Bitrate First"
+                            } else {
+                                "Sort: Largest First (Reclaim Max GB)"
+                            }),
+                    ),
+            )
+    }
+
+    pub(in crate::ui) fn render_forward_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let from_qid = self.active_queue_id();
+        let targets = [
+            (TabType::Encode, "New Transcode Tab", IconName::Zap),
+            (TabType::Explore, "New Explore Tab", IconName::Search),
+            (TabType::Organize, "New Organize Tab", IconName::FolderOpen),
+            (TabType::Repair, "New Repair Tab", IconName::Wrench),
+        ];
+
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .px(px(12.0))
+            .py(px(8.0))
+            .rounded(px(10.0))
+            .bg(Palette::accent_soft())
+            .border_1()
+            .border_color(Palette::accent_border())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(Palette::accent_text())
+                    .child(lucide_icon(IconName::Send, 13.0, Palette::accent_text()))
+                    .child(format!(
+                        "Forward {} selected item(s) to:",
+                        self.selected_ids.len()
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .children(targets.into_iter().map(|(mode, label, icon)| {
+                        let qid = from_qid.clone();
+                        div()
+                            .id(SharedString::from(format!("fwd-{label}")))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .px(px(9.0))
+                            .py(px(4.0))
+                            .rounded(px(7.0))
+                            .cursor_pointer()
+                            .bg(Palette::surface())
+                            .border_1()
+                            .border_color(Palette::border_strong())
+                            .text_xs()
+                            .text_color(Palette::text())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let ids: Vec<String> = this.selected_ids.iter().cloned().collect();
+                                match this
+                                    .backend
+                                    .forward_resources_to_tab(&qid, None, mode, &ids)
+                                {
+                                    Ok(dest) => {
+                                        let dest_id = dest.id.clone();
+                                        this.status_message = Some(format!(
+                                            "Forwarded {} item(s) to \"{}\".",
+                                            ids.len(),
+                                            dest.name
+                                        ));
+                                        this.selected_ids.clear();
+                                        this.persist_selected_ids();
+                                        this.forward_menu_open = false;
+                                        this.reload_meta_only(cx);
+                                        this.selected_ids =
+                                            this.backend.load_checked_jobs(&dest_id);
+                                        this.ensure_tab_rows_loaded(&dest_id, true, cx);
+                                    }
+                                    Err(err) => {
+                                        this.status_message = Some(err);
+                                        cx.notify();
+                                    }
+                                }
+                            }))
+                            .child(lucide_icon(icon, 12.0, Palette::accent_text()))
+                            .child(label)
+                    })),
+            )
+    }
+}

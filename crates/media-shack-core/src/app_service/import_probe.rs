@@ -2,7 +2,7 @@ use super::{build_mock_job, AppService};
 use crate::models::*;
 use crate::planner::{build_track_plan, probe_file, resolve_destination_path_with_config};
 use crate::platform::disk_space_for_path;
-use crate::scanner::scan_import_paths_with_progress;
+use crate::scanner::{scan_import_paths_with_progress, ImportScanProgress};
 use crate::scheduler::Scheduler;
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};

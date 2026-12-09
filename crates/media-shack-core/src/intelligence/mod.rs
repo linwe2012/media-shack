@@ -19,9 +19,6 @@ pub const RUST_EMBEDDING_MODEL_VERSION: &str = "rust_visual_concept_v1";
 pub const RUST_EMBEDDING_DIMS: usize = 64;
 pub const FACE_EMBEDDING_DIMS: usize = 64;
 
-pub const RUST_EMBEDDING_DIMS: usize = 64;
-pub const FACE_EMBEDDING_DIMS: usize = 64;
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OcrDetectionRecord {
     pub id: String,
@@ -201,6 +198,11 @@ pub fn unload_idle_ml_models() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::organize::assign_tags_bulk;
+    use chrono::Utc;
+    use std::path::Path;
+    use std::sync::Mutex;
+    use uuid::Uuid;
 
     #[test]
     fn unload_idle_ml_models_is_safe_when_empty_or_locked() {

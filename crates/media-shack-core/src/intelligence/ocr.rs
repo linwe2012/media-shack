@@ -1,7 +1,7 @@
 use super::downloads::*;
 use super::vision::{
-    active_visual_tag_vocabulary, get_vision_engine_mode, is_text_model_ready,
-    is_vision_model_ready, vision_model_path, vision_text_model_path, vision_tokenizer_path,
+    active_visual_tag_vocabulary, is_text_model_ready, is_vision_model_ready, vision_model_path,
+    vision_text_model_path, vision_tokenizer_path, RUST_NEURAL_VISION_MODEL_VERSION,
 };
 use super::{file_identity_for_cache, OcrDetectionRecord};
 use crate::analysis::{apply_no_window, extract_sampled_frames, SamplingMode};
@@ -101,7 +101,7 @@ pub struct OcrEngineStatus {
 
 type CachedOcrEngine = Mutex<Option<(PathBuf, Arc<pure_onnx_ocr::OcrEngine>)>>;
 
-static RUST_OCR_ENGINE: OnceLock<CachedOcrEngine> = OnceLock::new();
+pub(super) static RUST_OCR_ENGINE: OnceLock<CachedOcrEngine> = OnceLock::new();
 
 pub fn ppocrv6_models_dir(db: &Database) -> PathBuf {
     db.app_data_dir.join("models").join("ppocrv6")

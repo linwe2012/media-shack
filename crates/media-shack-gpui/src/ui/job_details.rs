@@ -16,12 +16,12 @@ fn storyboard_revision_key(job: &JobRecord) -> String {
 
 impl MediaShackApp {
     pub(super) fn ensure_detail_job_loaded(&mut self, job_id: &str, cx: &mut Context<Self>) {
-        if self.detail_job_id.as_deref() == Some(job_id) && self.detail_job_record.is_some() {
+        if self.transcode.detail_job_id.as_deref() == Some(job_id) && self.transcode.detail_job_record.is_some() {
             return;
         }
-        self.detail_job_id = Some(job_id.to_string());
-        self.detail_job_record = self.backend.get_job(job_id).ok().flatten();
-        if let Some(ref job) = self.detail_job_record {
+        self.transcode.detail_job_id = Some(job_id.to_string());
+        self.transcode.detail_job_record = self.backend.get_job(job_id).ok().flatten();
+        if let Some(ref job) = self.transcode.detail_job_record {
             let sp = job.source_path.clone();
             let key = storyboard_revision_key(job);
             let dur = job
@@ -31,7 +31,7 @@ impl MediaShackApp {
                 .unwrap_or(60.0);
             if !sp.starts_with("mock://")
                 && self
-                    .storyboard_frames
+                    .preview.storyboard_frames
                     .as_ref()
                     .map(|(p, _)| p != &key)
                     .unwrap_or(true)
@@ -52,8 +52,8 @@ impl MediaShackApp {
         let sp = source_path.to_string();
         let key = revision_key.to_string();
         let jid = job_id.to_string();
-        self.storyboard_loading = true;
-        self.storyboard_error = None;
+        self.preview.storyboard_loading = true;
+        self.preview.storyboard_error = None;
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
             let sp_bg = sp.clone();
@@ -62,16 +62,16 @@ impl MediaShackApp {
                 .spawn(async move { backend.extract_storyboard_frames(&sp_bg, duration_secs) })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                let still_current = app.detail_job_id.as_deref() == Some(jid.as_str())
-                    && app.detail_job_record.as_ref().map(storyboard_revision_key).as_deref() == Some(key.as_str());
+                let still_current = app.transcode.detail_job_id.as_deref() == Some(jid.as_str())
+                    && app.transcode.detail_job_record.as_ref().map(storyboard_revision_key).as_deref() == Some(key.as_str());
                 if !still_current { return; }
-                app.storyboard_loading = false;
+                app.preview.storyboard_loading = false;
                 match res {
                     Ok(frames) => {
-                        app.storyboard_frames = Some((key, frames));
-                        app.storyboard_error = None;
+                        app.preview.storyboard_frames = Some((key, frames));
+                        app.preview.storyboard_error = None;
                     }
-                    Err(err) => app.storyboard_error = Some(err),
+                    Err(err) => app.preview.storyboard_error = Some(err),
                 }
                 cx.notify();
             });
@@ -92,7 +92,7 @@ impl MediaShackApp {
         {
             Ok(resp) => {
                 if resp.requires_cleanup_consent {
-                    self.pending_cleanup_consent = Some(PendingCleanupConsent {
+                    self.transcode.pending_cleanup_consent = Some(PendingCleanupConsent {
                         response: resp,
                         queue_id: Some(queue_id.to_string()),
                         job_ids: job_ids.to_vec(),
@@ -120,7 +120,7 @@ impl MediaShackApp {
         match self.backend.start_queue(queue_id, consent_confirmed) {
             Ok(resp) => {
                 if resp.requires_cleanup_consent {
-                    self.pending_cleanup_consent = Some(PendingCleanupConsent {
+                    self.transcode.pending_cleanup_consent = Some(PendingCleanupConsent {
                         response: resp,
                         queue_id: Some(queue_id.to_string()),
                         job_ids: Vec::new(),
@@ -142,7 +142,7 @@ impl MediaShackApp {
         match self.backend.start_all_ready_queues(consent_confirmed) {
             Ok(resp) => {
                 if resp.requires_cleanup_consent {
-                    self.pending_cleanup_consent = Some(PendingCleanupConsent {
+                    self.transcode.pending_cleanup_consent = Some(PendingCleanupConsent {
                         response: resp,
                         queue_id: None,
                         job_ids: Vec::new(),
@@ -161,9 +161,9 @@ impl MediaShackApp {
         let Some(tab) = self.active_tab().cloned() else {
             return;
         };
-        let tmpl = self.output_tmpl_input.read(cx).value().trim().to_string();
-        let rx_f = self.regex_find_input.read(cx).value().trim().to_string();
-        let rx_r = self.regex_replace_input.read(cx).value().to_string();
+        let tmpl = self.transcode.output_tmpl_input.read(cx).value().trim().to_string();
+        let rx_f = self.transcode.regex_find_input.read(cx).value().trim().to_string();
+        let rx_r = self.transcode.regex_replace_input.read(cx).value().to_string();
         let mut cfg = tab.output_config.clone();
         cfg.path_template = if tmpl.is_empty() { None } else { Some(tmpl) };
         cfg.regex_find = if rx_f.is_empty() { None } else { Some(rx_f) };
@@ -188,7 +188,7 @@ impl MediaShackApp {
                             .unwrap_or_else(|| "Preflight check failed.".to_string()),
                     );
                 }
-                self.preflight_report = Some(report);
+                self.transcode.preflight_report = Some(report);
             }
             Err(err) => self.set_error(err),
         }
@@ -334,7 +334,7 @@ impl MediaShackApp {
                                     cx.listener(move |this, _, _, cx| {
                                         let _ =
                                             this.backend.dequeue_jobs(std::slice::from_ref(&jid));
-                                        this.detail_job_id = None;
+                                        this.transcode.detail_job_id = None;
                                         this.reload_meta_only(cx);
                                         let qid = this.active_queue_id();
                                         this.ensure_tab_rows_loaded(&qid, true, cx);
@@ -360,7 +360,7 @@ impl MediaShackApp {
                                     cx.listener(move |this, _, _, cx| {
                                         match this.backend.retry_jobs(std::slice::from_ref(&jid)) {
                                             Ok(n) => {
-                                                this.detail_job_id = None;
+                                                this.transcode.detail_job_id = None;
                                                 this.set_status(format!("Retried {n} job(s)."));
                                                 this.reload_meta_only(cx);
                                             }
@@ -387,7 +387,7 @@ impl MediaShackApp {
                                             .retry_jobs_tolerant(std::slice::from_ref(&jid))
                                         {
                                             Ok(n) => {
-                                                this.detail_job_id = None;
+                                                this.transcode.detail_job_id = None;
                                                 this.set_status(format!(
                                                     "Retrying {n} job(s) with tolerant decode."
                                                 ));
@@ -413,9 +413,9 @@ impl MediaShackApp {
                                         .clone()
                                         .or_else(|| this.backend.get_job(&jid).ok().flatten());
                                     if let Some(j) = job {
-                                        this.job_edit_id = Some(j.id.clone());
-                                        this.job_edit_recipe = j.recipe.clone();
-                                        this.job_edit_dest_input.update(cx, |s, cx| {
+                                        this.transcode.job_edit_id = Some(j.id.clone());
+                                        this.transcode.job_edit_recipe = j.recipe.clone();
+                                        this.transcode.job_edit_dest_input.update(cx, |s, cx| {
                                             s.set_value(j.destination_path.clone(), window, cx);
                                         });
                                         cx.notify();
@@ -437,8 +437,8 @@ impl MediaShackApp {
                                 cx.listener(move |this, _, _, cx| {
                                     match this.backend.request_sample_preview(&jid_s, Some(0.0)) {
                                         Ok(st) => {
-                                            this.compare_state.sample_state = Some(st);
-                                            this.preview_compare_open = true;
+                                            this.preview.compare_state.sample_state = Some(st);
+                                            this.preview.preview_compare_open = true;
                                             this.start_sample_poll_timer(&jid_s, cx);
                                         }
                                         Err(err) => this.set_error(err),
@@ -491,7 +491,7 @@ impl MediaShackApp {
                                 cx.listener(move |this, _, _, cx| {
                                     match this.backend.reload_ffprobe_for_job(&jid_pr) {
                                         Ok(()) => {
-                                            this.detail_job_id = None;
+                                            this.transcode.detail_job_id = None;
                                             this.ensure_detail_job_loaded(&jid_pr, cx);
                                             this.set_status("Reloaded ffprobe metadata.");
                                         }
@@ -519,7 +519,7 @@ impl MediaShackApp {
                                         false,
                                     ) {
                                         Ok(_) => {
-                                            this.detail_job_id = None;
+                                            this.transcode.detail_job_id = None;
                                             this.set_status("Published staged output.");
                                             this.reload_meta_only(cx);
                                         }
@@ -542,7 +542,7 @@ impl MediaShackApp {
                                         false,
                                     ) {
                                         Ok(_) => {
-                                            this.detail_job_id = None;
+                                            this.transcode.detail_job_id = None;
                                             this.set_status(
                                                 "Replaced original via fault-tolerant staging.",
                                             );
@@ -566,7 +566,7 @@ impl MediaShackApp {
                                         false,
                                     ) {
                                         Ok(_) => {
-                                            this.detail_job_id = None;
+                                            this.transcode.detail_job_id = None;
                                             this.set_status(
                                                 "Published encoded copy alongside original.",
                                             );
@@ -590,7 +590,7 @@ impl MediaShackApp {
                                         false,
                                     ) {
                                         Ok(_) => {
-                                            this.detail_job_id = None;
+                                            this.transcode.detail_job_id = None;
                                             this.set_status("Discarded staged output.");
                                             this.reload_meta_only(cx);
                                         }
@@ -727,7 +727,7 @@ impl MediaShackApp {
                                             if let Some(err) = msg {
                                                 this.set_error(err);
                                             } else {
-                                                this.detail_job_id = None;
+                                                this.transcode.detail_job_id = None;
                                                 this.set_status(
                                                     "Reverted job to original source file.",
                                                 );
@@ -780,7 +780,7 @@ impl MediaShackApp {
         // 2. Real 6-Frame Storyboard Card
         let story_key = full_job.map(storyboard_revision_key).unwrap_or_else(|| source_path.clone());
         let cached_frames = self
-            .storyboard_frames
+            .preview.storyboard_frames
             .as_ref()
             .filter(|(p, _)| p == &story_key)
             .map(|(_, f)| f.clone());
@@ -810,7 +810,7 @@ impl MediaShackApp {
                                 .child(lucide_icon(IconName::Film, 12.5, Palette::accent_text()))
                                 .child("6-Frame Storyboard Inspection"),
                         )
-                        .when(self.storyboard_loading, |d| {
+                        .when(self.preview.storyboard_loading, |d| {
                             d.child(
                                 div()
                                     .text_xs()
@@ -818,7 +818,7 @@ impl MediaShackApp {
                                     .child("Extracting…"),
                             )
                         })
-                        .when_some(self.storyboard_error.clone(), |d, err| {
+                        .when_some(self.preview.storyboard_error.clone(), |d, err| {
                             let jid = job_id.clone();
                             let source = source_path.clone();
                             let key = story_key.clone();

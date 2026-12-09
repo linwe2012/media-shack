@@ -1,5 +1,5 @@
 use super::downloads::*;
-use super::ocr::{list_ocr_detections_for_file, visual_tags_cache_signature};
+use super::ocr::{strip_subtitle_markup, visual_tags_cache_signature};
 use super::{
     bytes_to_f32_slice, dot, f32_slice_to_bytes, file_identity_for_cache, l2_normalize,
     SemanticSearchHit, RUST_EMBEDDING_DIMS, RUST_EMBEDDING_MODEL_VERSION,

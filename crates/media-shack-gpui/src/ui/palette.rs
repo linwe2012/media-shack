@@ -56,7 +56,7 @@ impl MediaShackApp {
                 shortcut: "",
                 run: |app, _w, cx| {
                     app.persist_selected_ids();
-                    app.settings_open = false;
+                    app.settings.settings_open = false;
                     if let Ok(t) = app.backend.create_queue_tab(None, Some(TabType::Encode)) {
                         app.tab_rows_cache
                             .insert(t.id, std::sync::Arc::new(Vec::new()));
@@ -102,7 +102,7 @@ impl MediaShackApp {
             },
             PaletteAction {
                 id: "cmd-queue-view",
-                label: if self.queue_view_active {
+                label: if self.transcode.queue_view_active {
                     "Back to Video List".to_string()
                 } else {
                     "Open Active Tab Encode Queue".to_string()
@@ -110,9 +110,9 @@ impl MediaShackApp {
                 category: "View",
                 shortcut: "",
                 run: |app, _w, cx| {
-                    app.queue_view_active = !app.queue_view_active;
-                    if app.queue_view_active {
-                        app.stats_view_active = false;
+                    app.transcode.queue_view_active = !app.transcode.queue_view_active;
+                    if app.transcode.queue_view_active {
+                        app.transcode.stats_view_active = false;
                         app.library_view_active = false;
                     }
                     cx.notify();
@@ -124,9 +124,9 @@ impl MediaShackApp {
                 category: "View",
                 shortcut: "",
                 run: |app, _w, cx| {
-                    app.stats_view_active = !app.stats_view_active;
-                    if app.stats_view_active {
-                        app.queue_view_active = false;
+                    app.transcode.stats_view_active = !app.transcode.stats_view_active;
+                    if app.transcode.stats_view_active {
+                        app.transcode.queue_view_active = false;
                         app.library_view_active = false;
                     }
                     cx.notify();
@@ -140,9 +140,9 @@ impl MediaShackApp {
                 run: |app, _w, cx| {
                     app.library_view_active = !app.library_view_active;
                     if app.library_view_active {
-                        app.settings_open = false;
-                        app.stats_view_active = false;
-                        app.queue_view_active = false;
+                        app.settings.settings_open = false;
+                        app.transcode.stats_view_active = false;
+                        app.transcode.queue_view_active = false;
                         app.refresh_library_data(cx);
                     }
                     cx.notify();
@@ -167,7 +167,7 @@ impl MediaShackApp {
                 category: "System",
                 shortcut: "",
                 run: |app, _w, cx| {
-                    app.settings_open = !app.settings_open;
+                    app.settings.settings_open = !app.settings.settings_open;
                     cx.notify();
                 },
             },
@@ -206,8 +206,8 @@ impl MediaShackApp {
                 shortcut: "",
                 run: |app, w, cx| {
                     app.reset_all_filters();
-                    app.search_query.clear();
-                    app.search_input.update(cx, |s, cx| s.set_value("", w, cx));
+                    app.filter.search_query.clear();
+                    app.filter.search_input.update(cx, |s, cx| s.set_value("", w, cx));
                     app.rebuild_filtered_cache();
                     cx.notify();
                 },
@@ -226,7 +226,7 @@ impl MediaShackApp {
             },
         ];
 
-        let q = self.palette_query.trim().to_ascii_lowercase();
+        let q = self.palette.palette_query.trim().to_ascii_lowercase();
         if !q.is_empty() {
             items.retain(|it| {
                 it.label.to_ascii_lowercase().contains(&q)
@@ -249,10 +249,10 @@ impl MediaShackApp {
     }
 
     pub(super) fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.palette_open = true;
-        self.palette_query.clear();
-        self.palette_selected_idx = 0;
-        self.palette_input.update(cx, |s, cx| {
+        self.palette.palette_open = true;
+        self.palette.palette_query.clear();
+        self.palette.palette_selected_idx = 0;
+        self.palette.palette_input.update(cx, |s, cx| {
             s.set_value("", window, cx);
             s.focus(window, cx);
         });
@@ -264,8 +264,8 @@ impl MediaShackApp {
             return;
         };
         let cur = tab.name.clone();
-        self.rename_tab_id = Some(tab.id);
-        self.rename_tab_input.update(cx, |s, cx| {
+        self.palette.rename_tab_id = Some(tab.id);
+        self.palette.rename_tab_input.update(cx, |s, cx| {
             s.set_value(cur, window, cx);
             s.focus(window, cx);
         });
@@ -278,8 +278,8 @@ impl MediaShackApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.save_name_kind = Some(kind);
-        self.save_name_input.update(cx, |s, cx| {
+        self.palette.save_name_kind = Some(kind);
+        self.palette.save_name_input.update(cx, |s, cx| {
             s.set_value("", window, cx);
             s.focus(window, cx);
         });
@@ -288,25 +288,25 @@ impl MediaShackApp {
 
     pub(super) fn render_phase1_modals(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut overlays: Vec<AnyElement> = Vec::new();
-        if self.palette_open {
+        if self.palette.palette_open {
             overlays.push(self.render_command_palette_modal(cx).into_any_element());
         }
-        if self.rename_tab_id.is_some() {
+        if self.palette.rename_tab_id.is_some() {
             overlays.push(self.render_rename_tab_modal(cx).into_any_element());
         }
-        if self.save_name_kind.is_some() {
+        if self.palette.save_name_kind.is_some() {
             overlays.push(self.render_save_name_modal(cx).into_any_element());
         }
-        if self.pending_cleanup_consent.is_some() {
+        if self.transcode.pending_cleanup_consent.is_some() {
             overlays.push(self.render_cleanup_consent_modal(cx).into_any_element());
         }
-        if self.replace_larger_modal.is_some() {
+        if self.transcode.replace_larger_modal.is_some() {
             overlays.push(self.render_replace_larger_modal(cx).into_any_element());
         }
-        if self.job_edit_id.is_some() {
+        if self.transcode.job_edit_id.is_some() {
             overlays.push(self.render_job_edit_modal(cx).into_any_element());
         }
-        if self.batch_resolve_open {
+        if self.transcode.batch_resolve_open {
             overlays.push(self.render_batch_resolve_modal(cx).into_any_element());
         }
         if self.confirm_quit_open {
@@ -318,13 +318,13 @@ impl MediaShackApp {
     fn render_command_palette_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let actions = self.palette_actions();
         let sel = self
-            .palette_selected_idx
+            .palette.palette_selected_idx
             .min(actions.len().saturating_sub(1));
 
         modal_backdrop(
             "cmd-palette-backdrop",
             cx.listener(|this, _, _, cx| {
-                this.palette_open = false;
+                this.palette.palette_open = false;
                 cx.notify();
             }),
             div()
@@ -357,7 +357,7 @@ impl MediaShackApp {
                                 .flex()
                                 .items_center()
                                 .child(
-                                    Input::new(&self.palette_input)
+                                    Input::new(&self.palette.palette_input)
                                         .with_size(ComponentSize::Medium)
                                         .appearance(false)
                                         .h_full()
@@ -415,7 +415,7 @@ impl MediaShackApp {
                                 })
                                 .hover(|s| s.bg(Palette::surface_elevated()))
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.palette_open = false;
+                                    this.palette.palette_open = false;
                                     (run)(this, window, cx);
                                 }))
                                 .child(
@@ -450,11 +450,11 @@ impl MediaShackApp {
     }
 
     fn render_rename_tab_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let qid = self.rename_tab_id.clone().unwrap_or_default();
+        let qid = self.palette.rename_tab_id.clone().unwrap_or_default();
         modal_backdrop(
             "rename-tab-backdrop",
             cx.listener(|this, _, _, cx| {
-                this.rename_tab_id = None;
+                this.palette.rename_tab_id = None;
                 cx.notify();
             }),
             div()
@@ -476,7 +476,7 @@ impl MediaShackApp {
                         .text_color(Palette::text())
                         .child("Rename Tab"),
                 )
-                .child(Input::new(&self.rename_tab_input).with_size(ComponentSize::Small))
+                .child(Input::new(&self.palette.rename_tab_input).with_size(ComponentSize::Small))
                 .child(
                     div()
                         .flex()
@@ -488,7 +488,7 @@ impl MediaShackApp {
                             "Cancel",
                             false,
                             cx.listener(|this, _, _, cx| {
-                                this.rename_tab_id = None;
+                                this.palette.rename_tab_id = None;
                                 cx.notify();
                             }),
                         ))
@@ -497,11 +497,11 @@ impl MediaShackApp {
                             "Save Name",
                             true,
                             cx.listener(move |this, _, _, cx| {
-                                let name = this.rename_tab_input.read(cx).value().to_string();
+                                let name = this.palette.rename_tab_input.read(cx).value().to_string();
                                 if let Err(err) = this.backend.rename_queue_tab(&qid, &name) {
                                     this.set_error(err);
                                 } else {
-                                    this.rename_tab_id = None;
+                                    this.palette.rename_tab_id = None;
                                     this.reload_meta_only(cx);
                                 }
                                 cx.notify();
@@ -512,7 +512,7 @@ impl MediaShackApp {
     }
 
     fn render_save_name_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let kind = self.save_name_kind.unwrap_or(SaveNameKind::Preset);
+        let kind = self.palette.save_name_kind.unwrap_or(SaveNameKind::Preset);
         let title = if kind == SaveNameKind::Preset {
             "Save Encoding Preset"
         } else {
@@ -521,7 +521,7 @@ impl MediaShackApp {
         modal_backdrop(
             "save-name-backdrop",
             cx.listener(|this, _, _, cx| {
-                this.save_name_kind = None;
+                this.palette.save_name_kind = None;
                 cx.notify();
             }),
             div()
@@ -543,7 +543,7 @@ impl MediaShackApp {
                         .text_color(Palette::text())
                         .child(title),
                 )
-                .child(Input::new(&self.save_name_input).with_size(ComponentSize::Small))
+                .child(Input::new(&self.palette.save_name_input).with_size(ComponentSize::Small))
                 .child(
                     div()
                         .flex()
@@ -555,7 +555,7 @@ impl MediaShackApp {
                             "Cancel",
                             false,
                             cx.listener(|this, _, _, cx| {
-                                this.save_name_kind = None;
+                                this.palette.save_name_kind = None;
                                 cx.notify();
                             }),
                         ))
@@ -564,7 +564,7 @@ impl MediaShackApp {
                             "Save",
                             true,
                             cx.listener(move |this, _, _, cx| {
-                                let name = this.save_name_input.read(cx).value().to_string();
+                                let name = this.palette.save_name_input.read(cx).value().to_string();
                                 let Some(tab) = this.active_tab().cloned() else {
                                     return;
                                 };
@@ -579,7 +579,7 @@ impl MediaShackApp {
                                 };
                                 match res {
                                     Ok(msg) => {
-                                        this.save_name_kind = None;
+                                        this.palette.save_name_kind = None;
                                         this.set_status(msg);
                                         this.reload_meta_only(cx);
                                     }
@@ -595,7 +595,7 @@ impl MediaShackApp {
     }
 
     fn render_cleanup_consent_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(pending) = self.pending_cleanup_consent.clone() else {
+        let Some(pending) = self.transcode.pending_cleanup_consent.clone() else {
             return div().into_any_element();
         };
         let count = pending.response.consent_jobs.len();
@@ -604,7 +604,7 @@ impl MediaShackApp {
         modal_backdrop(
             "consent-backdrop",
             cx.listener(|this, _, _, cx| {
-                this.pending_cleanup_consent = None;
+                this.transcode.pending_cleanup_consent = None;
                 cx.notify();
             }),
             div()
@@ -652,7 +652,7 @@ impl MediaShackApp {
                             "Cancel",
                             false,
                             cx.listener(|this, _, _, cx| {
-                                this.pending_cleanup_consent = None;
+                                this.transcode.pending_cleanup_consent = None;
                                 cx.notify();
                             }),
                         ))
@@ -662,7 +662,7 @@ impl MediaShackApp {
                             true,
                             cx.listener(move |this, _, _, cx| {
                                 let p = pending.clone();
-                                this.pending_cleanup_consent = None;
+                                this.transcode.pending_cleanup_consent = None;
                                 match p.queue_id {
                                     Some(qid) if p.job_ids.is_empty() => {
                                         this.run_start_queue_with_consent(&qid, Some(true), cx)
@@ -688,7 +688,7 @@ impl MediaShackApp {
         match self.backend.replace_original_with_completed_output(job_id) {
             Ok(_) => {
                 if close_detail {
-                    self.detail_job_id = None;
+                    self.transcode.detail_job_id = None;
                     self.set_status(format!(
                         "Replaced original \"{src_name}\" with encoded output."
                     ));
@@ -718,10 +718,10 @@ impl MediaShackApp {
     ) {
         let is_larger = output_bytes > 0 && input_bytes > 0 && output_bytes > input_bytes;
         if is_larger
-            && self.ui_settings.confirm_replace_larger
-            && !self.skip_confirm_replace_larger_session
+            && self.settings.ui_settings.confirm_replace_larger
+            && !self.transcode.skip_confirm_replace_larger_session
         {
-            self.replace_larger_modal = Some(ReplaceLargerModalState {
+            self.transcode.replace_larger_modal = Some(ReplaceLargerModalState {
                 job_id,
                 src_name,
                 dest_name,
@@ -738,7 +738,7 @@ impl MediaShackApp {
     }
 
     fn render_replace_larger_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(state) = self.replace_larger_modal.clone() else {
+        let Some(state) = self.transcode.replace_larger_modal.clone() else {
             return div().into_any_element();
         };
         let inp_str = super::app_shell::format_bytes_pub(state.input_bytes);
@@ -756,7 +756,7 @@ impl MediaShackApp {
         modal_backdrop(
             "replace-larger-backdrop",
             cx.listener(|this, _, _, cx| {
-                this.replace_larger_modal = None;
+                this.transcode.replace_larger_modal = None;
                 cx.notify();
             }),
             div()
@@ -842,7 +842,7 @@ impl MediaShackApp {
                                 .gap(px(8.0))
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(m) = this.replace_larger_modal.as_mut() {
+                                    if let Some(m) = this.transcode.replace_larger_modal.as_mut() {
                                         m.dont_ask_again = !m.dont_ask_again;
                                     }
                                     cx.notify();
@@ -921,7 +921,7 @@ impl MediaShackApp {
                                                         Palette::muted()
                                                     })
                                                     .on_click(cx.listener(|this, _, _, cx| {
-                                                        if let Some(m) = this.replace_larger_modal.as_mut() {
+                                                        if let Some(m) = this.transcode.replace_larger_modal.as_mut() {
                                                             m.scope_forever = false;
                                                         }
                                                         cx.notify();
@@ -952,7 +952,7 @@ impl MediaShackApp {
                                                         Palette::muted()
                                                     })
                                                     .on_click(cx.listener(|this, _, _, cx| {
-                                                        if let Some(m) = this.replace_larger_modal.as_mut() {
+                                                        if let Some(m) = this.transcode.replace_larger_modal.as_mut() {
                                                             m.scope_forever = true;
                                                         }
                                                         cx.notify();
@@ -980,7 +980,7 @@ impl MediaShackApp {
                             "Cancel",
                             false,
                             cx.listener(|this, _, _, cx| {
-                                this.replace_larger_modal = None;
+                                this.transcode.replace_larger_modal = None;
                                 cx.notify();
                             }),
                         ))
@@ -997,16 +997,16 @@ impl MediaShackApp {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(gpui::rgb(0x141414))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    let Some(m) = this.replace_larger_modal.take() else {
+                                    let Some(m) = this.transcode.replace_larger_modal.take() else {
                                         return;
                                     };
                                     if m.dont_ask_again {
                                         if m.scope_forever {
-                                            this.ui_settings.confirm_replace_larger = false;
-                                            this.skip_confirm_replace_larger_session = false;
+                                            this.settings.ui_settings.confirm_replace_larger = false;
+                                            this.transcode.skip_confirm_replace_larger_session = false;
                                             this.persist_settings();
                                         } else {
-                                            this.skip_confirm_replace_larger_session = true;
+                                            this.transcode.skip_confirm_replace_larger_session = true;
                                         }
                                     }
                                     this.execute_replace_original_for_job(
@@ -1106,14 +1106,14 @@ impl MediaShackApp {
     }
 
     fn render_job_edit_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(job_id) = self.job_edit_id.clone() else {
+        let Some(job_id) = self.transcode.job_edit_id.clone() else {
             return div().into_any_element();
         };
-        let r = self.job_edit_recipe.clone();
+        let r = self.transcode.job_edit_recipe.clone();
         modal_backdrop(
             "job-edit-backdrop",
             cx.listener(|this, _, _, cx| {
-                this.job_edit_id = None;
+                this.transcode.job_edit_id = None;
                 cx.notify();
             }),
             div()
@@ -1168,10 +1168,10 @@ impl MediaShackApp {
                                             Palette::text()
                                         })
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.job_edit_recipe.codec = codec;
+                                            this.transcode.job_edit_recipe.codec = codec;
                                             let (mn, mx) = codec.crf_range();
-                                            this.job_edit_recipe.crf =
-                                                this.job_edit_recipe.crf.clamp(mn, mx);
+                                            this.transcode.job_edit_recipe.crf =
+                                                this.transcode.job_edit_recipe.crf.clamp(mn, mx);
                                             cx.notify();
                                         }))
                                         .child(lbl)
@@ -1206,7 +1206,7 @@ impl MediaShackApp {
                                             Palette::text()
                                         })
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.job_edit_recipe.container = cont;
+                                            this.transcode.job_edit_recipe.container = cont;
                                             cx.notify();
                                         }))
                                         .child(lbl)
@@ -1234,9 +1234,9 @@ impl MediaShackApp {
                                     "−",
                                     false,
                                     cx.listener(|this, _, _, cx| {
-                                        let (mn, _) = this.job_edit_recipe.codec.crf_range();
-                                        this.job_edit_recipe.crf =
-                                            this.job_edit_recipe.crf.saturating_sub(1).max(mn);
+                                        let (mn, _) = this.transcode.job_edit_recipe.codec.crf_range();
+                                        this.transcode.job_edit_recipe.crf =
+                                            this.transcode.job_edit_recipe.crf.saturating_sub(1).max(mn);
                                         cx.notify();
                                     }),
                                 ))
@@ -1245,9 +1245,9 @@ impl MediaShackApp {
                                     "+",
                                     false,
                                     cx.listener(|this, _, _, cx| {
-                                        let (_, mx) = this.job_edit_recipe.codec.crf_range();
-                                        this.job_edit_recipe.crf =
-                                            (this.job_edit_recipe.crf + 1).min(mx);
+                                        let (_, mx) = this.transcode.job_edit_recipe.codec.crf_range();
+                                        this.transcode.job_edit_recipe.crf =
+                                            (this.transcode.job_edit_recipe.crf + 1).min(mx);
                                         cx.notify();
                                     }),
                                 ))
@@ -1260,8 +1260,8 @@ impl MediaShackApp {
                                     },
                                     false,
                                     cx.listener(|this, _, _, cx| {
-                                        this.job_edit_recipe.family =
-                                            if this.job_edit_recipe.family == PresetFamily::Remux {
+                                        this.transcode.job_edit_recipe.family =
+                                            if this.transcode.job_edit_recipe.family == PresetFamily::Remux {
                                                 PresetFamily::Archive
                                             } else {
                                                 PresetFamily::Remux
@@ -1283,7 +1283,7 @@ impl MediaShackApp {
                                 .child("Custom Destination Path"),
                         )
                         .child(
-                            Input::new(&self.job_edit_dest_input).with_size(ComponentSize::Small),
+                            Input::new(&self.transcode.job_edit_dest_input).with_size(ComponentSize::Small),
                         ),
                 )
                 .child(
@@ -1297,7 +1297,7 @@ impl MediaShackApp {
                             "Cancel",
                             false,
                             cx.listener(|this, _, _, cx| {
-                                this.job_edit_id = None;
+                                this.transcode.job_edit_id = None;
                                 cx.notify();
                             }),
                         ))
@@ -1307,9 +1307,9 @@ impl MediaShackApp {
                             true,
                             cx.listener(move |this, _, _, cx| {
                                 let dest_txt =
-                                    this.job_edit_dest_input.read(cx).value().trim().to_string();
+                                    this.transcode.job_edit_dest_input.read(cx).value().trim().to_string();
                                 let patch = crate::queue_ops::PendingJobPatch {
-                                    recipe: Some(this.job_edit_recipe.clone()),
+                                    recipe: Some(this.transcode.job_edit_recipe.clone()),
                                     compat_overrides: None,
                                     destination_path: if dest_txt.is_empty() {
                                         None
@@ -1319,8 +1319,8 @@ impl MediaShackApp {
                                 };
                                 match this.backend.update_pending_job(&job_id, patch) {
                                     Ok(_) => {
-                                        this.job_edit_id = None;
-                                        this.detail_job_id = None;
+                                        this.transcode.job_edit_id = None;
+                                        this.transcode.detail_job_id = None;
                                         this.reload_meta_only(cx);
                                         let qid = this.active_queue_id();
                                         this.ensure_tab_rows_loaded(&qid, true, cx);
@@ -1337,13 +1337,13 @@ impl MediaShackApp {
     }
 
     fn render_batch_resolve_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let count = self.batch_resolve_job_ids.len();
-        let ids_pub = self.batch_resolve_job_ids.clone();
-        let ids_rep = self.batch_resolve_job_ids.clone();
-        let ids_rev = self.batch_resolve_job_ids.clone();
-        let ids_tr = self.batch_resolve_job_ids.clone();
-        let ids_tr_perm = self.batch_resolve_job_ids.clone();
-        let candidates = &self.batch_resolve_candidates;
+        let count = self.transcode.batch_resolve_job_ids.len();
+        let ids_pub = self.transcode.batch_resolve_job_ids.clone();
+        let ids_rep = self.transcode.batch_resolve_job_ids.clone();
+        let ids_rev = self.transcode.batch_resolve_job_ids.clone();
+        let ids_tr = self.transcode.batch_resolve_job_ids.clone();
+        let ids_tr_perm = self.transcode.batch_resolve_job_ids.clone();
+        let candidates = &self.transcode.batch_resolve_candidates;
         let eligible_count = candidates.iter().filter(|c| c.eligible).count();
         let reclaim_bytes: u64 = candidates
             .iter()
@@ -1355,9 +1355,9 @@ impl MediaShackApp {
         modal_backdrop(
             "batch-res-backdrop",
             cx.listener(|this, _, _, cx| {
-                this.batch_resolve_open = false;
-                this.batch_resolve_confirm_perm_delete = false;
-                this.batch_resolve_gen = this.batch_resolve_gen.wrapping_add(1);
+                this.transcode.batch_resolve_open = false;
+                this.transcode.batch_resolve_confirm_perm_delete = false;
+                this.transcode.batch_resolve_gen = this.transcode.batch_resolve_gen.wrapping_add(1);
                 cx.notify();
             }),
             div()
@@ -1380,7 +1380,7 @@ impl MediaShackApp {
                         .text_color(Palette::text())
                         .child(format!("Review & Resolve Outputs ({count} selected)")),
                 )
-                .when(self.batch_resolve_loading, |d| {
+                .when(self.transcode.batch_resolve_loading, |d| {
                     d.child(
                         div()
                             .p(px(10.0))
@@ -1393,7 +1393,7 @@ impl MediaShackApp {
                             .child("Loading cleanup eligibility & volume trash support…"),
                     )
                 })
-                .when_some(self.batch_resolve_error.as_ref(), |d, err| {
+                .when_some(self.transcode.batch_resolve_error.as_ref(), |d, err| {
                     d.child(
                         div()
                             .flex()
@@ -1423,7 +1423,7 @@ impl MediaShackApp {
                             )),
                     )
                 })
-                .when(!self.batch_resolve_loading && self.batch_resolve_error.is_none() && !candidates.is_empty(), |d| {
+                .when(!self.transcode.batch_resolve_loading && self.transcode.batch_resolve_error.is_none() && !candidates.is_empty(), |d| {
                     d.child(
                         div()
                             .flex()
@@ -1517,7 +1517,7 @@ impl MediaShackApp {
                             ),
                     )
                 })
-                .when(self.batch_resolve_confirm_perm_delete, |d| {
+                .when(self.transcode.batch_resolve_confirm_perm_delete, |d| {
                     d.child(
                         div()
                             .flex()
@@ -1553,8 +1553,8 @@ impl MediaShackApp {
                                             match this.backend.trash_selected_originals(&ids_tr_perm, true) {
                                                 Ok(res) => {
                                                     let ok = res.iter().filter(|(_, r)| r.is_ok()).count();
-                                                    this.batch_resolve_confirm_perm_delete = false;
-                                                    this.batch_resolve_open = false;
+                                                    this.transcode.batch_resolve_confirm_perm_delete = false;
+                                                    this.transcode.batch_resolve_open = false;
                                                     this.set_status(format!(
                                                         "Cleaned {ok} / {} original(s) (permanent delete approved).",
                                                         res.len()
@@ -1571,7 +1571,7 @@ impl MediaShackApp {
                                         "Keep All Originals",
                                         false,
                                         cx.listener(|this, _, _, cx| {
-                                            this.batch_resolve_confirm_perm_delete = false;
+                                            this.transcode.batch_resolve_confirm_perm_delete = false;
                                             this.set_status("Kept all originals untouched.");
                                             cx.notify();
                                         }),
@@ -1585,7 +1585,7 @@ impl MediaShackApp {
                         .flex_col()
                         .gap(px(4.0))
                         .child(div().text_xs().text_color(Palette::muted()).child("Optional Target Folder Override"))
-                        .child(Input::new(&self.batch_resolve_dest_input).with_size(ComponentSize::Small)),
+                        .child(Input::new(&self.transcode.batch_resolve_dest_input).with_size(ComponentSize::Small)),
                 )
                 .child(
                     div()
@@ -1597,13 +1597,13 @@ impl MediaShackApp {
                             "Publish Staged (No Replace)",
                             true,
                             cx.listener(move |this, _, _, cx| {
-                                let dir = this.batch_resolve_dest_input.read(cx).value().to_string();
+                                let dir = this.transcode.batch_resolve_dest_input.read(cx).value().to_string();
                                 let dir_opt = if dir.trim().is_empty() { None } else { Some(dir.as_str()) };
                                 match this.backend.batch_resolve_staged_publish(
                                     &ids_pub, "publish_no_replace", dir_opt, None, None, None, false,
                                 ) {
                                     Ok(res) => {
-                                        this.batch_resolve_open = false;
+                                        this.transcode.batch_resolve_open = false;
                                         this.set_status(format!("Published {} / {} job(s).", res.succeeded, res.total));
                                         this.reload_meta_only(cx);
                                     }
@@ -1622,7 +1622,7 @@ impl MediaShackApp {
                                     &ids_rep, "fault_tolerant_replace", None, None, None, None, false,
                                 ) {
                                     Ok(res) => {
-                                        this.batch_resolve_open = false;
+                                        this.transcode.batch_resolve_open = false;
                                         this.set_status(format!("Replaced {} / {} job(s).", res.succeeded, res.total));
                                         this.reload_meta_only(cx);
                                     }
@@ -1637,7 +1637,7 @@ impl MediaShackApp {
                             false,
                             cx.listener(move |this, _, _, cx| {
                                 if any_trash_unsupported {
-                                    this.batch_resolve_confirm_perm_delete = true;
+                                    this.transcode.batch_resolve_confirm_perm_delete = true;
                                     cx.notify();
                                     return;
                                 }
@@ -1645,7 +1645,7 @@ impl MediaShackApp {
                                 match this.backend.trash_selected_originals(&ids_tr, false) {
                                     Ok(res) => {
                                         let ok = res.iter().filter(|(_, r)| r.is_ok()).count();
-                                        this.batch_resolve_open = false;
+                                        this.transcode.batch_resolve_open = false;
                                         this.set_status(format!("Moved {ok} / {} original(s) to Trash.", res.len()));
                                         this.reload_meta_only(cx);
                                     }
@@ -1663,7 +1663,7 @@ impl MediaShackApp {
                                 match this.backend.revert_jobs_to_original(&ids_rev) {
                                     Ok(res) => {
                                         let ok = res.iter().filter(|(_, r)| r.is_ok()).count();
-                                        this.batch_resolve_open = false;
+                                        this.transcode.batch_resolve_open = false;
                                         this.set_status(format!("Reverted {ok} / {} item(s) to original.", res.len()));
                                         this.reload_meta_only(cx);
                                     }
@@ -1682,8 +1682,8 @@ impl MediaShackApp {
                             "Close",
                             false,
                             cx.listener(|this, _, _, cx| {
-                                this.batch_resolve_open = false;
-                                this.batch_resolve_confirm_perm_delete = false;
+                                this.transcode.batch_resolve_open = false;
+                                this.transcode.batch_resolve_confirm_perm_delete = false;
                                 cx.notify();
                             }),
                         )),

@@ -128,37 +128,37 @@ impl MediaShackApp {
     pub(super) fn sync_inline_delta_for_selected(&mut self, _cx: &mut Context<Self>) {
         let selected = self.selected_job_summary().cloned();
         let Some(job) = selected else {
-            let sid = self.inline_compare.live_session_id;
+            let sid = self.preview.inline_compare.live_session_id;
             if sid != 0 {
                 self.backend.stop_live_preview_if_session(sid);
             }
-            if !self.preview_compare_open {
+            if !self.preview.preview_compare_open {
                 self.backend.release_compare_decoders();
             }
-            self.inline_compare.gen = self.inline_compare.gen.wrapping_add(1);
-            self.inline_compare.job_id = None;
-            self.inline_compare.job_status = None;
-            self.inline_compare.can_compare = false;
-            self.inline_compare.frames = None;
-            self.inline_compare.live_session_id = 0;
+            self.preview.inline_compare.gen = self.preview.inline_compare.gen.wrapping_add(1);
+            self.preview.inline_compare.job_id = None;
+            self.preview.inline_compare.job_status = None;
+            self.preview.inline_compare.can_compare = false;
+            self.preview.inline_compare.frames = None;
+            self.preview.inline_compare.live_session_id = 0;
             return;
         };
 
-        if self.inline_compare.job_id.as_deref() == Some(job.id.as_str())
-            && self.inline_compare.job_status == Some(job.status)
+        if self.preview.inline_compare.job_id.as_deref() == Some(job.id.as_str())
+            && self.preview.inline_compare.job_status == Some(job.status)
         {
             return;
         }
 
-        let prev_sid = self.inline_compare.live_session_id;
+        let prev_sid = self.preview.inline_compare.live_session_id;
         if prev_sid != 0 {
             self.backend.stop_live_preview_if_session(prev_sid);
         }
-        if !self.preview_compare_open {
+        if !self.preview.preview_compare_open {
             self.backend.release_compare_decoders();
         }
 
-        let next_gen = self.inline_compare.gen.wrapping_add(1);
+        let next_gen = self.preview.inline_compare.gen.wrapping_add(1);
         let avail = self.backend.get_job_comparison_availability(&job.id).ok();
         let (is_encoding, original_available, can_compare, encoded_path, dur_secs, reason) =
             if let Some(a) = avail {
@@ -190,13 +190,13 @@ impl MediaShackApp {
         } else {
             0.0
         };
-        let keep_gain = self.inline_compare.delta_gain.clamp(4.0, 32.0);
-        let keep_viz = self.inline_compare.viz_mode;
+        let keep_gain = self.preview.inline_compare.delta_gain.clamp(4.0, 32.0);
+        let keep_viz = self.preview.inline_compare.viz_mode;
         // Never auto-open libmpv comparison instances or extract frames just by selecting a row;
         // wait until the user explicitly opens "Compare" or "Live Delta Window".
         let default_video_player = true;
 
-        self.inline_compare = InlinePreviewCompareState {
+        self.preview.inline_compare = InlinePreviewCompareState {
             job_id: Some(job.id.clone()),
             job_status: Some(job.status),
             source_path: Some(job.source_path.clone()),
@@ -219,22 +219,22 @@ impl MediaShackApp {
     }
 
     pub(super) fn fetch_inline_delta_frames(&mut self, cx: &mut Context<Self>) {
-        let Some(src) = self.inline_compare.source_path.clone() else {
+        let Some(src) = self.preview.inline_compare.source_path.clone() else {
             return;
         };
-        let Some(enc) = self.inline_compare.encoded_path.clone() else {
+        let Some(enc) = self.preview.inline_compare.encoded_path.clone() else {
             return;
         };
-        if !self.inline_compare.original_available {
+        if !self.preview.inline_compare.original_available {
             return;
         }
-        let ts = self.inline_compare.timestamp_secs;
-        let gain = self.inline_compare.delta_gain;
-        let viz_mode = self.inline_compare.viz_mode;
-        let gen = self.inline_compare.gen.wrapping_add(1);
-        self.inline_compare.gen = gen;
-        self.inline_compare.loading = true;
-        self.inline_compare.error = None;
+        let ts = self.preview.inline_compare.timestamp_secs;
+        let gain = self.preview.inline_compare.delta_gain;
+        let viz_mode = self.preview.inline_compare.viz_mode;
+        let gen = self.preview.inline_compare.gen.wrapping_add(1);
+        self.preview.inline_compare.gen = gen;
+        self.preview.inline_compare.loading = true;
+        self.preview.inline_compare.error = None;
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
@@ -246,17 +246,17 @@ impl MediaShackApp {
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                if app.inline_compare.gen != gen {
+                if app.preview.inline_compare.gen != gen {
                     return;
                 }
-                app.inline_compare.loading = false;
+                app.preview.inline_compare.loading = false;
                 match res {
                     Ok(frames) => {
-                        app.inline_compare.frames = Some(frames);
-                        app.inline_compare.error = None;
+                        app.preview.inline_compare.frames = Some(frames);
+                        app.preview.inline_compare.error = None;
                     }
                     Err(e) => {
-                        app.inline_compare.error = Some(e);
+                        app.preview.inline_compare.error = Some(e);
                     }
                 }
                 cx.notify();
@@ -266,17 +266,17 @@ impl MediaShackApp {
     }
 
     fn start_inline_live_delta_loop(&mut self, job_id: &str, cx: &mut Context<Self>) {
-        if self.preview_compare_open {
+        if self.preview.preview_compare_open {
             return;
         }
         if let Err(err) = self.backend.start_live_preview(job_id) {
-            self.inline_compare.error = Some(err);
+            self.preview.inline_compare.error = Some(err);
             return;
         }
         let session_id = self.backend.current_live_session_id();
-        self.inline_compare.live_session_id = session_id;
-        let gen = self.inline_compare.gen.wrapping_add(1);
-        self.inline_compare.gen = gen;
+        self.preview.inline_compare.live_session_id = session_id;
+        let gen = self.preview.inline_compare.gen.wrapping_add(1);
+        self.preview.inline_compare.gen = gen;
         let jid_owned = job_id.to_string();
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| loop {
@@ -286,16 +286,16 @@ impl MediaShackApp {
             let (should_stop, modal_open, delta_gain, viz_mode) = this
                 .update(cx, |app, _| {
                     (
-                        !app.inline_compare.is_encoding
-                            || app.inline_compare.show_video_player
+                        !app.preview.inline_compare.is_encoding
+                            || app.preview.inline_compare.show_video_player
                             || !app.sidebar_open
-                            || !app.ui_settings.show_inline_preview
+                            || !app.settings.ui_settings.show_inline_preview
                             || app.sidebar_tab != super::app_shell::SidebarTab::JobDetails
-                            || app.inline_compare.gen != gen
-                            || app.inline_compare.live_session_id != session_id,
-                        app.preview_compare_open,
-                        app.inline_compare.delta_gain,
-                        app.inline_compare.viz_mode,
+                            || app.preview.inline_compare.gen != gen
+                            || app.preview.inline_compare.live_session_id != session_id,
+                        app.preview.preview_compare_open,
+                        app.preview.inline_compare.delta_gain,
+                        app.preview.inline_compare.viz_mode,
                     )
                 })
                 .unwrap_or((true, false, 4.0, DeltaVizMode::Rgb));
@@ -315,27 +315,27 @@ impl MediaShackApp {
                 .await;
             let keep = this
                 .update(cx, |app, cx| {
-                    if !app.inline_compare.is_encoding
-                        || app.inline_compare.show_video_player
+                    if !app.preview.inline_compare.is_encoding
+                        || app.preview.inline_compare.show_video_player
                         || !app.sidebar_open
-                        || !app.ui_settings.show_inline_preview
+                        || !app.settings.ui_settings.show_inline_preview
                         || app.sidebar_tab != super::app_shell::SidebarTab::JobDetails
-                        || app.inline_compare.gen != gen
-                        || app.inline_compare.live_session_id != session_id
+                        || app.preview.inline_compare.gen != gen
+                        || app.preview.inline_compare.live_session_id != session_id
                     {
                         return false;
                     }
-                    if app.preview_compare_open {
+                    if app.preview.preview_compare_open {
                         return true;
                     }
                     let inactive = bundle.info.as_ref().map(|i| !i.active).unwrap_or(false);
                     if inactive {
                         if let Ok(avail) = app.backend.get_job_comparison_availability(&jid_owned) {
                             if !avail.is_encoding && avail.can_compare {
-                                app.inline_compare.is_encoding = false;
-                                app.inline_compare.encoded_path = avail.encoded_path;
-                                app.inline_compare.original_available = avail.original_available;
-                                app.inline_compare.can_compare = avail.can_compare;
+                                app.preview.inline_compare.is_encoding = false;
+                                app.preview.inline_compare.encoded_path = avail.encoded_path;
+                                app.preview.inline_compare.original_available = avail.original_available;
+                                app.preview.inline_compare.can_compare = avail.can_compare;
                                 app.fetch_inline_delta_frames(cx);
                                 cx.notify();
                                 return false;
@@ -343,9 +343,9 @@ impl MediaShackApp {
                         }
                     }
                     if let Some(ts) = bundle.matched_ts_secs {
-                        app.inline_compare.timestamp_secs = ts;
+                        app.preview.inline_compare.timestamp_secs = ts;
                     }
-                    app.inline_compare.frames = Some(bundle);
+                    app.preview.inline_compare.frames = Some(bundle);
                     cx.notify();
                     true
                 })
@@ -445,12 +445,12 @@ impl MediaShackApp {
                                 Palette::muted()
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.inline_compare.show_video_player = false;
-                                if this.inline_compare.can_compare
-                                    && this.inline_compare.frames.is_none()
+                                this.preview.inline_compare.show_video_player = false;
+                                if this.preview.inline_compare.can_compare
+                                    && this.preview.inline_compare.frames.is_none()
                                 {
-                                    if this.inline_compare.is_encoding {
-                                        if let Some(jid) = this.inline_compare.job_id.clone() {
+                                    if this.preview.inline_compare.is_encoding {
+                                        if let Some(jid) = this.preview.inline_compare.job_id.clone() {
                                             this.start_inline_live_delta_loop(&jid, cx);
                                         }
                                     } else {
@@ -487,13 +487,13 @@ impl MediaShackApp {
                                 Palette::muted()
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.inline_compare.show_video_player = true;
-                                let sid = this.inline_compare.live_session_id;
+                                this.preview.inline_compare.show_video_player = true;
+                                let sid = this.preview.inline_compare.live_session_id;
                                 if sid != 0 {
-                                    this.inline_compare.live_session_id = 0;
+                                    this.preview.inline_compare.live_session_id = 0;
                                     this.backend.stop_live_preview_if_session(sid);
                                 }
-                                if !this.preview_compare_open {
+                                if !this.preview.preview_compare_open {
                                     this.backend.release_compare_decoders();
                                 }
                                 cx.notify();
@@ -509,7 +509,7 @@ impl MediaShackApp {
         job: &JobRowSummary,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let ic = &self.inline_compare;
+        let ic = &self.preview.inline_compare;
         let frames = ic.frames.as_ref();
         let jid = job.id.clone();
 
@@ -594,13 +594,13 @@ impl MediaShackApp {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(Palette::muted())
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.inline_compare.show_video_player = true;
-                                let sid = this.inline_compare.live_session_id;
+                                this.preview.inline_compare.show_video_player = true;
+                                let sid = this.preview.inline_compare.live_session_id;
                                 if sid != 0 {
-                                    this.inline_compare.live_session_id = 0;
+                                    this.preview.inline_compare.live_session_id = 0;
                                     this.backend.stop_live_preview_if_session(sid);
                                 }
-                                if !this.preview_compare_open {
+                                if !this.preview.preview_compare_open {
                                     this.backend.release_compare_decoders();
                                 }
                                 cx.notify();
@@ -681,13 +681,13 @@ impl MediaShackApp {
                                             Palette::muted()
                                         })
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            let next = match this.inline_compare.viz_mode {
+                                            let next = match this.preview.inline_compare.viz_mode {
                                                 DeltaVizMode::Rgb => DeltaVizMode::Heatmap,
                                                 DeltaVizMode::Heatmap => DeltaVizMode::Rgb,
                                             };
-                                            this.inline_compare.viz_mode = next;
-                                            let gain = this.inline_compare.delta_gain;
-                                            if let Some(ref mut f) = this.inline_compare.frames {
+                                            this.preview.inline_compare.viz_mode = next;
+                                            let gain = this.preview.inline_compare.delta_gain;
+                                            if let Some(ref mut f) = this.preview.inline_compare.frames {
                                                 f.recompute_delta(gain, next);
                                             }
                                             cx.notify();
@@ -726,13 +726,13 @@ impl MediaShackApp {
                                                     Palette::muted()
                                                 })
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.inline_compare.delta_gain = g;
-                                                    let viz = this.inline_compare.viz_mode;
+                                                    this.preview.inline_compare.delta_gain = g;
+                                                    let viz = this.preview.inline_compare.viz_mode;
                                                     if let Some(ref mut f) =
-                                                        this.inline_compare.frames
+                                                        this.preview.inline_compare.frames
                                                     {
                                                         f.recompute_delta(g, viz);
-                                                    } else if !this.inline_compare.is_encoding {
+                                                    } else if !this.preview.inline_compare.is_encoding {
                                                         this.fetch_inline_delta_frames(cx);
                                                     }
                                                     cx.notify();
@@ -761,8 +761,8 @@ impl MediaShackApp {
                                     .text_size(px(10.0))
                                     .text_color(Palette::text())
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.inline_compare.timestamp_secs =
-                                            (this.inline_compare.timestamp_secs - 2.0).max(0.0);
+                                        this.preview.inline_compare.timestamp_secs =
+                                            (this.preview.inline_compare.timestamp_secs - 2.0).max(0.0);
                                         this.fetch_inline_delta_frames(cx);
                                         cx.notify();
                                     }))
@@ -796,7 +796,7 @@ impl MediaShackApp {
                                                 Palette::surface_elevated()
                                             })
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.inline_compare.timestamp_secs = target_ts;
+                                                this.preview.inline_compare.timestamp_secs = target_ts;
                                                 this.fetch_inline_delta_frames(cx);
                                                 cx.notify();
                                             }))
@@ -815,9 +815,9 @@ impl MediaShackApp {
                                     .text_size(px(10.0))
                                     .text_color(Palette::text())
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.inline_compare.timestamp_secs =
-                                            (this.inline_compare.timestamp_secs + 2.0)
-                                                .min(this.inline_compare.max_duration_secs);
+                                        this.preview.inline_compare.timestamp_secs =
+                                            (this.preview.inline_compare.timestamp_secs + 2.0)
+                                                .min(this.preview.inline_compare.max_duration_secs);
                                         this.fetch_inline_delta_frames(cx);
                                         cx.notify();
                                     }))
@@ -846,9 +846,9 @@ impl MediaShackApp {
                                     "Retry",
                                     false,
                                     cx.listener(move |this, _, _, cx| {
-                                        this.inline_compare.show_video_player = false;
-                                        if this.inline_compare.is_encoding {
-                                            this.inline_compare.error = None;
+                                        this.preview.inline_compare.show_video_player = false;
+                                        if this.preview.inline_compare.is_encoding {
+                                            this.preview.inline_compare.error = None;
                                             this.start_inline_live_delta_loop(&jid_retry, cx);
                                         } else {
                                             this.fetch_inline_delta_frames(cx);
@@ -1001,8 +1001,8 @@ impl MediaShackApp {
         } else {
             0.0
         };
-        let keep_viz = self.compare_state.viz_mode;
-        let keep_gain = self.compare_state.delta_gain.clamp(4.0, 32.0);
+        let keep_viz = self.preview.compare_state.viz_mode;
+        let keep_gain = self.preview.compare_state.delta_gain.clamp(4.0, 32.0);
         let mut cs = PreviewCompareState {
             job_id: Some(job.id.clone()),
             source_path: Some(job.source_path.clone()),
@@ -1011,7 +1011,7 @@ impl MediaShackApp {
             live_mode: is_encoding,
             live_paused_for_seek: false,
             playing: false,
-            play_gen: self.compare_state.play_gen.wrapping_add(1),
+            play_gen: self.preview.compare_state.play_gen.wrapping_add(1),
             expanded_pane: CompareExpandedPane::Split,
             wipe_ratio: 0.5,
             show_delta: true,
@@ -1024,7 +1024,7 @@ impl MediaShackApp {
             frames: None,
             loading: false,
             error: None,
-            poll_gen: self.compare_state.poll_gen.wrapping_add(1),
+            poll_gen: self.preview.compare_state.poll_gen.wrapping_add(1),
             live_session_id: 0,
             seek_gen: 0,
         };
@@ -1035,16 +1035,16 @@ impl MediaShackApp {
                 }
             }
         }
-        self.compare_state = cs;
-        self.preview_compare_open = true;
+        self.preview.compare_state = cs;
+        self.preview.preview_compare_open = true;
 
-        if self.compare_state.live_mode {
+        if self.preview.compare_state.live_mode {
             self.start_live_compare_loop(&job.id, cx);
-        } else if self.compare_state.encoded_path.is_some() {
-            if self.compare_state.original_available {
+        } else if self.preview.compare_state.encoded_path.is_some() {
+            if self.preview.compare_state.original_available {
                 self.fetch_sample_comparison_frames(cx);
             } else {
-                self.compare_state.error = avail_reason.or_else(|| {
+                self.preview.compare_state.error = avail_reason.or_else(|| {
                     Some(
                         "Original video is no longer available on disk (it may have been moved to Trash or replaced)."
                             .to_string(),
@@ -1058,24 +1058,24 @@ impl MediaShackApp {
     }
 
     fn stop_compare_playback(&mut self) {
-        if self.compare_state.playing {
-            self.compare_state.playing = false;
-            self.compare_state.play_gen = self.compare_state.play_gen.wrapping_add(1);
+        if self.preview.compare_state.playing {
+            self.preview.compare_state.playing = false;
+            self.preview.compare_state.play_gen = self.preview.compare_state.play_gen.wrapping_add(1);
             self.backend.set_compare_pair_playing(false);
         }
     }
 
     fn start_compare_playback(&mut self, cx: &mut Context<Self>) {
-        if self.compare_state.live_mode
-            || self.compare_state.encoded_path.is_none()
-            || !self.compare_state.original_available
+        if self.preview.compare_state.live_mode
+            || self.preview.compare_state.encoded_path.is_none()
+            || !self.preview.compare_state.original_available
         {
             return;
         }
-        let play_gen = self.compare_state.play_gen.wrapping_add(1);
-        self.compare_state.play_gen = play_gen;
-        self.compare_state.playing = true;
-        self.compare_state.error = None;
+        let play_gen = self.preview.compare_state.play_gen.wrapping_add(1);
+        self.preview.compare_state.play_gen = play_gen;
+        self.preview.compare_state.playing = true;
+        self.preview.compare_state.error = None;
         self.backend.set_compare_pair_playing(true);
 
         let backend = self.backend.clone();
@@ -1086,14 +1086,14 @@ impl MediaShackApp {
             let (keep_going, full_res, show_delta, delta_gain, viz_mode) = this
                 .update(cx, |app, _| {
                     (
-                        app.preview_compare_open
-                            && app.compare_state.playing
-                            && !app.compare_state.live_mode
-                            && app.compare_state.play_gen == play_gen,
-                        app.compare_state.full_res,
-                        app.compare_state.show_delta,
-                        app.compare_state.delta_gain,
-                        app.compare_state.viz_mode,
+                        app.preview.preview_compare_open
+                            && app.preview.compare_state.playing
+                            && !app.preview.compare_state.live_mode
+                            && app.preview.compare_state.play_gen == play_gen,
+                        app.preview.compare_state.full_res,
+                        app.preview.compare_state.show_delta,
+                        app.preview.compare_state.delta_gain,
+                        app.preview.compare_state.viz_mode,
                     )
                 })
                 .unwrap_or((false, false, true, 4.0, DeltaVizMode::Rgb));
@@ -1112,21 +1112,21 @@ impl MediaShackApp {
                 .await;
             let continue_loop = this
                 .update(cx, |app, cx| {
-                    if !app.preview_compare_open
-                        || !app.compare_state.playing
-                        || app.compare_state.play_gen != play_gen
+                    if !app.preview.preview_compare_open
+                        || !app.preview.compare_state.playing
+                        || app.preview.compare_state.play_gen != play_gen
                     {
                         return false;
                     }
                     match poll_res {
                         Ok(Some((frames, ts, dur, eof))) => {
-                            app.compare_state.frames = Some(frames);
-                            app.compare_state.timestamp_secs = ts;
+                            app.preview.compare_state.frames = Some(frames);
+                            app.preview.compare_state.timestamp_secs = ts;
                             if dur > 0.0 {
-                                app.compare_state.max_duration_secs = dur;
+                                app.preview.compare_state.max_duration_secs = dur;
                             }
                             if eof {
-                                app.compare_state.playing = false;
+                                app.preview.compare_state.playing = false;
                                 app.backend.set_compare_pair_playing(false);
                                 cx.notify();
                                 return false;
@@ -1136,8 +1136,8 @@ impl MediaShackApp {
                         }
                         Ok(None) => true,
                         Err(e) => {
-                            app.compare_state.playing = false;
-                            app.compare_state.error = Some(e);
+                            app.preview.compare_state.playing = false;
+                            app.preview.compare_state.error = Some(e);
                             app.backend.set_compare_pair_playing(false);
                             cx.notify();
                             false
@@ -1155,22 +1155,22 @@ impl MediaShackApp {
     fn request_or_refresh_sample(&mut self, job: &JobRecord, cx: &mut Context<Self>) {
         match self
             .backend
-            .request_sample_preview(&job.id, Some(self.compare_state.timestamp_secs))
+            .request_sample_preview(&job.id, Some(self.preview.compare_state.timestamp_secs))
         {
             Ok(st) => {
-                self.compare_state.sample_state = Some(st);
+                self.preview.compare_state.sample_state = Some(st);
                 self.start_sample_poll_timer(&job.id, cx);
             }
             Err(err) => {
-                self.compare_state.error = Some(err);
+                self.preview.compare_state.error = Some(err);
             }
         }
     }
 
     pub(super) fn start_sample_poll_timer(&mut self, job_id: &str, cx: &mut Context<Self>) {
         let jid = job_id.to_string();
-        let gen = self.compare_state.poll_gen.wrapping_add(1);
-        self.compare_state.poll_gen = gen;
+        let gen = self.preview.compare_state.poll_gen.wrapping_add(1);
+        self.preview.compare_state.poll_gen = gen;
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
             for _ in 0..240 {
@@ -1180,28 +1180,28 @@ impl MediaShackApp {
                 let st_opt = backend.get_sample_preview_state();
                 let mut done = false;
                 let res = this.update(cx, |app, cx| {
-                    if !app.preview_compare_open || app.compare_state.poll_gen != gen {
+                    if !app.preview.preview_compare_open || app.preview.compare_state.poll_gen != gen {
                         done = true;
                         return;
                     }
                     if let Some(st) = st_opt {
                         if st.job_id == jid {
-                            app.compare_state.sample_state = Some(st.clone());
+                            app.preview.compare_state.sample_state = Some(st.clone());
                             if st.status == "ready" {
                                 if let Some(enc_p) = st.encoded_sample_path.clone() {
-                                    app.compare_state.encoded_path = Some(enc_p);
-                                    app.compare_state.source_path = st
+                                    app.preview.compare_state.encoded_path = Some(enc_p);
+                                    app.preview.compare_state.source_path = st
                                         .original_sample_path
                                         .clone()
-                                        .or(app.compare_state.source_path.clone());
-                                    app.compare_state.original_available = true;
-                                    app.compare_state.timestamp_secs = 0.0;
-                                    app.compare_state.max_duration_secs = st.duration_secs.max(1.0);
+                                        .or(app.preview.compare_state.source_path.clone());
+                                    app.preview.compare_state.original_available = true;
+                                    app.preview.compare_state.timestamp_secs = 0.0;
+                                    app.preview.compare_state.max_duration_secs = st.duration_secs.max(1.0);
                                     app.fetch_sample_comparison_frames(cx);
                                 }
                                 done = true;
                             } else if st.status == "failed" {
-                                app.compare_state.error = st.error.clone();
+                                app.preview.compare_state.error = st.error.clone();
                                 done = true;
                             }
                             cx.notify();
@@ -1218,11 +1218,11 @@ impl MediaShackApp {
 
     pub(super) fn close_preview_compare_modal(&mut self, cx: &mut Context<Self>) {
         self.stop_compare_playback();
-        self.preview_compare_open = false;
-        self.compare_state.poll_gen = self.compare_state.poll_gen.wrapping_add(1);
-        self.compare_state.seek_gen = self.compare_state.seek_gen.wrapping_add(1);
-        let sid = self.compare_state.live_session_id;
-        self.compare_state.live_session_id = 0;
+        self.preview.preview_compare_open = false;
+        self.preview.compare_state.poll_gen = self.preview.compare_state.poll_gen.wrapping_add(1);
+        self.preview.compare_state.seek_gen = self.preview.compare_state.seek_gen.wrapping_add(1);
+        let sid = self.preview.compare_state.live_session_id;
+        self.preview.compare_state.live_session_id = 0;
         if sid != 0 {
             self.backend.stop_live_preview_if_session(sid);
         } else {
@@ -1236,13 +1236,13 @@ impl MediaShackApp {
 
     fn start_live_compare_loop(&mut self, job_id: &str, cx: &mut Context<Self>) {
         if let Err(err) = self.backend.start_live_preview(job_id) {
-            self.compare_state.error = Some(err);
+            self.preview.compare_state.error = Some(err);
             return;
         }
         let session_id = self.backend.current_live_session_id();
-        self.compare_state.live_session_id = session_id;
-        let gen = self.compare_state.poll_gen.wrapping_add(1);
-        self.compare_state.poll_gen = gen;
+        self.preview.compare_state.live_session_id = session_id;
+        let gen = self.preview.compare_state.poll_gen.wrapping_add(1);
+        self.preview.compare_state.poll_gen = gen;
         let jid_owned = job_id.to_string();
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| loop {
@@ -1252,14 +1252,14 @@ impl MediaShackApp {
             let (should_stop, paused_seek, include_delta, delta_gain, viz_mode) = this
                 .update(cx, |app, _| {
                     (
-                        !app.preview_compare_open
-                            || !app.compare_state.live_mode
-                            || app.compare_state.poll_gen != gen
-                            || app.compare_state.live_session_id != session_id,
-                        app.compare_state.live_paused_for_seek,
-                        app.compare_state.show_delta,
-                        app.compare_state.delta_gain,
-                        app.compare_state.viz_mode,
+                        !app.preview.preview_compare_open
+                            || !app.preview.compare_state.live_mode
+                            || app.preview.compare_state.poll_gen != gen
+                            || app.preview.compare_state.live_session_id != session_id,
+                        app.preview.compare_state.live_paused_for_seek,
+                        app.preview.compare_state.show_delta,
+                        app.preview.compare_state.delta_gain,
+                        app.preview.compare_state.viz_mode,
                     )
                 })
                 .unwrap_or((true, false, false, 4.0, DeltaVizMode::Rgb));
@@ -1279,10 +1279,10 @@ impl MediaShackApp {
                 .await;
             let keep = this
                 .update(cx, |app, cx| {
-                    if !app.preview_compare_open
-                        || !app.compare_state.live_mode
-                        || app.compare_state.poll_gen != gen
-                        || app.compare_state.live_session_id != session_id
+                    if !app.preview.preview_compare_open
+                        || !app.preview.compare_state.live_mode
+                        || app.preview.compare_state.poll_gen != gen
+                        || app.preview.compare_state.live_session_id != session_id
                     {
                         return false;
                     }
@@ -1290,21 +1290,21 @@ impl MediaShackApp {
                     if inactive {
                         if let Ok(avail) = app.backend.get_job_comparison_availability(&jid_owned) {
                             if !avail.is_encoding && avail.can_compare {
-                                app.compare_state.live_mode = false;
-                                app.compare_state.live_paused_for_seek = false;
-                                app.compare_state.encoded_path = avail.encoded_path;
-                                app.compare_state.original_available = avail.original_available;
+                                app.preview.compare_state.live_mode = false;
+                                app.preview.compare_state.live_paused_for_seek = false;
+                                app.preview.compare_state.encoded_path = avail.encoded_path;
+                                app.preview.compare_state.original_available = avail.original_available;
                                 app.fetch_sample_comparison_frames(cx);
                                 cx.notify();
                                 return false;
                             }
                         }
                     }
-                    if !app.compare_state.live_paused_for_seek {
+                    if !app.preview.compare_state.live_paused_for_seek {
                         if let Some(ts) = bundle.matched_ts_secs {
-                            app.compare_state.timestamp_secs = ts;
+                            app.preview.compare_state.timestamp_secs = ts;
                         }
-                        app.compare_state.frames = Some(bundle);
+                        app.preview.compare_state.frames = Some(bundle);
                         cx.notify();
                     }
                     true
@@ -1326,16 +1326,16 @@ impl MediaShackApp {
         target_ts: Option<f64>,
         cx: &mut Context<Self>,
     ) {
-        self.compare_state.live_paused_for_seek = target_ts.is_some();
-        self.compare_state.loading = true;
-        self.compare_state.error = None;
-        let poll_gen = self.compare_state.poll_gen;
-        let session_id = self.compare_state.live_session_id;
-        let seek_gen = self.compare_state.seek_gen.wrapping_add(1);
-        self.compare_state.seek_gen = seek_gen;
-        let include_delta = self.compare_state.show_delta;
-        let delta_gain = self.compare_state.delta_gain;
-        let viz_mode = self.compare_state.viz_mode;
+        self.preview.compare_state.live_paused_for_seek = target_ts.is_some();
+        self.preview.compare_state.loading = true;
+        self.preview.compare_state.error = None;
+        let poll_gen = self.preview.compare_state.poll_gen;
+        let session_id = self.preview.compare_state.live_session_id;
+        let seek_gen = self.preview.compare_state.seek_gen.wrapping_add(1);
+        self.preview.compare_state.seek_gen = seek_gen;
+        let include_delta = self.preview.compare_state.show_delta;
+        let delta_gain = self.preview.compare_state.delta_gain;
+        let viz_mode = self.preview.compare_state.viz_mode;
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
@@ -1353,22 +1353,22 @@ impl MediaShackApp {
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                if !app.preview_compare_open
-                    || !app.compare_state.live_mode
-                    || app.compare_state.poll_gen != poll_gen
-                    || app.compare_state.live_session_id != session_id
-                    || app.compare_state.seek_gen != seek_gen
+                if !app.preview.preview_compare_open
+                    || !app.preview.compare_state.live_mode
+                    || app.preview.compare_state.poll_gen != poll_gen
+                    || app.preview.compare_state.live_session_id != session_id
+                    || app.preview.compare_state.seek_gen != seek_gen
                 {
                     return;
                 }
-                app.compare_state.loading = false;
+                app.preview.compare_state.loading = false;
                 match res {
                     Ok(bundle) => {
-                        app.compare_state.frames = Some(bundle);
-                        app.compare_state.error = None;
+                        app.preview.compare_state.frames = Some(bundle);
+                        app.preview.compare_state.error = None;
                     }
                     Err(e) => {
-                        app.compare_state.error = Some(e);
+                        app.preview.compare_state.error = Some(e);
                     }
                 }
                 cx.notify();
@@ -1379,22 +1379,22 @@ impl MediaShackApp {
 
     pub(super) fn fetch_sample_comparison_frames(&mut self, cx: &mut Context<Self>) {
         self.stop_compare_playback();
-        let Some(src) = self.compare_state.source_path.clone() else {
+        let Some(src) = self.preview.compare_state.source_path.clone() else {
             return;
         };
-        let Some(enc) = self.compare_state.encoded_path.clone() else {
+        let Some(enc) = self.preview.compare_state.encoded_path.clone() else {
             return;
         };
-        let ts = self.compare_state.timestamp_secs;
-        let full_res = self.compare_state.full_res;
-        let delta = self.compare_state.show_delta;
-        let gain = self.compare_state.delta_gain;
-        let viz_mode = self.compare_state.viz_mode;
-        let poll_gen = self.compare_state.poll_gen;
-        let seek_gen = self.compare_state.seek_gen.wrapping_add(1);
-        self.compare_state.seek_gen = seek_gen;
-        self.compare_state.loading = true;
-        self.compare_state.error = None;
+        let ts = self.preview.compare_state.timestamp_secs;
+        let full_res = self.preview.compare_state.full_res;
+        let delta = self.preview.compare_state.show_delta;
+        let gain = self.preview.compare_state.delta_gain;
+        let viz_mode = self.preview.compare_state.viz_mode;
+        let poll_gen = self.preview.compare_state.poll_gen;
+        let seek_gen = self.preview.compare_state.seek_gen.wrapping_add(1);
+        self.preview.compare_state.seek_gen = seek_gen;
+        self.preview.compare_state.loading = true;
+        self.preview.compare_state.error = None;
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
@@ -1406,16 +1406,16 @@ impl MediaShackApp {
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                if !app.preview_compare_open
-                    || app.compare_state.poll_gen != poll_gen
-                    || app.compare_state.seek_gen != seek_gen
+                if !app.preview.preview_compare_open
+                    || app.preview.compare_state.poll_gen != poll_gen
+                    || app.preview.compare_state.seek_gen != seek_gen
                 {
                     return;
                 }
-                app.compare_state.loading = false;
+                app.preview.compare_state.loading = false;
                 match res {
-                    Ok(frames) => app.compare_state.frames = Some(frames),
-                    Err(e) => app.compare_state.error = Some(e),
+                    Ok(frames) => app.preview.compare_state.frames = Some(frames),
+                    Err(e) => app.preview.compare_state.error = Some(e),
                 }
                 cx.notify();
             });
@@ -1424,7 +1424,7 @@ impl MediaShackApp {
     }
 
     pub(super) fn render_preview_compare_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let cs = &self.compare_state;
+        let cs = &self.preview.compare_state;
         let sample_opt = cs.sample_state.as_ref();
         let frames = cs.frames.as_ref();
         let is_heatmap = cs.viz_mode == DeltaVizMode::Heatmap;
@@ -1532,14 +1532,14 @@ impl MediaShackApp {
                                     },
                                     cs.show_delta,
                                     cx.listener(|this, _, _, cx| {
-                                        this.compare_state.show_delta =
-                                            !this.compare_state.show_delta;
-                                        if this.compare_state.show_delta {
-                                            let gain = this.compare_state.delta_gain;
-                                            let viz = this.compare_state.viz_mode;
-                                            if let Some(ref mut f) = this.compare_state.frames {
+                                        this.preview.compare_state.show_delta =
+                                            !this.preview.compare_state.show_delta;
+                                        if this.preview.compare_state.show_delta {
+                                            let gain = this.preview.compare_state.delta_gain;
+                                            let viz = this.preview.compare_state.viz_mode;
+                                            if let Some(ref mut f) = this.preview.compare_state.frames {
                                                 f.recompute_delta(gain, viz);
-                                            } else if !this.compare_state.live_mode {
+                                            } else if !this.preview.compare_state.live_mode {
                                                 this.fetch_sample_comparison_frames(cx);
                                             }
                                         }
@@ -1552,13 +1552,13 @@ impl MediaShackApp {
                                         if is_heatmap { "Heatmap" } else { "RGB Diff" },
                                         is_heatmap,
                                         cx.listener(|this, _, _, cx| {
-                                            let next = match this.compare_state.viz_mode {
+                                            let next = match this.preview.compare_state.viz_mode {
                                                 DeltaVizMode::Rgb => DeltaVizMode::Heatmap,
                                                 DeltaVizMode::Heatmap => DeltaVizMode::Rgb,
                                             };
-                                            this.compare_state.viz_mode = next;
-                                            let gain = this.compare_state.delta_gain;
-                                            if let Some(ref mut f) = this.compare_state.frames {
+                                            this.preview.compare_state.viz_mode = next;
+                                            let gain = this.preview.compare_state.delta_gain;
+                                            if let Some(ref mut f) = this.preview.compare_state.frames {
                                                 f.recompute_delta(gain, next);
                                             }
                                             cx.notify();
@@ -1582,13 +1582,13 @@ impl MediaShackApp {
                                                 lbl,
                                                 active,
                                                 cx.listener(move |this, _, _, cx| {
-                                                    this.compare_state.delta_gain = g;
-                                                    let viz = this.compare_state.viz_mode;
+                                                    this.preview.compare_state.delta_gain = g;
+                                                    let viz = this.preview.compare_state.viz_mode;
                                                     if let Some(ref mut f) =
-                                                        this.compare_state.frames
+                                                        this.preview.compare_state.frames
                                                     {
                                                         f.recompute_delta(g, viz);
-                                                    } else if !this.compare_state.live_mode {
+                                                    } else if !this.preview.compare_state.live_mode {
                                                         this.fetch_sample_comparison_frames(cx);
                                                     }
                                                     cx.notify();
@@ -1614,8 +1614,8 @@ impl MediaShackApp {
                                     },
                                     cs.expanded_pane != CompareExpandedPane::Split,
                                     cx.listener(|this, _, _, cx| {
-                                        this.compare_state.expanded_pane =
-                                            match this.compare_state.expanded_pane {
+                                        this.preview.compare_state.expanded_pane =
+                                            match this.preview.compare_state.expanded_pane {
                                                 CompareExpandedPane::Split => {
                                                     CompareExpandedPane::Wipe
                                                 }
@@ -1626,7 +1626,7 @@ impl MediaShackApp {
                                                     CompareExpandedPane::Encoded
                                                 }
                                                 CompareExpandedPane::Encoded => {
-                                                    if this.compare_state.show_delta {
+                                                    if this.preview.compare_state.show_delta {
                                                         CompareExpandedPane::Delta
                                                     } else {
                                                         CompareExpandedPane::Split
@@ -1648,8 +1648,8 @@ impl MediaShackApp {
                                     },
                                     cs.full_res,
                                     cx.listener(|this, _, _, cx| {
-                                        this.compare_state.full_res = !this.compare_state.full_res;
-                                        if !this.compare_state.live_mode {
+                                        this.preview.compare_state.full_res = !this.preview.compare_state.full_res;
+                                        if !this.preview.compare_state.live_mode {
                                             this.fetch_sample_comparison_frames(cx);
                                         }
                                         cx.notify();
@@ -1707,8 +1707,8 @@ impl MediaShackApp {
                                 "Retry",
                                 false,
                                 cx.listener(|this, _, _, cx| {
-                                    if let Some(jid) = this.compare_state.job_id.clone() {
-                                        if this.compare_state.live_mode {
+                                    if let Some(jid) = this.preview.compare_state.job_id.clone() {
+                                        if this.preview.compare_state.live_mode {
                                             this.open_preview_compare_for_job(&jid, cx);
                                         } else {
                                             this.fetch_sample_comparison_frames(cx);
@@ -1819,7 +1819,7 @@ impl MediaShackApp {
                                                 Palette::surface_elevated()
                                             })
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.compare_state.wipe_ratio = ratio;
+                                                this.preview.compare_state.wipe_ratio = ratio;
                                                 cx.notify();
                                             }))
                                     })),
@@ -1857,9 +1857,9 @@ impl MediaShackApp {
                                     Palette::surface_elevated()
                                 })
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.compare_state.timestamp_secs = target_ts;
-                                    if this.compare_state.live_mode {
-                                        if let Some(jid) = this.compare_state.job_id.clone() {
+                                    this.preview.compare_state.timestamp_secs = target_ts;
+                                    if this.preview.compare_state.live_mode {
+                                        if let Some(jid) = this.preview.compare_state.job_id.clone() {
                                             this.request_live_seek_async(jid, Some(target_ts), cx);
                                         }
                                     } else {
@@ -1898,7 +1898,7 @@ impl MediaShackApp {
                                         if cs.playing { "Pause" } else { "Play" },
                                         cs.playing,
                                         cx.listener(|this, _, _, cx| {
-                                            if this.compare_state.playing {
+                                            if this.preview.compare_state.playing {
                                                 this.stop_compare_playback();
                                             } else {
                                                 this.start_compare_playback(cx);
@@ -1913,7 +1913,7 @@ impl MediaShackApp {
                                         "Resume Live",
                                         true,
                                         cx.listener(|this, _, _, cx| {
-                                            if let Some(jid) = this.compare_state.job_id.clone() {
+                                            if let Some(jid) = this.preview.compare_state.job_id.clone() {
                                                 this.request_live_seek_async(jid, None, cx);
                                             }
                                             cx.notify();
@@ -1926,10 +1926,10 @@ impl MediaShackApp {
                                     false,
                                     cx.listener(|this, _, _, cx| {
                                         let next =
-                                            (this.compare_state.timestamp_secs - 2.0).max(0.0);
-                                        this.compare_state.timestamp_secs = next;
-                                        if this.compare_state.live_mode {
-                                            if let Some(jid) = this.compare_state.job_id.clone() {
+                                            (this.preview.compare_state.timestamp_secs - 2.0).max(0.0);
+                                        this.preview.compare_state.timestamp_secs = next;
+                                        if this.preview.compare_state.live_mode {
+                                            if let Some(jid) = this.preview.compare_state.job_id.clone() {
                                                 this.request_live_seek_async(jid, Some(next), cx);
                                             }
                                         } else {
@@ -1943,11 +1943,11 @@ impl MediaShackApp {
                                     "+2s",
                                     false,
                                     cx.listener(|this, _, _, cx| {
-                                        let next = (this.compare_state.timestamp_secs + 2.0)
-                                            .min(this.compare_state.max_duration_secs);
-                                        this.compare_state.timestamp_secs = next;
-                                        if this.compare_state.live_mode {
-                                            if let Some(jid) = this.compare_state.job_id.clone() {
+                                        let next = (this.preview.compare_state.timestamp_secs + 2.0)
+                                            .min(this.preview.compare_state.max_duration_secs);
+                                        this.preview.compare_state.timestamp_secs = next;
+                                        if this.preview.compare_state.live_mode {
+                                            if let Some(jid) = this.preview.compare_state.job_id.clone() {
                                                 this.request_live_seek_async(jid, Some(next), cx);
                                             }
                                         } else {
@@ -1962,7 +1962,7 @@ impl MediaShackApp {
                                         "Generate 15s Sample Here",
                                         true,
                                         cx.listener(|this, _, _, cx| {
-                                            if let Some(jid) = this.compare_state.job_id.clone() {
+                                            if let Some(jid) = this.preview.compare_state.job_id.clone() {
                                                 if let Some(job) =
                                                     this.backend.get_job(&jid).ok().flatten()
                                                 {

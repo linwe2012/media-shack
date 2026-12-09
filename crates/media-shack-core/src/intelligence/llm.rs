@@ -1,6 +1,7 @@
 use super::{LlmConfig, LlmOrganizationProposal};
 use crate::db::Database;
 use crate::organize::{preview_batch_move_or_copy, preview_batch_rename, RenameOptions};
+use std::path::Path;
 
 // ============================================================================
 // 12. Optional Local Language Model Integration (Ollama / LM Studio / OpenAI-compat)

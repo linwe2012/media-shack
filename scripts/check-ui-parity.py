@@ -15,10 +15,10 @@ GPUI_SRC = ROOT / "crates" / "media-shack-gpui" / "src"
 
 # (capability_name, tauri_patterns, gpui_patterns)
 SHARED_CAPABILITIES = [
-    ("start_queue", ["start_queue"], ["start_queue_in_scheduler", "start_queue"]),
-    ("close_confirmation", ["check_close_status", "stop_and_quit"], ["check_close_status", "stop_all_queues_for_quit"]),
+    ("start_queue", ["start_queue"], ["start_queue"]),
+    ("close_confirmation", ["check_close_status", "stop_and_quit"], ["check_close_status", "stop_for_quit"]),
     ("cache_management", ["get_cache_overview", "save_cache_preferences", "clear_cache_category"], ["get_cache_overview", "save_cache_preferences", "clear_cache_category"]),
-    ("optional_tools_discovery", ["discover_optional_tools"], ["discover_optional_tools"]),
+    ("optional_tools_discovery", ["discover_optional_tools"], ["detect_optional_tools"]),
     ("product_aware_updater", ["UpdateTargetProduct::Tauri"], ["UpdateTargetProduct::Gpui"]),
     ("llm_config", ["llm_get_config", "llm_save_config"], ["llm_get_config", "llm_save_config"]),
     ("vision_engine", ["vision_set_engine_mode"], ["vision_set_engine_mode"]),
