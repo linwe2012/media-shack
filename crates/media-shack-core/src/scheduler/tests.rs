@@ -666,3 +666,146 @@ fn targeted_launch_reconcile_queries_filter_unrelated_jobs() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn source_fingerprint_matches_tolerates_remounted_st_dev() {
+    let original = SourceFingerprint {
+        volume_id: "dev:100".to_string(),
+        file_id: "dev:100:ino:424242".to_string(),
+        size_bytes: 1_048_576,
+        mtime_ns: 1_700_000_000_000,
+        head_hash: "abc123".to_string(),
+        link_count: 1,
+        full_blake3: Some("deadbeef".to_string()),
+        sampled_blake3: None,
+    };
+    let remounted = SourceFingerprint {
+        volume_id: "dev:205".to_string(),
+        file_id: "dev:205:ino:424242".to_string(),
+        ..original.clone()
+    };
+    assert!(
+        source_fingerprint_matches(&original, &remounted),
+        "remounted volume with same inode, size, mtime, and hashes should match"
+    );
+
+    let wrong_ino = SourceFingerprint {
+        volume_id: "dev:205".to_string(),
+        file_id: "dev:205:ino:999999".to_string(),
+        ..original.clone()
+    };
+    assert!(
+        !source_fingerprint_matches(&original, &wrong_ino),
+        "different inode must not match"
+    );
+
+    let wrong_size = SourceFingerprint {
+        size_bytes: 2_000_000,
+        ..remounted
+    };
+    assert!(
+        !source_fingerprint_matches(&original, &wrong_size),
+        "different size must not match"
+    );
+}
+
+#[test]
+fn validate_destination_volume_mount_checks_external_mounts() {
+    let dir = temp_sched_dir("vol_val");
+    let local_dest = dir.join("out.mp4");
+    let local_vs = crate::platform::disk_space_for_path(&dir).unwrap();
+    assert!(
+        crate::platform::validate_destination_volume_mount(&local_dest, &local_vs).is_ok(),
+        "local destination should pass mount validation"
+    );
+
+    let fake_ext = PathBuf::from("/Volumes/MediaShackNonExistentVolume9999/out.mp4");
+    assert!(
+        crate::platform::validate_destination_volume_mount(&fake_ext, &local_vs).is_err(),
+        "offline /Volumes mount must be rejected"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn recheck_volumes_and_resume_rebinds_remounted_dest_volume_and_clears_stale_error() {
+    let dir = temp_sched_dir("recheck_vol");
+    let db = Database::open(&dir).unwrap();
+    let sched = Scheduler::new(db.clone());
+    let q = db.list_queues().unwrap().remove(0);
+
+    let dest_path = dir.join("encoded.mp4");
+    let live_vid = crate::platform::disk_space_for_path(&dir)
+        .unwrap()
+        .volume_id;
+
+    let mut job = JobRecord {
+        id: "j-remount".into(),
+        queue_id: q.id.clone(),
+        batch_id: "b1".into(),
+        position: 0,
+        source_path: dir.join("orig.mp4").to_string_lossy().to_string(),
+        source_rel_path: "orig.mp4".into(),
+        source_root: None,
+        source_fingerprint: None,
+        destination_path: dest_path.to_string_lossy().to_string(),
+        dest_volume_id: Some("dev:999999999".to_string()),
+        output_mode: OutputMode::TemplateFolder,
+        replace_behavior: ReplaceBehavior::AutoDeleteOriginal,
+        staged_path: None,
+        staged_bytes: None,
+        recipe: EncodeRecipe::archive_balanced_default(),
+        compat_overrides: CompatOverrides::default(),
+        status: JobStatus::Failed,
+        status_reason: None,
+        probe: None,
+        plan: Some(TrackPlan {
+            tracks: vec![],
+            issues: vec![],
+            is_ready: true,
+            has_omitted_tracks: false,
+            has_approved_conversions: false,
+            argv: vec![],
+            printable_command: String::new(),
+            target_pix_fmt: None,
+            target_dimensions: None,
+            preserve_rotation: false,
+            muxer: "mp4".into(),
+        }),
+        input_bytes: 1024,
+        output_bytes: None,
+        output_fingerprint: None,
+        error_stage: Some("preflight".into()),
+        error_message: Some(
+            "Destination volume is disconnected or remounted (expected dev:999999999, found dev:1). Reconnect drive or choose a new destination."
+                .into(),
+        ),
+        diagnostics: None,
+        cleanup_policy: CleanupPolicy::KeepOriginals,
+        cleanup_outcome: CleanupOutcome::None,
+        cleanup_error: None,
+        consent_id: None,
+        full_decode_verified: false,
+        min_savings_enabled: false,
+        min_savings_pct: 0.0,
+        min_savings_mb: 0.0,
+        tool_versions: None,
+        current_attempt_id: None,
+        encode_elapsed_secs: None,
+        created_at: 1,
+        updated_at: 1,
+        completed_at: None,
+    };
+    db.upsert_job(&job).unwrap();
+
+    sched.recheck_volumes_and_resume();
+
+    job = db.get_job("j-remount").unwrap().unwrap();
+    assert_eq!(job.dest_volume_id.as_deref(), Some(live_vid.as_str()));
+    assert_eq!(job.status, JobStatus::Ready);
+    assert!(job.error_message.is_none());
+    assert!(job.error_stage.is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

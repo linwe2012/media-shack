@@ -763,3 +763,50 @@ fn delete_job_sources_permanent_removes_file_and_rows_and_respects_protection() 
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn replace_original_marks_replaced_on_job_and_listed_sibling_rows() {
+    let dir = temp_test_dir("replace_state_sync");
+    let db = Database::open(&dir).unwrap();
+    let q1 = seed_queue(&db, &dir);
+    let q2 = seed_queue(&db, &dir);
+
+    let mut completed = seed_job(&db, &dir, &q1.id, "clip.mkv", JobStatus::Completed);
+    let out_path = dir.join("clip_encoded.mp4");
+    std::fs::write(&out_path, b"new-encoded-bytes-smaller").unwrap();
+    let out_bytes = std::fs::metadata(&out_path).unwrap().len();
+    completed.destination_path = out_path.to_string_lossy().to_string();
+    completed.output_bytes = Some(out_bytes);
+    completed.recipe.container = Container::Mp4;
+    let src_fp = capture_file_identity(Path::new(&completed.source_path)).unwrap();
+    completed.source_fingerprint = Some(src_fp.clone());
+    db.upsert_job(&completed).unwrap();
+
+    let mut sibling = seed_job(&db, &dir, &q2.id, "clip.mkv", JobStatus::Listed);
+    sibling.source_fingerprint = Some(src_fp);
+    db.upsert_job(&sibling).unwrap();
+
+    let updated =
+        replace_original_with_completed_output_in_db_with_probe(&db, &completed.id, None)
+            .expect("replace should succeed");
+    assert_eq!(updated.cleanup_outcome, CleanupOutcome::Trashed);
+    assert_eq!(updated.output_bytes, Some(out_bytes));
+
+    let rows_q1 = db.list_job_rows_for_queue(&q1.id).unwrap();
+    assert_eq!(rows_q1.len(), 1);
+    assert!(rows_q1[0].is_replaced);
+    assert_eq!(rows_q1[0].effective_bytes(), out_bytes);
+
+    let rows_q2 = db.list_job_rows_for_queue(&q2.id).unwrap();
+    assert_eq!(rows_q2.len(), 1);
+    assert!(rows_q2[0].is_replaced);
+    assert_eq!(rows_q2[0].effective_bytes(), out_bytes);
+
+    let (page_q2, _, _) = db
+        .list_job_rows_for_queue_page(&q2.id, "position", false, None, 0, 10)
+        .unwrap();
+    assert_eq!(page_q2.len(), 1);
+    assert_eq!(page_q2[0].cleanup_outcome, CleanupOutcome::Trashed);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

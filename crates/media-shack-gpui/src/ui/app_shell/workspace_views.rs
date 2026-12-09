@@ -19,7 +19,7 @@ impl MediaShackApp {
             MetricBarKind::Off => None,
             MetricBarKind::Size => {
                 let max_b = self.filter.cached_max_bytes.max(1) as f64;
-                let ratio = ((job.input_bytes as f64) / max_b).clamp(0.04, 1.0) as f32;
+                let ratio = ((job.effective_bytes() as f64) / max_b).clamp(0.04, 1.0) as f32;
                 Some((ratio, Palette::accent()))
             }
             MetricBarKind::Bitrate => {

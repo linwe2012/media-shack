@@ -12,7 +12,7 @@ use crate::queue_ops::{
     check_close_status_in_scheduler, check_queue_preflight_in_db, delete_job_outputs_in_scheduler,
     delete_job_sources_in_scheduler, dequeue_jobs_in_db, dequeue_jobs_with_cleanup_in_db,
     enqueue_jobs_in_db, execute_single_job_resolution, rename_job_source_in_scheduler,
-    replace_original_with_completed_output_in_db, resume_job_in_scheduler,
+    replace_original_with_completed_output_in_db_with_probe, resume_job_in_scheduler,
     retry_job_with_preset_in_scheduler, retry_jobs_in_scheduler, retry_jobs_tolerant_in_scheduler,
     revert_jobs_to_original_in_scheduler, start_all_ready_queues_in_scheduler,
     start_queue_in_scheduler, stop_all_queue_jobs_in_scheduler, stop_all_queues_for_quit,
@@ -1162,7 +1162,12 @@ impl AppService {
         job_id: &str,
     ) -> Result<JobRecord, String> {
         let _guard = self.scheduler.cleanup_lock.lock();
-        let job = replace_original_with_completed_output_in_db(&self.scheduler.db, job_id)?;
+        let (_, ffprobe_opt) = self.tool_paths();
+        let job = replace_original_with_completed_output_in_db_with_probe(
+            &self.scheduler.db,
+            job_id,
+            ffprobe_opt.as_deref(),
+        )?;
         self.scheduler.emit_snapshot_changed();
         Ok(job)
     }
