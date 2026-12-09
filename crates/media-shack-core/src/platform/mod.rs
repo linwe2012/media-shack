@@ -80,6 +80,20 @@ pub fn verify_no_symlink_ancestors(path: &Path) -> Result<(), String> {
     common::verify_no_symlink_ancestors_impl(path)
 }
 
+/// Normalize a path for Windows `explorer.exe`: strip `\\?\` verbatim prefixes
+/// (preserving UNC shares) and convert forward slashes to backslashes.
+pub fn normalize_windows_explorer_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.into_owned()
+    };
+    stripped.replace('/', r"\")
+}
+
 pub fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
     if !path.exists() {
         return Err(format!("File not found on disk: {}", path.display()));
@@ -95,10 +109,17 @@ pub fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        let arg = format!("/select,{}", path.display());
-        std::process::Command::new("explorer")
-            .arg(arg)
-            .spawn()
+        use std::os::windows::process::CommandExt;
+        let normalized = normalize_windows_explorer_path(path);
+        let mut cmd = std::process::Command::new("explorer");
+        if path.is_dir() {
+            cmd.arg(&normalized);
+        } else {
+            // Explorer.exe requires `/select,"C:\path with spaces\file.mp4"` with `/select,`
+            // unquoted; Rust's `.arg()` would quote the entire token as `"/select,..."`.
+            cmd.raw_arg(format!("/select,\"{normalized}\""));
+        }
+        cmd.spawn()
             .map_err(|e| format!("Failed to reveal file in Explorer: {e}"))?;
         return Ok(());
     }
@@ -712,6 +733,22 @@ mod mount_tests {
         assert_eq!(
             st.offline_mounts[0].mount_point,
             "/Volumes/__media_shack_nonexistent_test_vol__"
+        );
+    }
+
+    #[test]
+    fn normalizes_windows_explorer_paths() {
+        assert_eq!(
+            normalize_windows_explorer_path(Path::new(r"\\?\C:\My Videos\clip 1.mp4")),
+            r"C:\My Videos\clip 1.mp4"
+        );
+        assert_eq!(
+            normalize_windows_explorer_path(Path::new(r"\\?\UNC\nas-box\share\clip.mkv")),
+            r"\\nas-box\share\clip.mkv"
+        );
+        assert_eq!(
+            normalize_windows_explorer_path(Path::new("C:/My Videos/sub/clip.mp4")),
+            r"C:\My Videos\sub\clip.mp4"
         );
     }
 }
