@@ -466,6 +466,26 @@ jobs:
           restore-keys: |
             media-tools-macos-arm64-v2-
 
+      - name: Ensure FFmpeg tools exist (macOS tests)
+        shell: bash
+        run: |
+          set -euo pipefail
+          FFMPEG_PATH="src-tauri/binaries/ffmpeg-aarch64-apple-darwin"
+          FFPROBE_PATH="src-tauri/binaries/ffprobe-aarch64-apple-darwin"
+          if [[ -f "$FFMPEG_PATH" && -f "$FFPROBE_PATH" ]]; then
+            echo "Using restored FFmpeg tools"
+          else
+            echo "Media-tools cache is cold or incomplete; downloading FFmpeg tools"
+            if [ "$(uname -m)" = "arm64" ]; then MR_ARCH="arm64"; else MR_ARCH="amd64"; fi
+            curl -fsSL -o "$RUNNER_TEMP/ffmpeg.zip" "https://ffmpeg.martin-riedl.de/redirect/latest/macos/${MR_ARCH}/snapshot/ffmpeg.zip"
+            curl -fsSL -o "$RUNNER_TEMP/ffprobe.zip" "https://ffmpeg.martin-riedl.de/redirect/latest/macos/${MR_ARCH}/snapshot/ffprobe.zip"
+            mkdir -p "$RUNNER_TEMP/ffbin" src-tauri/binaries
+            unzip -j -o "$RUNNER_TEMP/ffmpeg.zip" -d "$RUNNER_TEMP/ffbin"
+            unzip -j -o "$RUNNER_TEMP/ffprobe.zip" -d "$RUNNER_TEMP/ffbin"
+            install -m 755 "$RUNNER_TEMP/ffbin/ffmpeg" "$FFMPEG_PATH"
+            install -m 755 "$RUNNER_TEMP/ffbin/ffprobe" "$FFPROBE_PATH"
+          fi
+
       - name: Expose cached FFmpeg tools on PATH (macOS)
         run: |
           set -euo pipefail

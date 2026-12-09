@@ -320,13 +320,16 @@ mod tests {
     fn app_service_create_rename_and_delete_queue_tab() {
         let tmp = TestDir::new();
         let svc = AppService::new_for_test(tmp.path().to_path_buf()).expect("svc");
-        let q1 = svc
-            .create_queue_tab(Some("First".to_string()), Some(TabType::Encode))
-            .expect("q1");
+        let mut queues = svc
+            .scheduler
+            .db
+            .list_queues()
+            .expect("seeded queue");
+        assert_eq!(queues.len(), 1, "database seeds exactly one Queue 1");
+        let q1 = queues.remove(0);
         let q2 = svc
             .create_queue_tab(Some("Second".to_string()), Some(TabType::Organize))
             .expect("q2");
-        assert_eq!(q1.name, "First");
         assert_eq!(q2.tab_type, TabType::Organize);
 
         svc.rename_queue_tab(&q2.id, "Renamed").expect("rename");
