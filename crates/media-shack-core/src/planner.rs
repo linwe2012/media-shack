@@ -36,6 +36,23 @@ pub fn is_video_hint_ext(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Returns true for legacy container/demuxer formats (such as RealMedia `.rm`/`.rmvb`)
+/// whose non-fatal seek-index warnings cause strict `-xerror` to abort immediately.
+pub fn requires_tolerant_decode(input_path: &Path, probe: &ProbeResult) -> bool {
+    let rm_demuxer = probe
+        .format
+        .format_name
+        .split(',')
+        .any(|f| f.trim().eq_ignore_ascii_case("rm"));
+    if rm_demuxer {
+        return true;
+    }
+    input_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("rmvb") || e.eq_ignore_ascii_case("rm"))
+}
+
 pub fn probe_file(ffprobe_path: &Path, input_path: &Path) -> Result<ProbeResult, String> {
     if let Some(reason) = is_blocked_input_path(input_path) {
         return Err(reason);
@@ -964,11 +981,13 @@ pub fn build_track_plan(
         }
     });
 
+    let tolerant_decode = recipe.tolerant_decode || requires_tolerant_decode(input_path, probe);
     let muxer = recipe.container.muxer().to_string();
     let argv = assemble_ffmpeg_argv(
         input_path,
         "${UNIQUE_PARTIAL}",
         recipe,
+        tolerant_decode,
         &tracks,
         &mapped_streams,
         target_pix_fmt.as_deref(),
@@ -1000,6 +1019,7 @@ fn assemble_ffmpeg_argv(
     input_path: &Path,
     output_placeholder: &str,
     recipe: &EncodeRecipe,
+    tolerant_decode: bool,
     tracks: &[TrackDecision],
     mapped_streams: &[(usize, TrackAction, Option<String>)],
     target_pix_fmt: Option<&str>,
@@ -1010,7 +1030,7 @@ fn assemble_ffmpeg_argv(
     encoded_video: Option<&StreamInfo>,
 ) -> Vec<String> {
     let mut args = vec!["-hide_banner".to_string(), "-n".to_string()];
-    if !recipe.tolerant_decode {
+    if !tolerant_decode {
         args.push("-xerror".to_string());
     }
     args.extend([
@@ -1020,7 +1040,7 @@ fn assemble_ffmpeg_argv(
         "-protocol_whitelist".to_string(),
         "file,pipe".to_string(),
     ]);
-    if recipe.tolerant_decode {
+    if tolerant_decode {
         args.push("-err_detect".to_string());
         args.push("ignore_err".to_string());
         args.push("-fflags".to_string());
@@ -1902,6 +1922,41 @@ mod fgs_denoise_tests {
         assert_eq!(tolerant.argv[ff_idx2 + 1], "+discardcorrupt+genpts");
         let in_idx = tolerant.argv.iter().position(|a| a == "-i").unwrap();
         assert!(ed_idx < in_idx && ff_idx2 < in_idx);
+    }
+
+    #[test]
+    fn rmvb_and_rm_demuxer_inputs_auto_enable_tolerant_decode() {
+        let mut probe = sample_probe();
+        probe.format.format_name = "rm".to_string();
+        let recipe = EncodeRecipe::default_for(
+            PresetFamily::Archive,
+            PresetVariant::Balanced,
+            VideoCodec::Hevc,
+            ContainerFormat::Mkv,
+        );
+        assert!(!recipe.tolerant_decode);
+
+        let plan = build_track_plan(
+            Path::new("/tmp/movie.rmvb"),
+            &probe,
+            &recipe,
+            &CompatOverrides::default(),
+        );
+        assert!(!plan.argv.iter().any(|a| a == "-xerror"));
+        let ed_idx = plan
+            .argv
+            .iter()
+            .position(|a| a == "-err_detect")
+            .expect("expected -err_detect for rmvb");
+        assert_eq!(plan.argv[ed_idx + 1], "ignore_err");
+        let ff_idx = plan.argv.iter().position(|a| a == "-fflags").unwrap();
+        assert_eq!(plan.argv[ff_idx + 1], "+discardcorrupt+genpts");
+
+        // Extension alone also enables tolerant decode even if format_name differs
+        let mp4_probe = sample_probe();
+        assert!(requires_tolerant_decode(Path::new("/tmp/clip.RMVB"), &mp4_probe));
+        assert!(requires_tolerant_decode(Path::new("/tmp/clip.rm"), &mp4_probe));
+        assert!(!requires_tolerant_decode(Path::new("/tmp/clip.mp4"), &mp4_probe));
     }
 
     #[test]

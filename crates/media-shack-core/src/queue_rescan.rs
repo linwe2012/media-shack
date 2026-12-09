@@ -15,14 +15,17 @@ pub struct QueueRescanIdentityReport {
     pub fingerprints_by_path: HashMap<String, SourceFingerprint>,
     /// Paths already represented in this queue or safely claimed by an existing output.
     pub suppress_new_import_paths: HashSet<String>,
-    /// Existing source rows at these paths have different bytes; keep their history and
-    /// let the caller create one fresh Listed row for the current file.
+    /// Existing source rows at these paths had different bytes and were pruned so
+    /// the caller can create one fresh Listed row for the current file.
     pub content_changed_paths: HashSet<String>,
     /// Old source path -> current path for groups safely rebound by content/native identity.
     pub relinked_paths: HashMap<String, String>,
     pub relinked_job_ids: HashSet<String>,
-    /// Unmatched old references remain in the database and are reported to the caller.
+    /// Active or otherwise unprunable missing references that remain in the database.
     pub preserved_missing_job_ids: HashSet<String>,
+    /// Non-active jobs whose source file no longer exists on disk (or was replaced by
+    /// different bytes at the same path) and were pruned from the database.
+    pub pruned_missing_job_ids: HashSet<String>,
     /// Discovered paths for which multiple old/new identities make automatic binding unsafe.
     pub ambiguous_paths: HashSet<String>,
     /// Existing jobs whose on-disk file matched by identity, but whose stored `probe` is missing
@@ -102,8 +105,9 @@ pub fn capture_file_identity_with_hash_cache(
     Ok(fp)
 }
 
-/// Safely reconnect queue source/output references after a folder rescan.
-/// No missing job is deleted, and no job's recipe, status, result metrics, or history is reset.
+/// Safely reconnect queue source/output references after a folder rescan and prune
+/// non-active rows whose source files no longer exist on disk (or were replaced).
+/// Active in-flight jobs are never deleted, and matched/relinked jobs preserve their history.
 pub fn reconcile_queue_rescan_identities(
     db: &Database,
     queue_id: &str,
@@ -329,8 +333,11 @@ pub fn reconcile_queue_rescan_identities_with_status(
             .push(job);
     }
 
-    // First handle identities at paths that are still present. A changed file never updates
-    // the old row's expected fingerprint; that path is left available for a fresh Listed row.
+    let mut prunable_ids: HashSet<String> = HashSet::new();
+
+    // First handle identities at paths that are still present. When a file at the same path
+    // was replaced with different bytes, prune the stale non-active rows so the caller creates
+    // a single fresh Listed row without leaving duplicate old rows behind.
     for (path_key, group) in &by_source_path {
         let Some(current) = report.fingerprints_by_path.get(path_key) else {
             continue;
@@ -341,10 +348,12 @@ pub fn reconcile_queue_rescan_identities_with_status(
         }
         let source_groups = group_jobs_by_source_identity(group);
         let mut any_match = false;
+        let mut matched_job_ids: HashSet<String> = HashSet::new();
         for source_group in source_groups {
             if identity_matches_expected(&source_group.fingerprint, current) {
                 any_match = true;
                 for job in &source_group.jobs {
+                    matched_job_ids.insert(job.id.clone());
                     if job_needs_reprobe(job, current) {
                         report.stale_probe_job_ids.insert(job.id.clone());
                     }
@@ -390,6 +399,7 @@ pub fn reconcile_queue_rescan_identities_with_status(
             if !legacy_same_size.is_empty() {
                 any_match = true;
                 for job in &legacy_same_size {
+                    matched_job_ids.insert(job.id.clone());
                     if job_needs_reprobe(job, current) {
                         report.stale_probe_job_ids.insert(job.id.clone());
                     }
@@ -424,14 +434,35 @@ pub fn reconcile_queue_rescan_identities_with_status(
         }
         if any_match {
             report.suppress_new_import_paths.insert(path_key.clone());
+            for job in group {
+                if !matched_job_ids.contains(&job.id) && !is_active(&job.status) {
+                    prunable_ids.insert(job.id.clone());
+                }
+            }
         } else {
             report.content_changed_paths.insert(path_key.clone());
+            for job in group {
+                if !is_active(&job.status) {
+                    prunable_ids.insert(job.id.clone());
+                }
+            }
         }
     }
 
-    // Suppress already-known encoded variant outputs and staged files sitting inside scanned
-    // folders so rescanning never imports encoded outputs as duplicate Listed rows.
-    for job in &jobs {
+    let missing_source_paths: HashSet<String> = by_source_path
+        .keys()
+        .filter(|path_key| {
+            !unique_paths.contains(*path_key)
+                && path_is_within_roots(Path::new(path_key), scanned_roots)
+                && is_not_found(Path::new(path_key))
+        })
+        .cloned()
+        .collect();
+
+    // Suppress already-known encoded variant outputs and staged files belonging to jobs whose
+    // sources still exist (or are outside the scanned roots). Outputs of missing sources are
+    // only suppressed after we know whether those rows were relinked or pruned.
+    let suppress_job_outputs = |job: &JobRecord, report: &mut QueueRescanIdentityReport| {
         if (job.status == JobStatus::Completed || job.output_fingerprint.is_some())
             && !job.destination_path.is_empty()
         {
@@ -459,16 +490,23 @@ pub fn reconcile_queue_rescan_identities_with_status(
                 }
             }
         }
+    };
+
+    for job in &jobs {
+        if prunable_ids.contains(&job.id) {
+            continue;
+        }
+        let src_key = crate::catalog::normalize_display_path(Path::new(&job.source_path));
+        if !missing_source_paths.contains(&src_key) {
+            suppress_job_outputs(job, &mut report);
+        }
     }
 
     // Build missing source groups by distinct old path and expected identity. Variants at one
-    // source are a single group; two prior source paths with the same hash remain ambiguous.
+    // source are a single group; unmatched non-active missing rows are pruned.
     let mut missing_groups = Vec::new();
     for (path_key, group) in &by_source_path {
-        if unique_paths.contains(path_key)
-            || !path_is_within_roots(Path::new(path_key), scanned_roots)
-            || !is_not_found(Path::new(path_key))
-        {
+        if !missing_source_paths.contains(path_key) {
             continue;
         }
         for source_group in group_jobs_by_source_identity(group) {
@@ -523,10 +561,7 @@ pub fn reconcile_queue_rescan_identities_with_status(
             || active_paths.contains(&matches.first().cloned().unwrap_or_default())
         {
             for job in &source_group.jobs {
-                report.preserved_missing_job_ids.insert(job.id.clone());
-            }
-            if !matches.is_empty() {
-                report.ambiguous_paths.extend(matches);
+                prunable_ids.insert(job.id.clone());
             }
             continue;
         }
@@ -587,10 +622,50 @@ pub fn reconcile_queue_rescan_identities_with_status(
         }
     }
 
+    // Account for any remaining missing source rows (e.g., legacy rows without a stored
+    // fingerprint): preserve active in-flight jobs and prune non-active missing rows.
+    for old_path in &missing_source_paths {
+        if let Some(group) = by_source_path.get(old_path) {
+            for job in group {
+                if report.relinked_job_ids.contains(&job.id)
+                    || report.preserved_missing_job_ids.contains(&job.id)
+                {
+                    continue;
+                }
+                if is_active(&job.status) {
+                    report.preserved_missing_job_ids.insert(job.id.clone());
+                } else {
+                    prunable_ids.insert(job.id.clone());
+                }
+            }
+        }
+    }
+
+    // Suppress outputs/staged files for missing-source jobs that survived via relink or active status.
+    for job in &jobs {
+        if prunable_ids.contains(&job.id) {
+            continue;
+        }
+        let src_key = crate::catalog::normalize_display_path(Path::new(&job.source_path));
+        if missing_source_paths.contains(&src_key) {
+            suppress_job_outputs(job, &mut report);
+            if !job.destination_path.is_empty() {
+                let dest_key =
+                    crate::catalog::normalize_display_path(Path::new(&job.destination_path));
+                if report.suppress_new_import_paths.contains(&dest_key) {
+                    claimed_paths.insert(dest_key);
+                }
+            }
+        }
+    }
+
     // Completed outputs may be moved independently from their source. Relink only when the
-    // output identity has a unique missing prior path and unique discovered candidate.
+    // surviving job's output identity has a unique missing prior path and unique candidate.
     let mut missing_outputs: HashMap<(String, String), Vec<&JobRecord>> = HashMap::new();
     for job in &jobs {
+        if prunable_ids.contains(&job.id) {
+            continue;
+        }
         if job.status == JobStatus::Completed
             && !job.destination_path.is_empty()
             && !Path::new(&job.destination_path).exists()
@@ -725,20 +800,27 @@ pub fn reconcile_queue_rescan_identities_with_status(
         }
     }
 
-    // Anything not accounted for stays as history. A discovered path that had competing
-    // identities is deliberately suppressed from automatic import.
-    for (old_path, group) in &by_source_path {
-        if !unique_paths.contains(old_path)
-            && path_is_within_roots(Path::new(old_path), scanned_roots)
-            && is_not_found(Path::new(old_path))
-        {
-            for job in group {
-                if !report.relinked_job_ids.contains(&job.id) {
-                    report.preserved_missing_job_ids.insert(job.id.clone());
-                }
+    // Re-verify live status before deleting so a job claimed in-flight by the scheduler is
+    // never pruned out from under an active worker.
+    let mut ids_to_delete: Vec<String> = Vec::new();
+    for jid in prunable_ids {
+        match db.get_job(&jid)? {
+            Some(current_job) if is_active(&current_job.status) => {
+                report.preserved_missing_job_ids.insert(jid);
             }
+            Some(_) => {
+                ids_to_delete.push(jid);
+            }
+            None => {}
         }
     }
+    if !ids_to_delete.is_empty() {
+        db.delete_jobs_batch(&ids_to_delete)?;
+        for jid in ids_to_delete {
+            report.pruned_missing_job_ids.insert(jid);
+        }
+    }
+
     report
         .suppress_new_import_paths
         .extend(report.ambiguous_paths.iter().cloned());
@@ -1238,13 +1320,13 @@ mod tests {
     }
 
     #[test]
-    fn changed_same_path_keeps_old_expected_identity_and_reports_new_row() {
+    fn changed_same_path_prunes_old_row_and_allows_fresh_import() {
         let (_temp, db, queue_id) = db();
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("clip.mp4");
         std::fs::write(&path, b"old bytes").unwrap();
         let old_fp = capture_file_identity_with_hash_cache(&db, &path, None, None).unwrap();
-        let old = job(&queue_id, &path, old_fp.clone(), JobStatus::Completed);
+        let old = job(&queue_id, &path, old_fp, JobStatus::Completed);
         db.upsert_job(&old).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(5));
         std::fs::write(&path, b"new bytes").unwrap();
@@ -1257,8 +1339,8 @@ mod tests {
             None,
         )
         .unwrap();
-        let loaded = db.get_job(&old.id).unwrap().unwrap();
-        assert_eq!(loaded.source_fingerprint, Some(old_fp));
+        assert!(db.get_job(&old.id).unwrap().is_none());
+        assert!(report.pruned_missing_job_ids.contains(&old.id));
         assert!(report
             .content_changed_paths
             .contains(&crate::catalog::normalize_display_path(&path)));
@@ -1268,7 +1350,7 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_content_candidates_are_ambiguous_and_keep_history() {
+    fn duplicate_content_candidates_prune_missing_row_and_allow_import() {
         let (temp, db, queue_id) = db();
         let root = temp.path().join("media");
         let old = root.join("old.mp4");
@@ -1291,17 +1373,14 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(report.preserved_missing_job_ids.contains(&historical.id));
-        assert!(report
-            .ambiguous_paths
+        assert!(report.pruned_missing_job_ids.contains(&historical.id));
+        assert!(db.get_job(&historical.id).unwrap().is_none());
+        assert!(!report
+            .suppress_new_import_paths
             .contains(&crate::catalog::normalize_display_path(&a)));
-        assert!(report
-            .ambiguous_paths
+        assert!(!report
+            .suppress_new_import_paths
             .contains(&crate::catalog::normalize_display_path(&b)));
-        assert_eq!(
-            db.get_job(&historical.id).unwrap().unwrap().source_path,
-            old.to_string_lossy()
-        );
     }
 
     #[test]
@@ -1380,7 +1459,7 @@ mod tests {
     }
 
     #[test]
-    fn changed_bytes_at_new_path_never_rebind_old_history() {
+    fn changed_bytes_at_new_path_prunes_old_row_and_allows_new_import() {
         let (temp, db, queue_id) = db();
         let root = temp.path().join("media");
         let old = root.join("old.mp4");
@@ -1408,14 +1487,11 @@ mod tests {
         )
         .unwrap();
         assert!(!report.relinked_job_ids.contains(&historical.id));
-        assert!(report.preserved_missing_job_ids.contains(&historical.id));
+        assert!(report.pruned_missing_job_ids.contains(&historical.id));
+        assert!(db.get_job(&historical.id).unwrap().is_none());
         assert!(!report
             .suppress_new_import_paths
             .contains(&crate::catalog::normalize_display_path(&candidate)));
-        assert_eq!(
-            db.get_job(&historical.id).unwrap().unwrap().source_path,
-            old.to_string_lossy()
-        );
     }
 
     #[test]
@@ -1494,7 +1570,7 @@ mod tests {
     }
 
     #[test]
-    fn multiple_prior_paths_with_same_hash_are_ambiguous() {
+    fn multiple_prior_paths_with_same_hash_prune_missing_and_allow_current() {
         let (temp, db, queue_id) = db();
         let root = temp.path().join("media");
         let old_a = root.join("old-a.mp4");
@@ -1524,19 +1600,78 @@ mod tests {
         .unwrap();
         assert!(!report.relinked_job_ids.contains(&a.id));
         assert!(!report.relinked_job_ids.contains(&b.id));
-        assert!(report.preserved_missing_job_ids.contains(&a.id));
-        assert!(report.preserved_missing_job_ids.contains(&b.id));
-        assert!(report
-            .ambiguous_paths
+        assert!(report.pruned_missing_job_ids.contains(&a.id));
+        assert!(report.pruned_missing_job_ids.contains(&b.id));
+        assert!(db.get_job(&a.id).unwrap().is_none());
+        assert!(db.get_job(&b.id).unwrap().is_none());
+        assert!(!report
+            .suppress_new_import_paths
             .contains(&crate::catalog::normalize_display_path(&current)));
-        assert_eq!(
-            db.get_job(&a.id).unwrap().unwrap().source_path,
-            old_a.to_string_lossy()
-        );
-        assert_eq!(
-            db.get_job(&b.id).unwrap().unwrap().source_path,
-            old_b.to_string_lossy()
-        );
+    }
+
+    #[test]
+    fn encoded_and_deleted_original_prunes_old_row_and_allows_output_import() {
+        let (temp, db, queue_id) = db();
+        let root = temp.path().join("media");
+        std::fs::create_dir_all(&root).unwrap();
+        let source = root.join("clip.mp4");
+        let output = root.join("clip.av1_crf24.mkv");
+        std::fs::write(&source, b"original source bytes").unwrap();
+        std::fs::write(&output, b"encoded output bytes").unwrap();
+        let source_fp = capture_file_identity_with_hash_cache(&db, &source, None, None).unwrap();
+        let output_fp = capture_file_identity_with_hash_cache(&db, &output, None, None).unwrap();
+        let mut completed = job(&queue_id, &source, source_fp, JobStatus::Completed);
+        completed.destination_path = output.to_string_lossy().to_string();
+        completed.output_fingerprint = Some(output_fp);
+        db.upsert_job(&completed).unwrap();
+        std::fs::remove_file(&source).unwrap();
+
+        let report = reconcile_queue_rescan_identities(
+            &db,
+            &queue_id,
+            &[root],
+            &[output.clone()],
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(report.pruned_missing_job_ids.contains(&completed.id));
+        assert!(db.get_job(&completed.id).unwrap().is_none());
+        assert!(!report
+            .suppress_new_import_paths
+            .contains(&crate::catalog::normalize_display_path(&output)));
+    }
+
+    #[test]
+    fn deleted_non_active_and_legacy_rows_are_pruned() {
+        let (temp, db, queue_id) = db();
+        let root = temp.path().join("media");
+        std::fs::create_dir_all(&root).unwrap();
+        let listed_p = root.join("listed.mp4");
+        let queued_p = root.join("queued.mp4");
+        let legacy_p = root.join("legacy.mp4");
+        std::fs::write(&listed_p, b"listed bytes").unwrap();
+        std::fs::write(&queued_p, b"queued bytes").unwrap();
+        std::fs::write(&legacy_p, b"legacy bytes").unwrap();
+        let fp1 = capture_file_identity_with_hash_cache(&db, &listed_p, None, None).unwrap();
+        let fp2 = capture_file_identity_with_hash_cache(&db, &queued_p, None, None).unwrap();
+        let fp3 = capture_file_identity_with_hash_cache(&db, &legacy_p, None, None).unwrap();
+        let j1 = job(&queue_id, &listed_p, fp1, JobStatus::Listed);
+        let j2 = job(&queue_id, &queued_p, fp2, JobStatus::Queued);
+        let mut j3 = job(&queue_id, &legacy_p, fp3, JobStatus::Completed);
+        j3.source_fingerprint = None;
+        db.upsert_job(&j1).unwrap();
+        db.upsert_job(&j2).unwrap();
+        db.upsert_job(&j3).unwrap();
+        std::fs::remove_file(&listed_p).unwrap();
+        std::fs::remove_file(&queued_p).unwrap();
+        std::fs::remove_file(&legacy_p).unwrap();
+
+        let report =
+            reconcile_queue_rescan_identities(&db, &queue_id, &[root], &[], None, None).unwrap();
+        assert_eq!(report.pruned_missing_job_ids.len(), 3);
+        assert!(report.preserved_missing_job_ids.is_empty());
+        assert!(db.list_jobs_for_queue(&queue_id).unwrap().is_empty());
     }
 
     #[test]

@@ -10,7 +10,23 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::Size as ComponentSize;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use std::cell::RefCell;
 use std::time::Instant;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::ui) enum ColFilterColumn {
+    File,
+    Codec,
+    Resolution,
+    Duration,
+    Size,
+    Bitrate,
+    Status,
+}
+
+thread_local! {
+    static OPEN_COL_FILTER: RefCell<Option<ColFilterColumn>> = const { RefCell::new(None) };
+}
 
 impl MediaShackApp {
     pub(in crate::ui) fn apply_persisted_ui_filters_value(&mut self, val: &serde_json::Value) {
@@ -797,6 +813,9 @@ impl MediaShackApp {
                     }
                     if self.library_view_active {
                         self.library_view_active = false;
+                        changed = true;
+                    }
+                    if self.close_col_filter() {
                         changed = true;
                     }
                     if changed {
@@ -2865,5 +2884,560 @@ impl MediaShackApp {
                             .child(label)
                     })),
             )
+    }
+
+    pub(in crate::ui) fn open_col_filter(&self) -> Option<ColFilterColumn> {
+        OPEN_COL_FILTER.with(|cell| *cell.borrow())
+    }
+
+    pub(in crate::ui) fn toggle_col_filter(&mut self, col: ColFilterColumn) {
+        OPEN_COL_FILTER.with(|cell| {
+            let mut cur = cell.borrow_mut();
+            if *cur == Some(col) {
+                *cur = None;
+            } else {
+                *cur = Some(col);
+            }
+        });
+    }
+
+    pub(in crate::ui) fn close_col_filter(&mut self) -> bool {
+        OPEN_COL_FILTER.with(|cell| cell.borrow_mut().take().is_some())
+    }
+
+    pub(in crate::ui) fn is_col_filter_active(&self, col: ColFilterColumn) -> bool {
+        match col {
+            ColFilterColumn::File => {
+                !self.filter.search_query.trim().is_empty() || !self.filter.text_rules.is_empty()
+            }
+            ColFilterColumn::Codec => {
+                self.filter.codec_filter != CodecFilter::All
+                    || !self.filter.selected_codecs.is_empty()
+            }
+            ColFilterColumn::Resolution => self.filter.res_height > 0,
+            ColFilterColumn::Duration => self.filter.dur_secs > 0,
+            ColFilterColumn::Size => self.filter.size_min_mb > 0.0,
+            ColFilterColumn::Bitrate => self.filter.bitrate_mbps > 0.0,
+            ColFilterColumn::Status => self.filter.status_filter != "all",
+        }
+    }
+
+    pub(in crate::ui) fn render_col_filter_popover(
+        &self,
+        col: ColFilterColumn,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let title = match col {
+            ColFilterColumn::File => "FILTER FILE & PATH",
+            ColFilterColumn::Codec => "FILTER CODEC",
+            ColFilterColumn::Resolution => "FILTER RESOLUTION",
+            ColFilterColumn::Duration => "FILTER DURATION",
+            ColFilterColumn::Size => "FILTER FILE SIZE",
+            ColFilterColumn::Bitrate => "FILTER BITRATE",
+            ColFilterColumn::Status => "FILTER STATUS",
+        };
+        let is_active = self.is_col_filter_active(col);
+
+        let mut menu = dropdown_menu_surface(256.0)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pr(px(4.0))
+                    .child(dropdown_menu_header(title))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .when(is_active, |d| {
+                                d.child(
+                                    div()
+                                        .id("col-flt-clear")
+                                        .cursor_pointer()
+                                        .text_size(px(10.5))
+                                        .text_color(Palette::accent_text())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            match col {
+                                                ColFilterColumn::File => {
+                                                    this.filter.search_query.clear();
+                                                    this.filter.text_rules.clear();
+                                                    this.filter.text_rule_errors.clear();
+                                                }
+                                                ColFilterColumn::Codec => {
+                                                    this.filter.codec_filter = CodecFilter::All;
+                                                    this.filter.selected_codecs.clear();
+                                                }
+                                                ColFilterColumn::Resolution => {
+                                                    this.filter.res_height = 0;
+                                                    this.filter.res_lt = false;
+                                                    this.filter.res_input_text.clear();
+                                                }
+                                                ColFilterColumn::Duration => {
+                                                    this.filter.dur_secs = 0;
+                                                    this.filter.dur_lt = false;
+                                                    this.filter.dur_input_text.clear();
+                                                }
+                                                ColFilterColumn::Size => {
+                                                    this.filter.size_min_mb = 0.0;
+                                                    this.filter.size_lt = false;
+                                                    this.filter.size_input_text.clear();
+                                                }
+                                                ColFilterColumn::Bitrate => {
+                                                    this.filter.bitrate_mbps = 0.0;
+                                                    this.filter.bitrate_lt = false;
+                                                    this.filter.bitrate_input_text.clear();
+                                                }
+                                                ColFilterColumn::Status => {
+                                                    this.filter.status_filter = "all";
+                                                }
+                                            }
+                                            this.persist_ui_filters();
+                                            this.rebuild_filtered_cache();
+                                            cx.notify();
+                                        }))
+                                        .child("Clear"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("col-flt-close")
+                                    .cursor_pointer()
+                                    .p(px(2.0))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_col_filter();
+                                        cx.notify();
+                                    }))
+                                    .child(lucide_icon(IconName::X, 11.0, Palette::muted())),
+                            ),
+                    ),
+            );
+
+        match col {
+            ColFilterColumn::File => {
+                let modes = [
+                    (SearchMode::Name, "Name"),
+                    (SearchMode::Path, "Path"),
+                    (SearchMode::Regex, "Regex"),
+                ];
+                menu = menu
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .px(px(6.0))
+                            .py(px(4.0))
+                            .children(modes.into_iter().map(|(m, lbl)| {
+                                choice_pill(
+                                    SharedString::from(format!("col-flt-sm-{lbl}")),
+                                    lbl,
+                                    self.filter.search_mode == m,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.filter.search_mode = m;
+                                        this.persist_ui_filters();
+                                        this.rebuild_filtered_cache();
+                                        cx.notify();
+                                    }),
+                                )
+                            })),
+                    )
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .text_size(px(10.5))
+                            .text_color(Palette::muted())
+                            .child(format!(
+                                "{} active path/text rule(s)",
+                                self.filter.text_rules.len()
+                            )),
+                    )
+                    .child(
+                        dropdown_menu_item("col-flt-open-rules", false)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_col_filter();
+                                this.filter.filters_drawer_open = true;
+                                cx.notify();
+                            }))
+                            .child("Open Path & Text Rules…")
+                            .child(lucide_icon(
+                                IconName::SlidersHorizontal,
+                                11.0,
+                                Palette::accent_text(),
+                            )),
+                    );
+            }
+            ColFilterColumn::Codec => {
+                let (cc_h264, cc_av1, cc_hevc, cc_prores) = self.filter.cached_codec_counts;
+                let presets = [
+                    (CodecFilter::All, "Any"),
+                    (CodecFilter::NonModern, "Non-HEVC/AV1"),
+                    (CodecFilter::ModernOnly, "HEVC/AV1 Only"),
+                ];
+                menu = menu
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(4.0))
+                            .px(px(6.0))
+                            .py(px(4.0))
+                            .children(presets.into_iter().map(|(cf, lbl)| {
+                                let on = self.filter.selected_codecs.is_empty()
+                                    && self.filter.codec_filter == cf;
+                                choice_pill(
+                                    SharedString::from(format!("col-flt-cp-{cf:?}")),
+                                    lbl,
+                                    on,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.filter.selected_codecs.clear();
+                                        this.filter.codec_filter = cf;
+                                        this.rebuild_filtered_cache();
+                                        cx.notify();
+                                    }),
+                                )
+                            })),
+                    )
+                    .children(
+                        [
+                            ("H.264", cc_h264),
+                            ("HEVC", cc_hevc),
+                            ("AV1", cc_av1),
+                            ("ProRes", cc_prores),
+                        ]
+                        .into_iter()
+                        .map(|(name, cnt)| {
+                            let on = self.filter.selected_codecs.contains(name);
+                            dropdown_menu_item(
+                                SharedString::from(format!("col-flt-cc-{name}")),
+                                on,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.filter.codec_filter = CodecFilter::All;
+                                if this.filter.selected_codecs.contains(name) {
+                                    this.filter.selected_codecs.remove(name);
+                                } else {
+                                    this.filter.selected_codecs.insert(name);
+                                }
+                                this.rebuild_filtered_cache();
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(checkbox(
+                                        SharedString::from(format!("col-flt-cc-cb-{name}")),
+                                        on,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.filter.codec_filter = CodecFilter::All;
+                                            if this.filter.selected_codecs.contains(name) {
+                                                this.filter.selected_codecs.remove(name);
+                                            } else {
+                                                this.filter.selected_codecs.insert(name);
+                                            }
+                                            this.rebuild_filtered_cache();
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(name),
+                            )
+                            .child(
+                                div()
+                                    .text_color(Palette::muted())
+                                    .child(format_compact_count(cnt)),
+                            )
+                        }),
+                    );
+            }
+            ColFilterColumn::Resolution => {
+                let presets = [
+                    (0u32, "Any"),
+                    (480, "480p"),
+                    (720, "720p"),
+                    (1080, "1080p"),
+                    (1440, "1440p"),
+                    (2160, "4K (2160p)"),
+                ];
+                menu = menu
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .px(px(6.0))
+                            .py(px(4.0))
+                            .child(choice_pill(
+                                "col-flt-res-ge",
+                                "≥ At least",
+                                !self.filter.res_lt,
+                                cx.listener(|this, _, _, cx| {
+                                    this.filter.res_lt = false;
+                                    this.persist_ui_filters();
+                                    this.rebuild_filtered_cache();
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(choice_pill(
+                                "col-flt-res-lt",
+                                "< Below",
+                                self.filter.res_lt,
+                                cx.listener(|this, _, _, cx| {
+                                    this.filter.res_lt = true;
+                                    this.persist_ui_filters();
+                                    this.rebuild_filtered_cache();
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .children(presets.into_iter().map(|(h, lbl)| {
+                        let on = self.filter.res_height == h;
+                        dropdown_menu_item(SharedString::from(format!("col-flt-res-{h}")), on)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.filter.res_height = h;
+                                this.filter.res_input_text = if h > 0 {
+                                    h.to_string()
+                                } else {
+                                    String::new()
+                                };
+                                this.persist_ui_filters();
+                                this.rebuild_filtered_cache();
+                                cx.notify();
+                            }))
+                            .child(lbl)
+                            .when(on, |d| {
+                                d.child(lucide_icon(
+                                    IconName::Check,
+                                    11.0,
+                                    Palette::accent_text(),
+                                ))
+                            })
+                    }));
+            }
+            ColFilterColumn::Duration => {
+                let presets = [
+                    (0u32, "Any"),
+                    (60, "1m"),
+                    (300, "5m"),
+                    (900, "15m"),
+                    (3600, "1h"),
+                ];
+                menu = menu
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .px(px(6.0))
+                            .py(px(4.0))
+                            .child(choice_pill(
+                                "col-flt-dur-ge",
+                                "≥ At least",
+                                !self.filter.dur_lt,
+                                cx.listener(|this, _, _, cx| {
+                                    this.filter.dur_lt = false;
+                                    this.persist_ui_filters();
+                                    this.rebuild_filtered_cache();
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(choice_pill(
+                                "col-flt-dur-lt",
+                                "< Shorter than",
+                                self.filter.dur_lt,
+                                cx.listener(|this, _, _, cx| {
+                                    this.filter.dur_lt = true;
+                                    this.persist_ui_filters();
+                                    this.rebuild_filtered_cache();
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .children(presets.into_iter().map(|(secs, lbl)| {
+                        let on = self.filter.dur_secs == secs;
+                        dropdown_menu_item(SharedString::from(format!("col-flt-dur-{secs}")), on)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.filter.dur_secs = secs;
+                                if secs == 0 {
+                                    this.filter.dur_input_text.clear();
+                                } else if secs >= 3600 {
+                                    this.filter.dur_unit = "h";
+                                    this.filter.dur_input_text = format!("{}", secs / 3600);
+                                } else {
+                                    this.filter.dur_unit = "m";
+                                    this.filter.dur_input_text = format!("{}", secs / 60);
+                                }
+                                this.persist_ui_filters();
+                                this.rebuild_filtered_cache();
+                                cx.notify();
+                            }))
+                            .child(lbl)
+                            .when(on, |d| {
+                                d.child(lucide_icon(
+                                    IconName::Check,
+                                    11.0,
+                                    Palette::accent_text(),
+                                ))
+                            })
+                    }));
+            }
+            ColFilterColumn::Size => {
+                let presets: [(f64, &str, bool, &str); 5] = [
+                    (0.0, "Any", true, ""),
+                    (500.0, "500 MB", false, "500"),
+                    (1024.0, "1 GB", true, "1"),
+                    (2560.0, "2.5 GB", true, "2.5"),
+                    (5120.0, "5 GB", true, "5"),
+                ];
+                menu = menu
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .px(px(6.0))
+                            .py(px(4.0))
+                            .child(choice_pill(
+                                "col-flt-sz-ge",
+                                "≥ At least",
+                                !self.filter.size_lt,
+                                cx.listener(|this, _, _, cx| {
+                                    this.filter.size_lt = false;
+                                    this.persist_ui_filters();
+                                    this.rebuild_filtered_cache();
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(choice_pill(
+                                "col-flt-sz-lt",
+                                "< Smaller than",
+                                self.filter.size_lt,
+                                cx.listener(|this, _, _, cx| {
+                                    this.filter.size_lt = true;
+                                    this.persist_ui_filters();
+                                    this.rebuild_filtered_cache();
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .children(presets.into_iter().enumerate().map(
+                        |(i, (mb, lbl, is_gb, txt))| {
+                            let on = (self.filter.size_min_mb - mb).abs() < 0.01;
+                            dropdown_menu_item(SharedString::from(format!("col-flt-sz-{i}")), on)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.filter.size_min_mb = mb;
+                                    this.filter.size_unit_gb = is_gb;
+                                    this.filter.size_input_text = txt.to_string();
+                                    this.persist_ui_filters();
+                                    this.rebuild_filtered_cache();
+                                    cx.notify();
+                                }))
+                                .child(lbl)
+                                .when(on, |d| {
+                                    d.child(lucide_icon(
+                                        IconName::Check,
+                                        11.0,
+                                        Palette::accent_text(),
+                                    ))
+                                })
+                        },
+                    ));
+            }
+            ColFilterColumn::Bitrate => {
+                let presets: [(f64, &str, &str); 4] = [
+                    (0.0, "Any", ""),
+                    (10.0, "10 Mbps", "10"),
+                    (20.0, "20 Mbps", "20"),
+                    (40.0, "40 Mbps", "40"),
+                ];
+                menu = menu
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .px(px(6.0))
+                            .py(px(4.0))
+                            .child(choice_pill(
+                                "col-flt-br-ge",
+                                "≥ At least",
+                                !self.filter.bitrate_lt,
+                                cx.listener(|this, _, _, cx| {
+                                    this.filter.bitrate_lt = false;
+                                    this.persist_ui_filters();
+                                    this.rebuild_filtered_cache();
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(choice_pill(
+                                "col-flt-br-lt",
+                                "< Below",
+                                self.filter.bitrate_lt,
+                                cx.listener(|this, _, _, cx| {
+                                    this.filter.bitrate_lt = true;
+                                    this.persist_ui_filters();
+                                    this.rebuild_filtered_cache();
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .children(presets.into_iter().enumerate().map(
+                        |(i, (mbps, lbl, txt))| {
+                            let on = (self.filter.bitrate_mbps - mbps).abs() < 0.01;
+                            dropdown_menu_item(SharedString::from(format!("col-flt-br-{i}")), on)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.filter.bitrate_mbps = mbps;
+                                    this.filter.bitrate_input_text = txt.to_string();
+                                    this.persist_ui_filters();
+                                    this.rebuild_filtered_cache();
+                                    cx.notify();
+                                }))
+                                .child(lbl)
+                                .when(on, |d| {
+                                    d.child(lucide_icon(
+                                        IconName::Check,
+                                        11.0,
+                                        Palette::accent_text(),
+                                    ))
+                                })
+                        },
+                    ));
+            }
+            ColFilterColumn::Status => {
+                let (st_listed, st_sel, st_ready, st_done, st_attn, st_fail) =
+                    self.filter.cached_status_counts;
+                let items = [
+                    ("all", "All", self.filter.cached_active_count),
+                    ("listed", "Ready", st_listed),
+                    ("selected", "Selected", st_sel),
+                    ("ready", "In Queue", st_ready),
+                    ("completed", "Completed", st_done),
+                    ("needs_attention", "Needs Attention", st_attn),
+                    ("failed", "Failed / Interrupted", st_fail),
+                ];
+                menu = menu.children(items.into_iter().map(|(k, lbl, cnt)| {
+                    let on = self.filter.status_filter == k;
+                    dropdown_menu_item(SharedString::from(format!("col-flt-st-{k}")), on)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.filter.status_filter = k;
+                            this.rebuild_filtered_cache();
+                            cx.notify();
+                        }))
+                        .child(lbl)
+                        .child(
+                            div()
+                                .text_color(Palette::muted())
+                                .child(format_compact_count(cnt)),
+                        )
+                }));
+            }
+        }
+
+        menu.into_any_element()
     }
 }

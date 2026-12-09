@@ -1,15 +1,34 @@
 use super::helpers::*;
 use super::MediaShackApp;
 use crate::backend::{Backend, ImportPhase, ImportProgressSnapshot};
+use crate::backend_ext::CommitImportItem;
+use crate::models::ImportScanResult;
 use crate::ui::components::*;
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+#[derive(Clone)]
+struct StagedImportUiState {
+    queue_id: String,
+    scanning: bool,
+    committing: bool,
+    scan_result: Option<ImportScanResult>,
+    selected_paths: HashSet<String>,
+}
+
+thread_local! {
+    static REVIEW_BEFORE_IMPORT: Cell<bool> = const { Cell::new(false) };
+    static STAGED_IMPORT_UI: RefCell<Option<StagedImportUiState>> = const { RefCell::new(None) };
+    static RESUMING_PROBES: Cell<bool> = const { Cell::new(false) };
+}
 
 impl MediaShackApp {
     pub(in crate::ui) fn persist_selected_ids(&self) {
@@ -201,7 +220,11 @@ impl MediaShackApp {
                 format!("{} selected file(s)", paths.len())
             };
             let _ = this.update(cx, |app, cx| {
-                app.start_real_import(qid, paths, label, false, cx);
+                if Self::review_before_import() {
+                    app.start_staged_import_scan(qid, paths, cx);
+                } else {
+                    app.start_real_import(qid, paths, label, false, cx);
+                }
             });
         })
         .detach();
@@ -240,7 +263,11 @@ impl MediaShackApp {
             }
             let label = paths[0].to_string_lossy().to_string();
             let _ = this.update(cx, |app, cx| {
-                app.start_real_import(qid, paths, label, true, cx);
+                if Self::review_before_import() {
+                    app.start_staged_import_scan(qid, paths, cx);
+                } else {
+                    app.start_real_import(qid, paths, label, true, cx);
+                }
             });
         })
         .detach();
@@ -777,7 +804,7 @@ impl MediaShackApp {
                             "Delta rescan"
                         };
                         app.status_message = Some(format!(
-                            "{mode_tag} in {:.1} ms · +{} new, {} modified, {} missing · {} unchanged skipped ({} ffprobe calls, {}/{} dirs unchanged).",
+                            "{mode_tag} in {:.1} ms · +{} new, {} modified, {} removed · {} unchanged skipped ({} ffprobe calls, {}/{} dirs unchanged).",
                             report.elapsed_ms,
                             report.added,
                             report.modified,
@@ -796,5 +823,487 @@ impl MediaShackApp {
             });
         })
         .detach();
+    }
+
+    pub(in crate::ui) fn review_before_import() -> bool {
+        REVIEW_BEFORE_IMPORT.with(Cell::get)
+    }
+
+    pub(in crate::ui) fn toggle_review_before_import(&mut self, cx: &mut Context<Self>) {
+        REVIEW_BEFORE_IMPORT.with(|c| c.set(!c.get()));
+        cx.notify();
+    }
+
+    pub(in crate::ui) fn has_staged_import_review(&self) -> bool {
+        STAGED_IMPORT_UI.with(|s| s.borrow().is_some())
+    }
+
+    pub(in crate::ui) fn start_staged_import_scan(
+        &mut self,
+        qid: String,
+        paths: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        if qid.is_empty() || paths.is_empty() {
+            return;
+        }
+        let recursive = self.active_tab().map(|t| t.recursive_import).unwrap_or(true);
+        let dest_override = self.active_tab().and_then(|t| t.destination_root.clone());
+        STAGED_IMPORT_UI.with(|slot| {
+            *slot.borrow_mut() = Some(StagedImportUiState {
+                queue_id: qid.clone(),
+                scanning: true,
+                committing: false,
+                scan_result: None,
+                selected_paths: HashSet::new(),
+            });
+        });
+        self.set_status("Scanning selected paths for staged import review…");
+        cx.notify();
+        let backend = self.backend.clone();
+        let qid_bg = qid.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    backend.start_import_scan(
+                        &qid_bg,
+                        &paths,
+                        Some(recursive),
+                        dest_override.as_deref(),
+                        Some(true),
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok(scan) => {
+                        if scan.canceled {
+                            STAGED_IMPORT_UI.with(|s| *s.borrow_mut() = None);
+                            app.set_status("Staged import scan canceled.");
+                        } else if scan.items.is_empty() {
+                            STAGED_IMPORT_UI.with(|s| *s.borrow_mut() = None);
+                            app.set_status("No new video files found in selected paths.");
+                        } else {
+                            let selected: HashSet<String> = scan
+                                .items
+                                .iter()
+                                .filter(|it| it.include && !it.duplicate_in_queue)
+                                .map(|it| it.source_path.clone())
+                                .collect();
+                            let found = scan.items.len();
+                            STAGED_IMPORT_UI.with(|s| {
+                                *s.borrow_mut() = Some(StagedImportUiState {
+                                    queue_id: qid.clone(),
+                                    scanning: false,
+                                    committing: false,
+                                    scan_result: Some(scan),
+                                    selected_paths: selected,
+                                });
+                            });
+                            app.set_status(format!(
+                                "Found {} video(s) for review before import.",
+                                format_thousands(found)
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        STAGED_IMPORT_UI.with(|s| *s.borrow_mut() = None);
+                        app.set_error(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(in crate::ui) fn cancel_staged_import_review(&mut self, cx: &mut Context<Self>) {
+        self.backend.cancel_import_scan();
+        STAGED_IMPORT_UI.with(|s| *s.borrow_mut() = None);
+        self.set_status("Staged import review dismissed.");
+        cx.notify();
+    }
+
+    pub(in crate::ui) fn commit_staged_import_review(&mut self, cx: &mut Context<Self>) {
+        let payload = STAGED_IMPORT_UI.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            let st = guard.as_mut()?;
+            if st.scanning || st.committing {
+                return None;
+            }
+            let scan = st.scan_result.as_ref()?;
+            let items: Vec<CommitImportItem> = scan
+                .items
+                .iter()
+                .filter(|it| st.selected_paths.contains(&it.source_path))
+                .map(|it| CommitImportItem {
+                    source_path: it.source_path.clone(),
+                    source_rel_path: it.source_rel_path.clone(),
+                    source_root: it.source_root.clone(),
+                    destination_path: it.destination_path.clone(),
+                    input_bytes: it.input_bytes,
+                    probe: it.probe.clone(),
+                    plan: it.plan.clone(),
+                    unreadable_error: it.unreadable_error.clone(),
+                })
+                .collect();
+            if items.is_empty() {
+                return None;
+            }
+            st.committing = true;
+            Some((
+                st.queue_id.clone(),
+                scan.destination_root.clone(),
+                scan.recipe.clone(),
+                items,
+            ))
+        });
+        let Some((qid, dest_root, recipe, items)) = payload else {
+            self.set_error("Select at least one video to commit.");
+            cx.notify();
+            return;
+        };
+        let count = items.len();
+        self.set_status(format!("Importing {} reviewed video(s)…", format_thousands(count)));
+        cx.notify();
+        let backend = self.backend.clone();
+        let qid_bg = qid.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let added = backend.commit_staged_import(&qid_bg, &dest_root, recipe, items)?;
+                    let meta = backend.ui_meta_snapshot()?;
+                    let rows = backend.load_tab_rows(&qid_bg)?;
+                    Ok::<_, String>((added.len(), meta, rows))
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                STAGED_IMPORT_UI.with(|s| *s.borrow_mut() = None);
+                match res {
+                    Ok((added_n, meta, rows)) => {
+                        app.transcode.active_progress = meta.active_progress.clone();
+                        app.meta = Some(meta);
+                        app.tab_rows_cache.insert(qid.clone(), Arc::new(rows));
+                        app.last_from_cache = false;
+                        app.rebuild_filtered_cache();
+                        app.ensure_posters_warmed_for_active_tab(cx);
+                        app.set_status(format!(
+                            "Committed {} reviewed video(s) to tab (background ffprobe started).",
+                            format_thousands(added_n)
+                        ));
+                    }
+                    Err(err) => app.set_error(err),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(in crate::ui) fn trigger_resume_pending_probes(&mut self, cx: &mut Context<Self>) {
+        if RESUMING_PROBES.with(Cell::get) {
+            return;
+        }
+        RESUMING_PROBES.with(|c| c.set(true));
+        self.set_status("Resuming pending ffprobe metadata scans…");
+        cx.notify();
+        let backend = self.backend.clone();
+        let qid = self.active_queue_id();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { backend.resume_pending_probes(0) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                RESUMING_PROBES.with(|c| c.set(false));
+                match res {
+                    Ok(n) => {
+                        app.set_status(if n > 0 {
+                            format!(
+                                "Resumed background ffprobe for {} pending video(s).",
+                                format_thousands(n)
+                            )
+                        } else {
+                            "All local videos are already probed or actively probing.".to_string()
+                        });
+                        if !qid.is_empty() {
+                            app.ensure_tab_rows_loaded(&qid, true, cx);
+                        }
+                    }
+                    Err(err) => app.set_error(err),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(in crate::ui) fn render_staged_import_review_card(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let state = STAGED_IMPORT_UI.with(|s| s.borrow().clone())?;
+        if state.scanning {
+            return Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .rounded(px(10.0))
+                    .bg(Palette::surface())
+                    .border_1()
+                    .border_color(Palette::accent_border())
+                    .text_xs()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .text_color(Palette::text())
+                            .child(lucide_icon(IconName::FolderOpen, 13.5, Palette::accent_text()))
+                            .child("Scanning paths for staged import review…"),
+                    )
+                    .child(modal_btn(
+                        "staged-imp-cancel-scan",
+                        "Cancel",
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.cancel_staged_import_review(cx);
+                        }),
+                    ))
+                    .into_any_element(),
+            );
+        }
+        let scan = state.scan_result.as_ref()?;
+        let total_items = scan.items.len();
+        let sel_count = state.selected_paths.len();
+        let sel_bytes: u64 = scan
+            .items
+            .iter()
+            .filter(|it| state.selected_paths.contains(&it.source_path))
+            .map(|it| it.input_bytes)
+            .sum();
+        let committing = state.committing;
+
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .p(px(12.0))
+                .rounded(px(10.0))
+                .bg(Palette::surface())
+                .border_1()
+                .border_color(Palette::accent_border())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(7.0))
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(Palette::text())
+                                .child(lucide_icon(
+                                    IconName::FolderOpen,
+                                    13.5,
+                                    Palette::accent_text(),
+                                ))
+                                .child(format!(
+                                    "Staged Import Review · {sel_count} / {total_items} selected ({})",
+                                    format_bytes(sel_bytes)
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(modal_btn(
+                                    "staged-imp-sel-all",
+                                    "All",
+                                    false,
+                                    cx.listener(|_this, _, _, cx| {
+                                        STAGED_IMPORT_UI.with(|slot| {
+                                            if let Some(st) = slot.borrow_mut().as_mut() {
+                                                if let Some(ref sc) = st.scan_result {
+                                                    st.selected_paths = sc
+                                                        .items
+                                                        .iter()
+                                                        .map(|i| i.source_path.clone())
+                                                        .collect();
+                                                }
+                                            }
+                                        });
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(modal_btn(
+                                    "staged-imp-sel-none",
+                                    "None",
+                                    false,
+                                    cx.listener(|_this, _, _, cx| {
+                                        STAGED_IMPORT_UI.with(|slot| {
+                                            if let Some(st) = slot.borrow_mut().as_mut() {
+                                                st.selected_paths.clear();
+                                            }
+                                        });
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(modal_btn(
+                                    "staged-imp-cancel",
+                                    "Cancel",
+                                    false,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.cancel_staged_import_review(cx);
+                                    }),
+                                ))
+                                .child(modal_btn(
+                                    "staged-imp-commit",
+                                    if committing {
+                                        "Importing…".to_string()
+                                    } else {
+                                        format!("Import {sel_count} Video(s)")
+                                    },
+                                    true,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.commit_staged_import_review(cx);
+                                    }),
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .max_h(px(180.0))
+                        .overflow_hidden()
+                        .children(scan.items.iter().take(40).enumerate().map(|(i, item)| {
+                            let checked = state.selected_paths.contains(&item.source_path);
+                            let sp = item.source_path.clone();
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .px(px(8.0))
+                                .py(px(4.0))
+                                .rounded(px(6.0))
+                                .bg(Palette::canvas())
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(7.0))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(checkbox(
+                                            SharedString::from(format!("staged-imp-cb-{i}")),
+                                            checked,
+                                            cx.listener(move |_this, _, _, cx| {
+                                                STAGED_IMPORT_UI.with(|slot| {
+                                                    if let Some(st) = slot.borrow_mut().as_mut() {
+                                                        if !st.selected_paths.remove(&sp) {
+                                                            st.selected_paths.insert(sp.clone());
+                                                        }
+                                                    }
+                                                });
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_color(Palette::text())
+                                                .truncate()
+                                                .child(item.source_rel_path.clone()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_color(Palette::muted())
+                                        .child(format_bytes(item.input_bytes)),
+                                )
+                        })),
+                )
+                .when(total_items > 40, |d| {
+                    d.child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(Palette::muted())
+                            .child(format!("Showing first 40 of {total_items} discovered videos.")),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+
+    pub(in crate::ui) fn render_pending_probes_banner(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.import_progress.is_some() {
+            return None;
+        }
+        let pending_count = self.active_rows().map(|rows| {
+            rows.iter()
+                .filter(|r| {
+                    !r.source_path.starts_with("mock://")
+                        && (r.video_codec.is_empty() || r.duration_secs.is_none())
+                })
+                .count()
+        })?;
+        if pending_count == 0 {
+            return None;
+        }
+        let busy = RESUMING_PROBES.with(Cell::get);
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(8.0))
+                .bg(Palette::surface())
+                .border_1()
+                .border_color(Palette::border_strong())
+                .text_xs()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_color(Palette::muted())
+                        .child(lucide_icon(IconName::Activity, 12.5, Palette::accent_text()))
+                        .child(format!(
+                            "{} video(s) pending media probe metadata",
+                            format_thousands(pending_count)
+                        )),
+                )
+                .child(modal_btn(
+                    "btn-resume-pending-probes",
+                    if busy { "Probing…" } else { "Resume Probes" },
+                    false,
+                    cx.listener(|this, _, _, cx| {
+                        this.trigger_resume_pending_probes(cx);
+                    }),
+                ))
+                .into_any_element(),
+        )
     }
 }

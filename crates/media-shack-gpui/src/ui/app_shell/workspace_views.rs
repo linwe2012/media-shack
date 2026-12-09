@@ -1,4 +1,5 @@
 use gpui_kit::component::scroll::ScrollableElement;
+use super::filters::ColFilterColumn;
 use super::helpers::*;
 use super::state::*;
 use super::MediaShackApp;
@@ -118,7 +119,45 @@ impl MediaShackApp {
                 .child(div().w(px(1.0)).h(px(11.0)).bg(Palette::border_strong()))
         };
 
+        let open_col_flt = self.open_col_filter();
+        let col_flt_btn = |col: ColFilterColumn, id: &'static str, cx: &mut Context<Self>| {
+            let active = self.is_col_filter_active(col) || open_col_flt == Some(col);
+            div()
+                .id(id)
+                .flex_shrink_0()
+                .w(px(16.0))
+                .h(px(16.0))
+                .rounded(px(4.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .bg(if active {
+                    Palette::accent_soft()
+                } else {
+                    rgba(0x00000000)
+                })
+                .hover(|s| s.bg(Palette::hover_bg()))
+                .tooltip(shell_tooltip("Filter column"))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.toggle_col_filter(col);
+                    cx.notify();
+                }))
+                .child(lucide_icon(
+                    IconName::SlidersHorizontal,
+                    10.0,
+                    if active {
+                        Palette::accent_text()
+                    } else {
+                        Palette::muted()
+                    },
+                ))
+        };
+
         div()
+            .relative()
             .flex()
             .flex_col()
             .flex_1()
@@ -261,33 +300,43 @@ impl MediaShackApp {
                     })
                     .child(
                         div()
-                            .id("hdr-name")
                             .flex()
                             .items_center()
                             .gap(px(3.0))
                             .flex_1()
                             .min_w_0()
                             .overflow_hidden()
-                            .cursor_pointer()
-                            .hover(|s| s.text_color(Palette::text()))
-                            .when(
-                                matches!(self.filter.sort_by, SortBy::NameAsc | SortBy::NameDesc),
-                                |el| el.text_color(Palette::text()),
+                            .child(
+                                div()
+                                    .id("hdr-name")
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .cursor_pointer()
+                                    .hover(|s| s.text_color(Palette::text()))
+                                    .when(
+                                        matches!(self.filter.sort_by, SortBy::NameAsc | SortBy::NameDesc),
+                                        |el| el.text_color(Palette::text()),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.filter.sort_by = this.filter.sort_by.toggle(SortBy::NameAsc, SortBy::NameDesc);
+                                        this.rebuild_filtered_cache();
+                                        cx.notify();
+                                    }))
+                                    .child(match active_mode {
+                                        TabType::Explore => "File & Triage",
+                                        TabType::Organize => "Collection File",
+                                        TabType::Repair => "Damaged Clip",
+                                        TabType::Encode => "File",
+                                    })
+                                    .when_some(sort_icon(SortBy::NameAsc, SortBy::NameDesc), |el, ic| {
+                                        el.child(lucide_icon(ic, 11.0, Palette::accent_text()))
+                                    }),
                             )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.filter.sort_by = this.filter.sort_by.toggle(SortBy::NameAsc, SortBy::NameDesc);
-                                this.rebuild_filtered_cache();
-                                cx.notify();
-                            }))
-                            .child(match active_mode {
-                                TabType::Explore => "File & Triage",
-                                TabType::Organize => "Collection File",
-                                TabType::Repair => "Damaged Clip",
-                                TabType::Encode => "File",
-                            })
-                            .when_some(sort_icon(SortBy::NameAsc, SortBy::NameDesc), |el, ic| {
-                                el.child(lucide_icon(ic, 11.0, Palette::accent_text()))
-                            }),
+                            .child(col_flt_btn(ColFilterColumn::File, "hdr-flt-name", cx)),
                     )
                     .when(self.transcode.show_codec_col, |el| {
                         el.child(
@@ -323,6 +372,7 @@ impl MediaShackApp {
                                             el.child(lucide_icon(ic, 11.0, Palette::accent_text()))
                                         }),
                                 )
+                                .child(col_flt_btn(ColFilterColumn::Codec, "hdr-flt-codec", cx))
                                 .child(make_resize_handle("codec", vcols.codec, cx)),
                         )
                     })
@@ -360,6 +410,7 @@ impl MediaShackApp {
                                             el.child(lucide_icon(ic, 11.0, Palette::accent_text()))
                                         }),
                                 )
+                                .child(col_flt_btn(ColFilterColumn::Resolution, "hdr-flt-res", cx))
                                 .child(make_resize_handle("res", vcols.res, cx)),
                         )
                     })
@@ -405,6 +456,7 @@ impl MediaShackApp {
                                             |el, ic| el.child(lucide_icon(ic, 11.0, Palette::accent_text())),
                                         ),
                                 )
+                                .child(col_flt_btn(ColFilterColumn::Duration, "hdr-flt-dur", cx))
                                 .child(make_resize_handle("dur", vcols.dur, cx)),
                         )
                     })
@@ -444,6 +496,7 @@ impl MediaShackApp {
                                         })
                                         .child("Size"),
                                 )
+                                .child(col_flt_btn(ColFilterColumn::Size, "hdr-flt-size", cx))
                                 .child(make_resize_handle("size", vcols.size, cx)),
                         )
                     })
@@ -485,6 +538,7 @@ impl MediaShackApp {
                                         )
                                         .child("Bitrate"),
                                 )
+                                .child(col_flt_btn(ColFilterColumn::Bitrate, "hdr-flt-br", cx))
                                 .child(make_resize_handle("bitrate", vcols.bitrate, cx)),
                         )
                     })
@@ -508,7 +562,18 @@ impl MediaShackApp {
                                     "Status"
                                 })
                                 .when(active_mode != TabType::Explore, |d| {
-                                    d.child(make_resize_handle("status", vcols.status, cx))
+                                    d.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(2.0))
+                                            .child(col_flt_btn(
+                                                ColFilterColumn::Status,
+                                                "hdr-flt-status",
+                                                cx,
+                                            ))
+                                            .child(make_resize_handle("status", vcols.status, cx)),
+                                    )
                                 }),
                         )
                     })
@@ -1325,6 +1390,33 @@ impl MediaShackApp {
                     )
                     .child(Scrollbar::new(&self.transcode.scroll_handle).axis(ScrollbarAxis::Vertical)),
             )
+            })
+            .when_some(open_col_flt, |el, col| {
+                let align_right = matches!(
+                    col,
+                    ColFilterColumn::Size | ColFilterColumn::Bitrate | ColFilterColumn::Status
+                );
+                el.child(
+                    div()
+                        .id("col-flt-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.close_col_filter();
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(28.0))
+                                .when(!align_right, |d| d.left(px(12.0)))
+                                .when(align_right, |d| d.right(px(12.0)))
+                                .child(self.render_col_filter_popover(col, cx)),
+                        ),
+                )
             })
     }
 
@@ -2199,6 +2291,14 @@ impl MediaShackApp {
             container = container.child(self.render_import_progress_card(prog, cx));
         }
 
+        if let Some(staged_card) = self.render_staged_import_review_card(cx) {
+            container = container.child(staged_card);
+        }
+
+        if let Some(probes_banner) = self.render_pending_probes_banner(cx) {
+            container = container.child(probes_banner);
+        }
+
         if self.has_paused_waiting_jobs() {
             if let Some(tab) = active_tab {
                 if !self.transcode.dismissed_paused_banner_tabs.contains(&tab.id) {
@@ -2328,7 +2428,7 @@ impl MediaShackApp {
         }
 
         if total_count == 0 && self.loading_tab_id.is_none() {
-            if self.import_progress.is_some() {
+            if self.import_progress.is_some() || self.has_staged_import_review() {
                 return container;
             }
             let tab_name = active_tab
@@ -2449,6 +2549,18 @@ impl MediaShackApp {
                                 }),
                                 cx.listener(|this, _, _, cx| {
                                     this.trigger_add_files(cx);
+                                }),
+                            ))
+                            .child(choice_pill(
+                                "empty-toggle-review-import",
+                                if Self::review_before_import() {
+                                    "✓ Review files before import"
+                                } else {
+                                    "Review files before import"
+                                },
+                                Self::review_before_import(),
+                                cx.listener(|this, _, _, cx| {
+                                    this.toggle_review_before_import(cx);
                                 }),
                             ))
                             .when(sandbox_blocked, |el| {
@@ -2587,6 +2699,11 @@ impl MediaShackApp {
 
         if active_mode == TabType::Explore {
             container = container.child(self.render_explore_filter_bar(cx));
+            if !self.transcode.stats_view_active {
+                if let Some(fwd_strip) = self.render_explore_forward_ready_strip(cx) {
+                    container = container.child(fwd_strip);
+                }
+            }
         } else if !(active_mode == TabType::Encode
             && self.transcode.queue_view_active
             && !self.transcode.stats_view_active)
@@ -2605,6 +2722,153 @@ impl MediaShackApp {
         } else {
             container.child(self.render_virtualized_table(cx))
         }
+    }
+
+    pub(in crate::ui) fn render_explore_forward_ready_strip(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let meta = self.meta.as_ref()?;
+        let rows = self.active_rows()?;
+        let mut compress_ids = Vec::new();
+        let mut compress_bytes = 0u64;
+        let mut repair_ids = Vec::new();
+        for j in rows.iter() {
+            match meta.job_decisions.get(&j.id).map(String::as_str) {
+                Some("compress_balanced" | "compress_compact") => {
+                    compress_ids.push(j.id.clone());
+                    compress_bytes = compress_bytes.saturating_add(j.effective_bytes());
+                }
+                Some("repair") => {
+                    repair_ids.push(j.id.clone());
+                }
+                _ => {}
+            }
+        }
+        if compress_ids.is_empty() && repair_ids.is_empty() {
+            return None;
+        }
+        let qid = self.active_queue_id();
+        let qid_rep = qid.clone();
+        let qid_enc = qid;
+        let rep_count = repair_ids.len();
+        let comp_count = compress_ids.len();
+
+        Some(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .px(px(12.0))
+                .py(px(7.0))
+                .rounded(px(10.0))
+                .bg(Palette::surface())
+                .border_1()
+                .border_color(Palette::accent_border())
+                .text_xs()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(Palette::text())
+                                .child("Ready to forward:"),
+                        )
+                        .when(comp_count > 0, |d| {
+                            d.child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::ok())
+                                    .child(format!(
+                                        "{comp_count} to Compress ({})",
+                                        format_bytes(compress_bytes)
+                                    )),
+                            )
+                        })
+                        .when(rep_count > 0, |d| {
+                            d.child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::danger())
+                                    .child(format!("{rep_count} to Repair")),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .when(rep_count > 0, |d| {
+                            let ids = repair_ids.clone();
+                            d.child(modal_btn(
+                                "exp-fwd-ready-repair",
+                                format!("Forward {rep_count} → Repair Tab"),
+                                false,
+                                cx.listener(move |this, _, _, cx| {
+                                    match this.backend.forward_resources_to_tab(
+                                        &qid_rep,
+                                        None,
+                                        TabType::Repair,
+                                        &ids,
+                                    ) {
+                                        Ok(dest) => {
+                                            let dest_id = dest.id.clone();
+                                            this.set_status(format!(
+                                                "Forwarded {} clip(s) to \"{}\".",
+                                                ids.len(),
+                                                dest.name
+                                            ));
+                                            this.reload_meta_only(cx);
+                                            this.ensure_tab_rows_loaded(&dest_id, true, cx);
+                                        }
+                                        Err(e) => {
+                                            this.set_error(e);
+                                            cx.notify();
+                                        }
+                                    }
+                                }),
+                            ))
+                        })
+                        .when(comp_count > 0, |d| {
+                            let ids = compress_ids.clone();
+                            d.child(modal_btn(
+                                "exp-fwd-ready-encode",
+                                format!("Forward {comp_count} → Transcode Tab"),
+                                true,
+                                cx.listener(move |this, _, _, cx| {
+                                    match this.backend.forward_resources_to_tab(
+                                        &qid_enc,
+                                        None,
+                                        TabType::Encode,
+                                        &ids,
+                                    ) {
+                                        Ok(dest) => {
+                                            let dest_id = dest.id.clone();
+                                            this.set_status(format!(
+                                                "Forwarded {} clip(s) to \"{}\".",
+                                                ids.len(),
+                                                dest.name
+                                            ));
+                                            this.reload_meta_only(cx);
+                                            this.ensure_tab_rows_loaded(&dest_id, true, cx);
+                                        }
+                                        Err(e) => {
+                                            this.set_error(e);
+                                            cx.notify();
+                                        }
+                                    }
+                                }),
+                            ))
+                        }),
+                )
+                .into_any_element(),
+        )
     }
 
     pub(in crate::ui) fn render_gallery_view(&self, cx: &mut Context<Self>) -> impl IntoElement {

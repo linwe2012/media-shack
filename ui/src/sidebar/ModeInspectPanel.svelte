@@ -2,6 +2,8 @@
   import { settingsView } from "../settings-view.svelte";
   import { emitAppEvent } from "../chrome/events";
   import { sidebarState } from "./sidebar-state.svelte";
+  import PreviewLoopToggle from "../components/PreviewLoopToggle.svelte";
+  import { previewLoopState } from "../components/previewLoop.svelte";
 
   const v = $derived(sidebarState.modeInspect);
 
@@ -45,6 +47,7 @@
   $effect(() => {
     if (videoEl) {
       videoEl.muted = settingsView.previewMuted;
+      videoEl.loop = previewLoopState.enabled;
     }
   });
 </script>
@@ -61,6 +64,7 @@
         <span class="setup-kicker">Preview</span>
         <div class="inline-row" style="gap:8px;">
           {#if settingsView.showInlinePreview && !v.isImage && !v.isMock}
+            <PreviewLoopToggle id="org-ins-toggle-loop" />
             <button
               type="button"
               id="org-ins-toggle-mute"
@@ -114,6 +118,7 @@
                 controls
                 playsinline
                 muted={settingsView.previewMuted}
+                loop={previewLoopState.enabled}
                 preload="metadata"
                 src={v.mediaUrl}
                 poster={posterUrl ?? undefined}

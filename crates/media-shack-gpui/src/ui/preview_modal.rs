@@ -3,9 +3,12 @@ use crate::backend_ext::DecodedComparisonFrames;
 use crate::db::JobRowSummary;
 use crate::models::{JobRecord, JobStatus, SamplePreviewState};
 use crate::mpv_player::{composite_wipe_bgra, DeltaVizMode};
-use crate::ui::components::{lucide_icon, metric_pill, modal_backdrop, modal_btn};
+use crate::ui::components::{
+    lucide_icon, metric_pill, modal_backdrop, modal_btn, sidebar_seg_pair, toolbar_seg_group,
+};
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::time::Duration;
@@ -14,6 +17,7 @@ use std::time::Duration;
 pub enum CompareExpandedPane {
     #[default]
     Split,
+    SideBySide,
     Wipe,
     Original,
     Encoded,
@@ -25,16 +29,20 @@ pub struct PreviewCompareState {
     pub job_id: Option<String>,
     pub source_path: Option<String>,
     pub encoded_path: Option<String>,
+    pub staged_path: Option<String>,
+    pub job_status: Option<JobStatus>,
     pub original_available: bool,
     pub live_mode: bool,
     pub live_paused_for_seek: bool,
     pub playing: bool,
+    pub loop_playback: bool,
     pub play_gen: u64,
     pub expanded_pane: CompareExpandedPane,
     pub wipe_ratio: f64,
     pub show_delta: bool,
     pub viz_mode: DeltaVizMode,
     pub full_res: bool,
+    pub zoom_100: bool,
     pub delta_gain: f64,
     pub timestamp_secs: f64,
     pub max_duration_secs: f64,
@@ -53,16 +61,20 @@ impl Default for PreviewCompareState {
             job_id: None,
             source_path: None,
             encoded_path: None,
+            staged_path: None,
+            job_status: None,
             original_available: false,
             live_mode: false,
             live_paused_for_seek: false,
             playing: false,
+            loop_playback: true,
             play_gen: 0,
             expanded_pane: CompareExpandedPane::Split,
             wipe_ratio: 0.5,
             show_delta: true,
             viz_mode: DeltaVizMode::Rgb,
             full_res: false,
+            zoom_100: false,
             delta_gain: 4.0,
             timestamp_secs: 0.0,
             max_duration_secs: 1.0,
@@ -409,98 +421,40 @@ impl MediaShackApp {
                         )
                     }),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(2.0))
-                    .p(px(2.0))
-                    .rounded(px(7.0))
-                    .bg(Palette::canvas())
-                    .border_1()
-                    .border_color(Palette::border())
-                    .child(
-                        div()
-                            .id("inline-preview-mode-delta")
-                            .flex_1()
-                            .flex()
-                            .justify_center()
-                            .py(px(4.0))
-                            .rounded(px(5.0))
-                            .cursor_pointer()
-                            .text_xs()
-                            .font_weight(if !show_video {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .bg(if !show_video {
-                                Palette::surface_elevated()
-                            } else {
-                                rgba(0x00000000)
-                            })
-                            .text_color(if !show_video {
-                                Palette::text()
-                            } else {
-                                Palette::muted()
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.preview.inline_compare.show_video_player = false;
-                                if this.preview.inline_compare.can_compare
-                                    && this.preview.inline_compare.frames.is_none()
-                                {
-                                    if this.preview.inline_compare.is_encoding {
-                                        if let Some(jid) = this.preview.inline_compare.job_id.clone() {
-                                            this.start_inline_live_delta_loop(&jid, cx);
-                                        }
-                                    } else {
-                                        this.fetch_inline_delta_frames(cx);
-                                    }
-                                }
-                                cx.notify();
-                            }))
-                            .child("Compare"),
-                    )
-                    .child(
-                        div()
-                            .id("inline-preview-mode-video")
-                            .flex_1()
-                            .flex()
-                            .justify_center()
-                            .py(px(4.0))
-                            .rounded(px(5.0))
-                            .cursor_pointer()
-                            .text_xs()
-                            .font_weight(if show_video {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .bg(if show_video {
-                                Palette::surface_elevated()
-                            } else {
-                                rgba(0x00000000)
-                            })
-                            .text_color(if show_video {
-                                Palette::text()
-                            } else {
-                                Palette::muted()
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.preview.inline_compare.show_video_player = true;
-                                let sid = this.preview.inline_compare.live_session_id;
-                                if sid != 0 {
-                                    this.preview.inline_compare.live_session_id = 0;
-                                    this.backend.stop_live_preview_if_session(sid);
-                                }
-                                if !this.preview.preview_compare_open {
-                                    this.backend.release_compare_decoders();
-                                }
-                                cx.notify();
-                            }))
-                            .child("Video"),
-                    ),
-            )
+            .child(sidebar_seg_pair(
+                "inline-preview-mode-delta",
+                "Compare",
+                "inline-preview-mode-video",
+                "Video",
+                !show_video,
+                cx.listener(|this, _, _, cx| {
+                    this.preview.inline_compare.show_video_player = false;
+                    if this.preview.inline_compare.can_compare
+                        && this.preview.inline_compare.frames.is_none()
+                    {
+                        if this.preview.inline_compare.is_encoding {
+                            if let Some(jid) = this.preview.inline_compare.job_id.clone() {
+                                this.start_inline_live_delta_loop(&jid, cx);
+                            }
+                        } else {
+                            this.fetch_inline_delta_frames(cx);
+                        }
+                    }
+                    cx.notify();
+                }),
+                cx.listener(|this, _, _, cx| {
+                    this.preview.inline_compare.show_video_player = true;
+                    let sid = this.preview.inline_compare.live_session_id;
+                    if sid != 0 {
+                        this.preview.inline_compare.live_session_id = 0;
+                        this.backend.stop_live_preview_if_session(sid);
+                    }
+                    if !this.preview.preview_compare_open {
+                        this.backend.release_compare_decoders();
+                    }
+                    cx.notify();
+                }),
+            ))
             .into_any_element()
     }
 
@@ -557,57 +511,26 @@ impl MediaShackApp {
                         )
                     }),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(2.0))
-                    .p(px(2.0))
-                    .rounded(px(7.0))
-                    .bg(Palette::canvas())
-                    .border_1()
-                    .border_color(Palette::border())
-                    .child(
-                        div()
-                            .id("inline-delta-tab-cmp")
-                            .flex_1()
-                            .flex()
-                            .justify_center()
-                            .py(px(4.0))
-                            .rounded(px(5.0))
-                            .bg(Palette::surface_elevated())
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(Palette::text())
-                            .child("Compare"),
-                    )
-                    .child(
-                        div()
-                            .id("inline-delta-tab-vid")
-                            .flex_1()
-                            .flex()
-                            .justify_center()
-                            .py(px(4.0))
-                            .rounded(px(5.0))
-                            .cursor_pointer()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(Palette::muted())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.preview.inline_compare.show_video_player = true;
-                                let sid = this.preview.inline_compare.live_session_id;
-                                if sid != 0 {
-                                    this.preview.inline_compare.live_session_id = 0;
-                                    this.backend.stop_live_preview_if_session(sid);
-                                }
-                                if !this.preview.preview_compare_open {
-                                    this.backend.release_compare_decoders();
-                                }
-                                cx.notify();
-                            }))
-                            .child("Video"),
-                    ),
-            );
+            .child(sidebar_seg_pair(
+                "inline-delta-tab-cmp",
+                "Compare",
+                "inline-delta-tab-vid",
+                "Video",
+                true,
+                cx.listener(|_this, _, _, _cx| {}),
+                cx.listener(|this, _, _, cx| {
+                    this.preview.inline_compare.show_video_player = true;
+                    let sid = this.preview.inline_compare.live_session_id;
+                    if sid != 0 {
+                        this.preview.inline_compare.live_session_id = 0;
+                        this.backend.stop_live_preview_if_session(sid);
+                    }
+                    if !this.preview.preview_compare_open {
+                        this.backend.release_compare_decoders();
+                    }
+                    cx.notify();
+                }),
+            ));
 
         if ic.can_compare {
             let max_d = ic.max_duration_secs.max(1.0);
@@ -1003,20 +926,25 @@ impl MediaShackApp {
         };
         let keep_viz = self.preview.compare_state.viz_mode;
         let keep_gain = self.preview.compare_state.delta_gain.clamp(4.0, 32.0);
+        let keep_loop = self.preview.compare_state.loop_playback;
         let mut cs = PreviewCompareState {
             job_id: Some(job.id.clone()),
             source_path: Some(job.source_path.clone()),
             encoded_path,
+            staged_path: job.staged_path.clone(),
+            job_status: Some(job.status),
             original_available,
             live_mode: is_encoding,
             live_paused_for_seek: false,
             playing: false,
+            loop_playback: keep_loop,
             play_gen: self.preview.compare_state.play_gen.wrapping_add(1),
             expanded_pane: CompareExpandedPane::Split,
             wipe_ratio: 0.5,
             show_delta: true,
             viz_mode: keep_viz,
             full_res: false,
+            zoom_100: false,
             delta_gain: keep_gain,
             timestamp_secs: init_ts,
             max_duration_secs: dur_secs.max(1.0),
@@ -1081,9 +1009,9 @@ impl MediaShackApp {
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
-                .timer(Duration::from_millis(75))
+                .timer(Duration::from_millis(33))
                 .await;
-            let (keep_going, full_res, show_delta, delta_gain, viz_mode) = this
+            let (keep_going, full_res, show_delta, delta_gain, viz_mode, src_opt, enc_opt) = this
                 .update(cx, |app, _| {
                     (
                         app.preview.preview_compare_open
@@ -1094,9 +1022,11 @@ impl MediaShackApp {
                         app.preview.compare_state.show_delta,
                         app.preview.compare_state.delta_gain,
                         app.preview.compare_state.viz_mode,
+                        app.preview.compare_state.source_path.clone(),
+                        app.preview.compare_state.encoded_path.clone(),
                     )
                 })
-                .unwrap_or((false, false, true, 4.0, DeltaVizMode::Rgb));
+                .unwrap_or((false, false, true, 4.0, DeltaVizMode::Rgb, None, None));
             if !keep_going {
                 backend.set_compare_pair_playing(false);
                 break;
@@ -1110,6 +1040,7 @@ impl MediaShackApp {
                     )
                 })
                 .await;
+            let mut loop_reset = false;
             let continue_loop = this
                 .update(cx, |app, cx| {
                     if !app.preview.preview_compare_open
@@ -1126,6 +1057,12 @@ impl MediaShackApp {
                                 app.preview.compare_state.max_duration_secs = dur;
                             }
                             if eof {
+                                if app.preview.compare_state.loop_playback {
+                                    loop_reset = true;
+                                    app.preview.compare_state.timestamp_secs = 0.0;
+                                    cx.notify();
+                                    return true;
+                                }
                                 app.preview.compare_state.playing = false;
                                 app.backend.set_compare_pair_playing(false);
                                 cx.notify();
@@ -1147,6 +1084,33 @@ impl MediaShackApp {
                 .unwrap_or(false);
             if !continue_loop {
                 break;
+            }
+            if loop_reset {
+                if let (Some(src), Some(enc)) = (src_opt, enc_opt) {
+                    let backend_bg = backend.clone();
+                    let seek_res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let r = backend_bg.get_sample_comparison_pair(
+                                &src, &enc, 0.0, 0.0, full_res, show_delta, delta_gain, viz_mode,
+                            );
+                            backend_bg.set_compare_pair_playing(true);
+                            r
+                        })
+                        .await;
+                    let _ = this.update(cx, |app, cx| {
+                        if app.preview.preview_compare_open
+                            && app.preview.compare_state.playing
+                            && app.preview.compare_state.play_gen == play_gen
+                        {
+                            if let Ok(frames) = seek_res {
+                                app.preview.compare_state.frames = Some(frames);
+                                app.preview.compare_state.timestamp_secs = 0.0;
+                                cx.notify();
+                            }
+                        }
+                    });
+                }
             }
         })
         .detach();
@@ -1425,9 +1389,14 @@ impl MediaShackApp {
 
     pub(super) fn render_preview_compare_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let cs = &self.preview.compare_state;
-        let sample_opt = cs.sample_state.as_ref();
+        let sample_opt = cs
+            .sample_state
+            .as_ref()
+            .filter(|st| cs.job_id.as_deref() == Some(st.job_id.as_str()));
         let frames = cs.frames.as_ref();
         let is_heatmap = cs.viz_mode == DeltaVizMode::Heatmap;
+        let is_staged =
+            cs.staged_path.is_some() && cs.job_status != Some(JobStatus::Completed);
         let can_play_pair =
             !cs.live_mode && cs.encoded_path.is_some() && cs.original_available;
         let wipe_image = if cs.expanded_pane == CompareExpandedPane::Wipe {
@@ -1488,10 +1457,15 @@ impl MediaShackApp {
                                         .truncate()
                                         .child(if cs.live_mode {
                                             "Live Delta Window"
+                                        } else if is_staged {
+                                            "Live Delta Window (Staged Output)"
                                         } else {
                                             "Live Delta Window (Finished Output)"
                                         }),
                                 )
+                                .when(is_staged, |d| {
+                                    d.child(metric_pill("Staged Output (Awaiting Publish)".to_string()))
+                                })
                                 .when_some(frames.and_then(|f| f.psnr_db), |d, psnr| {
                                     d.child(metric_pill(format!("PSNR {psnr:.1} dB")))
                                 })
@@ -1499,16 +1473,39 @@ impl MediaShackApp {
                                     d.child(metric_pill(format!("Delta MAE {mae:.2}%")))
                                 }),
                         )
-                        .child(modal_btn(
-                            "cmp-close",
-                            "Close",
-                            false,
-                            cx.listener(|this, _, _, cx| {
-                                this.close_preview_compare_modal(cx);
-                            }),
-                        )),
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .when(is_staged, |d| {
+                                    if let Some(jid) = cs.job_id.clone() {
+                                        d.child(modal_btn(
+                                            "cmp-reveal-staged",
+                                            "Reveal Staged",
+                                            false,
+                                            cx.listener(move |this, _, _, cx| {
+                                                if let Err(err) = this.backend.reveal_staged_file(&jid) {
+                                                    this.preview.compare_state.error = Some(err);
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        ))
+                                    } else {
+                                        d
+                                    }
+                                })
+                                .child(modal_btn(
+                                    "cmp-close",
+                                    "Close",
+                                    false,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.close_preview_compare_modal(cx);
+                                    }),
+                                )),
+                        ),
                 )
-                // Row 2: Delta visualization, gain, layout, and resolution controls
+                // Row 2: Delta visualization, gain, layout, zoom, and resolution controls
                 .child(
                     div()
                         .flex()
@@ -1534,6 +1531,13 @@ impl MediaShackApp {
                                     cx.listener(|this, _, _, cx| {
                                         this.preview.compare_state.show_delta =
                                             !this.preview.compare_state.show_delta;
+                                        if !this.preview.compare_state.show_delta
+                                            && this.preview.compare_state.expanded_pane
+                                                == CompareExpandedPane::Delta
+                                        {
+                                            this.preview.compare_state.expanded_pane =
+                                                CompareExpandedPane::Split;
+                                        }
                                         if this.preview.compare_state.show_delta {
                                             let gain = this.preview.compare_state.delta_gain;
                                             let viz = this.preview.compare_state.viz_mode;
@@ -1601,41 +1605,91 @@ impl MediaShackApp {
                         .child(
                             div()
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
                                 .gap(px(6.0))
+                                .child(
+                                    toolbar_seg_group()
+                                        .child(modal_btn(
+                                            "cmp-layout-split",
+                                            "Split",
+                                            cs.expanded_pane == CompareExpandedPane::Split,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.preview.compare_state.expanded_pane =
+                                                    CompareExpandedPane::Split;
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(modal_btn(
+                                            "cmp-layout-sbs",
+                                            "Side-by-Side",
+                                            cs.expanded_pane == CompareExpandedPane::SideBySide,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.preview.compare_state.expanded_pane =
+                                                    CompareExpandedPane::SideBySide;
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(modal_btn(
+                                            "cmp-layout-wipe",
+                                            "Wipe",
+                                            cs.expanded_pane == CompareExpandedPane::Wipe,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.preview.compare_state.expanded_pane =
+                                                    CompareExpandedPane::Wipe;
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(modal_btn(
+                                            "cmp-layout-orig",
+                                            "Orig",
+                                            cs.expanded_pane == CompareExpandedPane::Original,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.preview.compare_state.expanded_pane =
+                                                    CompareExpandedPane::Original;
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(modal_btn(
+                                            "cmp-layout-enc",
+                                            "Enc",
+                                            cs.expanded_pane == CompareExpandedPane::Encoded,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.preview.compare_state.expanded_pane =
+                                                    CompareExpandedPane::Encoded;
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .when(cs.show_delta, |g| {
+                                            g.child(modal_btn(
+                                                "cmp-layout-delta",
+                                                "Delta",
+                                                cs.expanded_pane == CompareExpandedPane::Delta,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.preview.compare_state.expanded_pane =
+                                                        CompareExpandedPane::Delta;
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                        }),
+                                )
                                 .child(modal_btn(
-                                    "cmp-toggle-expand",
-                                    match cs.expanded_pane {
-                                        CompareExpandedPane::Split => "Layout: Split",
-                                        CompareExpandedPane::Wipe => "Layout: Wipe",
-                                        CompareExpandedPane::Original => "Expand: Original",
-                                        CompareExpandedPane::Encoded => "Expand: Encoded",
-                                        CompareExpandedPane::Delta => "Expand: Delta",
+                                    "cmp-toggle-zoom",
+                                    if cs.zoom_100 {
+                                        "Zoom: 100%"
+                                    } else {
+                                        "Zoom: Fit"
                                     },
-                                    cs.expanded_pane != CompareExpandedPane::Split,
+                                    cs.zoom_100,
                                     cx.listener(|this, _, _, cx| {
-                                        this.preview.compare_state.expanded_pane =
-                                            match this.preview.compare_state.expanded_pane {
-                                                CompareExpandedPane::Split => {
-                                                    CompareExpandedPane::Wipe
-                                                }
-                                                CompareExpandedPane::Wipe => {
-                                                    CompareExpandedPane::Original
-                                                }
-                                                CompareExpandedPane::Original => {
-                                                    CompareExpandedPane::Encoded
-                                                }
-                                                CompareExpandedPane::Encoded => {
-                                                    if this.preview.compare_state.show_delta {
-                                                        CompareExpandedPane::Delta
-                                                    } else {
-                                                        CompareExpandedPane::Split
-                                                    }
-                                                }
-                                                CompareExpandedPane::Delta => {
-                                                    CompareExpandedPane::Split
-                                                }
-                                            };
+                                        let next = !this.preview.compare_state.zoom_100;
+                                        this.preview.compare_state.zoom_100 = next;
+                                        if next && !this.preview.compare_state.full_res {
+                                            this.preview.compare_state.full_res = true;
+                                            if !this.preview.compare_state.live_mode {
+                                                this.fetch_sample_comparison_frames(cx);
+                                            }
+                                        }
                                         cx.notify();
                                     }),
                                 ))
@@ -1729,34 +1783,48 @@ impl MediaShackApp {
                         .gap(px(10.0))
                         .when(cs.expanded_pane == CompareExpandedPane::Wipe, |d| {
                             d.child(frame_pane(
+                                "cmp-pane-wipe",
                                 "Split Wipe (Original ◀ | ▶ Encoded)",
                                 wipe_image,
                                 cs.loading,
+                                cs.zoom_100,
                             ))
                         })
                         .when(
                             matches!(
                                 cs.expanded_pane,
-                                CompareExpandedPane::Split | CompareExpandedPane::Original
+                                CompareExpandedPane::Split
+                                    | CompareExpandedPane::SideBySide
+                                    | CompareExpandedPane::Original
                             ),
                             |d| {
                                 d.child(frame_pane(
+                                    "cmp-pane-orig",
                                     "Original Source",
                                     frames.and_then(|f| f.orig_image.clone()),
                                     cs.loading,
+                                    cs.zoom_100,
                                 ))
                             },
                         )
                         .when(
                             matches!(
                                 cs.expanded_pane,
-                                CompareExpandedPane::Split | CompareExpandedPane::Encoded
+                                CompareExpandedPane::Split
+                                    | CompareExpandedPane::SideBySide
+                                    | CompareExpandedPane::Encoded
                             ),
                             |d| {
                                 d.child(frame_pane(
-                                    "Encoded Output",
+                                    "cmp-pane-enc",
+                                    if is_staged {
+                                        "Encoded (Staged)"
+                                    } else {
+                                        "Encoded Output"
+                                    },
                                     frames.and_then(|f| f.enc_image.clone()),
                                     cs.loading,
+                                    cs.zoom_100,
                                 ))
                             },
                         )
@@ -1768,6 +1836,7 @@ impl MediaShackApp {
                                 ),
                             |d| {
                                 d.child(frame_pane(
+                                    "cmp-pane-delta",
                                     if is_heatmap {
                                         "Delta Heatmap"
                                     } else {
@@ -1775,6 +1844,7 @@ impl MediaShackApp {
                                     },
                                     frames.and_then(|f| f.delta_image.clone()),
                                     cs.loading,
+                                    cs.zoom_100,
                                 ))
                             },
                         ),
@@ -1906,6 +1976,16 @@ impl MediaShackApp {
                                             cx.notify();
                                         }),
                                     ))
+                                    .child(modal_btn(
+                                        "cmp-loop-toggle",
+                                        if cs.loop_playback { "Loop: On" } else { "Loop: Off" },
+                                        cs.loop_playback,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.preview.compare_state.loop_playback =
+                                                !this.preview.compare_state.loop_playback;
+                                            cx.notify();
+                                        }),
+                                    ))
                                 })
                                 .when(cs.live_mode && cs.live_paused_for_seek, |d| {
                                     d.child(modal_btn(
@@ -1980,9 +2060,11 @@ impl MediaShackApp {
 }
 
 fn frame_pane(
+    id: &'static str,
     title: &'static str,
     image_opt: Option<std::sync::Arc<RenderImage>>,
     loading: bool,
+    zoom_100: bool,
 ) -> impl IntoElement {
     div()
         .flex()
@@ -2009,7 +2091,40 @@ fn frame_pane(
                 .text_color(Palette::text())
                 .child(title),
         )
-        .child(
+        .child(if zoom_100 {
+            div()
+                .id(id)
+                .relative()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .p(px(6.0))
+                .when_some(image_opt, |d, rimg| {
+                    let sz = rimg.size(0);
+                    let nat_w = sz.width.0.max(1) as f32;
+                    let nat_h = sz.height.0.max(1) as f32;
+                    d.child(img(rimg).w(px(nat_w)).h(px(nat_h)))
+                })
+                .when(loading, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .top(px(8.0))
+                            .left(px(8.0))
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .rounded_full()
+                            .bg(rgba(0x000000A8))
+                            .border_1()
+                            .border_color(rgba(0xFFFFFF2E))
+                            .text_xs()
+                            .text_color(rgb(0xE4E4E7))
+                            .child("Decoding frame…"),
+                    )
+                })
+                .overflow_scrollbar()
+                .into_any_element()
+        } else {
             div()
                 .relative()
                 .flex()
@@ -2044,8 +2159,9 @@ fn frame_pane(
                             .text_color(rgb(0xE4E4E7))
                             .child("Decoding frame…"),
                     )
-                }),
-        )
+                })
+                .into_any_element()
+        })
 }
 
 fn inline_delta_pane(

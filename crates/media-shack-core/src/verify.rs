@@ -59,6 +59,9 @@ pub fn verify_staged_output(
         }
     };
 
+    let tolerant_decode = recipe.tolerant_decode
+        || crate::planner::requires_tolerant_decode(source_path, source_probe);
+
     let mut mismatches: Vec<String> = Vec::new();
     let expected_tracks: Vec<&TrackDecision> = plan
         .tracks
@@ -120,7 +123,7 @@ pub fn verify_staged_output(
                             src.rotation, actual.rotation
                         ));
                     }
-                    if !recipe.tolerant_decode {
+                    if !tolerant_decode {
                         check_stream_duration(src, actual, &mut mismatches);
                     }
                 }
@@ -172,7 +175,7 @@ pub fn verify_staged_output(
     }
 
     // Format duration / completeness check
-    if recipe.tolerant_decode {
+    if tolerant_decode {
         if let Some(od) = out_probe.format.duration_secs {
             if od <= 0.0 {
                 mismatches.push("Tolerant decode produced 0s output duration".to_string());
@@ -249,12 +252,12 @@ pub fn verify_staged_output(
         output_bytes,
         full_decode_verified: full_decode_ok,
         summary: if full_decode_ok {
-            if recipe.tolerant_decode {
+            if tolerant_decode {
                 "Verified structure and full A/V decode (tolerant decode)".to_string()
             } else {
                 "Verified structure, timing, and full A/V decode".to_string()
             }
-        } else if recipe.tolerant_decode {
+        } else if tolerant_decode {
             "Verified structure and streams (tolerant decode)".to_string()
         } else {
             "Verified structure, streams, and timing".to_string()

@@ -127,31 +127,52 @@ impl AssetSource for CombinedAssets {
 
 #[cfg(target_os = "macos")]
 static APP_ICON_DARK_PNG: &[u8] = include_bytes!("../assets/icons/icon.png");
-
 #[cfg(target_os = "macos")]
-fn apply_macos_dock_icon() {
-    use objc2::runtime::AnyObject;
-    use objc2::{class, msg_send};
+static APP_ICON_LIGHT_PNG: &[u8] = include_bytes!("../../../src-tauri/icons/icon-light.png");
 
-    unsafe {
-        let ns_data: *mut AnyObject = msg_send![
-            class!(NSData),
-            dataWithBytes: APP_ICON_DARK_PNG.as_ptr() as *const std::ffi::c_void,
-            length: APP_ICON_DARK_PNG.len()
-        ];
-        if ns_data.is_null() {
-            return;
+/// Switches the application Dock / taskbar icon to match the selected theme
+/// (`"light"`, `"dark"`, `"high-contrast"`, or `"auto"`), matching Tauri's `set_app_icon_theme`.
+pub fn set_app_icon_theme(theme: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2::runtime::AnyObject;
+        use objc2::{class, msg_send};
+
+        let use_light = match theme {
+            "light" => true,
+            "dark" | "high-contrast" => false,
+            _ => Palette::is_light(),
+        };
+        let bytes = if use_light {
+            APP_ICON_LIGHT_PNG
+        } else {
+            APP_ICON_DARK_PNG
+        };
+
+        unsafe {
+            let ns_data: *mut AnyObject = msg_send![
+                class!(NSData),
+                dataWithBytes: bytes.as_ptr() as *const std::ffi::c_void,
+                length: bytes.len()
+            ];
+            if ns_data.is_null() {
+                return;
+            }
+            let alloc_img: *mut AnyObject = msg_send![class!(NSImage), alloc];
+            let ns_image: *mut AnyObject = msg_send![alloc_img, initWithData: ns_data];
+            if ns_image.is_null() {
+                return;
+            }
+            let ns_app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+            if !ns_app.is_null() {
+                let _: () = msg_send![ns_app, setApplicationIconImage: ns_image];
+            }
+            let _: () = msg_send![ns_image, release];
         }
-        let alloc_img: *mut AnyObject = msg_send![class!(NSImage), alloc];
-        let ns_image: *mut AnyObject = msg_send![alloc_img, initWithData: ns_data];
-        if ns_image.is_null() {
-            return;
-        }
-        let ns_app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
-        if !ns_app.is_null() {
-            let _: () = msg_send![ns_app, setApplicationIconImage: ns_image];
-        }
-        let _: () = msg_send![ns_image, release];
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = theme;
     }
 }
 
@@ -242,6 +263,8 @@ impl StartupShell {
                 match boot_res {
                     Ok(bundle) => {
                         let app = cx.new(|cx| MediaShackApp::from_boot_bundle(bundle, window, cx));
+                        let theme = app.read(cx).active_theme_name();
+                        set_app_icon_theme(&theme);
                         shell.phase = BootPhase::Ready(app);
                     }
                     Err(err) => {
@@ -449,8 +472,7 @@ fn main() {
             gpui_kit::init(cx);
             apply_warm_charcoal_theme(cx);
 
-            #[cfg(target_os = "macos")]
-            apply_macos_dock_icon();
+            set_app_icon_theme("auto");
 
             let initial_bg = Palette::desired_window_background();
             let bounds = Bounds::centered(None, size(px(1200.0), px(760.0)), cx);

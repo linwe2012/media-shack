@@ -1312,6 +1312,125 @@ impl MediaShackApp {
                 );
             }
         }
+        if !job.source_path.starts_with("mock://") {
+            let file_key_imp = job.source_path.clone();
+            let file_key_emb = job.source_path.clone();
+            let q_imp = qid.clone();
+            let emb_tags = self
+                .organize_ui
+                .overview
+                .as_ref()
+                .and_then(|ov| ov.job_tags.get(&job.id))
+                .cloned()
+                .unwrap_or_default();
+            let exif_ok = self.settings.optional_tools.exiftool_path.is_some();
+            cards.push(
+                sidebar_card()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_xs()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::text())
+                                    .child("ExifTool & Sidecar Metadata"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(if exif_ok {
+                                        Palette::ok()
+                                    } else {
+                                        Palette::muted()
+                                    })
+                                    .child(if exif_ok {
+                                        "ExifTool ready"
+                                    } else {
+                                        "FFmpeg fallback"
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(6.0))
+                            .child(modal_btn(
+                                "org-jd-import-sidecar",
+                                "Import Sidecar",
+                                false,
+                                cx.listener(move |this, _, _, cx| {
+                                    let backend = this.backend.clone();
+                                    let fk = file_key_imp.clone();
+                                    let q = q_imp.clone();
+                                    this.set_status("Importing sidecar metadata…");
+                                    cx.notify();
+                                    cx.spawn(async move |this, cx| {
+                                        let res = cx
+                                            .background_executor()
+                                            .spawn(async move {
+                                                backend.metadata_import_sidecar(
+                                                    &fk,
+                                                    crate::backend_ext::ConflictPolicy::Merge,
+                                                )
+                                            })
+                                            .await;
+                                        let _ = this.update(cx, |app, cx| {
+                                            match res {
+                                                Ok(rep) => {
+                                                    app.set_status(format!(
+                                                        "Sidecar import ({}): {}",
+                                                        rep.status, rep.message
+                                                    ));
+                                                    if !q.is_empty() {
+                                                        app.refresh_organize_overview(&q);
+                                                    }
+                                                }
+                                                Err(e) => app.set_error(e),
+                                            }
+                                            cx.notify();
+                                        });
+                                    })
+                                    .detach();
+                                }),
+                            ))
+                            .child(modal_btn(
+                                "org-jd-write-embedded",
+                                "Write Embedded",
+                                false,
+                                cx.listener(move |this, _, _, cx| {
+                                    let backend = this.backend.clone();
+                                    let fk = file_key_emb.clone();
+                                    let tags_bg = emb_tags.clone();
+                                    this.set_status("Writing embedded metadata (lossless)…");
+                                    cx.notify();
+                                    cx.spawn(async move |this, cx| {
+                                        let res = cx
+                                            .background_executor()
+                                            .spawn(async move {
+                                                backend.metadata_write_embedded(
+                                                    &fk, &tags_bg, None, None,
+                                                )
+                                            })
+                                            .await;
+                                        let _ = this.update(cx, |app, cx| {
+                                            match res {
+                                                Ok(msg) => app.set_status(msg),
+                                                Err(e) => app.set_error(e),
+                                            }
+                                            cx.notify();
+                                        });
+                                    })
+                                    .detach();
+                                }),
+                            )),
+                    )
+                    .into_any_element(),
+            );
+        }
         cards
     }
 }

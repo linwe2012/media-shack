@@ -503,6 +503,35 @@ impl MediaShackApp {
                         .flex()
                         .flex_wrap()
                         .gap(px(5.0))
+                        .child({
+                            let fname = row.filename_ref().to_string();
+                            detail_pill_btn(
+                                "jd-copy-filename",
+                                IconName::Copy,
+                                "Copy filename",
+                                false,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(fname.clone()));
+                                    this.set_status("Copied filename to clipboard.");
+                                    cx.notify();
+                                }),
+                            )
+                        })
+                        .child({
+                            let jid = job_id.clone();
+                            detail_pill_btn(
+                                "jd-forward",
+                                IconName::Send,
+                                "Forward →",
+                                false,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.selected_ids.insert(jid.clone());
+                                    this.persist_selected_ids();
+                                    this.forward_menu_open = true;
+                                    cx.notify();
+                                }),
+                            )
+                        })
                         .when(effective_status == JobStatus::Listed, |d| {
                             let jid = job_id.clone();
                             let qid = self.active_queue_id();

@@ -6,6 +6,24 @@
     type OrganizeLargestEntry,
     type OrganizeFaceClusterView,
   } from "./organize-state.svelte";
+  import SwitchRow from "../components/SwitchRow.svelte";
+  import { showToast } from "../chrome/chrome.svelte";
+
+  interface SimilarioSettings {
+    cropdetect: boolean;
+    use_audio: boolean;
+    duration_tolerance_pct: number;
+    window_count: number;
+    skip_secs: number;
+  }
+
+  const DEFAULT_SIMILARIO: SimilarioSettings = {
+    cropdetect: true,
+    use_audio: false,
+    duration_tolerance_pct: 20,
+    window_count: 5,
+    skip_secs: 15,
+  };
 
   let clearingCache = $state(false);
   let batchTagText = $state("");
@@ -15,6 +33,106 @@
   let faceNameDrafts = $state<Record<string, string>>({});
   let faceLabelBusy = $state<Record<string, boolean>>({});
   let faceCropUrls = $state<Record<string, string>>({});
+
+  // T3: Similario perceptual similarity settings
+  let similario = $state<SimilarioSettings>({ ...DEFAULT_SIMILARIO });
+  let similarioLoaded = $state(false);
+  let similarioSaving = $state(false);
+
+  // T3: Custom visual tag vocabulary
+  let customVocab = $state<string[]>([]);
+  let customVocabLoaded = $state(false);
+  let customVocabDraft = $state("");
+  let customVocabSaving = $state(false);
+
+  $effect(() => {
+    if (organizeState.activeSubtab === "duplicates" && !similarioLoaded) {
+      similarioLoaded = true;
+      void window.__TAURI__.core
+        .invoke<SimilarioSettings>("get_similario_settings")
+        .then((s) => {
+          similario = s;
+        })
+        .catch(() => {
+          similarioLoaded = false;
+        });
+    }
+  });
+
+  $effect(() => {
+    if (organizeState.activeSubtab === "watermarks" && !customVocabLoaded) {
+      customVocabLoaded = true;
+      void window.__TAURI__.core
+        .invoke<string[]>("get_visual_tag_custom_vocab")
+        .then((tags) => {
+          customVocab = tags;
+        })
+        .catch(() => {
+          customVocabLoaded = false;
+        });
+    }
+  });
+
+  async function saveSimilarioSettings(next: SimilarioSettings = similario) {
+    if (similarioSaving) return;
+    similarioSaving = true;
+    try {
+      const saved = await window.__TAURI__.core.invoke<SimilarioSettings>("set_similario_settings", {
+        settings: {
+          cropdetect: Boolean(next.cropdetect),
+          use_audio: Boolean(next.use_audio),
+          duration_tolerance_pct: Number(next.duration_tolerance_pct) || 20,
+          window_count: Math.round(Number(next.window_count) || 5),
+          skip_secs: Number(next.skip_secs) || 0,
+        },
+      });
+      similario = saved;
+      showToast("Saved perceptual similarity tuning.", "ok");
+    } catch (err) {
+      showToast(`Failed to save similarity settings: ${String(err)}`, "warn");
+    } finally {
+      similarioSaving = false;
+    }
+  }
+
+  async function persistCustomVocab(nextTags: string[], message: string) {
+    if (customVocabSaving) return;
+    customVocabSaving = true;
+    try {
+      const saved = await window.__TAURI__.core.invoke<string[]>("set_visual_tag_custom_vocab", {
+        tags: nextTags,
+      });
+      customVocab = saved;
+      showToast(message, "ok");
+    } catch (err) {
+      showToast(`Failed to update custom tag vocabulary: ${String(err)}`, "warn");
+    } finally {
+      customVocabSaving = false;
+    }
+  }
+
+  async function handleAddCustomVocab() {
+    const incoming = customVocabDraft
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (!incoming.length) return;
+    const merged = [...customVocab];
+    const seen = new Set(merged.map((t) => t.toLowerCase()));
+    for (const tag of incoming) {
+      if (!seen.has(tag.toLowerCase())) {
+        seen.add(tag.toLowerCase());
+        merged.push(tag);
+      }
+    }
+    await persistCustomVocab(merged, `Saved ${merged.length} custom visual tag${merged.length === 1 ? "" : "s"}.`);
+    customVocabDraft = "";
+  }
+
+  async function handleRemoveCustomVocab(tag: string) {
+    const next = customVocab.filter((t) => t !== tag);
+    await persistCustomVocab(next, `Removed "${tag}" from custom vocabulary.`);
+  }
 
   let lastCheckShift = false;
 
@@ -379,6 +497,87 @@
         >{clearingCache ? "Deleting…" : "Delete Hash Cache"}</button>
       </div>
     </div>
+    <details class="setup-card" id="org-similario-card">
+      <summary class="setup-row-between" style="cursor:pointer;list-style:none;">
+        <span class="setup-kicker" style="margin:0;">Perceptual Similarity Tuning (Similario)</span>
+        <span class="muted tabular-nums" style="font-size:11px;">
+          {similario.cropdetect ? "Cropdetect" : "Full frame"} · {similario.use_audio ? "Video+Audio" : "Video only"} · ±{similario.duration_tolerance_pct}% dur · {similario.window_count} windows
+        </span>
+      </summary>
+      <div class="sidebar-panel-stack" style="gap:8px;margin-top:10px;">
+        <SwitchRow
+          id="org-sim-cropdetect"
+          variant="row"
+          title="Auto-crop black bars (cropdetect)"
+          subtitle="Ignores letterbox/pillarbox borders when matching perceptual frames."
+          checked={similario.cropdetect}
+          disabled={similarioSaving}
+          onchange={(checked) => { similario.cropdetect = checked; }}
+        />
+        <SwitchRow
+          id="org-sim-audio"
+          variant="row"
+          title="Use audio fingerprint"
+          subtitle="Combines audio similarity with visual frame hashes when audio tracks exist."
+          checked={similario.use_audio}
+          disabled={similarioSaving}
+          onchange={(checked) => { similario.use_audio = checked; }}
+        />
+        <div class="inline-row" style="gap:10px;flex-wrap:wrap;">
+          <label class="field-block" style="flex:1;min-width:130px;">
+            <span class="field-label">Duration tolerance (%)</span>
+            <input
+              id="org-sim-dur-tol"
+              class="full-input tabular-nums"
+              type="number"
+              min="5"
+              max="100"
+              step="1"
+              bind:value={similario.duration_tolerance_pct}
+            />
+          </label>
+          <label class="field-block" style="flex:1;min-width:110px;">
+            <span class="field-label">Sample windows (3–10)</span>
+            <input
+              id="org-sim-windows"
+              class="full-input tabular-nums"
+              type="number"
+              min="3"
+              max="10"
+              step="1"
+              bind:value={similario.window_count}
+            />
+          </label>
+          <label class="field-block" style="flex:1;min-width:120px;">
+            <span class="field-label">Intro/outro skip (sec)</span>
+            <input
+              id="org-sim-skip"
+              class="full-input tabular-nums"
+              type="number"
+              min="0"
+              max="60"
+              step="1"
+              bind:value={similario.skip_secs}
+            />
+          </label>
+        </div>
+        <div class="inline-row" style="gap:8px;justify-content:flex-end;">
+          <button
+            type="button"
+            class="btn btn-sm btn-secondary"
+            disabled={similarioSaving}
+            onclick={() => saveSimilarioSettings({ ...DEFAULT_SIMILARIO })}
+          >Reset Defaults</button>
+          <button
+            type="button"
+            id="org-sim-save"
+            class="btn btn-sm btn-primary"
+            disabled={similarioSaving}
+            onclick={() => saveSimilarioSettings()}
+          >{similarioSaving ? "Saving…" : "Save Tuning"}</button>
+        </div>
+      </div>
+    </details>
     <div class="summary-hero-card">
       <div>
         <strong style="font-size:14px;">{d.totalGroupsCount.toLocaleString()} Exact / Similar Group{d.totalGroupsCount === 1 ? "" : "s"}</strong>
@@ -518,6 +717,65 @@
         </button>
       </div>
     </div>
+
+    <details class="setup-card" id="org-custom-vocab-card">
+      <summary class="setup-row-between" style="cursor:pointer;list-style:none;">
+        <span class="setup-kicker" style="margin:0;">Custom Visual Tag Vocabulary</span>
+        <span class="muted tabular-nums" style="font-size:11px;">{customVocab.length} custom tag{customVocab.length === 1 ? "" : "s"}</span>
+      </summary>
+      <div class="sidebar-panel-stack" style="gap:8px;margin-top:8px;">
+        <div class="muted" style="font-size:11.5px;">Extra labels scored by local CLIP/SigLIP visual tagging alongside the built-in vocabulary.</div>
+        <div class="inline-row" style="gap:6px;">
+          <input
+            type="text"
+            id="org-custom-vocab-input"
+            class="full-input"
+            placeholder="Add custom tags (comma-separated, e.g. drone shot, timelapse, wedding)…"
+            bind:value={customVocabDraft}
+            onkeydown={(ev) => {
+              if (ev.key === "Enter") {
+                ev.preventDefault();
+                void handleAddCustomVocab();
+              }
+            }}
+          />
+          <button
+            type="button"
+            id="org-custom-vocab-add"
+            class="btn btn-sm btn-secondary"
+            disabled={customVocabSaving || !customVocabDraft.trim()}
+            onclick={() => handleAddCustomVocab()}
+          >{customVocabSaving ? "Saving…" : "Add"}</button>
+          {#if customVocab.length > 0}
+            <button
+              type="button"
+              id="org-custom-vocab-clear"
+              class="btn btn-sm btn-ghost"
+              disabled={customVocabSaving}
+              onclick={() => persistCustomVocab([], "Cleared custom visual tag vocabulary.")}
+            >Clear</button>
+          {/if}
+        </div>
+        {#if customVocab.length > 0}
+          <div class="inline-row" style="gap:4px;flex-wrap:wrap;">
+            {#each customVocab as tag (tag)}
+              <span class="tag-chip">
+                {tag}
+                <button
+                  type="button"
+                  class="tag-chip-x"
+                  title="Remove custom tag"
+                  disabled={customVocabSaving}
+                  onclick={() => handleRemoveCustomVocab(tag)}
+                >×</button>
+              </span>
+            {/each}
+          </div>
+        {:else}
+          <div class="muted" style="font-size:11px;">No custom tags added yet.</div>
+        {/if}
+      </div>
+    </details>
 
     {#if w.scanning}
       <div id="org-tag-extract-banner" class="setup-card" style="border-color:var(--accent-border, var(--accent));">

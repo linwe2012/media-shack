@@ -1,4 +1,3 @@
-use super::SaveNameKind;
 use crate::models::TabType;
 use crate::ui::app_shell::MediaShackApp;
 use crate::ui::components::{lucide_icon, modal_backdrop};
@@ -9,26 +8,76 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{Sizable, Size as ComponentSize};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct PaletteAction {
     pub id: &'static str,
     pub label: String,
     pub category: &'static str,
+    pub keywords: &'static str,
     pub shortcut: &'static str,
     pub run: fn(&mut MediaShackApp, &mut Window, &mut Context<MediaShackApp>),
 }
 
-pub(super) fn build_palette_actions(queue_view_active: bool, query: &str) -> Vec<PaletteAction> {
+fn apply_theme_mode(
+    mode: &str,
+    app: &mut MediaShackApp,
+    window: &mut Window,
+    cx: &mut Context<MediaShackApp>,
+) {
+    Palette::set_theme_mode(mode, Some(cx));
+    Palette::apply_window_appearance(window, cx);
+    app.settings.ui_settings.theme = mode.to_string();
+    app.persist_settings();
+    app.notify_settings_view(cx);
+    cx.notify();
+}
+
+pub(super) fn build_palette_actions(query: &str) -> Vec<PaletteAction> {
     let mut items = vec![
         PaletteAction {
-            id: "cmd-new-tab",
-            label: "New Queue Tab".to_string(),
-            category: "Tabs",
+            id: "theme-high-contrast",
+            label: "Theme: High Contrast".to_string(),
+            category: "Appearance",
+            keywords: "color scheme accessibility dark black white",
+            shortcut: "",
+            run: |app, w, cx| apply_theme_mode("high-contrast", app, w, cx),
+        },
+        PaletteAction {
+            id: "theme-dark",
+            label: "Theme: Dark".to_string(),
+            category: "Appearance",
+            keywords: "color scheme night mode",
+            shortcut: "",
+            run: |app, w, cx| apply_theme_mode("dark", app, w, cx),
+        },
+        PaletteAction {
+            id: "theme-light",
+            label: "Theme: Light".to_string(),
+            category: "Appearance",
+            keywords: "color scheme day mode",
+            shortcut: "",
+            run: |app, w, cx| apply_theme_mode("light", app, w, cx),
+        },
+        PaletteAction {
+            id: "theme-auto",
+            label: "Theme: Auto (System)".to_string(),
+            category: "Appearance",
+            keywords: "color scheme os default",
+            shortcut: "",
+            run: |app, w, cx| apply_theme_mode("auto", app, w, cx),
+        },
+        PaletteAction {
+            id: "new-tab",
+            label: "New Resource Tab".to_string(),
+            category: "Workspace",
+            keywords: "queue tab create add",
             shortcut: "",
             run: |app, _w, cx| {
                 app.persist_selected_ids();
                 app.settings.settings_open = false;
+                app.library_view_active = false;
                 if let Ok(t) = app.backend.create_queue_tab(None, Some(TabType::Encode)) {
                     app.tab_rows_cache
                         .insert(t.id, std::sync::Arc::new(Vec::new()));
@@ -38,171 +87,316 @@ pub(super) fn build_palette_actions(queue_view_active: bool, query: &str) -> Vec
             },
         },
         PaletteAction {
-            id: "cmd-rename-tab",
-            label: "Rename Active Tab".to_string(),
-            category: "Tabs",
-            shortcut: "",
-            run: |app, w, cx| app.open_rename_active_tab(w, cx),
-        },
-        PaletteAction {
-            id: "cmd-mode-explore",
-            label: "Switch Active Tab to Explore".to_string(),
-            category: "Mode",
-            shortcut: "",
-            run: |app, _w, cx| app.switch_active_tab_mode(TabType::Explore, cx),
-        },
-        PaletteAction {
-            id: "cmd-mode-encode",
-            label: "Switch Active Tab to Transcode".to_string(),
-            category: "Mode",
-            shortcut: "",
-            run: |app, _w, cx| app.switch_active_tab_mode(TabType::Encode, cx),
-        },
-        PaletteAction {
-            id: "cmd-mode-organize",
-            label: "Switch Active Tab to Organize & Deduplicate".to_string(),
-            category: "Mode",
-            shortcut: "",
-            run: |app, _w, cx| app.switch_active_tab_mode(TabType::Organize, cx),
-        },
-        PaletteAction {
-            id: "cmd-mode-repair",
-            label: "Switch Active Tab to Video Repair".to_string(),
-            category: "Mode",
-            shortcut: "",
-            run: |app, _w, cx| app.switch_active_tab_mode(TabType::Repair, cx),
-        },
-        PaletteAction {
-            id: "cmd-queue-view",
-            label: if queue_view_active {
-                "Back to Video List".to_string()
-            } else {
-                "Open Active Tab Encode Queue".to_string()
-            },
-            category: "View",
+            id: "open-settings",
+            label: "Open Settings".to_string(),
+            category: "Workspace",
+            keywords: "preferences theme updates ffmpeg privacy",
             shortcut: "",
             run: |app, _w, cx| {
-                app.transcode.queue_view_active = !app.transcode.queue_view_active;
-                if app.transcode.queue_view_active {
-                    app.transcode.stats_view_active = false;
-                    app.library_view_active = false;
-                }
+                app.settings.settings_open = true;
+                app.library_view_active = false;
+                app.notify_settings_view(cx);
                 cx.notify();
             },
         },
         PaletteAction {
-            id: "cmd-stats-view",
-            label: "Toggle Encode Savings Statistics".to_string(),
+            id: "mode-explore",
+            label: "Switch to Explore Mode".to_string(),
+            category: "Workspace",
+            keywords: "triage browse inspect videos",
+            shortcut: "",
+            run: |app, _w, cx| {
+                app.settings.settings_open = false;
+                app.library_view_active = false;
+                app.switch_active_tab_mode(TabType::Explore, cx);
+            },
+        },
+        PaletteAction {
+            id: "mode-encode",
+            label: "Switch to Transcode Mode".to_string(),
+            category: "Workspace",
+            keywords: "encode compress ffmpeg queue",
+            shortcut: "",
+            run: |app, _w, cx| {
+                app.settings.settings_open = false;
+                app.library_view_active = false;
+                app.switch_active_tab_mode(TabType::Encode, cx);
+            },
+        },
+        PaletteAction {
+            id: "mode-organize",
+            label: "Switch to Organize Mode".to_string(),
+            category: "Workspace",
+            keywords: "duplicates library tags rename move people",
+            shortcut: "",
+            run: |app, _w, cx| {
+                app.settings.settings_open = false;
+                app.library_view_active = false;
+                app.switch_active_tab_mode(TabType::Organize, cx);
+            },
+        },
+        PaletteAction {
+            id: "mode-repair",
+            label: "Switch to Repair Mode".to_string(),
+            category: "Workspace",
+            keywords: "recover damaged corrupt mp4 fix",
+            shortcut: "",
+            run: |app, _w, cx| {
+                app.settings.settings_open = false;
+                app.library_view_active = false;
+                app.switch_active_tab_mode(TabType::Repair, cx);
+            },
+        },
+        PaletteAction {
+            id: "add-files",
+            label: "Add Files…".to_string(),
+            category: "Media",
+            keywords: "import open videos",
+            shortcut: "",
+            run: |app, _w, cx| {
+                app.settings.settings_open = false;
+                app.library_view_active = false;
+                app.trigger_add_files(cx);
+            },
+        },
+        PaletteAction {
+            id: "add-folder",
+            label: "Add Folder…".to_string(),
+            category: "Media",
+            keywords: "import directory scan",
+            shortcut: "",
+            run: |app, _w, cx| {
+                app.settings.settings_open = false;
+                app.library_view_active = false;
+                app.trigger_add_folder(cx);
+            },
+        },
+        PaletteAction {
+            id: "toggle-filters",
+            label: "Toggle Filters & Smart Selection Rules".to_string(),
             category: "View",
+            keywords: "filter search include exclude regex codec",
+            shortcut: "",
+            run: |app, _w, cx| {
+                app.settings.settings_open = false;
+                app.library_view_active = false;
+                app.filter.filters_drawer_open = !app.filter.filters_drawer_open;
+                cx.notify();
+            },
+        },
+        PaletteAction {
+            id: "toggle-inspector",
+            label: "Toggle Side Panel".to_string(),
+            category: "View",
+            keywords: "sidebar inspector queue setup job details",
+            shortcut: "",
+            run: |app, _w, cx| {
+                app.settings.settings_open = false;
+                app.library_view_active = false;
+                app.sidebar_open = !app.sidebar_open;
+                cx.notify();
+            },
+        },
+        PaletteAction {
+            id: "toggle-stats",
+            label: "Toggle Stats & Graphs".to_string(),
+            category: "View",
+            keywords: "charts analytics codecs bitrate",
             shortcut: "",
             run: |app, _w, cx| {
                 app.transcode.stats_view_active = !app.transcode.stats_view_active;
                 if app.transcode.stats_view_active {
                     app.transcode.queue_view_active = false;
                     app.library_view_active = false;
-                }
-                cx.notify();
-            },
-        },
-        PaletteAction {
-            id: "cmd-library-view",
-            label: "Open Catalog Library & Collections".to_string(),
-            category: "View",
-            shortcut: "",
-            run: |app, _w, cx| {
-                app.library_view_active = !app.library_view_active;
-                if app.library_view_active {
                     app.settings.settings_open = false;
+                }
+                cx.notify();
+            },
+        },
+        PaletteAction {
+            id: "toggle-queue",
+            label: "Toggle Encode Queue View".to_string(),
+            category: "View",
+            keywords: "running jobs progress",
+            shortcut: "",
+            run: |app, _w, cx| {
+                app.transcode.queue_view_active = !app.transcode.queue_view_active;
+                if app.transcode.queue_view_active {
                     app.transcode.stats_view_active = false;
-                    app.transcode.queue_view_active = false;
-                    app.refresh_library_data(cx);
+                    app.library_view_active = false;
+                    app.settings.settings_open = false;
                 }
                 cx.notify();
             },
         },
         PaletteAction {
-            id: "cmd-tasks-modal",
-            label: "Open Task Manager & Visual Cache Budgets".to_string(),
-            category: "System",
-            shortcut: "",
-            run: |app, _w, cx| {
-                app.tasks_modal_open = !app.tasks_modal_open;
-                if app.tasks_modal_open {
-                    app.refresh_tasks_and_cache(cx);
-                }
-                cx.notify();
-            },
-        },
-        PaletteAction {
-            id: "cmd-settings",
-            label: "Toggle Application Settings".to_string(),
-            category: "System",
-            shortcut: "",
-            run: |app, _w, cx| {
-                app.settings.settings_open = !app.settings.settings_open;
-                cx.notify();
-            },
-        },
-        PaletteAction {
-            id: "cmd-start-all-ready",
-            label: "Start / Resume All Ready Queues".to_string(),
-            category: "Queue",
-            shortcut: "",
-            run: |app, _w, cx| app.run_start_all_ready_queues(None, cx),
-        },
-        PaletteAction {
-            id: "cmd-preflight",
-            label: "Run Output Preflight & Capability Check".to_string(),
-            category: "Queue",
-            shortcut: "",
-            run: |app, _w, cx| app.run_active_preflight_check(cx),
-        },
-        PaletteAction {
-            id: "cmd-save-preset",
-            label: "Save Current Recipe as Named Preset…".to_string(),
-            category: "Presets",
-            shortcut: "",
-            run: |app, w, cx| app.open_save_name_modal(SaveNameKind::Preset, w, cx),
-        },
-        PaletteAction {
-            id: "cmd-save-profile",
-            label: "Save Tab Setup as Workflow Profile…".to_string(),
-            category: "Presets",
-            shortcut: "",
-            run: |app, w, cx| app.open_save_name_modal(SaveNameKind::Profile, w, cx),
-        },
-        PaletteAction {
-            id: "cmd-reset-filters",
-            label: "Reset All Search & Column Filters".to_string(),
-            category: "Filters",
-            shortcut: "",
-            run: |app, w, cx| {
-                app.reset_all_filters();
-                app.filter.search_query.clear();
-                app.filter.search_input.update(cx, |s, cx| s.set_value("", w, cx));
-                app.rebuild_filtered_cache();
-                cx.notify();
-            },
-        },
-        PaletteAction {
-            id: "cmd-clear-selection",
+            id: "clear-selection",
             label: "Clear Checked Rows Selection".to_string(),
-            category: "Selection",
+            category: "View",
+            keywords: "deselect clear checked rows selection",
             shortcut: "",
             run: |app, _w, cx| {
                 app.selected_ids.clear();
+                app.last_checked_anchor = None;
                 app.persist_selected_ids();
                 app.rebuild_filtered_cache();
                 cx.notify();
+            },
+        },
+        PaletteAction {
+            id: "configure-ffmpeg",
+            label: "Configure FFmpeg & Tools…".to_string(),
+            category: "Tools",
+            keywords: "ffprobe binaries path",
+            shortcut: "",
+            run: |app, _w, cx| {
+                app.settings.tools_modal_open = true;
+                cx.notify();
+            },
+        },
+        PaletteAction {
+            id: "reload-ffprobe-tab",
+            label: "Reload ffprobe Data (Current Tab)".to_string(),
+            category: "Tools",
+            keywords: "ffprobe probe reload refresh preflight blocking stats metadata",
+            shortcut: "",
+            run: |app, _w, cx| {
+                if app.reloading_ffprobe_tab {
+                    return;
+                }
+                let qid = app.active_queue_id();
+                if qid.is_empty() {
+                    return;
+                }
+                app.reloading_ffprobe_tab = true;
+                app.set_status("Reloading ffprobe metadata for tab…");
+                cx.notify();
+                let backend = app.backend.clone();
+                cx.spawn(async move |this, cx| {
+                    let qid_bg = qid.clone();
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let counts = backend.reload_ffprobe_for_tab(&qid_bg)?;
+                            let meta = backend.ui_meta_snapshot()?;
+                            let rows = backend.load_tab_rows(&qid_bg)?;
+                            Ok::<_, String>((counts, meta, rows))
+                        })
+                        .await;
+                    let _ = this.update(cx, |app, cx| {
+                        app.reloading_ffprobe_tab = false;
+                        app.record_bg_task_run("probing");
+                        match res {
+                            Ok(((ok, fail), meta, rows)) => {
+                                app.transcode.active_progress = meta.active_progress.clone();
+                                app.meta = Some(meta);
+                                app.tab_rows_cache.insert(qid.clone(), Arc::new(rows));
+                                app.last_from_cache = false;
+                                app.rebuild_filtered_cache();
+                                app.ensure_posters_warmed_for_active_tab(cx);
+                                app.set_status(format!(
+                                    "Reloaded ffprobe metadata: {ok} updated{}.",
+                                    if fail > 0 {
+                                        format!(", {fail} failed")
+                                    } else {
+                                        String::new()
+                                    }
+                                ));
+                            }
+                            Err(err) => app.set_error(err),
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            },
+        },
+        PaletteAction {
+            id: "backup-catalog",
+            label: "Backup SQLite Catalog…".to_string(),
+            category: "Tools",
+            keywords: "database export save",
+            shortcut: "",
+            run: |app, _w, cx| {
+                match app.backend.backup_catalog_snapshot() {
+                    Ok(path) => {
+                        app.set_status(format!("Catalog backed up via VACUUM INTO → {path}"));
+                    }
+                    Err(err) => app.set_error(err),
+                }
+                cx.notify();
+            },
+        },
+        PaletteAction {
+            id: "check-updates",
+            label: "Check for Updates".to_string(),
+            category: "Tools",
+            keywords: "release version github download",
+            shortcut: "",
+            run: |app, _w, cx| {
+                app.settings.settings_open = true;
+                app.library_view_active = false;
+                if app.settings.update_checking {
+                    app.notify_settings_view(cx);
+                    cx.notify();
+                    return;
+                }
+                app.settings.update_checking = true;
+                app.settings.settings_banner =
+                    Some("Checking GitHub releases for updates…".to_string());
+                app.notify_settings_view(cx);
+                cx.notify();
+                let backend = app.backend.clone();
+                cx.spawn(async move |this, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move { backend.check_for_updates() })
+                        .await;
+                    let _ = this.update(cx, |app, cx| {
+                        app.settings.update_checking = false;
+                        match res {
+                            Ok(info) => {
+                                if info.update_available {
+                                    app.settings.update_badge_text =
+                                        format!("{} available", info.tag_name);
+                                    app.settings.settings_banner = Some(format!(
+                                        "Update {} is available (installed v{}).",
+                                        info.tag_name, info.current_version
+                                    ));
+                                } else {
+                                    app.settings.update_badge_text = "Up to date".to_string();
+                                    app.settings.settings_banner = Some(format!(
+                                        "You are on the latest release (v{}).",
+                                        info.current_version
+                                    ));
+                                }
+                                app.tasks_ui.update_result = Some(info);
+                            }
+                            Err(err) => {
+                                app.settings.update_badge_text = "Check failed".to_string();
+                                app.settings.settings_banner = Some(format!("Update check: {err}"));
+                            }
+                        }
+                        app.notify_settings_view(cx);
+                        cx.notify();
+                    });
+                })
+                .detach();
             },
         },
     ];
 
     let q = query.trim().to_ascii_lowercase();
     if !q.is_empty() {
+        let tokens: Vec<&str> = q.split_whitespace().collect();
         items.retain(|it| {
-            it.label.to_ascii_lowercase().contains(&q)
-                || it.category.to_ascii_lowercase().contains(&q)
+            let hay = format!(
+                "{} {} {}",
+                it.label.to_ascii_lowercase(),
+                it.category.to_ascii_lowercase(),
+                it.keywords
+            );
+            tokens.iter().all(|t| hay.contains(t))
         });
     }
     items
@@ -263,10 +457,10 @@ impl CommandPaletteView {
     pub fn move_selection(
         &mut self,
         delta: isize,
-        queue_view_active: bool,
+        _queue_view_active: bool,
         cx: &mut Context<Self>,
     ) {
-        let len = build_palette_actions(queue_view_active, &self.query).len();
+        let len = build_palette_actions(&self.query).len();
         if delta > 0 {
             let max_i = len.saturating_sub(1);
             self.selected_idx = (self.selected_idx + delta as usize).min(max_i);
@@ -276,8 +470,8 @@ impl CommandPaletteView {
         cx.notify();
     }
 
-    pub fn selected_action(&self, queue_view_active: bool) -> Option<PaletteAction> {
-        let actions = build_palette_actions(queue_view_active, &self.query);
+    pub fn selected_action(&self, _queue_view_active: bool) -> Option<PaletteAction> {
+        let actions = build_palette_actions(&self.query);
         actions
             .get(self.selected_idx)
             .or_else(|| actions.first())
@@ -285,12 +479,7 @@ impl CommandPaletteView {
     }
 
     fn execute_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let queue_view_active = self
-            .app
-            .upgrade()
-            .map(|e| e.read(cx).transcode.queue_view_active)
-            .unwrap_or(false);
-        if let Some(act) = self.selected_action(queue_view_active) {
+        if let Some(act) = self.selected_action(false) {
             self.execute_action(act.run, window, cx);
         }
     }
@@ -317,12 +506,7 @@ impl CommandPaletteView {
 
 impl Render for CommandPaletteView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let queue_view_active = self
-            .app
-            .upgrade()
-            .map(|e| e.read(cx).transcode.queue_view_active)
-            .unwrap_or(false);
-        let actions = build_palette_actions(queue_view_active, &self.query);
+        let actions = build_palette_actions(&self.query);
         let sel = self.selected_idx.min(actions.len().saturating_sub(1));
 
         modal_backdrop(

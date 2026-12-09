@@ -5,6 +5,8 @@
   import { formatBytes, formatDuration } from '../format-media';
   import { runLivePreviewCommand } from '../preview/live-session';
   import type { FrameComparison, JobComparisonAvailability, LiveComparison } from '../preview/preview-types';
+  import PreviewLoopToggle from '../components/PreviewLoopToggle.svelte';
+  import { previewLoopState } from '../components/previewLoop.svelte';
 
   const detail = $derived(chromeState.jobDetails);
   const job = $derived(detail?.job);
@@ -224,6 +226,17 @@
     }
   }
 
+  async function copyCommand() {
+    const cmd = job?.plan?.printable_command?.trim();
+    if (!cmd) return;
+    try {
+      await navigator.clipboard.writeText(cmd);
+      showToast('Copied FFmpeg command to clipboard.', 'ok');
+    } catch (error) {
+      showToast(`Could not copy FFmpeg command: ${String(error)}`, 'warn');
+    }
+  }
+
   async function fetchFinishedInlineDelta(avail: JobComparisonAvailability, ts: number, reqVer: number) {
     if (!avail.encoded_path || !avail.original_available) return;
     cmpLoading = true;
@@ -257,6 +270,7 @@
   $effect(() => {
     if (videoEl) {
       videoEl.muted = previewMuted;
+      videoEl.loop = previewLoopState.enabled;
     }
   });
 
@@ -422,6 +436,7 @@
             >Live Delta Window ↗</button>
           {/if}
           {#if showPreview && !showDeltaView && !detail.isImage && !detail.isMock}
+            <PreviewLoopToggle id="jd-toggle-loop" />
             <button
               type="button"
               class="btn-link"
@@ -582,6 +597,7 @@
                         controls
                         playsinline
                         muted={previewMuted}
+                        loop={previewLoopState.enabled}
                         preload="metadata"
                         poster={posterUrl ?? undefined}
                         src={detail.mediaUrl}
@@ -630,6 +646,7 @@
                   controls
                   playsinline
                   muted={previewMuted}
+                  loop={previewLoopState.enabled}
                   preload="metadata"
                   poster={posterUrl ?? undefined}
                   src={detail.mediaUrl}
@@ -683,7 +700,7 @@
       </div>
     </div>
 
-    {#if !detail.isMock && (detail.canRevealOriginal || detail.canRevealOutput)}
+    {#if !detail.isMock}
       <div class="setup-card">
         <div class="setup-card-head">
           <span class="setup-kicker">Job Actions &amp; Verification</span>
@@ -949,7 +966,18 @@
     {/if}
 
     <div class="setup-card">
-      <span class="setup-kicker">FFmpeg Command</span>
+      <div class="setup-card-head">
+        <span class="setup-kicker">FFmpeg Command</span>
+        {#if job.plan?.printable_command}
+          <button
+            type="button"
+            id="jd-copy-command"
+            class="btn-link"
+            title="Copy exact FFmpeg CLI command"
+            onclick={copyCommand}
+          >Copy Command</button>
+        {/if}
+      </div>
       <pre class="mono muted" style="font-size:10px;white-space:pre-wrap;word-break:break-all;margin:0;">{job.plan?.printable_command || 'Will be planned before encode'}</pre>
     </div>
 

@@ -1,7 +1,38 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import ComparisonPane from './ComparisonPane.svelte';
+  import SegmentedControl from '../components/SegmentedControl.svelte';
   import { formatDuration } from '../format-media';
+  import ComparisonPane from './ComparisonPane.svelte';
+  import type { ComparisonPane as Pane } from './preview-types';
+
+  type CompareLayout = 'split' | 'sbs' | 'wipe';
+  type DeltaMode = 'off' | 'rgb' | 'heatmap';
+
+  const HEATMAP_STOPS: ReadonlyArray<[number, [number, number, number]]> = [
+    [0.0, [10, 13, 20]],
+    [0.2, [29, 78, 216]],
+    [0.45, [6, 182, 212]],
+    [0.7, [250, 204, 21]],
+    [0.9, [239, 68, 68]],
+    [1.0, [255, 255, 255]],
+  ];
+
+  function sampleHeatmapColor(t: number): [number, number, number] {
+    const clamped = Math.max(0, Math.min(1, t));
+    for (let i = 0; i < HEATMAP_STOPS.length - 1; i++) {
+      const [t0, c0] = HEATMAP_STOPS[i];
+      const [t1, c1] = HEATMAP_STOPS[i + 1];
+      if (clamped <= t1) {
+        const u = (clamped - t0) / Math.max(1e-6, t1 - t0);
+        return [
+          Math.round(c0[0] + (c1[0] - c0[0]) * u),
+          Math.round(c0[1] + (c1[1] - c0[1]) * u),
+          Math.round(c0[2] + (c1[2] - c0[2]) * u),
+        ];
+      }
+    }
+    return [255, 255, 255];
+  }
 
   let { jobId, duration, live, onFallback }: {
     jobId: string;
@@ -15,6 +46,14 @@
   let encoded = $state<HTMLVideoElement>();
   let canvas = $state<HTMLCanvasElement>();
   let playing = $state(false);
+  let loopPlayback = $state(true);
+  let layout = $state<CompareLayout>('split');
+  let deltaMode = $state<DeltaMode>('rgb');
+  let zoom = $state(false);
+  let solo = $state<Pane | null>(null);
+  let wipePct = $state(50);
+  let wipeDragging = $state(false);
+  let wipeStageEl = $state<HTMLDivElement | null>(null);
   let gain = $state(4);
   let timestamp = $state(0);
   let maxTime = $state(1);
@@ -25,12 +64,46 @@
 
   const sourceUrl = $derived(`${proto}/job/${encodeURIComponent(jobId)}`);
   const outputUrl = $derived(`${proto}/output/${encodeURIComponent(jobId)}`);
+  const showDelta = $derived(layout === 'split' && deltaMode !== 'off');
 
   function fallback(reason: string) {
     if (failed) return;
     failed = true;
     error = reason;
     onFallback(reason);
+  }
+
+  function toggleSolo(pane: Pane) {
+    solo = solo === pane ? null : pane;
+  }
+
+  function setLayout(next: CompareLayout) {
+    const prevWasWipe = layout === 'wipe';
+    const nextIsWipe = next === 'wipe';
+    layout = next;
+    solo = null;
+    if (next === 'split' && deltaMode === 'off') {
+      deltaMode = 'rgb';
+    }
+    if (prevWasWipe !== nextIsWipe) {
+      playing = false;
+    }
+  }
+
+  function setDeltaMode(next: DeltaMode) {
+    deltaMode = next;
+    if (next === 'off' && solo === 'delta') solo = null;
+    if (next !== 'off' && layout !== 'split') {
+      setLayout('split');
+    }
+  }
+
+  function updateWipeFromPointer(clientX: number) {
+    if (!wipeStageEl) return;
+    const rect = wipeStageEl.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const pct = ((clientX - rect.left) / rect.width) * 100;
+    wipePct = Math.max(0, Math.min(100, Math.round(pct)));
   }
 
   function syncTime() {
@@ -42,15 +115,35 @@
     maxTime = Math.max(1, actualMax);
   }
 
+  function handleVideoEnded() {
+    if (!original || !encoded) return;
+    if (loopPlayback) {
+      original.currentTime = 0;
+      encoded.currentTime = 0;
+      timestamp = 0;
+      void Promise.all([original.play(), encoded.play()]).catch(() => {
+        playing = false;
+      });
+    } else {
+      playing = false;
+    }
+  }
+
+  function syncInitialTimestamp(el: HTMLVideoElement | undefined) {
+    if (el && timestamp > 0 && Math.abs(el.currentTime - timestamp) > 0.2) {
+      el.currentTime = timestamp;
+    }
+  }
+
   function paint(now: number) {
     raf = requestAnimationFrame(paint);
-    if (!canvas || !original || !encoded || original.readyState < 2 || encoded.readyState < 2 || now - lastPaint < 80) return;
+    if (!showDelta || !canvas || !original || !encoded || original.readyState < 2 || encoded.readyState < 2 || now - lastPaint < 80) return;
     lastPaint = now;
     try {
       const sourceWidth = encoded.videoWidth;
       const sourceHeight = encoded.videoHeight;
       if (!sourceWidth || !sourceHeight) return;
-      const w = Math.min(sourceWidth, 640);
+      const w = Math.min(sourceWidth, zoom ? 1920 : 640);
       const h = Math.max(1, Math.round(sourceHeight * w / sourceWidth));
       if (canvas.width !== w || canvas.height !== h) {
         canvas.width = w;
@@ -62,11 +155,28 @@
       const a = ctx.getImageData(0, 0, w, h);
       ctx.drawImage(encoded, 0, 0, w, h);
       const b = ctx.getImageData(0, 0, w, h);
-      for (let i = 0; i < b.data.length; i += 4) {
-        b.data[i] = Math.min(255, Math.abs(a.data[i] - b.data[i]) * gain);
-        b.data[i + 1] = Math.min(255, Math.abs(a.data[i + 1] - b.data[i + 1]) * gain);
-        b.data[i + 2] = Math.min(255, Math.abs(a.data[i + 2] - b.data[i + 2]) * gain);
-        b.data[i + 3] = 255;
+      if (deltaMode === 'heatmap') {
+        for (let i = 0; i < b.data.length; i += 4) {
+          const dr = Math.abs(a.data[i] - b.data[i]);
+          const dg = Math.abs(a.data[i + 1] - b.data[i + 1]);
+          const db = Math.abs(a.data[i + 2] - b.data[i + 2]);
+          const lumaDiff = 0.114 * db + 0.587 * dg + 0.299 * dr;
+          const maxCh = Math.max(db, dg, dr);
+          const err = Math.max(lumaDiff, maxCh * 0.65);
+          const t = Math.min(1, Math.max(0, (err * gain) / 255));
+          const [hr, hg, hb] = sampleHeatmapColor(t);
+          b.data[i] = hr;
+          b.data[i + 1] = hg;
+          b.data[i + 2] = hb;
+          b.data[i + 3] = 255;
+        }
+      } else {
+        for (let i = 0; i < b.data.length; i += 4) {
+          b.data[i] = Math.min(255, Math.abs(a.data[i] - b.data[i]) * gain);
+          b.data[i + 1] = Math.min(255, Math.abs(a.data[i + 1] - b.data[i + 1]) * gain);
+          b.data[i + 2] = Math.min(255, Math.abs(a.data[i + 2] - b.data[i + 2]) * gain);
+          b.data[i + 3] = 255;
+        }
       }
       ctx.putImageData(b, 0, 0);
     } catch (e) {
@@ -106,9 +216,48 @@
 
 <div class="inline-row" style="justify-content:space-between;gap:8px;margin-bottom:8px;flex-wrap:wrap;">
   <span id="lp-meta" class="muted tabular-nums" style="font-size:12px">{live ? 'Live output · direct native decode' : 'Finished output · direct native decode'}</span>
-  <div class="inline-row" style="gap:8px;">
+  <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
     <button type="button" class="btn btn-sm btn-secondary" onclick={togglePlay}>{playing ? 'Pause' : 'Play'}</button>
-    <label class="inline-row" style="gap:4px;font-size:12px;">Delta <select aria-label="Delta amplification" bind:value={gain}><option value={4}>4×</option><option value={8}>8×</option><option value={16}>16×</option></select></label>
+    <button
+      type="button"
+      class="btn btn-sm btn-secondary"
+      aria-pressed={loopPlayback}
+      onclick={() => { loopPlayback = !loopPlayback; }}
+    >
+      {loopPlayback ? 'Loop: On' : 'Loop: Off'}
+    </button>
+    <SegmentedControl
+      size="sm"
+      ariaLabel="Comparison layout"
+      value={layout}
+      options={[
+        { value: 'split', label: '3-Up' },
+        { value: 'sbs', label: 'Side-by-Side' },
+        { value: 'wipe', label: 'Wipe' },
+      ]}
+      onchange={(next) => setLayout(next as CompareLayout)}
+    />
+    <SegmentedControl
+      size="sm"
+      ariaLabel="Delta visualization mode"
+      value={deltaMode}
+      options={[
+        { value: 'off', label: 'Off' },
+        { value: 'rgb', label: 'RGB Diff' },
+        { value: 'heatmap', label: 'Heatmap' },
+      ]}
+      onchange={(next) => setDeltaMode(next as DeltaMode)}
+    />
+    {#if deltaMode !== 'off'}
+      <label class="inline-row" style="gap:4px;font-size:12px;">
+        <select aria-label="Delta amplification" bind:value={gain}>
+          <option value={4}>4×</option><option value={8}>8×</option><option value={16}>16×</option>
+        </select>
+      </label>
+    {/if}
+    <button type="button" class="btn btn-sm btn-secondary" onclick={() => { zoom = !zoom; }}>
+      {zoom ? 'Fit' : '100%'}
+    </button>
   </div>
 </div>
 <div class="inline-row" style="gap:8px;margin-bottom:8px;">
@@ -117,14 +266,110 @@
   <span class="mono tabular-nums muted">{formatDuration(maxTime)}</span>
 </div>
 {#if error}<div class="banner-card warn" role="status">{error}</div>{/if}
-<div id="lp-grid" class="compare-grid cols-3">
-  <ComparisonPane id="lp-pane-orig" title="Reference (Original)" zoom={false} hidden={false} solo={false} toggleSolo={() => {}}>
-    <video bind:this={original} src={sourceUrl} muted playsinline preload="auto" ontimeupdate={syncTime} onerror={() => fallback('The native decoder cannot open the original video format.')}></video>
-  </ComparisonPane>
-  <ComparisonPane id="lp-pane-enc" title={live ? 'Test (Encoded Live)' : 'Test (Encoded Output)'} zoom={false} hidden={false} solo={false} toggleSolo={() => {}}>
-    <video bind:this={encoded} src={outputUrl} muted playsinline preload="auto" ontimeupdate={syncTime} onerror={() => fallback('The native decoder cannot open this output format.')}></video>
-  </ComparisonPane>
-  <ComparisonPane id="lp-pane-delta" title={`Delta (${gain}×)`} zoom={false} hidden={false} solo={false} toggleSolo={() => {}}>
-    <canvas bind:this={canvas} aria-label="Live amplified pixel difference"></canvas>
-  </ComparisonPane>
-</div>
+
+{#if layout === 'wipe'}
+  <div class="compare-pane" class:zoom-100={zoom} style="display:flex;flex-direction:column;gap:0;">
+    <div class="compare-label">
+      <span>Wipe Compare · Original (Left {wipePct}%) | Encoded (Right {100 - wipePct}%)</span>
+      <input
+        type="range"
+        min="0"
+        max="100"
+        step="1"
+        aria-label="Wipe split position"
+        bind:value={wipePct}
+        style="width:140px;"
+      />
+    </div>
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div
+      bind:this={wipeStageEl}
+      style="position:relative;width:100%;min-height:240px;max-height:420px;background:#000;overflow:hidden;cursor:ew-resize;user-select:none;"
+      onpointerdown={(e) => {
+        wipeDragging = true;
+        e.currentTarget.setPointerCapture(e.pointerId);
+        updateWipeFromPointer(e.clientX);
+      }}
+      onpointermove={(e) => {
+        if (wipeDragging) updateWipeFromPointer(e.clientX);
+      }}
+      onpointerup={(e) => {
+        wipeDragging = false;
+        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        }
+      }}
+    >
+      <video
+        bind:this={original}
+        src={sourceUrl}
+        muted
+        playsinline
+        preload="auto"
+        onloadedmetadata={() => syncInitialTimestamp(original)}
+        ontimeupdate={syncTime}
+        onerror={() => fallback('The native decoder cannot open the original video format.')}
+        style="width:100%;max-height:420px;object-fit:contain;display:block;pointer-events:none;"
+      ></video>
+      <video
+        bind:this={encoded}
+        src={outputUrl}
+        muted
+        playsinline
+        preload="auto"
+        onloadedmetadata={() => syncInitialTimestamp(encoded)}
+        ontimeupdate={syncTime}
+        onended={handleVideoEnded}
+        onerror={() => fallback('The native decoder cannot open this output format.')}
+        style={`position:absolute;inset:0;width:100%;height:100%;object-fit:contain;display:block;pointer-events:none;clip-path:inset(0 0 0 ${wipePct}%);`}
+      ></video>
+      <div
+        style={`position:absolute;top:0;bottom:0;left:${wipePct}%;width:2px;background:var(--accent, #3b82f6);transform:translateX(-1px);pointer-events:none;box-shadow:0 0 0 1px rgba(0,0,0,0.45);`}
+      ></div>
+    </div>
+  </div>
+{:else}
+  <div id="lp-grid" class="compare-grid" class:cols-3={showDelta} class:has-solo={Boolean(solo)}>
+    <ComparisonPane id="lp-pane-orig" title="Reference (Original)" {zoom} hidden={false} solo={solo === 'orig'} toggleSolo={() => toggleSolo('orig')}>
+      <video
+        bind:this={original}
+        src={sourceUrl}
+        muted
+        playsinline
+        preload="auto"
+        onloadedmetadata={() => syncInitialTimestamp(original)}
+        ontimeupdate={syncTime}
+        onerror={() => fallback('The native decoder cannot open the original video format.')}
+        style={zoom ? 'width:auto;max-height:none;' : ''}
+      ></video>
+    </ComparisonPane>
+    <ComparisonPane id="lp-pane-enc" title={live ? 'Test (Encoded Live)' : 'Test (Encoded Output)'} {zoom} hidden={false} solo={solo === 'enc'} toggleSolo={() => toggleSolo('enc')}>
+      <video
+        bind:this={encoded}
+        src={outputUrl}
+        muted
+        playsinline
+        preload="auto"
+        onloadedmetadata={() => syncInitialTimestamp(encoded)}
+        ontimeupdate={syncTime}
+        onended={handleVideoEnded}
+        onerror={() => fallback('The native decoder cannot open this output format.')}
+        style={zoom ? 'width:auto;max-height:none;' : ''}
+      ></video>
+    </ComparisonPane>
+    <ComparisonPane
+      id="lp-pane-delta"
+      title={`${deltaMode === 'heatmap' ? 'Heatmap' : 'Delta'} (${gain}×)`}
+      {zoom}
+      hidden={!showDelta}
+      solo={solo === 'delta'}
+      toggleSolo={() => toggleSolo('delta')}
+    >
+      <canvas
+        bind:this={canvas}
+        aria-label={deltaMode === 'heatmap' ? 'Live perceptual heatmap pixel difference' : 'Live amplified pixel difference'}
+        style={zoom ? 'width:auto;max-height:none;' : ''}
+      ></canvas>
+    </ComparisonPane>
+  </div>
+{/if}

@@ -613,6 +613,9 @@ export function startPlatform() {
           filter: state.filter,
           limit: 100,
         });
+      } else if (state.activeCollectionId) {
+        state.semanticResults = null;
+        state.catalogPage = await invoke<CatalogPage>("collections_evaluate", { id: state.activeCollectionId });
       } else {
         state.semanticResults = null;
         state.catalogPage = await invoke<CatalogPage>("catalog_query", { filter: state.filter });
@@ -656,6 +659,22 @@ export function startPlatform() {
       onRescanRoot: async (rootId) => {
         await invoke("catalog_scan_root", { rootId, targetLevel: 1 });
         refreshTasksView();
+      },
+      onRemoveRoot: async (root) => {
+        const ok = await confirmInAppModal(
+          "Remove Library Root?",
+          `Remove "${root.label || root.path}" and its indexed catalog entries? Your files on disk will not be deleted.`,
+          "Remove Root",
+        );
+        if (!ok) return;
+        try {
+          await invoke("catalog_remove_root", { rootId: root.id, removeEntries: true });
+          if (state.filter.root_id === root.id) state.filter.root_id = null;
+          showToast(`Removed library root "${root.label || root.path}".`, "info");
+          refreshLibrary();
+        } catch (err) {
+          showToast(`Failed to remove library root: ${String(err)}`, "warn");
+        }
       },
       onSelectCollection: (c) => {
         state.activeCollectionId = c.id;
@@ -968,14 +987,16 @@ export function startPlatform() {
   }
 
   $("inp-lib-search").oninput = (e) => {
+    state.activeCollectionId = null;
     state.filter.search_text = controlValue(e);
     state.filter.offset = 0;
     persistLibraryFilter();
     refreshLibrary();
   };
   $("chk-lib-semantic").onchange = () => refreshLibrary();
-  $("sel-lib-type").onchange = (e) => { state.filter.media_type = controlValue(e); state.filter.offset = 0; persistLibraryFilter(); refreshLibrary(); };
+  $("sel-lib-type").onchange = (e) => { state.activeCollectionId = null; state.filter.media_type = controlValue(e); state.filter.offset = 0; persistLibraryFilter(); refreshLibrary(); };
   $("sel-lib-online").onchange = (e) => {
+    state.activeCollectionId = null;
     state.filter.online_only = controlValue(e) === "online" ? true : controlValue(e) === "offline" ? false : null;
     state.filter.offset = 0;
     persistLibraryFilter();
@@ -983,6 +1004,7 @@ export function startPlatform() {
   };
   $("btn-lib-adv-filters").onclick = () => $("lib-adv-filters-bar").classList.toggle("hidden");
   $("btn-flt-apply").onclick = () => {
+    state.activeCollectionId = null;
     state.filter.directory_prefix = control("flt-dir").value.trim() || null;
     state.filter.codec = control("flt-codec").value.trim() || null;
     state.filter.min_width = control("flt-min-w").value ? Number(control("flt-min-w").value) : null;

@@ -619,6 +619,19 @@ pub fn replace_original_with_completed_output_in_db_with_probe(
         .and_then(|n| n.to_str())
         .map(|s| s.to_string());
 
+    let merge_probe = |prev: Option<ProbeResult>| -> Option<ProbeResult> {
+        match (new_probe.clone(), prev) {
+            (Some(mut np), Some(old)) => {
+                if np.format.duration_secs.is_none() {
+                    np.format.duration_secs = old.format.duration_secs;
+                }
+                Some(np)
+            }
+            (Some(np), None) => Some(np),
+            (None, old) => old,
+        }
+    };
+
     // The selected output is now the current source too. Rebinding this row keeps
     // all variants grouped under the current on-disk file without requiring a rescan.
     job.source_path = new_dest_str.clone();
@@ -637,7 +650,7 @@ pub fn replace_original_with_completed_output_in_db_with_probe(
     job.output_mode = OutputMode::ReplaceOriginal;
     job.cleanup_outcome = CleanupOutcome::Trashed;
     job.cleanup_error = None;
-    job.probe = new_probe.clone();
+    job.probe = merge_probe(job.probe.take());
     job.plan = None;
     job.output_bytes = Some(out_bytes);
     job.output_fingerprint = new_out_fp.clone();
@@ -686,7 +699,7 @@ pub fn replace_original_with_completed_output_in_db_with_probe(
                 sibling.status_reason = job.status_reason.clone();
             }
             sibling.source_fingerprint = new_out_fp.clone();
-            sibling.probe = new_probe.clone();
+            sibling.probe = merge_probe(sibling.probe.take());
             sibling.plan = None;
             sibling.updated_at = now;
             db.upsert_job(&sibling)?;

@@ -336,14 +336,40 @@ pub(super) fn fmt_bitrate_mbps(mbps: f64) -> String {
 }
 
 pub(super) fn job_input_bitrate_mbps(job: &JobRecord) -> Option<f64> {
+    let dur = job
+        .probe
+        .as_ref()
+        .and_then(|p| p.format.duration_secs)
+        .filter(|d| *d > 0.0);
+    // After replacing the original video, `job.probe` reflects the replaced (output) file
+    // while `job.input_bytes` preserves the original input size. Compute original input
+    // bitrate from `job.input_bytes / duration` whenever the job was replaced or probe size
+    // no longer matches `job.input_bytes`.
+    let is_replaced = job.cleanup_outcome == crate::models::CleanupOutcome::Trashed
+        || job.output_mode == crate::models::OutputMode::ReplaceOriginal
+        || (!job.destination_path.is_empty() && job.destination_path == job.source_path);
+    let probe_size_mismatch = job
+        .probe
+        .as_ref()
+        .and_then(|p| p.format.size_bytes)
+        .is_some_and(|sb| {
+            sb > 0
+                && job.input_bytes > 0
+                && sb.abs_diff(job.input_bytes) > (job.input_bytes / 100).max(1024)
+        });
+    if (is_replaced || probe_size_mismatch) && job.input_bytes > 0 {
+        if let Some(d) = dur {
+            return Some((job.input_bytes as f64 * 8.0) / (d * 1_000_000.0));
+        }
+    }
     if let Some(br) = job.probe.as_ref().and_then(|p| p.format.bit_rate) {
         if br > 0 {
             return Some(br as f64 / 1_000_000.0);
         }
     }
-    if let Some(dur) = job.probe.as_ref().and_then(|p| p.format.duration_secs) {
-        if dur > 0.0 && job.input_bytes > 0 {
-            return Some((job.input_bytes as f64 * 8.0) / (dur * 1_000_000.0));
+    if let Some(d) = dur {
+        if job.input_bytes > 0 {
+            return Some((job.input_bytes as f64 * 8.0) / (d * 1_000_000.0));
         }
     }
     None
@@ -363,7 +389,6 @@ pub(super) fn compute_bitrate_diff_parts(
 
     let format_pair = |in_b: f64, out_b: f64, live: bool| -> (String, String, bool) {
         let diff = out_b - in_b;
-        let pct = ((diff / in_b) * 100.0).round() as i64;
         let is_larger = diff > 0.005;
         let sign = if is_larger {
             "+"
@@ -372,19 +397,8 @@ pub(super) fn compute_bitrate_diff_parts(
         } else {
             ""
         };
-        let pct_sign = if pct > 0 {
-            "+"
-        } else if pct < 0 {
-            "−"
-        } else {
-            ""
-        };
         let prefix = if live { "~" } else { "" };
-        let main = format!(
-            "{prefix}{sign}{} ({pct_sign}{}%)",
-            fmt_bitrate_mbps(diff.abs()),
-            pct.abs()
-        );
+        let main = format!("{prefix}{sign}{}", fmt_bitrate_mbps(diff.abs()));
         let detail = format!("{} → {}", fmt_bitrate_mbps(in_b), fmt_bitrate_mbps(out_b));
         (main, detail, is_larger)
     };

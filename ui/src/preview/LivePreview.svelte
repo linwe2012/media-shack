@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import type { JobProgressEvent } from '../app-domain';
+  import SegmentedControl from '../components/SegmentedControl.svelte';
   import { formatBytes, formatDuration } from '../format-media';
   import ComparisonPane from './ComparisonPane.svelte';
   import DirectVideoCompare from './DirectVideoCompare.svelte';
@@ -12,6 +13,35 @@
     LiveComparison,
     LivePreviewInfo,
   } from './preview-types';
+
+  type CompareLayout = 'split' | 'sbs' | 'wipe';
+  type DeltaMode = 'off' | 'rgb' | 'heatmap';
+
+  const HEATMAP_STOPS: ReadonlyArray<[number, [number, number, number]]> = [
+    [0.0, [10, 13, 20]],
+    [0.2, [29, 78, 216]],
+    [0.45, [6, 182, 212]],
+    [0.7, [250, 204, 21]],
+    [0.9, [239, 68, 68]],
+    [1.0, [255, 255, 255]],
+  ];
+
+  function sampleHeatmapColor(t: number): [number, number, number] {
+    const clamped = Math.max(0, Math.min(1, t));
+    for (let i = 0; i < HEATMAP_STOPS.length - 1; i++) {
+      const [t0, c0] = HEATMAP_STOPS[i];
+      const [t1, c1] = HEATMAP_STOPS[i + 1];
+      if (clamped <= t1) {
+        const u = (clamped - t0) / Math.max(1e-6, t1 - t0);
+        return [
+          Math.round(c0[0] + (c1[0] - c0[0]) * u),
+          Math.round(c0[1] + (c1[1] - c0[1]) * u),
+          Math.round(c0[2] + (c1[2] - c0[2]) * u),
+        ];
+      }
+    }
+    return [255, 255, 255];
+  }
 
   let { jobId, duration, progress, jobStatus }: {
     jobId: string;
@@ -26,11 +56,15 @@
   let bundle = $state<LiveComparison | null>(null);
   let staticPair = $state<FrameComparison | null>(null);
   let initialInfo = $state<LivePreviewInfo | null>(null);
-  let showOriginal = $state(true);
-  let showDelta = $state(true);
+  let layout = $state<CompareLayout>('split');
+  let deltaMode = $state<DeltaMode>('rgb');
   let zoom = $state(false);
   let gain = $state(4);
   let solo = $state<Pane | null>(null);
+  let wipePct = $state(50);
+  let wipeDragging = $state(false);
+  let wipeStageEl = $state<HTMLDivElement | null>(null);
+  let heatmapCanvas = $state<HTMLCanvasElement | null>(null);
   let pinned = $state<number | null>(null);
   let staticTs = $state(0);
   let scrubbing = $state(false);
@@ -46,6 +80,9 @@
   let persistentDecoder = false;
   let snapshotOnly = false;
   let decoderLease = false;
+
+  const showOriginal = $derived(layout !== 'wipe');
+  const showDelta = $derived(layout === 'split' && deltaMode !== 'off');
 
   const info = $derived(bundle?.info ?? initialInfo);
   const totalDuration = $derived(progress?.duration_secs || availability?.duration_secs || duration || 0);
@@ -81,7 +118,7 @@
       if (error) items.push(error);
       else if (loadingStatic && !staticPair) items.push('Decoding Original, Encoded & Delta frames…');
       else items.push(`Finished Output · ${formatDuration(position)}${totalDuration > 0 ? ` / ${formatDuration(totalDuration)}` : ''}`);
-      if (showDelta && maePct != null) {
+      if (deltaMode !== 'off' && maePct != null) {
         items.push(`MAE ${maePct.toFixed(2)}% · PSNR ${psnrDb?.toFixed(1) ?? '—'} dB`);
       }
       return items.join(' · ');
@@ -98,7 +135,7 @@
       items.push(`Est. Size ${(100 / progress.est_final_ratio).toFixed(0)}% of orig`);
     }
     if (progress?.speed) items.push(`${progress.speed.toFixed(2)}x${progress.fps ? ` (${progress.fps.toFixed(1)} fps)` : ''}`);
-    if (showDelta && maePct != null) {
+    if (deltaMode !== 'off' && maePct != null) {
       items.push(`MAE ${maePct.toFixed(2)}% · PSNR ${psnrDb?.toFixed(1) ?? '—'} dB`);
     }
 
@@ -113,19 +150,86 @@
     solo = solo === pane ? null : pane;
   }
 
-  function setOriginal(value: boolean) {
-    showOriginal = value;
-    if (!value && solo === 'orig') solo = null;
+  function setLayout(next: CompareLayout) {
+    layout = next;
+    solo = null;
+    if (next === 'split' && deltaMode === 'off') {
+      setDeltaMode('rgb');
+    }
   }
 
-  function setDelta(value: boolean) {
-    showDelta = value;
-    if (!value && solo === 'delta') solo = null;
+  function setDeltaMode(next: DeltaMode) {
+    deltaMode = next;
+    if (next === 'off' && solo === 'delta') solo = null;
+    if (next !== 'off' && layout !== 'split') layout = 'split';
     ++version;
     if (mode === 'finished') void loadFinishedFrame();
     else if (snapshotOnly) void seek(pinned);
     else void poll();
   }
+
+  function updateWipeFromPointer(clientX: number) {
+    if (!wipeStageEl) return;
+    const rect = wipeStageEl.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const pct = ((clientX - rect.left) / rect.width) * 100;
+    wipePct = Math.max(0, Math.min(100, Math.round(pct)));
+  }
+
+  function loadImageEl(src: string): Promise<HTMLImageElement> {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = reject;
+      img.src = src;
+    });
+  }
+
+  $effect(() => {
+    if (deltaMode !== 'heatmap' || layout !== 'split' || !heatmapCanvas || !origUrl || !encUrl) return;
+    const targetCanvas = heatmapCanvas;
+    const srcA = origUrl;
+    const srcB = encUrl;
+    const currentGain = gain;
+    let cancelled = false;
+    void Promise.all([loadImageEl(srcA), loadImageEl(srcB)])
+      .then(([imgA, imgB]) => {
+        if (cancelled) return;
+        const w = Math.min(imgB.naturalWidth || imgA.naturalWidth || 640, zoom ? 1920 : 640);
+        const rawH = imgB.naturalHeight || imgA.naturalHeight || 360;
+        const rawW = imgB.naturalWidth || imgA.naturalWidth || 640;
+        const h = Math.max(1, Math.round((rawH * w) / Math.max(1, rawW)));
+        if (targetCanvas.width !== w || targetCanvas.height !== h) {
+          targetCanvas.width = w;
+          targetCanvas.height = h;
+        }
+        const ctx = targetCanvas.getContext('2d', { willReadFrequently: true });
+        if (!ctx) return;
+        ctx.drawImage(imgA, 0, 0, w, h);
+        const a = ctx.getImageData(0, 0, w, h);
+        ctx.drawImage(imgB, 0, 0, w, h);
+        const b = ctx.getImageData(0, 0, w, h);
+        for (let i = 0; i < b.data.length; i += 4) {
+          const dr = Math.abs(a.data[i] - b.data[i]);
+          const dg = Math.abs(a.data[i + 1] - b.data[i + 1]);
+          const db = Math.abs(a.data[i + 2] - b.data[i + 2]);
+          const lumaDiff = 0.114 * db + 0.587 * dg + 0.299 * dr;
+          const maxCh = Math.max(db, dg, dr);
+          const err = Math.max(lumaDiff, maxCh * 0.65);
+          const t = Math.min(1, Math.max(0, (err * currentGain) / 255));
+          const [hr, hg, hb] = sampleHeatmapColor(t);
+          b.data[i] = hr;
+          b.data[i + 1] = hg;
+          b.data[i + 2] = hb;
+          b.data[i + 3] = 255;
+        }
+        ctx.putImageData(b, 0, 0);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  });
 
   async function loadFinishedFrame(tsOverride?: number) {
     const avail = availability;
@@ -141,7 +245,7 @@
         origTs: ts,
         encTs: ts,
         fullResolution: zoom,
-        includeDelta: showDelta,
+        includeDelta: deltaMode !== 'off',
         deltaGain: gain,
       });
       if (!destroyed && request === version) {
@@ -192,7 +296,7 @@
         const initial = await window.__TAURI__.core.invoke<LiveComparison>('get_persistent_live_comparison_bundle', {
           jobId,
           timestampSecs: null,
-          deltaGain: showDelta ? gain : null,
+          deltaGain: deltaMode !== 'off' ? gain : null,
         });
         if (destroyed) return;
         persistentDecoder = true;
@@ -211,7 +315,7 @@
         const snapshot = await window.__TAURI__.core.invoke<LiveComparison>('get_live_comparison_snapshot', {
           jobId,
           timestampSecs: null,
-          deltaGain: showDelta ? gain : null,
+          deltaGain: deltaMode !== 'off' ? gain : null,
         });
         if (destroyed) return;
         snapshotOnly = true;
@@ -247,7 +351,7 @@
         const next = await window.__TAURI__.core.invoke<LiveComparison>('get_persistent_live_comparison_bundle', {
           jobId,
           timestampSecs: null,
-          deltaGain: showDelta ? gain : null,
+          deltaGain: deltaMode !== 'off' ? gain : null,
         });
         if (!destroyed && request === version && next) {
           if (!next.info?.active) { await switchToFinishedIfAvailable(); return; }
@@ -257,7 +361,7 @@
         return;
       }
       const next = await window.__TAURI__.core.invoke<LiveComparison>('get_live_comparison_bundle', {
-        includeDelta: showDelta,
+        includeDelta: deltaMode !== 'off',
         deltaGain: gain,
       });
       if (!destroyed && request === version && next) {
@@ -293,7 +397,7 @@
         const next = await window.__TAURI__.core.invoke<LiveComparison>('get_live_comparison_snapshot', {
           jobId,
           timestampSecs: timestamp,
-          deltaGain: showDelta ? gain : null,
+          deltaGain: deltaMode !== 'off' ? gain : null,
         });
         if (!destroyed && request === version && next) {
           bundle = next;
@@ -305,7 +409,7 @@
         const next = await window.__TAURI__.core.invoke<LiveComparison>('get_persistent_live_comparison_bundle', {
           jobId,
           timestampSecs: timestamp,
-          deltaGain: showDelta ? gain : null,
+          deltaGain: deltaMode !== 'off' ? gain : null,
         });
         if (!destroyed && request === version && next) bundle = next;
         return;
@@ -313,7 +417,7 @@
       const next = await runLivePreviewCommand<LiveComparison>('seek_live_preview', {
         jobId,
         timestampSecs: timestamp,
-        includeDelta: showDelta,
+        includeDelta: deltaMode !== 'off',
         deltaGain: gain,
       });
       if (!destroyed && request === version && next) bundle = next;
@@ -382,33 +486,10 @@
   });
 </script>
 
-<div class="inline-row" style="justify-content:space-between;gap:8px;margin-bottom:8px;flex-wrap:wrap;">
-  <div id="lp-meta" class="tabular-nums" style:font-size="12px">{metadata}</div>
-  <div class="inline-row" style="gap:10px;flex-wrap:wrap;">
-    {#if mode === 'finished'}
-      <button type="button" class="btn btn-sm btn-secondary" onclick={() => { zoom = !zoom; void loadFinishedFrame(); }}>
-        {zoom ? 'Fit' : '100%'}
-      </button>
-    {/if}
-    <label class="inline-row" style="gap:4px;font-size:12px;cursor:pointer;">
-      <input type="checkbox" id="lp-sbs-chk" checked={showOriginal} onchange={(e) => setOriginal(e.currentTarget.checked)} /> Ref | Test side-by-side
-    </label>
-    <label class="inline-row" style="gap:4px;font-size:12px;cursor:pointer;">
-      <input type="checkbox" id="lp-delta-chk" checked={showDelta} onchange={(e) => setDelta(e.currentTarget.checked)} /> Show Delta
-    </label>
-    <select id="lp-delta-gain" class:hidden={!showDelta} style="width:74px;font-size:11px;" aria-label="Delta amplification" value={gain} onchange={(event) => {
-      gain = Number(event.currentTarget.value);
-      ++version;
-      if (mode === 'finished') void loadFinishedFrame();
-      else if (snapshotOnly) void seek(pinned);
-      else void poll();
-    }}>
-      <option value={4}>4× diff</option><option value={8}>8× diff</option><option value={16}>16× diff</option>
-    </select>
-  </div>
-</div>
-
 {#if mode === 'unavailable'}
+  <div class="inline-row" style="justify-content:space-between;gap:8px;margin-bottom:8px;flex-wrap:wrap;">
+    <div id="lp-meta" class="tabular-nums" style:font-size="12px">{metadata}</div>
+  </div>
   <div class="setup-card" style="text-align:center;padding:28px;">
     <div style="font-size:13px;font-weight:600;margin-bottom:6px;">Live Delta Unavailable</div>
     <div class="muted" style="font-size:12px;">{error || availability?.reason || 'Original video is not available on disk.'}</div>
@@ -424,6 +505,50 @@
     }}
   />
 {:else}
+  <div class="inline-row" style="justify-content:space-between;gap:8px;margin-bottom:8px;flex-wrap:wrap;">
+    <div id="lp-meta" class="tabular-nums" style:font-size="12px">{metadata}</div>
+    <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
+      <SegmentedControl
+        size="sm"
+        ariaLabel="Comparison layout"
+        value={layout}
+        options={[
+          { value: 'split', label: '3-Up' },
+          { value: 'sbs', label: 'Side-by-Side' },
+          { value: 'wipe', label: 'Wipe' },
+        ]}
+        onchange={(next) => setLayout(next as CompareLayout)}
+      />
+      <SegmentedControl
+        size="sm"
+        ariaLabel="Delta visualization mode"
+        value={deltaMode}
+        options={[
+          { value: 'off', label: 'Off' },
+          { value: 'rgb', label: 'RGB Diff' },
+          { value: 'heatmap', label: 'Heatmap' },
+        ]}
+        onchange={(next) => setDeltaMode(next as DeltaMode)}
+      />
+      {#if deltaMode !== 'off'}
+        <select id="lp-delta-gain" style="width:74px;font-size:11px;" aria-label="Delta amplification" value={gain} onchange={(event) => {
+          gain = Number(event.currentTarget.value);
+          ++version;
+          if (mode === 'finished') void loadFinishedFrame();
+          else if (snapshotOnly) void seek(pinned);
+          else void poll();
+        }}>
+          <option value={4}>4× diff</option><option value={8}>8× diff</option><option value={16}>16× diff</option>
+        </select>
+      {/if}
+      {#if mode === 'finished'}
+        <button type="button" class="btn btn-sm btn-secondary" onclick={() => { zoom = !zoom; void loadFinishedFrame(); }}>
+          {zoom ? 'Fit' : '100%'}
+        </button>
+      {/if}
+    </div>
+  </div>
+
   <div id="lp-player-bar" class="lp-player-bar">
     {#if mode === 'live'}
       <button type="button" id="lp-follow-btn" class="btn btn-sm lp-follow-btn" class:is-live={live} title="Follow latest encoded frame" onclick={() => seek(null)}>
@@ -468,15 +593,75 @@
     </span>
   </div>
 
-  <div id="lp-grid" class="compare-grid" class:cols-1={!showOriginal && !showDelta} class:cols-3={showOriginal && showDelta} class:has-solo={Boolean(solo)}>
-    <ComparisonPane id="lp-pane-orig" title="Reference (Original)" {zoom} hidden={!showOriginal} solo={solo === 'orig'} toggleSolo={() => toggleSolo('orig')}>
-      {#if origUrl}<img id="lp-img-orig" src={origUrl} alt="Reference frame" />{/if}
-    </ComparisonPane>
-    <ComparisonPane id="lp-pane-enc" title={mode === 'finished' ? 'Encoded Output' : 'Test (Encoded Live)'} {zoom} solo={solo === 'enc'} toggleSolo={() => toggleSolo('enc')}>
-      {#if encUrl}<img id="lp-img-enc" src={encUrl} alt="Encoded frame" />{/if}
-    </ComparisonPane>
-    <ComparisonPane id="lp-pane-delta" title={`Delta (Amplified ${gain}× Diff)`} {zoom} hidden={!showDelta} solo={solo === 'delta'} toggleSolo={() => toggleSolo('delta')}>
-      {#if deltaUrl}<img id="lp-img-delta" src={deltaUrl} alt="Delta difference frame" />{/if}
-    </ComparisonPane>
-  </div>
+  {#if layout === 'wipe'}
+    <div class="compare-pane" class:zoom-100={zoom} style="display:flex;flex-direction:column;gap:0;">
+      <div class="compare-label">
+        <span>Wipe Compare · Original (Left {wipePct}%) | Encoded (Right {100 - wipePct}%)</span>
+        <input
+          type="range"
+          min="0"
+          max="100"
+          step="1"
+          aria-label="Wipe split position"
+          bind:value={wipePct}
+          style="width:140px;"
+        />
+      </div>
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <div
+        bind:this={wipeStageEl}
+        style="position:relative;width:100%;min-height:240px;max-height:420px;background:#000;overflow:hidden;cursor:ew-resize;user-select:none;"
+        onpointerdown={(e) => {
+          wipeDragging = true;
+          e.currentTarget.setPointerCapture(e.pointerId);
+          updateWipeFromPointer(e.clientX);
+        }}
+        onpointermove={(e) => {
+          if (wipeDragging) updateWipeFromPointer(e.clientX);
+        }}
+        onpointerup={(e) => {
+          wipeDragging = false;
+          if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+            e.currentTarget.releasePointerCapture(e.pointerId);
+          }
+        }}
+      >
+        {#if origUrl}
+          <img
+            src={origUrl}
+            alt="Reference frame"
+            draggable="false"
+            style="width:100%;max-height:420px;object-fit:contain;display:block;pointer-events:none;"
+          />
+        {/if}
+        {#if encUrl}
+          <img
+            src={encUrl}
+            alt="Encoded frame"
+            draggable="false"
+            style={`position:absolute;inset:0;width:100%;height:100%;object-fit:contain;display:block;pointer-events:none;clip-path:inset(0 0 0 ${wipePct}%);`}
+          />
+        {/if}
+        <div
+          style={`position:absolute;top:0;bottom:0;left:${wipePct}%;width:2px;background:var(--accent, #3b82f6);transform:translateX(-1px);pointer-events:none;box-shadow:0 0 0 1px rgba(0,0,0,0.45);`}
+        ></div>
+      </div>
+    </div>
+  {:else}
+    <div id="lp-grid" class="compare-grid" class:cols-1={!showOriginal && !showDelta} class:cols-3={showOriginal && showDelta} class:has-solo={Boolean(solo)}>
+      <ComparisonPane id="lp-pane-orig" title="Reference (Original)" {zoom} hidden={!showOriginal} solo={solo === 'orig'} toggleSolo={() => toggleSolo('orig')}>
+        {#if origUrl}<img id="lp-img-orig" src={origUrl} alt="Reference frame" />{/if}
+      </ComparisonPane>
+      <ComparisonPane id="lp-pane-enc" title={mode === 'finished' ? 'Encoded Output' : 'Test (Encoded Live)'} {zoom} solo={solo === 'enc'} toggleSolo={() => toggleSolo('enc')}>
+        {#if encUrl}<img id="lp-img-enc" src={encUrl} alt="Encoded frame" />{/if}
+      </ComparisonPane>
+      <ComparisonPane id="lp-pane-delta" title={`${deltaMode === 'heatmap' ? 'Heatmap' : 'Delta'} (Amplified ${gain}× Diff)`} {zoom} hidden={!showDelta} solo={solo === 'delta'} toggleSolo={() => toggleSolo('delta')}>
+        {#if deltaMode === 'heatmap'}
+          <canvas bind:this={heatmapCanvas} aria-label="Perceptual heatmap pixel difference" style={zoom ? 'width:auto;max-height:none;' : ''}></canvas>
+        {:else if deltaUrl}
+          <img id="lp-img-delta" src={deltaUrl} alt="Delta difference frame" />
+        {/if}
+      </ComparisonPane>
+    </div>
+  {/if}
 {/if}

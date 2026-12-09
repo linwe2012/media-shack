@@ -49,6 +49,13 @@
             title="Rescan root"
             onclick={(e) => { e.stopPropagation(); sb.onRescanRoot(r.id); }}
           >↻</button>
+          <button
+            type="button"
+            class="btn btn-ghost btn-sm"
+            title="Remove root from catalog"
+            aria-label={`Remove library root ${r.label || r.path}`}
+            onclick={(e) => { e.stopPropagation(); sb.onRemoveRoot(r); }}
+          >×</button>
         </div>
       {/each}
     </div>

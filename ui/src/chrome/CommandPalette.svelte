@@ -32,8 +32,6 @@
     }
   }
 
-
-
   const commands: CommandItem[] = [
     {
       id: 'toggle-devtools',
@@ -195,6 +193,13 @@
       run: () => clickEl('#btn-view-encode-queue'),
     },
     {
+      id: 'clear-selection',
+      label: 'Clear Checked Rows Selection',
+      category: 'View',
+      keywords: 'deselect clear checked rows selection',
+      run: () => clickEl('#btn-desel-all'),
+    },
+    {
       id: 'configure-ffmpeg',
       label: 'Configure FFmpeg & Tools…',
       category: 'Tools',
@@ -207,13 +212,6 @@
       category: 'Tools',
       keywords: 'ffprobe probe reload refresh preflight blocking stats metadata',
       run: () => emit('ms-reload-ffprobe', { scope: 'tab' }),
-    },
-    {
-      id: 'reload-ffprobe-selected',
-      label: 'Reload ffprobe Data (Selected Video)',
-      category: 'Tools',
-      keywords: 'ffprobe probe reload refresh preflight selected item metadata',
-      run: () => emit('ms-reload-ffprobe', { scope: 'selected' }),
     },
     {
       id: 'backup-catalog',

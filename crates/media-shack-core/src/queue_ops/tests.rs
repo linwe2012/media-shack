@@ -791,6 +791,11 @@ fn replace_original_marks_replaced_on_job_and_listed_sibling_rows() {
             .expect("replace should succeed");
     assert_eq!(updated.cleanup_outcome, CleanupOutcome::Trashed);
     assert_eq!(updated.output_bytes, Some(out_bytes));
+    assert_eq!(
+        updated.probe.as_ref().and_then(|p| p.format.duration_secs),
+        Some(10.0),
+        "probe duration must be preserved when ffprobe is unavailable so bitrate delta stays visible"
+    );
 
     let rows_q1 = db.list_job_rows_for_queue(&q1.id).unwrap();
     assert_eq!(rows_q1.len(), 1);

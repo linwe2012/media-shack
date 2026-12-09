@@ -1216,17 +1216,11 @@ impl AppService {
             let dir_cache = self.scheduler.db.get_dir_scan_cache(queue_id)?;
             let mut existing_by_path: HashMap<String, (String, u64)> =
                 HashMap::with_capacity(existing_rows.len());
-            let mut listed_by_path: HashMap<String, String> = HashMap::new();
             for r in &existing_rows {
                 if target_source.is_some() && !Path::new(&r.source_path).starts_with(&root_dir) {
                     continue;
                 }
                 let norm = crate::catalog::normalize_display_path(Path::new(&r.source_path));
-                if r.status == JobStatus::Listed {
-                    listed_by_path
-                        .entry(norm.clone())
-                        .or_insert_with(|| r.id.clone());
-                }
                 existing_by_path.insert(norm, (r.id.clone(), r.input_bytes));
             }
 
@@ -1319,6 +1313,7 @@ impl AppService {
             let mut new_jobs = Vec::with_capacity(probed_entries.len());
             let mut local_reserved: HashSet<String> = existing_rows
                 .iter()
+                .filter(|r| !identity.pruned_missing_job_ids.contains(&r.id))
                 .map(|r| r.destination_path.to_ascii_lowercase())
                 .collect();
 
@@ -1337,13 +1332,11 @@ impl AppService {
                         format!("Could not fingerprint {} during rescan", path.display())
                     })?;
                 let job_id = if identity.content_changed_paths.contains(&path_key) {
-                    listed_by_path
-                        .get(&path_key)
-                        .cloned()
-                        .unwrap_or_else(|| Uuid::new_v4().to_string())
+                    Uuid::new_v4().to_string()
                 } else {
                     existing_by_path
                         .get(&path_key)
+                        .filter(|(id, _)| !identity.pruned_missing_job_ids.contains(id))
                         .map(|(id, _)| id.clone())
                         .unwrap_or_else(|| Uuid::new_v4().to_string())
                 };
@@ -1462,12 +1455,13 @@ impl AppService {
             self.scheduler.emit_snapshot_changed();
 
             let added_count = new_or_mod_files.len().saturating_sub(modified_count);
+            let removed_count = identity.pruned_missing_job_ids.len();
             return Ok(DeltaScanReport {
                 scanned_dirs,
                 unchanged_dirs,
                 added: added_count,
                 modified: modified_count + reprobed_stale,
-                removed: 0,
+                removed: removed_count,
                 unchanged_files,
                 probed_files: probed_files + reprobed_stale,
                 elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,

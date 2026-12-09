@@ -3477,7 +3477,7 @@ pub async fn rescan_tab_folders(
                 dirs_skipped_unchanged: 0, added_count: 0, updated_count: 0, removed_count: 0,
                 unchanged_count: existing_jobs.len(), elapsed_ms: t0.elapsed().as_millis() as u64 });
         }
-        let mut reserved_dests: HashSet<String> = existing_jobs.iter().map(|j| j.destination_path.to_ascii_lowercase()).collect();
+        let mut reserved_dests: HashSet<String> = HashSet::new();
         let dest_root = queue.destination_root.as_deref().filter(|s| !s.trim().is_empty())
             .map(PathBuf::from).unwrap_or_else(|| dedup_roots[0].clone());
         let recipe = queue.recipe.clone();
@@ -3596,13 +3596,12 @@ pub async fn rescan_tab_folders(
             None,
             Some(&reconcile_status),
         )?;
-        let mut listed_by_path: HashMap<String, String> = HashMap::new();
-        for j in &existing_jobs {
-            if j.status == JobStatus::Listed {
-                let norm = media_shack_core::catalog::normalize_display_path(Path::new(&j.source_path));
-                listed_by_path.entry(norm).or_insert_with(|| j.id.clone());
-            }
-        }
+        reserved_dests.extend(
+            existing_jobs
+                .iter()
+                .filter(|j| !identity_report.pruned_missing_job_ids.contains(&j.id))
+                .map(|j| j.destination_path.to_ascii_lowercase()),
+        );
         let mut to_upsert = Vec::new();
         for path in &discovered_paths {
             let path_str = path.to_string_lossy().to_string();
@@ -3626,11 +3625,7 @@ pub async fn rescan_tab_folders(
             let dest_vol_id = disk_space_for_path(final_dest.parent().unwrap_or(&dest_root)).ok().map(|v| v.volume_id);
             let pos = next_pos;
             next_pos += 1;
-            let job_id = if identity_report.content_changed_paths.contains(&identity_key) {
-                listed_by_path.get(&identity_key).cloned().unwrap_or_else(|| Uuid::new_v4().to_string())
-            } else {
-                Uuid::new_v4().to_string()
-            };
+            let job_id = Uuid::new_v4().to_string();
             to_upsert.push(JobRecord {
                 id: job_id, queue_id: qid_clone.clone(), batch_id: batch_id.clone(), position: pos,
                 source_path: path_str, source_rel_path: rel, source_root: Some(root.to_string_lossy().to_string()),
@@ -3710,9 +3705,10 @@ pub async fn rescan_tab_folders(
         let _ = app_for_emit.emit("rescan_progress", RescanProgressPayload { queue_id: qid_clone.clone(), root_path: root_for_emit.clone(), dirs_checked, percent: 100, current_dir: String::new(), stage: String::new(), detail: String::new(), active: false });
         let added_count = to_upsert.len();
         let updated_count = identity_report.updated_count + reprobed_stale;
+        let removed_count = identity_report.pruned_missing_job_ids.len();
         let unchanged_count = discovered_paths.len().saturating_sub(added_count).saturating_add(identity_report.preserved_missing_job_ids.len());
         Ok(RescanDeltaReport { queue_id: qid_clone, roots_scanned: dedup_roots.len(), dirs_checked, dirs_skipped_unchanged: 0,
-            added_count, updated_count, removed_count: 0, unchanged_count, elapsed_ms: t0.elapsed().as_millis() as u64 })
+            added_count, updated_count, removed_count, unchanged_count, elapsed_ms: t0.elapsed().as_millis() as u64 })
     })
     .await
     .map_err(|e| format!("rescan_tab_folders task failed: {e}"))??;

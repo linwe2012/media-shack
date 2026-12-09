@@ -5,7 +5,7 @@ use crate::catalog::{
 };
 use crate::commands::AppState;
 use crate::duplicates::{
-    run_full_duplicate_scan_with_progress, DuplicateGroup, DuplicateProgressCb,
+    run_full_duplicate_scan_with_progress, DuplicateGroup, DuplicateProgressCb, SimilarioSettings,
 };
 use crate::integrity::{verify_file_integrity, IntegrityCheckRecord};
 use crate::intelligence::{
@@ -1619,4 +1619,30 @@ pub fn analyze_black_frozen(
     file_key: String,
 ) -> Result<BlackFrozenReport, String> {
     state.service.analyze_black_frozen(&file_key)
+}
+
+#[tauri::command]
+pub fn get_similario_settings(state: State<'_, AppState>) -> Result<SimilarioSettings, String> {
+    Ok(state.service.get_similario_settings())
+}
+
+#[tauri::command]
+pub fn set_similario_settings(
+    state: State<'_, AppState>,
+    settings: SimilarioSettings,
+) -> Result<SimilarioSettings, String> {
+    state.service.set_similario_settings(&settings)
+}
+
+#[tauri::command]
+pub fn get_visual_tag_custom_vocab(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    Ok(state.service.get_visual_tag_custom_vocab())
+}
+
+#[tauri::command]
+pub fn set_visual_tag_custom_vocab(
+    state: State<'_, AppState>,
+    tags: Vec<String>,
+) -> Result<Vec<String>, String> {
+    state.service.set_visual_tag_custom_vocab(&tags)
 }

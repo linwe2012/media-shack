@@ -1354,7 +1354,12 @@ impl Scheduler {
         job.destination_path = final_dest.to_string_lossy().to_string();
         job.output_bytes = Some(output_bytes);
         if replaced_original {
-            if let Some(new_probe) = ffprobe_path.and_then(|fp| probe_file(fp, final_dest).ok()) {
+            if let Some(mut new_probe) = ffprobe_path.and_then(|fp| probe_file(fp, final_dest).ok())
+            {
+                if new_probe.format.duration_secs.is_none() {
+                    new_probe.format.duration_secs =
+                        job.probe.as_ref().and_then(|p| p.format.duration_secs);
+                }
                 job.probe = Some(new_probe);
             }
         }

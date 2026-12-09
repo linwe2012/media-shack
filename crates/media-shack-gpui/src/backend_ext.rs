@@ -11,7 +11,7 @@ use media_shack_core::intelligence::{
     FaceEngineStatus, FaceGroupRecord, FaceObservationRecord, LlmConfig, LlmOrganizationProposal,
     OcrDetectionRecord, SemanticSearchHit, TagSuggestionRecord, VisionEngineStatus,
 };
-use media_shack_core::metadata_interop::MetadataSyncReport;
+pub use media_shack_core::metadata_interop::{ConflictPolicy, MetadataSyncReport};
 use media_shack_core::models::*;
 use media_shack_core::organize::{
     BatchOpExecResult, CollectionRecord, FileOpPreviewResult, OperationHistoryRecord,
@@ -27,8 +27,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 pub use media_shack_core::app_service::{
-    BatchJobOutcomes, JobComparisonAvailability, LiveExtractedTag, LiveFeedEntry, OrganizeOpKind,
-    OrganizeOpProgress,
+    BatchJobOutcomes, CommitImportItem, JobComparisonAvailability, LiveExtractedTag,
+    LiveFeedEntry, OrganizeOpKind, OrganizeOpProgress,
 };
 
 #[derive(Debug, Clone)]
@@ -178,6 +178,43 @@ impl Backend {
 
     pub fn save_ui_filters(&self, section: &str, value: serde_json::Value) -> Result<(), String> {
         self.service.save_ui_filters(section, value)
+    }
+
+    pub fn start_import_scan(
+        &self,
+        queue_id: &str,
+        paths: &[PathBuf],
+        recursive: Option<bool>,
+        destination_root_override: Option<&str>,
+        defer_probe: Option<bool>,
+    ) -> Result<ImportScanResult, String> {
+        self.service.start_import_scan_sync(
+            queue_id,
+            paths,
+            recursive,
+            destination_root_override,
+            defer_probe,
+            |_| {},
+        )
+    }
+
+    pub fn cancel_import_scan(&self) {
+        self.service.cancel_import_scan();
+    }
+
+    pub fn commit_staged_import(
+        &self,
+        queue_id: &str,
+        destination_root: &str,
+        recipe: EncodeRecipe,
+        items: Vec<CommitImportItem>,
+    ) -> Result<Vec<JobRecord>, String> {
+        self.service
+            .commit_staged_import(queue_id, destination_root, recipe, items)
+    }
+
+    pub fn resume_pending_probes(&self, initial_delay_ms: u64) -> Result<usize, String> {
+        self.service.resume_pending_probes(initial_delay_ms)
     }
 
     pub fn enqueue_jobs(
@@ -1450,6 +1487,44 @@ impl Backend {
 
     pub fn metadata_export_sidecars(&self, file_keys: &[String]) -> Result<usize, String> {
         self.service.metadata_export_sidecars(file_keys)
+    }
+
+    pub fn metadata_import_sidecar(
+        &self,
+        file_key: &str,
+        policy: ConflictPolicy,
+    ) -> Result<MetadataSyncReport, String> {
+        media_shack_core::metadata_interop::import_sidecar_for_file(
+            &self.scheduler.db,
+            file_key,
+            policy,
+        )
+    }
+
+    pub fn metadata_write_embedded(
+        &self,
+        file_key: &str,
+        tags: &[String],
+        title: Option<&str>,
+        creator: Option<&str>,
+    ) -> Result<String, String> {
+        let (ffmpeg_opt, _) = self.service.tool_paths();
+        let et_setting: Option<String> = self
+            .scheduler
+            .db
+            .get_setting::<String>("exiftool_path")
+            .ok()
+            .flatten();
+        let et = media_shack_core::metadata_interop::discover_exiftool(et_setting.as_deref());
+        media_shack_core::metadata_interop::write_embedded_metadata_lossless(
+            &self.scheduler.db,
+            et.as_deref(),
+            ffmpeg_opt.as_deref(),
+            file_key,
+            tags,
+            title,
+            creator,
+        )
     }
 
     pub fn transcode_enqueue_from_catalog(

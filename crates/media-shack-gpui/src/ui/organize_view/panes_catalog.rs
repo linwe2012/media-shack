@@ -1917,6 +1917,20 @@ impl MediaShackApp {
             .map(|r| r.source_path.clone())
             .unwrap_or_default();
         let path_par2 = selected_path.clone();
+        let path_sidecar = selected_path.clone();
+        let path_embed = selected_path.clone();
+        let selected_tags: Vec<String> = self
+            .selected_job_id
+            .as_deref()
+            .and_then(|sid| {
+                self.organize_ui
+                    .overview
+                    .as_ref()
+                    .and_then(|ov| ov.job_tags.get(sid))
+            })
+            .cloned()
+            .unwrap_or_default();
+        let qid_meta = self.active_queue_id();
 
         div()
             .id("org-int-pane-scroll")
@@ -1937,8 +1951,10 @@ impl MediaShackApp {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .justify_between()
+                            .gap(px(8.0))
                             .child(
                                 div()
                                     .flex()
@@ -1949,18 +1965,19 @@ impl MediaShackApp {
                                             .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(Palette::text())
-                                            .child("Archival Integrity & PAR2 Parity"),
+                                            .child("Archival Integrity, PAR2 Parity & ExifTool Metadata"),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
                                             .text_color(Palette::muted())
-                                            .child("Verify file checksums, create PAR2 recovery parity sets, and review recent integrity checks."),
+                                            .child("Verify checksums, create PAR2 recovery parity sets, import sidecars, or write embedded metadata via ExifTool."),
                                     ),
                             )
                             .child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .gap(px(6.0))
                                     .child(modal_btn(
                                         "org-int-par2",
@@ -1989,6 +2006,107 @@ impl MediaShackApp {
                                                 Err(e) => this.set_error(e),
                                             }
                                             cx.notify();
+                                        }),
+                                    ))
+                                    .child(modal_btn(
+                                        "org-int-import-sidecar",
+                                        "Import Sidecar",
+                                        false,
+                                        cx.listener(move |this, _, _, cx| {
+                                            let typed = this
+                                                .organize_ui
+                                                .integrity_target_input
+                                                .read(cx)
+                                                .value()
+                                                .trim()
+                                                .to_string();
+                                            let target = if !typed.is_empty() {
+                                                typed
+                                            } else {
+                                                path_sidecar.clone()
+                                            };
+                                            if target.is_empty() {
+                                                this.set_error("Enter a file path or select a file first.");
+                                                cx.notify();
+                                                return;
+                                            }
+                                            let backend = this.backend.clone();
+                                            let q = qid_meta.clone();
+                                            this.set_status("Importing sidecar metadata…");
+                                            cx.notify();
+                                            cx.spawn(async move |this, cx| {
+                                                let res = cx
+                                                    .background_executor()
+                                                    .spawn(async move {
+                                                        backend.metadata_import_sidecar(
+                                                            &target,
+                                                            crate::backend_ext::ConflictPolicy::Merge,
+                                                        )
+                                                    })
+                                                    .await;
+                                                let _ = this.update(cx, |app, cx| {
+                                                    match res {
+                                                        Ok(rep) => {
+                                                            app.set_status(format!(
+                                                                "Imported sidecar ({}): {}",
+                                                                rep.status, rep.message
+                                                            ));
+                                                            if !q.is_empty() {
+                                                                app.refresh_organize_overview(&q);
+                                                            }
+                                                        }
+                                                        Err(e) => app.set_error(e),
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            })
+                                            .detach();
+                                        }),
+                                    ))
+                                    .child(modal_btn(
+                                        "org-int-write-embedded",
+                                        "Write Embedded (ExifTool)",
+                                        false,
+                                        cx.listener(move |this, _, _, cx| {
+                                            let typed = this
+                                                .organize_ui
+                                                .integrity_target_input
+                                                .read(cx)
+                                                .value()
+                                                .trim()
+                                                .to_string();
+                                            let target = if !typed.is_empty() {
+                                                typed
+                                            } else {
+                                                path_embed.clone()
+                                            };
+                                            if target.is_empty() {
+                                                this.set_error("Enter a file path or select a file first.");
+                                                cx.notify();
+                                                return;
+                                            }
+                                            let backend = this.backend.clone();
+                                            let tags_bg = selected_tags.clone();
+                                            this.set_status("Writing embedded metadata via ExifTool…");
+                                            cx.notify();
+                                            cx.spawn(async move |this, cx| {
+                                                let res = cx
+                                                    .background_executor()
+                                                    .spawn(async move {
+                                                        backend.metadata_write_embedded(
+                                                            &target, &tags_bg, None, None,
+                                                        )
+                                                    })
+                                                    .await;
+                                                let _ = this.update(cx, |app, cx| {
+                                                    match res {
+                                                        Ok(msg) => app.set_status(msg),
+                                                        Err(e) => app.set_error(e),
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            })
+                                            .detach();
                                         }),
                                     ))
                                     .child(modal_btn(

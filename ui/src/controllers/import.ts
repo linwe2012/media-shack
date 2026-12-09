@@ -294,7 +294,7 @@ export function createImportController(ctx: AppContext): ImportController {
 
   async function reloadFfprobeData(opts: { queueId?: string | null; jobIds?: string[]; label?: string }): Promise<void> {
     try {
-      const count = await ctx.invoke<number>("reprobe_jobs", {
+      const count = await ctx.invoke<number>("reload_ffprobe_data", {
         queueId: opts.queueId ?? null,
         jobIds: opts.jobIds ?? null,
       });

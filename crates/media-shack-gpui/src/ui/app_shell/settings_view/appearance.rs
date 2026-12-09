@@ -7,6 +7,12 @@ use crate::ui::theme::Palette;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
+impl MediaShackApp {
+    pub(crate) fn active_theme_name(&self) -> String {
+        self.settings.ui_settings.theme.clone()
+    }
+}
+
 impl SettingsView {
     pub(super) fn render_sandbox_card(
         &self,
@@ -236,6 +242,7 @@ impl SettingsView {
                                                                 this.settings.ui_settings.theme = key.to_string();
                                                                 Palette::set_theme_mode(key, Some(cx));
                                                                 Palette::apply_window_appearance(window, cx);
+                                                                crate::set_app_icon_theme(key);
                                                                 this.persist_settings();
                                                                 cx.notify();
                                                             }))

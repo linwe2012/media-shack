@@ -52,9 +52,21 @@ function fmtQueueBitrateVal(mbps: number): string {
 }
 
 function queueJobInputBitrateMbps(job: JobRecord): number | null {
+  const dur = job.probe?.format?.duration_secs;
+  const isReplaced =
+    job.cleanup_outcome === "trashed" ||
+    job.output_mode === "replace_original" ||
+    (Boolean(job.destination_path) && job.destination_path === job.source_path);
+  const probeSize = job.probe?.format?.size_bytes ?? 0;
+  const probeSizeMismatch =
+    probeSize > 0 &&
+    job.input_bytes > 0 &&
+    Math.abs(probeSize - job.input_bytes) > Math.max(1024, job.input_bytes / 100);
+  if ((isReplaced || probeSizeMismatch) && dur && dur > 0 && job.input_bytes > 0) {
+    return (job.input_bytes * 8) / (dur * 1_000_000);
+  }
   const br = job.probe?.format?.bit_rate;
   if (br && br > 0) return br / 1_000_000;
-  const dur = job.probe?.format?.duration_secs;
   if (dur && dur > 0 && job.input_bytes > 0) return (job.input_bytes * 8) / (dur * 1_000_000);
   return null;
 }
@@ -147,13 +159,11 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
     const knownOut = knownJobOutputBytes(job);
     const formatPair = (inB: number, outB: number, live: boolean) => {
       const diff = outB - inB;
-      const pct = Math.round((diff / inB) * 100);
       const isLarger = diff > 0.005;
       const sign = isLarger ? "+" : diff < -0.005 ? "−" : "";
-      const pctSign = pct > 0 ? "+" : pct < 0 ? "−" : "";
       const prefix = live ? "~" : "";
       return {
-        label: `${prefix}${sign}${fmtQueueBitrateVal(Math.abs(diff))} (${pctSign}${Math.abs(pct)}%)`,
+        label: `${prefix}${sign}${fmtQueueBitrateVal(Math.abs(diff))}`,
         detail: `${fmtQueueBitrateVal(inB)} → ${fmtQueueBitrateVal(outB)}`,
         warn: isLarger,
       };

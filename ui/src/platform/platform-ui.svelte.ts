@@ -61,6 +61,7 @@ export interface LibrarySidebarState {
   onSelectAll: () => void;
   onSelectRoot: (rootId: string) => void;
   onRescanRoot: (rootId: string) => void;
+  onRemoveRoot: (root: LibraryRoot) => void;
   onSelectCollection: (collection: LibraryCollection) => void;
   onDeleteCollection: (collectionId: string) => void;
   onToggleTag: (tagName: string) => void;
@@ -149,6 +150,7 @@ export const platformUi = $state<{
     onSelectAll: noop,
     onSelectRoot: noop,
     onRescanRoot: noop,
+    onRemoveRoot: noop,
     onSelectCollection: noop,
     onDeleteCollection: noop,
     onToggleTag: noop,
