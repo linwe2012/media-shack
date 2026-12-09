@@ -777,7 +777,7 @@ fn replace_original_marks_replaced_on_job_and_listed_sibling_rows() {
     let out_bytes = std::fs::metadata(&out_path).unwrap().len();
     completed.destination_path = out_path.to_string_lossy().to_string();
     completed.output_bytes = Some(out_bytes);
-    completed.recipe.container = Container::Mp4;
+    completed.recipe.container = ContainerFormat::Mp4;
     let src_fp = capture_file_identity(Path::new(&completed.source_path)).unwrap();
     completed.source_fingerprint = Some(src_fp.clone());
     db.upsert_job(&completed).unwrap();
