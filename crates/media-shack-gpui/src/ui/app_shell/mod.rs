@@ -81,6 +81,10 @@ pub struct MediaShackApp {
     pub(super) import_poll_tick: usize,
     pub(in crate::ui) status_message: Option<String>,
     pub(in crate::ui) status_is_error: bool,
+    pub(in crate::ui) message_center_open: bool,
+    pub(in crate::ui) message_center_filter: MessageCenterFilter,
+    pub(in crate::ui) message_history: Vec<AppMessageEntry>,
+    pub(in crate::ui) next_message_id: u64,
     pub(in crate::ui) confirm_quit_open: bool,
     pub(super) win_close_hovered: bool,
     pub(in crate::ui) filter: FilterState,
@@ -606,6 +610,10 @@ impl MediaShackApp {
             import_poll_tick: 0,
             status_message: None,
             status_is_error: false,
+            message_center_open: false,
+            message_center_filter: MessageCenterFilter::All,
+            message_history: Vec::new(),
+            next_message_id: 1,
             confirm_quit_open: false,
             win_close_hovered: false,
             filter: FilterState {
@@ -1113,13 +1121,37 @@ impl MediaShackApp {
         .detach();
     }
 
+    pub(in crate::ui) fn push_message(&mut self, msg: impl Into<String>, is_error: bool) {
+        let text = msg.into();
+        let id = self.next_message_id;
+        self.next_message_id = self.next_message_id.saturating_add(1);
+        let timestamp_label = chrono::Local::now().format("%H:%M:%S").to_string();
+        self.message_history.insert(
+            0,
+            AppMessageEntry {
+                id,
+                message: text,
+                is_error,
+                timestamp_label,
+                read: false,
+            },
+        );
+        if self.message_history.len() > 200 {
+            self.message_history.truncate(200);
+        }
+    }
+
     pub(in crate::ui) fn set_status(&mut self, msg: impl Into<String>) {
-        self.status_message = Some(msg.into());
+        let text = msg.into();
+        self.push_message(text.clone(), false);
+        self.status_message = Some(text);
         self.status_is_error = false;
     }
 
     pub(in crate::ui) fn set_error(&mut self, msg: impl Into<String>) {
-        self.status_message = Some(msg.into());
+        let text = msg.into();
+        self.push_message(text.clone(), true);
+        self.status_message = Some(text);
         self.status_is_error = true;
     }
 
@@ -1509,6 +1541,9 @@ impl Render for MediaShackApp {
             })
             .when(self.settings.bg_tasks_popover_open && self.settings.ui_settings.show_status_bar, |el| {
                 el.child(self.render_bg_tasks_popover(cx))
+            })
+            .when(self.message_center_open && self.settings.ui_settings.show_status_bar, |el| {
+                el.child(self.render_message_center_popover(cx))
             })
     }
 }

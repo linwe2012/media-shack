@@ -31,7 +31,7 @@
   import LibraryContextMenu from './platform/LibraryContextMenu.svelte';
   import BatchOrganizePanel from './platform/BatchOrganizePanel.svelte';
   import { encodeState, type EncodeRowsControllerHandle } from './encode/encode-state.svelte';
-  import { chromeState } from './chrome/chrome.svelte';
+  import { chromeState, clearMessages, dismissMessage, markAllMessagesRead } from './chrome/chrome.svelte';
   import { emitAppEvent } from './chrome/events';
   import { settingsView } from './settings-view.svelte';
   import { tasksView } from './tasks-view.svelte';
@@ -57,6 +57,31 @@
   let lineagePopoverOpen = $state(false);
   let runningEncodesPopoverOpen = $state(false);
   let bgTasksPopoverOpen = $state(false);
+  let messageCenterOpen = $state(false);
+  let messageFilter = $state<'all' | 'errors'>('all');
+  let copiedMessageId = $state<number | null>(null);
+
+  const unreadMessagesCount = $derived(chromeState.messages.filter((m) => !m.read).length);
+  const unreadErrorCount = $derived(
+    chromeState.messages.filter((m) => !m.read && ['warn', 'err', 'error', 'danger'].includes(m.tone)).length,
+  );
+  const filteredMessages = $derived(
+    messageFilter === 'errors'
+      ? chromeState.messages.filter((m) => ['warn', 'err', 'error', 'danger'].includes(m.tone))
+      : chromeState.messages,
+  );
+
+  async function copyCenterMessage(id: number, text: string): Promise<void> {
+    try {
+      await navigator.clipboard.writeText(text);
+      copiedMessageId = id;
+      setTimeout(() => {
+        if (copiedMessageId === id) copiedMessageId = null;
+      }, 1500);
+    } catch {
+      // Ignore clipboard failures
+    }
+  }
 
   const bgManagedTasks = $derived(
     tasksView.tasks.filter((t) => ['queued', 'running', 'paused'].includes(t.state)),
@@ -141,6 +166,7 @@
   $effect(() => {
     if (!settingsView.showStatusBar) {
       bgTasksPopoverOpen = false;
+      messageCenterOpen = false;
     }
   });
 
@@ -163,6 +189,7 @@
     if (lineagePopoverOpen) lineagePopoverOpen = false;
     if (runningEncodesPopoverOpen) runningEncodesPopoverOpen = false;
     if (bgTasksPopoverOpen) bgTasksPopoverOpen = false;
+    if (messageCenterOpen) messageCenterOpen = false;
   }}
   onkeydown={(e) => {
     if (e.key === 'Escape') {
@@ -172,6 +199,7 @@
       if (lineagePopoverOpen) lineagePopoverOpen = false;
       if (runningEncodesPopoverOpen) runningEncodesPopoverOpen = false;
       if (bgTasksPopoverOpen) bgTasksPopoverOpen = false;
+      if (messageCenterOpen) messageCenterOpen = false;
     }
   }}
 />
@@ -1443,6 +1471,121 @@
         </button>
         {#if settingsView.showStatusBar}
           <span class="status-bar-sep status-bar-hidable-tools" aria-hidden="true"></span>
+          <div class="status-bar-encode-wrap" style="height:100%;">
+            <button
+              id="btn-status-messages"
+              class="status-bar-btn tabular-nums"
+              class:active={messageCenterOpen}
+              type="button"
+              aria-expanded={messageCenterOpen}
+              aria-haspopup="dialog"
+              title="Open Message Center"
+              onclick={(e) => {
+                e.stopPropagation();
+                runningEncodesPopoverOpen = false;
+                bgTasksPopoverOpen = false;
+                lineagePopoverOpen = false;
+                messageCenterOpen = !messageCenterOpen;
+                if (messageCenterOpen) {
+                  markAllMessagesRead();
+                }
+              }}
+            >
+              <span
+                class="status-bar-dot"
+                class:err={unreadErrorCount > 0}
+                class:accent={unreadErrorCount === 0 && unreadMessagesCount > 0}
+                class:is-idle={unreadMessagesCount === 0}
+                aria-hidden="true"
+              ></span>
+              <span>Messages</span>
+              {#if unreadMessagesCount > 0}
+                <span class="status-msg-badge">{unreadMessagesCount}</span>
+              {/if}
+            </button>
+            {#if messageCenterOpen}
+              <div
+                id="status-message-center-popover"
+                class="status-message-center-popover"
+                role="dialog"
+                aria-label="Message Center"
+                tabindex="-1"
+                onclick={(e) => e.stopPropagation()}
+                onkeydown={(e) => { if (e.key === 'Escape') messageCenterOpen = false; }}
+              >
+                <div class="status-lineage-pop-head">
+                  <div class="status-lineage-pop-title">
+                    <strong>Message Center</strong>
+                    <span class="muted tabular-nums">{chromeState.messages.length}</span>
+                  </div>
+                  <div class="status-lineage-pop-actions">
+                    <div class="msg-center-filters">
+                      <button
+                        type="button"
+                        class="msg-center-filter"
+                        class:active={messageFilter === 'all'}
+                        onclick={() => { messageFilter = 'all'; }}
+                      >All</button>
+                      <button
+                        type="button"
+                        class="msg-center-filter"
+                        class:active={messageFilter === 'errors'}
+                        onclick={() => { messageFilter = 'errors'; }}
+                      >Errors</button>
+                    </div>
+                    {#if chromeState.messages.length > 0}
+                      <button type="button" class="btn btn-sm btn-ghost" onclick={clearMessages}>Clear</button>
+                    {/if}
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-ghost"
+                      aria-label="Close Message Center"
+                      onclick={() => { messageCenterOpen = false; }}
+                    >×</button>
+                  </div>
+                </div>
+                <div class="msg-center-body">
+                  {#if filteredMessages.length === 0}
+                    <div class="msg-center-empty muted">
+                      {messageFilter === 'errors' ? 'No errors or warnings recorded.' : 'No messages yet. Errors, warnings, and status updates appear here.'}
+                    </div>
+                  {:else}
+                    {#each filteredMessages as entry (entry.id)}
+                      {@const isWarnOrErr = ['warn', 'err', 'error', 'danger'].includes(entry.tone)}
+                      <div class="msg-center-item" class:is-error={isWarnOrErr}>
+                        <div class="msg-center-item-head">
+                          <span
+                            class="status-bar-dot"
+                            class:err={entry.tone === 'err' || entry.tone === 'error' || entry.tone === 'danger'}
+                            class:warn={entry.tone === 'warn'}
+                            class:ok={entry.tone === 'success'}
+                            class:accent={entry.tone === 'info'}
+                            aria-hidden="true"
+                          ></span>
+                          <span class="msg-center-time tabular-nums">{entry.timestamp}</span>
+                          <div class="msg-center-actions">
+                            <button
+                              type="button"
+                              class="btn btn-sm btn-ghost"
+                              onclick={() => void copyCenterMessage(entry.id, entry.message)}
+                            >{copiedMessageId === entry.id ? 'Copied' : 'Copy'}</button>
+                            <button
+                              type="button"
+                              class="btn btn-sm btn-ghost"
+                              aria-label="Dismiss message"
+                              onclick={() => dismissMessage(entry.id)}
+                            >×</button>
+                          </div>
+                        </div>
+                        <div class="msg-center-text">{entry.message}</div>
+                      </div>
+                    {/each}
+                  {/if}
+                </div>
+              </div>
+            {/if}
+          </div>
+          <span class="status-bar-sep" aria-hidden="true"></span>
           <button
             id="btn-open-palette"
             class="status-bar-btn"

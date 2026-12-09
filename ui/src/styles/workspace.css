@@ -1564,4 +1564,41 @@
   padding: 0;
 }
 
+.preview-card-head {
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+
+.preview-head-actions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  min-width: 0;
+}
+
+.preview-delta-link,
+.preview-head-actions > .btn-link {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.qp-selection-bar {
+  min-height: 38px;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+}
+
+:has(> .qp-selection-bar) > .qp-telemetry-card {
+  margin-bottom: 0;
+}
+
+:has(> .qp-telemetry-card):not(:has(> .qp-selection-bar)) > .qp-telemetry-card {
+  margin-bottom: 48px;
+}
+
+.update-release-notes {
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: inherit;
+}
+
 

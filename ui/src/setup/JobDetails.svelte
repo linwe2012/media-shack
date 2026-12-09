@@ -74,7 +74,29 @@
   const showDeltaView = $derived(showPreview && isDeltaRelevant && previewTabMode === 'delta');
 
   function closeJobEditor(force = false) {
-    if (!force && editDirty && !window.confirm('Discard unsaved changes to this job?')) return;
+    if (!force && editDirty) {
+      chromeState.modal = {
+        title: 'Discard Unsaved Changes?',
+        body: {
+          kind: 'message',
+          paragraphs: [{ segments: [{ text: 'Discard unsaved changes to this job?' }] }],
+        },
+        buttons: [
+          { label: 'Keep Editing', cls: 'btn btn-secondary', onClick: () => { chromeState.modal = null; } },
+          {
+            label: 'Discard Changes',
+            cls: 'btn btn-danger',
+            onClick: () => {
+              chromeState.modal = null;
+              closeJobEditor(true);
+            },
+          },
+        ],
+        wide: false,
+        close: () => { chromeState.modal = null; },
+      };
+      return;
+    }
     editJobOpen = false;
     editJobId = null;
     editInitial = null;
@@ -387,14 +409,14 @@
 <div id="side-panel-content" class="sidebar-panel-stack hidden">
   {#if detail && job}
     <div class="setup-card">
-      <div class="setup-card-head">
+      <div class="setup-card-head preview-card-head">
         <span class="setup-kicker">Preview</span>
-        <div class="inline-row" style:gap="8px">
+        <div class="inline-row preview-head-actions" style:gap="8px">
           {#if canOpenLiveDelta}
             <button
               type="button"
               id="jd-open-live-delta"
-              class="btn-link"
+              class="btn-link preview-delta-link"
               onclick={detail.openLiveDelta}
               title="Open full Live Delta Window (Original, Encoded & Delta)"
             >Live Delta Window ↗</button>

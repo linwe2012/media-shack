@@ -125,6 +125,7 @@ export function buildProgressSummary(prog: JobProgressEvent, forQueueTable: bool
 export function createEncodeController(ctx: AppContext) {
   let stripStopBusy = false;
   let appliedFilterTabId: string | null = null;
+  const dismissedWaitingBannerByTab = new Map<string, string>();
   let saveTabFiltersTimer: ReturnType<typeof setTimeout> | null = null;
   const lastSavedFilterSigByTab = new Map<string, string>();
   let nextTextRuleSeq = 1;
@@ -335,7 +336,7 @@ export function createEncodeController(ctx: AppContext) {
       curTitle = `${q?.is_paused ? "Paused · Next" : "Next"}: ${jobFileName(waitingJobs[0])}`;
       curStat = "Waiting";
     } else {
-      curPct = 100;
+      curPct = 0;
       if (failedJobs.length > 0) {
         curTitle = warnJobs.length > 0
           ? `Finished (${failedJobs.length} failed, ${warnJobs.length} need review)`
@@ -346,14 +347,15 @@ export function createEncodeController(ctx: AppContext) {
         curStat = "Review";
       } else {
         curTitle = "All queued videos finished";
-        curStat = "100%";
+        curStat = "Done";
       }
     }
 
     const totalBytes = batchJobs.reduce((s, j) => s + (j.input_bytes || 0), 0);
     const doneBytes = doneJobs.reduce((s, j) => s + (j.input_bytes || 0), 0);
     const errBytes = failedJobs.reduce((s, j) => s + (j.input_bytes || 0), 0);
-    const warnBytes = warnJobs.reduce((s, j) => s + (j.input_bytes || 0), 0);
+    const barWarnJobs = warnJobs.filter((j) => j.status !== "canceled");
+    const warnBytes = barWarnJobs.reduce((s, j) => s + (j.input_bytes || 0), 0);
     const activeFracBytes = runningJobs.reduce((sum, rj) => {
       if (["verifying", "publishing"].includes(rj.status)) return sum + (rj.input_bytes || 0) * 0.99;
       const rp = ctx.getJobLiveProgress(rj.id, prog);
@@ -367,13 +369,15 @@ export function createEncodeController(ctx: AppContext) {
     const totActivePct = totalBytes > 0
       ? Math.min(Math.max(0, 100 - totOkPct), (activeFracBytes / totalBytes) * 100)
       : 0;
+    const totPct = Math.min(100, totOkPct + totActivePct);
     const totErrPct = totalBytes > 0
       ? Math.min(Math.max(0, 100 - totOkPct - totActivePct), (errBytes / totalBytes) * 100)
       : (batchJobs.length > 0 ? Math.min(Math.max(0, 100 - totOkPct), (failedJobs.length / batchJobs.length) * 100) : 0);
-    const totWarnPct = totalBytes > 0
-      ? Math.min(Math.max(0, 100 - totOkPct - totActivePct - totErrPct), (warnBytes / totalBytes) * 100)
-      : (batchJobs.length > 0 ? Math.min(Math.max(0, 100 - totOkPct - totErrPct), (warnJobs.length / batchJobs.length) * 100) : 0);
-    const totPct = Math.min(100, totOkPct + totActivePct);
+    const totWarnPct = totPct <= 0
+      ? 0
+      : totalBytes > 0
+        ? Math.min(Math.max(0, 100 - totOkPct - totActivePct - totErrPct), (warnBytes / totalBytes) * 100)
+        : (batchJobs.length > 0 ? Math.min(Math.max(0, 100 - totOkPct - totErrPct), (barWarnJobs.length / batchJobs.length) * 100) : 0);
     const totTitle = `${doneJobs.length} / ${batchJobs.length} videos · ${fmtBytes(doneBytes + activeFracBytes)} / ${fmtBytes(totalBytes)}`;
     const totStat = `${totPct.toFixed(1)}%`;
 
@@ -545,12 +549,37 @@ export function createEncodeController(ctx: AppContext) {
     );
     if (q.waiting_reason || (otherRunning && q.is_running && !q.is_paused)) {
       const txt = q.waiting_reason || `Waiting: "${otherRunning?.name ?? ""}" is using the single-encoder engine.`;
+      if (dismissedWaitingBannerByTab.get(q.id) === txt) {
+        encodeState.waitingBanner = null;
+        return;
+      }
       encodeState.waitingBanner = {
         text: txt,
         otherQueueName: otherRunning ? otherRunning.name : null,
         jumpToOther: otherRunning ? () => { void ctx.invoke("select_queue_tab", { queueId: otherRunning.id }); } : null,
       };
+      requestAnimationFrame(() => {
+        const card = ctx.$("banner-area")?.querySelector<HTMLElement>(".banner-card");
+        if (!card) return;
+        let btn = card.querySelector<HTMLButtonElement>("#bn-dismiss-waiting");
+        if (!btn) {
+          btn = document.createElement("button");
+          btn.type = "button";
+          btn.id = "bn-dismiss-waiting";
+          btn.className = "btn btn-ghost btn-sm";
+          btn.setAttribute("aria-label", "Dismiss banner");
+          btn.title = "Dismiss";
+          btn.textContent = "×";
+          btn.style.marginLeft = "auto";
+          card.appendChild(btn);
+        }
+        btn.onclick = () => {
+          dismissedWaitingBannerByTab.set(q.id, txt);
+          encodeState.waitingBanner = null;
+        };
+      });
     } else {
+      dismissedWaitingBannerByTab.delete(q.id);
       encodeState.waitingBanner = null;
     }
   }
@@ -2118,8 +2147,9 @@ export function createEncodeController(ctx: AppContext) {
       else if (isSelectedStatus) {
         status = isChecked ? "Selected" : "Ready";
         statusClass = isChecked ? "active" : "";
-      } else if (knownOut > 0) status = `${status} · ${fmtRatio(job.input_bytes, knownOut)} · ${fmtBytes(knownOut)}`;
-      else {
+      } else if (knownOut > 0 && (job.status === "completed" || job.status === "below_savings_target")) {
+        status = `${status} · ${fmtRatio(job.input_bytes, knownOut)} · ${fmtBytes(knownOut)}`;
+      } else {
         const cls = statusBadgeClass(job.status);
         statusClass = cls.includes("ok") ? "ok" : cls.includes("warn") ? "warn" : cls.includes("err") ? "err" : cls.includes("active") ? "active" : "";
       }
@@ -2442,8 +2472,7 @@ export function createEncodeController(ctx: AppContext) {
             return;
           }
           if (action === "batch-start") {
-            await ctx.invoke("start_queue", { queueId: aq.id, selectedJobIds: ids }).catch((error) => showToast(String(error), "warn"));
-            await ctx.refreshSnapshot();
+            await ctx.requeueJobsWithCurrentSetup(aq, ids).catch((error) => showToast(String(error), "err"));
             return;
           }
           if (action === "batch-delete-sources") {
@@ -2453,10 +2482,13 @@ export function createEncodeController(ctx: AppContext) {
             return;
           }
           if (action === "batch-remove") {
-            await Promise.all(ids.map((jid) => ctx.invoke("remove_job", { jobId: jid }).catch(() => {})));
-            for (const id of ids) ctx.checkedJobIds.delete(id);
-            showToast(`Removed ${ids.length} videos from tab.`, "info");
-            await ctx.refreshSnapshot();
+            try {
+              await ctx.removePendingJobs({ jobIds: ids });
+              for (const id of ids) ctx.checkedJobIds.delete(id);
+              showToast(`Removed ${ids.length} video${ids.length === 1 ? "" : "s"} from tab.`, "info");
+            } catch (error) {
+              showToast(String(error), "err");
+            }
             return;
           }
         },
@@ -2474,9 +2506,8 @@ export function createEncodeController(ctx: AppContext) {
           if (action === "enqueue-single") {
             const aq = ctx.activeQueue();
             if (aq) {
-              void ctx.invoke("start_queue", { queueId: aq.id, selectedJobIds: [id] })
-                .then(() => ctx.refreshSnapshot())
-                .catch((error) => showToast(String(error), "warn"));
+              void ctx.requeueJobsWithCurrentSetup(aq, [id])
+                .catch((error) => showToast(String(error), "err"));
             }
             return;
           }

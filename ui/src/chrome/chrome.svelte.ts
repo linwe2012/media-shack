@@ -51,6 +51,14 @@ interface Toast {
   action: ToastAction | null;
 }
 
+export interface MessageEntry {
+  id: number;
+  message: string;
+  tone: string;
+  timestamp: string;
+  read: boolean;
+}
+
 export interface ModalButton {
   label: string;
   cls?: string;
@@ -384,6 +392,7 @@ interface ChromeState {
   actions: ActionBarView;
   emptyWorkspace: EmptyWorkspaceView | null;
   toasts: Toast[];
+  messages: MessageEntry[];
   modal: ModalView | null;
   modalExpanded: boolean;
 }
@@ -435,19 +444,42 @@ export const chromeState: ChromeState = $state({
     bgLoadingText: "",
   },
   toasts: [],
+  messages: [],
   modal: null,
   modalExpanded: false,
 });
 
 let nextToastId = 0;
+let nextMessageId = 1;
 
 export function dismissToast(id: number) {
   chromeState.toasts = chromeState.toasts.filter((toast) => toast.id !== id);
 }
 
+export function markAllMessagesRead() {
+  chromeState.messages = chromeState.messages.map((m) => (m.read ? m : { ...m, read: true }));
+}
+
+export function dismissMessage(id: number) {
+  chromeState.messages = chromeState.messages.filter((m) => m.id !== id);
+}
+
+export function clearMessages() {
+  chromeState.messages = [];
+}
+
 export function showToast(message: string, tone = "info", action: ToastAction | null = null) {
   const id = nextToastId++;
   chromeState.toasts.push({ id, message, tone, action });
+  const timestamp = new Date().toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+  chromeState.messages = [
+    { id: nextMessageId++, message, tone, timestamp, read: false },
+    ...chromeState.messages,
+  ].slice(0, 200);
   const isSticky = tone === "warn" || tone === "err" || tone === "error" || tone === "danger";
   if (!isSticky) {
     setTimeout(() => dismissToast(id), action ? 6500 : 5000);

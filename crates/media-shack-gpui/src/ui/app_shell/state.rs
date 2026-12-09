@@ -370,6 +370,21 @@ pub(in crate::ui) struct SettingsState {
     pub(in crate::ui) bg_tasks_popover_open: bool,
 }
 
+#[derive(Clone, Debug)]
+pub(in crate::ui) struct AppMessageEntry {
+    pub(in crate::ui) id: u64,
+    pub(in crate::ui) message: String,
+    pub(in crate::ui) is_error: bool,
+    pub(in crate::ui) timestamp_label: String,
+    pub(in crate::ui) read: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::ui) enum MessageCenterFilter {
+    All,
+    Errors,
+}
+
 /// Command palette, tab/video rename modals, delete source modal, and preset/profile save-name modal state.
 pub(in crate::ui) struct PaletteState {
     // Phase 1–4 feature parity state

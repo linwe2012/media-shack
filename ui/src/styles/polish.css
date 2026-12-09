@@ -1813,6 +1813,118 @@
   color: var(--danger, var(--err));
 }
 
+.status-msg-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 15px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--accent-soft, rgba(59, 130, 246, 0.16));
+  color: var(--accent-text, var(--text));
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.status-message-center-popover {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  right: 0;
+  width: min(460px, calc(100vw - 32px));
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.36);
+  z-index: 1200;
+  overflow: hidden;
+  color: var(--text);
+}
+
+.msg-center-filters {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--surface-elevated, rgba(255, 255, 255, 0.04));
+  border: 1px solid var(--border);
+}
+
+.msg-center-filter {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.msg-center-filter.active {
+  background: var(--accent-soft, rgba(59, 130, 246, 0.18));
+  color: var(--accent-text, var(--text));
+}
+
+.msg-center-body {
+  max-height: 340px;
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.msg-center-empty {
+  padding: 20px 12px;
+  text-align: center;
+  font-size: 12px;
+}
+
+.msg-center-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-elevated, rgba(255, 255, 255, 0.03));
+}
+
+.msg-center-item.is-error {
+  border-color: rgba(248, 113, 113, 0.35);
+  background: rgba(127, 29, 29, 0.14);
+}
+
+.msg-center-item-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.msg-center-time {
+  font-size: 10.5px;
+  color: var(--muted);
+  margin-right: auto;
+}
+
+.msg-center-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.msg-center-text {
+  font-size: 12px;
+  line-height: 1.4;
+  word-break: break-word;
+  white-space: pre-wrap;
+  user-select: text;
+}
+
 
 
 

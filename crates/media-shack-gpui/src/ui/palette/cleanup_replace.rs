@@ -127,31 +127,160 @@ impl MediaShackApp {
     ) {
         let is_larger = output_bytes > 0 && input_bytes > 0 && output_bytes > input_bytes;
         if is_larger
-            && self.settings.ui_settings.confirm_replace_larger
-            && !self.transcode.skip_confirm_replace_larger_session
+            && (!self.settings.ui_settings.confirm_replace_larger
+                || self.transcode.skip_confirm_replace_larger_session)
         {
-            self.transcode.replace_larger_modal = Some(ReplaceLargerModalState {
-                job_id,
-                src_name,
-                dest_name,
-                input_bytes,
-                output_bytes,
-                dont_ask_again: false,
-                scope_forever: false,
-                close_detail_on_confirm,
-            });
-            cx.notify();
+            self.execute_replace_original_for_job(&job_id, &src_name, close_detail_on_confirm, cx);
             return;
         }
-        self.execute_replace_original_for_job(&job_id, &src_name, close_detail_on_confirm, cx);
+        self.transcode.replace_larger_modal = Some(ReplaceLargerModalState {
+            job_id,
+            src_name,
+            dest_name,
+            input_bytes,
+            output_bytes,
+            dont_ask_again: false,
+            scope_forever: false,
+            close_detail_on_confirm,
+        });
+        cx.notify();
     }
 
     pub(super) fn render_replace_larger_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(state) = self.transcode.replace_larger_modal.clone() else {
             return div().into_any_element();
         };
+        let is_larger =
+            state.output_bytes > 0 && state.input_bytes > 0 && state.output_bytes > state.input_bytes;
         let inp_str = crate::ui::app_shell::format_bytes_pub(state.input_bytes);
         let out_str = crate::ui::app_shell::format_bytes_pub(state.output_bytes);
+        if !is_larger {
+            let has_sizes = state.input_bytes > 0 && state.output_bytes > 0;
+            let saved_bytes = state.input_bytes.saturating_sub(state.output_bytes);
+            let saved_str = crate::ui::app_shell::format_bytes_pub(saved_bytes);
+            let pct_saved = if state.input_bytes > 0 {
+                ((saved_bytes as f64 / state.input_bytes as f64) * 100.0).round() as u64
+            } else {
+                0
+            };
+            return modal_backdrop(
+                "replace-confirm-backdrop",
+                cx.listener(|this, _, _, cx| {
+                    this.transcode.replace_larger_modal = None;
+                    cx.notify();
+                }),
+                div()
+                    .w(px(460.0))
+                    .p(px(18.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .rounded(px(12.0))
+                    .bg(Palette::surface())
+                    .border_1()
+                    .border_color(Palette::border_strong())
+                    .shadow_lg()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(lucide_icon(IconName::Check, 16.0, Palette::accent_text()))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::text())
+                                    .child("Replace original file?"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(Palette::text())
+                            .child(format!(
+                                "Replace original \"{}\" with encoded \"{}\"?",
+                                state.src_name, state.dest_name
+                            )),
+                    )
+                    .when(has_sizes, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.0))
+                                .px(px(12.0))
+                                .py(px(8.0))
+                                .rounded(px(8.0))
+                                .bg(Palette::surface_elevated())
+                                .border_1()
+                                .border_color(Palette::border())
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(Palette::text())
+                                        .child(format!("{inp_str} -> {out_str}")),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if saved_bytes > 0 {
+                                            Palette::ok()
+                                        } else {
+                                            Palette::muted()
+                                        })
+                                        .child(if saved_bytes > 0 {
+                                            format!("-{pct_saved}% smaller (-{saved_str})")
+                                        } else {
+                                            "Same size".to_string()
+                                        }),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(Palette::muted())
+                            .child("The original file will be moved to Trash and this output will become the replacement in the original folder."),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(modal_btn(
+                                "replace-confirm-cancel",
+                                "Cancel",
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.transcode.replace_larger_modal = None;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(modal_btn(
+                                "replace-confirm-ok",
+                                "Replace Original",
+                                true,
+                                cx.listener(|this, _, _, cx| {
+                                    let Some(m) = this.transcode.replace_larger_modal.take() else {
+                                        return;
+                                    };
+                                    this.execute_replace_original_for_job(
+                                        &m.job_id,
+                                        &m.src_name,
+                                        m.close_detail_on_confirm,
+                                        cx,
+                                    );
+                                }),
+                            )),
+                    ),
+            )
+            .into_any_element();
+        }
         let diff_bytes = state.output_bytes.saturating_sub(state.input_bytes);
         let diff_str = crate::ui::app_shell::format_bytes_pub(diff_bytes);
         let pct_larger = if state.input_bytes > 0 {

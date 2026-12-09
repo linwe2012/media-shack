@@ -645,6 +645,84 @@ impl MediaShackApp {
                         )
                         .child(div().w(px(1.0)).h(px(12.0)).bg(Palette::border()))
                     })
+                    .child({
+                        let unread_total = self.message_history.iter().filter(|m| !m.read).count();
+                        let unread_errs = self
+                            .message_history
+                            .iter()
+                            .filter(|m| !m.read && m.is_error)
+                            .count();
+                        let msg_open = self.message_center_open;
+                        let dot_color = if unread_errs > 0 {
+                            Palette::danger()
+                        } else if unread_total > 0 {
+                            Palette::accent()
+                        } else {
+                            Palette::muted().opacity(0.55)
+                        };
+                        div()
+                            .id("btn-status-messages")
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .px(px(10.0))
+                            .h_full()
+                            .cursor_pointer()
+                            .bg(if msg_open {
+                                Palette::accent_soft()
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .hover(move |s| {
+                                s.bg(if msg_open {
+                                    Palette::accent().opacity(0.22)
+                                } else {
+                                    Palette::text().opacity(0.08)
+                                })
+                            })
+                            .text_color(if msg_open {
+                                Palette::accent_text()
+                            } else {
+                                Palette::text()
+                            })
+                            .tooltip(shell_tooltip("Open Message Center"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.lineage_popover_open = false;
+                                this.transcode.running_encodes_popover_open = false;
+                                this.settings.bg_tasks_popover_open = false;
+                                this.message_center_open = !this.message_center_open;
+                                if this.message_center_open {
+                                    for m in &mut this.message_history {
+                                        m.read = true;
+                                    }
+                                }
+                                cx.notify();
+                            }))
+                            .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(dot_color))
+                            .child("Messages")
+                            .when(unread_total > 0, |el| {
+                                el.child(
+                                    div()
+                                        .px(px(5.0))
+                                        .py(px(1.0))
+                                        .rounded_full()
+                                        .bg(if unread_errs > 0 {
+                                            Palette::danger_soft()
+                                        } else {
+                                            Palette::accent_soft()
+                                        })
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(if unread_errs > 0 {
+                                            Palette::danger()
+                                        } else {
+                                            Palette::accent_text()
+                                        })
+                                        .child(unread_total.to_string()),
+                                )
+                            })
+                    })
+                    .child(div().w(px(1.0)).h(px(12.0)).bg(Palette::border()))
                     .child(
                         div()
                             .id("btn-open-palette")
@@ -1325,6 +1403,292 @@ impl MediaShackApp {
                                             })),
                                     ),
                             ),
+                    ),
+            )
+    }
+
+    pub(in crate::ui) fn render_message_center_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use super::super::state::MessageCenterFilter;
+        let filter = self.message_center_filter;
+        let total_count = self.message_history.len();
+        let items: Vec<_> = self
+            .message_history
+            .iter()
+            .filter(|m| filter == MessageCenterFilter::All || m.is_error)
+            .cloned()
+            .collect();
+
+        div()
+            .id("status-message-center-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .flex_col()
+            .items_end()
+            .justify_end()
+            .pr(px(14.0))
+            .pb(px(34.0))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.message_center_open = false;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("status-message-center-popover")
+                    .w(px(460.0))
+                    .max_w(relative(0.92))
+                    .rounded(px(10.0))
+                    .bg(Palette::surface())
+                    .border_1()
+                    .border_color(Palette::border_strong())
+                    .shadow_2xl()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .px(px(12.0))
+                            .py(px(9.0))
+                            .border_b_1()
+                            .border_color(Palette::border())
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(Palette::text())
+                                            .child("Message Center"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(Palette::muted())
+                                            .child(total_count.to_string()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .id("msg-filter-all")
+                                            .px(px(7.0))
+                                            .py(px(2.0))
+                                            .rounded(px(5.0))
+                                            .cursor_pointer()
+                                            .bg(if filter == MessageCenterFilter::All {
+                                                Palette::accent_soft()
+                                            } else {
+                                                rgba(0x00000000)
+                                            })
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if filter == MessageCenterFilter::All {
+                                                Palette::accent_text()
+                                            } else {
+                                                Palette::muted()
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.message_center_filter = MessageCenterFilter::All;
+                                                cx.notify();
+                                            }))
+                                            .child("All"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("msg-filter-errors")
+                                            .px(px(7.0))
+                                            .py(px(2.0))
+                                            .rounded(px(5.0))
+                                            .cursor_pointer()
+                                            .bg(if filter == MessageCenterFilter::Errors {
+                                                Palette::danger_soft()
+                                            } else {
+                                                rgba(0x00000000)
+                                            })
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if filter == MessageCenterFilter::Errors {
+                                                Palette::danger()
+                                            } else {
+                                                Palette::muted()
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.message_center_filter = MessageCenterFilter::Errors;
+                                                cx.notify();
+                                            }))
+                                            .child("Errors"),
+                                    )
+                                    .when(total_count > 0, |el| {
+                                        el.child(
+                                            div()
+                                                .id("msg-center-clear")
+                                                .px(px(7.0))
+                                                .py(px(2.0))
+                                                .rounded(px(5.0))
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(Palette::hover_bg()))
+                                                .text_size(px(11.0))
+                                                .text_color(Palette::muted())
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.message_history.clear();
+                                                    cx.notify();
+                                                }))
+                                                .child("Clear"),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .id("msg-center-close")
+                                            .p(px(3.0))
+                                            .rounded(px(5.0))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(Palette::hover_bg()))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.message_center_open = false;
+                                                cx.notify();
+                                            }))
+                                            .child(lucide_icon(IconName::X, 12.0, Palette::muted())),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("msg-center-scroll")
+                            .max_h(px(340.0))
+                            .overflow_y_scroll()
+                            .p(px(8.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .when(items.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .py(px(20.0))
+                                        .px(px(12.0))
+                                        .text_xs()
+                                        .text_color(Palette::muted())
+                                        .child(if filter == MessageCenterFilter::Errors {
+                                            "No errors recorded."
+                                        } else {
+                                            "No messages yet. Errors and status updates appear here."
+                                        }),
+                                )
+                            })
+                            .children(items.into_iter().map(|entry| {
+                                let msg_copy = entry.message.clone();
+                                let id_remove = entry.id;
+                                div()
+                                    .id(SharedString::from(format!("msg-entry-{}", entry.id)))
+                                    .p(px(8.0))
+                                    .rounded(px(7.0))
+                                    .border_1()
+                                    .border_color(if entry.is_error {
+                                        Palette::danger().opacity(0.35)
+                                    } else {
+                                        Palette::border()
+                                    })
+                                    .bg(if entry.is_error {
+                                        Palette::danger_soft()
+                                    } else {
+                                        Palette::surface_elevated()
+                                    })
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .child(
+                                                        div()
+                                                            .w(px(6.0))
+                                                            .h(px(6.0))
+                                                            .rounded_full()
+                                                            .bg(if entry.is_error {
+                                                                Palette::danger()
+                                                            } else {
+                                                                Palette::accent()
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.5))
+                                                            .text_color(Palette::muted())
+                                                            .child(entry.timestamp_label),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .child(
+                                                        div()
+                                                            .id(SharedString::from(format!("msg-copy-{}", entry.id)))
+                                                            .px(px(6.0))
+                                                            .py(px(1.5))
+                                                            .rounded(px(4.0))
+                                                            .cursor_pointer()
+                                                            .border_1()
+                                                            .border_color(Palette::border())
+                                                            .hover(|s| s.bg(Palette::hover_bg()))
+                                                            .text_size(px(10.0))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(Palette::text())
+                                                            .on_click(cx.listener(move |_this, _, _, cx| {
+                                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                                    msg_copy.clone(),
+                                                                ));
+                                                            }))
+                                                            .child("Copy"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(SharedString::from(format!("msg-del-{}", entry.id)))
+                                                            .p(px(2.0))
+                                                            .rounded(px(4.0))
+                                                            .cursor_pointer()
+                                                            .hover(|s| s.bg(Palette::hover_bg()))
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                this.message_history.retain(|m| m.id != id_remove);
+                                                                cx.notify();
+                                                            }))
+                                                            .child(lucide_icon(IconName::X, 11.0, Palette::muted())),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(Palette::text())
+                                            .child(entry.message),
+                                    )
+                            })),
                     ),
             )
     }

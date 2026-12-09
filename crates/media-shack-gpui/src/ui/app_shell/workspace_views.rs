@@ -1352,9 +1352,10 @@ impl MediaShackApp {
         if let Some(rows) = self.active_rows() {
             for &ix in &self.filter.cached_filtered_indices {
                 let Some(j) = rows.get(ix) else { continue };
+                let eff_bytes = j.effective_bytes();
                 total_files += 1;
-                total_bytes = total_bytes.saturating_add(j.input_bytes);
-                sizes_for_median.push(j.input_bytes);
+                total_bytes = total_bytes.saturating_add(eff_bytes);
+                sizes_for_median.push(eff_bytes);
 
                 let c = if j.video_codec.is_empty() {
                     "UNKNOWN"
@@ -1366,18 +1367,18 @@ impl MediaShackApp {
                 }
                 let entry = codec_map.entry(c.to_string()).or_insert((0, 0));
                 entry.0 += 1;
-                entry.1 = entry.1.saturating_add(j.input_bytes);
+                entry.1 = entry.1.saturating_add(eff_bytes);
 
                 if matches!(c, "HEVC" | "H265" | "AV1") {
                     modern_count += 1;
-                    modern_bytes = modern_bytes.saturating_add(j.input_bytes);
+                    modern_bytes = modern_bytes.saturating_add(eff_bytes);
                 } else {
                     legacy_count += 1;
-                    legacy_bytes = legacy_bytes.saturating_add(j.input_bytes);
+                    legacy_bytes = legacy_bytes.saturating_add(eff_bytes);
                 }
 
                 // Size bucket
-                let mb = j.input_bytes as f64 / 1_000_000.0;
+                let mb = eff_bytes as f64 / 1_000_000.0;
                 let sb_ix = if mb < 100.0 {
                     0
                 } else if mb < 500.0 {
@@ -1392,7 +1393,7 @@ impl MediaShackApp {
                     5
                 };
                 size_buckets[sb_ix].0 += 1;
-                size_buckets[sb_ix].1 = size_buckets[sb_ix].1.saturating_add(j.input_bytes);
+                size_buckets[sb_ix].1 = size_buckets[sb_ix].1.saturating_add(eff_bytes);
 
                 // Resolution tier
                 let h = j.video_height.unwrap_or(0);
@@ -1408,7 +1409,7 @@ impl MediaShackApp {
                     4
                 };
                 res_buckets[rb_ix].0 += 1;
-                res_buckets[rb_ix].1 = res_buckets[rb_ix].1.saturating_add(j.input_bytes);
+                res_buckets[rb_ix].1 = res_buckets[rb_ix].1.saturating_add(eff_bytes);
 
                 // Bitrate bucket
                 let br = j.bitrate_mbps().unwrap_or(0.0);
@@ -1428,7 +1429,7 @@ impl MediaShackApp {
                     3
                 };
                 br_buckets[bb_ix].0 += 1;
-                br_buckets[bb_ix].1 = br_buckets[bb_ix].1.saturating_add(j.input_bytes);
+                br_buckets[bb_ix].1 = br_buckets[bb_ix].1.saturating_add(eff_bytes);
 
                 // Duration bucket
                 let d = j.duration_secs.unwrap_or(0.0);
@@ -1445,7 +1446,7 @@ impl MediaShackApp {
                     4
                 };
                 dur_buckets[db_ix].0 += 1;
-                dur_buckets[db_ix].1 = dur_buckets[db_ix].1.saturating_add(j.input_bytes);
+                dur_buckets[db_ix].1 = dur_buckets[db_ix].1.saturating_add(eff_bytes);
 
                 // Container extension
                 let ext = j
@@ -1461,7 +1462,7 @@ impl MediaShackApp {
                     _ => 3,
                 };
                 ext_buckets[eb_ix].0 += 1;
-                ext_buckets[eb_ix].1 = ext_buckets[eb_ix].1.saturating_add(j.input_bytes);
+                ext_buckets[eb_ix].1 = ext_buckets[eb_ix].1.saturating_add(eff_bytes);
 
                 // Maintain top-8 buffer in O(N)
                 let better = if top_indices.len() < 8 {
@@ -1471,11 +1472,11 @@ impl MediaShackApp {
                     if by_bitrate {
                         br > last.2
                     } else {
-                        j.input_bytes > last.1
+                        eff_bytes > last.1
                     }
                 };
                 if better {
-                    top_indices.push((ix, j.input_bytes, br));
+                    top_indices.push((ix, eff_bytes, br));
                     if by_bitrate {
                         top_indices.sort_by(|a, b| b.2.total_cmp(&a.2));
                     } else {
@@ -1602,7 +1603,7 @@ impl MediaShackApp {
                             j.resolution_label(),
                             format_duration(j.duration_secs),
                             format_bitrate(Some(br)),
-                            format_bytes(j.input_bytes),
+                            format_bytes(j.effective_bytes()),
                         ))
                     })
                     .collect()

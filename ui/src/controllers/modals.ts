@@ -391,22 +391,40 @@ export function createModalsController(ctx: AppContext): ModalsController {
             label: `Switch ${selectedRevertable.length} → Keep Original (${fmtBytes(totalRevertOutBytes)})`,
             cls: "btn btn-secondary",
             disabled: isRunning || selectedRevertable.length === 0,
-            onClick: async () => {
+            onClick: () => {
               const passingCount = selectedRevertable.filter((c) => candStats(c).passes).length;
-              const warnExtra = passingCount > 0 ? `\n\nNote: ${passingCount} selected file(s) actually met your savings rule.` : "";
-              const ok = window.confirm(
-                `Delete ${selectedRevertable.length} encoded output file(s) (${fmtBytes(totalRevertOutBytes)}) and keep the original source files instead?${warnExtra}`
-              );
-              if (!ok) return;
-              await runWithProgress("Switching back to original", async () => {
-                const res = await ctx.invoke<ReviewResult[]>("revert_jobs_to_original", { jobIds: selectedRevertable.map((c) => c.job_id) });
-                const errs = (res || []).flatMap(([, result]) => "Err" in result ? [result.Err] : []);
-                const okCnt = (res || []).length - errs.length;
-                await ctx.refreshSnapshot();
-                if (errs.length > 0) showToast(`Reverted ${okCnt}/${res.length}: ${errs[0]}`, "warn");
-                else showToast(`Kept original & removed ${okCnt} encoded output(s).`, "success");
-                void openReviewOriginalsModal(queueId);
-              });
+              const paragraphs = [
+                {
+                  segments: [
+                    { text: `Delete ` },
+                    { text: `${selectedRevertable.length} encoded output file(s) (${fmtBytes(totalRevertOutBytes)})`, bold: true },
+                    { text: ` and keep the original source files instead?` },
+                  ],
+                },
+              ];
+              if (passingCount > 0) {
+                paragraphs.push({
+                  segments: [{ text: `Note: ${passingCount} selected file(s) actually met your savings rule.` }],
+                });
+              }
+              openModalEl("Keep Original & Delete Encoded Output?", { kind: "message", paragraphs }, [
+                { label: "Cancel", cls: "btn btn-secondary", onClick: () => void openReviewOriginalsModal(queueId) },
+                {
+                  label: "Delete Encoded & Keep Original",
+                  cls: "btn btn-danger",
+                  onClick: async () => {
+                    await runWithProgress("Switching back to original", async () => {
+                      const res = await ctx.invoke<ReviewResult[]>("revert_jobs_to_original", { jobIds: selectedRevertable.map((c) => c.job_id) });
+                      const errs = (res || []).flatMap(([, result]) => "Err" in result ? [result.Err] : []);
+                      const okCnt = (res || []).length - errs.length;
+                      await ctx.refreshSnapshot();
+                      if (errs.length > 0) showToast(`Reverted ${okCnt}/${res.length}: ${errs[0]}`, "warn");
+                      else showToast(`Kept original & removed ${okCnt} encoded output(s).`, "success");
+                      void openReviewOriginalsModal(queueId);
+                    });
+                  },
+                },
+              ]);
             },
           },
           {
@@ -414,24 +432,43 @@ export function createModalsController(ctx: AppContext): ModalsController {
             cls: "btn btn-danger",
             disabled: isRunning || selectedDeletable.length === 0,
             onClick: async () => {
-              if (nonTrashCount > 0) {
-                const ok = window.confirm(
-                  `${nonTrashCount} selected original(s) are on a network or non-Trash volume and will be PERMANENTLY deleted after verifying the encoded outputs. Continue?`
-                );
-                if (!ok) return;
-              }
-              await runWithProgress("Deleting originals", async () => {
-                const res = await ctx.invoke<ReviewResult[]>("trash_selected_originals", {
-                  jobIds: selectedDeletable.map((c) => c.job_id),
-                  allowPermanentDelete: nonTrashCount > 0,
+              const runDelete = async () => {
+                await runWithProgress("Deleting originals", async () => {
+                  const res = await ctx.invoke<ReviewResult[]>("trash_selected_originals", {
+                    jobIds: selectedDeletable.map((c) => c.job_id),
+                    allowPermanentDelete: nonTrashCount > 0,
+                  });
+                  const errs = (res || []).flatMap(([, result]) => "Err" in result ? [result.Err] : []);
+                  const okCnt = (res || []).length - errs.length;
+                  await ctx.refreshSnapshot();
+                  if (errs.length > 0) showToast(`Deleted ${okCnt}/${res.length} original(s): ${errs[0]}`, "warn");
+                  else showToast(`Deleted ${okCnt} verified original(s).`, "success");
+                  void openReviewOriginalsModal(queueId);
                 });
-                const errs = (res || []).flatMap(([, result]) => "Err" in result ? [result.Err] : []);
-                const okCnt = (res || []).length - errs.length;
-                await ctx.refreshSnapshot();
-                if (errs.length > 0) showToast(`Deleted ${okCnt}/${res.length} original(s): ${errs[0]}`, "warn");
-                else showToast(`Deleted ${okCnt} verified original(s).`, "success");
-                void openReviewOriginalsModal(queueId);
-              });
+              };
+              if (nonTrashCount > 0) {
+                openModalEl(
+                  "Permanently Delete Original(s)?",
+                  {
+                    kind: "message",
+                    paragraphs: [
+                      {
+                        segments: [
+                          { text: `${nonTrashCount} selected original(s) are on a network or non-Trash volume and will be ` },
+                          { text: "PERMANENTLY deleted", bold: true },
+                          { text: " after verifying the encoded outputs. Continue?" },
+                        ],
+                      },
+                    ],
+                  },
+                  [
+                    { label: "Cancel", cls: "btn btn-secondary", onClick: () => void openReviewOriginalsModal(queueId) },
+                    { label: "Delete Permanently", cls: "btn btn-danger", onClick: runDelete },
+                  ],
+                );
+                return;
+              }
+              await runDelete();
             },
           },
         ],
@@ -1039,6 +1076,7 @@ export function createModalsController(ctx: AppContext): ModalsController {
       await ctx.invoke("replace_original_with_completed_output", { jobId: job.id });
       ctx.bumpJobPoster(job.id);
       ctx.setEncodeRowsCache(null);
+      ctx.bgBuffersByQueue.delete(job.queue_id);
       await ctx.refreshSnapshot();
       showToast(`Replaced original "${srcName}" with "${destName}".`, "success");
     } catch (err) {
@@ -1092,11 +1130,40 @@ export function createModalsController(ctx: AppContext): ModalsController {
       ]);
       return;
     }
-    const ok = window.confirm(
-      `Replace original "${srcName}" with encoded "${destName}"?\n\nThe original file will be moved to Trash and this output will become the replacement in the original folder.`
+    openModalEl(
+      "Replace Original File?",
+      {
+        kind: "message",
+        paragraphs: [
+          {
+            segments: [
+              { text: `Replace original ` },
+              { text: `"${srcName}"`, bold: true },
+              { text: ` with encoded ` },
+              { text: `"${destName}"`, bold: true },
+              { text: `?` },
+            ],
+          },
+          {
+            segments: [
+              { text: "The original file will be moved to Trash and this output will become the replacement in the original folder." },
+            ],
+            muted: true,
+          },
+        ],
+      },
+      [
+        { label: "Cancel", cls: "btn btn-secondary", onClick: closeModal },
+        {
+          label: "Replace Original",
+          cls: "btn btn-primary",
+          onClick: async () => {
+            closeModal();
+            await executeReplaceOriginalWithCompletedJob(job, srcName, destName);
+          },
+        },
+      ],
     );
-    if (!ok) return;
-    await executeReplaceOriginalWithCompletedJob(job, srcName, destName);
   }
 
   return {

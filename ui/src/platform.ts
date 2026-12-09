@@ -1,5 +1,5 @@
 import { mount, type Component } from 'svelte';
-import { showToast } from './chrome/chrome.svelte';
+import { chromeState, showToast } from './chrome/chrome.svelte';
 import { emitAppEvent, onAppEvent } from './chrome/events';
 import { platformUi, type AssetDetail, type CatalogEntry, type FileOperationPreview, type OrganizationHistory } from './platform/platform-ui.svelte';
 import LibraryItems from './LibraryItems.svelte';
@@ -1797,7 +1797,7 @@ export function startPlatform() {
       // Always re-check GitHub Releases first so we download the true latest version
       // in one click instead of installing a stale cached release.
       try {
-        const fresh = await invoke<SettingsUpdateCheck>("check_for_updates");
+        const fresh = normalizeUpdateCheck(await invoke<SettingsUpdateCheck>("check_for_updates"));
         state.updateCheck = fresh;
         if (!fresh.update_available) {
           state.updateStatusMessage = `Already up to date (v${fresh.current_version}).`;
@@ -1841,8 +1841,10 @@ export function startPlatform() {
       } catch (err) {
         const msg = String(err);
         if (autoInstall && msg.toLowerCase().includes("currently running")) {
-          const ok = window.confirm(
-            "An encode or active queue is currently running. Pause active encodes and install the update & restart now?"
+          const ok = await confirmInAppModal(
+            "Install Update & Restart?",
+            "An encode or active queue is currently running. Pause active encodes and install the update & restart now?",
+            "Pause & Install",
           );
           if (!ok) {
             state.updateError = msg;
@@ -1867,13 +1869,59 @@ export function startPlatform() {
     }
   }
 
+  function formatReleaseNotesForDisplay(raw: string): string {
+    if (!raw) return "";
+    return raw
+      .replace(/\r\n/g, "\n")
+      .replace(/^#{1,6}\s+(.+)$/gm, (_m, title: string) => title.trim().toUpperCase())
+      .replace(/^\s*[-*+]\s+/gm, "• ")
+      .replace(/\*\*(.+?)\*\*/g, "$1")
+      .replace(/__(.+?)__/g, "$1")
+      .replace(/`([^`]+)`/g, "$1")
+      .replace(/\[([^\]]+)\]\(([^)]+)\)/g, "$1 ($2)")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+  }
+
+  function normalizeUpdateCheck(res: SettingsUpdateCheck): SettingsUpdateCheck {
+    return {
+      ...res,
+      release_notes: formatReleaseNotesForDisplay(res.release_notes || ""),
+    };
+  }
+
+  function confirmInAppModal(title: string, message: string, confirmLabel: string): Promise<boolean> {
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        chromeState.modal = null;
+        resolve(ok);
+      };
+      chromeState.modal = {
+        title,
+        body: {
+          kind: "message",
+          paragraphs: [{ segments: [{ text: message }] }],
+        },
+        buttons: [
+          { label: "Cancel", cls: "btn btn-secondary", onClick: () => finish(false) },
+          { label: confirmLabel, cls: "btn btn-primary", onClick: () => finish(true) },
+        ],
+        wide: false,
+        close: () => finish(false),
+      };
+    });
+  }
+
   async function runUpdateCheck({ silent = false } = {}) {
     if (state.updateChecking) return;
     state.updateChecking = true;
     state.updateError = null;
     if (!silent && state.currentView === "settings") refreshSettingsCardUpdatesOnly();
     try {
-      const res = await invoke<SettingsUpdateCheck>("check_for_updates");
+      const res = normalizeUpdateCheck(await invoke<SettingsUpdateCheck>("check_for_updates"));
       state.updateCheck = res;
       syncUpdatePill();
     } catch (e) {

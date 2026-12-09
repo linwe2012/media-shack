@@ -1546,22 +1546,35 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
             return;
           }
           if (action === "batch-retry") {
-            await Promise.all(ids.map((jid) => ctx.invoke("retry_job", { jobId: jid }).catch(() => {})));
-            showToast(`Retried ${ids.length} queued jobs.`, "ok");
-            await ctx.refreshSnapshot();
+            try {
+              await ctx.invoke("retry_jobs", { jobIds: ids });
+              for (const id of ids) ctx.queueCheckedIds.delete(id);
+              showToast(`Retried ${ids.length} queued job${ids.length === 1 ? "" : "s"}.`, "ok");
+              await ctx.refreshSnapshot();
+            } catch (error) {
+              showToast(String(error), "err");
+            }
             return;
           }
           if (action === "batch-stop") {
-            await Promise.all(ids.map((jid) => ctx.invoke("stop_job", { jobId: jid }).catch(() => {})));
-            showToast(`Stopped ${ids.length} queued jobs.`, "info");
+            const results = await Promise.allSettled(ids.map((jid) => ctx.invoke("stop_job", { jobId: jid })));
+            const failed = results.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+            if (failed.length > 0) {
+              showToast(`Failed to stop ${failed.length} of ${ids.length} job${ids.length === 1 ? "" : "s"}: ${String(failed[0].reason)}`, "err");
+            } else {
+              showToast(`Stopped ${ids.length} queued job${ids.length === 1 ? "" : "s"}.`, "info");
+            }
             await ctx.refreshSnapshot();
             return;
           }
           if (action === "batch-remove") {
-            await Promise.all(ids.map((jid) => ctx.invoke("remove_job", { jobId: jid }).catch(() => {})));
-            for (const id of ids) ctx.queueCheckedIds.delete(id);
-            showToast(`Removed ${ids.length} jobs from queue.`, "info");
-            await ctx.refreshSnapshot();
+            const targets = ids.map((jid) => queueJobsById.get(jid)).filter((j): j is JobRecord => Boolean(j));
+            if (!targets.length) return;
+            try {
+              await ctx.confirmAndDequeueJobs(targets);
+            } catch (error) {
+              showToast(String(error), "err");
+            }
             return;
           }
         },
