@@ -1,6 +1,7 @@
 <script lang="ts">
   import { peopleView } from './people-view.svelte';
-  function select(id: string): void { window.dispatchEvent(new CustomEvent('ms-face-group-select', { detail: { id } })); }
+  import { emitAppEvent } from './chrome/events';
+  function select(id: string): void { emitAppEvent('ms-face-group-select', { id }); }
 </script>
 
 <style>

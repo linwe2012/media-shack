@@ -76,6 +76,22 @@ pub fn capture_file_identity_with_blake3(path: &Path) -> Result<SourceFingerprin
     common::capture_file_identity_with_blake3_impl(path)
 }
 
+pub fn capture_full_blake3_for_path(
+    path: &Path,
+    cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+    progress: Option<&(dyn Fn(u64, u64) + Sync)>,
+) -> Result<String, String> {
+    common::capture_full_blake3_for_path_impl(path, cancel_flag, progress)
+}
+
+pub fn capture_file_identity_with_sampled_blake3(
+    path: &Path,
+    cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+    progress: Option<&(dyn Fn(u64, u64) + Sync)>,
+) -> Result<SourceFingerprint, String> {
+    common::capture_file_identity_with_sampled_blake3_impl(path, cancel_flag, progress)
+}
+
 pub fn verify_no_symlink_ancestors(path: &Path) -> Result<(), String> {
     common::verify_no_symlink_ancestors_impl(path)
 }
@@ -640,6 +656,30 @@ pub fn is_mount_root_online(mount_root: &str) -> bool {
         }
     }
     true
+}
+
+/// Validates that an external/network destination path is genuinely mounted online
+/// and has not silently fallen back to a local root mount stub (e.g. `/Volumes/<Name>` on `/`).
+pub fn validate_destination_volume_mount(
+    dest_path: &Path,
+    vol_stats: &VolumeStats,
+) -> Result<(), String> {
+    if let Some((mount_root, _)) = extract_external_mount_root(&dest_path.to_string_lossy()) {
+        if !is_mount_root_online(&mount_root) {
+            return Err(format!(
+                "External destination volume '{}' is offline.",
+                mount_root
+            ));
+        }
+        #[cfg(target_os = "macos")]
+        if mount_root.starts_with("/Volumes/") && vol_stats.mount_point == "/" {
+            return Err(format!(
+                "External destination '{}' resolved to root filesystem '/'; refusing to write to fallback local mount.",
+                mount_root
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Inspects an iterator of source paths by deduplicating their external/network mount

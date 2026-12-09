@@ -1,5 +1,6 @@
 <script lang="ts">
   import { libraryView, type LibraryColumn, type LibraryItem } from './library-view.svelte';
+  import { emitAppEvent } from './chrome/events';
   const labels: Record<LibraryColumn, string> = {
     filename: 'Filename', media_type: 'Type', resolution: 'Resolution', codec: 'Codec', duration: 'Duration',
     size: 'Size', bitrate: 'Bitrate', integrity: 'Integrity', tags: 'Tags', path: 'Path',
@@ -22,18 +23,18 @@
     const normalized = path.replace(/\\/g, '/'); const marker = '/analysis_cache/'; const index = normalized.indexOf(marker);
     return index < 0 ? null : `thumb://localhost/${normalized.slice(index + marker.length).split('/').map(encodeURIComponent).join('/')}`;
   }
-  function sort(column: LibraryColumn): void { window.dispatchEvent(new CustomEvent('ms-library-sort', { detail: { column } })); }
+  function sort(column: LibraryColumn): void { emitAppEvent('ms-library-sort', { column }); }
   function select(item: LibraryItem, index: number, event: Event): void {
     const target = event.target;
     const mouse = event instanceof MouseEvent ? event : null;
-    window.dispatchEvent(new CustomEvent('ms-library-select', { detail: { item, index, shiftKey: mouse?.shiftKey ?? false, ctrlKey: mouse?.ctrlKey ?? false, metaKey: mouse?.metaKey ?? false, checkbox: target instanceof HTMLInputElement } }));
+    emitAppEvent('ms-library-select', { item, index, shiftKey: mouse?.shiftKey ?? false, ctrlKey: mouse?.ctrlKey ?? false, metaKey: mouse?.metaKey ?? false, checkbox: target instanceof HTMLInputElement });
   }
   function context(event: MouseEvent, item: LibraryItem): void {
-    event.preventDefault(); window.dispatchEvent(new CustomEvent('ms-library-context', { detail: { item, x: event.clientX, y: event.clientY } }));
+    event.preventDefault(); emitAppEvent('ms-library-context', { item, x: event.clientX, y: event.clientY });
   }
   function toggleAll(event: Event): void {
     const target = event.currentTarget;
-    if (target instanceof HTMLInputElement) window.dispatchEvent(new CustomEvent('ms-library-select-all', { detail: { selected: target.checked } }));
+    if (target instanceof HTMLInputElement) emitAppEvent('ms-library-select-all', { selected: target.checked });
   }
   function cell(item: LibraryItem, column: LibraryColumn): string {
     switch (column) {

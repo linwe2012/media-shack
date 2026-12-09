@@ -3,6 +3,7 @@ use super::{QueuePageColWidths, QueuePageVisibleCols};
 use crate::models::{CleanupOutcome, JobRecord, JobStatus};
 use crate::ui::app_shell::{format_bytes_pub, MediaShackApp, SidebarTab};
 use crate::ui::components::{dropdown_menu_surface, lucide_icon};
+use crate::ui::job_details::compat_quick_fixes_for_job;
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder;
@@ -613,6 +614,21 @@ impl MediaShackApp {
                 overflow_items.push(("remove".to_string(), "Remove from Queue".to_string(), true));
             }
         }
+        if !job.source_path.starts_with("mock://")
+            && !is_busy
+            && job.cleanup_outcome != CleanupOutcome::Trashed
+        {
+            overflow_items.push((
+                "rename-source".to_string(),
+                "Rename Source Video…".to_string(),
+                false,
+            ));
+            overflow_items.push((
+                "delete-source".to_string(),
+                "Delete Source Video…".to_string(),
+                true,
+            ));
+        }
 
         // Error / Status reason subrow data
         let is_missing_source = self
@@ -722,6 +738,37 @@ impl MediaShackApp {
         let jid_menu_job = job.clone();
         let jid_log_toggle = job.id.clone();
         let jid_open_staged = job.id.clone();
+        let mut compat_fix_btns: Vec<AnyElement> = Vec::new();
+        if show_error_subrow
+            && job.status == JobStatus::NeedsAttention
+            && job.status.is_pending_editable()
+        {
+            for fix in compat_quick_fixes_for_job(&job) {
+                let j_click = job.clone();
+                compat_fix_btns.push(
+                    div()
+                        .id(SharedString::from(format!(
+                            "qp-fix-{row_i}-{}",
+                            fix.id_suffix()
+                        )))
+                        .px(px(7.0))
+                        .py(px(2.5))
+                        .rounded(px(5.0))
+                        .cursor_pointer()
+                        .bg(Palette::surface())
+                        .border_1()
+                        .border_color(Palette::border())
+                        .hover(|s| s.bg(Palette::hover_bg()))
+                        .text_size(px(10.5))
+                        .text_color(Palette::accent_text())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.apply_compat_quick_fix(&j_click, fix, cx);
+                        }))
+                        .child(fix.label())
+                        .into_any_element(),
+                );
+            }
+        }
         let err_key_for_same = error_group_key(&job);
         let all_queued_for_same = Arc::clone(all_queued_arc);
         let sel_vis_row = Arc::clone(sel_vis_arc);
@@ -1646,7 +1693,7 @@ impl MediaShackApp {
                                                                         Palette::text()
                                                                     })
                                                                     .on_click(cx.listener(
-                                                                        move |this, _, _, cx| {
+                                                                        move |this, _, window, cx| {
                                                                             cx.stop_propagation();
                                                                             this.queue_ui
                                                                                 .open_menu_job_id =
@@ -1654,6 +1701,7 @@ impl MediaShackApp {
                                                                             this.handle_queue_row_overflow_action(
                                                                                 &j_act,
                                                                                 &act_id_click,
+                                                                                window,
                                                                                 cx,
                                                                             );
                                                                         },
@@ -1713,6 +1761,7 @@ impl MediaShackApp {
                                         .flex()
                                         .items_center()
                                         .gap(px(6.0))
+                                        .children(compat_fix_btns)
                                         .when(has_log_content, |b| {
                                             b.child(
                                                 div()

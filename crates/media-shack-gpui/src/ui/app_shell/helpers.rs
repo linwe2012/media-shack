@@ -323,7 +323,7 @@ pub(super) fn render_dist_chart_card(
         }))
 }
 
-pub(super) fn settings_tool_status_row(title: &str, sub: &str, badge: &str, ok: bool) -> impl IntoElement {
+pub(in crate::ui::app_shell) fn settings_tool_status_row(title: &str, sub: &str, badge: &str, ok: bool) -> impl IntoElement {
     div()
         .flex()
         .items_center()

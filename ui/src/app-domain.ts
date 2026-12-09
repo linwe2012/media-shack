@@ -18,7 +18,14 @@ export type ReplaceBehavior = "auto_delete_original" | "keep_for_comparison";
 export type ProcessPriority = "background" | "below_normal" | "normal";
 export type ErrorPolicy = "continue" | "pause_on_first";
 
-export type DenoiseFilter = "off" | "chroma_speckles" | "general";
+export type DenoiseFilter = "off" | "temporal" | "chroma_speckles" | "general";
+export type VideoTransform =
+  | "none"
+  | "rotate_90_cw"
+  | "rotate_180"
+  | "rotate_90_ccw"
+  | "flip_horizontal"
+  | "flip_vertical";
 
 export interface EncodeRecipe {
   schema_version: number;
@@ -35,6 +42,7 @@ export interface EncodeRecipe {
   film_grain_denoise?: boolean;
   hevc_denoise?: number | null;
   denoise_filter?: DenoiseFilter;
+  video_transform?: VideoTransform;
   max_height?: number | null;
   custom_flags?: string | null;
   tolerant_decode?: boolean;
@@ -139,6 +147,7 @@ export interface CompatOverrides {
   allow_deinterlace?: boolean;
   allow_pix_fmt_convert?: boolean;
   allow_hdr_encode?: boolean;
+  tonemap_hdr_to_sdr?: boolean;
 }
 
 export interface ProbeResult {
@@ -305,6 +314,7 @@ export interface JobListRow {
   video_height?: number | null;
   duration_secs?: number | null;
   bitrate_bps?: number | null;
+  cleanup_outcome?: CleanupOutcome;
 }
 
 export interface TabJobRowsPage {

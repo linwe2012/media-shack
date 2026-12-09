@@ -1321,6 +1321,7 @@ impl MediaShackApp {
                         || app.organize_ui.vision_downloading
                         || app.organize_ui.face_downloading
                         || app.settings.resource_downloading.is_some();
+                    app.notify_settings_view(cx);
                     cx.notify();
                     active
                 })

@@ -1,0 +1,708 @@
+use super::Database;
+use crate::models::*;
+use chrono::Utc;
+use rusqlite::{params, OptionalExtension};
+use uuid::Uuid;
+
+impl Database {
+    pub fn get_setting<T: for<'de> serde::Deserialize<'de>>(
+        &self,
+        key: &str,
+    ) -> Result<Option<T>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let val: Option<String> = conn
+            .query_row(
+                "SELECT value_json FROM app_settings WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        match val {
+            Some(s) => serde_json::from_str(&s)
+                .map(Some)
+                .map_err(|e| e.to_string()),
+            None => Ok(None),
+        }
+    }
+
+    pub fn set_setting<T: serde::Serialize>(&self, key: &str, val: &T) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let s = serde_json::to_string(val).map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT OR REPLACE INTO app_settings(key, value_json) VALUES (?1, ?2)",
+            params![key, s],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn delete_setting(&self, key: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM app_settings WHERE key = ?1", params![key])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn get_cached_tools(&self, identity_key: &str) -> Result<Option<ToolCapabilities>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT capabilities_json FROM tool_cache WHERE identity_key = ?1",
+                params![identity_key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        match raw {
+            Some(s) => serde_json::from_str(&s)
+                .map(Some)
+                .map_err(|e| e.to_string()),
+            None => Ok(None),
+        }
+    }
+
+    pub fn save_cached_tools(&self, caps: &ToolCapabilities) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let json = serde_json::to_string(caps).map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT OR REPLACE INTO tool_cache(identity_key, capabilities_json, checked_at) VALUES (?1, ?2, ?3)",
+            params![caps.identity_key, json, caps.checked_at],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn list_named_presets(&self) -> Result<Vec<NamedPreset>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, name, recipe_json, created_at FROM named_presets ORDER BY name ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                let id: String = r.get(0)?;
+                let name: String = r.get(1)?;
+                let rjson: String = r.get(2)?;
+                let created_at: i64 = r.get(3)?;
+                let recipe: EncodeRecipe = serde_json::from_str(&rjson)
+                    .unwrap_or_else(|_| EncodeRecipe::archive_balanced_default());
+                Ok(NamedPreset {
+                    id,
+                    name,
+                    recipe,
+                    created_at,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn save_named_preset(
+        &self,
+        name: &str,
+        recipe: &EncodeRecipe,
+    ) -> Result<NamedPreset, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let now = Utc::now().timestamp();
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT id FROM named_presets WHERE name = ?1",
+                params![name],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let id = existing.unwrap_or_else(|| Uuid::new_v4().to_string());
+        let mut saved_recipe = recipe.clone();
+        saved_recipe.preset_name = Some(name.to_string());
+        let rjson = serde_json::to_string(&saved_recipe).map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT OR REPLACE INTO named_presets(id, name, recipe_json, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![id, name, rjson, now],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(NamedPreset {
+            id,
+            name: name.to_string(),
+            recipe: saved_recipe,
+            created_at: now,
+        })
+    }
+
+    pub fn delete_named_preset(&self, id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM named_presets WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn list_profiles(&self) -> Result<Vec<Profile>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare("SELECT profile_json FROM profiles ORDER BY name ASC")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                let s: String = r.get(0)?;
+                Ok(serde_json::from_str::<Profile>(&s))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for item in rows {
+            let p = item
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+            out.push(p);
+        }
+        Ok(out)
+    }
+
+    pub fn save_profile(&self, profile: &Profile) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let pjson = serde_json::to_string(profile).map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT OR REPLACE INTO profiles(id, name, profile_json, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![profile.id, profile.name, pjson, profile.created_at, profile.updated_at],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn delete_profile(&self, profile_id: &str) -> Result<(), String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM profiles WHERE id = ?1", params![profile_id])
+            .map_err(|e| e.to_string())?;
+        // Queues keep their saved settings & jobs, only clearing profile_id link
+        tx.execute(
+            "UPDATE queues SET profile_id = NULL WHERE profile_id = ?1",
+            params![profile_id],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+
+    pub fn record_attempt_start(
+        &self,
+        attempt_id: &str,
+        job_id: &str,
+        queue_id: &str,
+        staging_dir: &str,
+        partial_path: &str,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let now = Utc::now().timestamp();
+        conn.execute(
+            "INSERT INTO job_attempts (attempt_id, job_id, queue_id, staging_dir, partial_path, started_at, status)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'running')",
+            params![attempt_id, job_id, queue_id, staging_dir, partial_path, now],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn record_attempt_finish(
+        &self,
+        attempt_id: &str,
+        exit_code: Option<i32>,
+        status: &str,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let now = Utc::now().timestamp();
+        conn.execute(
+            "UPDATE job_attempts SET finished_at = ?1, exit_code = ?2, status = ?3 WHERE attempt_id = ?4",
+            params![now, exit_code, status, attempt_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn list_stale_attempts(&self) -> Result<Vec<(String, String, String, String)>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT attempt_id, job_id, staging_dir, partial_path FROM job_attempts WHERE status = 'running'",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_publish_intent(
+        &self,
+        intent_id: &str,
+        job_id: &str,
+        attempt_id: &str,
+        staged_path: &str,
+        staged_volume_id: &str,
+        staged_file_id: &str,
+        staged_size: u64,
+        final_path: &str,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let now = Utc::now().timestamp();
+        conn.execute(
+            "INSERT OR REPLACE INTO publish_intents (
+                intent_id, job_id, attempt_id, staged_path, staged_volume_id,
+                staged_file_id, staged_size, final_path, state, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9, ?9)",
+            params![
+                intent_id,
+                job_id,
+                attempt_id,
+                staged_path,
+                staged_volume_id,
+                staged_file_id,
+                staged_size as i64,
+                final_path,
+                now
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn update_publish_intent_state(
+        &self,
+        intent_id: &str,
+        state: &str,
+        final_path: Option<&str>,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let now = Utc::now().timestamp();
+        if let Some(fp) = final_path {
+            conn.execute(
+                "UPDATE publish_intents SET state = ?1, final_path = ?2, updated_at = ?3 WHERE intent_id = ?4",
+                params![state, fp, now, intent_id],
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            conn.execute(
+                "UPDATE publish_intents SET state = ?1, updated_at = ?2 WHERE intent_id = ?3",
+                params![state, now, intent_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub fn list_pending_publish_intents(&self) -> Result<Vec<PublishIntentRecord>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT intent_id, job_id, attempt_id, staged_path, staged_volume_id,
+                        staged_file_id, staged_size, final_path, state
+                 FROM publish_intents WHERE state = 'pending'",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(PublishIntentRecord {
+                    intent_id: r.get(0)?,
+                    job_id: r.get(1)?,
+                    attempt_id: r.get(2)?,
+                    staged_path: r.get(3)?,
+                    staged_volume_id: r.get(4)?,
+                    staged_file_id: r.get(5)?,
+                    staged_size: r.get::<_, i64>(6)? as u64,
+                    final_path: r.get(7)?,
+                    state: r.get(8)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn get_latest_publish_intent_for_job(
+        &self,
+        job_id: &str,
+    ) -> Result<Option<PublishIntentRecord>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT intent_id, job_id, attempt_id, staged_path, staged_volume_id,
+                    staged_file_id, staged_size, final_path, state
+             FROM publish_intents
+             WHERE job_id = ?1
+             ORDER BY updated_at DESC
+             LIMIT 1",
+            params![job_id],
+            |r| {
+                Ok(PublishIntentRecord {
+                    intent_id: r.get(0)?,
+                    job_id: r.get(1)?,
+                    attempt_id: r.get(2)?,
+                    staged_path: r.get(3)?,
+                    staged_volume_id: r.get(4)?,
+                    staged_file_id: r.get(5)?,
+                    staged_size: r.get::<_, i64>(6)? as u64,
+                    final_path: r.get(7)?,
+                    state: r.get(8)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn save_cleanup_consent(
+        &self,
+        consent_id: &str,
+        queue_id: &str,
+        batch_id: &str,
+        source_manifest_json: &str,
+        total_bytes: u64,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let now = Utc::now().timestamp();
+        conn.execute(
+            "INSERT INTO cleanup_consents (consent_id, queue_id, batch_id, source_manifest_json, total_bytes, approved_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![consent_id, queue_id, batch_id, source_manifest_json, total_bytes as i64, now],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn get_cleanup_consent(
+        &self,
+        consent_id: &str,
+    ) -> Result<Option<(String, String, String)>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT queue_id, batch_id, source_manifest_json FROM cleanup_consents WHERE consent_id = ?1",
+            params![consent_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn save_cleanup_intent(&self, intent: &CleanupIntentRecord) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let now = Utc::now().timestamp();
+        conn.execute(
+            "INSERT OR REPLACE INTO cleanup_intents (
+                action_id, job_id, queue_id, batch_id, source_path, source_volume_id,
+                source_file_id, source_size, verified_output_path, verified_output_file_id,
+                consent_id, state, error_message, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            params![
+                intent.action_id,
+                intent.job_id,
+                intent.queue_id,
+                intent.batch_id,
+                intent.source_path,
+                intent.source_volume_id,
+                intent.source_file_id,
+                intent.source_size as i64,
+                intent.verified_output_path,
+                intent.verified_output_file_id,
+                intent.consent_id,
+                intent.state,
+                intent.error_message,
+                now,
+                now,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn update_cleanup_intent(
+        &self,
+        action_id: &str,
+        state: &str,
+        error_message: Option<&str>,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let now = Utc::now().timestamp();
+        conn.execute(
+            "UPDATE cleanup_intents SET state = ?1, error_message = ?2, updated_at = ?3 WHERE action_id = ?4",
+            params![state, error_message, now, action_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn list_pending_cleanup_intents(&self) -> Result<Vec<CleanupIntentRecord>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT action_id, job_id, queue_id, batch_id, source_path, source_volume_id,
+                        source_file_id, source_size, verified_output_path, verified_output_file_id,
+                        consent_id, state, error_message
+                 FROM cleanup_intents WHERE state IN ('intent_created', 'executing')",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(CleanupIntentRecord {
+                    action_id: r.get(0)?,
+                    job_id: r.get(1)?,
+                    queue_id: r.get(2)?,
+                    batch_id: r.get(3)?,
+                    source_path: r.get(4)?,
+                    source_volume_id: r.get(5)?,
+                    source_file_id: r.get(6)?,
+                    source_size: r.get::<_, i64>(7)? as u64,
+                    verified_output_path: r.get(8)?,
+                    verified_output_file_id: r.get(9)?,
+                    consent_id: r.get(10)?,
+                    state: r.get(11)?,
+                    error_message: r.get(12)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn get_volume_reserve(&self, volume_id: &str) -> Result<Option<u64>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let v: Option<i64> = conn
+            .query_row(
+                "SELECT reserve_bytes FROM volume_reserves WHERE volume_id = ?1",
+                params![volume_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        Ok(v.map(|x| x.max(0) as u64))
+    }
+
+    pub fn set_volume_reserve(
+        &self,
+        volume_id: &str,
+        mount_hint: &str,
+        reserve_bytes: u64,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let now = Utc::now().timestamp();
+        conn.execute(
+            "INSERT OR REPLACE INTO volume_reserves (volume_id, mount_hint, reserve_bytes, updated_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![volume_id, mount_hint, reserve_bytes as i64, now],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn list_volume_reserves(&self) -> Result<Vec<(String, String, u64)>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare("SELECT volume_id, mount_hint, reserve_bytes FROM volume_reserves")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)?.max(0) as u64))
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn get_workspace_json<T: serde::de::DeserializeOwned + Default>(
+        &self,
+        key: &str,
+    ) -> Result<T, String> {
+        match self.get_setting::<String>(key)? {
+            Some(raw) if !raw.trim().is_empty() => {
+                Ok(serde_json::from_str(&raw).unwrap_or_default())
+            }
+            _ => Ok(T::default()),
+        }
+    }
+
+    pub fn get_workspace_json_strict<T: serde::de::DeserializeOwned + Default>(
+        &self,
+        key: &str,
+    ) -> Result<T, String> {
+        match self.get_setting::<String>(key)? {
+            Some(raw) if !raw.trim().is_empty() => serde_json::from_str(&raw)
+                .map_err(|e| format!("Corrupted safety state in '{key}': {e}")),
+            _ => Ok(T::default()),
+        }
+    }
+
+    pub fn set_workspace_json<T: serde::Serialize>(
+        &self,
+        key: &str,
+        val: &T,
+    ) -> Result<(), String> {
+        let raw = serde_json::to_string(val).map_err(|e| e.to_string())?;
+        self.set_setting(key, &raw)
+    }
+
+
+    pub fn insert_file_op_journal_batch(&self, rows: &[FileOpJournalRecord]) -> Result<(), String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        for r in rows {
+            tx.execute(
+                "INSERT INTO file_op_journal (
+                    op_id, item_idx, item_id, op_kind, phase, from_path, staging_path, to_path,
+                    src_volume_id, src_file_id, src_size, src_head_hash, dst_file_id,
+                    blake3_hash, cross_volume, error_message, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                params![
+                    r.op_id,
+                    r.item_idx as i64,
+                    r.item_id,
+                    r.op_kind,
+                    r.phase,
+                    r.from_path,
+                    r.staging_path,
+                    r.to_path,
+                    r.src_volume_id,
+                    r.src_file_id,
+                    r.src_size.map(|v| v as i64),
+                    r.src_head_hash,
+                    r.dst_file_id,
+                    r.blake3_hash,
+                    if r.cross_volume { 1 } else { 0 },
+                    r.error_message,
+                    Utc::now().timestamp(),
+                ],
+            )
+            .map_err(|e| format!("Journal write failed: {e}"))?;
+        }
+        tx.commit()
+            .map_err(|e| format!("Journal commit failed: {e}"))?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_file_op_journal_phase(
+        &self,
+        op_id: &str,
+        item_idx: usize,
+        phase: &str,
+        staging_path: Option<&str>,
+        dst_file_id: Option<&str>,
+        blake3_hash: Option<&str>,
+        error_message: Option<&str>,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE file_op_journal
+             SET phase = ?1,
+                 staging_path = COALESCE(?2, staging_path),
+                 dst_file_id = COALESCE(?3, dst_file_id),
+                 blake3_hash = COALESCE(?4, blake3_hash),
+                 error_message = ?5,
+                 updated_at = ?6
+             WHERE op_id = ?7 AND item_idx = ?8",
+            params![
+                phase,
+                staging_path,
+                dst_file_id,
+                blake3_hash,
+                error_message,
+                Utc::now().timestamp(),
+                op_id,
+                item_idx as i64
+            ],
+        )
+        .map_err(|e| format!("Journal transition failed: {e}"))?;
+        Ok(())
+    }
+
+    pub fn list_pending_file_op_journal(&self) -> Result<Vec<FileOpJournalRecord>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT op_id, item_idx, item_id, op_kind, phase, from_path, staging_path, to_path,
+                        src_volume_id, src_file_id, src_size, src_head_hash, dst_file_id,
+                        blake3_hash, cross_volume, error_message
+                 FROM file_op_journal
+                 WHERE phase IN ('planned', 'staged', 'copied_verified', 'undo_staged')
+                 ORDER BY updated_at ASC, item_idx ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(FileOpJournalRecord {
+                    op_id: r.get(0)?,
+                    item_idx: r.get::<_, i64>(1)? as usize,
+                    item_id: r.get(2)?,
+                    op_kind: r.get(3)?,
+                    phase: r.get(4)?,
+                    from_path: r.get(5)?,
+                    staging_path: r.get(6)?,
+                    to_path: r.get(7)?,
+                    src_volume_id: r.get(8)?,
+                    src_file_id: r.get(9)?,
+                    src_size: r.get::<_, Option<i64>>(10)?.map(|v| v.max(0) as u64),
+                    src_head_hash: r.get(11)?,
+                    dst_file_id: r.get(12)?,
+                    blake3_hash: r.get(13)?,
+                    cross_volume: r.get::<_, i64>(14)? != 0,
+                    error_message: r.get(15)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FileOpJournalRecord {
+    pub op_id: String,
+    pub item_idx: usize,
+    pub item_id: String,
+    pub op_kind: String,
+    pub phase: String,
+    pub from_path: String,
+    pub staging_path: Option<String>,
+    pub to_path: String,
+    pub src_volume_id: Option<String>,
+    pub src_file_id: Option<String>,
+    pub src_size: Option<u64>,
+    pub src_head_hash: Option<String>,
+    pub dst_file_id: Option<String>,
+    pub blake3_hash: Option<String>,
+    pub cross_volume: bool,
+    pub error_message: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PublishIntentRecord {
+    pub intent_id: String,
+    pub job_id: String,
+    pub attempt_id: String,
+    pub staged_path: String,
+    pub staged_volume_id: String,
+    pub staged_file_id: String,
+    pub staged_size: u64,
+    pub final_path: String,
+    pub state: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CleanupIntentRecord {
+    pub action_id: String,
+    pub job_id: String,
+    pub queue_id: String,
+    pub batch_id: String,
+    pub source_path: String,
+    pub source_volume_id: String,
+    pub source_file_id: String,
+    pub source_size: u64,
+    pub verified_output_path: String,
+    pub verified_output_file_id: String,
+    pub consent_id: Option<String>,
+    pub state: String,
+    pub error_message: Option<String>,
+}
+

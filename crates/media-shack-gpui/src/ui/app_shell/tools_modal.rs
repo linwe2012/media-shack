@@ -19,6 +19,7 @@ impl MediaShackApp {
         self.settings.resource_downloading = Some(resource_id.to_string());
         self.settings.resource_download_error = None;
         self.start_model_download_poll_timer(cx);
+        self.notify_settings_view(cx);
         cx.notify();
 
         let backend = self.backend.clone();
@@ -64,6 +65,7 @@ impl MediaShackApp {
                         app.settings.resource_download_error = Some(e);
                     }
                 }
+                app.notify_settings_view(cx);
                 cx.notify();
             });
         })
@@ -128,6 +130,7 @@ impl MediaShackApp {
                                 }
                             }
                         }
+                        app.notify_settings_view(cx);
                         cx.notify();
                     });
                 })
@@ -546,9 +549,8 @@ impl MediaShackApp {
                             "Recheck",
                             false,
                             cx.listener(|this, _, _, cx| {
-                                let _ = this.backend.recheck_tools();
+                                this.backend.recheck_tools();
                                 this.reload_meta_only(cx);
-                                cx.notify();
                             }),
                         ))
                         .child(modal_btn(

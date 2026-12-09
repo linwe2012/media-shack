@@ -244,6 +244,7 @@ pub fn build_mock_job(
             mtime_ns: now * 1_000_000_000,
             head_hash: format!("mock-hh-{pos:06}"),
             link_count: 1,
+            sampled_blake3: None,
             full_blake3: Some(format!("mock-b3-{pos:06}")),
         }),
         destination_path: format!("{source_path}.hevc.mkv"),

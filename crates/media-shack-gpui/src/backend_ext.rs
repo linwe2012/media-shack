@@ -352,6 +352,18 @@ impl Backend {
         self.service.delete_job_outputs(job_ids, move_to_trash)
     }
 
+    pub fn rename_job_source(&self, job_id: &str, new_name: &str) -> Result<JobRecord, String> {
+        self.service.rename_job_source(job_id, new_name)
+    }
+
+    pub fn delete_job_sources(
+        &self,
+        job_ids: &[String],
+        move_to_trash: bool,
+    ) -> Result<BatchJobOutcomes, String> {
+        self.service.delete_job_sources(job_ids, move_to_trash)
+    }
+
     pub fn dequeue_jobs_with_cleanup(
         &self,
         job_ids: &[String],

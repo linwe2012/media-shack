@@ -49,7 +49,7 @@ Check `.dev-executor/heartbeat` (Unix epoch updated every second) and `.dev-exec
    ```text
    ID=agentB-gpui-01
    CWD=.
-   CMD=cargo build -p media-shack-gpui
+   CMD=cargo build --release -p media-shack-gpui
    ```
    - **Allowlisted commands**: `cargo`, `npm`, `gh`, `df`, `du`, `ls`, safe `git` subcommands (`status`, `log`, `diff`, `show`, `branch`, `rev-parse`, `describe`, `remote`, `ls-files`, `shortlog`, `blame`, `cat-file`, `ls-tree`, `rev-list`, `merge-base`, `fetch`, `add`, `commit`, `pull`, `push`, `tag`, `stash`, `merge`, `rebase`, `cherry-pick`, `restore`, `switch`, `checkout`), and `release` (when `ALLOW_RELEASE=1`).
 
@@ -58,7 +58,7 @@ Check `.dev-executor/heartbeat` (Unix epoch updated every second) and `.dev-exec
    ID=gpui-dev
    CWD=crates/media-shack-gpui
    AUTO_RESTART=1
-   CMD=cargo run -p media-shack-gpui
+   CMD=cargo run --release -p media-shack-gpui
    ```
    - **Auto-replace on relaunch**: Re-writing `.dev-executor/background/gpui-dev.req` with the same `ID=gpui-dev` cleanly terminates the prior instance and launches the newly built binary (note: another agent submitting `ID=gpui-dev` will also replace the currently open window).
    - **Verify startup**: Poll `.dev-executor/responses/gpui-dev.state` (`running id=gpui-dev pid=<pid>`) and check `.dev-executor/responses/gpui-dev.log` for `[media-shack-gpui] window ready` (or a non-zero exit code / compile error if it failed).
@@ -105,10 +105,10 @@ Because agents still share the same working tree and `target/` directory, follow
 | Check GitHub Actions CI (concurrent) | `.dev-executor/readonly/<id>.req`: `CWD=.` / `CMD=gh run list --limit 5` |
 | Inspect git status / log / diff (concurrent) | `.dev-executor/readonly/<id>.req`: `CWD=.` / `CMD=git status --short` |
 | Frontend typecheck & build | `.dev-executor/requests/<id>.req`: `CWD=.` / `CMD=npm run check` and `CMD=npm run build` |
-| Rust check (core + Tauri) | `.dev-executor/requests/<id>.req`: `CWD=.` / `CMD=cargo check -p media-shack-core -p media-shack --all-targets` |
-| Rust tests (core + Tauri) | `.dev-executor/requests/<id>.req`: `CWD=.` / `CMD=cargo test -p media-shack-core -p media-shack` |
-| GPUI local build | `.dev-executor/requests/<id>.req`: `CWD=.` / `CMD=cargo build -p media-shack-gpui` |
-| Launch / relaunch GPUI app (background, auto-restart) | `.dev-executor/background/gpui-dev.req`: `ID=gpui-dev` / `CWD=crates/media-shack-gpui` / `AUTO_RESTART=1` / `CMD=cargo run -p media-shack-gpui` |
+| Rust check (core + Tauri) | `.dev-executor/requests/<id>.req`: `CWD=.` / `CMD=cargo check --release -p media-shack-core -p media-shack --all-targets` |
+| Rust tests (core + Tauri) | `.dev-executor/requests/<id>.req`: `CWD=.` / `CMD=cargo test --release -p media-shack-core -p media-shack` |
+| GPUI local build | `.dev-executor/requests/<id>.req`: `CWD=.` / `CMD=cargo build --release -p media-shack-gpui` |
+| Launch / relaunch GPUI app (background, auto-restart) | `.dev-executor/background/gpui-dev.req`: `ID=gpui-dev` / `CWD=crates/media-shack-gpui` / `AUTO_RESTART=1` / `CMD=cargo run --release -p media-shack-gpui` |
 | Stop GPUI background app | `.dev-executor/background/gpui-dev.req`: `ID=gpui-dev` / `CMD=stop` |
 | Queue scoped release (auto-bumps patch, safe with concurrent agents) | `.dev-executor/requests/<id>.req`: `CWD=.` / `CMD=release -m "Concise summary" --files path/to/file1 path/to/file2` |
 | Cut full-tree release (only when `git status` has no other agent's edits) | `.dev-executor/requests/<id>.req`: `CWD=.` / `CMD=release -m "Concise summary"` |

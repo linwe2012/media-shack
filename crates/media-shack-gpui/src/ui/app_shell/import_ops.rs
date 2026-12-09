@@ -133,19 +133,29 @@ impl MediaShackApp {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    if let Some(rows) = cached_rows {
+                    let st = if let Some(rows) = cached_rows {
                         Ok(Backend::check_rows_drive_status(&rows))
                     } else {
                         backend.check_tab_drive_status(&qid_bg)
+                    };
+                    if let Ok(ref drive_st) = st {
+                        if drive_st.offline_mounts.is_empty() {
+                            backend.recheck_volumes();
+                        }
                     }
+                    st
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 if app.active_queue_id() == qid {
                     app.tab_drive_checking = false;
                     if let Ok(st) = res {
+                        let online = st.offline_mounts.is_empty();
                         app.tab_drive_status = Some(st);
                         app.tab_drive_status_queue_id = Some(qid);
+                        if online {
+                            app.reload_meta_only(cx);
+                        }
                     }
                     cx.notify();
                 }

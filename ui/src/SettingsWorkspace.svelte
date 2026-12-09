@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { settingsView } from './settings-view.svelte';
+  import { settingsView, type SettingsCachePreferences } from './settings-view.svelte';
   import SwitchRow from './components/SwitchRow.svelte';
+  import { emitAppEvent as emit } from './chrome/events';
 
   const swatches = ['#3B82F6', '#8B5CF6', '#EC4899', '#14B8A6'];
   let updateMenuOpen = $state(false);
@@ -11,10 +12,6 @@
   let canDownload = $derived(Boolean(update?.update_available && update.asset_url && update.asset_name));
   let hasExtraUpdateActions = $derived(Boolean((canDownload && !settingsView.updateDownloading) || settingsView.updateDownloadedPath));
   let currentVersion = $derived(update?.current_version ?? '0.3.25');
-
-  function emit(name: string, detail?: Record<string, unknown>): void {
-    window.dispatchEvent(new CustomEvent(name, { detail }));
-  }
 
   function closeUpdateMenu(): void { updateMenuOpen = false; }
 
@@ -858,7 +855,7 @@
                   class="switch-chk"
                   checked={cat.enabled}
                   disabled={settingsView.cacheBusyId !== null}
-                  onchange={(event) => emit('ms-settings-cache-toggle', { id: cat.id, enabled: event.currentTarget.checked })}
+                  onchange={(event) => emit('ms-settings-cache-toggle', { id: cat.id as keyof SettingsCachePreferences, enabled: event.currentTarget.checked })}
                 />
               </label>
             {/if}

@@ -28,6 +28,7 @@
   - `node --check` on `stress/mock-tauri.js`
   - JSON syntax validation on `src-tauri/tauri.conf.json`, `src-tauri/tauri.bundle.json`, and `src-tauri/capabilities/default.json`
   - `cargo check --release --all-targets` and `cargo clippy --release --all-targets -- -D unused-imports -D unreachable-code -D unused-mut` (uses `--release` to avoid creating a duplicate `debug/` build tree; enforced in GitHub Actions when `cargo` is unavailable locally)
+- **Release-only local builds & tests (required):** Always pass `--release` for local `cargo check`, `cargo test`, `cargo build`, and `cargo run` commands (`scripts/dev-app.sh` also defaults to `--release`). Do not build a separate `target/debug/` tree — reuse `target/release/` for both installing and testing.
 
 ## Versioning, Tagging & GitHub Releases
 - **Use SemVer conservatively:**
@@ -49,7 +50,7 @@
 ## Host-Side Dev Executor & Release Watcher
 - **Sandboxed agents only:** If `cargo` or `gh` is unavailable in your shell, use the host-side allowlisted executor (`scripts/dev-executor.sh`, or `./scripts/dev-executor.sh -a` to also allow `release`). See `task_mode.md` and `scripts/DEV_EXECUTOR.md` for the multi-agent queue directories (`.dev-executor/requests/<id>.req`, `.dev-executor/readonly/<id>.req`, `.dev-executor/background/<id>.req` → `.dev-executor/responses/<id>.{state,log}`).
 - **Launching / relaunching the GPUI app (preferred pattern):**
-  - Via `.dev-executor` (sandboxed agents): write `.dev-executor/background/gpui-dev.req` with `ID=gpui-dev`, `CWD=crates/media-shack-gpui`, `AUTO_RESTART=1`, and `CMD=cargo run -p media-shack-gpui`. Re-submitting the same `ID=gpui-dev` cleanly replaces the previous window; check `.dev-executor/responses/gpui-dev.state` (`running id=gpui-dev pid=...`) and `.dev-executor/responses/gpui-dev.log` for `[media-shack-gpui] window ready`. `AUTO_RESTART=1` automatically restarts the app after a clean `exit 0` window close, while stopping cleanly on compile errors or panics so it never spins in a crash loop. Send `CMD=stop` with `ID=gpui-dev` to stop it.
-  - Directly on host: run `cargo run -p media-shack-gpui` from `crates/media-shack-gpui` (or repo root).
+  - Via `.dev-executor` (sandboxed agents): write `.dev-executor/background/gpui-dev.req` with `ID=gpui-dev`, `CWD=crates/media-shack-gpui`, `AUTO_RESTART=1`, and `CMD=cargo run --release -p media-shack-gpui`. Re-submitting the same `ID=gpui-dev` cleanly replaces the previous window; check `.dev-executor/responses/gpui-dev.state` (`running id=gpui-dev pid=...`) and `.dev-executor/responses/gpui-dev.log` for `[media-shack-gpui] window ready`. `AUTO_RESTART=1` automatically restarts the app after a clean `exit 0` window close, while stopping cleanly on compile errors or panics so it never spins in a crash loop. Send `CMD=stop` with `ID=gpui-dev` to stop it.
+  - Directly on host: run `cargo run --release -p media-shack-gpui` from `crates/media-shack-gpui` (or repo root).
 - **Standalone release watcher (optional):** Write release notes to `.release-trigger` if `scripts/release-watch.sh` is running separately (logs to `.release-watch.log`).
 

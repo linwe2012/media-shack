@@ -1,19 +1,18 @@
-use crate::cleanup::{build_cleanup_candidates, execute_cleanup_for_job_with_options};
+use crate::cleanup::execute_cleanup_for_job_with_options;
 use crate::models::*;
 use crate::planner::{
-    apply_output_regex_to_stem, build_track_plan, derive_destination_root_from_job, probe_file,
-    resolve_destination_path_with_config,
+    apply_output_regex_to_stem, build_track_plan, probe_file, resolve_destination_path_with_config,
 };
-use crate::platform::{
-    capture_file_identity, disk_space_for_path, open_in_default_player, reveal_in_file_manager,
-};
+use crate::platform::{capture_file_identity, disk_space_for_path};
 pub use crate::queue_ops::{
     enqueue_jobs_in_db, replace_original_with_completed_output_in_db, BatchResolveItemResult,
     BatchResolveResult, PendingJobPatch, StartQueueResponse,
 };
-use crate::scanner::scan_import_paths_with_progress;
-use crate::scheduler::{PendingSampleRequest, Scheduler};
+use crate::scheduler::Scheduler;
 use chrono::Utc;
+pub use media_shack_core::app_service::{
+    CommitImportItem, DevSandboxState, JobComparisonAvailability, QueueSettingsPatch,
+};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,340 +20,24 @@ use std::sync::{Arc, Mutex, OnceLock};
 use tauri::{ipc::Response, Emitter, State};
 use uuid::Uuid;
 
-static ACTIVE_PROBE_JOBS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-
-fn active_probe_set() -> &'static Mutex<HashSet<String>> {
-    ACTIVE_PROBE_JOBS.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
-pub fn enqueue_background_probes(
-    app: tauri::AppHandle,
-    sched: Arc<Scheduler>,
-    candidates: Vec<JobRecord>,
-    initial_delay_ms: u64,
-) -> usize {
-    let mut by_queue: HashMap<String, Vec<String>> = HashMap::new();
-    let mut newly_added_ids: Vec<String> = Vec::new();
-    {
-        let Ok(mut set) = active_probe_set().lock() else {
-            return 0;
-        };
-        for j in candidates {
-            if j.source_path.starts_with("mock://") {
-                continue;
-            }
-            if j.probe.is_none()
-                && j.error_message.is_none()
-                && matches!(
-                    j.status,
-                    JobStatus::Listed | JobStatus::Ready | JobStatus::Queued | JobStatus::Probing
-                )
-                && set.insert(j.id.clone())
-            {
-                newly_added_ids.push(j.id.clone());
-                by_queue.entry(j.queue_id.clone()).or_default().push(j.id);
-            }
-        }
-    }
-
-    let count = newly_added_ids.len();
-    if count == 0 {
-        return 0;
-    }
-
-    tauri::async_runtime::spawn_blocking(move || {
-        struct ProbeCleanupGuard(Vec<String>);
-        impl Drop for ProbeCleanupGuard {
-            fn drop(&mut self) {
-                if let Ok(mut set) = active_probe_set().lock() {
-                    for id in &self.0 {
-                        set.remove(id);
-                    }
-                }
-            }
-        }
-        let _cleanup = ProbeCleanupGuard(newly_added_ids);
-
-        if initial_delay_ms > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(initial_delay_ms));
-        }
-
-        let mut fp_opt = sched.tool_status.lock().ok().and_then(|t| {
-            t.capabilities
-                .as_ref()
-                .map(|c| PathBuf::from(&c.ffprobe_path))
-        });
-        if fp_opt.as_ref().map(|p| !p.is_file()).unwrap_or(true) {
-            let refreshed = sched.refresh_tools(false);
-            fp_opt = refreshed
-                .capabilities
-                .as_ref()
-                .map(|c| PathBuf::from(&c.ffprobe_path));
-        }
-
-        let workers_max = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .clamp(2, 8);
-
-        for (qid, ids) in by_queue {
-            let queue_jobs = sched.db.list_jobs_for_queue(&qid).unwrap_or_default();
-            let already_probed = queue_jobs
-                .iter()
-                .filter(|j| j.probe.is_some() || j.error_message.is_some())
-                .count();
-            let grand_total = already_probed + ids.len();
-            let worker_count = workers_max.min(ids.len().max(1));
-            let next_idx = std::sync::atomic::AtomicUsize::new(0);
-            let done_count = std::sync::atomic::AtomicUsize::new(0);
-            let last_prog_emit = std::sync::Mutex::new(
-                std::time::Instant::now()
-                    .checked_sub(std::time::Duration::from_secs(1))
-                    .unwrap_or_else(std::time::Instant::now),
-            );
-            let app_ref = &app;
-            let sched_ref = &sched;
-            let fp_ref = &fp_opt;
-            let qid_ref = &qid;
-            let ids_ref = &ids;
-
-            std::thread::scope(|scope| {
-                for _ in 0..worker_count {
-                    scope.spawn(|| loop {
-                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                        if idx >= ids_ref.len() {
-                            break;
-                        }
-                        let jid = &ids_ref[idx];
-                        let Ok(Some(mut job)) = sched_ref.db.get_job(jid) else {
-                            continue;
-                        };
-                        if job.probe.is_some() || job.error_message.is_some() {
-                            if let Ok(mut set) = active_probe_set().lock() {
-                                set.remove(jid);
-                            }
-                            continue;
-                        }
-                        let src = PathBuf::from(&job.source_path);
-                        let fname = src
-                            .file_name()
-                            .map(|s| s.to_string_lossy().to_string())
-                            .unwrap_or_else(|| job.source_rel_path.clone());
-
-                        let should_emit = if idx == 0 {
-                            true
-                        } else if let Ok(mut last) = last_prog_emit.lock() {
-                            if last.elapsed() >= std::time::Duration::from_millis(120) {
-                                *last = std::time::Instant::now();
-                                true
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        };
-                        if should_emit {
-                            let done_now = done_count.load(Ordering::Relaxed);
-                            let _ = app_ref.emit(
-                                "probe_stats_progress",
-                                ProbeStatsProgress {
-                                    queue_id: qid_ref.clone(),
-                                    done: already_probed + done_now,
-                                    total: grand_total,
-                                    current_file: fname.clone(),
-                                },
-                            );
-                        }
-
-                        if let Some(ref fp_bin) = fp_ref {
-                            match probe_file(fp_bin, &src) {
-                                Ok(pr) => {
-                                    let pl = build_track_plan(
-                                        &src,
-                                        &pr,
-                                        &job.recipe,
-                                        &job.compat_overrides,
-                                    );
-                                    if !pl.is_ready {
-                                        job.status = JobStatus::NeedsAttention;
-                                        job.error_stage = Some("planning".to_string());
-                                        job.error_message =
-                                            pl.issues.first().map(|i| i.summary.clone());
-                                    } else {
-                                        if !matches!(
-                                            job.status,
-                                            JobStatus::Queued | JobStatus::Ready
-                                        ) {
-                                            job.status = JobStatus::Listed;
-                                        }
-                                        job.error_stage = None;
-                                        job.error_message = None;
-                                    }
-                                    job.probe = Some(pr);
-                                    job.plan = Some(pl);
-                                    job.status_reason = None;
-                                }
-                                Err(err) => {
-                                    job.status = JobStatus::NeedsAttention;
-                                    job.status_reason = None;
-                                    job.error_stage = Some("probe".to_string());
-                                    job.error_message = Some(err);
-                                }
-                            }
-                        } else {
-                            job.status = JobStatus::NeedsAttention;
-                            job.status_reason = None;
-                            job.error_stage = Some("probe".to_string());
-                            job.error_message = Some("ffprobe not configured yet.".to_string());
-                        }
-                        job.updated_at = Utc::now().timestamp();
-                        let _ = sched_ref.db.upsert_job(&job);
-                        done_count.fetch_add(1, Ordering::Relaxed);
-                        if let Ok(mut set) = active_probe_set().lock() {
-                            set.remove(jid);
-                        }
-                        let _ =
-                            app_ref.emit("job_stats_updated", serde_json::json!({ "job": job }));
-                    });
-                }
-            });
-
-            let _ = app.emit(
-                "probe_stats_progress",
-                ProbeStatsProgress {
-                    queue_id: qid,
-                    done: grand_total,
-                    total: grand_total,
-                    current_file: String::new(),
-                },
-            );
-            sched.emit_snapshot_changed();
-            sched.wake_scheduler();
-        }
-    });
-
-    count
-}
-
-fn heal_stale_ffprobe_errors(sched: &Scheduler, jobs: &mut [JobRecord]) {
-    let tools_ready = sched
-        .tool_status
-        .lock()
-        .ok()
-        .and_then(|t| {
-            t.capabilities
-                .as_ref()
-                .map(|c| Path::new(&c.ffprobe_path).is_file())
-        })
-        .unwrap_or(false);
-    if !tools_ready {
-        return;
-    }
-    let now = Utc::now().timestamp();
-    for j in jobs.iter_mut() {
-        if j.probe.is_none()
-            && j.status == JobStatus::NeedsAttention
-            && matches!(j.error_stage.as_deref(), Some("probe" | "preflight"))
-            && j.error_message
-                .as_deref()
-                .map(|m| {
-                    m.contains("Failed to run ffprobe") || m.contains("ffprobe not configured")
-                })
-                .unwrap_or(false)
-        {
-            j.status = JobStatus::Listed;
-            j.status_reason = Some("Computing media stats…".to_string());
-            j.error_stage = None;
-            j.error_message = None;
-            j.updated_at = now;
-            let _ = sched.db.upsert_job(j);
-        }
-    }
-}
-
-pub fn resume_pending_probes_on_startup(app: tauri::AppHandle, sched: Arc<Scheduler>) {
-    if let Ok(mut all_jobs) = sched.db.list_all_jobs() {
-        heal_stale_ffprobe_errors(&sched, &mut all_jobs);
-        enqueue_background_probes(app, sched, all_jobs, 500);
-    }
-}
-
 #[tauri::command]
-pub fn resume_pending_probes(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-) -> Result<usize, String> {
-    let mut all_jobs = state.scheduler.db.list_all_jobs()?;
-    heal_stale_ffprobe_errors(&state.scheduler, &mut all_jobs);
-    Ok(enqueue_background_probes(
-        app,
-        state.scheduler.clone(),
-        all_jobs,
-        0,
-    ))
+pub fn resume_pending_probes(state: State<'_, AppState>) -> Result<usize, String> {
+    state.service.resume_pending_probes(0)
 }
 
 #[tauri::command]
 pub fn reload_ffprobe_data(
-    app: tauri::AppHandle,
     state: State<'_, AppState>,
     queue_id: Option<String>,
     job_ids: Option<Vec<String>>,
 ) -> Result<usize, String> {
-    let _ = state.scheduler.refresh_tools(true);
-    let all_jobs = state.scheduler.db.list_all_jobs()?;
-    let id_filter: Option<HashSet<String>> = job_ids
-        .filter(|v| !v.is_empty())
-        .map(|v| v.into_iter().collect());
-    let now = Utc::now().timestamp();
-    let mut targets = Vec::new();
-
-    for mut j in all_jobs {
-        if let Some(ref ids) = id_filter {
-            if !ids.contains(&j.id) {
-                continue;
-            }
-        } else if let Some(ref qid) = queue_id {
-            if &j.queue_id != qid {
-                continue;
-            }
-        }
-        if matches!(
-            j.status,
-            JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing
-        ) {
-            continue;
-        }
-        if j.source_path.starts_with("mock://") {
-            continue;
-        }
-        j.probe = None;
-        j.plan = None;
-        if matches!(j.error_stage.as_deref(), Some("probe" | "preflight"))
-            || matches!(j.status, JobStatus::NeedsAttention | JobStatus::Failed)
-        {
-            j.error_stage = None;
-            j.error_message = None;
-            j.status = JobStatus::Listed;
-        }
-        j.status_reason = Some("Computing media stats…".to_string());
-        j.updated_at = now;
-        let _ = state.scheduler.db.upsert_job(&j);
-        targets.push(j);
-    }
-
-    if !targets.is_empty() {
-        let _ = app.emit("snapshot_changed", ());
-    }
-    Ok(enqueue_background_probes(
-        app,
-        state.scheduler.clone(),
-        targets,
-        0,
-    ))
+    state
+        .service
+        .reload_ffprobe_data(queue_id.as_deref(), job_ids.as_deref())
 }
 
 pub struct AppState {
+    pub service: Arc<media_shack_core::AppService>,
     pub scheduler: Arc<Scheduler>,
     pub comparison_decoder: media_shack_core::mpv_decoder::MpvFramePairDecoder,
     pub comparison_decoder_users: Mutex<usize>,
@@ -365,12 +48,12 @@ pub struct AppState {
 
 #[tauri::command]
 pub fn get_snapshot(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
-    state.scheduler.build_snapshot()
+    state.service.snapshot()
 }
 
 #[tauri::command]
 pub fn get_ui_filters(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
-    state.scheduler.db.get_workspace_json("ws_ui_filters")
+    state.service.get_ui_filters()
 }
 
 #[tauri::command]
@@ -379,13 +62,7 @@ pub fn save_ui_filters(
     section: String,
     value: serde_json::Value,
 ) -> Result<(), String> {
-    let mut all: serde_json::Map<String, serde_json::Value> =
-        state.scheduler.db.get_workspace_json("ws_ui_filters")?;
-    all.insert(section, value);
-    state
-        .scheduler
-        .db
-        .set_workspace_json("ws_ui_filters", &serde_json::Value::Object(all))
+    state.service.save_ui_filters(&section, value)
 }
 
 #[tauri::command]
@@ -396,36 +73,27 @@ pub fn locate_ffmpeg_tools(
     tools_dir: Option<String>,
     reset_to_auto: Option<bool>,
 ) -> Result<ToolStatus, String> {
-    media_shack_core::tools::apply_tool_location_settings(
-        &state.scheduler.db,
+    state.service.locate_ffmpeg_tools(
         ffmpeg_path.as_deref(),
         ffprobe_path.as_deref(),
         tools_dir.as_deref(),
         reset_to_auto.unwrap_or(false),
-    )?;
-    let ts = state.scheduler.refresh_tools(true);
-    state.scheduler.emit_snapshot_changed();
-    Ok(ts)
+    )
 }
 
 #[tauri::command]
 pub fn recheck_tools(state: State<'_, AppState>) -> Result<ToolStatus, String> {
-    let ts = state.scheduler.refresh_tools(true);
-    state.scheduler.emit_snapshot_changed();
-    Ok(ts)
+    Ok(state.service.recheck_tools())
 }
 
 #[tauri::command]
 pub async fn get_resource_catalog(
     state: State<'_, AppState>,
 ) -> Result<media_shack_core::resources::ResourceCatalogStatus, String> {
-    let db = state.scheduler.db.clone();
-    let cached_tools = state.scheduler.tool_status.lock().ok().map(|g| g.clone());
-    tokio::task::spawn_blocking(move || {
-        media_shack_core::resources::get_resource_catalog_status(&db, cached_tools.as_ref())
-    })
-    .await
-    .map_err(|e| format!("get_resource_catalog task failed: {e}"))
+    let svc = state.service.clone();
+    tokio::task::spawn_blocking(move || svc.get_resource_catalog())
+        .await
+        .map_err(|e| format!("get_resource_catalog task failed: {e}"))
 }
 
 #[tauri::command]
@@ -435,26 +103,16 @@ pub async fn download_resource(
     resource_id: String,
     force: Option<bool>,
 ) -> Result<media_shack_core::resources::ResourceDownloadOutcome, String> {
-    let sched = state.scheduler.clone();
-    let db = state.scheduler.db.clone();
+    let svc = state.service.clone();
     let force_dl = force.unwrap_or(false);
-    let outcome = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let cb = |p: &media_shack_core::intelligence::ModelDownloadProgress| {
             let _ = app.emit("model-download-progress", p);
         };
-        media_shack_core::resources::download_resource_with_progress(
-            &db,
-            &resource_id,
-            force_dl,
-            Some(&cb),
-        )
+        svc.download_resource_with_progress(&resource_id, force_dl, Some(&cb))
     })
     .await
-    .map_err(|e| format!("download_resource task failed: {e}"))??;
-
-    let _ = sched.refresh_tools(true);
-    sched.emit_snapshot_changed();
-    Ok(outcome)
+    .map_err(|e| format!("download_resource task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -463,43 +121,7 @@ pub fn create_queue_tab(
     name: Option<String>,
     tab_type: Option<TabType>,
 ) -> Result<QueueTab, String> {
-    let queues = state.scheduler.db.list_queues()?;
-    let next_order = queues.iter().map(|q| q.tab_order).max().unwrap_or(-1) + 1;
-    let resolved_type = tab_type.unwrap_or(TabType::Encode);
-    let tab_name = name.unwrap_or_else(|| match resolved_type {
-        TabType::Explore => format!("Workspace {}", queues.len() + 1),
-        TabType::Organize => format!("Organize {}", queues.len() + 1),
-        TabType::Repair => format!("Repair {}", queues.len() + 1),
-        TabType::Encode => format!("Queue {}", queues.len() + 1),
-    });
-    let q = QueueTab {
-        id: Uuid::new_v4().to_string(),
-        name: tab_name,
-        tab_order: next_order,
-        tab_type: resolved_type,
-        profile_id: None,
-        profile_name: None,
-        recipe: EncodeRecipe::archive_balanced_default(),
-        priority: ProcessPriority::Background,
-        recursive_import: true,
-        destination_root: None,
-        output_config: OutputConfig::default(),
-        keep_awake: true,
-        error_policy: ErrorPolicy::Continue,
-        min_savings_enabled: false,
-        min_savings_pct: 15.0,
-        min_savings_mb: 0.0,
-        cleanup_policy: CleanupPolicy::KeepOriginals,
-        full_decode_verify: false,
-        is_running: false,
-        is_paused: false,
-        pause_after_current: false,
-        waiting_reason: None,
-    };
-    state.scheduler.db.upsert_queue(&q)?;
-    state.scheduler.db.set_setting("active_queue_id", &q.id)?;
-    state.scheduler.emit_snapshot_changed();
-    Ok(q)
+    state.service.create_queue_tab(name, tab_type)
 }
 
 #[cfg(feature = "stress-tools")]
@@ -521,65 +143,17 @@ pub fn rename_queue_tab(
     queue_id: String,
     name: String,
 ) -> Result<(), String> {
-    let mut q = state
-        .scheduler
-        .db
-        .get_queue(&queue_id)?
-        .ok_or_else(|| "Queue not found".to_string())?;
-    q.name = name.trim().to_string();
-    state.scheduler.db.upsert_queue(&q)?;
-    state.scheduler.emit_snapshot_changed();
-    Ok(())
+    state.service.rename_queue_tab(&queue_id, &name)
 }
 
 #[tauri::command]
 pub fn delete_queue_tab(state: State<'_, AppState>, queue_id: String) -> Result<(), String> {
-    let queues = state.scheduler.db.list_queues()?;
-    if queues.len() <= 1 {
-        return Err("At least one queue tab must remain open.".to_string());
-    }
-    let jobs = state.scheduler.db.list_jobs_for_queue(&queue_id)?;
-    if jobs.iter().any(|j| {
-        matches!(
-            j.status,
-            JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing
-        )
-    }) {
-        return Err("Stop or cancel active job before closing this queue tab.".to_string());
-    }
-    state.scheduler.db.delete_queue(&queue_id)?;
-    if let Ok(mut meta_map) = state
-        .scheduler
-        .db
-        .get_workspace_json::<HashMap<String, TabWorkspaceMeta>>("ws_tab_meta")
-    {
-        meta_map.remove(&queue_id);
-        let _ = state
-            .scheduler
-            .db
-            .set_workspace_json("ws_tab_meta", &meta_map);
-    }
-    if let Ok(mut dedupe_map) = state
-        .scheduler
-        .db
-        .get_workspace_json::<HashMap<String, Vec<TabDedupeGroup>>>("ws_tab_dedupe_groups")
-    {
-        dedupe_map.remove(&queue_id);
-        let _ = state
-            .scheduler
-            .db
-            .set_workspace_json("ws_tab_dedupe_groups", &dedupe_map);
-    }
-    state.scheduler.emit_snapshot_changed();
-    Ok(())
+    state.service.delete_queue_tab(&queue_id)
 }
 
 #[tauri::command]
 pub fn select_queue_tab(state: State<'_, AppState>, queue_id: String) -> Result<(), String> {
-    state
-        .scheduler
-        .db
-        .set_setting("active_queue_id", &queue_id)?;
+    state.service.select_queue_tab(&queue_id)?;
     state.scheduler.emit_snapshot_changed();
     Ok(())
 }
@@ -590,15 +164,7 @@ pub fn set_queue_tab_type(
     queue_id: String,
     tab_type: TabType,
 ) -> Result<QueueTab, String> {
-    let mut q = state
-        .scheduler
-        .db
-        .get_queue(&queue_id)?
-        .ok_or_else(|| "Queue tab not found".to_string())?;
-    q.tab_type = tab_type;
-    state.scheduler.db.upsert_queue(&q)?;
-    state.scheduler.emit_snapshot_changed();
-    Ok(q)
+    state.service.set_queue_tab_type(&queue_id, tab_type)
 }
 
 #[tauri::command]
@@ -833,150 +399,13 @@ pub fn export_repair_report(
     Ok(())
 }
 
-#[derive(Debug, serde::Deserialize)]
-pub struct QueueSettingsPatch {
-    pub recipe: EncodeRecipe,
-    pub priority: ProcessPriority,
-    pub recursive_import: bool,
-    pub destination_root: Option<String>,
-    #[serde(default)]
-    pub output_config: OutputConfig,
-    pub keep_awake: bool,
-    pub error_policy: ErrorPolicy,
-    pub min_savings_enabled: bool,
-    pub min_savings_pct: f64,
-    #[serde(default)]
-    pub min_savings_mb: f64,
-    pub cleanup_policy: CleanupPolicy,
-    pub full_decode_verify: bool,
-}
-
 #[tauri::command]
 pub fn update_queue_settings(
     state: State<'_, AppState>,
     queue_id: String,
     patch: QueueSettingsPatch,
 ) -> Result<QueueTab, String> {
-    apply_output_regex_to_stem("check", &patch.output_config)?;
-    let mut q = state
-        .scheduler
-        .db
-        .get_queue(&queue_id)?
-        .ok_or_else(|| "Queue not found".to_string())?;
-    let mut recipe = patch.recipe;
-    if recipe.family == PresetFamily::Archive {
-        let (min_crf, max_crf) = recipe.codec.crf_range();
-        recipe.crf = recipe.crf.clamp(min_crf, max_crf);
-    }
-    q.recipe = recipe;
-    q.priority = patch.priority;
-    q.recursive_import = patch.recursive_import;
-    q.destination_root = patch.destination_root;
-    q.output_config = patch.output_config;
-    q.keep_awake = patch.keep_awake;
-    q.error_policy = patch.error_policy;
-    q.min_savings_enabled = patch.min_savings_enabled;
-    q.min_savings_pct = patch.min_savings_pct.clamp(0.0, 95.0);
-    q.min_savings_mb = patch.min_savings_mb.max(0.0).min(100_000.0);
-    q.cleanup_policy = patch.cleanup_policy;
-    q.full_decode_verify = patch.full_decode_verify;
-    state.scheduler.db.upsert_queue(&q)?;
-    state.scheduler.apply_priority_for_queue(&q.id, q.priority);
-    state.scheduler.emit_snapshot_changed();
-    Ok(q)
-}
-
-fn apply_queue_config_to_job(
-    q: &QueueTab,
-    job: &mut JobRecord,
-    reserved: &mut HashSet<String>,
-    ffprobe_opt: Option<&PathBuf>,
-    force_ready_on_ok: bool,
-    preserve_existing_dest_reservation: bool,
-) -> Result<(), String> {
-    if !preserve_existing_dest_reservation {
-        reserved.remove(&job.destination_path.to_ascii_lowercase());
-    }
-    job.recipe = q.recipe.clone();
-    job.output_mode = q.output_config.mode;
-    job.replace_behavior = q.output_config.replace_behavior;
-    job.min_savings_enabled = q.min_savings_enabled;
-    job.min_savings_pct = q.min_savings_pct;
-    job.min_savings_mb = q.min_savings_mb;
-    // Applying settings requires fresh cleanup consent if policy changed
-    job.cleanup_policy = q.cleanup_policy;
-    job.consent_id = None;
-
-    let dest_root = q
-        .destination_root
-        .as_deref()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            derive_destination_root_from_job(
-                Path::new(&job.destination_path),
-                Path::new(&job.source_rel_path),
-            )
-        });
-    let new_dest = resolve_destination_path_with_config(
-        Path::new(&job.source_path),
-        Path::new(&job.source_rel_path),
-        &dest_root,
-        &job.recipe,
-        &q.output_config,
-        reserved,
-    )?;
-    job.destination_path = new_dest.to_string_lossy().to_string();
-    if let Some(dp) = Path::new(&job.destination_path).parent() {
-        if let Ok(vs) = disk_space_for_path(dp) {
-            job.dest_volume_id = Some(vs.volume_id);
-        }
-    }
-
-    // Recompute stream plan using cached probe when available (avoids stalling network shares)
-    let probe_res = if let Some(cached) = job.probe.clone() {
-        Ok(cached)
-    } else if let Some(fp_bin) = ffprobe_opt {
-        probe_file(fp_bin, Path::new(&job.source_path))
-    } else {
-        Err("ffprobe not available".to_string())
-    };
-    match probe_res {
-        Ok(probe) => {
-            let plan = build_track_plan(
-                Path::new(&job.source_path),
-                &probe,
-                &job.recipe,
-                &job.compat_overrides,
-            );
-            if plan.is_ready {
-                let was_queued = job.status == JobStatus::Queued;
-                job.status = if force_ready_on_ok {
-                    JobStatus::Ready
-                } else if was_queued {
-                    JobStatus::Queued
-                } else {
-                    JobStatus::Ready
-                };
-                job.status_reason = None;
-                job.error_stage = None;
-                job.error_message = None;
-            } else {
-                job.status = JobStatus::NeedsAttention;
-                job.error_stage = Some("planning".to_string());
-                job.error_message = plan.issues.first().map(|i| i.summary.clone());
-            }
-            job.probe = Some(probe);
-            job.plan = Some(plan);
-        }
-        Err(e) => {
-            if ffprobe_opt.is_some() {
-                job.status = JobStatus::NeedsAttention;
-                job.error_stage = Some("preflight".to_string());
-                job.error_message = Some(e);
-            }
-        }
-    }
-    Ok(())
+    state.service.update_queue_settings(&queue_id, patch)
 }
 
 #[tauri::command]
@@ -985,52 +414,9 @@ pub async fn apply_queue_settings_to_waiting(
     queue_id: String,
     job_ids: Option<Vec<String>>,
 ) -> Result<usize, String> {
-    let sched = state.scheduler.clone();
+    let svc = state.service.clone();
     tokio::task::spawn_blocking(move || {
-        let q = sched
-            .db
-            .get_queue(&queue_id)?
-            .ok_or_else(|| "Queue not found".to_string())?;
-        apply_output_regex_to_stem("check", &q.output_config)?;
-        let ffprobe_opt = sched.tool_status.lock().ok().and_then(|t| {
-            t.capabilities
-                .as_ref()
-                .map(|c| PathBuf::from(&c.ffprobe_path))
-        });
-        let all_jobs = sched.db.list_all_jobs()?;
-        let mut reserved: HashSet<String> = all_jobs
-            .iter()
-            .map(|j| j.destination_path.to_ascii_lowercase())
-            .collect();
-
-        let id_filter: Option<HashSet<String>> = job_ids.map(|v| v.into_iter().collect());
-        let mut updated = 0usize;
-
-        for mut job in sched.db.list_jobs_for_queue(&queue_id)? {
-            if job.status == JobStatus::Listed || !job.status.is_pending_editable() {
-                continue;
-            }
-            if let Some(ref set) = id_filter {
-                if !set.contains(&job.id) {
-                    continue;
-                }
-            }
-            apply_queue_config_to_job(
-                &q,
-                &mut job,
-                &mut reserved,
-                ffprobe_opt.as_ref(),
-                false,
-                false,
-            )?;
-            sched.previews.mark_sample_stale_if_matching(&job.id);
-            job.updated_at = Utc::now().timestamp();
-            sched.db.upsert_job(&job)?;
-            updated += 1;
-        }
-
-        sched.emit_snapshot_changed();
-        Ok(updated)
+        svc.apply_queue_settings_to_waiting(&queue_id, job_ids.as_deref())
     })
     .await
     .map_err(|e| format!("apply_queue_settings_to_waiting task failed: {e}"))?
@@ -1042,16 +428,12 @@ pub fn save_named_preset(
     name: String,
     recipe: EncodeRecipe,
 ) -> Result<NamedPreset, String> {
-    let p = state.scheduler.db.save_named_preset(name.trim(), &recipe)?;
-    state.scheduler.emit_snapshot_changed();
-    Ok(p)
+    state.service.save_named_preset(&name, &recipe)
 }
 
 #[tauri::command]
 pub fn delete_named_preset(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    state.scheduler.db.delete_named_preset(&id)?;
-    state.scheduler.emit_snapshot_changed();
-    Ok(())
+    state.service.delete_named_preset(&id)
 }
 
 #[tauri::command]
@@ -1061,56 +443,14 @@ pub fn save_profile_from_queue(
     name: String,
     existing_profile_id: Option<String>,
 ) -> Result<Profile, String> {
-    let mut q = state
-        .scheduler
-        .db
-        .get_queue(&queue_id)?
-        .ok_or_else(|| "Queue not found".to_string())?;
-    let now = Utc::now().timestamp();
-    let existing = existing_profile_id.and_then(|pid| {
-        state
-            .scheduler
-            .db
-            .list_profiles()
-            .ok()
-            .and_then(|list| list.into_iter().find(|p| p.id == pid))
-    });
-
-    let profile = Profile {
-        id: existing
-            .as_ref()
-            .map(|p| p.id.clone())
-            .unwrap_or_else(|| Uuid::new_v4().to_string()),
-        name: name.trim().to_string(),
-        recipe: q.recipe.clone(),
-        priority: q.priority,
-        recursive_import: q.recursive_import,
-        destination_root: q.destination_root.clone(),
-        output_config: q.output_config.clone(),
-        keep_awake: q.keep_awake,
-        error_policy: q.error_policy,
-        min_savings_enabled: q.min_savings_enabled,
-        min_savings_pct: q.min_savings_pct,
-        min_savings_mb: q.min_savings_mb,
-        cleanup_policy: q.cleanup_policy,
-        full_decode_verify: q.full_decode_verify,
-        created_at: existing.as_ref().map(|p| p.created_at).unwrap_or(now),
-        updated_at: now,
-    };
-
-    state.scheduler.db.save_profile(&profile)?;
-    q.profile_id = Some(profile.id.clone());
-    q.profile_name = Some(profile.name.clone());
-    state.scheduler.db.upsert_queue(&q)?;
-    state.scheduler.emit_snapshot_changed();
-    Ok(profile)
+    state
+        .service
+        .save_profile_from_queue(&queue_id, &name, existing_profile_id.as_deref())
 }
 
 #[tauri::command]
 pub fn delete_profile(state: State<'_, AppState>, profile_id: String) -> Result<(), String> {
-    state.scheduler.db.delete_profile(&profile_id)?;
-    state.scheduler.emit_snapshot_changed();
-    Ok(())
+    state.service.delete_profile(&profile_id)
 }
 
 #[tauri::command]
@@ -1119,43 +459,9 @@ pub fn select_profile_for_queue(
     queue_id: String,
     profile_id: String,
 ) -> Result<QueueTab, String> {
-    let profile = state
-        .scheduler
-        .db
-        .list_profiles()?
-        .into_iter()
-        .find(|p| p.id == profile_id)
-        .ok_or_else(|| "Profile not found".to_string())?;
-    let mut q = state
-        .scheduler
-        .db
-        .get_queue(&queue_id)?
-        .ok_or_else(|| "Queue not found".to_string())?;
-    q.profile_id = Some(profile.id);
-    q.profile_name = Some(profile.name);
-    q.recipe = profile.recipe;
-    q.priority = profile.priority;
-    q.recursive_import = profile.recursive_import;
-    q.destination_root = profile.destination_root;
-    q.output_config = profile.output_config;
-    q.keep_awake = profile.keep_awake;
-    q.error_policy = profile.error_policy;
-    q.min_savings_enabled = profile.min_savings_enabled;
-    q.min_savings_pct = profile.min_savings_pct;
-    q.min_savings_mb = profile.min_savings_mb;
-    q.cleanup_policy = profile.cleanup_policy;
-    q.full_decode_verify = profile.full_decode_verify;
-    state.scheduler.db.upsert_queue(&q)?;
-    state.scheduler.emit_snapshot_changed();
-    Ok(q)
-}
-
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct ProbeStatsProgress {
-    pub queue_id: String,
-    pub done: usize,
-    pub total: usize,
-    pub current_file: String,
+    state
+        .service
+        .apply_profile_to_queue(&queue_id, Some(&profile_id))
 }
 
 #[tauri::command]
@@ -1168,243 +474,42 @@ pub async fn start_import_scan(
     destination_root_override: Option<String>,
     defer_probe: Option<bool>,
 ) -> Result<ImportScanResult, String> {
-    // Capture queue & settings snapshot immediately at drop/import time!
-    let queue = state
-        .scheduler
-        .db
-        .get_queue(&queue_id)?
-        .ok_or_else(|| "Queue not found".to_string())?;
-    let existing_jobs = state.scheduler.db.list_jobs_for_queue(&queue_id)?;
-    let ffprobe_path = state.scheduler.tool_status.lock().ok().and_then(|t| {
-        t.capabilities
-            .as_ref()
-            .map(|c| PathBuf::from(&c.ffprobe_path))
-    });
-    let rec = recursive.unwrap_or(queue.recursive_import);
-    let fast_defer = defer_probe.unwrap_or(queue.tab_type != TabType::Encode);
-    let scan_cancel = Arc::new(AtomicBool::new(false));
-    let temp_key = Uuid::new_v4().to_string();
-    if let Ok(mut map) = state.active_scans.lock() {
-        map.insert(temp_key.clone(), scan_cancel.clone());
-    }
-
+    let svc = state.service.clone();
     let path_bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
     let app_handle = app.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        scan_import_paths_with_progress(
-            ffprobe_path.as_deref(),
-            &queue,
-            &existing_jobs,
+    tokio::task::spawn_blocking(move || {
+        svc.start_import_scan_sync(
+            &queue_id,
             &path_bufs,
-            rec,
+            recursive,
             destination_root_override.as_deref(),
-            &scan_cancel,
-            fast_defer,
+            defer_probe,
             move |prog| {
                 let _ = app_handle.emit("import_scan_progress", prog);
             },
         )
     })
     .await
-    .map_err(|e| format!("Scan task failed: {e}"))?;
-
-    if let Ok(mut map) = state.active_scans.lock() {
-        map.remove(&temp_key);
-    }
-    Ok(res)
+    .map_err(|e| format!("Scan task failed: {e}"))?
 }
 
 #[tauri::command]
 pub fn cancel_import_scan(state: State<'_, AppState>) -> Result<(), String> {
-    if let Ok(map) = state.active_scans.lock() {
-        for flag in map.values() {
-            flag.store(true, Ordering::Relaxed);
-        }
-    }
+    state.service.cancel_import_scan();
     Ok(())
-}
-
-#[derive(Debug, serde::Deserialize)]
-pub struct CommitImportItem {
-    pub source_path: String,
-    pub source_rel_path: String,
-    pub source_root: Option<String>,
-    pub destination_path: String,
-    pub input_bytes: u64,
-    pub probe: Option<ProbeResult>,
-    pub plan: Option<TrackPlan>,
-    pub unreadable_error: Option<String>,
 }
 
 #[tauri::command]
 pub fn commit_staged_import(
-    app: tauri::AppHandle,
     state: State<'_, AppState>,
     queue_id: String,
     destination_root: String,
-    mut recipe: EncodeRecipe,
+    recipe: EncodeRecipe,
     items: Vec<CommitImportItem>,
 ) -> Result<Vec<JobRecord>, String> {
-    if recipe.family == PresetFamily::Archive {
-        let (min_crf, max_crf) = recipe.codec.crf_range();
-        recipe.crf = recipe.crf.clamp(min_crf, max_crf);
-    }
-    let mut queue = state
-        .scheduler
-        .db
-        .get_queue(&queue_id)?
-        .ok_or_else(|| "Queue not found".to_string())?;
-    if queue.destination_root.is_none() {
-        queue.destination_root = Some(destination_root.clone());
-        state.scheduler.db.upsert_queue(&queue)?;
-    }
-
-    let all_jobs = state.scheduler.db.list_all_jobs()?;
-    let mut reserved: HashSet<String> = all_jobs
-        .iter()
-        .map(|j| j.destination_path.to_ascii_lowercase())
-        .collect();
-    let mut next_pos = state.scheduler.db.next_job_position(&queue_id)?;
-    let batch_id = Uuid::new_v4().to_string();
-    let now = Utc::now().timestamp();
-    let dest_root_path = PathBuf::from(&destination_root);
-    let mut added = Vec::new();
-
-    for it in items {
-        let src_path = PathBuf::from(&it.source_path);
-        let fp = Some(media_shack_core::capture_file_identity_with_hash_cache(
-            &state.scheduler.db,
-            &src_path,
-            None,
-            None,
-        )?);
-        let final_dest = resolve_destination_path_with_config(
-            &src_path,
-            Path::new(&it.source_rel_path),
-            &dest_root_path,
-            &recipe,
-            &queue.output_config,
-            &mut reserved,
-        )?;
-        let dest_vol_id = disk_space_for_path(final_dest.parent().unwrap_or(&dest_root_path))
-            .ok()
-            .map(|v| v.volume_id);
-
-        let recomputed_plan = it
-            .probe
-            .as_ref()
-            .map(|pr| build_track_plan(&src_path, pr, &recipe, &CompatOverrides::default()))
-            .or(it.plan);
-
-        let (status, status_reason, error_stage, error_message) =
-            if let Some(err) = it.unreadable_error {
-                (
-                    JobStatus::NeedsAttention,
-                    None,
-                    Some("probe".to_string()),
-                    Some(err),
-                )
-            } else if let Some(ref pl) = recomputed_plan {
-                if pl.is_ready {
-                    (JobStatus::Listed, None, None, None)
-                } else {
-                    (
-                        JobStatus::NeedsAttention,
-                        None,
-                        Some("planning".to_string()),
-                        pl.issues.first().map(|i| i.summary.clone()),
-                    )
-                }
-            } else {
-                // Deferred probe: stays in Video List (Listed) while stats compute asynchronously
-                (
-                    JobStatus::Listed,
-                    Some("Computing media stats…".to_string()),
-                    None,
-                    None,
-                )
-            };
-
-        let job = JobRecord {
-            id: Uuid::new_v4().to_string(),
-            queue_id: queue_id.clone(),
-            batch_id: batch_id.clone(),
-            position: next_pos,
-            source_path: it.source_path,
-            source_rel_path: it.source_rel_path,
-            source_root: it.source_root,
-            source_fingerprint: fp,
-            destination_path: final_dest.to_string_lossy().to_string(),
-            dest_volume_id: dest_vol_id,
-            output_mode: queue.output_config.mode,
-            replace_behavior: queue.output_config.replace_behavior,
-            staged_path: None,
-            staged_bytes: None,
-            recipe: recipe.clone(),
-            compat_overrides: CompatOverrides::default(),
-            status,
-            status_reason,
-            probe: it.probe,
-            plan: recomputed_plan,
-            input_bytes: it.input_bytes,
-            output_bytes: None,
-            output_fingerprint: None,
-            error_stage,
-            error_message,
-            diagnostics: None,
-            cleanup_policy: queue.cleanup_policy,
-            cleanup_outcome: CleanupOutcome::None,
-            cleanup_error: None,
-            consent_id: None,
-            full_decode_verified: false,
-            min_savings_enabled: queue.min_savings_enabled,
-            min_savings_pct: queue.min_savings_pct,
-            min_savings_mb: queue.min_savings_mb,
-            tool_versions: None,
-            current_attempt_id: None,
-            encode_elapsed_secs: None,
-            created_at: now,
-            updated_at: now,
-            completed_at: None,
-        };
-        next_pos += 1;
-        state.scheduler.db.upsert_job(&job)?;
-        added.push(job);
-    }
-
-    if !added.is_empty() {
-        let mut meta_map: HashMap<String, TabWorkspaceMeta> = state
-            .scheduler
-            .db
-            .get_workspace_json("ws_tab_meta")
-            .unwrap_or_default();
-        let entry = meta_map.entry(queue_id.clone()).or_default();
-        if entry.resource_source.is_none() {
-            let inferred_src = added
-                .first()
-                .and_then(|j| j.source_root.clone())
-                .or_else(|| {
-                    added.first().and_then(|j| {
-                        Path::new(&j.source_path)
-                            .parent()
-                            .map(|p| p.to_string_lossy().to_string())
-                    })
-                });
-            entry.resource_source = inferred_src;
-            let _ = state
-                .scheduler
-                .db
-                .set_workspace_json("ws_tab_meta", &meta_map);
-        }
-    }
-
-    state.scheduler.wake_scheduler();
-    state.scheduler.emit_snapshot_changed();
-
-    // Asynchronously probe any files that were loaded fast without stats yet
-    enqueue_background_probes(app, state.scheduler.clone(), added.clone(), 0);
-
-    Ok(added)
+    state
+        .service
+        .commit_staged_import(&queue_id, &destination_root, recipe, items)
 }
 
 #[tauri::command]
@@ -1413,7 +518,7 @@ pub fn update_pending_job(
     job_id: String,
     patch: PendingJobPatch,
 ) -> Result<JobRecord, String> {
-    crate::queue_ops::update_pending_job_in_scheduler(&state.scheduler, &job_id, patch)
+    state.service.update_pending_job(&job_id, patch)
 }
 
 #[tauri::command]
@@ -1422,28 +527,12 @@ pub fn reorder_jobs(
     queue_id: String,
     ordered_job_ids: Vec<String>,
 ) -> Result<(), String> {
-    state
-        .scheduler
-        .db
-        .reorder_jobs(&queue_id, &ordered_job_ids)?;
-    state.scheduler.emit_snapshot_changed();
-    Ok(())
+    state.service.reorder_jobs(&queue_id, &ordered_job_ids)
 }
 
 #[tauri::command]
 pub fn remove_pending_jobs(state: State<'_, AppState>, job_ids: Vec<String>) -> Result<(), String> {
-    for jid in job_ids {
-        if let Some(job) = state.scheduler.db.get_job(&jid)? {
-            if !matches!(
-                job.status,
-                JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing
-            ) {
-                state.scheduler.db.delete_job(&jid)?;
-            }
-        }
-    }
-    state.scheduler.emit_snapshot_changed();
-    Ok(())
+    state.service.remove_pending_jobs(&job_ids).map(|_| ())
 }
 
 #[tauri::command]
@@ -1453,12 +542,9 @@ pub fn start_queue(
     consent_confirmed: Option<bool>,
     selected_job_ids: Option<Vec<String>>,
 ) -> Result<crate::queue_ops::StartQueueResponse, String> {
-    crate::queue_ops::start_queue_in_scheduler(
-        &state.scheduler,
-        &queue_id,
-        consent_confirmed,
-        selected_job_ids,
-    )
+    state
+        .service
+        .start_queue(&queue_id, consent_confirmed, selected_job_ids)
 }
 
 /// Enqueue only the explicitly checked items from the tab's Video List using the tab's active Queue Setup.
@@ -1472,27 +558,9 @@ pub fn enqueue_jobs(
     consent_confirmed: Option<bool>,
 ) -> Result<StartQueueResponse, String> {
     let _ = start_now; // Queue is always an ongoing process; adding items starts processing automatically.
-    let _guard = state.scheduler.cleanup_lock.lock();
-    let ffprobe_opt = state.scheduler.tool_status.lock().ok().and_then(|t| {
-        t.capabilities
-            .as_ref()
-            .map(|c| PathBuf::from(&c.ffprobe_path))
-    });
-    let (resp, updated_ids) = enqueue_jobs_in_db(
-        &state.scheduler.db,
-        ffprobe_opt.as_ref(),
-        &queue_id,
-        &job_ids,
-        consent_confirmed,
-    )?;
-    for id in &updated_ids {
-        state.scheduler.previews.mark_sample_stale_if_matching(id);
-    }
-    if resp.started {
-        state.scheduler.wake_scheduler();
-        state.scheduler.emit_snapshot_changed();
-    }
-    Ok(resp)
+    state
+        .service
+        .enqueue_jobs(&queue_id, &job_ids, consent_confirmed)
 }
 
 /// Remove items from the Encode Queue back to their tab's Video List (`JobStatus::Listed`),
@@ -1504,14 +572,9 @@ pub fn dequeue_jobs(
     job_ids: Vec<String>,
     delete_outputs: Option<bool>,
 ) -> Result<usize, String> {
-    let _guard = state.scheduler.cleanup_lock.lock();
-    let removed = crate::queue_ops::dequeue_jobs_with_cleanup_in_db(
-        &state.scheduler.db,
-        &job_ids,
-        delete_outputs,
-    )?;
-    state.scheduler.emit_snapshot_changed();
-    Ok(removed)
+    state
+        .service
+        .dequeue_jobs_with_cleanup(&job_ids, delete_outputs)
 }
 
 /// Resume processing for tabs that are paused with waiting/interrupted items in the Encode Queue.
@@ -1520,39 +583,12 @@ pub fn start_all_ready_queues(
     state: State<'_, AppState>,
     consent_confirmed: Option<bool>,
 ) -> Result<StartQueueResponse, String> {
-    crate::queue_ops::start_all_ready_queues_in_scheduler(&state.scheduler, consent_confirmed)
+    state.service.start_all_ready_queues(consent_confirmed)
 }
 
 #[tauri::command]
 pub fn pause_after_current(state: State<'_, AppState>, queue_id: String) -> Result<(), String> {
-    let mut q = state
-        .scheduler
-        .db
-        .get_queue(&queue_id)?
-        .ok_or_else(|| "Queue not found".to_string())?;
-    let has_active_in_queue = state
-        .scheduler
-        .db
-        .list_jobs_for_queue(&queue_id)?
-        .iter()
-        .any(|j| matches!(j.status, JobStatus::Encoding | JobStatus::Verifying));
-
-    if has_active_in_queue {
-        if q.pause_after_current {
-            q.pause_after_current = false;
-            q.waiting_reason = None;
-        } else {
-            q.pause_after_current = true;
-            q.waiting_reason = Some("Pausing after current file".to_string());
-        }
-    } else {
-        q.is_paused = true;
-        q.pause_after_current = false;
-        q.waiting_reason = Some("Paused by you".to_string());
-    }
-    state.scheduler.db.upsert_queue(&q)?;
-    state.scheduler.emit_snapshot_changed();
-    Ok(())
+    state.service.pause_after_current(&queue_id)
 }
 
 #[tauri::command]
@@ -1561,26 +597,25 @@ pub fn cancel_current_file(
     job_id: Option<String>,
 ) -> Result<(), String> {
     if let Some(id) = job_id.as_deref() {
-        crate::queue_ops::stop_job_in_scheduler(&state.scheduler, id)
+        state.service.cancel_job_file(id)
     } else {
-        state.scheduler.cancel_active_job(None);
-        Ok(())
+        state.service.cancel_current_file()
     }
 }
 
 #[tauri::command]
 pub fn stop_job(state: State<'_, AppState>, job_id: String) -> Result<(), String> {
-    crate::queue_ops::stop_job_in_scheduler(&state.scheduler, &job_id)
+    state.service.cancel_job_file(&job_id)
 }
 
 #[tauri::command]
 pub fn stop_all_queue_jobs(state: State<'_, AppState>, queue_id: String) -> Result<usize, String> {
-    crate::queue_ops::stop_all_queue_jobs_in_scheduler(&state.scheduler, &queue_id)
+    state.service.stop_all_queue_jobs(&queue_id)
 }
 
 #[tauri::command]
 pub fn get_parallel_encode_limit(state: State<'_, AppState>) -> usize {
-    state.scheduler.get_parallel_encode_limit()
+    state.service.get_parallel_encode_limit()
 }
 
 #[tauri::command]
@@ -1588,12 +623,12 @@ pub fn set_parallel_encode_limit(
     state: State<'_, AppState>,
     limit: usize,
 ) -> Result<usize, String> {
-    state.scheduler.set_parallel_encode_limit(limit)
+    state.service.set_parallel_encode_limit(limit)
 }
 
 #[tauri::command]
 pub fn get_queue_recovery_settings(state: State<'_, AppState>) -> (bool, bool) {
-    state.scheduler.get_queue_recovery_settings()
+    state.service.get_queue_recovery_settings()
 }
 
 #[tauri::command]
@@ -1603,13 +638,13 @@ pub fn set_queue_recovery_settings(
     auto_resume_queue: bool,
 ) -> Result<(bool, bool), String> {
     state
-        .scheduler
+        .service
         .set_queue_recovery_settings(auto_retry_interrupted, auto_resume_queue)
 }
 
 #[tauri::command]
 pub fn retry_jobs(state: State<'_, AppState>, job_ids: Vec<String>) -> Result<usize, String> {
-    crate::queue_ops::retry_jobs_in_scheduler(&state.scheduler, &job_ids)
+    state.service.retry_jobs(&job_ids)
 }
 
 #[tauri::command]
@@ -1617,7 +652,7 @@ pub fn retry_jobs_tolerant(
     state: State<'_, AppState>,
     job_ids: Vec<String>,
 ) -> Result<usize, String> {
-    crate::queue_ops::retry_jobs_tolerant_in_scheduler(&state.scheduler, &job_ids)
+    state.service.retry_jobs_tolerant(&job_ids)
 }
 
 #[tauri::command]
@@ -1627,22 +662,19 @@ pub fn retry_job_with_preset(
     preset_id: String,
     preset_kind: Option<String>,
 ) -> Result<JobRecord, String> {
-    crate::queue_ops::retry_job_with_preset_in_scheduler(
-        &state.scheduler,
-        &job_id,
-        &preset_id,
-        preset_kind.as_deref(),
-    )
+    state
+        .service
+        .retry_job_with_preset(&job_id, &preset_id, preset_kind.as_deref())
 }
 
 #[tauri::command]
-pub fn reveal_output(path: String) -> Result<(), String> {
-    reveal_in_file_manager(Path::new(&path))
+pub fn reveal_output(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    state.service.reveal_output(&path)
 }
 
 #[tauri::command]
-pub fn open_output_player(path: String) -> Result<(), String> {
-    open_in_default_player(Path::new(&path))
+pub fn open_output_player(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    state.service.open_in_default_player(&path)
 }
 
 #[tauri::command]
@@ -1653,17 +685,14 @@ pub fn set_volume_reserve(
     reserve_bytes: u64,
 ) -> Result<(), String> {
     state
-        .scheduler
-        .db
-        .set_volume_reserve(&volume_id, &mount_hint, reserve_bytes)?;
-    state.scheduler.recheck_volumes_and_resume();
-    Ok(())
+        .service
+        .set_volume_reserve(&volume_id, &mount_hint, reserve_bytes)
 }
 
 #[tauri::command]
 pub async fn recheck_volumes(state: State<'_, AppState>) -> Result<(), String> {
-    let sched = state.scheduler.clone();
-    tokio::task::spawn_blocking(move || sched.recheck_volumes_and_resume())
+    let svc = state.service.clone();
+    tokio::task::spawn_blocking(move || svc.recheck_volumes())
         .await
         .map_err(|e| format!("recheck_volumes task failed: {e}"))?;
     Ok(())
@@ -1674,8 +703,8 @@ pub async fn get_cleanup_candidates(
     state: State<'_, AppState>,
     queue_id: String,
 ) -> Result<Vec<CleanupCandidate>, String> {
-    let db = state.scheduler.db.clone();
-    tokio::task::spawn_blocking(move || build_cleanup_candidates(&db, &queue_id))
+    let svc = state.service.clone();
+    tokio::task::spawn_blocking(move || svc.get_cleanup_candidates(&queue_id))
         .await
         .map_err(|e| format!("get_cleanup_candidates task failed: {e}"))?
 }
@@ -1685,15 +714,10 @@ pub async fn replace_original_with_completed_output(
     state: State<'_, AppState>,
     job_id: String,
 ) -> Result<JobRecord, String> {
-    let sched = state.scheduler.clone();
-    tokio::task::spawn_blocking(move || {
-        let _guard = sched.cleanup_lock.lock();
-        let job = replace_original_with_completed_output_in_db(&sched.db, &job_id)?;
-        sched.emit_snapshot_changed();
-        Ok(job)
-    })
-    .await
-    .map_err(|e| format!("replace_original_with_completed_output task failed: {e}"))?
+    let svc = state.service.clone();
+    tokio::task::spawn_blocking(move || svc.replace_original_with_completed_output(&job_id))
+        .await
+        .map_err(|e| format!("replace_original_with_completed_output task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1806,47 +830,7 @@ pub fn request_sample_preview(
     job_id: String,
     start_secs: Option<f64>,
 ) -> Result<SamplePreviewState, String> {
-    let job = state
-        .scheduler
-        .db
-        .get_job(&job_id)?
-        .ok_or_else(|| "Job not found".to_string())?;
-    let waiting_reason = if state.scheduler.has_active_encode() {
-        Some("Waiting for active encode to finish (shares encoder budget)".to_string())
-    } else {
-        None
-    };
-    let pending_state = SamplePreviewState {
-        job_id: job.id.clone(),
-        start_secs: start_secs.unwrap_or(0.0),
-        duration_secs: 15.0,
-        status: if waiting_reason.is_some() {
-            "queued".to_string()
-        } else {
-            "encoding".to_string()
-        },
-        progress_pct: 0.0,
-        measured_bytes: None,
-        elapsed_secs: None,
-        projected_bytes: None,
-        projected_secs: None,
-        stale: false,
-        original_sample_path: None,
-        encoded_sample_path: None,
-        recipe_snapshot: job.recipe.clone(),
-        error: None,
-        waiting_reason,
-    };
-
-    if let Ok(mut st) = state.scheduler.previews.sample_state.lock() {
-        *st = Some(pending_state.clone());
-    }
-    if let Ok(mut ps) = state.scheduler.pending_sample.lock() {
-        *ps = Some(PendingSampleRequest { job_id, start_secs });
-    }
-    state.scheduler.wake_scheduler();
-    state.scheduler.emit_snapshot_changed();
-    Ok(pending_state)
+    state.service.request_sample_preview(&job_id, start_secs)
 }
 
 #[tauri::command]
@@ -2344,125 +1328,37 @@ pub fn get_sample_comparison_pair(
     })
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct JobComparisonAvailability {
-    pub job_id: String,
-    pub job_status: String,
-    pub is_encoding: bool,
-    pub source_path: String,
-    pub encoded_path: Option<String>,
-    pub original_available: bool,
-    pub encoded_available: bool,
-    pub can_compare: bool,
-    pub duration_secs: f64,
-    pub reason: Option<String>,
-}
-
 #[tauri::command]
 pub fn get_job_comparison_availability(
     state: State<'_, AppState>,
     job_id: String,
 ) -> Result<JobComparisonAvailability, String> {
-    let job = state
-        .scheduler
-        .db
-        .get_job(&job_id)?
-        .ok_or_else(|| format!("Job not found: {job_id}"))?;
-    let is_encoding = job.status == JobStatus::Encoding;
-    let is_mock = job.source_path.starts_with("mock://");
-    let source_exists = !is_mock && Path::new(&job.source_path).is_file();
-    let encoded_path = job
-        .staged_path
-        .as_ref()
-        .filter(|p| !p.is_empty() && Path::new(p).is_file())
-        .cloned()
-        .or_else(|| {
-            if job.status == JobStatus::Completed
-                && !job.destination_path.is_empty()
-                && Path::new(&job.destination_path).is_file()
-            {
-                Some(job.destination_path.clone())
-            } else {
-                None
-            }
-        });
-    let same_file = !is_encoding
-        && source_exists
-        && encoded_path.as_ref().is_some_and(|ep| {
-            let sp = Path::new(&job.source_path);
-            let ep_p = Path::new(ep);
-            if sp == ep_p {
-                true
-            } else {
-                match (sp.canonicalize(), ep_p.canonicalize()) {
-                    (Ok(a), Ok(b)) => a == b,
-                    _ => false,
-                }
-            }
-        });
-    let original_available = source_exists && (is_encoding || !same_file);
-    let encoded_available = is_encoding || encoded_path.is_some();
-    let can_compare = if is_encoding {
-        source_exists
-    } else {
-        original_available && encoded_path.is_some()
-    };
-    let duration_secs = job
-        .probe
-        .as_ref()
-        .and_then(|p| p.format.duration_secs)
-        .unwrap_or(0.0);
-    let reason = if is_mock {
-        Some("Synthetic mock video has no disk media to compare.".to_string())
-    } else if !is_encoding && encoded_path.is_none() {
-        Some("Encoded output is not available yet.".to_string())
-    } else if !original_available {
-        Some("Original video is no longer available on disk (it may have been moved to Trash or replaced).".to_string())
-    } else {
-        None
-    };
-    let job_status = serde_json::to_value(&job.status)
-        .ok()
-        .and_then(|v| v.as_str().map(|s| s.to_string()))
-        .unwrap_or_else(|| "unknown".to_string());
-
-    Ok(JobComparisonAvailability {
-        job_id: job.id,
-        job_status,
-        is_encoding,
-        source_path: job.source_path,
-        encoded_path,
-        original_available,
-        encoded_available,
-        can_compare,
-        duration_secs,
-        reason,
-    })
+    state.service.get_job_comparison_availability(&job_id)
 }
 
 #[tauri::command]
 pub fn check_close_status(state: State<'_, AppState>) -> Result<bool, String> {
-    crate::queue_ops::check_close_status_in_scheduler(&state.scheduler)
+    state.service.check_close_status()
 }
 
 #[tauri::command]
 pub fn get_suspended_job_count(state: State<'_, AppState>) -> usize {
-    crate::queue_ops::suspended_job_count_in_scheduler(&state.scheduler)
+    state.service.suspended_job_count()
 }
 
 #[tauri::command]
 pub fn suspend_job_encode(state: State<'_, AppState>, job_id: String) -> Result<bool, String> {
-    crate::queue_ops::suspend_job_in_scheduler(&state.scheduler, &job_id)
+    state.service.suspend_job_encode(&job_id)
 }
 
 #[tauri::command]
 pub fn resume_job_encode(state: State<'_, AppState>, job_id: String) -> Result<bool, String> {
-    crate::queue_ops::resume_job_in_scheduler(&state.scheduler, &job_id)
+    state.service.resume_job_encode(&job_id)
 }
 
 #[tauri::command]
 pub fn stop_and_quit(state: State<'_, AppState>, app: tauri::AppHandle) -> Result<(), String> {
-    crate::queue_ops::stop_all_queues_for_quit(&state.scheduler)?;
+    state.service.stop_for_quit()?;
     app.exit(0);
     Ok(())
 }
@@ -2477,12 +1373,7 @@ pub fn set_tab_workspace_meta(
     queue_id: String,
     meta: TabWorkspaceMeta,
 ) -> Result<TabWorkspaceMeta, String> {
-    let mut map: HashMap<String, TabWorkspaceMeta> =
-        state.scheduler.db.get_workspace_json("ws_tab_meta")?;
-    map.insert(queue_id, meta.clone());
-    state.scheduler.db.set_workspace_json("ws_tab_meta", &map)?;
-    state.scheduler.emit_snapshot_changed();
-    Ok(meta)
+    state.service.set_tab_workspace_meta(&queue_id, meta)
 }
 
 #[tauri::command]
@@ -2491,38 +1382,7 @@ pub fn set_job_decision(
     job_id: String,
     decision: String,
 ) -> Result<(), String> {
-    let _guard = state.scheduler.cleanup_lock.lock();
-    let job = state
-        .scheduler
-        .db
-        .get_job(&job_id)?
-        .ok_or_else(|| "Resource item not found".to_string())?;
-    let mut dec_map: HashMap<String, String> = state
-        .scheduler
-        .db
-        .get_workspace_json_strict("ws_job_decisions")?;
-    if decision == "unreviewed" {
-        dec_map.remove(&job_id);
-    } else {
-        dec_map.insert(job_id.clone(), decision.clone());
-    }
-    state
-        .scheduler
-        .db
-        .set_workspace_json("ws_job_decisions", &dec_map)?;
-
-    crate::cleanup::sync_protection_entry(
-        &state.scheduler.db,
-        Path::new(&job.source_path),
-        decision == "protected",
-        Some(&job_id),
-    )?;
-    let _ = state
-        .scheduler
-        .db
-        .invalidate_reviewed_plans_for_queue(&job.queue_id);
-    state.scheduler.emit_snapshot_changed();
-    Ok(())
+    state.service.set_job_decision(&job_id, &decision)
 }
 
 #[tauri::command]
@@ -3287,15 +2147,9 @@ pub async fn preview_tab_trash(
     item_ids: Vec<String>,
     removal_reason: RemovalReason,
 ) -> Result<TrashPreviewPlan, String> {
-    let sched = state.scheduler.clone();
+    let svc = state.service.clone();
     tokio::task::spawn_blocking(move || {
-        let _guard = sched.cleanup_lock.lock();
-        crate::cleanup::preview_guarded_trash(
-            &sched.db,
-            queue_id.as_deref(),
-            &item_ids,
-            removal_reason,
-        )
+        svc.preview_tab_trash(queue_id.as_deref(), &item_ids, removal_reason)
     })
     .await
     .map_err(|e| format!("preview_tab_trash task failed: {e}"))?
@@ -3306,15 +2160,10 @@ pub async fn execute_tab_trash_plan(
     state: State<'_, AppState>,
     plan_id: String,
 ) -> Result<TrashBatchResult, String> {
-    let sched = state.scheduler.clone();
-    tokio::task::spawn_blocking(move || {
-        let _guard = sched.cleanup_lock.lock();
-        let res = crate::cleanup::execute_guarded_trash_plan(&sched.db, &plan_id)?;
-        sched.emit_snapshot_changed();
-        Ok(res)
-    })
-    .await
-    .map_err(|e| format!("execute_tab_trash_plan task failed: {e}"))?
+    let svc = state.service.clone();
+    tokio::task::spawn_blocking(move || svc.execute_tab_trash_plan(&plan_id))
+        .await
+        .map_err(|e| format!("execute_tab_trash_plan task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -3515,28 +2364,9 @@ pub fn export_tab_repair_report(
     dest_path: String,
     format: String,
 ) -> Result<(), String> {
-    let rmap: HashMap<String, TabRepairItemState> = state
-        .scheduler
-        .db
-        .get_workspace_json("ws_tab_repair_items")?;
-    let rec = rmap
-        .get(&job_id)
-        .ok_or_else(|| "No repair record found for this item.".to_string())?;
-    let report = rec
-        .report
-        .as_ref()
-        .ok_or_else(|| "Run repair before exporting a recovery report.".to_string())?;
-    crate::recovery::validate_report_destination(
-        Path::new(&report.input_path),
-        Path::new(&dest_path),
-    )?;
-    let content = if format == "json" {
-        serde_json::to_string_pretty(report).map_err(|e| e.to_string())?
-    } else {
-        crate::recovery::format_recovery_human(report)
-    };
-    std::fs::write(&dest_path, content).map_err(|e| format!("Failed writing report: {e}"))?;
-    Ok(())
+    state
+        .service
+        .export_tab_repair_report(&job_id, &dest_path, &format)
 }
 
 // ============================================================================
@@ -3545,9 +2375,7 @@ pub fn export_tab_repair_report(
 
 #[tauri::command]
 pub fn clear_hash_cache(state: State<'_, AppState>) -> Result<usize, String> {
-    let deleted = state.scheduler.db.clear_hash_cache()?;
-    state.scheduler.emit_snapshot_changed();
-    Ok(deleted)
+    state.service.clear_hash_cache()
 }
 
 #[tauri::command]
@@ -3589,7 +2417,7 @@ pub fn tab_get_organize_overview(
     state: State<'_, AppState>,
     queue_id: String,
 ) -> Result<TabOrganizeOverview, String> {
-    crate::organize::tab_get_organize_overview_in_db(&state.scheduler.db, &queue_id)
+    state.service.tab_get_organize_overview(&queue_id)
 }
 
 #[tauri::command]
@@ -3757,53 +2585,11 @@ pub async fn tab_suggest_tags(
     queue_id: String,
     auto_index_visual: Option<bool>,
 ) -> Result<Vec<crate::intelligence::TagSuggestionRecord>, String> {
-    let jobs = state.scheduler.db.list_jobs_for_queue(&queue_id)?;
-    let (ff_opt, fp_opt) = {
-        let ts = state
-            .scheduler
-            .tool_status
-            .lock()
-            .map_err(|e| e.to_string())?;
-        ts.capabilities
-            .as_ref()
-            .map(|c| {
-                (
-                    Some(PathBuf::from(&c.ffmpeg_path)),
-                    Some(PathBuf::from(&c.ffprobe_path)),
-                )
-            })
-            .unwrap_or((None, None))
-    };
-    let db = state.scheduler.db.clone();
+    let svc = state.service.clone();
     let auto_idx = auto_index_visual.unwrap_or(true);
-    tokio::task::spawn_blocking(
-        move || -> Result<Vec<crate::intelligence::TagSuggestionRecord>, String> {
-            let mut fkeys = Vec::new();
-            for j in jobs.into_iter().take(120) {
-                let p = Path::new(&j.source_path);
-                if !p.exists() {
-                    continue;
-                }
-                if let Ok((fk, _)) =
-                    crate::catalog::ensure_path_in_catalog(&db, p, fp_opt.as_deref())
-                {
-                    fkeys.push(fk);
-                }
-            }
-            if fkeys.is_empty() {
-                return Ok(Vec::new());
-            }
-            crate::intelligence::suggest_tags_from_user_history(
-                &db,
-                ff_opt.as_deref(),
-                &fkeys,
-                auto_idx,
-                5,
-            )
-        },
-    )
-    .await
-    .map_err(|e| format!("tab_suggest_tags task failed: {e}"))?
+    tokio::task::spawn_blocking(move || svc.tab_suggest_tags(&queue_id, auto_idx))
+        .await
+        .map_err(|e| format!("tab_suggest_tags task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -3812,43 +2598,7 @@ pub fn tab_tag_resources(
     job_ids: Vec<String>,
     tag_names: Vec<String>,
 ) -> Result<usize, String> {
-    let fp_opt = state.scheduler.tool_status.lock().ok().and_then(|t| {
-        t.capabilities
-            .as_ref()
-            .map(|c| PathBuf::from(&c.ffprobe_path))
-    });
-    let mut asset_ids = Vec::new();
-    for jid in job_ids {
-        if let Some(job) = state.scheduler.db.get_job(&jid)? {
-            let p = Path::new(&job.source_path);
-            if p.exists() {
-                if let Ok((_, aid)) = crate::catalog::ensure_path_in_catalog(
-                    &state.scheduler.db,
-                    p,
-                    fp_opt.as_deref(),
-                ) {
-                    asset_ids.push(aid);
-                }
-            }
-        }
-    }
-    let clean_tags: Vec<String> = tag_names
-        .into_iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if asset_ids.is_empty() || clean_tags.is_empty() {
-        return Ok(0);
-    }
-    let n = crate::organize::assign_tags_bulk(
-        &state.scheduler.db,
-        &asset_ids,
-        &clean_tags,
-        "manual",
-        1.0,
-    )?;
-    state.scheduler.emit_snapshot_changed();
-    Ok(n)
+    state.service.tab_tag_resources(&job_ids, &tag_names)
 }
 
 #[tauri::command]
@@ -3857,9 +2607,7 @@ pub fn tab_untag_resource(
     job_id: String,
     tag_name: String,
 ) -> Result<(), String> {
-    crate::organize::tab_untag_resource_in_db(&state.scheduler.db, &job_id, &tag_name)?;
-    state.scheduler.emit_snapshot_changed();
-    Ok(())
+    state.service.tab_untag_resource(&job_id, &tag_name)
 }
 
 #[tauri::command]
@@ -3867,47 +2615,12 @@ pub async fn tab_run_face_grouping(
     state: State<'_, AppState>,
     queue_id: String,
 ) -> Result<usize, String> {
-    let jobs = state.scheduler.db.list_jobs_for_queue(&queue_id)?;
-    let (ff, fp_opt) = {
-        let ts = state
-            .scheduler
-            .tool_status
-            .lock()
-            .map_err(|e| e.to_string())?;
-        let caps = ts
-            .capabilities
-            .as_ref()
-            .ok_or_else(|| "FFmpeg not configured.".to_string())?;
-        (
-            PathBuf::from(&caps.ffmpeg_path),
-            Some(PathBuf::from(&caps.ffprobe_path)),
-        )
-    };
-    let db = state.scheduler.db.clone();
+    let svc = state.service.clone();
     // Enable local face grouping explicitly when user launches it inside Organize -> People
-    let _ = crate::intelligence::set_face_grouping_enabled(&db, true);
-
-    let obs_count = tokio::task::spawn_blocking(move || -> Result<usize, String> {
-        let mut fkeys = Vec::new();
-        for j in jobs {
-            let p = Path::new(&j.source_path);
-            if p.exists() {
-                if let Ok((fk, _)) =
-                    crate::catalog::ensure_path_in_catalog(&db, p, fp_opt.as_deref())
-                {
-                    fkeys.push(fk);
-                }
-            }
-        }
-        if fkeys.is_empty() {
-            return Ok(0);
-        }
-        crate::intelligence::run_face_grouping_for_files(&db, &ff, &fkeys)
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-    state.scheduler.emit_snapshot_changed();
-    Ok(obs_count)
+    let _ = svc.faces_set_enabled(true);
+    tokio::task::spawn_blocking(move || svc.tab_run_face_grouping(&queue_id))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -3917,31 +2630,9 @@ pub fn tab_label_face_and_tag(
     group_id: String,
     label: String,
 ) -> Result<usize, String> {
-    let clean = label.trim().to_string();
-    if clean.is_empty() {
-        return Err("Person name cannot be empty.".to_string());
-    }
-    crate::intelligence::label_face_group(&state.scheduler.db, &group_id, &clean)?;
-    let obs = crate::intelligence::list_face_observations(&state.scheduler.db, &group_id)?;
-    let obs_paths: HashSet<String> = obs.iter().map(|o| o.path.clone()).collect();
-    let jobs = state.scheduler.db.list_jobs_for_queue(&queue_id)?;
-    let matched_job_ids: Vec<String> = jobs
-        .into_iter()
-        .filter(|j| {
-            obs_paths.contains(&j.source_path)
-                || obs_paths.contains(&crate::catalog::normalize_display_path(Path::new(
-                    &j.source_path,
-                )))
-        })
-        .map(|j| j.id)
-        .collect();
-    let tag = if clean.contains(':') {
-        clean
-    } else {
-        format!("person:{clean}")
-    };
-    let tagged = tab_tag_resources(state, matched_job_ids, vec![tag])?;
-    Ok(tagged)
+    state
+        .service
+        .tab_label_face_and_tag(&queue_id, &group_id, &label)
 }
 
 #[tauri::command]
@@ -3956,49 +2647,31 @@ pub async fn tab_move_by_tag(
     collision_policy: Option<String>,
     plan_id: Option<String>,
 ) -> Result<MoveByTagResult, String> {
-    if dry_run {
-        let overview = tab_get_organize_overview(state.clone(), queue_id.clone())?;
-        let db = state.scheduler.db.clone();
-        return tokio::task::spawn_blocking(move || {
-            crate::organize::preview_tab_move_by_tag(
-                &db,
-                &queue_id,
-                &tag_name,
-                &dest_dir,
-                copy_only,
-                preserve_subfolders.unwrap_or(false),
-                collision_policy.as_deref().unwrap_or("keep_existing"),
-                &overview.job_tags,
-            )
-        })
-        .await
-        .map_err(|e| format!("tab_move_by_tag preview task failed: {e}"))?;
-    }
-
-    let sched = state.scheduler.clone();
+    let svc = state.service.clone();
     tokio::task::spawn_blocking(move || {
-        let _guard = sched.cleanup_lock.lock();
-        let pid = plan_id.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
-            "A reviewed preview plan is required before moving or copying files.".to_string()
-        })?;
-        let res = crate::organize::execute_tab_move_by_tag_plan(&sched.db, &pid)?;
-        if res.moved_count > 0 || res.retained_count > 0 {
-            sched.emit_snapshot_changed();
-        }
-        Ok(res)
+        svc.tab_move_by_tag(
+            &queue_id,
+            &tag_name,
+            &dest_dir,
+            copy_only,
+            dry_run,
+            preserve_subfolders.unwrap_or(false),
+            collision_policy.as_deref().unwrap_or("keep_existing"),
+            plan_id.as_deref(),
+        )
     })
     .await
-    .map_err(|e| format!("tab_move_by_tag execute task failed: {e}"))?
+    .map_err(|e| format!("tab_move_by_tag task failed: {e}"))?
 }
 
 #[tauri::command]
-pub async fn check_for_updates() -> Result<crate::updater::UpdateCheckResult, String> {
+pub async fn check_for_updates(
+    state: State<'_, AppState>,
+) -> Result<crate::updater::UpdateCheckResult, String> {
+    let svc = state.service.clone();
     let current = env!("CARGO_PKG_VERSION");
     tokio::task::spawn_blocking(move || {
-        crate::updater::check_latest_release_for_product(
-            current,
-            crate::updater::UpdateTargetProduct::Tauri,
-        )
+        svc.check_for_updates(current, crate::updater::UpdateTargetProduct::Tauri)
     })
     .await
     .map_err(|e| format!("Update check task failed: {e}"))?
@@ -4016,87 +2689,22 @@ pub async fn download_and_install_update(
 ) -> Result<crate::updater::UpdateDownloadResult, String> {
     let launch = auto_launch.unwrap_or(true);
     let self_install = auto_install.unwrap_or(launch);
-
-    if self_install {
-        let has_active = state.scheduler.has_active_encode();
-        let any_running = state
-            .scheduler
-            .db
-            .list_queues()?
-            .iter()
-            .filter(|q| q.is_running && !q.is_paused)
-            .any(|q| {
-                state
-                    .scheduler
-                    .db
-                    .list_jobs_for_queue(&q.id)
-                    .map(|jobs| {
-                        jobs.iter().any(|j| {
-                            matches!(
-                                j.status,
-                                crate::models::JobStatus::Queued
-                                    | crate::models::JobStatus::Probing
-                                    | crate::models::JobStatus::Ready
-                                    | crate::models::JobStatus::Encoding
-                                    | crate::models::JobStatus::Verifying
-                                    | crate::models::JobStatus::Publishing
-                            )
-                        })
-                    })
-                    .unwrap_or(false)
-            });
-        if (has_active || any_running) && force_quit_active != Some(true) {
-            return Err(
-                "An encode or active queue is currently running. Pause or finish it before installing the update."
-                    .to_string(),
-            );
-        }
-        if force_quit_active == Some(true) {
-            state.scheduler.cancel_active_job(None);
-            for mut q in state.scheduler.db.list_queues()? {
-                if q.is_running {
-                    q.is_running = false;
-                    q.is_paused = true;
-                    q.waiting_reason = Some("Paused for update".to_string());
-                    let _ = state.scheduler.db.upsert_queue(&q);
-                }
-            }
-        }
-    }
-
-    let app_data_dir = state.scheduler.db.app_data_dir.clone();
+    let svc = state.service.clone();
     let app_emit = app.clone();
     let res = tokio::task::spawn_blocking(move || {
-        if self_install {
-            crate::updater::prepare_and_launch_self_update(
-                &app_data_dir,
-                &asset_url,
-                &asset_name,
-                |prog| {
-                    let _ = app_emit.emit("update_download_progress", prog);
-                },
-            )
-        } else {
-            crate::updater::download_release_asset(
-                &app_data_dir,
-                &asset_url,
-                &asset_name,
-                launch,
-                |prog| {
-                    let _ = app_emit.emit("update_download_progress", prog);
-                },
-            )
-        }
+        svc.download_and_install_update_with_callback(
+            &asset_url,
+            &asset_name,
+            launch,
+            self_install,
+            force_quit_active.unwrap_or(false),
+            move |prog| {
+                let _ = app_emit.emit("update_download_progress", prog);
+            },
+        )
     })
     .await
     .map_err(|e| format!("Update download task failed: {e}"))??;
-
-    if !res.downloaded_path.trim().is_empty() {
-        let _ = state
-            .scheduler
-            .db
-            .set_setting("pending_update_installer_path", &res.downloaded_path);
-    }
 
     if res.requires_restart {
         let app_exit = app.clone();
@@ -4110,8 +2718,8 @@ pub async fn download_and_install_update(
 }
 
 #[tauri::command]
-pub fn open_external_url(url: String) -> Result<(), String> {
-    crate::updater::open_github_url(&url)
+pub fn open_external_url(state: State<'_, AppState>, url: String) -> Result<(), String> {
+    state.service.open_external_url(&url)
 }
 
 #[tauri::command]
@@ -4121,10 +2729,9 @@ pub async fn check_queue_preflight(
     output_config_override: Option<OutputConfig>,
     destination_root_override: Option<String>,
 ) -> Result<QueuePreflightReport, String> {
-    let db = state.scheduler.db.clone();
+    let svc = state.service.clone();
     tokio::task::spawn_blocking(move || {
-        crate::queue_ops::check_queue_preflight_in_db(
-            &db,
+        svc.check_queue_preflight(
             &queue_id,
             output_config_override,
             destination_root_override,
@@ -4139,61 +2746,23 @@ pub async fn get_staged_output_info(
     state: State<'_, AppState>,
     job_id: String,
 ) -> Result<StagedOutputInfo, String> {
-    let db = state.scheduler.db.clone();
-    tokio::task::spawn_blocking(move || crate::queue_ops::build_staged_output_info(&db, &job_id))
+    let svc = state.service.clone();
+    tokio::task::spawn_blocking(move || svc.get_staged_output_info(&job_id))
         .await
         .map_err(|e| format!("get_staged_output_info task failed: {e}"))?
 }
 
 #[tauri::command]
 pub async fn reveal_staged_file(state: State<'_, AppState>, job_id: String) -> Result<(), String> {
-    let db = state.scheduler.db.clone();
-    tokio::task::spawn_blocking(move || {
-        let info = crate::queue_ops::build_staged_output_info(&db, &job_id)?;
-        let Some(sp) = info.staged_path else {
-            return Err("No staged output file recorded for this job.".to_string());
-        };
-        let p = Path::new(&sp);
-        if p.exists() {
-            reveal_in_file_manager(p)
-        } else if let Some(parent) = p.parent().filter(|d| d.exists()) {
-            reveal_folder(parent.to_string_lossy().to_string())
-        } else {
-            Err(format!("Staged file no longer exists at {sp}"))
-        }
-    })
-    .await
-    .map_err(|e| format!("reveal_staged_file task failed: {e}"))?
+    let svc = state.service.clone();
+    tokio::task::spawn_blocking(move || svc.reveal_staged_file(&job_id))
+        .await
+        .map_err(|e| format!("reveal_staged_file task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn reveal_folder(path: String) -> Result<(), String> {
-    let p = Path::new(&path);
-    let target = if p.is_dir() {
-        p.to_path_buf()
-    } else if let Some(parent) = p.parent().filter(|d| d.exists()) {
-        parent.to_path_buf()
-    } else {
-        return Err(format!("Folder does not exist: {path}"));
-    };
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open")
-            .arg(&target)
-            .spawn()
-            .map_err(|e| format!("Failed opening Finder: {e}"))?;
-        return Ok(());
-    }
-    #[cfg(target_os = "windows")]
-    {
-        std::process::Command::new("explorer")
-            .arg(&target)
-            .spawn()
-            .map_err(|e| format!("Failed opening Explorer: {e}"))?;
-        return Ok(());
-    }
-    #[allow(unreachable_code)]
-    Err("Unsupported platform".to_string())
+pub fn reveal_folder(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    state.service.reveal_folder(&path)
 }
 
 #[tauri::command]
@@ -4204,18 +2773,14 @@ pub async fn resolve_staged_publish(
     target_path: Option<String>,
     keep_original_backup: Option<bool>,
 ) -> Result<JobRecord, String> {
-    let sched = state.scheduler.clone();
+    let svc = state.service.clone();
     tokio::task::spawn_blocking(move || {
-        let _guard = sched.cleanup_lock.lock();
-        let job = crate::queue_ops::execute_single_job_resolution(
-            &sched,
+        svc.resolve_staged_publish(
             &job_id,
             &action,
             target_path.as_deref(),
             keep_original_backup.unwrap_or(false),
-        )?;
-        sched.emit_snapshot_changed();
-        Ok(job)
+        )
     })
     .await
     .map_err(|e| format!("resolve_staged_publish task failed: {e}"))?
@@ -4507,12 +3072,35 @@ pub async fn delete_job_outputs(
     job_ids: Vec<String>,
     move_to_trash: bool,
 ) -> Result<Vec<(String, Result<String, String>)>, String> {
-    let sched = state.scheduler.clone();
-    tokio::task::spawn_blocking(move || {
-        crate::queue_ops::delete_job_outputs_in_scheduler(&sched, &job_ids, move_to_trash)
-    })
-    .await
-    .map_err(|e| format!("delete_job_outputs task failed: {e}"))?
+    let svc = state.service.clone();
+    tokio::task::spawn_blocking(move || svc.delete_job_outputs(&job_ids, move_to_trash))
+        .await
+        .map_err(|e| format!("delete_job_outputs task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn rename_job_source(
+    state: State<'_, AppState>,
+    job_id: String,
+    new_filename: String,
+) -> Result<JobRecord, String> {
+    let svc = state.service.clone();
+    tokio::task::spawn_blocking(move || svc.rename_job_source(&job_id, &new_filename))
+        .await
+        .map_err(|e| format!("rename_job_source task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn delete_job_sources(
+    state: State<'_, AppState>,
+    job_ids: Vec<String>,
+    permanent: bool,
+) -> Result<Vec<(String, Result<String, String>)>, String> {
+    let svc = state.service.clone();
+    let move_to_trash = !permanent;
+    tokio::task::spawn_blocking(move || svc.delete_job_sources(&job_ids, move_to_trash))
+        .await
+        .map_err(|e| format!("delete_job_sources task failed: {e}"))?
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -4769,22 +3357,16 @@ pub async fn get_tab_jobs_page(
     offset: Option<usize>,
     limit: Option<usize>,
 ) -> Result<TabJobsPage, String> {
-    let db = state.scheduler.db.clone();
-    let sort_col = sort_by.unwrap_or_else(|| "position".to_string());
-    let desc = sort_desc.unwrap_or(false);
-    let off = offset.unwrap_or(0);
-    let lim = limit.unwrap_or(100).clamp(1, 1000);
+    let svc = state.service.clone();
     tokio::task::spawn_blocking(move || {
-        let (items, total_count, total_bytes) =
-            db.list_jobs_for_queue_page(&queue_id, &sort_col, desc, search.as_deref(), off, lim)?;
-        Ok(TabJobsPage {
-            queue_id,
-            total_count,
-            total_bytes,
-            offset: off,
-            limit: lim,
-            items,
-        })
+        svc.get_tab_jobs_page(
+            &queue_id,
+            sort_by.as_deref(),
+            sort_desc.unwrap_or(false),
+            search.as_deref(),
+            offset.unwrap_or(0),
+            limit.unwrap_or(100),
+        )
     })
     .await
     .map_err(|e| format!("get_tab_jobs_page task failed: {e}"))?
@@ -4800,28 +3382,16 @@ pub async fn get_tab_job_rows_page(
     offset: Option<usize>,
     limit: Option<usize>,
 ) -> Result<TabJobRowsPage, String> {
-    let db = state.scheduler.db.clone();
-    let sort_col = sort_by.unwrap_or_else(|| "position".to_string());
-    let desc = sort_desc.unwrap_or(false);
-    let off = offset.unwrap_or(0);
-    let lim = limit.unwrap_or(1000).clamp(1, 5000);
+    let svc = state.service.clone();
     tokio::task::spawn_blocking(move || {
-        let (items, total_count, total_bytes) = db.list_job_rows_for_queue_page(
+        svc.get_tab_job_rows_page(
             &queue_id,
-            &sort_col,
-            desc,
+            sort_by.as_deref(),
+            sort_desc.unwrap_or(false),
             search.as_deref(),
-            off,
-            lim,
-        )?;
-        Ok(TabJobRowsPage {
-            queue_id,
-            total_count,
-            total_bytes,
-            offset: off,
-            limit: lim,
-            items,
-        })
+            offset.unwrap_or(0),
+            limit.unwrap_or(1000),
+        )
     })
     .await
     .map_err(|e| format!("get_tab_job_rows_page task failed: {e}"))?
@@ -4832,8 +3402,8 @@ pub async fn get_job_detail(
     state: State<'_, AppState>,
     job_id: String,
 ) -> Result<Option<JobRecord>, String> {
-    let db = state.scheduler.db.clone();
-    tokio::task::spawn_blocking(move || db.get_job(&job_id))
+    let svc = state.service.clone();
+    tokio::task::spawn_blocking(move || svc.get_job(&job_id))
         .await
         .map_err(|e| format!("get_job_detail task failed: {e}"))?
 }
@@ -4851,6 +3421,8 @@ struct RescanProgressPayload {
     dirs_checked: usize,
     percent: u8,
     current_dir: String,
+    stage: String,
+    detail: String,
     active: bool,
 }
 
@@ -4931,6 +3503,8 @@ pub async fn rescan_tab_folders(
                 dirs_checked: 0,
                 percent: 5,
                 current_dir: dedup_roots[0].to_string_lossy().to_string(),
+                stage: "Scanning folders".to_string(),
+                detail: format!("Walking folders under {}", dedup_roots[0].to_string_lossy()),
                 active: true,
             },
         );
@@ -4945,8 +3519,17 @@ pub async fn rescan_tab_folders(
                 dirs_checked += 1;
                 if last_emit.elapsed().as_millis() >= 100 {
                     last_emit = std::time::Instant::now();
-                    let pct = ((dirs_checked * 80) / (dirs_checked + stack.len() + total_roots.saturating_sub(root_idx + 1)).max(1) + 5).clamp(5, 85) as u8;
-                    let _ = app_for_emit.emit("rescan_progress", RescanProgressPayload { queue_id: qid_clone.clone(), root_path: root_for_emit.clone(), dirs_checked, percent: pct, current_dir: dir_str.clone(), active: true });
+                    let pct = ((dirs_checked * 40) / (dirs_checked + stack.len() + total_roots.saturating_sub(root_idx + 1)).max(1) + 5).clamp(5, 45) as u8;
+                    let _ = app_for_emit.emit("rescan_progress", RescanProgressPayload {
+                        queue_id: qid_clone.clone(),
+                        root_path: root_for_emit.clone(),
+                        dirs_checked,
+                        percent: pct,
+                        current_dir: dir_str.clone(),
+                        stage: "Scanning folders".to_string(),
+                        detail: format!("{dirs_checked} folders · {} videos found — {dir_str}", discovered_paths.len()),
+                        active: true,
+                    });
                 }
                 let entries = match std::fs::read_dir(&dir) { Ok(rd) => rd, Err(_) => continue };
                 for entry in entries.flatten() {
@@ -4964,8 +3547,54 @@ pub async fn rescan_tab_folders(
         }
         discovered_paths.sort();
         discovered_paths.dedup();
-        let identity_report = media_shack_core::reconcile_queue_rescan_identities(
-            &db, &qid_clone, &dedup_roots, &discovered_paths, None, None,
+        let reconcile_last_emit = std::sync::Mutex::new((std::time::Instant::now(), String::new()));
+        let reconcile_status = |st: &media_shack_core::RescanIdentityProgress| {
+            let should_emit = reconcile_last_emit
+                .lock()
+                .map(|mut state| {
+                    let stage_changed = state.1 != st.stage;
+                    if stage_changed
+                        || state.0.elapsed().as_millis() >= 100
+                        || st.files_done >= st.files_total
+                    {
+                        state.0 = std::time::Instant::now();
+                        state.1 = st.stage.to_string();
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if should_emit {
+                let frac_pct = if st.bytes_total > 0 {
+                    (st.bytes_done.saturating_mul(47)) / st.bytes_total
+                } else {
+                    (st.files_done as u64).saturating_mul(47) / (st.files_total.max(1) as u64)
+                };
+                let pct = (45 + frac_pct).clamp(45, 92) as u8;
+                let _ = app_for_emit.emit(
+                    "rescan_progress",
+                    RescanProgressPayload {
+                        queue_id: qid_clone.clone(),
+                        root_path: root_for_emit.clone(),
+                        dirs_checked,
+                        percent: pct,
+                        current_dir: st.detail.clone(),
+                        stage: st.stage.to_string(),
+                        detail: st.detail.clone(),
+                        active: true,
+                    },
+                );
+            }
+        };
+        let identity_report = media_shack_core::reconcile_queue_rescan_identities_with_status(
+            &db,
+            &qid_clone,
+            &dedup_roots,
+            &discovered_paths,
+            None,
+            None,
+            Some(&reconcile_status),
         )?;
         let mut listed_by_path: HashMap<String, String> = HashMap::new();
         for j in &existing_jobs {
@@ -5016,15 +3645,46 @@ pub async fn rescan_tab_folders(
                 created_at: now, updated_at: now, completed_at: None,
             });
         }
-        if !to_upsert.is_empty() { db.upsert_jobs_batch(&to_upsert)?; }
+        if !to_upsert.is_empty() {
+            let _ = app_for_emit.emit(
+                "rescan_progress",
+                RescanProgressPayload {
+                    queue_id: qid_clone.clone(),
+                    root_path: root_for_emit.clone(),
+                    dirs_checked,
+                    percent: 94,
+                    current_dir: format!("Saving {} new or changed video(s)…", to_upsert.len()),
+                    stage: "Updating library".to_string(),
+                    detail: format!("Saving {} new or changed video(s) to queue…", to_upsert.len()),
+                    active: true,
+                },
+            );
+            db.upsert_jobs_batch(&to_upsert)?;
+        }
         let mut reprobed_stale = 0usize;
         if !identity_report.stale_probe_job_ids.is_empty() {
             if let Some(fp) = ffprobe_path.as_deref() {
                 let mut refreshed = Vec::new();
-                for jid in &identity_report.stale_probe_job_ids {
+                let stale_total = identity_report.stale_probe_job_ids.len();
+                for (stale_idx, jid) in identity_report.stale_probe_job_ids.iter().enumerate() {
                     if let Ok(Some(mut j)) = db.get_job(jid) {
                         let p = Path::new(&j.source_path);
                         if !j.source_path.starts_with("mock://") && p.is_file() {
+                            let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or(&j.source_path);
+                            let pct = (95 + ((stale_idx * 4) / stale_total.max(1))).clamp(95, 99) as u8;
+                            let _ = app_for_emit.emit(
+                                "rescan_progress",
+                                RescanProgressPayload {
+                                    queue_id: qid_clone.clone(),
+                                    root_path: root_for_emit.clone(),
+                                    dirs_checked,
+                                    percent: pct,
+                                    current_dir: format!("Probing {fname} ({}/{stale_total})", stale_idx + 1),
+                                    stage: "Probing video metadata".to_string(),
+                                    detail: format!("Running ffprobe ({}/{stale_total}) · {fname}", stale_idx + 1),
+                                    active: true,
+                                },
+                            );
                             if let Ok(pr) = crate::planner::probe_file(fp, p) {
                                 let pl = crate::planner::build_track_plan(p, &pr, &j.recipe, &j.compat_overrides);
                                 if j.status != JobStatus::Completed {
@@ -5047,7 +3707,7 @@ pub async fn rescan_tab_folders(
             }
         }
         db.replace_tab_dir_mtimes(&qid_clone, &next_dir_mtimes)?;
-        let _ = app_for_emit.emit("rescan_progress", RescanProgressPayload { queue_id: qid_clone.clone(), root_path: root_for_emit.clone(), dirs_checked, percent: 100, current_dir: String::new(), active: false });
+        let _ = app_for_emit.emit("rescan_progress", RescanProgressPayload { queue_id: qid_clone.clone(), root_path: root_for_emit.clone(), dirs_checked, percent: 100, current_dir: String::new(), stage: String::new(), detail: String::new(), active: false });
         let added_count = to_upsert.len();
         let updated_count = identity_report.updated_count + reprobed_stale;
         let unchanged_count = discovered_paths.len().saturating_sub(added_count).saturating_add(identity_report.preserved_missing_job_ids.len());
@@ -5059,7 +3719,11 @@ pub async fn rescan_tab_folders(
 
     if report.added_count > 0 || report.updated_count > 0 {
         if let Ok(queue_jobs) = state.scheduler.db.list_jobs_for_queue(&queue_id) {
-            enqueue_background_probes(app.clone(), state.scheduler.clone(), queue_jobs, 0);
+            media_shack_core::app_service::enqueue_background_probes(
+                state.scheduler.clone(),
+                queue_jobs,
+                0,
+            );
         }
     }
     if report.added_count > 0 || report.updated_count > 0 || report.removed_count > 0 {
@@ -5070,105 +3734,21 @@ pub async fn rescan_tab_folders(
 
 #[tauri::command]
 pub async fn remove_tab_source(
-    app: tauri::AppHandle,
+    _app: tauri::AppHandle,
     state: State<'_, AppState>,
     queue_id: String,
     source_path: String,
     kind: String,
 ) -> Result<usize, String> {
-    let db = state.scheduler.db.clone();
-    let qid = queue_id.clone();
-    let target = source_path.trim().to_string();
-    let is_folder = kind == "folder";
-    if target.is_empty() {
-        return Ok(0);
-    }
-    let removed = tokio::task::spawn_blocking(move || -> Result<usize, String> {
-        let existing_jobs = db.list_jobs_for_queue(&qid)?;
-        let mut to_remove_ids: Vec<String> = Vec::new();
-        let mut remaining_roots: Vec<String> = Vec::new();
-        for j in &existing_jobs {
-            let matches_target = if is_folder {
-                j.source_root.as_deref().map(str::trim) == Some(target.as_str())
-            } else {
-                j.source_path == target
-            };
-            let is_busy = matches!(
-                j.status,
-                JobStatus::Probing
-                    | JobStatus::Encoding
-                    | JobStatus::Verifying
-                    | JobStatus::Publishing
-            );
-            if matches_target && !is_busy {
-                to_remove_ids.push(j.id.clone());
-            } else if let Some(ref sr) = j.source_root {
-                let s = sr.trim();
-                if !s.is_empty() && !remaining_roots.iter().any(|r| r == s) {
-                    remaining_roots.push(s.to_string());
-                }
-            }
-        }
-        if to_remove_ids.is_empty() {
-            return Ok(0);
-        }
-        db.delete_jobs_batch(&to_remove_ids)?;
-        if is_folder {
-            if let Ok(prev_mtimes) = db.get_tab_dir_mtimes(&qid) {
-                let target_p = Path::new(&target);
-                let kept: HashMap<String, i64> = prev_mtimes
-                    .into_iter()
-                    .filter(|(dir_str, _)| !Path::new(dir_str).starts_with(target_p))
-                    .collect();
-                let _ = db.replace_tab_dir_mtimes(&qid, &kept);
-            }
-        }
-        if let Ok(mut meta_map) =
-            db.get_workspace_json::<HashMap<String, TabWorkspaceMeta>>("ws_tab_meta")
-        {
-            if let Some(m) = meta_map.get_mut(&qid) {
-                if m.resource_source.as_deref().map(str::trim) == Some(target.as_str()) {
-                    m.resource_source = remaining_roots.into_iter().next();
-                    let _ = db.set_workspace_json("ws_tab_meta", &meta_map);
-                }
-            }
-        }
-        Ok(to_remove_ids.len())
-    })
-    .await
-    .map_err(|e| format!("remove_tab_source task failed: {e}"))??;
-
-    if removed > 0 {
-        let _ = app.emit("snapshot_changed", ());
-    }
-    Ok(removed)
-}
-
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct DevSandboxState {
-    pub is_dev_build: bool,
-    pub sandbox_enabled: bool,
+    let svc = state.service.clone();
+    tokio::task::spawn_blocking(move || svc.remove_tab_source(&queue_id, &source_path, &kind))
+        .await
+        .map_err(|e| format!("remove_tab_source task failed: {e}"))?
 }
 
 #[tauri::command]
 pub fn get_dev_sandbox_state(state: State<'_, AppState>) -> Result<DevSandboxState, String> {
-    let is_dev_build = cfg!(debug_assertions);
-    if !is_dev_build {
-        return Ok(DevSandboxState {
-            is_dev_build: false,
-            sandbox_enabled: false,
-        });
-    }
-    let allow_external = state
-        .scheduler
-        .db
-        .get_setting::<String>("dev_allow_external_files")?
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
-    Ok(DevSandboxState {
-        is_dev_build: true,
-        sandbox_enabled: !allow_external,
-    })
+    state.service.get_dev_sandbox_state()
 }
 
 #[tauri::command]
@@ -5176,22 +3756,7 @@ pub fn set_dev_sandbox_enabled(
     state: State<'_, AppState>,
     enabled: bool,
 ) -> Result<DevSandboxState, String> {
-    let is_dev_build = cfg!(debug_assertions);
-    if !is_dev_build {
-        return Ok(DevSandboxState {
-            is_dev_build: false,
-            sandbox_enabled: false,
-        });
-    }
-    let allow_val = if enabled { "0" } else { "1" }.to_string();
-    state
-        .scheduler
-        .db
-        .set_setting("dev_allow_external_files", &allow_val)?;
-    Ok(DevSandboxState {
-        is_dev_build: true,
-        sandbox_enabled: enabled,
-    })
+    state.service.set_dev_sandbox_enabled(enabled)
 }
 
 #[tauri::command]
@@ -6030,14 +4595,10 @@ pub async fn check_tab_drive_status(
     state: State<'_, AppState>,
     queue_id: String,
 ) -> Result<media_shack_core::platform::TabDriveStatus, String> {
-    let db = state.scheduler.db.clone();
-    tokio::task::spawn_blocking(move || {
-        let rows = db.list_job_rows_for_queue(&queue_id)?;
-        let paths: Vec<String> = rows.into_iter().map(|r| r.source_path).collect();
-        Ok(media_shack_core::platform::check_paths_drive_status(&paths))
-    })
-    .await
-    .map_err(|e| format!("Drive status check task failed: {e}"))?
+    let svc = state.service.clone();
+    tokio::task::spawn_blocking(move || svc.check_tab_drive_status(&queue_id))
+        .await
+        .map_err(|e| format!("Drive status check task failed: {e}"))?
 }
 
 /// Update the native OS taskbar / dock icon progress bar (Windows `ITaskbarList3`, macOS Dock).

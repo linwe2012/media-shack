@@ -399,6 +399,7 @@ pub fn build_track_plan(
     let mut tracks: Vec<TrackDecision> = Vec::new();
     let mut target_pix_fmt: Option<String> = None;
     let mut preserve_rotation = false;
+    let mut apply_hdr_to_sdr = false;
 
     let moving_videos: Vec<&StreamInfo> = probe
         .streams
@@ -489,6 +490,7 @@ pub fn build_track_plan(
             let mut unsupported_reasons: Vec<String> = Vec::new();
             let mut is_interlaced = false;
             let mut is_hdr = false;
+            let hdr_allowed = overrides.allow_hdr_encode || overrides.tonemap_hdr_to_sdr;
             if let Some(fo) = s.field_order.as_deref() {
                 if matches!(fo, "tt" | "bb" | "tb" | "bt") {
                     is_interlaced = true;
@@ -500,7 +502,7 @@ pub fn build_track_plan(
             if let Some(tr) = s.color_transfer.as_deref() {
                 if matches!(tr, "smpte2084" | "arib-std-b67") {
                     is_hdr = true;
-                    if !overrides.allow_hdr_encode {
+                    if !hdr_allowed {
                         unsupported_reasons.push(format!("HDR transfer ({tr})"));
                     }
                 }
@@ -508,7 +510,7 @@ pub fn build_track_plan(
             if let Some(cp) = s.color_primaries.as_deref() {
                 if cp == "bt2020" {
                     is_hdr = true;
-                    if !overrides.allow_hdr_encode {
+                    if !hdr_allowed {
                         unsupported_reasons.push(format!("HDR/wide-gamut primaries ({cp})"));
                     }
                 }
@@ -516,7 +518,7 @@ pub fn build_track_plan(
             if let Some(cs) = s.color_space.as_deref() {
                 if matches!(cs, "bt2020nc" | "bt2020c") {
                     is_hdr = true;
-                    if !overrides.allow_hdr_encode {
+                    if !hdr_allowed {
                         unsupported_reasons.push(format!("HDR/wide-gamut colorspace ({cs})"));
                     }
                 }
@@ -530,7 +532,7 @@ pub fn build_track_plan(
                     || sdl.contains("2094")
                 {
                     is_hdr = true;
-                    if !overrides.allow_hdr_encode {
+                    if !hdr_allowed {
                         unsupported_reasons.push(format!("HDR/dynamic metadata ({sd})"));
                     }
                 }
@@ -579,26 +581,30 @@ pub fn build_track_plan(
                     stream_index: Some(s.index),
                     summary: format!("Gated video format: {}", unsupported_reasons.join("; ")),
                     details: format!(
-                        "{}. Choose an explicit encode option (deinterlace, 4:2:0 conversion, or 10-bit HDR) or Remux (stream copy).",
+                        "{}. Choose an explicit encode option (deinterlace, 4:2:0 conversion, HDR → SDR tonemap, or 10-bit HDR output) or Remux (stream copy).",
                         unsupported_reasons.join("; ")
                     ),
                     can_use_mkv: false,
                     can_remux: true,
                     can_opt_in_fallback: true,
-                    fallback_description: Some("Opt in to explicit deinterlace / pixel-format / HDR encoding".to_string()),
+                    fallback_description: Some("Opt in to explicit deinterlace / pixel-format / HDR → SDR tonemap or HDR output".to_string()),
                 });
             }
 
+            let stream_hdr_to_sdr = overrides.tonemap_hdr_to_sdr && is_hdr;
+            apply_hdr_to_sdr = stream_hdr_to_sdr;
             target_pix_fmt = if recipe.family == PresetFamily::Archive
-                && (recipe.ten_bit || is_hdr)
+                && (recipe.ten_bit || (is_hdr && !stream_hdr_to_sdr))
                 && certified_pix.is_some()
             {
                 Some("yuv420p10le".to_string())
+            } else if stream_hdr_to_sdr && certified_pix.is_some() {
+                Some("yuv420p".to_string())
             } else {
                 certified_pix
             };
             let _ = is_interlaced;
-            if s.rotation.unwrap_or(0) != 0 {
+            if s.rotation.unwrap_or(0) != 0 && !recipe.video_transform.is_active() {
                 preserve_rotation = true;
             }
             encoded_video_source_stream = Some(s);
@@ -611,9 +617,10 @@ pub fn build_track_plan(
                 title: s.title.clone(),
                 action: TrackAction::EncodeVideo,
                 reason: Some(format!(
-                    "Encode with {} ({})",
+                    "Encode with {} ({}{})",
                     recipe.codec.encoder_name(),
-                    target_pix_fmt.as_deref().unwrap_or("review")
+                    target_pix_fmt.as_deref().unwrap_or("review"),
+                    if stream_hdr_to_sdr { ", HDR → SDR" } else { "" }
                 )),
                 is_attached_pic: false,
                 causes_lossy_conversion: true,
@@ -935,14 +942,27 @@ pub fn build_track_plan(
             .map(|fo| matches!(fo, "tt" | "bb" | "tb" | "bt"))
             .unwrap_or(false);
 
-    let target_dimensions = if recipe.family == PresetFamily::Archive {
+    let scale_dimensions = if recipe.family == PresetFamily::Archive {
         recipe.max_height.filter(|&mh| mh > 0).and_then(|mh| {
             let s = encoded_video_source_stream?;
-            crate::models::compute_downsample_dimensions(s.width?, s.height?, mh)
+            let (mut w, mut h) = (s.width?, s.height?);
+            if !preserve_rotation
+                && matches!(s.rotation.map(|r| r.rem_euclid(360)), Some(90 | 270))
+            {
+                std::mem::swap(&mut w, &mut h);
+            }
+            crate::models::compute_downsample_dimensions(w, h, mh)
         })
     } else {
         None
     };
+    let target_dimensions = scale_dimensions.map(|(tw, th)| {
+        if recipe.video_transform.swaps_dimensions() {
+            (th, tw)
+        } else {
+            (tw, th)
+        }
+    });
 
     let muxer = recipe.container.muxer().to_string();
     let argv = assemble_ffmpeg_argv(
@@ -952,9 +972,10 @@ pub fn build_track_plan(
         &tracks,
         &mapped_streams,
         target_pix_fmt.as_deref(),
-        target_dimensions,
+        scale_dimensions,
         preserve_rotation,
         apply_deinterlace,
+        apply_hdr_to_sdr,
         encoded_video_source_stream,
     );
     let printable_command = format!("ffmpeg {}", shell_join_preview(&argv));
@@ -985,6 +1006,7 @@ fn assemble_ffmpeg_argv(
     target_dimensions: Option<(u32, u32)>,
     preserve_rotation: bool,
     apply_deinterlace: bool,
+    apply_hdr_to_sdr: bool,
     encoded_video: Option<&StreamInfo>,
 ) -> Vec<String> {
     let mut args = vec!["-hide_banner".to_string(), "-n".to_string()];
@@ -1088,7 +1110,11 @@ fn assemble_ffmpeg_argv(
                 args.push(recipe.crf.to_string());
                 if let Some(fg) = recipe.film_grain.filter(|&n| n > 0) {
                     let fg = fg.min(50);
-                    let denoise = if recipe.film_grain_denoise { 1 } else { 0 };
+                    let denoise = if recipe.film_grain_denoise && !recipe.denoise_filter.is_active() {
+                        1
+                    } else {
+                        0
+                    };
                     args.push("-svtav1-params".to_string());
                     args.push(format!("film-grain={fg}:film-grain-denoise={denoise}"));
                 }
@@ -1102,8 +1128,17 @@ fn assemble_ffmpeg_argv(
         if let Some((tw, th)) = target_dimensions {
             vf_parts.push(format!("scale={tw}:{th}:flags=lanczos"));
         }
+        if apply_hdr_to_sdr {
+            vf_parts.push(
+                "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv"
+                    .to_string(),
+            );
+        }
         if let Some(denoise_vf) = recipe.denoise_filter.ffmpeg_vf() {
             vf_parts.push(denoise_vf.to_string());
+        }
+        if let Some(transform_vf) = recipe.video_transform.ffmpeg_vf() {
+            vf_parts.push(transform_vf.to_string());
         }
         if !vf_parts.is_empty() {
             args.push(format!("-filter:{v_spec}"));
@@ -1116,7 +1151,16 @@ fn assemble_ffmpeg_argv(
         args.push(format!("-fps_mode:{v_spec}"));
         args.push("passthrough".to_string());
 
-        if let Some(ev) = encoded_video {
+        if apply_hdr_to_sdr {
+            args.push(format!("-color_primaries:{v_spec}"));
+            args.push("bt709".to_string());
+            args.push(format!("-color_trc:{v_spec}"));
+            args.push("bt709".to_string());
+            args.push(format!("-colorspace:{v_spec}"));
+            args.push("bt709".to_string());
+            args.push(format!("-color_range:{v_spec}"));
+            args.push("tv".to_string());
+        } else if let Some(ev) = encoded_video {
             if let Some(ref cp) = ev.color_primaries {
                 if cp != "unknown" {
                     args.push(format!("-color_primaries:{v_spec}"));
@@ -1670,6 +1714,24 @@ mod fgs_denoise_tests {
             .position(|a| a == "-svtav1-params")
             .expect("expected -svtav1-params");
         assert_eq!(plan2.argv[idx2 + 1], "film-grain=8:film-grain-denoise=0");
+
+        // When Pre-Encode Video Denoise is active, SVT-AV1 must force film-grain-denoise=0
+        // even if film_grain_denoise is true, avoiding double denoising.
+        recipe.film_grain = Some(15);
+        recipe.film_grain_denoise = true;
+        recipe.denoise_filter = DenoiseFilter::Temporal;
+        let plan3 = build_track_plan(
+            Path::new("/tmp/in.mp4"),
+            &probe,
+            &recipe,
+            &CompatOverrides::default(),
+        );
+        let idx3 = plan3
+            .argv
+            .iter()
+            .position(|a| a == "-svtav1-params")
+            .expect("expected -svtav1-params with pre-encode denoise");
+        assert_eq!(plan3.argv[idx3 + 1], "film-grain=15:film-grain-denoise=0");
     }
 
     #[test]
@@ -1707,6 +1769,20 @@ mod fgs_denoise_tests {
             VideoCodec::Hevc,
             ContainerFormat::Mkv,
         );
+        recipe.denoise_filter = DenoiseFilter::Temporal;
+        let plan_t = build_track_plan(
+            Path::new("/tmp/in.mp4"),
+            &probe,
+            &recipe,
+            &CompatOverrides::default(),
+        );
+        let idx_t = plan_t
+            .argv
+            .iter()
+            .position(|a| a == "-filter:v:0")
+            .expect("expected -filter:v:0 for temporal");
+        assert_eq!(plan_t.argv[idx_t + 1], "atadenoise");
+
         recipe.denoise_filter = DenoiseFilter::ChromaSpeckles;
         let plan = build_track_plan(
             Path::new("/tmp/in.mp4"),
@@ -1734,7 +1810,58 @@ mod fgs_denoise_tests {
             .iter()
             .position(|a| a == "-filter:v:0")
             .expect("expected -filter:v:0 with scale+denoise");
-        assert!(plan2.argv[idx2 + 1].ends_with(",hqdn3d=2.5:4:4:6"));
+        assert!(plan2.argv[idx2 + 1].ends_with(",hqdn3d=1.5:2:4:5"));
+    }
+
+    #[test]
+    fn video_transform_emits_rotate_and_flip_filters_and_bakes_rotation_metadata() {
+        let mut probe = sample_probe();
+        let mut recipe = EncodeRecipe::archive_balanced_default();
+
+        for (transform, expected_vf) in [
+            (VideoTransform::Rotate90Cw, "transpose=1"),
+            (VideoTransform::Rotate180, "hflip,vflip"),
+            (VideoTransform::Rotate90Ccw, "transpose=2"),
+            (VideoTransform::FlipHorizontal, "hflip"),
+            (VideoTransform::FlipVertical, "vflip"),
+        ] {
+            recipe.video_transform = transform;
+            let plan = build_track_plan(
+                Path::new("/tmp/in.mp4"),
+                &probe,
+                &recipe,
+                &CompatOverrides::default(),
+            );
+            let idx = plan
+                .argv
+                .iter()
+                .position(|a| a == "-filter:v:0")
+                .expect("expected -filter:v:0");
+            assert_eq!(plan.argv[idx + 1], expected_vf);
+        }
+
+        // Rotation-tagged 4K source + max_height 1080 + Rotate90Cw:
+        // drops -noautorotate so FFmpeg auto-orients first (2160x3840 -> scale 1080x1920 -> transpose=1 -> 1920x1080).
+        probe.streams[0].width = Some(3840);
+        probe.streams[0].height = Some(2160);
+        probe.streams[0].rotation = Some(90);
+        recipe.max_height = Some(1080);
+        recipe.video_transform = VideoTransform::Rotate90Cw;
+        let plan_rot = build_track_plan(
+            Path::new("/tmp/in.mp4"),
+            &probe,
+            &recipe,
+            &CompatOverrides::default(),
+        );
+        assert!(!plan_rot.preserve_rotation);
+        assert!(!plan_rot.argv.iter().any(|a| a == "-noautorotate"));
+        let idx = plan_rot
+            .argv
+            .iter()
+            .position(|a| a == "-filter:v:0")
+            .expect("expected -filter:v:0");
+        assert_eq!(plan_rot.argv[idx + 1], "scale=1080:1920:flags=lanczos,transpose=1");
+        assert_eq!(plan_rot.target_dimensions, Some((1920, 1080)));
     }
 
     #[test]
@@ -1841,5 +1968,79 @@ mod fgs_denoise_tests {
         );
         assert_eq!(untouched.target_dimensions, None);
         assert!(!untouched.argv.iter().any(|a| a == "-filter:v:0"));
+    }
+
+    #[test]
+    fn hdr_gating_supports_sdr_tonemap_and_hdr_output() {
+        let mut probe = sample_probe();
+        probe.streams[0].pix_fmt = Some("yuv420p10le".to_string());
+        probe.streams[0].bit_depth = Some(10);
+        probe.streams[0].color_primaries = Some("bt2020".to_string());
+        probe.streams[0].color_transfer = Some("smpte2084".to_string());
+        probe.streams[0].color_space = Some("bt2020nc".to_string());
+
+        let mut recipe = EncodeRecipe::archive_balanced_default();
+        recipe.ten_bit = false;
+
+        // Default: gated
+        let gated = build_track_plan(
+            Path::new("/tmp/hdr.mp4"),
+            &probe,
+            &recipe,
+            &CompatOverrides::default(),
+        );
+        assert!(!gated.is_ready);
+        assert_eq!(gated.issues.len(), 1);
+        assert!(gated.issues[0].summary.contains("HDR transfer (smpte2084)"));
+
+        // Option 1: Tonemap HDR -> SDR Rec.709
+        let sdr_plan = build_track_plan(
+            Path::new("/tmp/hdr.mp4"),
+            &probe,
+            &recipe,
+            &CompatOverrides {
+                tonemap_hdr_to_sdr: true,
+                ..Default::default()
+            },
+        );
+        assert!(sdr_plan.is_ready);
+        assert_eq!(sdr_plan.target_pix_fmt.as_deref(), Some("yuv420p"));
+        let vf_idx = sdr_plan
+            .argv
+            .iter()
+            .position(|a| a == "-filter:v:0")
+            .expect("expected tonemap -filter:v:0");
+        assert!(sdr_plan.argv[vf_idx + 1].contains("tonemap=tonemap=hable"));
+        let trc_idx = sdr_plan
+            .argv
+            .iter()
+            .position(|a| a == "-color_trc:v:0")
+            .expect("expected -color_trc:v:0");
+        assert_eq!(sdr_plan.argv[trc_idx + 1], "bt709");
+        assert!(sdr_plan.tracks[0]
+            .reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("HDR → SDR"));
+
+        // Option 2: Allow HDR output (10-bit HDR preserved)
+        let hdr_plan = build_track_plan(
+            Path::new("/tmp/hdr.mp4"),
+            &probe,
+            &recipe,
+            &CompatOverrides {
+                allow_hdr_encode: true,
+                ..Default::default()
+            },
+        );
+        assert!(hdr_plan.is_ready);
+        assert_eq!(hdr_plan.target_pix_fmt.as_deref(), Some("yuv420p10le"));
+        assert!(!hdr_plan.argv.iter().any(|a| a == "-filter:v:0"));
+        let hdr_trc_idx = hdr_plan
+            .argv
+            .iter()
+            .position(|a| a == "-color_trc:v:0")
+            .expect("expected -color_trc:v:0");
+        assert_eq!(hdr_plan.argv[hdr_trc_idx + 1], "smpte2084");
     }
 }

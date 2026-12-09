@@ -1,6 +1,10 @@
 use super::app_shell::{format_bytes_pub, format_duration_pub, MediaShackApp};
 use crate::db::JobRowSummary;
-use crate::models::{CleanupOutcome, JobRecord, JobStatus, TrackAction};
+use crate::models::{
+    CleanupOutcome, CompatIssue, CompatIssueKind, ContainerFormat, JobRecord, JobStatus,
+    PresetFamily, TrackAction,
+};
+use crate::queue_ops::PendingJobPatch;
 use crate::ui::components::{detail_pill_btn, lucide_icon};
 use crate::ui::palette::PendingCleanupConsent;
 use crate::ui::theme::Palette;
@@ -9,12 +13,224 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::path::PathBuf;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::ui) enum CompatQuickFix {
+    AllowPixFmtConvert,
+    AllowDeinterlace,
+    TonemapHdrToSdr,
+    AllowHdrEncode,
+    SwitchToRemux,
+    SwitchToMkv,
+    AllowMp4AudioAac,
+    AllowMp4SubMovText,
+    OmitIncompatibleTracks,
+}
+
+impl CompatQuickFix {
+    pub(in crate::ui) fn id_suffix(self) -> &'static str {
+        match self {
+            Self::AllowPixFmtConvert => "pix-fmt",
+            Self::AllowDeinterlace => "deinterlace",
+            Self::TonemapHdrToSdr => "hdr-sdr",
+            Self::AllowHdrEncode => "hdr",
+            Self::SwitchToRemux => "remux",
+            Self::SwitchToMkv => "mkv",
+            Self::AllowMp4AudioAac => "aac",
+            Self::AllowMp4SubMovText => "movtext",
+            Self::OmitIncompatibleTracks => "omit",
+        }
+    }
+
+    pub(in crate::ui) fn label(self) -> &'static str {
+        match self {
+            Self::AllowPixFmtConvert => "Convert to 4:2:0",
+            Self::AllowDeinterlace => "Allow Deinterlace",
+            Self::TonemapHdrToSdr => "Convert HDR → SDR",
+            Self::AllowHdrEncode => "Allow HDR Output",
+            Self::SwitchToRemux => "Switch to Remux",
+            Self::SwitchToMkv => "Switch to MKV",
+            Self::AllowMp4AudioAac => "Convert Audio to AAC",
+            Self::AllowMp4SubMovText => "Convert to mov_text",
+            Self::OmitIncompatibleTracks => "Omit Incompatible",
+        }
+    }
+
+    pub(in crate::ui) fn icon(self) -> IconName {
+        match self {
+            Self::SwitchToRemux | Self::SwitchToMkv => IconName::Settings,
+            _ => IconName::Check,
+        }
+    }
+
+    pub(in crate::ui) fn status_feedback(self) -> &'static str {
+        match self {
+            Self::AllowPixFmtConvert => "Enabled 4:2:0 pixel-format conversion.",
+            Self::AllowDeinterlace => "Enabled deinterlacing (bwdif).",
+            Self::TonemapHdrToSdr => "Enabled HDR → SDR (Rec.709) tonemapping.",
+            Self::AllowHdrEncode => "Enabled HDR/wide-gamut output.",
+            Self::SwitchToRemux => "Switched job to Remux mode.",
+            Self::SwitchToMkv => "Switched job container to MKV.",
+            Self::AllowMp4AudioAac => "Enabled AAC audio fallback for MP4.",
+            Self::AllowMp4SubMovText => "Enabled mov_text subtitle conversion for MP4.",
+            Self::OmitIncompatibleTracks => "Enabled omitting incompatible MP4 tracks.",
+        }
+    }
+
+    pub(in crate::ui) fn into_patch(self, job: &JobRecord) -> PendingJobPatch {
+        let mut ov = job.compat_overrides.clone();
+        let mut recipe_patch = None;
+        match self {
+            Self::AllowPixFmtConvert => ov.allow_pix_fmt_convert = true,
+            Self::AllowDeinterlace => ov.allow_deinterlace = true,
+            Self::TonemapHdrToSdr => {
+                ov.tonemap_hdr_to_sdr = true;
+                ov.allow_hdr_encode = false;
+            }
+            Self::AllowHdrEncode => {
+                ov.allow_hdr_encode = true;
+                ov.tonemap_hdr_to_sdr = false;
+            }
+            Self::AllowMp4AudioAac => ov.allow_mp4_audio_aac_fallback = true,
+            Self::AllowMp4SubMovText => ov.allow_mp4_sub_mov_text_fallback = true,
+            Self::OmitIncompatibleTracks => ov.omit_incompatible_tracks = true,
+            Self::SwitchToRemux => {
+                let mut r = job.recipe.clone();
+                r.family = PresetFamily::Remux;
+                recipe_patch = Some(r);
+            }
+            Self::SwitchToMkv => {
+                let mut r = job.recipe.clone();
+                r.container = ContainerFormat::Mkv;
+                recipe_patch = Some(r);
+            }
+        }
+        PendingJobPatch {
+            compat_overrides: if recipe_patch.is_none() {
+                Some(ov)
+            } else {
+                None
+            },
+            recipe: recipe_patch,
+            destination_path: None,
+        }
+    }
+}
+
+pub(in crate::ui) fn compat_quick_fixes_for_issue(
+    iss: &CompatIssue,
+    job: &JobRecord,
+) -> Vec<CompatQuickFix> {
+    let mut out = Vec::new();
+    match iss.kind {
+        CompatIssueKind::UnsupportedVideoFeature => {
+            if !job.compat_overrides.allow_pix_fmt_convert
+                && (iss.details.contains("pixel format")
+                    || iss.details.contains("Unknown pixel format"))
+            {
+                out.push(CompatQuickFix::AllowPixFmtConvert);
+            }
+            if !job.compat_overrides.allow_deinterlace && iss.details.contains("Interlaced") {
+                out.push(CompatQuickFix::AllowDeinterlace);
+            }
+            if !job.compat_overrides.allow_hdr_encode
+                && !job.compat_overrides.tonemap_hdr_to_sdr
+                && iss.details.contains("HDR")
+            {
+                out.push(CompatQuickFix::TonemapHdrToSdr);
+                out.push(CompatQuickFix::AllowHdrEncode);
+            }
+            if iss.can_remux && job.recipe.family != PresetFamily::Remux {
+                out.push(CompatQuickFix::SwitchToRemux);
+            }
+        }
+        CompatIssueKind::Mp4IncompatibleAudio => {
+            if iss.can_use_mkv && job.recipe.container != ContainerFormat::Mkv {
+                out.push(CompatQuickFix::SwitchToMkv);
+            }
+            if iss.can_opt_in_fallback && !job.compat_overrides.allow_mp4_audio_aac_fallback {
+                out.push(CompatQuickFix::AllowMp4AudioAac);
+            }
+            if !job.compat_overrides.omit_incompatible_tracks {
+                out.push(CompatQuickFix::OmitIncompatibleTracks);
+            }
+        }
+        CompatIssueKind::Mp4IncompatibleSubtitle => {
+            if iss.can_use_mkv && job.recipe.container != ContainerFormat::Mkv {
+                out.push(CompatQuickFix::SwitchToMkv);
+            }
+            if iss.can_opt_in_fallback && !job.compat_overrides.allow_mp4_sub_mov_text_fallback {
+                out.push(CompatQuickFix::AllowMp4SubMovText);
+            }
+            if !job.compat_overrides.omit_incompatible_tracks {
+                out.push(CompatQuickFix::OmitIncompatibleTracks);
+            }
+        }
+        CompatIssueKind::Mp4IncompatibleAttachment => {
+            if iss.can_use_mkv && job.recipe.container != ContainerFormat::Mkv {
+                out.push(CompatQuickFix::SwitchToMkv);
+            }
+            if !job.compat_overrides.omit_incompatible_tracks {
+                out.push(CompatQuickFix::OmitIncompatibleTracks);
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+pub(in crate::ui) fn compat_quick_fixes_for_job(job: &JobRecord) -> Vec<CompatQuickFix> {
+    let mut fixes = Vec::new();
+    if let Some(ref plan) = job.plan {
+        for iss in &plan.issues {
+            for fix in compat_quick_fixes_for_issue(iss, job) {
+                if !fixes.contains(&fix) {
+                    fixes.push(fix);
+                }
+            }
+        }
+    }
+    fixes
+}
+
+pub(in crate::ui) fn issue_mentions_pix_fmt(iss: &CompatIssue) -> bool {
+    iss.kind == CompatIssueKind::UnsupportedVideoFeature
+        && (iss.details.contains("pixel format") || iss.details.contains("Unknown pixel format"))
+}
+
 fn storyboard_revision_key(job: &JobRecord) -> String {
     let fp = job.source_fingerprint.as_ref();
     format!("{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}", job.source_path, job.input_bytes, fp.map(|f| f.size_bytes).unwrap_or(0), fp.map(|f| f.mtime_ns).unwrap_or(0), fp.map(|f| f.head_hash.as_str()).unwrap_or(""))
 }
 
 impl MediaShackApp {
+    pub(in crate::ui) fn apply_compat_quick_fix(
+        &mut self,
+        job: &JobRecord,
+        fix: CompatQuickFix,
+        cx: &mut Context<Self>,
+    ) {
+        match self.backend.update_pending_job(&job.id, fix.into_patch(job)) {
+            Ok(updated) => {
+                if self.transcode.detail_job_id.as_deref() == Some(updated.id.as_str()) {
+                    self.transcode.detail_job_record = Some(updated.clone());
+                }
+                if updated.plan.as_ref().is_some_and(|p| p.is_ready) {
+                    self.set_status(format!("{} Ready to encode.", fix.status_feedback()));
+                } else {
+                    self.set_status(fix.status_feedback());
+                }
+                self.reload_meta_only(cx);
+                let qid = self.active_queue_id();
+                if !qid.is_empty() {
+                    self.ensure_tab_rows_loaded(&qid, true, cx);
+                    self.ensure_queue_jobs_loaded(&qid, true, cx);
+                }
+            }
+            Err(err) => self.set_error(err),
+        }
+        cx.notify();
+    }
+
     pub(super) fn ensure_detail_job_loaded(&mut self, job_id: &str, cx: &mut Context<Self>) {
         if self.transcode.detail_job_id.as_deref() == Some(job_id) && self.transcode.detail_job_record.is_some() {
             return;
@@ -207,10 +423,11 @@ impl MediaShackApp {
         let dur_secs = row.duration_secs.unwrap_or(60.0);
 
         // 1. Job Actions Card (Edit, Enqueue/Dequeue/Retry, Staged Publish / Replace / Revert, Sample & Compare)
+        let effective_status = full_job.map(|j| j.status).unwrap_or(row.status);
         let is_editable = full_job
             .map(|j| j.status.is_pending_editable())
             .unwrap_or(matches!(
-                row.status,
+                effective_status,
                 JobStatus::Listed
                     | JobStatus::Ready
                     | JobStatus::Queued
@@ -220,7 +437,7 @@ impl MediaShackApp {
                     | JobStatus::Interrupted
             ));
         let has_staged = full_job.and_then(|j| j.staged_path.as_ref()).is_some();
-        let is_completed = row.status == JobStatus::Completed;
+        let is_completed = effective_status == JobStatus::Completed;
         let can_replace = is_completed
             && full_job
                 .map(|j| {
@@ -286,7 +503,7 @@ impl MediaShackApp {
                         .flex()
                         .flex_wrap()
                         .gap(px(5.0))
-                        .when(row.status == JobStatus::Listed, |d| {
+                        .when(effective_status == JobStatus::Listed, |d| {
                             let jid = job_id.clone();
                             let qid = self.active_queue_id();
                             d.child(detail_pill_btn(
@@ -304,7 +521,7 @@ impl MediaShackApp {
                                 }),
                             ))
                         })
-                        .when(!matches!(row.status, JobStatus::Listed), |d| {
+                        .when(!matches!(effective_status, JobStatus::Listed), |d| {
                             let jid = job_id.clone();
                             let qid = self.active_queue_id();
                             d.child(detail_pill_btn(
@@ -323,7 +540,7 @@ impl MediaShackApp {
                             ))
                         })
                         .when(
-                            matches!(row.status, JobStatus::Ready | JobStatus::Queued),
+                            matches!(effective_status, JobStatus::Ready | JobStatus::Queued),
                             |d| {
                                 let jid = job_id.clone();
                                 d.child(detail_pill_btn(
@@ -344,7 +561,7 @@ impl MediaShackApp {
                         )
                         .when(
                             matches!(
-                                row.status,
+                                effective_status,
                                 JobStatus::Failed
                                     | JobStatus::Interrupted
                                     | JobStatus::Canceled
@@ -372,7 +589,7 @@ impl MediaShackApp {
                             },
                         )
                         .when(
-                            row.status == JobStatus::Failed
+                            effective_status == JobStatus::Failed
                                 && !full_job.is_some_and(|j| j.recipe.tolerant_decode),
                             |d| {
                                 let jid = job_id.clone();
@@ -415,6 +632,8 @@ impl MediaShackApp {
                                     if let Some(j) = job {
                                         this.transcode.job_edit_id = Some(j.id.clone());
                                         this.transcode.job_edit_recipe = j.recipe.clone();
+                                        this.transcode.job_edit_compat_overrides =
+                                            j.compat_overrides.clone();
                                         this.transcode.job_edit_dest_input.update(cx, |s, cx| {
                                             s.set_value(j.destination_path.clone(), window, cx);
                                         });
@@ -500,6 +719,45 @@ impl MediaShackApp {
                                     cx.notify();
                                 }),
                             ))
+                            .when(
+                                !orig_replaced
+                                    && !matches!(
+                                        effective_status,
+                                        JobStatus::Probing
+                                            | JobStatus::Encoding
+                                            | JobStatus::Verifying
+                                            | JobStatus::Publishing
+                                    ),
+                                |d| {
+                                    let jid_ren = job_id.clone();
+                                    let jid_del = job_id.clone();
+                                    d.child(detail_pill_btn(
+                                        "jd-rename-video",
+                                        IconName::Pencil,
+                                        "Rename Video…",
+                                        false,
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.open_rename_video_modal(
+                                                jid_ren.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    ))
+                                    .child(detail_pill_btn(
+                                        "jd-delete-video",
+                                        IconName::Trash,
+                                        "Delete Video…",
+                                        false,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.open_delete_source_modal(
+                                                vec![jid_del.clone()],
+                                                cx,
+                                            );
+                                        }),
+                                    ))
+                                },
+                            )
                         })
                         .when(has_staged, |d| {
                             let jid_pub = job_id.clone();
@@ -1011,8 +1269,18 @@ impl MediaShackApp {
                                     .child(act_lbl),
                             )
                     }))
-                    .children(plan.issues.iter().map(|iss| {
+                    .children(plan.issues.iter().enumerate().map(|(iss_i, iss)| {
+                        let fixes: Vec<CompatQuickFix> = if is_editable {
+                            full_job
+                                .map(|j| compat_quick_fixes_for_issue(iss, j))
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
                         div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
                             .p(px(7.0))
                             .rounded(px(6.0))
                             .bg(Palette::warn_soft())
@@ -1021,7 +1289,69 @@ impl MediaShackApp {
                             .text_xs()
                             .text_color(Palette::warn())
                             .child(format!("{} — {}", iss.summary, iss.details))
+                            .when(!fixes.is_empty(), |box_el| {
+                                box_el.child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap(px(5.0))
+                                        .children(fixes.into_iter().filter_map(|fix| {
+                                            let job_snap = full_job.cloned()?;
+                                            let btn_id = format!(
+                                                "jd-fix-{iss_i}-{}",
+                                                fix.id_suffix()
+                                            );
+                                            Some(detail_pill_btn(
+                                                SharedString::from(btn_id),
+                                                fix.icon(),
+                                                fix.label(),
+                                                false,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.apply_compat_quick_fix(
+                                                        &job_snap, fix, cx,
+                                                    );
+                                                }),
+                                            ))
+                                        })),
+                                )
+                            })
                     }))
+                    .when_some(
+                        full_job.and_then(|j| {
+                            let ov = &j.compat_overrides;
+                            let mut labels = Vec::new();
+                            if ov.allow_pix_fmt_convert {
+                                labels.push("4:2:0 Convert");
+                            }
+                            if ov.allow_deinterlace {
+                                labels.push("Deinterlace");
+                            }
+                            if ov.tonemap_hdr_to_sdr {
+                                labels.push("HDR → SDR");
+                            }
+                            if ov.allow_hdr_encode {
+                                labels.push("Allow HDR");
+                            }
+                            if ov.allow_mp4_audio_aac_fallback {
+                                labels.push("Audio → AAC");
+                            }
+                            if ov.allow_mp4_sub_mov_text_fallback {
+                                labels.push("Subs → mov_text");
+                            }
+                            if ov.omit_incompatible_tracks {
+                                labels.push("Omit Incompatible");
+                            }
+                            (!labels.is_empty()).then(|| labels.join(" · "))
+                        }),
+                        |card, summary| {
+                            card.child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(Palette::accent_text())
+                                    .child(format!("Approved overrides: {summary}")),
+                            )
+                        },
+                    )
                     .child(
                         div()
                             .p(px(8.0))
@@ -1138,5 +1468,129 @@ impl MediaShackApp {
         }
 
         cards
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{compat_quick_fixes_for_issue, issue_mentions_pix_fmt, CompatQuickFix};
+    use crate::models::{
+        CleanupOutcome, CleanupPolicy, CompatIssue, CompatIssueKind, CompatOverrides, EncodeRecipe,
+        JobRecord, JobStatus, OutputMode, ReplaceBehavior,
+    };
+
+    fn test_job() -> JobRecord {
+        JobRecord {
+            id: "j1".to_string(),
+            queue_id: "q1".to_string(),
+            batch_id: "b1".to_string(),
+            position: 0,
+            source_path: "/v/old.avi".to_string(),
+            source_rel_path: "old.avi".to_string(),
+            source_root: None,
+            source_fingerprint: None,
+            destination_path: "/v/old.mkv".to_string(),
+            dest_volume_id: None,
+            output_mode: OutputMode::TemplateFolder,
+            replace_behavior: ReplaceBehavior::AutoDeleteOriginal,
+            staged_path: None,
+            staged_bytes: None,
+            recipe: EncodeRecipe::archive_balanced_default(),
+            compat_overrides: CompatOverrides::default(),
+            status: JobStatus::NeedsAttention,
+            status_reason: None,
+            probe: None,
+            plan: None,
+            input_bytes: 1000,
+            output_bytes: None,
+            output_fingerprint: None,
+            error_stage: Some("planning".to_string()),
+            error_message: Some(
+                "Gated video format: Unsupported pixel format 'yuv410p' (certified: 8/10-bit SDR 4:2:0)"
+                    .to_string(),
+            ),
+            diagnostics: None,
+            cleanup_policy: CleanupPolicy::KeepOriginals,
+            cleanup_outcome: CleanupOutcome::None,
+            cleanup_error: None,
+            consent_id: None,
+            full_decode_verified: false,
+            min_savings_enabled: false,
+            min_savings_pct: 10.0,
+            min_savings_mb: 0.0,
+            tool_versions: None,
+            current_attempt_id: None,
+            encode_elapsed_secs: None,
+            created_at: 0,
+            updated_at: 0,
+            completed_at: None,
+        }
+    }
+
+    #[test]
+    fn gated_yuv410p_issue_exposes_pix_fmt_and_remux_fixes() {
+        let mut job = test_job();
+        job.compat_overrides.allow_hdr_encode = true;
+        let iss = CompatIssue {
+            kind: CompatIssueKind::UnsupportedVideoFeature,
+            stream_index: Some(0),
+            summary: "Gated video format: Unsupported pixel format 'yuv410p' (certified: 8/10-bit SDR 4:2:0)".to_string(),
+            details: "Unsupported pixel format 'yuv410p' (certified: 8/10-bit SDR 4:2:0). Choose an explicit encode option (deinterlace, 4:2:0 conversion, or 10-bit HDR) or Remux (stream copy).".to_string(),
+            can_use_mkv: false,
+            can_remux: true,
+            can_opt_in_fallback: true,
+            fallback_description: None,
+        };
+        assert!(issue_mentions_pix_fmt(&iss));
+        let fixes = compat_quick_fixes_for_issue(&iss, &job);
+        assert_eq!(
+            fixes,
+            vec![
+                CompatQuickFix::AllowPixFmtConvert,
+                CompatQuickFix::SwitchToRemux
+            ]
+        );
+
+        let patch = CompatQuickFix::AllowPixFmtConvert.into_patch(&job);
+        assert!(patch.recipe.is_none());
+        let ov = patch.compat_overrides.expect("compat_overrides patch");
+        assert!(ov.allow_pix_fmt_convert);
+        assert!(ov.allow_hdr_encode);
+    }
+
+    #[test]
+    fn gated_hdr_issue_exposes_sdr_tonemap_and_allow_hdr_exclusively() {
+        let job = test_job();
+        let iss = CompatIssue {
+            kind: CompatIssueKind::UnsupportedVideoFeature,
+            stream_index: Some(0),
+            summary: "Gated video format: HDR transfer (smpte2084)".to_string(),
+            details: "HDR transfer (smpte2084); HDR/wide-gamut primaries (bt2020). Choose an explicit encode option (deinterlace, 4:2:0 conversion, HDR → SDR tonemap, or 10-bit HDR output) or Remux (stream copy).".to_string(),
+            can_use_mkv: false,
+            can_remux: true,
+            can_opt_in_fallback: true,
+            fallback_description: None,
+        };
+        let fixes = compat_quick_fixes_for_issue(&iss, &job);
+        assert_eq!(
+            fixes,
+            vec![
+                CompatQuickFix::TonemapHdrToSdr,
+                CompatQuickFix::AllowHdrEncode,
+                CompatQuickFix::SwitchToRemux,
+            ]
+        );
+
+        let sdr_patch = CompatQuickFix::TonemapHdrToSdr.into_patch(&job);
+        let sdr_ov = sdr_patch.compat_overrides.expect("sdr compat_overrides");
+        assert!(sdr_ov.tonemap_hdr_to_sdr);
+        assert!(!sdr_ov.allow_hdr_encode);
+
+        let mut job_with_sdr = job.clone();
+        job_with_sdr.compat_overrides.tonemap_hdr_to_sdr = true;
+        let hdr_patch = CompatQuickFix::AllowHdrEncode.into_patch(&job_with_sdr);
+        let hdr_ov = hdr_patch.compat_overrides.expect("hdr compat_overrides");
+        assert!(hdr_ov.allow_hdr_encode);
+        assert!(!hdr_ov.tonemap_hdr_to_sdr);
     }
 }

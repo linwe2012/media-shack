@@ -26,8 +26,13 @@
   import ModeInspectPanel from './sidebar/ModeInspectPanel.svelte';
   import OrganizeSideRail from './organize/OrganizeSideRail.svelte';
   import OrganizeWorkspace from './organize/OrganizeWorkspace.svelte';
+  import LibrarySidebar from './platform/LibrarySidebar.svelte';
+  import LibraryInspector from './platform/LibraryInspector.svelte';
+  import LibraryContextMenu from './platform/LibraryContextMenu.svelte';
+  import BatchOrganizePanel from './platform/BatchOrganizePanel.svelte';
   import { encodeState, type EncodeRowsControllerHandle } from './encode/encode-state.svelte';
   import { chromeState } from './chrome/chrome.svelte';
+  import { emitAppEvent } from './chrome/events';
   import { settingsView } from './settings-view.svelte';
   import { tasksView } from './tasks-view.svelte';
   import type { BackgroundTaskPolicy } from './tasks-view.svelte';
@@ -104,7 +109,7 @@
 
   function updateBgPolicy(patch: Partial<BackgroundTaskPolicy>): void {
     const next: BackgroundTaskPolicy = { ...tasksView.policy, ...patch };
-    window.dispatchEvent(new CustomEvent('ms-bg-policy-update', { detail: { policy: next } }));
+    emitAppEvent('ms-bg-policy-update', { policy: next });
   }
 
   const BG_POLICY_ITEMS: Array<{
@@ -140,8 +145,8 @@
   });
 
   function openSettingsTab(): void {
-    window.dispatchEvent(new CustomEvent('ms-open-settings-tab'));
-    window.dispatchEvent(new CustomEvent('ms-request-switch-view', { detail: { view: 'settings' } }));
+    emitAppEvent('ms-open-settings-tab');
+    emitAppEvent('ms-request-switch-view', { view: 'settings' });
   }
 
   onMount(() => {
@@ -257,6 +262,10 @@
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z"/><path d="m21.854 2.147-10.94 10.939"/></svg>
           </button>
 
+          <button id="btn-delete-selected" class="btn btn-danger-outline btn-sm action-icon-btn" class:hidden={actions.forwardCount === 0} type="button" aria-label={`Delete ${actions.forwardCount} selected source video${actions.forwardCount === 1 ? "" : "s"}`} title={`Delete ${actions.forwardCount} selected source video${actions.forwardCount === 1 ? "" : "s"} (Trash or Permanent)`}>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
+          </button>
+
           <button id="btn-view-encode-stats" class="btn btn-secondary btn-sm action-icon-btn" class:hidden={!actions.statsLabel} class:active={actions.statsActive} aria-pressed={actions.statsActive} aria-label={actions.statsActive ? "Back to Video List" : "Stats & Graphs"} type="button" title={actions.statsActive ? "Back to Video List" : "Stats & Graphs"}>
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/></svg>
           </button>
@@ -318,7 +327,9 @@
                     class:is-folded={!chromeState.lineage.expanded}
                     class:is-rescanning={chromeState.lineage.rescanning}
                     disabled={chromeState.lineage.rescanning}
-                    title="Delta-rescan all attached folders for new, changed, or removed files"
+                    title={chromeState.lineage.rescanning && (chromeState.lineage.rescanStage || chromeState.lineage.rescanDetail)
+                      ? [chromeState.lineage.rescanStage, chromeState.lineage.rescanDetail].filter(Boolean).join(" — ")
+                      : "Delta-rescan all attached folders for new, changed, or removed files"}
                     onclick={chromeState.lineage.rescan}
                   >
                     {#if chromeState.lineage.rescanning && chromeState.lineage.rescanPercent !== null}
@@ -326,7 +337,7 @@
                     {/if}
                     {#if chromeState.lineage.rescanning}
                       <svg class="ms-spinner" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.219-8.56" stroke-linecap="round" /></svg>
-                      <span class="lineage-rescan-label">{chromeState.lineage.rescanPercent !== null ? `Rescanning ${chromeState.lineage.rescanPercent}%` : "Rescanning…"}</span>
+                      <span class="lineage-rescan-label">{chromeState.lineage.rescanPercent !== null ? `${chromeState.lineage.rescanStage || "Rescanning"} ${chromeState.lineage.rescanPercent}%` : `${chromeState.lineage.rescanStage || "Rescanning"}…`}</span>
                     {:else}
                       <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36" /><polyline points="21 3 21 9 15 9" /></svg>
                       <span class="lineage-rescan-label">{chromeState.lineage.sources.length > 1 ? "Rescan All" : "Rescan"}</span>
@@ -340,6 +351,27 @@
                 queueId={chromeState.lineage.queueId}
                 sources={chromeState.lineage.sources}
               />
+            {/if}
+            {#if chromeState.lineage && (chromeState.lineage.rescanning || chromeState.lineage.sources.some((s) => s.rescanning))}
+              <div class="stats-prog-banner" style="margin-top:6px;">
+                <div class="inline-row" style="justify-content:space-between;gap:10px;">
+                  <div class="inline-row" style="gap:8px;min-width:0;flex:1;">
+                    <svg class="ms-spinner" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.219-8.56" stroke-linecap="round" /></svg>
+                    <strong style="font-size:12px;white-space:nowrap;">{chromeState.lineage.rescanStage || "Rescanning folders"}</strong>
+                    {#if chromeState.lineage.rescanDetail}
+                      <span class="mono muted truncate" style="font-size:11px;" title={chromeState.lineage.rescanDetail}>{chromeState.lineage.rescanDetail}</span>
+                    {/if}
+                  </div>
+                  {#if chromeState.lineage.rescanPercent !== null}
+                    <span class="tabular-nums muted" style="font-size:11px;white-space:nowrap;">{chromeState.lineage.rescanPercent}%</span>
+                  {/if}
+                </div>
+                {#if chromeState.lineage.rescanPercent !== null}
+                  <div class="stats-prog-track" style="margin-top:4px;">
+                    <div class="stats-prog-fill" style:width={`${Math.max(4, Math.min(100, chromeState.lineage.rescanPercent))}%`}></div>
+                  </div>
+                {/if}
+              </div>
             {/if}
           </div>
 
@@ -703,7 +735,7 @@
                       <button id="btn-clear-completed" class="qp-row-menu-item hidden" role="menuitem" type="button">Remove finished</button>
                       <button id="btn-reset-col-sort" class="qp-row-menu-item hidden" role="menuitem" type="button" title="Restore original queue order">Reset Sort</button>
                       <div class="enc-actions-menu-sep" role="separator"></div>
-                      <button id="btn-reload-ffprobe-tab" class="qp-row-menu-item" role="menuitem" type="button" onclick={() => window.dispatchEvent(new CustomEvent('ms-reload-ffprobe', { detail: { scope: 'tab' } }))}>Reload ffprobe data</button>
+                      <button id="btn-reload-ffprobe-tab" class="qp-row-menu-item" role="menuitem" type="button" onclick={() => emitAppEvent('ms-reload-ffprobe', { scope: 'tab' })}>Reload ffprobe data</button>
                     </div>
                   </div>
                 </div>
@@ -824,27 +856,7 @@
                     </div>
 
                     <main class="library-workspace">
-                      <aside id="lib-sidebar" class="lib-sidebar">
-                        <div class="sb-section">
-                          <div class="sb-header"><span>Drives &amp; Volumes</span></div>
-                          <div id="lib-volumes-list" class="sb-list"></div>
-                        </div>
-                        <div class="sb-section">
-                          <div class="sb-header"><span>Library Roots</span></div>
-                          <div id="lib-roots-list" class="sb-list"></div>
-                        </div>
-                        <div class="sb-section">
-                          <div class="sb-header"><span>Virtual Collections</span></div>
-                          <div id="lib-collections-list" class="sb-list"></div>
-                        </div>
-                        <div class="sb-section">
-                          <div class="sb-header" style="display:flex;justify-content:space-between;align-items:center">
-                            <span>Tags</span>
-                            <button id="btn-manage-tags" class="btn btn-ghost btn-sm" type="button" title="Merge tags or add aliases" style="padding:1px 5px;font-size:10px">Manage</button>
-                          </div>
-                          <div id="lib-tags-list" class="sb-list"></div>
-                        </div>
-                      </aside>
+                      <LibrarySidebar />
                       <div class="resizer-v" data-target="lib-sidebar" data-side="left"></div>
 
                       <section class="lib-main">
@@ -867,9 +879,7 @@
 
                       <div class="resizer-v" data-target="lib-inspector" data-side="right"></div>
                       <aside id="lib-inspector" class="side-panel">
-                        <div id="lib-inspector-content" class="side-panel-content">
-                          <p class="muted">Select a media item to inspect metadata, tags, relationships, OCR text, and integrity.</p>
-                        </div>
+                        <LibraryInspector />
                       </aside>
                     </main>
                   </div>
@@ -927,10 +937,7 @@
                         <button id="btn-org-execute" class="btn btn-primary btn-sm" type="button" disabled title="Run Preview Changes first to review and enable execution">Execute Operation</button>
                       </div>
                     </section>
-                    <div id="org-controls-panel" class="config-strip"></div>
-                    <div id="org-preview-wrap" class="org-preview-wrap">
-                      <p class="muted">Select files in Catalog Library, configure a rename or folder template, and click Preview Changes.</p>
-                    </div>
+                    <BatchOrganizePanel />
                   </div>
 
                   <!-- Embedded Catalog People (Opt-In Face Grouping) -->
@@ -1048,7 +1055,7 @@
           <button
             type="button"
             class="btn btn-sm btn-secondary"
-            onclick={() => window.dispatchEvent(new CustomEvent('ms-settings-back'))}
+            onclick={() => emitAppEvent('ms-settings-back')}
           >← Back to Resource Tabs</button>
         </div>
       </section>
@@ -1164,7 +1171,7 @@
               lineagePopoverOpen = false;
               bgTasksPopoverOpen = !bgTasksPopoverOpen;
               if (bgTasksPopoverOpen) {
-                window.dispatchEvent(new CustomEvent('ms-bg-refresh-tasks'));
+                emitAppEvent('ms-bg-refresh-tasks');
               }
             }}
           >
@@ -1193,12 +1200,12 @@
                 </div>
                 <div class="status-lineage-pop-actions">
                   {#if bgAllPaused}
-                    <button type="button" class="btn btn-sm btn-secondary" onclick={() => window.dispatchEvent(new CustomEvent('ms-bg-resume-all'))}>Resume All</button>
+                    <button type="button" class="btn btn-sm btn-secondary" onclick={() => emitAppEvent('ms-bg-resume-all')}>Resume All</button>
                   {:else}
-                    <button type="button" class="btn btn-sm btn-secondary" onclick={() => window.dispatchEvent(new CustomEvent('ms-bg-pause-all'))}>Pause All</button>
+                    <button type="button" class="btn btn-sm btn-secondary" onclick={() => emitAppEvent('ms-bg-pause-all')}>Pause All</button>
                   {/if}
                   {#if bgActiveCount > 0 || bgManagedTasks.length > 0}
-                    <button type="button" class="btn btn-sm btn-danger-outline" onclick={() => window.dispatchEvent(new CustomEvent('ms-bg-stop-all'))}>Stop All</button>
+                    <button type="button" class="btn btn-sm btn-danger-outline" onclick={() => emitAppEvent('ms-bg-stop-all')}>Stop All</button>
                   {/if}
                 </div>
               </div>
@@ -1218,7 +1225,7 @@
                               <span class="muted">{chromeState.posterWarm.done}/{chromeState.posterWarm.total}</span>
                               {#if chromeState.posterWarm.active}
                                 <button type="button" class="btn btn-sm btn-ghost" onclick={() => updateBgPolicy({ previews_paused: !tasksView.policy.previews_paused })}>{tasksView.policy.previews_paused ? 'Resume' : 'Pause'}</button>
-                                <button type="button" class="btn btn-sm btn-danger-outline" onclick={() => window.dispatchEvent(new CustomEvent('ms-bg-stop-category', { detail: { category: 'previews' } }))}>Stop</button>
+                                <button type="button" class="btn btn-sm btn-danger-outline" onclick={() => emitAppEvent('ms-bg-stop-category', { category: 'previews' })}>Stop</button>
                               {:else}
                                 <span class="bg-state-pill">Complete</span>
                               {/if}
@@ -1234,7 +1241,7 @@
                                 <span class="bg-task-item-name truncate">{fileName}</span>
                                 {#if failure}
                                   <span class="bg-state-pill is-error" title={failure}>Failed</span>
-                                  <button type="button" class="btn btn-sm btn-ghost" onclick={() => window.dispatchEvent(new CustomEvent('ms-retry-poster', { detail: { jobId } }))}>Retry</button>
+                                  <button type="button" class="btn btn-sm btn-ghost" onclick={() => emitAppEvent('ms-retry-poster', { jobId })}>Retry</button>
                                 {:else if isDone}
                                   <span class="bg-state-pill is-done">Ready</span>
                                 {:else if isCurrent}
@@ -1288,11 +1295,11 @@
                             <span class="bg-task-item-actions tabular-nums">
                               <span class="muted">{Math.round(task.progress_pct)}%</span>
                               {#if task.state === 'paused'}
-                                <button type="button" class="btn btn-sm btn-ghost" onclick={() => window.dispatchEvent(new CustomEvent('ms-task-resume', { detail: { taskId: task.id } }))}>Resume</button>
+                                <button type="button" class="btn btn-sm btn-ghost" onclick={() => emitAppEvent('ms-task-resume', { taskId: task.id })}>Resume</button>
                               {:else}
-                                <button type="button" class="btn btn-sm btn-ghost" onclick={() => window.dispatchEvent(new CustomEvent('ms-task-pause', { detail: { taskId: task.id } }))}>Pause</button>
+                                <button type="button" class="btn btn-sm btn-ghost" onclick={() => emitAppEvent('ms-task-pause', { taskId: task.id })}>Pause</button>
                               {/if}
-                              <button type="button" class="btn btn-sm btn-danger-outline" onclick={() => window.dispatchEvent(new CustomEvent('ms-task-cancel', { detail: { taskId: task.id } }))}>Stop</button>
+                              <button type="button" class="btn btn-sm btn-danger-outline" onclick={() => emitAppEvent('ms-task-cancel', { taskId: task.id })}>Stop</button>
                             </span>
                           </div>
                           <div class="status-encode-item-bar"><div class="status-encode-item-fill" style:width={`${Math.max(3, Math.min(100, task.progress_pct))}%`}></div></div>
@@ -1412,7 +1419,7 @@
             class:sandbox-warn={!settingsView.devSandboxEnabled}
             type="button"
             title={settingsView.devSandboxEnabled ? "Sandbox Mode is ON (Dev) — click to allow external local files" : "Sandbox Mode is OFF (Dev: Local) — click to re-enable Dev Sandbox Mode"}
-            onclick={() => window.dispatchEvent(new CustomEvent("ms-settings-dev-sandbox", { detail: { enabled: !settingsView.devSandboxEnabled } }))}
+            onclick={() => emitAppEvent("ms-settings-dev-sandbox", { enabled: !settingsView.devSandboxEnabled })}
           >
             <span
               class="status-bar-dot"
@@ -1442,7 +1449,7 @@
             type="button"
             title="Open Command Palette (Cmd/Ctrl+P)"
             aria-label="Open Command Palette"
-            onclick={() => window.dispatchEvent(new CustomEvent("ms-open-command-palette"))}
+            onclick={() => emitAppEvent("ms-open-command-palette")}
           >
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M15 6v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3V6a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3" />
@@ -1467,7 +1474,7 @@
   </div>
 
   <!-- Context Menu -->
-  <div id="ctx-menu" class="ctx-menu hidden" role="menu"></div>
+  <LibraryContextMenu />
 
   <ColFilterPopover />
   <Overlays />

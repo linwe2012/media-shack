@@ -4,7 +4,9 @@ use super::state::*;
 use super::MediaShackApp;
 use crate::db::JobRowSummary;
 use crate::models::{JobProgressEvent, JobStatus};
+use crate::queue_ops::PendingJobPatch;
 use crate::ui::components::*;
+use crate::ui::job_details::issue_mentions_pix_fmt;
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
@@ -792,8 +794,12 @@ impl MediaShackApp {
                                 }))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if !qid_pause.is_empty() {
-                                        let _ = this.backend.pause_after_current(&qid_pause);
-                                        this.reload_meta_only(cx);
+                                        if let Err(err) = this.backend.pause_after_current(&qid_pause) {
+                                            this.set_error(err);
+                                            cx.notify();
+                                        } else {
+                                            this.reload_meta_only(cx);
+                                        }
                                     }
                                 }))
                                 .child(lucide_icon(IconName::Pause, 12.0, Palette::muted()))
@@ -1147,11 +1153,21 @@ impl MediaShackApp {
                                         if cur_qid != qid_click {
                                             let backend_bg = this.backend.clone();
                                             let qid_bg = qid_click.clone();
-                                            cx.background_executor()
-                                                .spawn(async move {
-                                                    let _ = backend_bg.select_queue_tab(&qid_bg);
-                                                })
-                                                .detach();
+                                            cx.spawn(async move |this, cx| {
+                                                let res = cx
+                                                    .background_executor()
+                                                    .spawn(async move {
+                                                        backend_bg.select_queue_tab(&qid_bg)
+                                                    })
+                                                    .await;
+                                                if let Err(err) = res {
+                                                    let _ = this.update(cx, |app, cx| {
+                                                        app.set_error(err);
+                                                        cx.notify();
+                                                    });
+                                                }
+                                            })
+                                            .detach();
                                             if let Some(ref mut meta) = this.meta {
                                                 meta.active_queue_id = qid_click.clone();
                                             }
@@ -1759,6 +1775,167 @@ impl MediaShackApp {
                                         cx.notify();
                                     }))
                                     .child("Clear Selection"),
+                            )
+                        })
+                        .when(self.filter.cached_status_counts.4 > 0, |el| {
+                            el.child(
+                                div()
+                                    .id("btn-fix-pix-fmt-tab")
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .px(px(9.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .bg(Palette::warn_soft())
+                                    .border_1()
+                                    .border_color(Palette::warn())
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(Palette::warn())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.transcode.batch_compat_fixing {
+                                            return;
+                                        }
+                                        let qid = this.active_queue_id();
+                                        let rows = this.active_rows().cloned();
+                                        let Some(rows) = rows else {
+                                            return;
+                                        };
+                                        let selected_attn: Vec<String> = rows
+                                            .iter()
+                                            .filter(|j| {
+                                                j.status == JobStatus::NeedsAttention
+                                                    && this.selected_ids.contains(&j.id)
+                                            })
+                                            .map(|j| j.id.clone())
+                                            .collect();
+                                        let target_ids: Vec<String> = if selected_attn.is_empty() {
+                                            rows.iter()
+                                                .filter(|j| j.status == JobStatus::NeedsAttention)
+                                                .map(|j| j.id.clone())
+                                                .collect()
+                                        } else {
+                                            selected_attn
+                                        };
+                                        this.transcode.enc_actions_menu_open = false;
+                                        if target_ids.is_empty() {
+                                            this.set_status(
+                                                "No Needs Attention jobs found in this tab.",
+                                            );
+                                            cx.notify();
+                                            return;
+                                        }
+                                        this.transcode.batch_compat_fixing = true;
+                                        this.set_status(
+                                            "Enabling 4:2:0 conversion on gated videos…",
+                                        );
+                                        cx.notify();
+                                        let backend = this.backend.clone();
+                                        cx.spawn(async move |this, cx| {
+                                            let qid_bg = qid.clone();
+                                            let res = cx
+                                                .background_executor()
+                                                .spawn(async move {
+                                                    let mut updated_count = 0usize;
+                                                    let mut last_err: Option<String> = None;
+                                                    for jid in &target_ids {
+                                                        let Ok(Some(job)) = backend.get_job(jid) else {
+                                                            continue;
+                                                        };
+                                                        if !job.status.is_pending_editable()
+                                                            || job.compat_overrides.allow_pix_fmt_convert
+                                                        {
+                                                            continue;
+                                                        }
+                                                        let needs_pix_fix = job
+                                                            .plan
+                                                            .as_ref()
+                                                            .is_some_and(|p| {
+                                                                p.issues.iter().any(issue_mentions_pix_fmt)
+                                                            });
+                                                        if !needs_pix_fix {
+                                                            continue;
+                                                        }
+                                                        let mut ov = job.compat_overrides.clone();
+                                                        ov.allow_pix_fmt_convert = true;
+                                                        let patch = PendingJobPatch {
+                                                            recipe: None,
+                                                            compat_overrides: Some(ov),
+                                                            destination_path: None,
+                                                        };
+                                                        match backend.update_pending_job(jid, patch) {
+                                                            Ok(_) => updated_count += 1,
+                                                            Err(err) => last_err = Some(err),
+                                                        }
+                                                    }
+                                                    let meta = backend.ui_meta_snapshot()?;
+                                                    let rows = if qid_bg.is_empty() {
+                                                        Vec::new()
+                                                    } else {
+                                                        backend.load_tab_rows(&qid_bg)?
+                                                    };
+                                                    Ok::<_, String>((
+                                                        updated_count,
+                                                        last_err,
+                                                        meta,
+                                                        rows,
+                                                    ))
+                                                })
+                                                .await;
+                                            let _ = this.update(cx, |app, cx| {
+                                                app.transcode.batch_compat_fixing = false;
+                                                match res {
+                                                    Ok((updated_count, last_err, meta, rows)) => {
+                                                        app.transcode.active_progress =
+                                                            meta.active_progress.clone();
+                                                        app.meta = Some(meta);
+                                                        if !qid.is_empty() {
+                                                            app.tab_rows_cache
+                                                                .insert(qid.clone(), Arc::new(rows));
+                                                        }
+                                                        app.last_from_cache = false;
+                                                        app.rebuild_filtered_cache();
+                                                        if let Some(detail_id) =
+                                                            app.transcode.detail_job_id.clone()
+                                                        {
+                                                            app.transcode.detail_job_record = app
+                                                                .backend
+                                                                .get_job(&detail_id)
+                                                                .ok()
+                                                                .flatten();
+                                                        }
+                                                        if let Some(err) = last_err {
+                                                            if updated_count > 0 {
+                                                                app.set_error(format!(
+                                                                    "Updated {updated_count} job(s), but encountered an error: {err}"
+                                                                ));
+                                                            } else {
+                                                                app.set_error(err);
+                                                            }
+                                                        } else if updated_count > 0 {
+                                                            app.set_status(format!(
+                                                                "Approved 4:2:0 pixel-format conversion for {updated_count} job(s)."
+                                                            ));
+                                                        } else {
+                                                            app.set_status(
+                                                                "No pixel-format gated jobs needed updating.",
+                                                            );
+                                                        }
+                                                    }
+                                                    Err(err) => app.set_error(err),
+                                                }
+                                                cx.notify();
+                                            });
+                                        })
+                                        .detach();
+                                    }))
+                                    .child(if self.transcode.batch_compat_fixing {
+                                        "Converting to 4:2:0…"
+                                    } else {
+                                        "Convert Gated → 4:2:0"
+                                    }),
                             )
                         })
                         .when(self.filter.cached_modern_count > 0, |el| {

@@ -1,8 +1,9 @@
 <script lang="ts">
   import { duplicateView } from './duplicate-view.svelte';
+  import { emitAppEvent } from './chrome/events';
 
   function select(groupId: string): void {
-    window.dispatchEvent(new CustomEvent('ms-duplicate-group-select', { detail: { groupId } }));
+    emitAppEvent('ms-duplicate-group-select', { groupId });
   }
 
   function bytes(value: number): string {

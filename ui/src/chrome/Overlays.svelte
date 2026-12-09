@@ -10,11 +10,25 @@
   import StagedCompareModal from './modals/StagedCompareModal.svelte';
   import ResolveStagedModal from './modals/ResolveStagedModal.svelte';
   import BatchResolveModal from './modals/BatchResolveModal.svelte';
+  import SavePresetModal from './modals/SavePresetModal.svelte';
   import { chromeState, dismissToast } from './chrome.svelte';
 
   const modal = $derived(chromeState.modal);
   let modalBoxEl: HTMLDivElement | null = $state(null);
   let previousFocus: HTMLElement | null = null;
+  let copiedToastId = $state<number | null>(null);
+
+  async function copyToastMessage(id: number, message: string) {
+    try {
+      await navigator.clipboard.writeText(message);
+      copiedToastId = id;
+      setTimeout(() => {
+        if (copiedToastId === id) copiedToastId = null;
+      }, 1500);
+    } catch {
+      // Ignore clipboard failures
+    }
+  }
 
   const FOCUSABLE_SELECTOR = [
     'a[href]',
@@ -98,17 +112,32 @@
   {#each chromeState.toasts as toast (toast.id)}
     {@const action = toast.action}
     <div class={`toast-item ${toast.tone}`} role="status" aria-atomic="true">
-      <span>{toast.message}</span>
-      {#if action}
+      <span class="toast-msg">{toast.message}</span>
+      <div class="toast-actions">
+        {#if action}
+          <button
+            type="button"
+            class="btn btn-sm toast-action-btn"
+            onclick={() => {
+              action.onClick();
+              dismissToast(toast.id);
+            }}
+          >{action.label}</button>
+        {/if}
         <button
           type="button"
-          class="btn btn-sm toast-action-btn"
-          onclick={() => {
-            action.onClick();
-            dismissToast(toast.id);
-          }}
-        >{action.label}</button>
-      {/if}
+          class="toast-copy-btn"
+          title="Copy message"
+          onclick={() => void copyToastMessage(toast.id, toast.message)}
+        >{copiedToastId === toast.id ? 'Copied' : 'Copy'}</button>
+        <button
+          type="button"
+          class="toast-close-btn"
+          title="Dismiss"
+          aria-label="Dismiss message"
+          onclick={() => dismissToast(toast.id)}
+        >×</button>
+      </div>
     </div>
   {/each}
 </div>
@@ -170,6 +199,8 @@
               </div>
               <button type="submit" class="hidden">Save</button>
             </form>
+          {:else if modal.body.kind === "savePreset"}
+            <SavePresetModal state={modal.body.state} />
           {:else if modal.body.kind === "message"}
             {#each modal.body.paragraphs as p, idx (idx)}
               <p
@@ -334,10 +365,16 @@
       {/key}
       <div class="modal-foot">
         {#key modal}
-          {#each modal.buttons as button (button.label)}
+          {#each modal.buttons as button, idx (idx)}
             <!-- svelte-ignore a11y_autofocus (existing explicit action for dialogs) -->
-            <button type="button" class={button.cls || 'btn'} disabled={button.disabled} autofocus={button.autofocus} onclick={button.onClick}>
-              {button.label}
+            <button
+              type="button"
+              class={button.getCls?.() ?? button.cls ?? 'btn'}
+              disabled={button.getDisabled?.() ?? button.disabled}
+              autofocus={button.autofocus}
+              onclick={button.onClick}
+            >
+              {button.getLabel?.() ?? button.label}
             </button>
           {/each}
         {/key}

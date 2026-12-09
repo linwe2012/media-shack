@@ -30,5 +30,6 @@ pub mod verify;
 pub use app_service::AppService;
 pub use queue_rescan::{
     capture_file_identity_with_hash_cache, reconcile_queue_rescan_identities,
-    QueueRescanIdentityReport,
+    reconcile_queue_rescan_identities_with_status, QueueRescanIdentityReport,
+    RescanIdentityProgress,
 };

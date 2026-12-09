@@ -176,7 +176,9 @@
                     class="lineage-rescan-btn"
                     class:is-rescanning={src.rescanning}
                     disabled={src.rescanning || src.removing}
-                    title={`Rescan ${src.path}`}
+                    title={src.rescanning && (src.rescanStage || src.rescanDetail)
+                      ? [src.rescanStage, src.rescanDetail].filter(Boolean).join(" — ")
+                      : `Rescan ${src.path}`}
                     onclick={src.rescan}
                   >
                     {#if src.rescanning && src.rescanPercent !== null}

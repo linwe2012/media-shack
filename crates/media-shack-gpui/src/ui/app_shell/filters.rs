@@ -118,7 +118,7 @@ impl MediaShackApp {
         }
     }
 
-    pub(in crate::ui) fn persist_ui_filters(&self) {
+    pub(in crate::ui) fn persist_ui_filters(&mut self) {
         let mode_str = match self.filter.search_mode {
             SearchMode::Name => "name",
             SearchMode::Path => "path",
@@ -150,7 +150,7 @@ impl MediaShackApp {
             TextIncludeMatch::All => "all",
             TextIncludeMatch::Any => "any",
         };
-        let _ = self.backend.save_ui_filters(
+        if let Err(err) = self.backend.save_ui_filters(
             "gpui",
             serde_json::json!({
                 "search_mode": mode_str,
@@ -165,7 +165,9 @@ impl MediaShackApp {
                 "text_rules": rules_json,
                 "text_include_match": inc_match_str,
             }),
-        );
+        ) {
+            self.set_error(format!("Failed to save UI filters: {err}"));
+        }
     }
 
     pub(in crate::ui) fn text_rule_placeholder(&self) -> &'static str {
@@ -655,29 +657,31 @@ impl MediaShackApp {
             return;
         }
         if self.palette.palette_open {
+            let queue_view_active = self.transcode.queue_view_active;
             match key {
                 "escape" => {
                     self.palette.palette_open = false;
                     cx.notify();
                 }
                 "down" => {
-                    let max_i = self.palette_actions().len().saturating_sub(1);
-                    self.palette.palette_selected_idx = (self.palette.palette_selected_idx + 1).min(max_i);
-                    cx.notify();
+                    self.palette
+                        .palette_view
+                        .update(cx, |v, cx| v.move_selection(1, queue_view_active, cx));
                 }
                 "up" => {
-                    self.palette.palette_selected_idx = self.palette.palette_selected_idx.saturating_sub(1);
-                    cx.notify();
+                    self.palette
+                        .palette_view
+                        .update(cx, |v, cx| v.move_selection(-1, queue_view_active, cx));
                 }
                 "enter" => {
-                    let actions = self.palette_actions();
-                    if let Some(act) = actions
-                        .get(self.palette.palette_selected_idx)
-                        .or_else(|| actions.first())
-                    {
-                        let run = act.run;
+                    let action = self
+                        .palette
+                        .palette_view
+                        .read(cx)
+                        .selected_action(queue_view_active);
+                    if let Some(act) = action {
                         self.palette.palette_open = false;
-                        (run)(self, window, cx);
+                        (act.run)(self, window, cx);
                     }
                 }
                 _ => {}
@@ -705,6 +709,20 @@ impl MediaShackApp {
                         changed = true;
                     }
                     if self.palette.rename_tab_id.take().is_some() {
+                        changed = true;
+                    }
+                    if !self.palette.rename_video_busy
+                        && self.palette.rename_video_job_id.take().is_some()
+                    {
+                        changed = true;
+                    }
+                    if self
+                        .palette
+                        .delete_source_modal
+                        .as_ref()
+                        .is_some_and(|m| !m.busy)
+                    {
+                        self.palette.delete_source_modal = None;
                         changed = true;
                     }
                     if self.palette.save_name_kind.take().is_some() {
@@ -815,6 +833,40 @@ impl MediaShackApp {
                     if let Some(id) = self.selected_job_id.clone() {
                         self.toggle_filtered_job_selection(&id, false);
                         cx.notify();
+                    }
+                }
+                "f2"
+                    if !self.settings.settings_open
+                        && !self.library_view_active
+                        && self.palette.rename_video_job_id.is_none()
+                        && self.palette.delete_source_modal.is_none()
+                        && self.palette.rename_tab_id.is_none()
+                        && self.palette.save_name_kind.is_none() =>
+                {
+                    if let Some(id) = self.selected_job_id.clone() {
+                        self.open_rename_video_modal(id, window, cx);
+                    }
+                }
+                "backspace" | "delete"
+                    if (key == "delete"
+                        || ev.keystroke.modifiers.platform
+                        || ev.keystroke.modifiers.control)
+                        && !self.settings.settings_open
+                        && !self.library_view_active
+                        && self.palette.rename_video_job_id.is_none()
+                        && self.palette.delete_source_modal.is_none()
+                        && self.palette.rename_tab_id.is_none()
+                        && self.palette.save_name_kind.is_none() =>
+                {
+                    let ids: Vec<String> = if !self.selected_ids.is_empty() {
+                        self.selected_ids.iter().cloned().collect()
+                    } else if let Some(id) = self.selected_job_id.clone() {
+                        vec![id]
+                    } else {
+                        Vec::new()
+                    };
+                    if !ids.is_empty() {
+                        self.open_delete_source_modal(ids, cx);
                     }
                 }
                 _ => {}

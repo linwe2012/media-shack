@@ -1,5 +1,7 @@
 import { mount, type Component } from 'svelte';
 import { showToast } from './chrome/chrome.svelte';
+import { emitAppEvent, onAppEvent } from './chrome/events';
+import { platformUi, type AssetDetail, type CatalogEntry, type FileOperationPreview, type OrganizationHistory } from './platform/platform-ui.svelte';
 import LibraryItems from './LibraryItems.svelte';
 import PeopleGroups from './PeopleGroups.svelte';
 import PeopleDetail from './PeopleDetail.svelte';
@@ -48,7 +50,7 @@ import {
 } from './settings-view.svelte';
 import { duplicateView, setDuplicateFrame, setDuplicateGroups, setDuplicateLoadError, clearDuplicateFrames } from './duplicate-view.svelte';
 import { setIntegrityHistory, setRepairDiagnosis, setRepairResult, type IntegrityHistory as IntegrityHistoryRecord, type RepairDiagnosis, type RepairResult as RepairResultData } from './repair-view.svelte';
-import { setTasksView, type CacheStats, type ResourceBudgets, type TaskRecord } from './tasks-view.svelte';
+import { setBackgroundPolicy, setTasksView, tasksView, type BackgroundTaskPolicy, type CacheStats, type ResourceBudgets, type TaskRecord } from './tasks-view.svelte';
 
 type AccentName = 'neutral' | 'amber' | 'sage' | 'custom';
 interface WindowMaterialInfo {
@@ -59,18 +61,14 @@ interface WindowMaterialInfo {
   supports_mica: boolean;
 }
 
-type CatalogEntry = LibraryItem & { asset_id: string; file_key: string; tags: Array<LibraryItem['tags'][number]> };
-interface AssetDetail { entry: CatalogEntry; relationships: Array<{ relationship_type: string }>; ocr_snippets: string[]; }
 interface IntegrityCheck { status: string; details: string | null; }
 interface MetadataSyncReport { target: string; status: string; message: string; }
 interface BlackFrozenReport { sampled_frames: number; black_ratio: number; frozen_intervals: Array<[number, number]>; }
 interface TrashPreviewItem { filename: string; parent_dir: string; size_bytes: number; eligible: boolean; reason: string | null; }
 interface TrashPreviewPlan { items: TrashPreviewItem[]; trash_supported: boolean; trash_support_error: string | null; eligible_count: number; total_bytes: number; blocked_count: number; plan_id: string; }
 interface TrashResult { outcomes: Array<{ moved: boolean; filename: string; error: string | null }>; moved_count: number; failed_count: number; }
-interface FileOperationPreview { plan_id: string | null; items: Array<{ old_path: string; new_path: string; op_kind: string; validation_error: string | null; cross_volume: boolean }>; valid_count: number; error_count: number; collision_count: number; }
 interface LlmProposal { summary: string; suggested_tags: Array<[string, string[]]>; rename_preview: FileOperationPreview | null; move_preview: FileOperationPreview | null; }
 interface OrganizationExecuteResult { errors: string[]; succeeded: number; failed: number; }
-interface OrganizationHistory { id: string; created_at: number; summary: string; entries: unknown[]; state: string; }
 interface CacheBudgetStats extends CacheStats {}
 
 export function startPlatform() {
@@ -132,8 +130,7 @@ export function startPlatform() {
   const tasksRoot = document.getElementById('tasks-workspace');
   if (tasksRoot) mount(TasksWorkspace as Component<Record<string, never>>, { target: tasksRoot, renderer: undefined });
 
-  window.addEventListener('ms-library-sort', (event) => {
-    const column = (event as CustomEvent<{ column: LibraryColumn }>).detail.column;
+  onAppEvent('ms-library-sort', ({ column }) => {
     const sortMap: Partial<Record<LibraryColumn, string>> = { size: 'size', duration: 'duration', resolution: 'resolution', codec: 'codec', bitrate: 'bitrate', filename: 'filename' };
     const sortBy = sortMap[column];
     if (!sortBy) return;
@@ -141,45 +138,38 @@ export function startPlatform() {
     else { state.filter.sort_by = sortBy; state.filter.sort_dir = 'asc'; }
     refreshLibrary();
   });
-  window.addEventListener('ms-library-select', (event) => {
-    const detail = (event as CustomEvent<{ item: LibraryItem; index: number; shiftKey: boolean; ctrlKey: boolean; metaKey: boolean; checkbox: boolean }>).detail;
+  onAppEvent('ms-library-select', (detail) => {
     handleRowSelect(detail.item, detail.index, state.semanticResults ? libraryViewItems() : state.catalogPage.items, {
       shiftKey: detail.shiftKey, ctrlKey: detail.ctrlKey, metaKey: detail.metaKey, target: { type: detail.checkbox ? 'checkbox' : 'row' },
     });
   });
-  window.addEventListener('ms-library-context', (event) => {
-    const detail = (event as CustomEvent<{ item: LibraryItem; x: number; y: number }>).detail;
+  onAppEvent('ms-library-context', (detail) => {
     if (!state.selectedFileKeys.has(detail.item.file_key)) {
       state.selectedFileKeys.clear(); state.selectedFileKeys.add(detail.item.file_key); state.activeFileKey = detail.item.file_key;
       renderLibraryItems(); updateSelectionPill();
     }
     openLibraryContextMenu(detail.x, detail.y, detail.item);
   });
-  window.addEventListener('ms-library-select-all', (event) => {
-    const selected = (event as CustomEvent<{ selected: boolean }>).detail.selected;
+  onAppEvent('ms-library-select-all', ({ selected }) => {
     const items = libraryViewItems();
     items.forEach((item) => selected ? state.selectedFileKeys.add(item.file_key) : state.selectedFileKeys.delete(item.file_key));
     renderLibraryItems(); updateSelectionPill();
   });
-  window.addEventListener('ms-face-group-select', (event) => {
-    state.selectedFaceGroupId = (event as CustomEvent<{ id: string }>).detail.id;
+  onAppEvent('ms-face-group-select', ({ id }) => {
+    state.selectedFaceGroupId = id;
     refreshPeopleView();
   });
-  window.addEventListener('ms-face-label', (event) => {
-    const { id, label } = (event as CustomEvent<{ id: string; label: string }>).detail;
+  onAppEvent('ms-face-label', ({ id, label }) => {
     void invoke('faces_label_group', { groupId: id, label }).then(refreshPeopleView);
   });
-  window.addEventListener('ms-face-merge', (event) => {
-    const { id } = (event as CustomEvent<{ id: string }>).detail;
+  onAppEvent('ms-face-merge', ({ id }) => {
     const target = prompt('Target group ID to merge into:', state.faceGroups.find((group) => group.id !== id)?.id || '');
     if (target) void invoke('faces_merge_groups', { sourceGroupId: id, targetGroupId: target }).then(refreshPeopleView);
   });
-  window.addEventListener('ms-face-split', (event) => {
-    const { id } = (event as CustomEvent<{ id: string }>).detail;
+  onAppEvent('ms-face-split', ({ id }) => {
     void invoke('faces_split_observation', { observationId: id }).then(refreshPeopleView);
   });
-  window.addEventListener('ms-face-exclude', (event) => {
-    const { id } = (event as CustomEvent<{ id: string }>).detail;
+  onAppEvent('ms-face-exclude', ({ id }) => {
     void invoke('faces_exclude_observation', { observationId: id }).then(refreshPeopleView);
   });
 
@@ -251,11 +241,6 @@ export function startPlatform() {
     confirmReplaceLargerSessionMuted: false,
     tableFontSize: Math.min(16, Math.max(9, Number(localStorage.getItem("ms_table_font_size")) || 11)),
   };
-
-  function esc(s) {
-    if (s === null || s === undefined) return "";
-    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-  }
 
   function fmtBytes(bytes) {
     if (bytes === null || bytes === undefined) return "—";
@@ -523,7 +508,7 @@ export function startPlatform() {
     document.querySelectorAll<HTMLElement>(".nav-view").forEach((el) => {
       el.classList.toggle("hidden", el.id !== `view-${next}`);
     });
-    window.dispatchEvent(new CustomEvent("ms-view-changed", { detail: { view: next } }));
+    emitAppEvent("ms-view-changed", { view: next });
     if (next === "settings") {
       refreshSettingsView();
       if (!state.updateDownloading) {
@@ -532,12 +517,12 @@ export function startPlatform() {
     }
   }
 
-  window.addEventListener("ms-request-switch-view", (e) => {
-    if (e.detail?.view) switchView(e.detail.view);
+  onAppEvent("ms-request-switch-view", (detail) => {
+    if (detail?.view) switchView(detail.view);
   });
 
-  window.addEventListener("ms-org-tool-activated", (e) => {
-    const tool = e.detail?.tool;
+  onAppEvent("ms-org-tool-activated", (detail) => {
+    const tool = detail?.tool;
     state.activeOrgTool = tool || null;
     if (tool === "library") refreshLibrary();
     if (tool === "catalog_dups") refreshDuplicates();
@@ -546,12 +531,12 @@ export function startPlatform() {
     if (tool === "integrity") refreshRepairView();
     if (tool === "tasks") refreshTasksView();
   });
-  window.addEventListener("ms-org-tool-deactivated", () => {
+  onAppEvent("ms-org-tool-deactivated", () => {
     state.activeOrgTool = null;
   });
 
   function openOrganizeSubtab(subtab) {
-    window.dispatchEvent(new CustomEvent("ms-open-organize-subtab", { detail: { subtab } }));
+    emitAppEvent("ms-open-organize-subtab", { subtab });
   }
 
   function updateSelectionPill() {
@@ -617,7 +602,7 @@ export function startPlatform() {
       const nextFaces = Boolean(faceEnabled);
       if (state.lastFacesEnabled !== nextFaces) {
         state.lastFacesEnabled = nextFaces;
-        window.dispatchEvent(new CustomEvent("ms-faces-enabled-changed", { detail: { enabled: nextFaces } }));
+        emitAppEvent("ms-faces-enabled-changed", { enabled: nextFaces });
       }
 
       void stats;
@@ -648,110 +633,51 @@ export function startPlatform() {
   }
 
   function renderLibrarySidebar() {
-    const volList = $("lib-volumes-list");
-    volList.innerHTML = "";
-    for (const v of state.volumes) {
-      const row = document.createElement("div");
-      row.className = "sb-item";
-      row.innerHTML = `<span><span class="dot ${v.is_online ? "ok" : "err"}" style="display:inline-block;margin-right:5px"></span>${esc(v.mount_point)}</span><span class="muted">${v.is_online ? fmtBytes(v.free_bytes) : "Offline"}</span>`;
-      volList.appendChild(row);
-    }
-
-    const rootList = $("lib-roots-list");
-    rootList.innerHTML = "";
-    const allBtn = document.createElement("button");
-    allBtn.type = "button";
-    allBtn.className = "sb-item" + (!state.filter.root_id && !state.activeCollectionId ? " active" : "");
-    allBtn.textContent = "All Indexed Media";
-    allBtn.onclick = () => {
-      state.filter.root_id = null;
-      state.activeCollectionId = null;
-      state.filter.offset = 0;
-      refreshLibrary();
-    };
-    rootList.appendChild(allBtn);
-
-    for (const r of state.roots) {
-      const wrap = document.createElement("div");
-      wrap.className = "sb-item" + (state.filter.root_id === r.id ? " active" : "");
-      const lbl = document.createElement("span");
-      lbl.textContent = r.label || r.path;
-      lbl.title = r.path;
-      lbl.style.flex = "1";
-      lbl.style.overflow = "hidden";
-      lbl.style.textOverflow = "ellipsis";
-      lbl.onclick = () => {
-        state.filter.root_id = r.id;
+    platformUi.sidebar = {
+      volumes: state.volumes,
+      roots: state.roots,
+      collections: state.collections,
+      tags: state.tags,
+      activeRootId: state.filter.root_id,
+      activeCollectionId: state.activeCollectionId,
+      includeTags: state.filter.include_tags,
+      onSelectAll: () => {
+        state.filter.root_id = null;
         state.activeCollectionId = null;
         state.filter.offset = 0;
         refreshLibrary();
-      };
-      const scanBtn = document.createElement("button");
-      scanBtn.type = "button";
-      scanBtn.className = "btn btn-ghost btn-sm";
-      scanBtn.textContent = "↻";
-      scanBtn.title = "Rescan root";
-      scanBtn.onclick = async (e) => {
-        e.stopPropagation();
-        await invoke("catalog_scan_root", { rootId: r.id, targetLevel: 1 });
+      },
+      onSelectRoot: (rootId) => {
+        state.filter.root_id = rootId;
+        state.activeCollectionId = null;
+        state.filter.offset = 0;
+        refreshLibrary();
+      },
+      onRescanRoot: async (rootId) => {
+        await invoke("catalog_scan_root", { rootId, targetLevel: 1 });
         refreshTasksView();
-      };
-      wrap.appendChild(lbl);
-      wrap.appendChild(scanBtn);
-      rootList.appendChild(wrap);
-    }
-
-    const colList = $("lib-collections-list");
-    colList.innerHTML = "";
-    for (const c of state.collections) {
-      const row = document.createElement("div");
-      row.className = "sb-item" + (state.activeCollectionId === c.id ? " active" : "");
-      const lbl = document.createElement("span");
-      lbl.textContent = c.name;
-      lbl.style.flex = "1";
-      lbl.onclick = () => {
+      },
+      onSelectCollection: (c) => {
         state.activeCollectionId = c.id;
         state.filter = { ...state.filter, ...c.filter, offset: 0 };
         localStorage.setItem("ms_lib_filter", JSON.stringify(state.filter));
         refreshLibrary();
-      };
-      row.appendChild(lbl);
-      if (!c.is_builtin) {
-        const del = document.createElement("button");
-        del.type = "button";
-        del.className = "btn btn-ghost btn-sm";
-        del.textContent = "×";
-        del.title = "Delete collection";
-        del.onclick = async (ev) => {
-          ev.stopPropagation();
-          await invoke("collections_delete", { id: c.id });
-          if (state.activeCollectionId === c.id) state.activeCollectionId = null;
-          refreshLibrary();
-        };
-        row.appendChild(del);
-      }
-      colList.appendChild(row);
-    }
-
-    const tagList = $("lib-tags-list");
-    tagList.innerHTML = "";
-    for (const t of state.tags.slice(0, 40)) {
-      const active = state.filter.include_tags.includes(t.name);
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "sb-item" + (active ? " active" : "");
-      btn.innerHTML = `<span>${esc(t.name)}</span><span class="muted">${t.usage_count}</span>`;
-      btn.onclick = () => {
-        if (active) {
-          state.filter.include_tags = state.filter.include_tags.filter((x) => x !== t.name);
-        } else {
-          state.filter.include_tags = [...state.filter.include_tags, t.name];
-        }
+      },
+      onDeleteCollection: async (id) => {
+        await invoke("collections_delete", { id });
+        if (state.activeCollectionId === id) state.activeCollectionId = null;
+        refreshLibrary();
+      },
+      onToggleTag: (tagName) => {
+        const active = state.filter.include_tags.includes(tagName);
+        state.filter.include_tags = active
+          ? state.filter.include_tags.filter((x) => x !== tagName)
+          : [...state.filter.include_tags, tagName];
         state.filter.offset = 0;
         refreshLibrary();
-      };
-      tagList.appendChild(btn);
-    }
+      },
+      onManageTags: platformUi.sidebar.onManageTags,
+    };
   }
 
   function libraryViewItems(): LibraryItem[] {
@@ -813,132 +739,110 @@ export function startPlatform() {
     loadInspector(item.file_key);
   }
 
-  async function loadInspector(fileKey) {
-    const box = $("lib-inspector-content");
+  let inspectorLoadSeq = 0;
+
+  async function loadInspector(fileKey: string) {
+    const seq = ++inspectorLoadSeq;
     try {
       const detail = await invoke<AssetDetail>("catalog_get_asset_detail", { fileKey });
+      if (seq !== inspectorLoadSeq) return;
       const e = detail.entry;
-      const turl = thumbUrlFromAbs(e.thumbnail_path);
-      const tagChips = (e.tags || [])
-        .map((t) => `<span class="tag-chip ${t.source === "ai_suggested" ? "ai" : ""}">${esc(t.name)}<button data-rm-tag="${esc(t.id)}" title="Remove tag">×</button></span>`)
-        .join("");
-      const relHtml = detail.relationships.length
-        ? detail.relationships.map((r) => `<div class="muted">${esc(r.relationship_type)}</div>`).join("")
-        : `<span class="muted">None</span>`;
-      const ocrHtml = detail.ocr_snippets.length
-        ? detail.ocr_snippets.map((o) => `<span class="tag-chip">${esc(o)}</span>`).join("")
-        : `<span class="muted">No OCR text extracted</span>`;
-
-      box.innerHTML = `
-        <div class="side-section">
-          ${turl ? `<img src="${turl}" style="width:100%;max-height:160px;object-fit:contain;border-radius:6px;background:#000;margin-bottom:8px" />` : ""}
-          <h3 style="word-break:break-all">${esc(e.filename)}</h3>
-          <div class="mono muted" style="word-break:break-all;margin-bottom:6px">${esc(e.path)}</div>
-          <div class="inline-row">
-            <button id="insp-reveal" class="btn btn-ghost btn-sm" type="button">Reveal</button>
-            <button id="insp-open" class="btn btn-ghost btn-sm" type="button">Play</button>
-            <button id="insp-verify" class="btn btn-ghost btn-sm" type="button">Verify</button>
-            <button id="insp-repair" class="btn btn-ghost btn-sm" type="button">Repair</button>
-          </div>
-        </div>
-        <div class="side-section">
-          <h3>Metadata</h3>
-          <div class="field"><label>Title</label><input id="insp-title" type="text" value="${esc(e.title || "")}" /></div>
-          <div class="field"><label>Creator</label><input id="insp-creator" type="text" value="${esc(e.creator || "")}" /></div>
-          <div class="field"><label>Date</label><input id="insp-date" type="text" value="${esc(e.recorded_at || "")}" placeholder="YYYY-MM-DD" /></div>
-          <button id="insp-save-meta" class="btn btn-secondary btn-sm" type="button" style="margin-top:6px">Save Metadata</button>
-        </div>
-        <div class="side-section">
-          <h3>Tags</h3>
-          <div id="insp-tags-wrap">${tagChips || '<span class="muted">No tags</span>'}</div>
-          <div id="insp-suggested-tags-wrap" style="margin-top:6px"></div>
-          <div class="inline-row" style="margin-top:6px">
-            <input id="insp-add-tag" type="text" list="dl-tag-suggest" placeholder="creator:Name or tag…" style="flex:1;padding:4px 6px" />
-            <datalist id="dl-tag-suggest"></datalist>
-            <button id="insp-btn-add-tag" class="btn btn-primary btn-sm" type="button">Add</button>
-          </div>
-        </div>
-        <div class="side-section">
-          <h3>Technical &amp; Integrity</h3>
-          <div>Type: <strong>${esc(e.media_type)}</strong> · ${e.width ? `${e.width}×${e.height}` : "—"} · ${esc(e.video_codec || "—")}</div>
-          <div>Size: ${fmtBytes(e.size_bytes)} · Dur: ${fmtDur(e.duration_secs)} · VR: ${esc(e.vr_projection || "No")}</div>
-          <div>Integrity: <strong>${esc(e.integrity_status)}</strong></div>
-          <div class="mono muted" style="font-size:10px;word-break:break-all">BLAKE3: ${esc(e.blake3_hash || "not hashed")}</div>
-        </div>
-        <div class="side-section">
-          <h3>Relationships &amp; OCR</h3>
-          ${relHtml}
-          <div style="margin-top:6px">${ocrHtml}</div>
-        </div>
-        <div class="side-section">
-          <h3>Interoperability</h3>
-          <div class="inline-row" style="flex-wrap:wrap;gap:4px">
-            <select id="insp-sync-policy" class="compact-sel">
-              <option value="merge">Policy: Merge</option>
-              <option value="manual">Policy: Manual Conflict</option>
-              <option value="prefer_db">Policy: Prefer DB</option>
-              <option value="prefer_external">Policy: Prefer External</option>
-            </select>
-            <button id="insp-sync-os" class="btn btn-ghost btn-sm" type="button">Push OS Tags</button>
-            <button id="insp-pull-os" class="btn btn-ghost btn-sm" type="button">Pull OS Tags</button>
-            <button id="insp-write-emb" class="btn btn-ghost btn-sm" type="button">Write Embedded</button>
-            <button id="insp-exp-sidecar" class="btn btn-ghost btn-sm" type="button">Export Sidecars</button>
-            <button id="insp-imp-sidecar" class="btn btn-ghost btn-sm" type="button">Import Sidecar</button>
-          </div>
-        </div>`;
-
-      const dl = $("dl-tag-suggest");
-      state.tags.forEach((t) => {
-        const opt = document.createElement("option");
-        opt.value = t.name;
-        dl.appendChild(opt);
-      });
-
-      $("insp-reveal").onclick = () => invoke("reveal_output", { path: e.path });
-      $("insp-open").onclick = () => invoke("open_output_player", { path: e.path });
-      $("insp-verify").onclick = async () => {
-        const res = await invoke<IntegrityCheck[]>("integrity_verify_files", { fileKeys: [e.file_key], fullDecode: false });
-        alert(res[0] ? `${res[0].status}: ${res[0].details}` : "Checked");
-        refreshLibrary();
-        loadInspector(e.file_key);
-      };
-      $("insp-repair").onclick = () => {
-        control("inp-rep-damaged").value = e.path;
-        openOrganizeSubtab("integrity");
-      };
-      $("insp-save-meta").onclick = async () => {
-        await invoke("catalog_update_asset_metadata", {
-          assetId: e.asset_id,
-          title: control("insp-title").value || null,
-          description: null,
-          creator: control("insp-creator").value || null,
-          recordedAt: control("insp-date").value || null,
-        });
-        refreshLibrary();
-      };
-      $("insp-btn-add-tag").onclick = async () => {
-        const val = control("insp-add-tag").value.trim();
-        if (!val) return;
-        await invoke("tags_assign_bulk", {
-          assetIds: [e.asset_id],
-          tagNames: val.split(",").map((s) => s.trim()).filter(Boolean),
-          source: "manual",
-          confidence: 1.0,
-        });
-        refreshLibrary();
-        loadInspector(e.file_key);
-      };
-      box.querySelectorAll<HTMLElement>("[data-rm-tag]").forEach((btn) => {
-        btn.onclick = async () => {
+      platformUi.inspector = {
+        detail,
+        thumbUrl: thumbUrlFromAbs(e.thumbnail_path),
+        suggestions: [],
+        allTagNames: state.tags.map((t) => t.name),
+        error: null,
+        onReveal: (path) => { void invoke("reveal_output", { path }); },
+        onPlay: (path) => { void invoke("open_output_player", { path }); },
+        onVerify: async (fk) => {
+          const res = await invoke<IntegrityCheck[]>("integrity_verify_files", { fileKeys: [fk], fullDecode: false });
+          alert(res[0] ? `${res[0].status}: ${res[0].details}` : "Checked");
+          refreshLibrary();
+          loadInspector(fk);
+        },
+        onRepair: (path) => {
+          control("inp-rep-damaged").value = path;
+          openOrganizeSubtab("integrity");
+        },
+        onSaveMeta: async (assetId, fields) => {
+          await invoke("catalog_update_asset_metadata", {
+            assetId,
+            title: fields.title,
+            description: null,
+            creator: fields.creator,
+            recordedAt: fields.recordedAt,
+          });
+          refreshLibrary();
+        },
+        onAddTag: async (assetId, fk, rawTags) => {
+          const tagNames = rawTags.split(",").map((s) => s.trim()).filter(Boolean);
+          if (!tagNames.length) return;
+          await invoke("tags_assign_bulk", {
+            assetIds: [assetId],
+            tagNames,
+            source: "manual",
+            confidence: 1.0,
+          });
+          refreshLibrary();
+          loadInspector(fk);
+        },
+        onRemoveTag: async (assetId, fk, tagId) => {
           await invoke("tags_remove_bulk", {
-            assetIds: [e.asset_id],
-            tagIds: [btn.dataset.rmTag],
+            assetIds: [assetId],
+            tagIds: [tagId],
             markRejected: true,
           });
           refreshLibrary();
-          loadInspector(e.file_key);
-        };
-      });
+          loadInspector(fk);
+        },
+        onAcceptSuggestion: async (assetId, fk, tagName) => {
+          await invoke("tags_assign_bulk", {
+            assetIds: [assetId],
+            tagNames: [tagName],
+            source: "manual",
+            confidence: 1.0,
+          });
+          refreshLibrary();
+          loadInspector(fk);
+        },
+        onDismissSuggestion: async (assetId, fk, tagName) => {
+          await invoke("tags_dismiss_suggestion", { assetId, tagName });
+          loadInspector(fk);
+        },
+        onSyncOs: async (fk, policy) => {
+          const rep = await invoke<MetadataSyncReport>("metadata_sync_os_tags", { fileKey: fk, direction: "push", policy });
+          alert(`${rep.target}: ${rep.status} — ${rep.message}`);
+        },
+        onPullOs: async (fk, policy) => {
+          const rep = await invoke<MetadataSyncReport>("metadata_sync_os_tags", { fileKey: fk, direction: "pull", policy });
+          alert(`${rep.target}: ${rep.status} — ${rep.message}`);
+          refreshLibrary();
+          loadInspector(fk);
+        },
+        onWriteEmbedded: async (entry: CatalogEntry) => {
+          try {
+            const msg = await invoke<string>("metadata_write_embedded", {
+              fileKey: entry.file_key,
+              tags: (entry.tags || []).map((t) => t.name),
+              title: entry.title,
+              creator: entry.creator,
+            });
+            alert(msg);
+            refreshLibrary();
+          } catch (err) { alert(err); }
+        },
+        onExportSidecars: async (fk) => {
+          const files = await invoke<string[]>("metadata_export_sidecars", { fileKey: fk, writeJson: true, writeXmp: true });
+          alert(`Exported:\n${files.join("\n")}`);
+        },
+        onImportSidecar: async (fk, policy) => {
+          const rep = await invoke<MetadataSyncReport>("metadata_import_sidecar", { fileKey: fk, policy });
+          alert(`${rep.status}: ${rep.message}`);
+          refreshLibrary();
+          loadInspector(fk);
+        },
+      };
 
       void invoke<TagSuggestionRecord[]>("tags_suggest_for_files", {
         fileKeys: [e.file_key],
@@ -946,101 +850,37 @@ export function startPlatform() {
         limitPerFile: 5,
       })
         .then((suggestions) => {
-          const wrap = $("insp-suggested-tags-wrap");
-          if (!wrap || !suggestions || suggestions.length === 0) return;
-          wrap.innerHTML = `<div class="muted" style="font-size:11px;margin-bottom:4px;">Suggested (from your tags):</div>` +
-            suggestions
-              .map((s) => `<span class="tag-chip ai" title="${esc(s.reason)} (${Math.round(s.score * 100)}%)"><button type="button" data-accept-sug="${esc(s.tag_name)}" title="Accept tag">+ ${esc(s.tag_name)}</button><button type="button" data-dismiss-sug="${esc(s.tag_name)}" title="Dismiss suggestion">×</button></span>`)
-              .join("");
-          wrap.querySelectorAll<HTMLElement>("[data-accept-sug]").forEach((btn) => {
-            btn.onclick = async () => {
-              const tagName = btn.dataset.acceptSug;
-              if (!tagName) return;
-              await invoke("tags_assign_bulk", {
-                assetIds: [e.asset_id],
-                tagNames: [tagName],
-                source: "manual",
-                confidence: 1.0,
-              });
-              refreshLibrary();
-              loadInspector(e.file_key);
-            };
-          });
-          wrap.querySelectorAll<HTMLElement>("[data-dismiss-sug]").forEach((btn) => {
-            btn.onclick = async () => {
-              const tagName = btn.dataset.dismissSug;
-              if (!tagName) return;
-              await invoke("tags_dismiss_suggestion", { assetId: e.asset_id, tagName });
-              loadInspector(e.file_key);
-            };
-          });
+          if (seq !== inspectorLoadSeq || !suggestions || suggestions.length === 0) return;
+          platformUi.inspector.suggestions = suggestions;
         })
         .catch(() => {});
-      $("insp-sync-os").onclick = async () => {
-        const rep = await invoke<MetadataSyncReport>("metadata_sync_os_tags", { fileKey: e.file_key, direction: "push", policy: control("insp-sync-policy").value });
-        alert(`${rep.target}: ${rep.status} — ${rep.message}`);
-      };
-      $("insp-pull-os").onclick = async () => {
-        const rep = await invoke<MetadataSyncReport>("metadata_sync_os_tags", { fileKey: e.file_key, direction: "pull", policy: control("insp-sync-policy").value });
-        alert(`${rep.target}: ${rep.status} — ${rep.message}`);
-        refreshLibrary();
-        loadInspector(e.file_key);
-      };
-      $("insp-write-emb").onclick = async () => {
-        try {
-          const msg = await invoke<string>("metadata_write_embedded", {
-            fileKey: e.file_key,
-            tags: (e.tags || []).map((t) => t.name),
-            title: e.title,
-            creator: e.creator,
-          });
-          alert(msg);
-          refreshLibrary();
-        } catch (err) { alert(err); }
-      };
-      $("insp-exp-sidecar").onclick = async () => {
-        const files = await invoke<string[]>("metadata_export_sidecars", { fileKey: e.file_key, writeJson: true, writeXmp: true });
-        alert(`Exported:\n${files.join("\n")}`);
-      };
-      $("insp-imp-sidecar").onclick = async () => {
-        const rep = await invoke<MetadataSyncReport>("metadata_import_sidecar", { fileKey: e.file_key, policy: control("insp-sync-policy").value });
-        alert(`${rep.status}: ${rep.message}`);
-        refreshLibrary();
-        loadInspector(e.file_key);
-      };
     } catch (err) {
-      box.innerHTML = `<p class="muted">${esc(err)}</p>`;
+      if (seq !== inspectorLoadSeq) return;
+      platformUi.inspector.detail = null;
+      platformUi.inspector.error = String(err);
     }
   }
 
-  function openLibraryContextMenu(x, y, item) {
-    const menu = $("ctx-menu");
+  function openLibraryContextMenu(x: number, y: number, item: LibraryItem) {
     const keys = Array.from(state.selectedFileKeys);
-    const items = [
-      { label: `Assign Tags (${keys.length})…`, fn: () => promptBulkTag() },
-      { label: "Verify Integrity (BLAKE3 + Probe)", fn: () => invoke<IntegrityCheck[]>("integrity_verify_files", { fileKeys: keys, fullDecode: false }).then(() => refreshLibrary()) },
-      { label: "Analyze OCR & Watermarks", fn: () => invoke("ocr_analyze_files", { fileKeys: keys }).then(() => refreshLibrary()) },
-      { label: "Index Semantic Search", fn: () => invoke("semantic_index_files", { fileKeys: keys }).then((n) => alert(`Indexed ${n} frame vectors.`)) },
-      { label: "Detect Black / Frozen Frames", fn: () => invoke<BlackFrozenReport>("analyze_black_frozen", { fileKey: item.file_key }).then((r) => alert(`Sampled ${r.sampled_frames} frames · Black ratio ${(r.black_ratio * 100).toFixed(0)}% · Frozen segments: ${r.frozen_intervals.length}`)) },
-      { label: "Send to Organize", fn: () => openOrganizeSubtab("batch") },
-      { label: "Send to Transcode Queue", fn: () => sendSelectionToTranscode() },
-      { label: "Send to Repair", fn: () => { control("inp-rep-damaged").value = item.path; openOrganizeSubtab("integrity"); } },
-      { label: "Reveal in File Manager", fn: () => invoke("reveal_output", { path: item.path }) },
-    ];
-    menu.innerHTML = "";
-    items.forEach((it) => {
-      const b = document.createElement("button");
-      b.type = "button";
-      b.className = "ctx-item";
-      b.textContent = it.label;
-      b.onclick = () => { menu.classList.add("hidden"); it.fn(); };
-      menu.appendChild(b);
-    });
-    menu.style.left = `${Math.min(x, window.innerWidth - 210)}px`;
-    menu.style.top = `${Math.min(y, window.innerHeight - 280)}px`;
-    menu.classList.remove("hidden");
+    platformUi.contextMenu = {
+      open: true,
+      x: Math.min(x, window.innerWidth - 210),
+      y: Math.min(y, window.innerHeight - 280),
+      items: [
+        { label: `Assign Tags (${keys.length})…`, onSelect: () => { void promptBulkTag(); } },
+        { label: "Verify Integrity (BLAKE3 + Probe)", onSelect: () => { void invoke<IntegrityCheck[]>("integrity_verify_files", { fileKeys: keys, fullDecode: false }).then(() => refreshLibrary()); } },
+        { label: "Analyze OCR & Watermarks", onSelect: () => { void invoke("ocr_analyze_files", { fileKeys: keys }).then(() => refreshLibrary()); } },
+        { label: "Index Semantic Search", onSelect: () => { void invoke("semantic_index_files", { fileKeys: keys }).then((n) => alert(`Indexed ${n} frame vectors.`)); } },
+        { label: "Detect Black / Frozen Frames", onSelect: () => { void invoke<BlackFrozenReport>("analyze_black_frozen", { fileKey: item.file_key }).then((r) => alert(`Sampled ${r.sampled_frames} frames · Black ratio ${(r.black_ratio * 100).toFixed(0)}% · Frozen segments: ${r.frozen_intervals.length}`)); } },
+        { label: "Send to Organize", onSelect: () => openOrganizeSubtab("batch") },
+        { label: "Send to Transcode Queue", onSelect: () => { void sendSelectionToTranscode(); } },
+        { label: "Send to Repair", onSelect: () => { control("inp-rep-damaged").value = item.path; openOrganizeSubtab("integrity"); } },
+        { label: "Reveal in File Manager", onSelect: () => { void invoke("reveal_output", { path: item.path }); } },
+      ],
+    };
   }
-  document.addEventListener("click", () => $("ctx-menu").classList.add("hidden"));
+  document.addEventListener("click", () => { platformUi.contextMenu.open = false; });
 
   async function promptBulkTag() {
     const keys = Array.from(state.selectedFileKeys);
@@ -1066,7 +906,7 @@ export function startPlatform() {
     if (!qid) return;
     const n = await invoke("transcode_enqueue_from_catalog", { queueId: qid, fileKeys: keys });
     alert(`Added ${n} video(s) to Transcode list.`);
-    window.dispatchEvent(new CustomEvent("ms-open-tab-encode"));
+    emitAppEvent("ms-open-tab-encode");
   }
 
   // Library Toolbar Listeners
@@ -1321,9 +1161,7 @@ export function startPlatform() {
           ? `${p.label || p.phase} · ${p.current_file}`
           : (p.label || "Working…");
       }
-      window.dispatchEvent(new CustomEvent("ms-catalog-dup-status", {
-        detail: { status: "running", pct, phase: p.phase || "", count: state.dupGroups?.length ?? null },
-      }));
+      emitAppEvent("ms-catalog-dup-status", { status: "running", pct, phase: p.phase || "", count: state.dupGroups?.length ?? null });
     } else if (p.state === "completed") {
       if (box) box.classList.add("hidden");
       if (btn) {
@@ -1341,9 +1179,7 @@ export function startPlatform() {
       if (pctEl) pctEl.textContent = "Error";
       if (fill) fill.style.width = "0%";
       if (detail) detail.textContent = p.label || "Scan error";
-      window.dispatchEvent(new CustomEvent("ms-catalog-dup-status", {
-        detail: { status: "failed", pct: 0, phase: p.label || "", count: state.dupGroups?.length ?? null },
-      }));
+      emitAppEvent("ms-catalog-dup-status", { status: "failed", pct: 0, phase: p.label || "", count: state.dupGroups?.length ?? null });
     }
   }
 
@@ -1368,14 +1204,12 @@ export function startPlatform() {
       state.dupGroups.forEach((g) => { totalSave += g.estimated_savings_bytes; });
       setDuplicateGroups(state.dupGroups, state.selectedDupGroupId);
       if (summaryEl) summaryEl.textContent = `${state.dupGroups.length} groups · Est. savings ${fmtBytes(totalSave)}`;
-      window.dispatchEvent(new CustomEvent("ms-catalog-dup-status", {
-        detail: {
-          status: state.dupScanProgress?.state === "running" ? "running" : "done",
-          pct: state.dupScanProgress?.pct || 100,
-          count: state.dupGroups.length,
-          scanned: true,
-        },
-      }));
+      emitAppEvent("ms-catalog-dup-status", {
+        status: state.dupScanProgress?.state === "running" ? "running" : "done",
+        pct: state.dupScanProgress?.pct || 100,
+        count: state.dupGroups.length,
+        scanned: true,
+      });
     } catch (err) {
       console.error("refreshDuplicates error:", err);
       if (summaryEl) summaryEl.textContent = "Failed to load duplicate groups";
@@ -1398,12 +1232,12 @@ export function startPlatform() {
     clearDuplicateFrames();
   }
 
-  window.addEventListener("ms-duplicate-group-select", (event) => {
-    state.selectedDupGroupId = (event as CustomEvent<{ groupId: string }>).detail.groupId;
+  onAppEvent("ms-duplicate-group-select", ({ groupId }) => {
+    state.selectedDupGroupId = groupId;
     clearDuplicateFrameUrls();
     setDuplicateGroups(state.dupGroups, state.selectedDupGroupId);
   });
-  window.addEventListener("ms-duplicate-merge-tags", async () => {
+  onAppEvent("ms-duplicate-merge-tags", async () => {
     const group = getSelectedDuplicateGroup();
     if (!group) return;
     const kept = group.members.find((member) => member.suggested_keep) || group.members[0];
@@ -1412,16 +1246,15 @@ export function startPlatform() {
     const count = await invoke<number>("duplicates_merge_tags", { fromAssetIds: fromIds, intoAssetId: kept.entry.asset_id });
     alert(`Merged ${count} tag assignment(s) into ${kept.entry.filename}.`);
   });
-  window.addEventListener("ms-duplicate-dismiss", async () => {
+  onAppEvent("ms-duplicate-dismiss", async () => {
     const group = getSelectedDuplicateGroup();
     if (!group) return;
     for (const edge of group.edges) await invoke("duplicates_dismiss_edge", { edgeId: edge.id });
     refreshDuplicates();
   });
-  window.addEventListener("ms-duplicate-load-frames", async (event) => {
+  onAppEvent("ms-duplicate-load-frames", async ({ timestampSecs }) => {
     const group = getSelectedDuplicateGroup();
     if (!group) return;
-    const timestampSecs = (event as CustomEvent<{ timestampSecs: number }>).detail.timestampSecs;
     for (const member of group.members.slice(0, 2)) {
       try {
         const bytes = await invoke<number[]>("get_comparison_frame", {
@@ -1438,9 +1271,8 @@ export function startPlatform() {
       }
     }
   });
-  window.addEventListener("ms-duplicate-trash", async (event) => {
+  onAppEvent("ms-duplicate-trash", async ({ fileKeys }) => {
     const group = getSelectedDuplicateGroup();
-    const fileKeys = (event as CustomEvent<{ fileKeys: string[] }>).detail.fileKeys;
     if (!group || !fileKeys.length) return;
     try {
       const plan = await invoke<TrashPreviewPlan>("preview_tab_trash", {
@@ -1473,12 +1305,61 @@ export function startPlatform() {
   // ORGANIZE VIEW (Rename, Move/Copy, Local LLM, History/Undo)
   // =========================================================================
 
+  let latestLlmSuggestedTags: Array<[string, string[]]> = [];
+
   function invalidateOrgPreview() {
     state.orgPreview = null;
     button("btn-org-execute").disabled = true;
-    const w = $("org-preview-wrap");
-    if (w && state.orgMode !== "history") w.innerHTML = "";
+    if (state.orgMode !== "history") {
+      platformUi.batchOrganize.preview = null;
+      platformUi.batchOrganize.previewNote = null;
+    }
   }
+
+  platformUi.batchOrganize.onInvalidate = invalidateOrgPreview;
+  platformUi.batchOrganize.onPickDest = async () => {
+    const d = await dialog.open({ directory: true });
+    if (d && typeof d === "string") {
+      platformUi.batchOrganize.moveDest = d;
+      invalidateOrgPreview();
+    }
+  };
+  platformUi.batchOrganize.onAskLlm = async () => {
+    const keys = Array.from(state.selectedFileKeys);
+    if (!keys.length) return alert("Select files in Library first.");
+    try {
+      const prop = await invoke<LlmProposal>("llm_propose_organization", {
+        instruction: platformUi.batchOrganize.llmInstruction,
+        fileKeys: keys,
+      });
+      latestLlmSuggestedTags = prop.suggested_tags || [];
+      platformUi.batchOrganize.llmSuggestedTagsCount = latestLlmSuggestedTags.length;
+      if (prop.rename_preview && prop.move_preview) {
+        const useMove = confirm("Proposal includes both Rename and Move previews. Click OK to preview Move, or Cancel to preview Rename.");
+        state.orgPreview = useMove ? prop.move_preview : prop.rename_preview;
+      } else {
+        state.orgPreview = prop.rename_preview || prop.move_preview;
+      }
+      renderOrgPreviewTable(prop.summary);
+    } catch (err) { alert(err); }
+  };
+  platformUi.batchOrganize.onApplyLlmTags = async () => {
+    const entryMap = new Map(state.catalogPage.items.map((e) => [e.file_key, e]));
+    for (const [fk, tnames] of latestLlmSuggestedTags) {
+      const e = entryMap.get(fk);
+      if (e) await invoke("tags_assign_bulk", { assetIds: [e.asset_id], tagNames: tnames, source: "ai_suggested", confidence: 0.85 });
+    }
+    alert("Applied AI-suggested tags (manual tags remain protected).");
+    refreshLibrary();
+  };
+  platformUi.batchOrganize.onUndoHistory = async (operationId: string) => {
+    try {
+      const res = await invoke<{ succeeded: number }>("organize_undo", { operationId });
+      alert(`Undid ${res.succeeded} item(s).`);
+      renderOrganizeView();
+      refreshLibrary();
+    } catch (err) { alert(err); }
+  };
 
   $("btn-org-mode-rename").onclick = () => { state.orgMode = "rename"; state.orgPreview = null; renderOrganizeView(); };
   $("btn-org-mode-move").onclick = () => { state.orgMode = "move"; state.orgPreview = null; renderOrganizeView(); };
@@ -1487,160 +1368,65 @@ export function startPlatform() {
 
   async function renderOrganizeView() {
     updateSelectionPill();
-    const panel = $("org-controls-panel");
-    const prevWrap = $("org-preview-wrap");
     button("btn-org-execute").disabled = !state.orgPreview || state.orgPreview.valid_count === 0;
-
-    if (state.orgMode === "rename") {
-      panel.innerHTML = `
-        <div class="compact-filter-row">
-          <label>Template <input id="org-ren-tmpl" type="text" value="{creator}_{date}_{title}_{resolution}_{index}.{extension}" style="width:280px" /></label>
-          <label>Prefix <input id="org-ren-pfx" type="text" style="width:70px" /></label>
-          <label>Suffix <input id="org-ren-sfx" type="text" style="width:70px" /></label>
-          <label>Remove <input id="org-ren-rem" type="text" style="width:70px" /></label>
-          <label>Find <input id="org-ren-find" type="text" style="width:85px" /></label>
-          <label>Replace <input id="org-ren-rep" type="text" style="width:85px" /></label>
-          <label class="toggle-inline"><input type="checkbox" id="org-ren-regex" /><span>Regex</span></label>
-          <label>Start# <input id="org-ren-start" type="number" value="1" style="width:52px" /></label>
-          <label>Pad <input id="org-ren-pad" type="number" value="3" style="width:46px" /></label>
-          <label>Case <select id="org-ren-case"><option value="preserve">Preserve</option><option value="lower">lower</option><option value="upper">UPPER</option><option value="title">Title</option></select></label>
-          <label class="toggle-inline"><input type="checkbox" id="org-ren-uni" /><span>Unicode norm</span></label>
-        </div>`;
-      panel.querySelectorAll<HTMLElement>("input, select").forEach((inp) => {
-        inp.addEventListener("input", invalidateOrgPreview);
-        inp.addEventListener("change", invalidateOrgPreview);
-      });
-    } else if (state.orgMode === "move") {
-      panel.innerHTML = `
-        <div class="compact-filter-row">
-          <button id="btn-org-pick-dest" class="btn btn-secondary btn-sm" type="button">Dest Folder…</button>
-          <input id="org-mv-dest" type="text" placeholder="Destination root directory…" style="width:240px" />
-          <label>Folder Template <input id="org-mv-tmpl" type="text" value="Media/{creator}/{year}/{title}.{extension}" style="width:260px" /></label>
-          <label>Op <select id="org-mv-copy"><option value="move">Move (copy+verify across drives)</option><option value="copy">Copy / Export</option></select></label>
-          <label>Multi-tag <select id="org-mv-multi"><option value="first">First value (no silent dup)</option><option value="join">Join with _</option></select></label>
-        </div>`;
-      panel.querySelectorAll<HTMLElement>("input, select").forEach((inp) => {
-        inp.addEventListener("input", invalidateOrgPreview);
-        inp.addEventListener("change", invalidateOrgPreview);
-      });
-      $("btn-org-pick-dest").onclick = async () => {
-        const d = await dialog.open({ directory: true });
-        if (d) {
-          control("org-mv-dest").value = d;
-          invalidateOrgPreview();
-        }
-      };
-    } else if (state.orgMode === "llm") {
-      panel.innerHTML = `
-        <div class="compact-filter-row">
-          <input id="org-llm-instr" type="text" placeholder="e.g. Rename selected videos using detected titles and group by creator…" style="flex:1;min-width:340px" />
-          <button id="btn-org-llm-ask" class="btn btn-primary btn-sm" type="button">Generate Previewed Proposal</button>
-        </div>
-        <div id="org-llm-tags-box" class="muted" style="margin-top:6px"></div>`;
-      $("btn-org-llm-ask").onclick = async () => {
-        const keys = Array.from(state.selectedFileKeys);
-        if (!keys.length) return alert("Select files in Library first.");
-        try {
-          const prop = await invoke<LlmProposal>("llm_propose_organization", { instruction: control("org-llm-instr").value, fileKeys: keys });
-          const tagsBox = $("org-llm-tags-box");
-          if (prop.suggested_tags && prop.suggested_tags.length) {
-            tagsBox.innerHTML = `Suggested tags for ${prop.suggested_tags.length} item(s). <button id="btn-llm-apply-tags" class="btn btn-secondary btn-sm" type="button">Apply Suggested Tags</button>`;
-            $("btn-llm-apply-tags").onclick = async () => {
-              const entryMap = new Map(state.catalogPage.items.map((e) => [e.file_key, e]));
-              for (const [fk, tnames] of prop.suggested_tags) {
-                const e = entryMap.get(fk);
-                if (e) await invoke("tags_assign_bulk", { assetIds: [e.asset_id], tagNames: tnames, source: "ai_suggested", confidence: 0.85 });
-              }
-              alert("Applied AI-suggested tags (manual tags remain protected).");
-              refreshLibrary();
-            };
-          }
-          if (prop.rename_preview && prop.move_preview) {
-            const useMove = confirm("Proposal includes both Rename and Move previews. Click OK to preview Move, or Cancel to preview Rename.");
-            state.orgPreview = useMove ? prop.move_preview : prop.rename_preview;
-          } else {
-            state.orgPreview = prop.rename_preview || prop.move_preview;
-          }
-          renderOrgPreviewTable(prop.summary);
-        } catch (err) { alert(err); }
-      };
-    } else if (state.orgMode === "history") {
-      panel.innerHTML = `<div class="muted">Durable operation journal (supports safe Undo when original paths remain free).</div>`;
-      const hist = await invoke<OrganizationHistory[]>("organize_list_history");
-      prevWrap.innerHTML = `<table class="table-simple">
-        <thead><tr><th>Date</th><th>Summary</th><th>Items</th><th>State</th><th>Action</th></tr></thead>
-        <tbody>${hist.map((h) => `<tr>
-          <td>${new Date(h.created_at * 1000).toLocaleString()}</td>
-          <td>${esc(h.summary)}</td>
-          <td>${h.entries.length}</td>
-          <td>${esc(h.state)}</td>
-          <td>${h.state !== "undone" ? `<button class="btn btn-ghost btn-sm" data-undo="${esc(h.id)}">Undo</button>` : "Undone"}</td>
-        </tr>`).join("")}</tbody></table>`;
-      prevWrap.querySelectorAll<HTMLElement>("[data-undo]").forEach((b) => {
-        b.onclick = async () => {
-          try {
-            const res = await invoke<{ succeeded: number }>("organize_undo", { operationId: b.dataset.undo });
-            alert(`Undid ${res.succeeded} item(s).`);
-            renderOrganizeView();
-            refreshLibrary();
-          } catch (err) { alert(err); }
-        };
-      });
+    platformUi.batchOrganize.mode = state.orgMode;
+    if (state.orgMode !== "llm") {
+      latestLlmSuggestedTags = [];
+      platformUi.batchOrganize.llmSuggestedTagsCount = 0;
+    }
+    if (state.orgMode === "history") {
+      platformUi.batchOrganize.preview = null;
+      platformUi.batchOrganize.previewNote = null;
+      platformUi.batchOrganize.history = await invoke<OrganizationHistory[]>("organize_list_history");
+    } else {
+      platformUi.batchOrganize.preview = state.orgPreview;
+      if (!state.orgPreview) platformUi.batchOrganize.previewNote = null;
     }
   }
 
   $("btn-org-preview").onclick = async () => {
     const keys = Array.from(state.selectedFileKeys);
     if (!keys.length) return alert("Select files in Library first.");
+    const bo = platformUi.batchOrganize;
     try {
       if (state.orgMode === "rename") {
         state.orgPreview = await invoke<FileOperationPreview>("organize_preview_rename", {
           fileKeys: keys,
           options: {
-            template: control("org-ren-tmpl").value,
-            prefix: control("org-ren-pfx").value || null,
-            suffix: control("org-ren-sfx").value || null,
-            remove_text: control("org-ren-rem").value || null,
-            find_text: control("org-ren-find").value || null,
-            replace_text: control("org-ren-rep").value || null,
-            use_regex: input("org-ren-regex").checked,
-            start_index: Number(control("org-ren-start").value) || 1,
-            index_pad: Number(control("org-ren-pad").value) || 3,
-            case_mode: control("org-ren-case").value,
-            normalize_unicode: input("org-ren-uni").checked,
+            template: bo.renameTemplate,
+            prefix: bo.renamePrefix || null,
+            suffix: bo.renameSuffix || null,
+            remove_text: bo.renameRemove || null,
+            find_text: bo.renameFind || null,
+            replace_text: bo.renameReplace || null,
+            use_regex: bo.renameUseRegex,
+            start_index: Number(bo.renameStartIndex) || 1,
+            index_pad: Number(bo.renameIndexPad) || 3,
+            case_mode: bo.renameCaseMode,
+            normalize_unicode: bo.renameNormalizeUnicode,
           },
         });
       } else if (state.orgMode === "move") {
-        const dest = control("org-mv-dest").value.trim();
+        const dest = bo.moveDest.trim();
         if (!dest) return alert("Choose a destination directory.");
         state.orgPreview = await invoke<FileOperationPreview>("organize_preview_move_copy", {
           fileKeys: keys,
           destRoot: dest,
-          folderTemplate: control("org-mv-tmpl").value || null,
-          isCopy: control("org-mv-copy").value === "copy",
-          multiValuePolicy: control("org-mv-multi").value,
+          folderTemplate: bo.moveFolderTemplate || null,
+          isCopy: bo.moveOp === "copy",
+          multiValuePolicy: bo.moveMultiValuePolicy,
         });
       }
       renderOrgPreviewTable();
     } catch (err) { alert(err); }
   };
 
-  function renderOrgPreviewTable(note = null) {
+  function renderOrgPreviewTable(note: string | null = null) {
     const p = state.orgPreview;
     if (!p) return;
     button("btn-org-execute").disabled = p.valid_count === 0 || p.error_count > 0;
-    $("org-preview-wrap").innerHTML = `
-      <div style="margin-bottom:8px">${note ? `<strong>${esc(note)}</strong> · ` : ""}Valid: ${p.valid_count} · Collisions: ${p.collision_count} · Errors: ${p.error_count}</div>
-      <table class="table-simple">
-        <thead><tr><th>Op</th><th>Current Path</th><th>New Path</th><th>Cross-Vol</th><th>Status</th></tr></thead>
-        <tbody>${p.items.map((it) => `<tr>
-          <td>${esc(it.op_kind)}</td>
-          <td class="mono">${esc(it.old_path)}</td>
-          <td class="mono">${esc(it.new_path)}</td>
-          <td>${it.cross_volume ? "Yes (copy+verify)" : "Same vol"}</td>
-          <td>${it.validation_error ? `<span class="badge badge-err">${esc(it.validation_error)}</span>` : '<span class="badge badge-ok">Ready</span>'}</td>
-        </tr>`).join("")}</tbody>
-      </table>`;
+    platformUi.batchOrganize.preview = p;
+    platformUi.batchOrganize.previewNote = note;
   }
 
   $("btn-org-execute").onclick = async () => {
@@ -1849,31 +1635,28 @@ export function startPlatform() {
     state.budgets = budgets;
     setTasksView(tasks, budgets, cache, policy);
     const activeCount = tasks.filter((task) => task.state === "running" || task.state === "queued").length;
-    window.dispatchEvent(new CustomEvent("ms-tasks-count-changed", { detail: { count: activeCount } }));
+    emitAppEvent("ms-tasks-count-changed", { count: activeCount });
   }
 
   void refreshTasksView().catch(() => {});
 
-  window.addEventListener("ms-bg-refresh-tasks", () => {
+  onAppEvent("ms-bg-refresh-tasks", () => {
     void refreshTasksView().catch(() => {});
   });
-  window.addEventListener("ms-bg-policy-update", async (event) => {
-    const nextPolicy = (event as CustomEvent<{ policy: import("./tasks-view.svelte").BackgroundTaskPolicy }>).detail.policy;
+  onAppEvent("ms-bg-policy-update", async ({ policy: nextPolicy }) => {
     try {
-      const saved = await invoke<import("./tasks-view.svelte").BackgroundTaskPolicy>("tasks_save_policy", { policy: nextPolicy });
-      const { setBackgroundPolicy } = await import("./tasks-view.svelte");
+      const saved = await invoke<BackgroundTaskPolicy>("tasks_save_policy", { policy: nextPolicy });
       setBackgroundPolicy(saved);
       if (saved.previews_enabled && !saved.previews_paused) {
-        window.dispatchEvent(new CustomEvent("ms-bg-previews-resumed"));
+        emitAppEvent("ms-bg-previews-resumed");
       }
       await refreshTasksView();
     } catch (err) {
       showToast(String(err), "warn");
     }
   });
-  window.addEventListener("ms-bg-pause-all", async () => {
+  onAppEvent("ms-bg-pause-all", async () => {
     try {
-      const { tasksView, setBackgroundPolicy } = await import("./tasks-view.svelte");
       const next = {
         ...tasksView.policy,
         previews_paused: true,
@@ -1882,7 +1665,7 @@ export function startPlatform() {
         ocr_paused: true,
         scan_paused: true,
       };
-      const saved = await invoke<import("./tasks-view.svelte").BackgroundTaskPolicy>("tasks_save_policy", { policy: next });
+      const saved = await invoke<BackgroundTaskPolicy>("tasks_save_policy", { policy: next });
       setBackgroundPolicy(saved);
       await invoke("tasks_pause_all").catch(() => {});
       await refreshTasksView();
@@ -1890,9 +1673,8 @@ export function startPlatform() {
       showToast(String(err), "warn");
     }
   });
-  window.addEventListener("ms-bg-resume-all", async () => {
+  onAppEvent("ms-bg-resume-all", async () => {
     try {
-      const { tasksView, setBackgroundPolicy } = await import("./tasks-view.svelte");
       const next = {
         ...tasksView.policy,
         previews_paused: false,
@@ -1901,18 +1683,18 @@ export function startPlatform() {
         ocr_paused: false,
         scan_paused: false,
       };
-      const saved = await invoke<import("./tasks-view.svelte").BackgroundTaskPolicy>("tasks_save_policy", { policy: next });
+      const saved = await invoke<BackgroundTaskPolicy>("tasks_save_policy", { policy: next });
       setBackgroundPolicy(saved);
       await invoke("tasks_resume_all").catch(() => {});
       if (saved.previews_enabled) {
-        window.dispatchEvent(new CustomEvent("ms-bg-previews-resumed"));
+        emitAppEvent("ms-bg-previews-resumed");
       }
       await refreshTasksView();
     } catch (err) {
       showToast(String(err), "warn");
     }
   });
-  window.addEventListener("ms-bg-stop-all", async () => {
+  onAppEvent("ms-bg-stop-all", async () => {
     try {
       await invoke("stop_tab_poster_warm").catch(() => {});
       await invoke("tasks_cancel_all").catch(() => {});
@@ -1921,8 +1703,7 @@ export function startPlatform() {
       showToast(String(err), "warn");
     }
   });
-  window.addEventListener("ms-bg-stop-category", async (event) => {
-    const { category } = (event as CustomEvent<{ category: string }>).detail;
+  onAppEvent("ms-bg-stop-category", async ({ category }) => {
     try {
       await invoke("tasks_stop_category", { category });
       await refreshTasksView();
@@ -1931,8 +1712,7 @@ export function startPlatform() {
     }
   });
 
-  window.addEventListener("ms-tasks-save-budgets", async (event) => {
-    const budgets = (event as CustomEvent<{ budgets: ResourceBudgets }>).detail.budgets;
+  onAppEvent("ms-tasks-save-budgets", async ({ budgets }) => {
     try {
       await invoke("tasks_save_budgets", { budgets });
       showToast("Saved resource budgets.", "success");
@@ -1941,19 +1721,16 @@ export function startPlatform() {
       showToast(String(err), "warn");
     }
   });
-  window.addEventListener("ms-task-pause", (event) => {
-    const { taskId } = (event as CustomEvent<{ taskId: string }>).detail;
+  onAppEvent("ms-task-pause", ({ taskId }) => {
     void invoke("tasks_pause", { taskId }).then(refreshTasksView).catch((err) => showToast(String(err), "warn"));
   });
-  window.addEventListener("ms-task-resume", (event) => {
-    const { taskId } = (event as CustomEvent<{ taskId: string }>).detail;
+  onAppEvent("ms-task-resume", ({ taskId }) => {
     void invoke("tasks_resume", { taskId }).then(refreshTasksView).catch((err) => showToast(String(err), "warn"));
   });
-  window.addEventListener("ms-task-cancel", (event) => {
-    const { taskId } = (event as CustomEvent<{ taskId: string }>).detail;
+  onAppEvent("ms-task-cancel", ({ taskId }) => {
     void invoke("tasks_cancel", { taskId }).then(refreshTasksView).catch((err) => showToast(String(err), "warn"));
   });
-  window.addEventListener("ms-task-cancel-all", () => {
+  onAppEvent("ms-task-cancel-all", () => {
     void invoke("tasks_cancel_all").then(refreshTasksView).catch((err) => showToast(String(err), "warn"));
   });
 
@@ -2171,30 +1948,25 @@ export function startPlatform() {
     refreshSettingsCardUpdatesOnly();
   }
 
-  window.addEventListener("ms-settings-back", () => switchView("transcode"));
-  window.addEventListener("ms-settings-theme", (event) => {
-    const { theme } = (event as CustomEvent<{ theme: ThemeMode }>).detail;
+  onAppEvent("ms-settings-back", () => switchView("transcode"));
+  onAppEvent("ms-settings-theme", ({ theme }) => {
     state.theme = theme;
     localStorage.setItem("ms_theme", theme);
     applyTheme();
   });
-  window.addEventListener("ms-settings-accent", (event) => {
-    const { accent, hex } = (event as CustomEvent<{ accent: AccentName; hex?: string }>).detail;
+  onAppEvent("ms-settings-accent", ({ accent, hex }) => {
     localStorage.setItem("ms_accent_user_set", "1");
     applyAccent(accent, hex ?? null);
   });
-  window.addEventListener("ms-settings-window-material", (event) => {
-    const { mode } = (event as CustomEvent<{ mode: WindowMaterialMode }>).detail;
+  onAppEvent("ms-settings-window-material", ({ mode }) => {
     if (mode === "liquid_glass" && !windowMaterialCaps.supports_liquid_glass) return;
     if (mode === "mica" && !windowMaterialCaps.supports_mica) return;
     void applyWindowMaterial(mode, currentGlassStyle);
   });
-  window.addEventListener("ms-settings-glass-style", (event) => {
-    const { style } = (event as CustomEvent<{ style: WindowGlassStyle }>).detail;
+  onAppEvent("ms-settings-glass-style", ({ style }) => {
     void applyWindowMaterial(currentWindowMaterial, style);
   });
-  window.addEventListener("ms-settings-transparency", (event) => {
-    const detail = (event as CustomEvent<{ titlebarTransparency?: number; bgTransparency?: number }>).detail;
+  onAppEvent("ms-settings-transparency", (detail) => {
     if (typeof detail.titlebarTransparency === "number") {
       currentTitlebarTransparency = clampPct(detail.titlebarTransparency, currentTitlebarTransparency);
       localStorage.setItem("ms_titlebar_transparency", String(currentTitlebarTransparency));
@@ -2205,23 +1977,22 @@ export function startPlatform() {
     }
     applyTransparencyCssVars();
   });
-  window.addEventListener("ms-settings-auto-update", (event) => {
-    state.autoUpdateCheck = (event as CustomEvent<{ enabled: boolean }>).detail.enabled;
+  onAppEvent("ms-settings-auto-update", ({ enabled }) => {
+    state.autoUpdateCheck = enabled;
     localStorage.setItem("ms_auto_update_check", state.autoUpdateCheck ? "true" : "false");
     refreshSettingsCardUpdatesOnly();
   });
-  window.addEventListener("ms-settings-show-status-bar", (event) => {
-    state.showStatusBar = (event as CustomEvent<{ enabled: boolean }>).detail.enabled;
+  onAppEvent("ms-settings-show-status-bar", ({ enabled }) => {
+    state.showStatusBar = enabled;
     localStorage.setItem("ms_show_status_bar", state.showStatusBar ? "true" : "false");
     applyStatusBarVisibility();
   });
-  window.addEventListener("ms-settings-show-inline-preview", (event) => {
-    state.showInlinePreview = (event as CustomEvent<{ enabled: boolean }>).detail.enabled;
+  onAppEvent("ms-settings-show-inline-preview", ({ enabled }) => {
+    state.showInlinePreview = enabled;
     localStorage.setItem("ms_show_inline_preview", state.showInlinePreview ? "true" : "false");
     updateSettingsView({ showInlinePreview: state.showInlinePreview });
   });
-  window.addEventListener("ms-settings-queue-recovery", async (event) => {
-    const detail = (event as CustomEvent<{ autoRetryInterrupted: boolean; autoResumeQueue: boolean }>).detail;
+  onAppEvent("ms-settings-queue-recovery", async (detail) => {
     try {
       const [retry, resume] = await invoke<[boolean, boolean]>("set_queue_recovery_settings", {
         autoRetryInterrupted: Boolean(detail?.autoRetryInterrupted),
@@ -2230,13 +2001,12 @@ export function startPlatform() {
       updateSettingsView({ autoRetryInterrupted: retry, autoResumeQueue: resume });
     } catch {}
   });
-  window.addEventListener("ms-settings-preview-muted", (event) => {
-    state.previewMuted = (event as CustomEvent<{ enabled: boolean }>).detail.enabled;
+  onAppEvent("ms-settings-preview-muted", ({ enabled }) => {
+    state.previewMuted = enabled;
     localStorage.setItem("ms_preview_muted", state.previewMuted ? "true" : "false");
     updateSettingsView({ previewMuted: state.previewMuted });
   });
-  window.addEventListener("ms-settings-confirm-replace-larger", (event) => {
-    const detail = (event as CustomEvent<{ enabled?: boolean; sessionMuted?: boolean }>).detail || {};
+  onAppEvent("ms-settings-confirm-replace-larger", (detail) => {
     if (typeof detail.enabled === "boolean") {
       state.confirmReplaceLarger = detail.enabled;
       localStorage.setItem("ms_confirm_replace_larger", state.confirmReplaceLarger ? "true" : "false");
@@ -2251,27 +2021,25 @@ export function startPlatform() {
       confirmReplaceLargerSessionMuted: state.confirmReplaceLargerSessionMuted,
     });
   });
-  window.addEventListener("ms-settings-table-font-size", (event) => {
-    const raw = (event as CustomEvent<{ size: number }>).detail?.size;
+  onAppEvent("ms-settings-table-font-size", (detail) => {
+    const raw = detail?.size;
     state.tableFontSize = Math.min(16, Math.max(9, Number(raw) || 11));
     localStorage.setItem("ms_table_font_size", String(state.tableFontSize));
     applyTableFontSize();
   });
-  window.addEventListener("ms-settings-check-updates", () => runUpdateCheck({ silent: false }));
-  window.addEventListener("ms-settings-download-update", (event) => {
-    const autoInstall = (event as CustomEvent<{ autoInstall: boolean }>).detail.autoInstall;
+  onAppEvent("ms-settings-check-updates", () => runUpdateCheck({ silent: false }));
+  onAppEvent("ms-settings-download-update", ({ autoInstall }) => {
     startAppUpdate(autoInstall);
   });
-  window.addEventListener("ms-settings-open-releases", () => {
+  onAppEvent("ms-settings-open-releases", () => {
     const url = state.updateCheck?.html_url || "https://github.com/linwe2012/media-shack/releases";
     void invoke("open_external_url", { url }).catch((error) => alert(String(error)));
   });
-  window.addEventListener("ms-settings-reveal-update", () => {
+  onAppEvent("ms-settings-reveal-update", () => {
     if (state.updateDownloadedPath) void invoke("reveal_output", { path: state.updateDownloadedPath }).catch((error) => alert(String(error)));
   });
-  window.addEventListener("ms-settings-open-tools", () => window.dispatchEvent(new CustomEvent("ms-open-tools-modal")));
-  window.addEventListener("ms-settings-resource-download", async (event) => {
-    const detail = (event as CustomEvent<{ id: string; force?: boolean }>).detail;
+  onAppEvent("ms-settings-open-tools", () => emitAppEvent("ms-open-tools-modal"));
+  onAppEvent("ms-settings-resource-download", async (detail) => {
     const id = detail?.id;
     if (!id || settingsRune.resourceDownloadingId !== null) return;
     updateSettingsView({
@@ -2300,7 +2068,7 @@ export function startPlatform() {
         resourceDownloadMessage: parts.length ? parts.join(" · ") : "Selected resources are already installed.",
       });
       await refreshSettingsView();
-      window.dispatchEvent(new CustomEvent("ms-tools-refreshed"));
+      emitAppEvent("ms-tools-refreshed");
     } catch (err) {
       updateSettingsView({
         resourceDownloadingId: null,
@@ -2309,7 +2077,7 @@ export function startPlatform() {
       });
     }
   });
-  window.addEventListener("ms-settings-backup-catalog", async () => {
+  onAppEvent("ms-settings-backup-catalog", async () => {
     try {
       const destination = await dialog.save({ defaultPath: "media_shack_backup.db" });
       if (!destination) return;
@@ -2319,20 +2087,18 @@ export function startPlatform() {
       showToast(`Catalog backup failed: ${String(err)}`, "warn");
     }
   });
-  window.addEventListener("ms-settings-faces-enabled", async (event) => {
-    const enabled = (event as CustomEvent<{ enabled: boolean }>).detail.enabled;
+  onAppEvent("ms-settings-faces-enabled", async ({ enabled }) => {
     try {
       await invoke("faces_set_enabled", { enabled });
       updateSettingsView({ facesEnabled: enabled });
-      window.dispatchEvent(new CustomEvent("ms-faces-enabled-changed", { detail: { enabled } }));
+      emitAppEvent("ms-faces-enabled-changed", { enabled });
     } catch (err) {
       updateSettingsView({ facesEnabled: !enabled });
       showToast(`Failed to update Face Grouping setting: ${String(err)}`, "warn");
     }
   });
-  window.addEventListener("ms-settings-save-llm", async (event) => {
+  onAppEvent("ms-settings-save-llm", async ({ config }) => {
     if (settingsRune.llmSaving) return;
-    const config = (event as CustomEvent<{ config: SettingsLlmConfig }>).detail.config;
     updateSettingsView({ llmSaving: true });
     try {
       await invoke("llm_save_config", { config });
@@ -2343,7 +2109,7 @@ export function startPlatform() {
       updateSettingsView({ llmSaving: false });
     }
   });
-  window.addEventListener("ms-settings-ocr-approve-all", async () => {
+  onAppEvent("ms-settings-ocr-approve-all", async () => {
     if (settingsRune.ocrReviewBusy) return;
     const ids = settingsRune.ocr.filter((item) => item.suggested_creator_tag).map((item) => item.id);
     if (!ids.length) return showToast("No pending detections have reliable creator tag suggestions.", "info");
@@ -2358,9 +2124,8 @@ export function startPlatform() {
       updateSettingsView({ ocrReviewBusy: false });
     }
   });
-  window.addEventListener("ms-settings-add-alias", async (event) => {
+  onAppEvent("ms-settings-add-alias", async (raw) => {
     if (settingsRune.aliasSaving) return;
-    const raw = (event as CustomEvent<{ alias: string; canonical: string }>).detail;
     const alias = (raw?.alias ?? "").trim();
     const canonical = (raw?.canonical ?? "").trim();
     if (!alias || !canonical) {
@@ -2382,9 +2147,8 @@ export function startPlatform() {
       updateSettingsView({ aliasSaving: false });
     }
   });
-  window.addEventListener("ms-settings-ocr-review", async (event) => {
+  onAppEvent("ms-settings-ocr-review", async ({ id, approve }) => {
     if (settingsRune.ocrReviewBusy) return;
-    const { id, approve } = (event as CustomEvent<{ id: string; approve: boolean }>).detail;
     updateSettingsView({ ocrReviewBusy: true });
     try {
       await invoke("ocr_review_batch", { detectionIds: [id], approve, tagPrefix: approve ? "creator" : null });
@@ -2396,82 +2160,78 @@ export function startPlatform() {
       updateSettingsView({ ocrReviewBusy: false });
     }
   });
-  window.addEventListener("ms-settings-ocr-mode", async (event) => {
-    const { mode } = (event as CustomEvent<{ mode: OcrEngineMode }>).detail;
+  onAppEvent("ms-settings-ocr-mode", async ({ mode }) => {
     try {
       const ocrEngine = await invoke<SettingsOcrEngineStatus>("ocr_set_engine_mode", { mode });
       updateSettingsView({ ocrEngine, ocrDownloadError: null });
-      window.dispatchEvent(new CustomEvent("ms-ocr-engine-changed", { detail: { status: ocrEngine } }));
+      emitAppEvent("ms-ocr-engine-changed", { status: ocrEngine });
     } catch (err) {
       updateSettingsView({ ocrDownloadError: String(err) });
     }
   });
-  window.addEventListener("ms-settings-ocr-download", async () => {
+  onAppEvent("ms-settings-ocr-download", async () => {
     if (settingsRune.ocrDownloading) return;
     updateSettingsView({ ocrDownloading: true, ocrDownloadError: null, ocrDownloadProgress: null });
-    window.dispatchEvent(new CustomEvent("ms-ocr-engine-changed", { detail: { downloading: true } }));
+    emitAppEvent("ms-ocr-engine-changed", { downloading: true });
     try {
       const ocrEngine = await invoke<SettingsOcrEngineStatus>("ocr_download_models");
       updateSettingsView({ ocrEngine, ocrDownloading: false, ocrDownloadError: null, ocrDownloadProgress: null });
-      window.dispatchEvent(new CustomEvent("ms-ocr-engine-changed", { detail: { status: ocrEngine, downloading: false } }));
+      emitAppEvent("ms-ocr-engine-changed", { status: ocrEngine, downloading: false });
     } catch (err) {
       updateSettingsView({ ocrDownloading: false, ocrDownloadError: String(err), ocrDownloadProgress: null });
-      window.dispatchEvent(new CustomEvent("ms-ocr-engine-changed", { detail: { downloading: false, error: String(err) } }));
+      emitAppEvent("ms-ocr-engine-changed", { downloading: false, error: String(err) });
     }
   });
-  window.addEventListener("ms-settings-vision-mode", async (event) => {
-    const { mode } = (event as CustomEvent<{ mode: VisionEngineMode }>).detail;
+  onAppEvent("ms-settings-vision-mode", async ({ mode }) => {
     try {
       const visionEngine = await invoke<SettingsVisionEngineStatus>("vision_set_engine_mode", { mode });
       updateSettingsView({ visionEngine, visionDownloadError: null });
-      window.dispatchEvent(new CustomEvent("ms-vision-engine-changed", { detail: { status: visionEngine } }));
+      emitAppEvent("ms-vision-engine-changed", { status: visionEngine });
     } catch (err) {
       updateSettingsView({ visionDownloadError: String(err) });
     }
   });
-  window.addEventListener("ms-settings-vision-download", async () => {
+  onAppEvent("ms-settings-vision-download", async () => {
     if (settingsRune.visionDownloading) return;
     updateSettingsView({ visionDownloading: true, visionDownloadError: null, visionDownloadProgress: null });
-    window.dispatchEvent(new CustomEvent("ms-vision-engine-changed", { detail: { downloading: true } }));
+    emitAppEvent("ms-vision-engine-changed", { downloading: true });
     try {
       const visionEngine = await invoke<SettingsVisionEngineStatus>("vision_download_model");
       updateSettingsView({ visionEngine, visionDownloading: false, visionDownloadError: null, visionDownloadProgress: null });
-      window.dispatchEvent(new CustomEvent("ms-vision-engine-changed", { detail: { status: visionEngine, downloading: false } }));
+      emitAppEvent("ms-vision-engine-changed", { status: visionEngine, downloading: false });
     } catch (err) {
       updateSettingsView({ visionDownloading: false, visionDownloadError: String(err), visionDownloadProgress: null });
-      window.dispatchEvent(new CustomEvent("ms-vision-engine-changed", { detail: { downloading: false, error: String(err) } }));
+      emitAppEvent("ms-vision-engine-changed", { downloading: false, error: String(err) });
     }
   });
-  window.addEventListener("ms-settings-face-mode", async (event) => {
-    const { mode } = (event as CustomEvent<{ mode: FaceEngineMode }>).detail;
+  onAppEvent("ms-settings-face-mode", async ({ mode }) => {
     try {
       const faceEngine = await invoke<SettingsFaceEngineStatus>("faces_set_engine_mode", { mode });
       updateSettingsView({ faceEngine, faceDownloadError: null });
-      window.dispatchEvent(new CustomEvent("ms-face-engine-changed", { detail: { status: faceEngine } }));
+      emitAppEvent("ms-face-engine-changed", { status: faceEngine });
     } catch (err) {
       updateSettingsView({ faceDownloadError: String(err) });
     }
   });
-  window.addEventListener("ms-settings-face-download", async (event) => {
+  onAppEvent("ms-settings-face-download", async (detail) => {
     if (settingsRune.faceDownloading) return;
-    const profile = (event as CustomEvent<{ profile?: string }>).detail?.profile ?? settingsRune.faceEngine?.mode ?? null;
+    const profile = detail?.profile ?? settingsRune.faceEngine?.mode ?? null;
     updateSettingsView({ faceDownloading: true, faceDownloadError: null, faceDownloadProgress: null });
-    window.dispatchEvent(new CustomEvent("ms-face-engine-changed", { detail: { downloading: true } }));
+    emitAppEvent("ms-face-engine-changed", { downloading: true });
     try {
       const faceEngine = await invoke<SettingsFaceEngineStatus>("faces_download_models", { profile });
       updateSettingsView({ faceEngine, faceDownloading: false, faceDownloadError: null, faceDownloadProgress: null });
-      window.dispatchEvent(new CustomEvent("ms-face-engine-changed", { detail: { status: faceEngine, downloading: false } }));
+      emitAppEvent("ms-face-engine-changed", { status: faceEngine, downloading: false });
     } catch (err) {
       updateSettingsView({ faceDownloading: false, faceDownloadError: String(err), faceDownloadProgress: null });
-      window.dispatchEvent(new CustomEvent("ms-face-engine-changed", { detail: { downloading: false, error: String(err) } }));
+      emitAppEvent("ms-face-engine-changed", { downloading: false, error: String(err) });
     }
   });
-  window.addEventListener("ms-settings-cache-refresh", () => {
+  onAppEvent("ms-settings-cache-refresh", () => {
     updateSettingsView({ cacheMessage: null });
     void refreshCacheOverview();
   });
-  window.addEventListener("ms-settings-cache-toggle", async (event) => {
-    const { id, enabled } = (event as CustomEvent<{ id: keyof SettingsCachePreferences; enabled: boolean }>).detail;
+  onAppEvent("ms-settings-cache-toggle", async ({ id, enabled }) => {
     const cur = settingsRune.cacheOverview?.preferences ?? {
       posters: true,
       inline_previews: true,
@@ -2490,8 +2250,7 @@ export function startPlatform() {
       updateSettingsView({ cacheMessage: String(err) });
     }
   });
-  window.addEventListener("ms-settings-cache-clear", async (event) => {
-    const { id, label } = (event as CustomEvent<{ id: string; label?: string }>).detail;
+  onAppEvent("ms-settings-cache-clear", async ({ id, label }) => {
     if (settingsRune.cacheBusyId !== null) return;
     updateSettingsView({ cacheBusyId: id, cacheMessage: null });
     try {
@@ -2508,7 +2267,7 @@ export function startPlatform() {
       updateSettingsView({ cacheBusyId: null, cacheMessage: String(err) });
     }
   });
-  window.addEventListener("ms-settings-cache-clear-all", async () => {
+  onAppEvent("ms-settings-cache-clear-all", async () => {
     if (settingsRune.cacheBusyId !== null) return;
     updateSettingsView({ cacheBusyId: "all", cacheMessage: null });
     try {
@@ -2549,25 +2308,25 @@ export function startPlatform() {
     .then((en) => {
       const enabled = Boolean(en);
       updateSettingsView({ facesEnabled: enabled });
-      window.dispatchEvent(new CustomEvent("ms-faces-enabled-changed", { detail: { enabled } }));
+      emitAppEvent("ms-faces-enabled-changed", { enabled });
     })
     .catch(() => {});
   invoke<SettingsOcrEngineStatus>("ocr_get_engine_status")
     .then((ocrEngine) => {
       updateSettingsView({ ocrEngine });
-      window.dispatchEvent(new CustomEvent("ms-ocr-engine-changed", { detail: { status: ocrEngine } }));
+      emitAppEvent("ms-ocr-engine-changed", { status: ocrEngine });
     })
     .catch(() => {});
   invoke<SettingsVisionEngineStatus>("vision_get_engine_status")
     .then((visionEngine) => {
       updateSettingsView({ visionEngine });
-      window.dispatchEvent(new CustomEvent("ms-vision-engine-changed", { detail: { status: visionEngine } }));
+      emitAppEvent("ms-vision-engine-changed", { status: visionEngine });
     })
     .catch(() => {});
   invoke<SettingsFaceEngineStatus>("faces_get_engine_status")
     .then((faceEngine) => {
       updateSettingsView({ faceEngine });
-      window.dispatchEvent(new CustomEvent("ms-face-engine-changed", { detail: { status: faceEngine } }));
+      emitAppEvent("ms-face-engine-changed", { status: faceEngine });
     })
     .catch(() => {});
   invoke<{ exiftool_path: string | null; par2_path: string | null }>("metadata_check_tools")

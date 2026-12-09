@@ -1069,6 +1069,21 @@ impl MediaShackApp {
                     ));
                 }
             }
+            if !job.source_path.starts_with("mock://")
+                && !is_busy
+                && job.cleanup_outcome != CleanupOutcome::Trashed
+            {
+                overflow_items.push((
+                    "rename-source".to_string(),
+                    "Rename Source Video…".to_string(),
+                    false,
+                ));
+                overflow_items.push((
+                    "delete-source".to_string(),
+                    "Delete Source Video…".to_string(),
+                    true,
+                ));
+            }
 
             let jid_sel_right = job.id.clone();
             let jid_log_toggle = job.id.clone();
@@ -1570,7 +1585,7 @@ impl MediaShackApp {
                                                                         s.bg(Palette::hover_bg())
                                                                     })
                                                                     .on_click(cx.listener(
-                                                                        move |this, _, _, cx| {
+                                                                        move |this, _, window, cx| {
                                                                             cx.stop_propagation();
                                                                             this.queue_ui
                                                                                 .open_menu_job_id =
@@ -1578,6 +1593,7 @@ impl MediaShackApp {
                                                                             this.handle_queue_row_overflow_action(
                                                                                 &j_clone,
                                                                                 &act_id,
+                                                                                window,
                                                                                 cx,
                                                                             );
                                                                         },

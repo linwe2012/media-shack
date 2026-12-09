@@ -10,14 +10,15 @@ use crate::platform::{disk_space_for_path, TabDriveStatus};
 use crate::queue_ops::{
     batch_resolve_staged_publish_in_scheduler, build_staged_output_info,
     check_close_status_in_scheduler, check_queue_preflight_in_db, delete_job_outputs_in_scheduler,
-    dequeue_jobs_in_db, dequeue_jobs_with_cleanup_in_db, enqueue_jobs_in_db,
-    execute_single_job_resolution, replace_original_with_completed_output_in_db,
-    resume_job_in_scheduler, retry_job_with_preset_in_scheduler, retry_jobs_in_scheduler,
-    retry_jobs_tolerant_in_scheduler, revert_jobs_to_original_in_scheduler,
-    start_all_ready_queues_in_scheduler, start_queue_in_scheduler, stop_all_queue_jobs_in_scheduler,
-    stop_all_queues_for_quit, stop_job_in_scheduler, suspend_job_in_scheduler,
-    suspended_job_count_in_scheduler, trash_selected_originals_in_scheduler,
-    update_pending_job_in_scheduler, BatchResolveResult, PendingJobPatch, StartQueueResponse,
+    delete_job_sources_in_scheduler, dequeue_jobs_in_db, dequeue_jobs_with_cleanup_in_db,
+    enqueue_jobs_in_db, execute_single_job_resolution, rename_job_source_in_scheduler,
+    replace_original_with_completed_output_in_db, resume_job_in_scheduler,
+    retry_job_with_preset_in_scheduler, retry_jobs_in_scheduler, retry_jobs_tolerant_in_scheduler,
+    revert_jobs_to_original_in_scheduler, start_all_ready_queues_in_scheduler,
+    start_queue_in_scheduler, stop_all_queue_jobs_in_scheduler, stop_all_queues_for_quit,
+    stop_job_in_scheduler, suspend_job_in_scheduler, suspended_job_count_in_scheduler,
+    trash_selected_originals_in_scheduler, update_pending_job_in_scheduler, BatchResolveResult,
+    PendingJobPatch, StartQueueResponse,
 };
 use crate::scheduler::PendingSampleRequest;
 use chrono::Utc;
@@ -1184,6 +1185,18 @@ impl AppService {
         move_to_trash: bool,
     ) -> Result<BatchJobOutcomes, String> {
         delete_job_outputs_in_scheduler(&self.scheduler, job_ids, move_to_trash)
+    }
+
+    pub fn rename_job_source(&self, job_id: &str, new_name: &str) -> Result<JobRecord, String> {
+        rename_job_source_in_scheduler(&self.scheduler, job_id, new_name)
+    }
+
+    pub fn delete_job_sources(
+        &self,
+        job_ids: &[String],
+        move_to_trash: bool,
+    ) -> Result<BatchJobOutcomes, String> {
+        delete_job_sources_in_scheduler(&self.scheduler, job_ids, move_to_trash)
     }
 
     pub fn get_cleanup_candidates(&self, queue_id: &str) -> Result<Vec<CleanupCandidate>, String> {

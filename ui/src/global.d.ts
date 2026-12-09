@@ -49,20 +49,6 @@ declare global {
   interface Window {
     __TAURI__: TauriApi;
   }
-  interface WindowEventMap {
-    "ms-request-switch-view": CustomEvent<{ view: string }>;
-    "ms-view-changed": CustomEvent<{ view: string }>;
-    "ms-tasks-count-changed": CustomEvent<{ count: number }>;
-    "ms-catalog-dup-status": CustomEvent<{
-      status?: string;
-      pct?: number;
-      count?: number | null;
-      scanned?: boolean;
-    }>;
-    "ms-faces-enabled-changed": CustomEvent<{ enabled: boolean }>;
-    "ms-open-organize-subtab": CustomEvent<{ subtab: string }>;
-    "ms-org-tool-activated": CustomEvent<{ tool: string }>;
-  }
   interface HTMLSelectElement {
     _msPatched?: boolean;
     _msSync?: () => void;

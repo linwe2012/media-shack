@@ -1,9 +1,11 @@
 use crate::db::{Database, RescanJobReferenceUpdate};
 use crate::models::{JobRecord, JobStatus, SourceFingerprint};
-use crate::platform::capture_file_identity;
+use crate::platform::common::SAMPLED_BLAKE3_MAX_FULL_BYTES;
+use crate::platform::{
+    capture_file_identity_with_sampled_blake3, capture_file_stat_identity,
+    capture_full_blake3_for_path,
+};
 use std::collections::{HashMap, HashSet};
-use std::fs::{File, OpenOptions};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -29,9 +31,23 @@ pub struct QueueRescanIdentityReport {
     pub updated_count: usize,
 }
 
-/// Capture a full BLAKE3 fingerprint and refresh the shared path/size/mtime cache.
-/// The file identity is checked again after hashing so a concurrent replacement cannot be
-/// mistaken for the bytes that were read. The callback receives bytes processed and file size.
+#[derive(Debug, Clone)]
+pub struct RescanIdentityProgress {
+    pub stage: &'static str,
+    pub detail: String,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub files_done: usize,
+    pub files_total: usize,
+    pub hashed_files: usize,
+    pub cached_files: usize,
+}
+
+/// Capture a fast sampled BLAKE3 fingerprint (size + up to three 2 MB windows: head/mid/tail)
+/// gated by `(path, size_bytes, mtime_ns)` in `file_content_hash_cache`.
+/// When the stat tuple matches the cache, zero media bytes are read.
+/// On cache miss, the file is opened once and stat-verified again after hashing so a concurrent
+/// replacement cannot be mistaken for the bytes that were read.
 pub fn capture_file_identity_with_hash_cache(
     db: &Database,
     path: &Path,
@@ -41,50 +57,49 @@ pub fn capture_file_identity_with_hash_cache(
     if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
         return Err("Canceled while fingerprinting files.".to_string());
     }
-    let before = capture_file_identity(path)?;
+    let before = capture_file_stat_identity(path)?;
     let path_key = crate::catalog::normalize_display_path(path);
-    // A cache row is keyed by path/size/mtime, which cannot prove that a new file at a
-    // reused path is the same inode. Always refresh it here; reconciliation may reuse a
-    // saved job hash only when native identity and all recorded stat fields still match.
-    let mut file = open_nofollow(path)
-        .map_err(|e| format!("Cannot open {} for fingerprinting: {e}", path.display()))?;
-    let mut hasher = blake3::Hasher::new();
-    let mut buffer = vec![0u8; 1024 * 1024];
-    let mut read_bytes = 0u64;
-    loop {
-        if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-            return Err("Canceled while fingerprinting files.".to_string());
-        }
-        let n = file
-            .read(&mut buffer)
-            .map_err(|e| format!("Failed reading {} for fingerprinting: {e}", path.display()))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buffer[..n]);
-        read_bytes += n as u64;
+    if let Some((head_hash, sampled_blake3, full_blake3)) =
+        db.get_cached_content_hashes(&path_key, before.size_bytes, before.mtime_ns)?
+    {
         if let Some(on_progress) = progress {
-            on_progress(read_bytes, before.size_bytes);
+            on_progress(before.size_bytes, before.size_bytes);
         }
+        return Ok(SourceFingerprint {
+            volume_id: before.volume_id,
+            file_id: before.file_id,
+            size_bytes: before.size_bytes,
+            mtime_ns: before.mtime_ns,
+            head_hash,
+            link_count: before.link_count,
+            sampled_blake3: Some(sampled_blake3),
+            full_blake3,
+        });
     }
-    let full_hash = hasher.finalize().to_hex().to_string();
-    let mut after = capture_file_identity(path)?;
-    if !native_and_metadata_match(&before, &after) {
+    let fp = capture_file_identity_with_sampled_blake3(path, cancel_flag, progress)?;
+    let after = capture_file_stat_identity(path)?;
+    if before.volume_id != after.volume_id
+        || before.file_id != after.file_id
+        || before.size_bytes != after.size_bytes
+        || before.mtime_ns != after.mtime_ns
+        || fp.volume_id != after.volume_id
+        || fp.file_id != after.file_id
+        || fp.size_bytes != after.size_bytes
+        || fp.mtime_ns != after.mtime_ns
+    {
         return Err(format!(
             "{} changed while its content identity was being captured.",
             path.display()
         ));
     }
-    after.full_blake3 = Some(full_hash);
-    db.upsert_cached_file_hash(
+    db.upsert_cached_sampled_hash(
         &path_key,
-        after.size_bytes,
-        after.mtime_ns,
-        after.full_blake3.as_deref().unwrap_or_default(),
-        None,
-        None,
+        fp.size_bytes,
+        fp.mtime_ns,
+        &fp.head_hash,
+        fp.sampled_blake3.as_deref().unwrap_or_default(),
     )?;
-    Ok(after)
+    Ok(fp)
 }
 
 /// Safely reconnect queue source/output references after a folder rescan.
@@ -96,6 +111,27 @@ pub fn reconcile_queue_rescan_identities(
     discovered_paths: &[PathBuf],
     cancel_flag: Option<&AtomicBool>,
     progress: Option<&(dyn Fn(u64, u64) + Sync)>,
+) -> Result<QueueRescanIdentityReport, String> {
+    reconcile_queue_rescan_identities_with_status(
+        db,
+        queue_id,
+        scanned_roots,
+        discovered_paths,
+        cancel_flag,
+        progress,
+        None,
+    )
+}
+
+/// Variant of `reconcile_queue_rescan_identities` that also emits human-readable stage/detail updates.
+pub fn reconcile_queue_rescan_identities_with_status(
+    db: &Database,
+    queue_id: &str,
+    scanned_roots: &[PathBuf],
+    discovered_paths: &[PathBuf],
+    cancel_flag: Option<&AtomicBool>,
+    progress: Option<&(dyn Fn(u64, u64) + Sync)>,
+    status: Option<&(dyn Fn(&RescanIdentityProgress) + Sync)>,
 ) -> Result<QueueRescanIdentityReport, String> {
     let jobs = db.list_jobs_for_queue(queue_id)?;
     let all_jobs = db.list_all_jobs()?;
@@ -111,6 +147,10 @@ pub fn reconcile_queue_rescan_identities(
             total_bytes = total_bytes.saturating_add(meta.len());
         }
     }
+    let files_total = unique_paths.len();
+    let mut files_done = 0usize;
+    let mut hashed_files = 0usize;
+    let mut cached_files = 0usize;
     let mut processed = 0u64;
     for path in discovered_paths {
         if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
@@ -120,20 +160,19 @@ pub fn reconcile_queue_rescan_identities(
         if report.fingerprints_by_path.contains_key(&path_key) {
             continue;
         }
-        let before_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        let cb = |amount: u64, _file_size: u64| {
-            if let Some(on_progress) = progress {
-                on_progress(processed.saturating_add(amount), total_bytes);
-            }
-        };
-        let basic = match capture_file_identity(path) {
-            Ok(fp) => fp,
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&path_key);
+        let stat = match capture_file_stat_identity(path) {
+            Ok(s) => s,
             Err(_) => {
                 report.suppress_new_import_paths.insert(path_key);
                 continue;
             }
         };
-        let expected_hashes: HashSet<String> = jobs
+        let before_size = stat.size_bytes;
+        let matching_stored: Vec<&SourceFingerprint> = jobs
             .iter()
             .flat_map(|job| {
                 let mut expected = Vec::with_capacity(2);
@@ -147,27 +186,128 @@ pub fn reconcile_queue_rescan_identities(
                 }
                 expected
             })
-            .filter(|fp| fp.full_blake3.is_some() && native_and_metadata_match(fp, &basic))
-            .filter_map(|fp| fp.full_blake3.clone())
+            .filter(|fp| {
+                (fp.sampled_blake3.is_some() || fp.full_blake3.is_some())
+                    && fp.volume_id == stat.volume_id
+                    && fp.file_id == stat.file_id
+                    && fp.size_bytes == stat.size_bytes
+                    && fp.mtime_ns == stat.mtime_ns
+            })
             .collect();
-        let expected_same_path = (expected_hashes.len() == 1)
-            .then(|| expected_hashes.iter().next().cloned().unwrap_or_default());
-        let capture = if let Some(hash) = expected_same_path {
-            let mut fp = basic;
-            fp.full_blake3 = Some(hash);
-            Ok(fp)
+        let unique_stored_tokens: HashSet<(String, &str)> = matching_stored
+            .iter()
+            .map(|fp| (identity_token(fp), fp.head_hash.as_str()))
+            .collect();
+        let (capture, was_hashed) = if unique_stored_tokens.len() == 1 {
+            let mut reused = (*matching_stored[0]).clone();
+            reused.link_count = stat.link_count;
+            (Ok(reused), false)
+        } else if let Ok(Some((head_hash, sampled_blake3, full_blake3))) =
+            db.get_cached_content_hashes(&path_key, stat.size_bytes, stat.mtime_ns)
+        {
+            let reused = SourceFingerprint {
+                volume_id: stat.volume_id,
+                file_id: stat.file_id,
+                size_bytes: stat.size_bytes,
+                mtime_ns: stat.mtime_ns,
+                head_hash,
+                link_count: stat.link_count,
+                sampled_blake3: Some(sampled_blake3),
+                full_blake3,
+            };
+            (Ok(reused), false)
         } else {
-            capture_file_identity_with_hash_cache(db, path, cancel_flag, Some(&cb))
+            if let Some(on_status) = status {
+                let current_idx = files_done + 1;
+                on_status(&RescanIdentityProgress {
+                    stage: "Hashing video samples",
+                    detail: format!(
+                        "Sampling up to 6 MB ({current_idx}/{files_total} · {hashed_files} hashed, {cached_files} cached) · {file_name}"
+                    ),
+                    bytes_done: processed,
+                    bytes_total: total_bytes,
+                    files_done,
+                    files_total,
+                    hashed_files,
+                    cached_files,
+                });
+            }
+            let cb = |amount: u64, _file_size: u64| {
+                let cur_bytes = processed.saturating_add(amount.min(before_size));
+                if let Some(on_progress) = progress {
+                    on_progress(cur_bytes, total_bytes);
+                }
+                if let Some(on_status) = status {
+                    let current_idx = files_done + 1;
+                    on_status(&RescanIdentityProgress {
+                        stage: "Hashing video samples",
+                        detail: format!(
+                            "Sampling up to 6 MB ({current_idx}/{files_total} · {hashed_files} hashed, {cached_files} cached) · {file_name}"
+                        ),
+                        bytes_done: cur_bytes,
+                        bytes_total: total_bytes,
+                        files_done,
+                        files_total,
+                        hashed_files,
+                        cached_files,
+                    });
+                }
+            };
+            (
+                capture_file_identity_with_hash_cache(db, path, cancel_flag, Some(&cb)),
+                true,
+            )
         };
         match capture {
             Ok(fp) => {
                 processed = processed.saturating_add(before_size);
+                files_done += 1;
+                if was_hashed {
+                    hashed_files += 1;
+                } else {
+                    cached_files += 1;
+                }
+                if let Some(on_progress) = progress {
+                    on_progress(processed, total_bytes);
+                }
+                if let Some(on_status) = status {
+                    on_status(&RescanIdentityProgress {
+                        stage: if was_hashed {
+                            "Hashing video samples"
+                        } else {
+                            "Checking file metadata"
+                        },
+                        detail: format!(
+                            "{files_done}/{files_total} files ({cached_files} unchanged, {hashed_files} hashed) · {file_name}"
+                        ),
+                        bytes_done: processed,
+                        bytes_total: total_bytes,
+                        files_done,
+                        files_total,
+                        hashed_files,
+                        cached_files,
+                    });
+                }
                 report.fingerprints_by_path.insert(path_key.clone(), fp);
             }
             Err(error) if error.starts_with("Canceled") => return Err(error),
             Err(_) => {}
         }
     }
+    resolve_sampled_hash_collisions(
+        db,
+        &jobs,
+        &mut report.fingerprints_by_path,
+        cancel_flag,
+        status,
+        files_done,
+        files_total,
+        hashed_files,
+        cached_files,
+        processed,
+        total_bytes,
+    )?;
+
     if let Some(on_progress) = progress {
         on_progress(total_bytes, total_bytes);
     }
@@ -337,6 +477,20 @@ pub fn reconcile_queue_rescan_identities(
     }
     let mut claimed_paths: HashSet<String> = report.suppress_new_import_paths.clone();
     for (old_path, source_group) in &missing_groups {
+        ensure_legacy_full_blake3_for_size(
+            db,
+            &mut report.fingerprints_by_path,
+            &claimed_paths,
+            &source_group.fingerprint,
+            cancel_flag,
+            status,
+            files_done,
+            files_total,
+            hashed_files,
+            cached_files,
+            processed,
+            total_bytes,
+        )?;
         if source_group.jobs.iter().any(|job| is_active(&job.status)) {
             for job in &source_group.jobs {
                 report.preserved_missing_job_ids.insert(job.id.clone());
@@ -356,8 +510,7 @@ pub fn reconcile_queue_rescan_identities(
             }
             continue;
         }
-        let token = identity_token(&source_group.fingerprint);
-        let old_count = all_reference_path_count(&jobs, &token);
+        let old_count = all_reference_path_count(&jobs, &source_group.fingerprint);
         let matches: Vec<String> = report
             .fingerprints_by_path
             .iter()
@@ -457,7 +610,7 @@ pub fn reconcile_queue_rescan_identities(
                 .push(job);
         }
     }
-    for ((old_path, token), output_jobs) in missing_outputs {
+    for ((old_path, _token), output_jobs) in missing_outputs {
         if !path_is_within_roots(Path::new(&old_path), scanned_roots)
             || !is_not_found(Path::new(&old_path))
         {
@@ -475,7 +628,21 @@ pub fn reconcile_queue_rescan_identities(
             }
             continue;
         }
-        let old_count = all_reference_path_count(&jobs, &token);
+        ensure_legacy_full_blake3_for_size(
+            db,
+            &mut report.fingerprints_by_path,
+            &claimed_paths,
+            expected,
+            cancel_flag,
+            status,
+            files_done,
+            files_total,
+            hashed_files,
+            cached_files,
+            processed,
+            total_bytes,
+        )?;
+        let old_count = all_reference_path_count(&jobs, expected);
         let candidates: Vec<String> = report
             .fingerprints_by_path
             .iter()
@@ -602,9 +769,244 @@ fn group_jobs_by_source_identity<'a>(jobs: &[&'a JobRecord]) -> Vec<SourceGroup<
     groups.into_values().collect()
 }
 
+#[allow(clippy::too_many_arguments)]
+fn ensure_full_blake3_for_path(
+    db: &Database,
+    path_key: &str,
+    fp: &mut SourceFingerprint,
+    cancel_flag: Option<&AtomicBool>,
+    status: Option<&(dyn Fn(&RescanIdentityProgress) + Sync)>,
+    stage: &'static str,
+    detail_prefix: &str,
+    files_done: usize,
+    files_total: usize,
+    hashed_files: usize,
+    cached_files: usize,
+    bytes_done: u64,
+    bytes_total: u64,
+) -> Result<(), String> {
+    if fp.full_blake3.is_some() {
+        return Ok(());
+    }
+    if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Err("Canceled while verifying duplicate files.".to_string());
+    }
+    if let Ok(Some((_, _, Some(cached_full)))) =
+        db.get_cached_content_hashes(path_key, fp.size_bytes, fp.mtime_ns)
+    {
+        fp.full_blake3 = Some(cached_full);
+        return Ok(());
+    }
+    let path = Path::new(path_key);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(path_key);
+    if let Some(on_status) = status {
+        on_status(&RescanIdentityProgress {
+            stage,
+            detail: format!("{detail_prefix} · {file_name}"),
+            bytes_done,
+            bytes_total,
+            files_done,
+            files_total,
+            hashed_files,
+            cached_files,
+        });
+    }
+    let before = match capture_file_stat_identity(path) {
+        Ok(s) => s,
+        Err(_) => return Ok(()),
+    };
+    if before.volume_id != fp.volume_id
+        || before.file_id != fp.file_id
+        || before.size_bytes != fp.size_bytes
+        || before.mtime_ns != fp.mtime_ns
+    {
+        return Ok(());
+    }
+    let full_hash = match capture_full_blake3_for_path(path, cancel_flag, None) {
+        Ok(h) => h,
+        Err(err) if err.starts_with("Canceled") => return Err(err),
+        Err(_) => return Ok(()),
+    };
+    let after = match capture_file_stat_identity(path) {
+        Ok(s) => s,
+        Err(_) => return Ok(()),
+    };
+    if before.volume_id != after.volume_id
+        || before.file_id != after.file_id
+        || before.size_bytes != after.size_bytes
+        || before.mtime_ns != after.mtime_ns
+    {
+        return Ok(());
+    }
+    let _ = db.upsert_cached_full_hash(
+        path_key,
+        fp.size_bytes,
+        fp.mtime_ns,
+        &fp.head_hash,
+        fp.sampled_blake3.as_deref().unwrap_or_default(),
+        &full_hash,
+    );
+    fp.full_blake3 = Some(full_hash);
+    Ok(())
+}
+
+/// When two or more distinct physical files (>6 MB) share the same `sampled_blake3`—or when a
+/// discovered file matches a stored job that already carries a `full_blake3`—lazily confirm
+/// identity with a cached full BLAKE3 hash so rare sampled collisions are never conflated.
+/// Hardlinks (identical `(volume_id, file_id)`) and files <=6 MB (already 100% hashed by
+/// `sampled_blake3`) skip the extra full read.
+#[allow(clippy::too_many_arguments)]
+fn resolve_sampled_hash_collisions(
+    db: &Database,
+    jobs: &[JobRecord],
+    fingerprints_by_path: &mut HashMap<String, SourceFingerprint>,
+    cancel_flag: Option<&AtomicBool>,
+    status: Option<&(dyn Fn(&RescanIdentityProgress) + Sync)>,
+    files_done: usize,
+    files_total: usize,
+    hashed_files: usize,
+    cached_files: usize,
+    bytes_done: u64,
+    bytes_total: u64,
+) -> Result<(), String> {
+    struct CollisionBucket {
+        discovered_paths: Vec<String>,
+        physical_ids: HashSet<(String, String)>,
+        has_stored_full_hash: bool,
+    }
+    let mut buckets: HashMap<String, CollisionBucket> = HashMap::new();
+    for (path, fp) in fingerprints_by_path.iter() {
+        if fp.size_bytes <= SAMPLED_BLAKE3_MAX_FULL_BYTES {
+            continue;
+        }
+        let Some(sampled) = fp.sampled_blake3.as_ref() else {
+            continue;
+        };
+        let bucket = buckets
+            .entry(sampled.clone())
+            .or_insert_with(|| CollisionBucket {
+                discovered_paths: Vec::new(),
+                physical_ids: HashSet::new(),
+                has_stored_full_hash: false,
+            });
+        bucket.discovered_paths.push(path.clone());
+        bucket
+            .physical_ids
+            .insert((fp.volume_id.clone(), fp.file_id.clone()));
+    }
+    for job in jobs {
+        for fp in job
+            .source_fingerprint
+            .iter()
+            .chain(job.output_fingerprint.iter())
+        {
+            if fp.size_bytes <= SAMPLED_BLAKE3_MAX_FULL_BYTES {
+                continue;
+            }
+            let Some(sampled) = fp.sampled_blake3.as_ref() else {
+                continue;
+            };
+            if let Some(bucket) = buckets.get_mut(sampled) {
+                bucket
+                    .physical_ids
+                    .insert((fp.volume_id.clone(), fp.file_id.clone()));
+                if fp.full_blake3.is_some() {
+                    bucket.has_stored_full_hash = true;
+                }
+            }
+        }
+    }
+
+    let mut paths_to_verify: Vec<String> = Vec::new();
+    for bucket in buckets.values() {
+        if bucket.physical_ids.len() > 1 || bucket.has_stored_full_hash {
+            for path in &bucket.discovered_paths {
+                if fingerprints_by_path
+                    .get(path)
+                    .is_some_and(|fp| fp.full_blake3.is_none())
+                {
+                    paths_to_verify.push(path.clone());
+                }
+            }
+        }
+    }
+    paths_to_verify.sort();
+    let total_verify = paths_to_verify.len();
+    for (idx, path) in paths_to_verify.into_iter().enumerate() {
+        let detail_prefix = format!("Computing full hash ({}/{})", idx + 1, total_verify);
+        if let Some(fp) = fingerprints_by_path.get_mut(&path) {
+            ensure_full_blake3_for_path(
+                db,
+                &path,
+                fp,
+                cancel_flag,
+                status,
+                "Verifying duplicate video",
+                &detail_prefix,
+                files_done,
+                files_total,
+                hashed_files,
+                cached_files,
+                bytes_done,
+                bytes_total,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ensure_legacy_full_blake3_for_size(
+    db: &Database,
+    fingerprints_by_path: &mut HashMap<String, SourceFingerprint>,
+    claimed_paths: &HashSet<String>,
+    expected: &SourceFingerprint,
+    cancel_flag: Option<&AtomicBool>,
+    status: Option<&(dyn Fn(&RescanIdentityProgress) + Sync)>,
+    files_done: usize,
+    files_total: usize,
+    hashed_files: usize,
+    cached_files: usize,
+    bytes_done: u64,
+    bytes_total: u64,
+) -> Result<(), String> {
+    if expected.sampled_blake3.is_some() || expected.full_blake3.is_none() {
+        return Ok(());
+    }
+    for (path, fp) in fingerprints_by_path.iter_mut() {
+        if claimed_paths.contains(path)
+            || fp.size_bytes != expected.size_bytes
+            || fp.full_blake3.is_some()
+        {
+            continue;
+        }
+        ensure_full_blake3_for_path(
+            db,
+            path,
+            fp,
+            cancel_flag,
+            status,
+            "Verifying moved video",
+            "Computing full hash to match renamed legacy file",
+            files_done,
+            files_total,
+            hashed_files,
+            cached_files,
+            bytes_done,
+            bytes_total,
+        )?;
+    }
+    Ok(())
+}
+
 fn identity_token(fp: &SourceFingerprint) -> String {
     if let Some(hash) = fp.full_blake3.as_ref() {
         format!("hash:{hash}")
+    } else if let Some(hash) = fp.sampled_blake3.as_ref() {
+        format!("sampled:{hash}")
     } else {
         format!(
             "native:{}:{}:{}:{}:{}:{}",
@@ -624,8 +1026,16 @@ fn job_needs_reprobe(job: &JobRecord, current: &SourceFingerprint) -> bool {
 }
 
 fn identity_matches_expected(expected: &SourceFingerprint, current: &SourceFingerprint) -> bool {
-    if let Some(expected_hash) = expected.full_blake3.as_deref() {
-        current.full_blake3.as_deref() == Some(expected_hash)
+    if let (Some(e), Some(c)) = (
+        expected.full_blake3.as_deref(),
+        current.full_blake3.as_deref(),
+    ) {
+        e == c
+    } else if let (Some(e), Some(c)) = (
+        expected.sampled_blake3.as_deref(),
+        current.sampled_blake3.as_deref(),
+    ) {
+        e == c
     } else {
         native_and_metadata_match(expected, current)
     }
@@ -637,17 +1047,6 @@ fn native_and_metadata_match(a: &SourceFingerprint, b: &SourceFingerprint) -> bo
         && a.size_bytes == b.size_bytes
         && a.mtime_ns == b.mtime_ns
         && a.head_hash == b.head_hash
-}
-
-fn open_nofollow(path: &Path) -> std::io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    options.open(path)
 }
 
 fn is_active(status: &JobStatus) -> bool {
@@ -665,13 +1064,13 @@ fn is_not_found(path: &Path) -> bool {
     matches!(std::fs::metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
 }
 
-fn all_reference_path_count(jobs: &[JobRecord], token: &str) -> usize {
+fn all_reference_path_count(jobs: &[JobRecord], expected: &SourceFingerprint) -> usize {
     let mut paths = HashSet::new();
     for job in jobs {
         if job
             .source_fingerprint
             .as_ref()
-            .is_some_and(|fp| identity_token(fp) == token)
+            .is_some_and(|fp| identity_matches_expected(expected, fp))
         {
             paths.insert(crate::catalog::normalize_display_path(Path::new(
                 &job.source_path,
@@ -680,7 +1079,7 @@ fn all_reference_path_count(jobs: &[JobRecord], token: &str) -> usize {
         if job
             .output_fingerprint
             .as_ref()
-            .is_some_and(|fp| identity_token(fp) == token)
+            .is_some_and(|fp| identity_matches_expected(expected, fp))
         {
             paths.insert(crate::catalog::normalize_display_path(Path::new(
                 &job.destination_path,
@@ -697,6 +1096,7 @@ mod tests {
         CleanupOutcome, CleanupPolicy, CompatOverrides, EncodeRecipe, OutputMode, QueueTab,
         ReplaceBehavior, TabType,
     };
+    use crate::platform::capture_file_identity_with_blake3;
     use tempfile::TempDir;
     use uuid::Uuid;
 
@@ -788,7 +1188,7 @@ mod tests {
         let second = capture_file_identity_with_hash_cache(&db, &path, None, None).unwrap();
         assert_eq!(first.size_bytes, second.size_bytes);
         assert_ne!(first.mtime_ns, second.mtime_ns);
-        assert_ne!(first.full_blake3, second.full_blake3);
+        assert_ne!(first.sampled_blake3, second.sampled_blake3);
         let _ = std::fs::remove_file(path);
     }
 
@@ -1239,5 +1639,263 @@ mod tests {
         assert!(report
             .suppress_new_import_paths
             .contains(&crate::catalog::normalize_display_path(&source)));
+    }
+
+    #[test]
+    fn hash_cache_reuses_sampled_blake3_when_stat_unchanged() {
+        let (_temp, db, _) = db();
+        let path = std::env::temp_dir().join(format!("queue-rescan-cache-{}.bin", Uuid::new_v4()));
+        std::fs::write(&path, b"cached video bytes").unwrap();
+        let first = capture_file_identity_with_hash_cache(&db, &path, None, None).unwrap();
+        assert!(first.sampled_blake3.is_some());
+        assert!(first.full_blake3.is_none());
+
+        let path_key = crate::catalog::normalize_display_path(&path);
+        let cached = db
+            .get_cached_sampled_hash(&path_key, first.size_bytes, first.mtime_ns)
+            .unwrap()
+            .expect("sampled hash should be cached");
+        assert_eq!(cached.0, first.head_hash);
+        assert_eq!(Some(cached.1), first.sampled_blake3);
+
+        let second = capture_file_identity_with_hash_cache(&db, &path, None, None).unwrap();
+        assert_eq!(first.sampled_blake3, second.sampled_blake3);
+        assert_eq!(first.head_hash, second.head_hash);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn sampled_blake3_detects_head_mid_tail_changes_on_large_files() {
+        let (_temp, db, _) = db();
+        let path = std::env::temp_dir().join(format!("queue-rescan-large-{}.bin", Uuid::new_v4()));
+        let size = 7 * 1024 * 1024usize;
+        let mut data = vec![0x42u8; size];
+        std::fs::write(&path, &data).unwrap();
+        let base = capture_file_identity_with_hash_cache(&db, &path, None, None).unwrap();
+        assert!(base.sampled_blake3.is_some());
+
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        data[16] ^= 0xff;
+        std::fs::write(&path, &data).unwrap();
+        let head_changed = capture_file_identity_with_hash_cache(&db, &path, None, None).unwrap();
+        assert_ne!(base.sampled_blake3, head_changed.sampled_blake3);
+
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        data[size / 2] ^= 0xff;
+        std::fs::write(&path, &data).unwrap();
+        let mid_changed = capture_file_identity_with_hash_cache(&db, &path, None, None).unwrap();
+        assert_ne!(head_changed.sampled_blake3, mid_changed.sampled_blake3);
+
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        data[size - 16] ^= 0xff;
+        std::fs::write(&path, &data).unwrap();
+        let tail_changed = capture_file_identity_with_hash_cache(&db, &path, None, None).unwrap();
+        assert_ne!(mid_changed.sampled_blake3, tail_changed.sampled_blake3);
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn legacy_full_blake3_job_reuses_at_same_path_and_relinks_on_move() {
+        let (temp, db, queue_id) = db();
+        let root = temp.path().join("legacy-root");
+        std::fs::create_dir_all(&root).unwrap();
+        let source = root.join("legacy.mp4");
+        std::fs::write(&source, b"legacy full blake3 payload").unwrap();
+        let legacy_fp = capture_file_identity_with_blake3(&source).unwrap();
+        assert!(legacy_fp.sampled_blake3.is_none());
+        assert!(legacy_fp.full_blake3.is_some());
+
+        let record = job(&queue_id, &source, legacy_fp.clone(), JobStatus::Completed);
+        db.upsert_job(&record).unwrap();
+
+        let same_report = reconcile_queue_rescan_identities(
+            &db,
+            &queue_id,
+            &[root.clone()],
+            &[source.clone()],
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(same_report.content_changed_paths.is_empty());
+        assert!(same_report
+            .suppress_new_import_paths
+            .contains(&crate::catalog::normalize_display_path(&source)));
+
+        let renamed = root.join("legacy-renamed.mp4");
+        std::fs::rename(&source, &renamed).unwrap();
+        let move_report = reconcile_queue_rescan_identities(
+            &db,
+            &queue_id,
+            &[root],
+            &[renamed.clone()],
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(move_report.relinked_job_ids.contains(&record.id));
+        let updated = db.get_job(&record.id).unwrap().unwrap();
+        assert_eq!(
+            updated.source_path,
+            crate::catalog::normalize_display_path(&renamed)
+        );
+    }
+
+    #[test]
+    fn sampled_hash_collision_escalates_to_full_blake3_and_keeps_distinct_files_apart() {
+        let (temp, db, queue_id) = db();
+        let root = temp.path().join("collision-root");
+        std::fs::create_dir_all(&root).unwrap();
+        let size = 7 * 1024 * 1024usize;
+        let data_a = vec![0x33u8; size];
+        let mut data_b = data_a.clone();
+        // Flip a byte in the unsampled gap between head (0..2MB) and mid (~2.5MB..4.5MB).
+        data_b[2_200_000] ^= 0xff;
+
+        let orig = root.join("orig.mp4");
+        let other = root.join("other.mp4");
+        std::fs::write(&orig, &data_a).unwrap();
+        std::fs::write(&other, &data_b).unwrap();
+
+        let first_report = reconcile_queue_rescan_identities(
+            &db,
+            &queue_id,
+            &[root.clone()],
+            &[orig.clone(), other.clone()],
+            None,
+            None,
+        )
+        .unwrap();
+        let orig_key = crate::catalog::normalize_display_path(&orig);
+        let other_key = crate::catalog::normalize_display_path(&other);
+        let orig_fp = first_report.fingerprints_by_path.get(&orig_key).unwrap();
+        let other_fp = first_report.fingerprints_by_path.get(&other_key).unwrap();
+        assert_eq!(orig_fp.sampled_blake3, other_fp.sampled_blake3);
+        assert!(orig_fp.full_blake3.is_some());
+        assert!(other_fp.full_blake3.is_some());
+        assert_ne!(orig_fp.full_blake3, other_fp.full_blake3);
+
+        // Store job for orig with its full-verified fingerprint, then rename orig -> moved.
+        let record = job(&queue_id, &orig, orig_fp.clone(), JobStatus::Completed);
+        db.upsert_job(&record).unwrap();
+        let moved = root.join("moved.mp4");
+        std::fs::rename(&orig, &moved).unwrap();
+
+        let move_report = reconcile_queue_rescan_identities(
+            &db,
+            &queue_id,
+            &[root],
+            &[moved.clone(), other.clone()],
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(move_report.relinked_job_ids.contains(&record.id));
+        assert!(move_report.ambiguous_paths.is_empty());
+        let updated = db.get_job(&record.id).unwrap().unwrap();
+        assert_eq!(
+            updated.source_path,
+            crate::catalog::normalize_display_path(&moved)
+        );
+    }
+
+    #[test]
+    fn confirmed_duplicate_large_files_cache_full_blake3_for_future_rescans() {
+        let (temp, db, queue_id) = db();
+        let root = temp.path().join("dup-cache-root");
+        std::fs::create_dir_all(&root).unwrap();
+        let data = vec![0x55u8; 7 * 1024 * 1024];
+        let a = root.join("a.mp4");
+        let b = root.join("b.mp4");
+        std::fs::write(&a, &data).unwrap();
+        std::fs::write(&b, &data).unwrap();
+
+        let saw_verify_first = std::sync::Mutex::new(false);
+        let cb1 = |p: &RescanIdentityProgress| {
+            if p.stage == "Verifying duplicate video" {
+                *saw_verify_first.lock().unwrap() = true;
+            }
+        };
+        let report1 = reconcile_queue_rescan_identities_with_status(
+            &db,
+            &queue_id,
+            &[root.clone()],
+            &[a.clone(), b.clone()],
+            None,
+            None,
+            Some(&cb1),
+        )
+        .unwrap();
+        assert!(*saw_verify_first.lock().unwrap());
+        let a_key = crate::catalog::normalize_display_path(&a);
+        let b_key = crate::catalog::normalize_display_path(&b);
+        let fp_a = report1.fingerprints_by_path.get(&a_key).unwrap();
+        let fp_b = report1.fingerprints_by_path.get(&b_key).unwrap();
+        assert!(fp_a.full_blake3.is_some());
+        assert_eq!(fp_a.full_blake3, fp_b.full_blake3);
+
+        let cached_a = db
+            .get_cached_content_hashes(&a_key, fp_a.size_bytes, fp_a.mtime_ns)
+            .unwrap()
+            .expect("a should be cached");
+        assert_eq!(cached_a.2, fp_a.full_blake3);
+
+        // Second rescan should load full_blake3 from SQLite cache with zero full reads.
+        let saw_verify_second = std::sync::Mutex::new(false);
+        let cb2 = |p: &RescanIdentityProgress| {
+            if p.stage == "Verifying duplicate video" {
+                *saw_verify_second.lock().unwrap() = true;
+            }
+        };
+        let report2 = reconcile_queue_rescan_identities_with_status(
+            &db,
+            &queue_id,
+            &[root],
+            &[a, b],
+            None,
+            None,
+            Some(&cb2),
+        )
+        .unwrap();
+        assert!(!*saw_verify_second.lock().unwrap());
+        assert_eq!(
+            report2.fingerprints_by_path.get(&a_key).unwrap().full_blake3,
+            fp_a.full_blake3
+        );
+    }
+
+    #[test]
+    fn hardlinked_large_files_skip_full_blake3_verification() {
+        let (temp, db, queue_id) = db();
+        let root = temp.path().join("hardlink-root");
+        std::fs::create_dir_all(&root).unwrap();
+        let data = vec![0x77u8; 7 * 1024 * 1024];
+        let a = root.join("a.mp4");
+        let b = root.join("b.mp4");
+        std::fs::write(&a, &data).unwrap();
+        std::fs::hard_link(&a, &b).unwrap();
+
+        let saw_verify = std::sync::Mutex::new(false);
+        let cb = |p: &RescanIdentityProgress| {
+            if p.stage == "Verifying duplicate video" {
+                *saw_verify.lock().unwrap() = true;
+            }
+        };
+        let report = reconcile_queue_rescan_identities_with_status(
+            &db,
+            &queue_id,
+            &[root],
+            &[a.clone(), b.clone()],
+            None,
+            None,
+            Some(&cb),
+        )
+        .unwrap();
+        assert!(!*saw_verify.lock().unwrap());
+        let a_key = crate::catalog::normalize_display_path(&a);
+        let b_key = crate::catalog::normalize_display_path(&b);
+        assert!(report.fingerprints_by_path.get(&a_key).unwrap().full_blake3.is_none());
+        assert!(report.fingerprints_by_path.get(&b_key).unwrap().full_blake3.is_none());
     }
 }

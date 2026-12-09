@@ -14,7 +14,7 @@ if [[ -z "${CARGO_TARGET_DIR:-}" ]]; then
 fi
 
 TARGET_APP="tauri"
-PROFILE="debug"
+PROFILE="release"
 FORCE_BUILD=0
 NO_LAUNCH=0
 
@@ -31,8 +31,8 @@ and Computer Use can target it without touching `/Applications/Media Shack.app`:
 Options:
   --tauri        Wrap the Tauri UI binary (media-shack, default)
   --gpui         Wrap the GPUI binary (media-shack-gpui)
-  --debug        Use target/debug/<bin> (default; Tauri debug expects Vite on :5173)
-  --release      Use target/release/<bin> (self-contained with built ui/dist)
+  --release      Use target/release/<bin> (default; self-contained with built ui/dist)
+  --debug        Use target/debug/<bin> (explicit opt-in; Tauri debug expects Vite on :5173)
   -b, --build    Rebuild before updating the .app bundle
   --no-launch    Create/update the .app bundle without launching it
   -h, --help     Show this help message

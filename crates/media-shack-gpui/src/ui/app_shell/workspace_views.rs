@@ -103,7 +103,10 @@ impl MediaShackApp {
                             this.transcode.video_col_widths = VideoListColWidths::default();
                             this.transcode.video_resizing_col = None;
                             if let Ok(v) = serde_json::to_value(this.transcode.video_col_widths) {
-                                let _ = this.backend.save_ui_filters("gpui_video_cols_v1", v);
+                                if let Err(err) = this.backend.save_ui_filters("gpui_video_cols_v1", v) {
+                                    this.set_error(format!("Failed to save column widths: {err}"));
+                                    cx.notify();
+                                }
                             }
                         } else {
                             this.transcode.video_resizing_col =
@@ -137,7 +140,7 @@ impl MediaShackApp {
                             "size" => this.transcode.video_col_widths.size = next.clamp(52.0, 180.0),
                             "bitrate" => this.transcode.video_col_widths.bitrate = next.clamp(56.0, 200.0),
                             "status" => this.transcode.video_col_widths.status = next.clamp(76.0, 280.0),
-                            "actions" => this.transcode.video_col_widths.actions = next.clamp(44.0, 180.0),
+                            "actions" => this.transcode.video_col_widths.actions = next.clamp(68.0, 180.0),
                             _ => {}
                         }
                         cx.notify();
@@ -148,7 +151,9 @@ impl MediaShackApp {
                     cx.listener(|this, _, _, cx| {
                         if this.transcode.video_resizing_col.take().is_some() {
                             if let Ok(v) = serde_json::to_value(this.transcode.video_col_widths) {
-                                let _ = this.backend.save_ui_filters("gpui_video_cols_v1", v);
+                                if let Err(err) = this.backend.save_ui_filters("gpui_video_cols_v1", v) {
+                                    this.set_error(format!("Failed to save column widths: {err}"));
+                                }
                             }
                             cx.notify();
                         }
@@ -671,7 +676,7 @@ impl MediaShackApp {
                                 let res = job.resolution_label();
                                 let dur = format_duration(job.duration_secs);
                                 let br = format_bitrate(job.bitrate_mbps());
-                                let size_str = format_bytes(job.input_bytes);
+                                let size_str = format_bytes(job.effective_bytes());
                                 let decision = decisions
                                     .get(&id)
                                     .map(String::as_str)
@@ -1055,8 +1060,12 @@ impl MediaShackApp {
                                                             } else {
                                                                 "protected"
                                                             };
-                                                            let _ = this.backend.set_job_decision(&id_prot, next);
-                                                            this.reload_meta_only(cx);
+                                                            if let Err(err) = this.backend.set_job_decision(&id_prot, next) {
+                                                                this.set_error(err);
+                                                                cx.notify();
+                                                            } else {
+                                                                this.reload_meta_only(cx);
+                                                            }
                                                         }))
                                                         .child(lucide_icon(
                                                             IconName::Star,
@@ -1094,8 +1103,12 @@ impl MediaShackApp {
                                                             } else {
                                                                 "compress_balanced"
                                                             };
-                                                            let _ = this.backend.set_job_decision(&id_bal, next);
-                                                            this.reload_meta_only(cx);
+                                                            if let Err(err) = this.backend.set_job_decision(&id_bal, next) {
+                                                                this.set_error(err);
+                                                                cx.notify();
+                                                            } else {
+                                                                this.reload_meta_only(cx);
+                                                            }
                                                         }))
                                                         .child("Balanced"),
                                                 )
@@ -1124,8 +1137,12 @@ impl MediaShackApp {
                                                             } else {
                                                                 "compress_compact"
                                                             };
-                                                            let _ = this.backend.set_job_decision(&id_cmp, next);
-                                                            this.reload_meta_only(cx);
+                                                            if let Err(err) = this.backend.set_job_decision(&id_cmp, next) {
+                                                                this.set_error(err);
+                                                                cx.notify();
+                                                            } else {
+                                                                this.reload_meta_only(cx);
+                                                            }
                                                         }))
                                                         .child("Compact"),
                                                 )
@@ -1154,45 +1171,120 @@ impl MediaShackApp {
                                                             } else {
                                                                 "repair"
                                                             };
-                                                            let _ = this.backend.set_job_decision(&id_rep, next);
-                                                            this.reload_meta_only(cx);
+                                                            if let Err(err) = this.backend.set_job_decision(&id_rep, next) {
+                                                                this.set_error(err);
+                                                                cx.notify();
+                                                            } else {
+                                                                this.reload_meta_only(cx);
+                                                            }
                                                         }))
                                                         .child("Repair"),
                                                 )
                                             })
                                             .when(active_mode != TabType::Explore, |el| {
+                                                let (pill_bg, pill_fg, pill_text) = if job.is_replaced {
+                                                    (Palette::ok_soft(), Palette::ok(), "Replaced")
+                                                } else {
+                                                    (status_bg(status), status_fg(status), status_label(status))
+                                                };
                                                 el.child(
                                                     div()
                                                         .px(px(8.0))
                                                         .py(px(2.0))
                                                         .rounded_full()
-                                                        .bg(status_bg(status))
-                                                        .text_color(status_fg(status))
+                                                        .bg(pill_bg)
+                                                        .text_color(pill_fg)
                                                         .text_size(cell_fs)
-                                                        .child(status_label(status)),
+                                                        .child(pill_text),
                                                 )
                                             }),
                                         )
                                     })
                                     .when(active_mode != TabType::Explore, |el| {
                                         let id_inspect = id.clone();
+                                        let id_rename = id.clone();
+                                        let id_delete = id.clone();
+                                        let can_manage_source = !job.source_path.starts_with("mock://")
+                                            && !matches!(
+                                                status,
+                                                JobStatus::Probing
+                                                    | JobStatus::Encoding
+                                                    | JobStatus::Verifying
+                                                    | JobStatus::Publishing
+                                            );
                                         el.child(
                                             div()
                                                 .w(px(vcols.actions))
                                                 .flex_shrink_0()
                                                 .flex()
+                                                .items_center()
                                                 .justify_end()
+                                                .gap(px(2.0))
+                                                .when(can_manage_source, |d| {
+                                                    d.child(
+                                                        div()
+                                                            .id(SharedString::from(format!("row-rename-{id}")))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .w(px(22.0))
+                                                            .h(px(22.0))
+                                                            .rounded(px(5.0))
+                                                            .cursor_pointer()
+                                                            .hover(|s| s.bg(Palette::surface_elevated()))
+                                                            .tooltip(shell_tooltip("Rename video on disk (F2)"))
+                                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                                cx.stop_propagation();
+                                                                this.open_rename_video_modal(
+                                                                    id_rename.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            }))
+                                                            .child(lucide_icon(
+                                                                IconName::Pencil,
+                                                                12.0,
+                                                                Palette::muted(),
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(SharedString::from(format!("row-delete-{id}")))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .w(px(22.0))
+                                                            .h(px(22.0))
+                                                            .rounded(px(5.0))
+                                                            .cursor_pointer()
+                                                            .hover(|s| s.bg(Palette::danger_soft()))
+                                                            .tooltip(shell_tooltip("Delete video (Trash or Permanent)"))
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.open_delete_source_modal(
+                                                                    vec![id_delete.clone()],
+                                                                    cx,
+                                                                );
+                                                            }))
+                                                            .child(lucide_icon(
+                                                                IconName::Trash,
+                                                                12.0,
+                                                                Palette::danger(),
+                                                            )),
+                                                    )
+                                                })
                                                 .child(
                                                     div()
                                                         .id(SharedString::from(format!("row-inspect-{id}")))
                                                         .flex()
                                                         .items_center()
                                                         .justify_center()
-                                                        .w(px(24.0))
-                                                        .h(px(24.0))
-                                                        .rounded(px(6.0))
+                                                        .w(px(22.0))
+                                                        .h(px(22.0))
+                                                        .rounded(px(5.0))
                                                         .cursor_pointer()
                                                         .hover(|s| s.bg(Palette::surface_elevated()))
+                                                        .tooltip(shell_tooltip("Inspect job details"))
                                                         .on_click(cx.listener(move |this, _, _, cx| {
                                                             cx.stop_propagation();
                                                             this.selected_job_id = Some(id_inspect.clone());
@@ -2027,6 +2119,8 @@ impl MediaShackApp {
                     .text_color(banner_fg)
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .gap(px(6.0))
@@ -2035,18 +2129,45 @@ impl MediaShackApp {
                             })
                             .child(msg.clone()),
                     )
-                    .child(
+                    .child({
+                        let msg_for_copy = msg.clone();
                         div()
-                            .id("dismiss-banner")
-                            .cursor_pointer()
-                            .p(px(2.0))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.status_message = None;
-                                this.status_is_error = false;
-                                cx.notify();
-                            }))
-                            .child(lucide_icon(IconName::X, 12.0, banner_fg)),
-                    ),
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .id("copy-banner")
+                                    .cursor_pointer()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(5.0))
+                                    .border_1()
+                                    .border_color(banner_border)
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(banner_fg)
+                                    .on_click(cx.listener(move |_this, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            msg_for_copy.clone(),
+                                        ));
+                                    }))
+                                    .child("Copy"),
+                            )
+                            .child(
+                                div()
+                                    .id("dismiss-banner")
+                                    .cursor_pointer()
+                                    .p(px(2.0))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.status_message = None;
+                                        this.status_is_error = false;
+                                        cx.notify();
+                                    }))
+                                    .child(lucide_icon(IconName::X, 12.0, banner_fg)),
+                            )
+                    }),
             );
         }
 
@@ -2280,8 +2401,12 @@ impl MediaShackApp {
                                             .text_color(if on { Palette::text() } else { Palette::muted() })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 if let Some(ref id) = qid_m {
-                                                    let _ = this.backend.set_queue_tab_type(id, mode);
-                                                    this.reload_meta_only(cx);
+                                                    if let Err(err) = this.backend.set_queue_tab_type(id, mode) {
+                                                        this.set_error(err);
+                                                        cx.notify();
+                                                    } else {
+                                                        this.reload_meta_only(cx);
+                                                    }
                                                 }
                                             }))
                                             .child(lucide_icon(
@@ -2544,7 +2669,7 @@ impl MediaShackApp {
                                         };
                                         let res = job.resolution_label();
                                         let dur = format_duration(job.duration_secs);
-                                        let size_str = format_bytes(job.input_bytes);
+                                        let size_str = format_bytes(job.effective_bytes());
                                         let br_str = format_bitrate(job.bitrate_mbps());
                                         let is_checked = this.selected_ids.contains(&id);
                                         let is_active = this.selected_job_id.as_deref() == Some(id.as_str());
@@ -2814,8 +2939,12 @@ impl MediaShackApp {
                                                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                                                 cx.stop_propagation();
                                                                                 let next = if on { "unreviewed" } else { tag_id };
-                                                                                let _ = this.backend.set_job_decision(&job_id_str, next);
-                                                                                this.reload_meta_only(cx);
+                                                                                if let Err(err) = this.backend.set_job_decision(&job_id_str, next) {
+                                                                                    this.set_error(err);
+                                                                                    cx.notify();
+                                                                                } else {
+                                                                                    this.reload_meta_only(cx);
+                                                                                }
                                                                             }))
                                                                             .child(lbl)
                                                                     };

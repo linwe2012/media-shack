@@ -97,9 +97,11 @@ fn default_film_grain_denoise() -> bool {
 pub enum DenoiseFilter {
     #[default]
     Off,
+    /// Temporal-only / shimmer cleanup (atadenoise): stops frame-to-frame crawling without softening crisp edges.
+    Temporal,
     /// High-ISO / old-sensor random RGB speckles: light luma, strong chroma spatial + temporal.
     ChromaSpeckles,
-    /// Balanced spatial + temporal cleanup for general noisy footage.
+    /// Balanced spatial + temporal cleanup for general noisy footage without oversmoothing skin/fabric.
     General,
 }
 
@@ -107,13 +109,52 @@ impl DenoiseFilter {
     pub fn ffmpeg_vf(self) -> Option<&'static str> {
         match self {
             Self::Off => None,
+            Self::Temporal => Some("atadenoise"),
             Self::ChromaSpeckles => Some("hqdn3d=1.5:6:3:8"),
-            Self::General => Some("hqdn3d=2.5:4:4:6"),
+            Self::General => Some("hqdn3d=1.5:2:4:5"),
         }
     }
 
     pub fn is_active(self) -> bool {
         !matches!(self, Self::Off)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VideoTransform {
+    #[default]
+    #[serde(rename = "none")]
+    None,
+    #[serde(rename = "rotate_90_cw")]
+    Rotate90Cw,
+    #[serde(rename = "rotate_180")]
+    Rotate180,
+    #[serde(rename = "rotate_90_ccw")]
+    Rotate90Ccw,
+    #[serde(rename = "flip_horizontal")]
+    FlipHorizontal,
+    #[serde(rename = "flip_vertical")]
+    FlipVertical,
+}
+
+impl VideoTransform {
+    pub fn ffmpeg_vf(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Rotate90Cw => Some("transpose=1"),
+            Self::Rotate180 => Some("hflip,vflip"),
+            Self::Rotate90Ccw => Some("transpose=2"),
+            Self::FlipHorizontal => Some("hflip"),
+            Self::FlipVertical => Some("vflip"),
+        }
+    }
+
+    pub fn is_active(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub fn swaps_dimensions(self) -> bool {
+        matches!(self, Self::Rotate90Cw | Self::Rotate90Ccw)
     }
 }
 
@@ -140,6 +181,8 @@ pub struct EncodeRecipe {
     pub hevc_denoise: Option<u16>,
     #[serde(default)]
     pub denoise_filter: DenoiseFilter,
+    #[serde(default)]
+    pub video_transform: VideoTransform,
     #[serde(default)]
     pub max_height: Option<u32>,
     #[serde(default)]
@@ -185,6 +228,7 @@ impl EncodeRecipe {
             film_grain_denoise: true,
             hevc_denoise: None,
             denoise_filter: DenoiseFilter::Off,
+            video_transform: VideoTransform::None,
             max_height: None,
             custom_flags: None,
             tolerant_decode: false,
@@ -212,6 +256,7 @@ impl EncodeRecipe {
             && self.film_grain.unwrap_or(0) == 0
             && self.hevc_denoise.unwrap_or(0) == 0
             && !self.denoise_filter.is_active()
+            && !self.video_transform.is_active()
             && self.max_height.unwrap_or(0) == 0
             && self
                 .custom_flags
@@ -245,6 +290,7 @@ impl EncodeRecipe {
             || !self.effort.trim().eq_ignore_ascii_case(other.effort.trim())
             || self.ten_bit != other.ten_bit
             || self.denoise_filter != other.denoise_filter
+            || self.video_transform != other.video_transform
             || self.max_height.filter(|&v| v > 0) != other.max_height.filter(|&v| v > 0)
         {
             return false;
@@ -877,6 +923,8 @@ pub struct CompatOverrides {
     pub allow_pix_fmt_convert: bool,
     #[serde(default)]
     pub allow_hdr_encode: bool,
+    #[serde(default)]
+    pub tonemap_hdr_to_sdr: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1403,6 +1451,8 @@ pub struct JobListRow {
     pub video_height: Option<u32>,
     pub duration_secs: Option<f64>,
     pub bitrate_bps: Option<u64>,
+    #[serde(default)]
+    pub cleanup_outcome: CleanupOutcome,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

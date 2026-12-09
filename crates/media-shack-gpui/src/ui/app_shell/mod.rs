@@ -26,7 +26,7 @@ use crate::backend::{
 };
 use crate::db::JobRowSummary;
 use crate::models::{
-    EncodeRecipe, JobProgressEvent, JobStatus, QueueTab, TabType,
+    CompatOverrides, EncodeRecipe, JobProgressEvent, JobStatus, QueueTab, TabType,
 };
 use crate::mpv_player::{MpvPlayer, MpvStatus};
 use crate::ui::library_view::LibraryUiState;
@@ -223,8 +223,12 @@ impl MediaShackApp {
                 let new_crf = (val.round() as u32).clamp(min_c, max_c);
                 if tab.recipe.crf != new_crf {
                     tab.recipe.crf = new_crf;
-                    let _ = this.backend.update_queue_tab(&tab);
-                    this.reload_meta_only(cx);
+                    if let Err(err) = this.backend.update_queue_tab(&tab) {
+                        this.set_error(err);
+                        cx.notify();
+                    } else {
+                        this.reload_meta_only(cx);
+                    }
                 }
             }
         });
@@ -243,6 +247,7 @@ impl MediaShackApp {
                     );
                     Palette::apply_window_appearance(window, cx);
                     this.persist_settings();
+                    this.notify_settings_view(cx);
                     cx.notify();
                 }
             },
@@ -262,6 +267,7 @@ impl MediaShackApp {
                     );
                     Palette::apply_window_appearance(window, cx);
                     this.persist_settings();
+                    this.notify_settings_view(cx);
                     cx.notify();
                 }
             },
@@ -416,9 +422,14 @@ impl MediaShackApp {
 
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search files, paths, regex…"));
-        let palette_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Type a command or action…"));
+        let app_weak = cx.entity().downgrade();
+        let palette_view =
+            cx.new(|cx| crate::ui::palette::CommandPaletteView::new(app_weak.clone(), window, cx));
+        let settings_view =
+            cx.new(|_| self::settings_view::SettingsView::new(app_weak.clone()));
         let rename_tab_input = cx.new(|cx| InputState::new(window, cx).placeholder("Tab name"));
+        let rename_video_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("New filename"));
         let save_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Name…"));
         let init_tab_opt = initial_meta.as_ref().and_then(|m| {
             m.queues
@@ -508,29 +519,7 @@ impl MediaShackApp {
                 }
             }
         });
-        let sub_pal = cx.subscribe_in(
-            &palette_input,
-            window,
-            |this, inp, ev: &InputEvent, window, cx| match ev {
-                InputEvent::Change => {
-                    this.palette.palette_query = inp.read(cx).value().to_string();
-                    this.palette.palette_selected_idx = 0;
-                    cx.notify();
-                }
-                InputEvent::PressEnter { .. } => {
-                    let actions = this.palette_actions();
-                    if let Some(act) = actions
-                        .get(this.palette.palette_selected_idx)
-                        .or_else(|| actions.first())
-                    {
-                        let run = act.run;
-                        this.palette.palette_open = false;
-                        (run)(this, window, cx);
-                    }
-                }
-                _ => {}
-            },
-        );
+
         let sub_ren = cx.subscribe(&rename_tab_input, |this, inp, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::PressEnter { .. }) {
                 if let Some(qid) = this.palette.rename_tab_id.clone() {
@@ -543,6 +532,11 @@ impl MediaShackApp {
                     }
                     cx.notify();
                 }
+            }
+        });
+        let sub_ren_video = cx.subscribe(&rename_video_input, |this, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.commit_rename_video(cx);
             }
         });
         let sub_lib_search =
@@ -600,8 +594,8 @@ impl MediaShackApp {
                 sub_seek,
                 sub_search,
                 sub_text_rule,
-                sub_pal,
                 sub_ren,
+                sub_ren_video,
                 sub_lib_search,
                 sub_custom_flags,
             ],
@@ -711,6 +705,8 @@ impl MediaShackApp {
                 job_edit_id: None,
                 job_edit_dest_input,
                 job_edit_recipe: EncodeRecipe::archive_balanced_default(),
+                job_edit_compat_overrides: CompatOverrides::default(),
+                batch_compat_fixing: false,
                 detail_job_id: None,
                 detail_job_record: None,
                 pending_cleanup_consent: None,
@@ -768,6 +764,7 @@ impl MediaShackApp {
             settings: SettingsState {
                 settings_open: false,
                 settings_tab_mounted: false,
+                settings_view,
                 ui_settings,
                 optional_tools,
                 tools_modal_open: false,
@@ -797,11 +794,14 @@ impl MediaShackApp {
             },
             palette: PaletteState {
                 palette_open: false,
-                palette_input,
-                palette_query: String::new(),
-                palette_selected_idx: 0,
+                palette_view,
                 rename_tab_id: None,
                 rename_tab_input,
+                rename_video_job_id: None,
+                rename_video_orig_name: String::new(),
+                rename_video_input,
+                rename_video_busy: false,
+                delete_source_modal: None,
                 save_name_kind: None,
                 save_name_input,
             },
@@ -846,6 +846,7 @@ impl MediaShackApp {
                             app.settings.update_badge_text = "Up to date".to_string();
                         }
                         app.tasks_ui.update_result = Some(info);
+                        app.notify_settings_view(cx);
                         cx.notify();
                     }
                 });
@@ -898,6 +899,7 @@ impl MediaShackApp {
                 app.settings.ocr_pending_count = ocr_pending_count;
                 app.settings.vision_engine = vision_engine;
                 app.settings.face_engine = face_engine;
+                app.notify_settings_view(cx);
                 cx.notify();
             });
         })
@@ -921,6 +923,7 @@ impl MediaShackApp {
                 if let Some(hist) = integrity_history {
                     app.repair_ui.integrity_history = hist;
                 }
+                app.notify_settings_view(cx);
                 cx.notify();
             });
         })
@@ -937,6 +940,7 @@ impl MediaShackApp {
                 let _ = this.update(cx, |app, cx| {
                     if app.settings.cache_overview.is_none() {
                         app.settings.cache_overview = Some(ov);
+                        app.notify_settings_view(cx);
                         cx.notify();
                     }
                 });
@@ -980,6 +984,7 @@ impl MediaShackApp {
             status: "downloading".to_string(),
         });
         self.settings.settings_banner = Some(format!("Downloading {asset_name}…"));
+        self.notify_settings_view(cx);
         cx.notify();
 
         let progress_slot: Arc<Mutex<Option<crate::updater::UpdateDownloadProgress>>> =
@@ -1012,6 +1017,7 @@ impl MediaShackApp {
                             .update(cx, |app, cx| {
                                 if app.tasks_ui.updating {
                                     app.tasks_ui.update_progress = Some(prog);
+                                    app.notify_settings_view(cx);
                                     cx.notify();
                                 }
                             })
@@ -1071,6 +1077,7 @@ impl MediaShackApp {
                                 status: "installing".to_string(),
                             });
                         app.backend.release_instance_lock();
+                        app.notify_settings_view(cx);
                         cx.notify();
                         std::thread::spawn(|| {
                             std::thread::sleep(Duration::from_secs(3));
@@ -1086,6 +1093,7 @@ impl MediaShackApp {
                     } else {
                         app.tasks_ui.updating = false;
                         app.tasks_ui.update_progress = None;
+                        app.notify_settings_view(cx);
                         cx.notify();
                     }
                 }
@@ -1097,6 +1105,7 @@ impl MediaShackApp {
                     }
                     app.tasks_ui.update_error = Some(err.clone());
                     app.settings.settings_banner = Some(err);
+                    app.notify_settings_view(cx);
                     cx.notify();
                 }
             });
@@ -1112,6 +1121,12 @@ impl MediaShackApp {
     pub(in crate::ui) fn set_error(&mut self, msg: impl Into<String>) {
         self.status_message = Some(msg.into());
         self.status_is_error = true;
+    }
+
+    pub(in crate::ui) fn notify_settings_view(&self, cx: &mut Context<Self>) {
+        if self.settings.settings_open {
+            self.settings.settings_view.update(cx, |_, cx| cx.notify());
+        }
     }
 
     /// Reloads ONLY lightweight metadata (<1 ms) without touching SQLite `jobs` rows.
@@ -1133,6 +1148,7 @@ impl MediaShackApp {
                 self.set_error(err);
             }
         }
+        self.notify_settings_view(cx);
         cx.notify();
     }
 
@@ -1240,6 +1256,7 @@ impl MediaShackApp {
                 self.set_error(format!("Failed to update face grouping preference: {err}"));
             }
         }
+        self.notify_settings_view(cx);
         cx.notify();
     }
 
@@ -1319,8 +1336,10 @@ impl MediaShackApp {
         self.tab_rows_cache.get(qid)
     }
 
-    pub(in crate::ui) fn persist_settings(&self) {
-        let _ = self.backend.save_ui_settings(&self.settings.ui_settings);
+    pub(in crate::ui) fn persist_settings(&mut self) {
+        if let Err(err) = self.backend.save_ui_settings(&self.settings.ui_settings) {
+            self.set_error(format!("Failed to save settings: {err}"));
+        }
     }
 
     pub(in crate::ui) fn sync_taskbar_progress(&mut self, window: &Window) {
@@ -1456,7 +1475,7 @@ impl Render for MediaShackApp {
                             .min_h_0()
                             .overflow_hidden()
                             .bg(Palette::canvas())
-                            .when(self.settings.settings_open, |el| el.child(self.render_settings_view(cx)))
+                            .when(self.settings.settings_open, |el| el.child(self.settings.settings_view.clone()))
                             .when(!self.settings.settings_open && self.library_view_active, |el| {
                                 el.child(self.render_library_view(cx))
                             })

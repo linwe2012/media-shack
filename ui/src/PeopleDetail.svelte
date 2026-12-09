@@ -1,5 +1,6 @@
 <script lang="ts">
   import { peopleView } from './people-view.svelte';
+  import { emitAppEvent as dispatch } from './chrome/events';
   let label = $state('');
   $effect(() => { label = peopleView.groups.find((group) => group.id === peopleView.selectedGroupId)?.label ?? ''; });
   function thumb(path: string | null): string | null {
@@ -7,7 +8,6 @@
     const normalized = path.replace(/\\/g, '/'); const marker = '/analysis_cache/'; const index = normalized.indexOf(marker);
     return index < 0 ? null : `thumb://localhost/${normalized.slice(index + marker.length).split('/').map(encodeURIComponent).join('/')}`;
   }
-  function dispatch(name: string, detail: Record<string, string>): void { window.dispatchEvent(new CustomEvent(name, { detail })); }
   function duration(seconds: number): string {
     const total = Math.floor(seconds); const hours = Math.floor(total / 3600); const minutes = Math.floor((total % 3600) / 60); const rest = total % 60;
     return hours > 0 ? `${hours}:${String(minutes).padStart(2, '0')}:${String(rest).padStart(2, '0')}` : `${minutes}:${String(rest).padStart(2, '0')}`;

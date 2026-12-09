@@ -253,7 +253,7 @@
       </div>
     </article>
   {:else if organizeState.largest}
-    <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_noninteractive_element_interactions -->
+    <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
     <article
       class="org-largest-row"
       class:selected={entry.selected}
@@ -638,7 +638,7 @@
       {/if}
       <div class="sidebar-panel-stack" style="gap:6px;margin-top:8px;">
         {#each w.files as f (f.id)}
-          <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
+          <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
           <div
             class="inline-row"
             data-org-job-card={f.id}

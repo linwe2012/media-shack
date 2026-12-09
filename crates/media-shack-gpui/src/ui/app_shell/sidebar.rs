@@ -549,8 +549,12 @@ impl MediaShackApp {
                                 .text_xs()
                                 .text_color(Palette::warn())
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    let _ = this.backend.set_job_decision(&jid_p, "protected");
-                                    this.reload_meta_only(cx);
+                                    if let Err(err) = this.backend.set_job_decision(&jid_p, "protected") {
+                                        this.set_error(err);
+                                        cx.notify();
+                                    } else {
+                                        this.reload_meta_only(cx);
+                                    }
                                 }))
                                 .child("★ Keep"),
                         )
@@ -567,9 +571,14 @@ impl MediaShackApp {
                                 .text_xs()
                                 .text_color(Palette::accent_text())
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    let _ =
-                                        this.backend.set_job_decision(&jid_b, "compress_balanced");
-                                    this.reload_meta_only(cx);
+                                    if let Err(err) =
+                                        this.backend.set_job_decision(&jid_b, "compress_balanced")
+                                    {
+                                        this.set_error(err);
+                                        cx.notify();
+                                    } else {
+                                        this.reload_meta_only(cx);
+                                    }
                                 }))
                                 .child("Balanced"),
                         )
@@ -586,9 +595,14 @@ impl MediaShackApp {
                                 .text_xs()
                                 .text_color(Palette::accent_text())
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    let _ =
-                                        this.backend.set_job_decision(&jid_c, "compress_compact");
-                                    this.reload_meta_only(cx);
+                                    if let Err(err) =
+                                        this.backend.set_job_decision(&jid_c, "compress_compact")
+                                    {
+                                        this.set_error(err);
+                                        cx.notify();
+                                    } else {
+                                        this.reload_meta_only(cx);
+                                    }
                                 }))
                                 .child("Compact"),
                         )
@@ -605,8 +619,12 @@ impl MediaShackApp {
                                 .text_xs()
                                 .text_color(Palette::danger())
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    let _ = this.backend.set_job_decision(&jid_r, "repair");
-                                    this.reload_meta_only(cx);
+                                    if let Err(err) = this.backend.set_job_decision(&jid_r, "repair") {
+                                        this.set_error(err);
+                                        cx.notify();
+                                    } else {
+                                        this.reload_meta_only(cx);
+                                    }
                                 }))
                                 .child("Repair"),
                         ),

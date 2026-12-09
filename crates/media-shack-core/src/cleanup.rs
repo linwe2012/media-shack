@@ -932,6 +932,7 @@ pub fn preview_guarded_trash(
                             mtime_ns: 0,
                             head_hash: String::new(),
                             link_count: 1,
+                            sampled_blake3: None,
                             full_blake3: None,
                         }
                     }
@@ -1090,6 +1091,7 @@ pub fn preview_guarded_trash(
                         mtime_ns: 0,
                         head_hash: String::new(),
                         link_count: 1,
+                        sampled_blake3: None,
                         full_blake3: None,
                     })
                 } else {
@@ -1105,6 +1107,7 @@ pub fn preview_guarded_trash(
                                 mtime_ns: 0,
                                 head_hash: String::new(),
                                 link_count: 1,
+                                sampled_blake3: None,
                                 full_blake3: None,
                             })
                         }

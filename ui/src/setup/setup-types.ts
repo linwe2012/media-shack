@@ -58,6 +58,9 @@ export interface JobDetailsView {
   canRevealOutput: boolean;
   revealOriginal: () => void;
   revealOutput: () => void;
+  canManageSource: boolean;
+  renameSource: () => void;
+  deleteSource: () => void;
   chooseOutput: () => Promise<void>;
-  updatePendingJob: (patch: { recipe?: Record<string, any>; destination_path?: string }) => Promise<void>;
+  updatePendingJob: (patch: { recipe?: Record<string, any>; compat_overrides?: Record<string, any>; destination_path?: string }) => Promise<void>;
 }

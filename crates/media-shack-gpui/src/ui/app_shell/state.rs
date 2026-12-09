@@ -1,7 +1,12 @@
 use crate::backend::{AppUiSettings, OptionalToolsInfo};
-use crate::models::{EncodeRecipe, JobProgressEvent, JobRecord, JobStatus, QueuePreflightReport};
+use crate::models::{
+    CompatOverrides, EncodeRecipe, JobProgressEvent, JobRecord, JobStatus, QueuePreflightReport,
+};
 use crate::mpv_player::{MpvPlayer, MpvStatus};
-use crate::ui::palette::{PendingCleanupConsent, ReplaceLargerModalState, SaveNameKind};
+use crate::ui::palette::{
+    CommandPaletteView, DeleteSourceModalState, PendingCleanupConsent, ReplaceLargerModalState,
+    SaveNameKind,
+};
 use crate::ui::preview_modal::{InlinePreviewCompareState, PreviewCompareState};
 use crate::ui::slider::MediaSlider;
 use gpui_kit::component::input::InputState;
@@ -151,7 +156,7 @@ impl Default for VideoListColWidths {
             size: 70.0,
             bitrate: 78.0,
             status: 106.0,
-            actions: 48.0,
+            actions: 84.0,
         }
     }
 }
@@ -165,7 +170,7 @@ impl VideoListColWidths {
             size: self.size.clamp(52.0, 180.0),
             bitrate: self.bitrate.clamp(56.0, 200.0),
             status: self.status.clamp(76.0, 280.0),
-            actions: self.actions.clamp(44.0, 180.0),
+            actions: self.actions.clamp(68.0, 180.0),
         }
     }
 }
@@ -273,6 +278,8 @@ pub(in crate::ui) struct TranscodeState {
     pub(in crate::ui) job_edit_id: Option<String>,
     pub(in crate::ui) job_edit_dest_input: Entity<InputState>,
     pub(in crate::ui) job_edit_recipe: EncodeRecipe,
+    pub(in crate::ui) job_edit_compat_overrides: CompatOverrides,
+    pub(in crate::ui) batch_compat_fixing: bool,
     pub(in crate::ui) detail_job_id: Option<String>,
     pub(in crate::ui) detail_job_record: Option<JobRecord>,
     pub(in crate::ui) pending_cleanup_consent: Option<PendingCleanupConsent>,
@@ -334,6 +341,7 @@ pub(in crate::ui) struct PreviewState {
 pub(in crate::ui) struct SettingsState {
     pub(in crate::ui) settings_open: bool,
     pub(in crate::ui) settings_tab_mounted: bool,
+    pub(in crate::ui) settings_view: Entity<super::settings_view::SettingsView>,
     pub(in crate::ui) ui_settings: AppUiSettings,
     pub(in crate::ui) optional_tools: OptionalToolsInfo,
     pub(in crate::ui) tools_modal_open: bool,
@@ -362,15 +370,18 @@ pub(in crate::ui) struct SettingsState {
     pub(in crate::ui) bg_tasks_popover_open: bool,
 }
 
-/// Command palette, tab rename modal, and preset/profile save-name modal state.
+/// Command palette, tab/video rename modals, delete source modal, and preset/profile save-name modal state.
 pub(in crate::ui) struct PaletteState {
     // Phase 1–4 feature parity state
     pub(in crate::ui) palette_open: bool,
-    pub(in crate::ui) palette_input: Entity<InputState>,
-    pub(in crate::ui) palette_query: String,
-    pub(in crate::ui) palette_selected_idx: usize,
+    pub(in crate::ui) palette_view: Entity<CommandPaletteView>,
     pub(in crate::ui) rename_tab_id: Option<String>,
     pub(in crate::ui) rename_tab_input: Entity<InputState>,
+    pub(in crate::ui) rename_video_job_id: Option<String>,
+    pub(in crate::ui) rename_video_orig_name: String,
+    pub(in crate::ui) rename_video_input: Entity<InputState>,
+    pub(in crate::ui) rename_video_busy: bool,
+    pub(in crate::ui) delete_source_modal: Option<DeleteSourceModalState>,
     pub(in crate::ui) save_name_kind: Option<SaveNameKind>,
     pub(in crate::ui) save_name_input: Entity<InputState>,
 }

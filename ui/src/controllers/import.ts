@@ -1,0 +1,533 @@
+import type { JobRecord, QueueTab } from "../app-domain";
+import { chromeState, showToast } from "../chrome/chrome.svelte";
+import { MODES as MODE_META, type WorkspaceMode } from "../chrome/modes";
+import { encodeState } from "../encode/encode-state.svelte";
+import type { ImportScanResult } from "../file-commands";
+import { formatBytes as fmtBytes } from "../format-media";
+import { settingsView } from "../settings-view.svelte";
+import type { AppContext, TabDriveStatus } from "./context";
+import { activeMode, jobFileName } from "./helpers";
+
+export interface ImportController {
+  renderImportScanBanner: (q: QueueTab | null) => void;
+  removeTabSource: (q: QueueTab, sourcePath: string, kind: "folder" | "file") => Promise<void>;
+  rescanTabFolders: (q: QueueTab, rootPath?: string) => Promise<void>;
+  renderLineageBar: () => void;
+  renderDriveOfflineBanner: (queueId: string) => void;
+  refreshTabDriveStatus: (queueId: string, force?: boolean) => Promise<void>;
+  reloadFfprobeData: (opts: { queueId?: string | null; jobIds?: string[]; label?: string }) => Promise<void>;
+  getDefaultForwardPlan: (q: QueueTab, jobs: JobRecord[]) => { jobIds: string[]; targetMode: WorkspaceMode; label: string; useOutputFile: boolean };
+  openForwardModal: (
+    customJobIds?: string[] | null,
+    targetMode?: WorkspaceMode | null,
+    customLabel?: string | null,
+    useOutputFile?: boolean | null,
+  ) => void;
+  startImportFlow: (paths: string[]) => Promise<void>;
+}
+
+export function createImportController(ctx: AppContext): ImportController {
+  let lastDriveCheckSig = "";
+
+  function renderImportScanBanner(q: QueueTab | null): void {
+    if (!q) {
+      chromeState.importScan = null;
+      return;
+    }
+    const st = ctx.importScanByQueue.get(q.id);
+    if (!st) {
+      chromeState.importScan = null;
+      return;
+    }
+    const p = st.progress;
+    const done = p ? (p.probed || p.discovered || 0) : 0;
+    const total = p?.total ?? 0;
+    const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+    chromeState.importScan = {
+      queueName: st.queueName,
+      label: total > 0
+        ? `Scanning media into "${st.queueName}" (${done.toLocaleString()} / ${total.toLocaleString()})`
+        : done > 0
+          ? `Scanning media into "${st.queueName}" (${done.toLocaleString()} found)…`
+          : `Scanning folder into "${st.queueName}"…`,
+      file: p?.current_file ? `· ${p.current_file}` : "",
+      percent: pct,
+      cancel: () => { void ctx.invoke("cancel_import_scan"); },
+    };
+  }
+
+  async function removeTabSource(q: QueueTab, sourcePath: string, kind: "folder" | "file"): Promise<void> {
+    const key = `${q.id}::${sourcePath}`;
+    if (ctx.removingSourceTargets.has(key)) return;
+    ctx.removingSourceTargets.add(key);
+    renderLineageBar();
+    ctx.syncFooterTasks();
+    try {
+      const removed = await ctx.invoke<number>("remove_tab_source", { queueId: q.id, sourcePath, kind });
+      if (removed > 0) {
+        ctx.bgBuffersByQueue.delete(q.id);
+        showToast(`Removed ${removed.toLocaleString()} item${removed === 1 ? "" : "s"} from tab (files kept on disk).`, "info");
+        await ctx.refreshSnapshot();
+      } else {
+        showToast("No removable items found for this source (active encodes are skipped).", "info");
+      }
+    } catch (err) {
+      showToast(String(err), "warn");
+    } finally {
+      ctx.removingSourceTargets.delete(key);
+      renderLineageBar();
+      ctx.syncFooterTasks();
+    }
+  }
+
+  async function rescanTabFolders(q: QueueTab, rootPath?: string): Promise<void> {
+    const targetKey = rootPath ? `${q.id}::${rootPath}` : "";
+    if (ctx.rescanningQueues.has(q.id) || (targetKey && ctx.rescanningTargets.has(targetKey))) return;
+    if (targetKey) {
+      ctx.rescanningTargets.add(targetKey);
+    } else {
+      ctx.rescanningQueues.add(q.id);
+    }
+    renderLineageBar();
+    ctx.renderFooter();
+    if (ctx.activeQueue()?.id === q.id && activeMode(q) === "explore") {
+      ctx.renderExploreView(q, ctx.activeQueueJobs());
+    }
+    try {
+      const rep = await ctx.invoke<{
+        roots_scanned: number;
+        dirs_checked: number;
+        dirs_skipped_unchanged: number;
+        added_count: number;
+        updated_count: number;
+        removed_count: number;
+        unchanged_count: number;
+        elapsed_ms: number;
+      }>("rescan_tab_folders", { queueId: q.id, rootPath: rootPath ?? null });
+      if (rep.roots_scanned === 0) {
+        showToast("No local folders attached to this tab to rescan.", "info");
+      } else {
+        const parts: string[] = [];
+        if (rep.added_count > 0) parts.push(`+${rep.added_count} new`);
+        if (rep.updated_count > 0) parts.push(`${rep.updated_count} updated`);
+        if (rep.removed_count > 0) parts.push(`${rep.removed_count} removed`);
+        const summary = parts.length > 0 ? parts.join(", ") : "no changes";
+        const skipped = rep.dirs_skipped_unchanged > 0 ? ` · ${rep.dirs_skipped_unchanged} unchanged folders skipped` : "";
+        showToast(`Delta rescan (${rep.elapsed_ms} ms): ${summary}${skipped}`, "ok");
+        if (rep.added_count > 0 || rep.updated_count > 0) {
+          ctx.invoke("resume_pending_probes").catch(() => {});
+        }
+        if (rep.added_count > 0 || rep.updated_count > 0 || rep.removed_count > 0) {
+          ctx.bgBuffersByQueue.delete(q.id);
+          await ctx.refreshSnapshot();
+        }
+      }
+    } catch (err) {
+      showToast(String(err), "warn");
+    } finally {
+      if (targetKey) {
+        ctx.rescanningTargets.delete(targetKey);
+        ctx.rescanProgressByKey.delete(targetKey);
+      } else {
+        ctx.rescanningQueues.delete(q.id);
+        ctx.rescanProgressByKey.delete(q.id);
+      }
+      renderLineageBar();
+      ctx.renderFooter();
+      const aq = ctx.activeQueue();
+      if (aq && aq.id === q.id && activeMode(aq) === "explore") {
+        ctx.renderExploreView(aq, ctx.activeQueueJobs());
+      }
+    }
+  }
+
+  function renderLineageBar(): void {
+    const q = ctx.activeQueue();
+    const jobs = ctx.activeQueueJobs();
+    renderImportScanBanner(q);
+    if (!q || jobs.length === 0) {
+      chromeState.lineage = null;
+      ctx.renderStatsProgressBanner(null, []);
+      return;
+    }
+    if (!settingsView.showStatusBar && activeMode(q) === "encode" && ctx.activeEncodeSubView(q) === "queue") {
+      chromeState.lineage = null;
+      ctx.renderStatsProgressBanner(q, jobs);
+      return;
+    }
+    const snapshot = ctx.getSnapshot();
+    const meta = ctx.activeTabMeta(q);
+    const summary = snapshot?.tab_job_summaries?.[q.id];
+    const isPaged = Boolean(snapshot?.jobs_paged && q.id === snapshot.active_queue_id && summary);
+    const totalCount = isPaged && summary ? summary.total_count : jobs.length;
+    const totalBytes = isPaged && summary
+      ? summary.total_bytes
+      : jobs.reduce((sum, job) => sum + (job.input_bytes || 0), 0);
+
+    const tabRescanning = ctx.rescanningQueues.has(q.id);
+    const rawSources: { path: string; kind: "folder" | "file"; count: number; bytes: number }[] =
+      summary?.sources && summary.sources.length > 0
+        ? summary.sources.map((s) => ({
+            path: s.path,
+            kind: s.kind === "folder" ? "folder" : "file",
+            count: s.count,
+            bytes: s.bytes,
+          }))
+        : (() => {
+            const grouped = new Map<string, { path: string; kind: "folder" | "file"; count: number; bytes: number }>();
+            for (const job of jobs) {
+              const sr = (job.source_root || "").trim();
+              const isFolder = Boolean(sr);
+              const key = isFolder ? sr : job.source_path;
+              const existing = grouped.get(key);
+              if (existing) {
+                existing.count += 1;
+                existing.bytes += job.input_bytes || 0;
+              } else {
+                grouped.set(key, {
+                  path: key,
+                  kind: isFolder ? "folder" : "file",
+                  count: 1,
+                  bytes: job.input_bytes || 0,
+                });
+              }
+            }
+            return Array.from(grouped.values()).sort((a, b) =>
+              a.kind === b.kind ? b.bytes - a.bytes : a.kind === "folder" ? -1 : 1,
+            );
+          })();
+    const tabRescanProg = ctx.rescanProgressByKey.get(q.id);
+    const sources = rawSources.map((item) => {
+      const itemKey = `${q.id}::${item.path}`;
+      const itemProg = ctx.rescanProgressByKey.get(itemKey);
+      const isItemRescanning = tabRescanning || ctx.rescanningTargets.has(itemKey);
+      const effProg = itemProg || (tabRescanning ? tabRescanProg : undefined);
+      return {
+        path: item.path,
+        label: item.path,
+        kind: item.kind,
+        count: item.count,
+        bytes: item.bytes,
+        bytesLabel: fmtBytes(item.bytes),
+        rescanning: isItemRescanning,
+        rescanPercent: effProg ? effProg.percent : null,
+        rescanStage: effProg?.stage || null,
+        rescanDetail: effProg?.detail || effProg?.current_dir || null,
+        rescan: () => { void rescanTabFolders(q, item.path); },
+        removing: ctx.removingSourceTargets.has(itemKey),
+        remove: () => { void removeTabSource(q, item.path, item.kind); },
+      };
+    });
+
+    const activeSourceRescan = sources.find((s) => s.rescanning && (s.rescanStage || s.rescanDetail || s.rescanPercent !== null));
+    const firstPath = rawSources[0]?.path || meta.resource_source || `${totalCount.toLocaleString()} attached resource${totalCount === 1 ? "" : "s"}`;
+    const totalBytesLabel = fmtBytes(totalBytes);
+    chromeState.lineage = {
+      queueId: q.id,
+      forwardedFrom: meta.forwarded_from,
+      source: meta.resource_source || `${totalCount.toLocaleString()} attached resource${totalCount === 1 ? "" : "s"}`,
+      firstPath,
+      totalBytesLabel,
+      summary: `${MODE_META[activeMode(q)].fullLabel} · ${totalCount.toLocaleString()} items · ${totalBytesLabel}`,
+      rescanning: tabRescanning,
+      rescanPercent: tabRescanProg ? tabRescanProg.percent : (activeSourceRescan ? activeSourceRescan.rescanPercent : null),
+      rescanStage: tabRescanProg?.stage || activeSourceRescan?.rescanStage || null,
+      rescanDetail: tabRescanProg?.detail || tabRescanProg?.current_dir || activeSourceRescan?.rescanDetail || null,
+      rescan: () => { void rescanTabFolders(q); },
+      addFolder: () => { void ctx.pickFolder(); },
+      addFiles: () => { void ctx.pickFiles(); },
+      sources,
+      expanded: ctx.lineageExpandedByQueue.has(q.id),
+      toggleExpanded: () => {
+        if (ctx.lineageExpandedByQueue.has(q.id)) {
+          ctx.lineageExpandedByQueue.delete(q.id);
+        } else {
+          ctx.lineageExpandedByQueue.add(q.id);
+        }
+        renderLineageBar();
+      },
+    };
+    ctx.renderStatsProgressBanner(q, jobs);
+  }
+
+  function renderDriveOfflineBanner(queueId: string): void {
+    const st = ctx.tabDriveStatusByQueue.get(queueId);
+    if (!st || !st.offline_mounts.length) {
+      encodeState.driveOffline = null;
+      return;
+    }
+    const mounts = st.offline_mounts.map((m) => m.mount_point).join(", ");
+    encodeState.driveOffline = {
+      mounts,
+      offlineCount: st.offline_count,
+      totalChecked: st.total_checked,
+      checking: false,
+      recheck: () => {
+        if (encodeState.driveOffline) encodeState.driveOffline.checking = true;
+        void refreshTabDriveStatus(queueId, true);
+      },
+    };
+  }
+
+  async function refreshTabDriveStatus(queueId: string, force = false): Promise<void> {
+    const jobs = ctx.activeQueueJobs();
+    const sig = `${queueId}:${jobs.length}`;
+    if (!force && sig === lastDriveCheckSig && ctx.tabDriveStatusByQueue.has(queueId)) {
+      renderDriveOfflineBanner(queueId);
+      return;
+    }
+    lastDriveCheckSig = sig;
+    try {
+      const st = await ctx.invoke<TabDriveStatus>("check_tab_drive_status", { queueId });
+      ctx.tabDriveStatusByQueue.set(queueId, st);
+      if (st.offline_mounts.length === 0 && force) {
+        await ctx.invoke("recheck_volumes").catch(() => {});
+        await ctx.refreshSnapshot().catch(() => {});
+      }
+      if (ctx.activeQueue()?.id === queueId) {
+        renderDriveOfflineBanner(queueId);
+      }
+    } catch {
+      // Ignore transient IPC errors
+    }
+  }
+
+  async function reloadFfprobeData(opts: { queueId?: string | null; jobIds?: string[]; label?: string }): Promise<void> {
+    try {
+      const count = await ctx.invoke<number>("reprobe_jobs", {
+        queueId: opts.queueId ?? null,
+        jobIds: opts.jobIds ?? null,
+      });
+      if (count > 0) {
+        const scopeText = opts.label
+          ? `"${opts.label}"`
+          : `${count.toLocaleString()} file${count === 1 ? "" : "s"}`;
+        showToast(`Reloading ffprobe metadata for ${scopeText}…`, "info");
+        await ctx.refreshSnapshot();
+      } else {
+        showToast("No files available to reload ffprobe data.", "info");
+      }
+    } catch (err) {
+      showToast(`Failed to reload ffprobe data: ${String(err)}`, "warn");
+    }
+  }
+
+  function getDefaultForwardPlan(q: QueueTab, jobs: JobRecord[]): { jobIds: string[]; targetMode: WorkspaceMode; label: string; useOutputFile: boolean } {
+    const snapshot = ctx.getSnapshot();
+    const mode = activeMode(q);
+    if (mode === "explore") {
+      const comp = jobs.filter((j) => ["compress_balanced", "compress_compact"].includes(ctx.jobDecision(j)));
+      if (comp.length > 0) return { jobIds: comp.map((j) => j.id), targetMode: "encode", label: "clips tagged for compression", useOutputFile: false };
+      const rep = jobs.filter((j) => ctx.jobDecision(j) === "repair");
+      if (rep.length > 0) return { jobIds: rep.map((j) => j.id), targetMode: "repair", label: "clips tagged for repair", useOutputFile: false };
+      const sel = jobs.find((j) => j.id === ctx.getSelectedJobId());
+      return { jobIds: sel ? [sel.id] : [], targetMode: "encode", label: "selected clip", useOutputFile: false };
+    }
+    if (mode === "repair") {
+      const sel = jobs.find((j) => j.id === ctx.getSelectedJobId());
+      const repDone = jobs.filter((j) => {
+        const st = snapshot?.tab_repair_items?.[j.id]?.status;
+        return st != null && ["recovered", "partial_recovery"].includes(st);
+      });
+      if (repDone.length > 0) return { jobIds: repDone.map((j) => j.id), targetMode: "encode", label: "verified repaired outputs", useOutputFile: true };
+      return { jobIds: sel ? [sel.id] : [], targetMode: "encode", label: "selected clip", useOutputFile: false };
+    }
+    if (mode === "organize") {
+      const s = ctx.getOrgSelectedSet(q.id);
+      const picked = jobs.filter((j) => s.has(j.id));
+      return { jobIds: picked.map((j) => j.id), targetMode: "encode", label: "selected items", useOutputFile: false };
+    }
+    const subView = ctx.activeEncodeSubView(q);
+    const selSet = subView === "queue" ? ctx.queueCheckedIds : ctx.checkedJobIds;
+    const picked = jobs.filter((j) => selSet.has(j.id));
+    if (picked.length === 0) {
+      return { jobIds: [], targetMode: "explore", label: "selected videos", useOutputFile: false };
+    }
+    const allCompleted = picked.every((j) => j.status === "completed");
+    const allReview = picked.every((j) => ["needs_attention", "failed"].includes(j.status));
+    return {
+      jobIds: picked.map((j) => j.id),
+      targetMode: allReview ? "repair" : "explore",
+      label: allCompleted ? "selected completed outputs" : "selected videos",
+      useOutputFile: allCompleted,
+    };
+  }
+
+  function openForwardModal(
+    customJobIds: string[] | null = null,
+    targetMode: WorkspaceMode | null = null,
+    customLabel: string | null = null,
+    useOutputFile: boolean | null = null,
+  ): void {
+    const snapshot = ctx.getSnapshot();
+    const q = ctx.activeQueue();
+    if (!q || !snapshot) return;
+    const jobs = ctx.activeQueueJobs();
+    const def = getDefaultForwardPlan(q, jobs);
+    const jobIds = customJobIds || def.jobIds;
+    const destMode: WorkspaceMode = targetMode || def.targetMode;
+    const label = customLabel || def.label;
+    const useOut = useOutputFile !== null ? useOutputFile : def.useOutputFile;
+    if (!jobIds || jobIds.length === 0) {
+      showToast("Select, tag, or finish at least one file to forward it.", "warn");
+      return;
+    }
+
+    const chosenJobs = jobIds
+      .map((id) => snapshot.jobs.find((j) => j.id === id))
+      .filter((j): j is JobRecord => Boolean(j));
+    const totalFwdBytes = chosenJobs.reduce((sum, j) => sum + (j.input_bytes || 0), 0);
+    const otherTabs = snapshot.queues.filter((oq) => oq.id !== q.id);
+    const preferredExisting = otherTabs.find((oq) => activeMode(oq) === destMode);
+    const selectedTargetId = preferredExisting ? preferredExisting.id : "__new__";
+    const selectedNewMode = destMode;
+    const defaultNewName = (m: string) =>
+      m === "encode" ? `${q.name} · Compress` : m === "repair" ? `${q.name} · Repair` : m === "organize" ? `${q.name} · Organize` : `${q.name} · Explore`;
+    const tabJobCounts = new Map<string, number>();
+    if (snapshot.tab_job_summaries) {
+      for (const [qid, sum] of Object.entries(snapshot.tab_job_summaries)) {
+        tabJobCounts.set(qid, sum.total_count);
+      }
+    } else {
+      for (const j of snapshot.jobs) tabJobCounts.set(j.queue_id, (tabJobCounts.get(j.queue_id) || 0) + 1);
+    }
+
+    const forwardState = {
+      count: chosenJobs.length,
+      label,
+      sourceTabName: q.name,
+      totalBytesLabel: fmtBytes(totalFwdBytes),
+      items: chosenJobs.map((j) => {
+        const repOut = snapshot.tab_repair_items?.[j.id]?.output_path;
+        return {
+          name: useOut && repOut ? (repOut.split(/[\\/]/).pop() || jobFileName(j)) : jobFileName(j),
+          bytesLabel: fmtBytes(j.input_bytes),
+        };
+      }),
+      otherTabs: otherTabs.map((ot) => {
+        const m = activeMode(ot);
+        const meta = MODE_META[m] || MODE_META.encode;
+        return {
+          id: ot.id,
+          name: ot.name,
+          modeLabel: meta.label,
+          iconPath: meta.iconPath,
+          count: tabJobCounts.get(ot.id) || 0,
+        };
+      }),
+      selectedTargetId,
+      selectedNewMode,
+      newTabName: defaultNewName(selectedNewMode),
+      defaultNameForMode: (m: WorkspaceMode) => defaultNewName(m),
+      onSubmit: async () => {
+        const isNew = forwardState.selectedTargetId === "__new__";
+        try {
+          const dest = await ctx.invoke<QueueTab>("forward_resources_to_tab", {
+            fromQueueId: q.id,
+            targetQueueId: isNew ? null : forwardState.selectedTargetId,
+            newTabName: isNew ? (forwardState.newTabName.trim() || defaultNewName(forwardState.selectedNewMode)) : null,
+            newTabMode: isNew ? forwardState.selectedNewMode : null,
+            jobIds,
+            useOutputFile: Boolean(useOut),
+          });
+          ctx.closeModal();
+          showToast(`Forwarded ${chosenJobs.length} item${chosenJobs.length === 1 ? "" : "s"} to "${dest.name}"`, "success");
+        } catch (err) {
+          showToast(String(err), "warn");
+        }
+      },
+    };
+
+    ctx.openModalEl("Forward Resources to Tab", { kind: "forward", state: forwardState }, [
+      { label: "Cancel", cls: "btn", onClick: ctx.closeModal },
+      {
+        label: "Forward & Open Tab",
+        cls: "btn btn-primary",
+        onClick: () => forwardState.onSubmit(),
+      },
+    ]);
+  }
+
+  async function startImportFlow(paths: string[]): Promise<void> {
+    const q = ctx.activeQueue();
+    if (!q || !paths || paths.length === 0) return;
+    if (settingsView.isDevBuild && settingsView.devSandboxEnabled) {
+      showToast("Sandbox Mode is enabled (Dev) — disable Sandbox Mode in Settings or the bottom status bar to load real local files.", "warn");
+      return;
+    }
+    if (ctx.importScanByQueue.has(q.id)) {
+      showToast(`"${q.name}" is already scanning.`, "info");
+      return;
+    }
+    const targetQueueId = q.id;
+    const targetQueueName = q.name;
+    const mode = activeMode(q);
+    ctx.setActiveImportScanQueueId(targetQueueId);
+    ctx.importScanByQueue.set(targetQueueId, { queueId: targetQueueId, queueName: targetQueueName, progress: null });
+    renderImportScanBanner(ctx.activeQueue());
+    ctx.renderTabs();
+    try {
+      const scan = await ctx.invoke<ImportScanResult>("start_import_scan", {
+        queueId: targetQueueId,
+        paths,
+        recursive: q.recursive_import,
+        destinationRootOverride: q.destination_root,
+        deferProbe: true,
+      });
+      if (scan.canceled) {
+        showToast(`Canceled scan for "${targetQueueName}".`, "info");
+        return;
+      }
+
+      if (mode === "repair") {
+        scan.items.forEach((it) => { if (!it.duplicate_in_queue) it.include = true; });
+      }
+      const chosen = scan.items.filter((i) => i.include).map((i) => ({
+        source_path: i.source_path,
+        source_rel_path: i.source_rel_path,
+        source_root: i.source_root,
+        destination_path: i.destination_path,
+        input_bytes: i.input_bytes,
+        probe: i.probe,
+        plan: i.plan,
+        unreadable_error: i.unreadable_error,
+      }));
+      if (chosen.length > 0) {
+        await ctx.invoke("commit_staged_import", {
+          queueId: scan.queue_id,
+          destinationRoot: scan.destination_root,
+          recipe: scan.recipe,
+          items: chosen,
+        });
+        showToast(
+          mode === "encode"
+            ? `Loaded ${chosen.length} file${chosen.length === 1 ? "" : "s"} into "${targetQueueName}".`
+            : `Loaded ${chosen.length} file${chosen.length === 1 ? "" : "s"} into "${targetQueueName}" — computing stats in background.`,
+          "success",
+        );
+        return;
+      }
+      showToast(`No new files found for "${targetQueueName}" (${scan.skipped_count} skipped).`, "info");
+    } catch (err) {
+      showToast(`Import error (${targetQueueName}): ${String(err)}`, "warn");
+    } finally {
+      ctx.importScanByQueue.delete(targetQueueId);
+      if (ctx.getActiveImportScanQueueId() === targetQueueId) ctx.setActiveImportScanQueueId(null);
+      renderImportScanBanner(ctx.activeQueue());
+      ctx.renderTabs();
+    }
+  }
+
+  return {
+    renderImportScanBanner,
+    removeTabSource,
+    rescanTabFolders,
+    renderLineageBar,
+    renderDriveOfflineBanner,
+    refreshTabDriveStatus,
+    reloadFfprobeData,
+    getDefaultForwardPlan,
+    openForwardModal,
+    startImportFlow,
+  };
+}

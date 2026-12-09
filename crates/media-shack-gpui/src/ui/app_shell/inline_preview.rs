@@ -1105,9 +1105,7 @@ impl MediaShackApp {
                                                     this.preview.preview_muted = !this.preview.preview_muted;
                                                     this.settings.ui_settings.preview_muted =
                                                         this.preview.preview_muted;
-                                                    let _ = this
-                                                        .backend
-                                                        .save_ui_settings(&this.settings.ui_settings);
+                                                    this.persist_settings();
                                                     if let Some(ref mpv) = this.preview.mpv_player {
                                                         mpv.set_muted(this.preview.preview_muted);
                                                     }
@@ -1310,12 +1308,77 @@ impl MediaShackApp {
                                         .child(meta_badge),
                                 ),
                         )
-                        .child(
+                        .child({
+                            let can_manage_file = !is_mock
+                                && !matches!(
+                                    job.status,
+                                    crate::models::JobStatus::Probing
+                                        | crate::models::JobStatus::Encoding
+                                        | crate::models::JobStatus::Verifying
+                                        | crate::models::JobStatus::Publishing
+                                );
+                            let jid_ren = job.id.clone();
+                            let jid_del = job.id.clone();
                             div()
                                 .flex()
                                 .items_center()
                                 .flex_shrink_0()
                                 .gap(px(4.0))
+                                .when(can_manage_file, |el| {
+                                    el.child(
+                                        div()
+                                            .id("btn-popup-rename-video")
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .w(px(26.0))
+                                            .h(px(26.0))
+                                            .rounded(px(6.0))
+                                            .border_1()
+                                            .border_color(Palette::border())
+                                            .bg(Palette::surface_elevated())
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(Palette::hover_bg()))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.open_rename_video_modal(
+                                                    jid_ren.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(lucide_icon(
+                                                IconName::Pencil,
+                                                12.5,
+                                                Palette::text(),
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-popup-delete-video")
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .w(px(26.0))
+                                            .h(px(26.0))
+                                            .rounded(px(6.0))
+                                            .border_1()
+                                            .border_color(Palette::danger().opacity(0.4))
+                                            .bg(Palette::danger_soft())
+                                            .cursor_pointer()
+                                            .hover(|s| s.opacity(0.85))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.open_delete_source_modal(
+                                                    vec![jid_del.clone()],
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(lucide_icon(
+                                                IconName::Trash,
+                                                12.5,
+                                                Palette::danger(),
+                                            )),
+                                    )
+                                })
                                 .when(has_multiple, |el| {
                                     el.child(
                                         div()
@@ -1379,8 +1442,8 @@ impl MediaShackApp {
                                             this.close_preview_popup_modal(cx);
                                         }))
                                         .child(lucide_icon(IconName::X, 14.0, Palette::muted())),
-                                ),
-                        ),
+                                )
+                        }),
                 )
                 // Expanded video stage
                 .child(
@@ -1667,9 +1730,7 @@ impl MediaShackApp {
                                                         this.preview.preview_muted = !this.preview.preview_muted;
                                                         this.settings.ui_settings.preview_muted =
                                                             this.preview.preview_muted;
-                                                        let _ = this
-                                                            .backend
-                                                            .save_ui_settings(&this.settings.ui_settings);
+                                                        this.persist_settings();
                                                         if let Some(ref mpv) = this.preview.mpv_player {
                                                             mpv.set_muted(this.preview.preview_muted);
                                                         }

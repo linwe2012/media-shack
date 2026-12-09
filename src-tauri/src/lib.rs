@@ -13,7 +13,6 @@ use commands::AppState;
 use db::Database;
 use platform::acquire_instance_lock;
 use scheduler::Scheduler;
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tasks::TaskManager;
@@ -213,14 +212,20 @@ pub fn run() {
                 let _ = app_handle.emit(name, payload);
             });
             scheduler.start_background_loop();
-            commands::resume_pending_probes_on_startup(app.handle().clone(), scheduler.clone());
+            let service = Arc::new(media_shack_core::AppService::new(
+                app_data_dir.clone(),
+                scheduler.clone(),
+                task_manager.clone(),
+            ));
+            let _ = service.resume_pending_probes(500);
 
             app.manage(AppState {
+                service: service.clone(),
                 scheduler,
                 comparison_decoder: media_shack_core::mpv_decoder::MpvFramePairDecoder::new(),
                 comparison_decoder_users: Mutex::new(0),
                 task_manager,
-                active_scans: Arc::new(Mutex::new(HashMap::new())),
+                active_scans: service.active_scans.clone(),
                 _instance_lock: Arc::new(Mutex::new(Some(instance_lock))),
             });
 
@@ -332,6 +337,8 @@ pub fn run() {
             commands::replace_original_with_completed_output,
             commands::revert_jobs_to_original,
             commands::delete_job_outputs,
+            commands::rename_job_source,
+            commands::delete_job_sources,
             commands::request_sample_preview,
             commands::get_comparison_frame,
             commands::start_live_preview,

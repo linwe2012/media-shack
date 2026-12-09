@@ -88,6 +88,9 @@
       recipe.film_grain = null;
       recipe.film_grain_denoise = true;
       recipe.hevc_denoise = null;
+      recipe.denoise_filter = 'off';
+      recipe.video_transform = 'none';
+      recipe.max_height = null;
       recipe.tolerant_decode = false;
       applyCodecDefaults(recipe);
     });
@@ -299,6 +302,28 @@
         </div>
       </div>
 
+      <div class="field-block">
+        <span class="field-label" style="display:inline-flex;align-items:center;">
+          <span>Rotate / Flip</span>
+          <button type="button" class="help-q-btn" data-help-toggle="help-transform-box" aria-expanded={Boolean(help["help-transform-box"])} class:active={help["help-transform-box"]} onclick={() => help["help-transform-box"] = !help["help-transform-box"]} title="How video rotation and flipping work">?</button>
+        </span>
+        <div class="seg-grid-3" role="group" aria-label="Rotate or Flip Video">
+          {#each [
+            { v: "none" as const, l: "Off", t: "Keep original orientation" },
+            { v: "rotate_90_cw" as const, l: "90° CW", t: "Rotate 90° clockwise (transpose=1)" },
+            { v: "rotate_180" as const, l: "180°", t: "Rotate 180° upside-down (hflip,vflip)" },
+            { v: "rotate_90_ccw" as const, l: "90° CCW", t: "Rotate 90° counter-clockwise (transpose=2)" },
+            { v: "flip_horizontal" as const, l: "Flip H", t: "Mirror horizontally left-to-right (hflip)" },
+            { v: "flip_vertical" as const, l: "Flip V", t: "Flip vertically top-to-bottom (vflip)" },
+          ] as opt (opt.v)}
+            <button type="button" class="seg-btn" class:active={(recipe?.video_transform ?? "none") === opt.v} aria-pressed={(recipe?.video_transform ?? "none") === opt.v} title={opt.t} onclick={() => setRecipe("video_transform", opt.v)}>{opt.l}</button>
+          {/each}
+        </div>
+        <div id="help-transform-box" class="help-tip-box" class:hidden={!help["help-transform-box"]}>
+          <strong>Rotate / Flip (<code>-vf</code>):</strong><br>Bakes orientation changes into the encoded pixels (and clears input rotation tags so players never double-rotate). Works in 15s Sample Preview as well.<br>• <strong>90° CW:</strong> <code>transpose=1</code> · <strong>180°:</strong> <code>hflip,vflip</code> · <strong>90° CCW:</strong> <code>transpose=2</code> · <strong>Flip H/V:</strong> <code>hflip</code> / <code>vflip</code>.
+        </div>
+      </div>
+
       <div class="field-block" class:hidden={av1}>
         <div class="setup-row-between" style="gap:6px;">
           <span class="field-label" style="display:inline-flex;align-items:center;white-space:nowrap;">
@@ -340,16 +365,17 @@
           {/each}
         </div>
         {#if (recipe?.film_grain ?? 0) > 0}
-          <label class="check-row-card" style="padding-top:4px;cursor:pointer;">
+          {@const preDenoiseActive = (recipe?.denoise_filter ?? "off") !== "off"}
+          <label class="check-row-card" style={preDenoiseActive ? "padding-top:4px;opacity:0.65;cursor:not-allowed;" : "padding-top:4px;cursor:pointer;"}>
             <div class="min-w-0">
               <div class="check-title">Denoise before encoding</div>
-              <div class="check-sub">SVT-AV1 MCTF denoise + re-synthesize grain on decode</div>
+              <div class="check-sub">{preDenoiseActive ? "Auto-off (film-grain-denoise=0) while Pre-Encode Denoise is active" : "SVT-AV1 MCTF denoise + re-synthesize grain on decode"}</div>
             </div>
-            <input id="chk-fgs-denoise" type="checkbox" class="switch-chk" checked={recipe?.film_grain_denoise ?? true} onchange={(event) => setRecipe("film_grain_denoise", event.currentTarget.checked)} />
+            <input id="chk-fgs-denoise" type="checkbox" class="switch-chk" disabled={preDenoiseActive} checked={!preDenoiseActive && (recipe?.film_grain_denoise ?? true)} onchange={(event) => setRecipe("film_grain_denoise", event.currentTarget.checked)} />
           </label>
         {/if}
         <div id="help-fgs-box" class="help-tip-box" class:hidden={!help["help-fgs-box"]}>
-          <strong>AV1 Film Grain Synthesis (<code>-svtav1-params</code>):</strong><br>Ideal for older or noisy video. SVT-AV1 denoises the source (<code>film-grain-denoise=1</code>), encodes a clean picture at much lower bitrate, and re-synthesizes natural grain on playback (<code>film-grain=1..50</code>).<br>• <strong>8:</strong> subtle modern/digital grain · <strong>15:</strong> older DVD/TV noise · <strong>25+:</strong> heavy vintage film grain.
+          <strong>AV1 Film Grain Synthesis (<code>-svtav1-params</code>):</strong><br>Ideal for older or noisy video. SVT-AV1 denoises the source (<code>film-grain-denoise=1</code>), encodes a clean picture at much lower bitrate, and re-synthesizes natural grain on playback (<code>film-grain=1..50</code>). Automatically sets <code>film-grain-denoise=0</code> when Pre-Encode Video Denoise is enabled to avoid double denoising.<br>• <strong>8:</strong> subtle modern/digital grain · <strong>15:</strong> older DVD/TV noise · <strong>25+:</strong> heavy vintage film grain.
         </div>
       </div>
 
@@ -378,17 +404,18 @@
             <button type="button" class="help-q-btn" data-help-toggle="help-vf-denoise-box" aria-expanded={Boolean(help["help-vf-denoise-box"])} class:active={help["help-vf-denoise-box"]} onclick={() => help["help-vf-denoise-box"] = !help["help-vf-denoise-box"]} title="What does Pre-Encode Video Denoise do?">?</button>
           </span>
         </div>
-        <div class="seg-grid-3" role="group" aria-label="Pre-Encode Video Denoise presets">
+        <div class="seg-grid-2" role="group" aria-label="Pre-Encode Video Denoise presets">
           {#each [
             { v: "off" as const, l: "Off", t: "No pre-encode video denoise filter" },
+            { v: "temporal" as const, l: "Temporal", t: "Adaptive temporal shimmer/crawl cleanup without softening edges (atadenoise)" },
             { v: "chroma_speckles" as const, l: "Chroma Speckles", t: "High-ISO / old-sensor random RGB speckles (hqdn3d=1.5:6:3:8)" },
-            { v: "general" as const, l: "General", t: "Balanced temporal + spatial denoise for noisy footage (hqdn3d=2.5:4:4:6)" },
+            { v: "general" as const, l: "General", t: "Gentle spatial + temporal denoise that preserves skin/fabric detail (hqdn3d=1.5:2:4:5)" },
           ] as opt (opt.v)}
             <button type="button" class="seg-btn" class:active={(recipe?.denoise_filter ?? "off") === opt.v} aria-pressed={(recipe?.denoise_filter ?? "off") === opt.v} title={opt.t} onclick={() => setRecipe("denoise_filter", opt.v)}>{opt.l}</button>
           {/each}
         </div>
         <div id="help-vf-denoise-box" class="help-tip-box" class:hidden={!help["help-vf-denoise-box"]}>
-          <strong>Pre-Encode Video Denoise (<code>-vf hqdn3d</code>):</strong><br>Runs before encoding (works with HEVC, AV1, and hardware encoders) and shows up in Live Compare / 15s Preview.<br>• <strong>Chroma Speckles (<code>1.5:6:3:8</code>):</strong> Targets random red/green/blue speckles moving every frame from high-ISO or older sensors using temporal + chroma-heavy denoising while keeping luma detail sharp.<br>• <strong>General (<code>2.5:4:4:6</code>):</strong> Balanced spatial + temporal cleanup for general noisy footage.
+          <strong>Pre-Encode Video Denoise (<code>-vf</code>):</strong><br>Runs before encoding (works with HEVC &amp; AV1, and automatically forces AV1 <code>film-grain-denoise=0</code> to prevent double denoising).<br>• <strong>Temporal (<code>atadenoise</code>):</strong> Stops frame-to-frame crawling and compression swimming without softening crisp edges.<br>• <strong>Chroma Speckles (<code>hqdn3d=1.5:6:3:8</code>):</strong> Targets random moving RGB speckles from high-ISO or older sensors while keeping luma sharp.<br>• <strong>General (<code>hqdn3d=1.5:2:4:5</code>):</strong> Gentle spatial + temporal cleanup that preserves skin and fabric texture.
         </div>
       </div>
 

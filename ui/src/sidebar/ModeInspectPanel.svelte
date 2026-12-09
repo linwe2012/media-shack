@@ -1,5 +1,6 @@
 <script lang="ts">
   import { settingsView } from "../settings-view.svelte";
+  import { emitAppEvent } from "../chrome/events";
   import { sidebarState } from "./sidebar-state.svelte";
 
   const v = $derived(sidebarState.modeInspect);
@@ -67,7 +68,7 @@
               aria-pressed={settingsView.previewMuted}
               title={settingsView.previewMuted ? "Unmute all preview videos" : "Mute all preview videos"}
               onclick={() => {
-                window.dispatchEvent(new CustomEvent("ms-settings-preview-muted", { detail: { enabled: !settingsView.previewMuted } }));
+                emitAppEvent("ms-settings-preview-muted", { enabled: !settingsView.previewMuted });
               }}
             >
               {settingsView.previewMuted ? "Muted (All)" : "Mute All"}
@@ -79,7 +80,7 @@
             class="btn-link"
             title={settingsView.showInlinePreview ? "Hide inline media preview" : "Show inline media preview"}
             onclick={() => {
-              window.dispatchEvent(new CustomEvent("ms-settings-show-inline-preview", { detail: { enabled: !settingsView.showInlinePreview } }));
+              emitAppEvent("ms-settings-show-inline-preview", { enabled: !settingsView.showInlinePreview });
             }}
           >
             {settingsView.showInlinePreview ? "Hide Preview" : "Show Preview"}

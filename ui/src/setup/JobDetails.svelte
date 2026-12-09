@@ -1,5 +1,6 @@
 <script lang="ts">
   import { chromeState, showToast } from '../chrome/chrome.svelte';
+  import { emitAppEvent } from '../chrome/events';
   import { settingsView } from '../settings-view.svelte';
   import { formatBytes, formatDuration } from '../format-media';
   import { runLivePreviewCommand } from '../preview/live-session';
@@ -28,8 +29,11 @@
   let editFamily = $state('archive');
   let editCrf = $state(20);
   let editDestPath = $state('');
-  let editInitial = $state<{ codec: string; container: string; family: string; crf: number; destPath: string } | null>(null);
+  let editTonemapHdrToSdr = $state(false);
+  let editAllowHdrEncode = $state(false);
+  let editInitial = $state<{ codec: string; container: string; family: string; crf: number; destPath: string; tonemapHdrToSdr: boolean; allowHdrEncode: boolean } | null>(null);
   let editSaving = $state(false);
+  let quickFixBusy = $state(false);
   const editDirty = $derived(Boolean(
     editJobOpen && editInitial && (
       editCodec !== editInitial.codec
@@ -37,6 +41,8 @@
       || editFamily !== editInitial.family
       || Number(editCrf) !== editInitial.crf
       || editDestPath.trim() !== editInitial.destPath
+      || editTonemapHdrToSdr !== editInitial.tonemapHdrToSdr
+      || editAllowHdrEncode !== editInitial.allowHdrEncode
     )
   ));
 
@@ -80,18 +86,23 @@
       return;
     }
     const r = targetJob.recipe || {};
+    const ov = targetJob.compat_overrides || {};
     editJobId = String(targetJob.id || '');
     editCodec = String(r.codec || 'hevc');
     editContainer = String(r.container || 'mkv');
     editFamily = String(r.family || 'archive');
     editCrf = Number(r.crf ?? 20);
     editDestPath = String(targetJob.destination_path || '');
+    editTonemapHdrToSdr = Boolean(ov.tonemap_hdr_to_sdr);
+    editAllowHdrEncode = Boolean(ov.allow_hdr_encode);
     editInitial = {
       codec: editCodec,
       container: editContainer,
       family: editFamily,
       crf: editCrf,
       destPath: editDestPath.trim(),
+      tonemapHdrToSdr: editTonemapHdrToSdr,
+      allowHdrEncode: editAllowHdrEncode,
     };
     editJobOpen = true;
   }
@@ -118,9 +129,15 @@
         family: editFamily,
         crf: Number(editCrf),
       };
+      const nextOverrides = {
+        ...(targetJob.compat_overrides || {}),
+        tonemap_hdr_to_sdr: editTonemapHdrToSdr,
+        allow_hdr_encode: editAllowHdrEncode,
+      };
       const trimmedDest = editDestPath.trim();
-      const patch: { recipe: Record<string, any>; destination_path?: string } = {
+      const patch: { recipe: Record<string, any>; compat_overrides?: Record<string, any>; destination_path?: string } = {
         recipe: nextRecipe,
+        compat_overrides: nextOverrides,
       };
       if (trimmedDest && trimmedDest !== targetJob.destination_path) {
         patch.destination_path = trimmedDest;
@@ -137,12 +154,42 @@
     }
   }
 
+  async function applyCompatQuickFix(
+    patch: { recipe?: Record<string, any>; compat_overrides?: Record<string, any> },
+    feedback: string,
+  ) {
+    if (!detail || quickFixBusy) return;
+    quickFixBusy = true;
+    try {
+      await detail.updatePendingJob(patch);
+      showToast(feedback, 'ok');
+    } catch (error) {
+      showToast(String(error), 'warn');
+    } finally {
+      quickFixBusy = false;
+    }
+  }
+
+  const approvedOverrideLabels = $derived.by(() => {
+    const ov = job?.compat_overrides;
+    if (!ov) return [] as string[];
+    const labels: string[] = [];
+    if (ov.tonemap_hdr_to_sdr) labels.push('HDR → SDR');
+    if (ov.allow_hdr_encode) labels.push('Allow HDR');
+    if (ov.allow_pix_fmt_convert) labels.push('4:2:0 Convert');
+    if (ov.allow_deinterlace) labels.push('Deinterlace');
+    if (ov.allow_mp4_audio_aac_fallback) labels.push('Audio → AAC');
+    if (ov.allow_mp4_sub_mov_text_fallback) labels.push('Subs → mov_text');
+    if (ov.omit_incompatible_tracks) labels.push('Omit Incompatible');
+    return labels;
+  });
+
   function togglePreviewVisibility() {
-    window.dispatchEvent(new CustomEvent('ms-settings-show-inline-preview', { detail: { enabled: !showPreview } }));
+    emitAppEvent('ms-settings-show-inline-preview', { enabled: !showPreview });
   }
 
   function togglePreviewMute() {
-    window.dispatchEvent(new CustomEvent('ms-settings-preview-muted', { detail: { enabled: !previewMuted } }));
+    emitAppEvent('ms-settings-preview-muted', { enabled: !previewMuted });
   }
 
   async function copyFilename() {
@@ -636,6 +683,16 @@
             </button>
           {/if}
           <button type="button" id="jd-reload-probe" class="btn btn-sm btn-secondary" title="Reload ffprobe metadata for this video" onclick={detail.reloadProbe}>Reload Probe</button>
+          {#if detail.canManageSource}
+            <button type="button" id="jd-rename-video" class="btn btn-sm btn-secondary" title="Rename source video file on disk (F2)" onclick={detail.renameSource}>
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>
+              Rename Video…
+            </button>
+            <button type="button" id="jd-delete-video" class="btn btn-sm btn-danger-outline" title="Move source video to Trash or permanently delete from disk" onclick={detail.deleteSource}>
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
+              Delete Video…
+            </button>
+          {/if}
         </div>
       </div>
     {/if}
@@ -698,6 +755,32 @@
               <input class="input" type="number" min="0" max="63" bind:value={editCrf} />
             </label>
           </div>
+          {#if editFamily !== 'remux'}
+            <div class="inline-row" style="gap:10px;flex-wrap:wrap;">
+              <label class="inline-row" style="gap:5px;font-size:11px;cursor:pointer;">
+                <input
+                  type="checkbox"
+                  checked={editTonemapHdrToSdr}
+                  onchange={(e) => {
+                    editTonemapHdrToSdr = e.currentTarget.checked;
+                    if (editTonemapHdrToSdr) editAllowHdrEncode = false;
+                  }}
+                />
+                <span>Convert HDR → SDR</span>
+              </label>
+              <label class="inline-row" style="gap:5px;font-size:11px;cursor:pointer;">
+                <input
+                  type="checkbox"
+                  checked={editAllowHdrEncode}
+                  onchange={(e) => {
+                    editAllowHdrEncode = e.currentTarget.checked;
+                    if (editAllowHdrEncode) editTonemapHdrToSdr = false;
+                  }}
+                />
+                <span>Allow HDR Output</span>
+              </label>
+            </div>
+          {/if}
           <label style="font-size:11px;">
             <span class="muted">Destination Path</span>
             <input class="input mono" type="text" bind:value={editDestPath} />
@@ -712,6 +795,121 @@
       {/if}
     </div>
 
+    {#if job.plan && Array.isArray(job.plan.issues) && job.plan.issues.length > 0}
+      <div class="setup-card" style="border-color:rgba(245,158,11,0.45);background:rgba(245,158,11,0.07);">
+        <span class="setup-kicker">Compatibility Issues ({job.plan.issues.length})</span>
+        <div class="sidebar-panel-stack" style:gap="8px">
+          {#each job.plan.issues as iss, i (i)}
+            {@const ov = (job.compat_overrides || {}) as Record<string, any>}
+            <div style="font-size:11.5px;line-height:1.4;display:flex;flex-direction:column;gap:6px;">
+              <div><strong>{iss.summary}</strong> — {iss.details}</div>
+              {#if editable.includes(job.status)}
+                <div class="inline-row" style="gap:6px;flex-wrap:wrap;">
+                  {#if iss.kind === 'unsupported_video_feature' && iss.details.includes('HDR') && !ov.allow_hdr_encode && !ov.tonemap_hdr_to_sdr}
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-primary"
+                      disabled={quickFixBusy}
+                      onclick={() => applyCompatQuickFix(
+                        { compat_overrides: { ...ov, tonemap_hdr_to_sdr: true, allow_hdr_encode: false } },
+                        'Enabled HDR → SDR (Rec.709) tonemapping.'
+                      )}
+                    >Convert HDR → SDR</button>
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-secondary"
+                      disabled={quickFixBusy}
+                      onclick={() => applyCompatQuickFix(
+                        { compat_overrides: { ...ov, allow_hdr_encode: true, tonemap_hdr_to_sdr: false } },
+                        'Enabled HDR/wide-gamut output.'
+                      )}
+                    >Allow HDR Output</button>
+                  {/if}
+                  {#if iss.kind === 'unsupported_video_feature' && (iss.details.includes('pixel format') || iss.details.includes('Unknown pixel format')) && !ov.allow_pix_fmt_convert}
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-secondary"
+                      disabled={quickFixBusy}
+                      onclick={() => applyCompatQuickFix(
+                        { compat_overrides: { ...ov, allow_pix_fmt_convert: true } },
+                        'Enabled 4:2:0 pixel-format conversion.'
+                      )}
+                    >Convert to 4:2:0</button>
+                  {/if}
+                  {#if iss.kind === 'unsupported_video_feature' && iss.details.includes('Interlaced') && !ov.allow_deinterlace}
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-secondary"
+                      disabled={quickFixBusy}
+                      onclick={() => applyCompatQuickFix(
+                        { compat_overrides: { ...ov, allow_deinterlace: true } },
+                        'Enabled deinterlacing (bwdif).'
+                      )}
+                    >Allow Deinterlace</button>
+                  {/if}
+                  {#if iss.can_use_mkv && job.recipe?.container !== 'mkv'}
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-secondary"
+                      disabled={quickFixBusy}
+                      onclick={() => applyCompatQuickFix(
+                        { recipe: { ...job.recipe, container: 'mkv' } },
+                        'Switched job container to MKV.'
+                      )}
+                    >Switch to MKV</button>
+                  {/if}
+                  {#if iss.can_remux && job.recipe?.family !== 'remux'}
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-secondary"
+                      disabled={quickFixBusy}
+                      onclick={() => applyCompatQuickFix(
+                        { recipe: { ...job.recipe, family: 'remux' } },
+                        'Switched job to Remux mode.'
+                      )}
+                    >Switch to Remux</button>
+                  {/if}
+                  {#if iss.kind === 'mp4_incompatible_audio' && iss.can_opt_in_fallback && !ov.allow_mp4_audio_aac_fallback}
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-secondary"
+                      disabled={quickFixBusy}
+                      onclick={() => applyCompatQuickFix(
+                        { compat_overrides: { ...ov, allow_mp4_audio_aac_fallback: true } },
+                        'Enabled AAC audio fallback for MP4.'
+                      )}
+                    >Convert Audio to AAC</button>
+                  {/if}
+                  {#if iss.kind === 'mp4_incompatible_subtitle' && iss.can_opt_in_fallback && !ov.allow_mp4_sub_mov_text_fallback}
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-secondary"
+                      disabled={quickFixBusy}
+                      onclick={() => applyCompatQuickFix(
+                        { compat_overrides: { ...ov, allow_mp4_sub_mov_text_fallback: true } },
+                        'Enabled mov_text subtitle conversion for MP4.'
+                      )}
+                    >Convert to mov_text</button>
+                  {/if}
+                  {#if iss.kind.startsWith('mp4_incompatible_') && !ov.omit_incompatible_tracks}
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-secondary"
+                      disabled={quickFixBusy}
+                      onclick={() => applyCompatQuickFix(
+                        { compat_overrides: { ...ov, omit_incompatible_tracks: true } },
+                        'Enabled omitting incompatible MP4 tracks.'
+                      )}
+                    >Omit Incompatible</button>
+                  {/if}
+                </div>
+              {/if}
+            </div>
+          {/each}
+        </div>
+      </div>
+    {/if}
+
     {#if job.plan && Array.isArray(job.plan.tracks)}
       <div class="setup-card">
         <span class="setup-kicker">Explicit Stream Plan ({job.plan.tracks.length} tracks)</span>
@@ -722,6 +920,9 @@
             </div>
           {/each}
         </div>
+        {#if approvedOverrideLabels.length > 0}
+          <div class="muted" style="font-size:10.5px;margin-top:6px;">Approved overrides: {approvedOverrideLabels.join(' · ')}</div>
+        {/if}
       </div>
     {/if}
 

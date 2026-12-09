@@ -1,6 +1,7 @@
 <script lang="ts">
   import { duplicateView } from './duplicate-view.svelte';
   import type { DuplicateMember, LibraryItem } from './library-view.svelte';
+  import { emitAppEvent as emit } from './chrome/events';
 
   let timestamp = $state(0.5);
   let checkedKeys = $state<string[]>([]);
@@ -13,10 +14,6 @@
     timestamp = 0.5;
     checkedKeys = group?.members.filter((member) => group.match_kind === 'exact' && !member.suggested_keep).map((member) => member.entry.file_key) ?? [];
   });
-
-  function emit(name: string, detail?: Record<string, unknown>): void {
-    window.dispatchEvent(new CustomEvent(name, { detail }));
-  }
 
   function toggle(fileKey: string, checked: boolean): void {
     checkedKeys = checked

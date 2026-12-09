@@ -671,8 +671,15 @@ prune_cargo_artifacts() {
     local size_mb
     size_mb="$(du -sm "$target_dir" 2>/dev/null | awk '{print $1}')"
     if [[ "$size_mb" =~ ^[0-9]+$ ]] && (( size_mb >= max_gb * 1024 )); then
-      echo "Cleaning release Cargo target cache (${size_mb} MiB >= ${max_gb} GiB; keeping debug deps)..."
-      cargo clean --release
+      if [[ -d "$target_dir/debug" ]]; then
+        echo "Removing unused debug Cargo target cache (${size_mb} MiB >= ${max_gb} GiB; keeping release deps)..."
+        rm -rf "$target_dir/debug"
+        size_mb="$(du -sm "$target_dir" 2>/dev/null | awk '{print $1}')"
+      fi
+      if [[ "$size_mb" =~ ^[0-9]+$ ]] && (( size_mb >= max_gb * 1024 )); then
+        echo "Cleaning release Cargo target cache (${size_mb} MiB >= ${max_gb} GiB)..."
+        cargo clean --release
+      fi
     fi
   fi
 }

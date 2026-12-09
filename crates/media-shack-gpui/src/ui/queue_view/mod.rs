@@ -449,6 +449,7 @@ impl MediaShackApp {
         &mut self,
         job: &JobRecord,
         action: &str,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(rest) = action.strip_prefix("retry-preset:") {
@@ -567,6 +568,14 @@ impl MediaShackApp {
                 }
                 Err(e) => self.set_error(e),
             },
+            "rename-source" => {
+                self.open_rename_video_modal(job.id.clone(), window, cx);
+                return;
+            }
+            "delete-source" => {
+                self.open_delete_source_modal(vec![job.id.clone()], cx);
+                return;
+            }
             "remove" => match self.backend.dequeue_jobs(std::slice::from_ref(&job.id)) {
                 Ok(_) => {
                     self.transcode.queue_checked_ids.remove(&job.id);

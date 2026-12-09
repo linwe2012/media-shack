@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
+  import { emitAppEvent as emit, onAppEvent } from './events';
 
   interface CommandItem {
     id: string;
@@ -31,9 +32,7 @@
     }
   }
 
-  function emit(name: string, detail?: Record<string, unknown>): void {
-    window.dispatchEvent(new CustomEvent(name, { detail }));
-  }
+
 
   const commands: CommandItem[] = [
     {
@@ -340,7 +339,7 @@
     };
 
     window.addEventListener('keydown', onGlobalKeydown, true);
-    window.addEventListener('ms-open-command-palette', onCustomOpen);
+    const offCustomOpen = onAppEvent('ms-open-command-palette', onCustomOpen);
 
     let unlistenTauri: (() => void) | undefined;
     void window.__TAURI__?.event
@@ -354,7 +353,7 @@
 
     return () => {
       window.removeEventListener('keydown', onGlobalKeydown, true);
-      window.removeEventListener('ms-open-command-palette', onCustomOpen);
+      offCustomOpen();
       unlistenTauri?.();
     };
   });

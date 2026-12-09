@@ -1,0 +1,82 @@
+mod cleanup_replace;
+mod command_palette;
+mod job_batch_modals;
+mod rename_delete;
+
+pub use command_palette::{CommandPaletteView, PaletteAction};
+
+use crate::queue_ops::StartQueueResponse;
+use crate::ui::app_shell::MediaShackApp;
+use gpui_kit::*;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveNameKind {
+    Preset,
+    Profile,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingCleanupConsent {
+    pub response: StartQueueResponse,
+    /// When `Some(qid)`, single-tab enqueue for `job_ids`; when `None`, `start_all_ready_queues`.
+    pub queue_id: Option<String>,
+    pub job_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReplaceLargerModalState {
+    pub job_id: String,
+    pub src_name: String,
+    pub dest_name: String,
+    pub input_bytes: u64,
+    pub output_bytes: u64,
+    pub dont_ask_again: bool,
+    /// `false` = this session, `true` = forever (persisted in Settings).
+    pub scope_forever: bool,
+    pub close_detail_on_confirm: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct DeleteSourceModalState {
+    pub job_ids: Vec<String>,
+    pub display_name: String,
+    pub total_bytes: u64,
+    pub busy: bool,
+}
+
+impl MediaShackApp {
+    pub(in crate::ui) fn render_phase1_modals(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut overlays: Vec<AnyElement> = Vec::new();
+        if self.palette.palette_open {
+            overlays.push(self.palette.palette_view.clone().into_any_element());
+        }
+        if self.palette.rename_tab_id.is_some() {
+            overlays.push(self.render_rename_tab_modal(cx).into_any_element());
+        }
+        if self.palette.rename_video_job_id.is_some() {
+            overlays.push(self.render_rename_video_modal(cx).into_any_element());
+        }
+        if self.palette.delete_source_modal.is_some() {
+            overlays.push(self.render_delete_source_modal(cx).into_any_element());
+        }
+        if self.palette.save_name_kind.is_some() {
+            overlays.push(self.render_save_name_modal(cx).into_any_element());
+        }
+        if self.transcode.pending_cleanup_consent.is_some() {
+            overlays.push(self.render_cleanup_consent_modal(cx).into_any_element());
+        }
+        if self.transcode.replace_larger_modal.is_some() {
+            overlays.push(self.render_replace_larger_modal(cx).into_any_element());
+        }
+        if self.transcode.job_edit_id.is_some() {
+            overlays.push(self.render_job_edit_modal(cx).into_any_element());
+        }
+        if self.transcode.batch_resolve_open {
+            overlays.push(self.render_batch_resolve_modal(cx).into_any_element());
+        }
+        if self.confirm_quit_open {
+            overlays.push(self.render_confirm_quit_modal(cx).into_any_element());
+        }
+        overlays
+    }
+}

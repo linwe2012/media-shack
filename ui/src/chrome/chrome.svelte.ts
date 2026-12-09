@@ -56,6 +56,9 @@ export interface ModalButton {
   cls?: string;
   disabled?: boolean;
   autofocus?: boolean;
+  getLabel?: () => string;
+  getCls?: () => string;
+  getDisabled?: () => boolean;
   onClick: (event: MouseEvent) => unknown;
 }
 
@@ -85,6 +88,13 @@ export interface RetryPresetModalState {
   fileName: string;
   presets: Array<{ id: string; kind: string; name: string; summary: string }>;
   onPick: (kind: string, id: string) => Promise<void> | void;
+}
+
+export interface SavePresetModalState {
+  name: string;
+  currentRecipeSummary: string;
+  existingPresets: Array<{ id: string; name: string; summary: string }>;
+  submit: () => Promise<void>;
 }
 
 export interface ToolsModalState {
@@ -219,6 +229,7 @@ export type ModalBody =
   | { kind: "trashPlan"; plan: TrashPreviewPlan }
   | { kind: "scan"; queueName: string; progress: ImportProgress | null }
   | { kind: "prompt"; label: string; value: string; submit: () => Promise<void> }
+  | { kind: "savePreset"; state: SavePresetModalState }
   | { kind: "profiles"; profiles: Profile[]; save: (profile: Profile) => Promise<void>; remove: (profile: Profile) => Promise<void> }
   | { kind: "sample"; jobId: string; sourcePath: string; duration: number; initialSample: SamplePreviewState | null }
   | { kind: "live"; jobId: string; duration: number; progress: JobProgressEvent | null; jobStatus?: string }
@@ -273,6 +284,8 @@ export interface LineageSourceItem {
   bytesLabel: string;
   rescanning: boolean;
   rescanPercent: number | null;
+  rescanStage: string | null;
+  rescanDetail: string | null;
   rescan: () => void;
   removing: boolean;
   remove: () => void;
@@ -287,6 +300,8 @@ export interface LineageView {
   summary: string;
   rescanning: boolean;
   rescanPercent: number | null;
+  rescanStage: string | null;
+  rescanDetail: string | null;
   rescan: () => void;
   addFolder: () => void;
   addFiles: () => void;
@@ -433,5 +448,8 @@ export function dismissToast(id: number) {
 export function showToast(message: string, tone = "info", action: ToastAction | null = null) {
   const id = nextToastId++;
   chromeState.toasts.push({ id, message, tone, action });
-  setTimeout(() => dismissToast(id), action ? 4600 : 3000);
+  const isSticky = tone === "warn" || tone === "err" || tone === "error" || tone === "danger";
+  if (!isSticky) {
+    setTimeout(() => dismissToast(id), action ? 6500 : 5000);
+  }
 }

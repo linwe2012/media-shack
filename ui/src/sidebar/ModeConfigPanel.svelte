@@ -1,5 +1,6 @@
 <script lang="ts">
   import { formatBytes } from "../format-media";
+  import { emitAppEvent } from "../chrome/events";
   import { settingsView, type SettingsModelDownloadProgress } from "../settings-view.svelte";
   import { sidebarState } from "./sidebar-state.svelte";
 
@@ -171,7 +172,7 @@
           </div>
         </div>
         <div class="inline-row" style="gap:6px;margin-top:10px;flex-wrap:wrap;">
-          <button type="button" id="side-set-ffmpeg" class="btn btn-sm btn-secondary" onclick={() => window.dispatchEvent(new CustomEvent("ms-open-tools-modal"))}>
+          <button type="button" id="side-set-ffmpeg" class="btn btn-sm btn-secondary" onclick={() => emitAppEvent("ms-open-tools-modal")}>
             Configure FFmpeg…
           </button>
         </div>
@@ -191,8 +192,8 @@
         </div>
         <div class="muted" style="font-size:11.5px;margin-top:4px;">Native Rust AI OCR (PP-OCRv6, 50+ languages) or fast classical corner-overlay heuristics.</div>
         <div class="mode-switcher settings-seg" style="margin-top:8px;" role="group" aria-label="OCR Engine Method">
-          <button type="button" class="tab-mode-btn" class:active={ocrIsAi} onclick={() => window.dispatchEvent(new CustomEvent("ms-settings-ocr-mode", { detail: { mode: "rust_ai" } }))}>AI (PP-OCRv6)</button>
-          <button type="button" class="tab-mode-btn" class:active={!ocrIsAi} onclick={() => window.dispatchEvent(new CustomEvent("ms-settings-ocr-mode", { detail: { mode: "heuristic_only" } }))}>Classical</button>
+          <button type="button" class="tab-mode-btn" class:active={ocrIsAi} onclick={() => emitAppEvent("ms-settings-ocr-mode", { mode: "rust_ai" })}>AI (PP-OCRv6)</button>
+          <button type="button" class="tab-mode-btn" class:active={!ocrIsAi} onclick={() => emitAppEvent("ms-settings-ocr-mode", { mode: "heuristic_only" })}>Classical</button>
         </div>
         {#if ocrIsAi}
           <div style="margin-top:8px;">
@@ -206,7 +207,7 @@
                 class="btn btn-sm btn-secondary model-dl-btn"
                 class:is-downloading={settingsView.ocrDownloading}
                 disabled={settingsView.ocrDownloading}
-                onclick={() => window.dispatchEvent(new CustomEvent("ms-settings-ocr-download"))}
+                onclick={() => emitAppEvent("ms-settings-ocr-download")}
               >
                 {#if settingsView.ocrDownloading}
                   <span class="model-dl-fill" style:width={`${pct}%`}></span>
@@ -236,8 +237,8 @@
         </div>
         <div class="muted" style="font-size:11.5px;margin-top:4px;">On-device SigLIP2 zero-shot scene &amp; subject tagging, or fast Rust color/motion tags.</div>
         <div class="mode-switcher settings-seg" style="margin-top:8px;" role="group" aria-label="Visual Tagging Method">
-          <button type="button" class="tab-mode-btn" class:active={visionIsAi} onclick={() => window.dispatchEvent(new CustomEvent("ms-settings-vision-mode", { detail: { mode: "rust_ai" } }))}>AI (SigLIP2)</button>
-          <button type="button" class="tab-mode-btn" class:active={!visionIsAi} onclick={() => window.dispatchEvent(new CustomEvent("ms-settings-vision-mode", { detail: { mode: "fast_rust" } }))}>Fast Rust</button>
+          <button type="button" class="tab-mode-btn" class:active={visionIsAi} onclick={() => emitAppEvent("ms-settings-vision-mode", { mode: "rust_ai" })}>AI (SigLIP2)</button>
+          <button type="button" class="tab-mode-btn" class:active={!visionIsAi} onclick={() => emitAppEvent("ms-settings-vision-mode", { mode: "fast_rust" })}>Fast Rust</button>
         </div>
         {#if visionIsAi}
           <div style="margin-top:8px;">
@@ -251,7 +252,7 @@
                 class="btn btn-sm btn-secondary model-dl-btn"
                 class:is-downloading={settingsView.visionDownloading}
                 disabled={settingsView.visionDownloading}
-                onclick={() => window.dispatchEvent(new CustomEvent("ms-settings-vision-download"))}
+                onclick={() => emitAppEvent("ms-settings-vision-download")}
               >
                 {#if settingsView.visionDownloading}
                   <span class="model-dl-fill" style:width={`${pct}%`}></span>
@@ -295,17 +296,17 @@
             id="side-set-faces-enabled"
             class="switch-chk"
             checked={settingsView.facesEnabled}
-            onchange={(e) => window.dispatchEvent(new CustomEvent("ms-settings-faces-enabled", { detail: { enabled: (e.currentTarget as HTMLInputElement).checked } }))}
+            onchange={(e) => emitAppEvent("ms-settings-faces-enabled", { enabled: (e.currentTarget as HTMLInputElement).checked })}
           />
         </label>
         <div class="mode-switcher settings-seg" style="margin-top:8px;" role="group" aria-label="Face Grouping Method">
-          <button type="button" class="tab-mode-btn" class:active={faceIsAi} onclick={() => window.dispatchEvent(new CustomEvent("ms-settings-face-mode", { detail: { mode: faceIsQuality ? "ai_quality" : "ai_fast" } }))}>AI</button>
-          <button type="button" class="tab-mode-btn" class:active={!faceIsAi} onclick={() => window.dispatchEvent(new CustomEvent("ms-settings-face-mode", { detail: { mode: "classical" } }))}>Classical</button>
+          <button type="button" class="tab-mode-btn" class:active={faceIsAi} onclick={() => emitAppEvent("ms-settings-face-mode", { mode: faceIsQuality ? "ai_quality" : "ai_fast" })}>AI</button>
+          <button type="button" class="tab-mode-btn" class:active={!faceIsAi} onclick={() => emitAppEvent("ms-settings-face-mode", { mode: "classical" })}>Classical</button>
         </div>
         {#if faceIsAi}
           <div class="mode-switcher settings-seg" style="margin-top:6px;" role="group" aria-label="Face AI Model Tier">
-            <button type="button" class="tab-mode-btn" class:active={!faceIsQuality} onclick={() => window.dispatchEvent(new CustomEvent("ms-settings-face-mode", { detail: { mode: "ai_fast" } }))}>Fast (MobileFaceNet)</button>
-            <button type="button" class="tab-mode-btn" class:active={faceIsQuality} onclick={() => window.dispatchEvent(new CustomEvent("ms-settings-face-mode", { detail: { mode: "ai_quality" } }))}>Best (ArcFace)</button>
+            <button type="button" class="tab-mode-btn" class:active={!faceIsQuality} onclick={() => emitAppEvent("ms-settings-face-mode", { mode: "ai_fast" })}>Fast (MobileFaceNet)</button>
+            <button type="button" class="tab-mode-btn" class:active={faceIsQuality} onclick={() => emitAppEvent("ms-settings-face-mode", { mode: "ai_quality" })}>Best (ArcFace)</button>
           </div>
           <div style="margin-top:8px;">
             {#if faceEng && !faceSelectedReady}
@@ -320,7 +321,7 @@
                 class="btn btn-sm btn-secondary model-dl-btn"
                 class:is-downloading={settingsView.faceDownloading}
                 disabled={settingsView.faceDownloading}
-                onclick={() => window.dispatchEvent(new CustomEvent("ms-settings-face-download", { detail: { profile: settingsView.faceEngine?.mode } }))}
+                onclick={() => emitAppEvent("ms-settings-face-download", { profile: settingsView.faceEngine?.mode })}
               >
                 {#if settingsView.faceDownloading}
                   <span class="model-dl-fill" style:width={`${pct}%`}></span>
@@ -373,8 +374,8 @@
           <div class="setup-row-between"><span>PAR2 Parity</span><span class="badge" class:badge-ok={Boolean(settingsView.tools.par2_path)} title={settingsView.tools.par2_path || "PAR2 not detected"}>{settingsView.tools.par2_path ? "Installed" : "Not installed"}</span></div>
         </div>
         <div class="inline-row" style="gap:6px;margin-top:10px;flex-wrap:wrap;">
-          <button type="button" id="side-set-ffmpeg" class="btn btn-sm btn-secondary" onclick={() => window.dispatchEvent(new CustomEvent("ms-open-tools-modal"))}>Configure FFmpeg…</button>
-          <button type="button" id="side-set-backup" class="btn btn-sm btn-ghost" onclick={() => window.dispatchEvent(new CustomEvent("ms-settings-backup-catalog"))}>Backup Catalog…</button>
+          <button type="button" id="side-set-ffmpeg" class="btn btn-sm btn-secondary" onclick={() => emitAppEvent("ms-open-tools-modal")}>Configure FFmpeg…</button>
+          <button type="button" id="side-set-backup" class="btn btn-sm btn-ghost" onclick={() => emitAppEvent("ms-settings-backup-catalog")}>Backup Catalog…</button>
         </div>
       </div>
     {/if}
@@ -386,8 +387,8 @@
         class="btn btn-sm btn-secondary"
         style="width:100%;"
         onclick={() => {
-          window.dispatchEvent(new CustomEvent("ms-open-settings-tab"));
-          window.dispatchEvent(new CustomEvent("ms-request-switch-view", { detail: { view: "settings" } }));
+          emitAppEvent("ms-open-settings-tab");
+          emitAppEvent("ms-request-switch-view", { view: "settings" });
         }}
       >
         Open All Global Settings…

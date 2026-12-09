@@ -1,10 +1,8 @@
 <script lang="ts">
   import { tasksView } from './tasks-view.svelte';
   import type { ResourceBudgets } from './tasks-view.svelte';
+  import { emitAppEvent as emit } from './chrome/events';
 
-  function emit(name: string, detail?: Record<string, unknown>): void {
-    window.dispatchEvent(new CustomEvent(name, { detail }));
-  }
   function saveBudgets(budgets: ResourceBudgets): void {
     emit('ms-tasks-save-budgets', { budgets: { ...budgets } });
   }

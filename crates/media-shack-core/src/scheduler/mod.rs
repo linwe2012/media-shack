@@ -1,0 +1,579 @@
+mod dispatch;
+mod progress;
+#[cfg(test)]
+mod tests;
+
+pub use progress::{
+    format_bytes_short, format_canceled_stats_summary, source_fingerprint_matches,
+};
+
+use crate::cleanup::reconcile_cleanup_intents_on_launch;
+use crate::db::Database;
+use crate::models::*;
+use crate::platform::{
+    capture_file_identity, capture_file_identity_with_blake3, publish_staged_file, PowerAssertion,
+    PublishOutcome,
+};
+use crate::preview::PreviewManager;
+use crate::tools::discover_and_probe;
+use chrono::Utc;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+
+#[derive(Debug, Clone)]
+pub struct PendingSampleRequest {
+    pub job_id: String,
+    pub start_secs: Option<f64>,
+}
+
+pub const MIN_PARALLEL_ENCODE_JOBS: usize = 1;
+pub const MAX_PARALLEL_ENCODE_JOBS: usize = 8;
+
+pub type ActiveCancelFlagSlot = Arc<Mutex<Option<(String, Arc<AtomicBool>)>>>;
+pub type SchedulerEventSink =
+    Arc<Mutex<Option<Box<dyn Fn(&str, serde_json::Value) + Send + Sync>>>>;
+
+pub struct Scheduler {
+    pub db: Database,
+    pub previews: PreviewManager,
+    pub tool_status: Arc<Mutex<ToolStatus>>,
+    pub active_progress: Arc<Mutex<Option<JobProgressEvent>>>,
+    pub active_progresses: Arc<Mutex<HashMap<String, JobProgressEvent>>>,
+    pub active_speed_history: Arc<Mutex<Vec<SpeedSample>>>,
+    pub active_cancel_flag: ActiveCancelFlagSlot,
+    pub active_cancel_flags: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    pub active_suspend_flags: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    pub active_encode_pid: Arc<Mutex<Option<(String, u32)>>>,
+    pub active_encode_pids: Arc<Mutex<HashMap<String, (String, u32)>>>,
+    pub in_flight_jobs: Arc<Mutex<HashSet<String>>>,
+    pub in_flight_dests: Arc<Mutex<HashSet<String>>>,
+    pub in_flight_queues: Arc<Mutex<HashMap<String, usize>>>,
+    pub active_workers: Arc<AtomicUsize>,
+    pub parallel_encode_limit: Arc<AtomicUsize>,
+    pub blocked_volumes: Arc<Mutex<HashMap<String, String>>>,
+    pub cleanup_lock: Arc<Mutex<()>>,
+    pub pending_sample: Arc<Mutex<Option<PendingSampleRequest>>>,
+    pub power_assertion: Arc<Mutex<Option<PowerAssertion>>>,
+    pub busy_reason: Arc<Mutex<Option<String>>>,
+    pub notify_pair: Arc<(Mutex<bool>, Condvar)>,
+    pub event_sink: SchedulerEventSink,
+}
+
+impl Scheduler {
+    pub fn new(db: Database) -> Self {
+        let saved_parallel = db
+            .get_setting("parallel_encode_jobs")
+            .ok()
+            .flatten()
+            .and_then(|s: String| s.trim().parse::<usize>().ok())
+            .unwrap_or(1)
+            .clamp(MIN_PARALLEL_ENCODE_JOBS, MAX_PARALLEL_ENCODE_JOBS);
+        let previews = PreviewManager::new(&db.app_data_dir);
+        let s = Self {
+            db,
+            previews,
+            tool_status: Arc::new(Mutex::new(ToolStatus {
+                discovered: false,
+                capabilities: None,
+                error: None,
+                repair_hint: None,
+            })),
+            active_progress: Arc::new(Mutex::new(None)),
+            active_progresses: Arc::new(Mutex::new(HashMap::new())),
+            active_speed_history: Arc::new(Mutex::new(Vec::new())),
+            active_cancel_flag: Arc::new(Mutex::new(None)),
+            active_cancel_flags: Arc::new(Mutex::new(HashMap::new())),
+            active_suspend_flags: Arc::new(Mutex::new(HashMap::new())),
+            active_encode_pid: Arc::new(Mutex::new(None)),
+            active_encode_pids: Arc::new(Mutex::new(HashMap::new())),
+            in_flight_jobs: Arc::new(Mutex::new(HashSet::new())),
+            in_flight_dests: Arc::new(Mutex::new(HashSet::new())),
+            in_flight_queues: Arc::new(Mutex::new(HashMap::new())),
+            active_workers: Arc::new(AtomicUsize::new(0)),
+            parallel_encode_limit: Arc::new(AtomicUsize::new(saved_parallel)),
+            blocked_volumes: Arc::new(Mutex::new(HashMap::new())),
+            cleanup_lock: Arc::new(Mutex::new(())),
+            pending_sample: Arc::new(Mutex::new(None)),
+            power_assertion: Arc::new(Mutex::new(None)),
+            busy_reason: Arc::new(Mutex::new(None)),
+            notify_pair: Arc::new((Mutex::new(false), Condvar::new())),
+            event_sink: Arc::new(Mutex::new(None)),
+        };
+        s.refresh_tools(false);
+        let _ = s.reconcile_on_launch();
+        s
+    }
+
+    pub fn get_parallel_encode_limit(&self) -> usize {
+        self.parallel_encode_limit
+            .load(Ordering::Acquire)
+            .clamp(MIN_PARALLEL_ENCODE_JOBS, MAX_PARALLEL_ENCODE_JOBS)
+    }
+
+    pub fn set_parallel_encode_limit(&self, limit: usize) -> Result<usize, String> {
+        let clamped = limit.clamp(MIN_PARALLEL_ENCODE_JOBS, MAX_PARALLEL_ENCODE_JOBS);
+        self.db
+            .set_setting("parallel_encode_jobs", &clamped.to_string())?;
+        self.parallel_encode_limit.store(clamped, Ordering::Release);
+        self.wake_scheduler();
+        self.emit_snapshot_changed();
+        Ok(clamped)
+    }
+
+    pub fn get_queue_recovery_settings(&self) -> (bool, bool) {
+        let auto_retry = self
+            .db
+            .get_setting::<bool>("auto_retry_interrupted_jobs")
+            .ok()
+            .flatten()
+            .unwrap_or(false);
+        let auto_resume = self
+            .db
+            .get_setting::<bool>("auto_resume_queue_on_launch")
+            .ok()
+            .flatten()
+            .unwrap_or(false);
+        (auto_retry, auto_resume)
+    }
+
+    pub fn set_queue_recovery_settings(
+        &self,
+        auto_retry_interrupted: bool,
+        auto_resume_queue: bool,
+    ) -> Result<(bool, bool), String> {
+        self.db
+            .set_setting("auto_retry_interrupted_jobs", &auto_retry_interrupted)?;
+        self.db
+            .set_setting("auto_resume_queue_on_launch", &auto_resume_queue)?;
+        self.emit_snapshot_changed();
+        Ok((auto_retry_interrupted, auto_resume_queue))
+    }
+
+    pub fn has_active_encode(&self) -> bool {
+        if self.active_workers.load(Ordering::Acquire) > 0 {
+            return true;
+        }
+        let multi = self
+            .active_cancel_flags
+            .lock()
+            .map(|g| !g.is_empty())
+            .unwrap_or(false);
+        let legacy = self
+            .active_cancel_flag
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false);
+        multi || legacy
+    }
+
+    pub fn cancel_active_job(&self, job_id: Option<&str>) {
+        if let Ok(flags) = self.active_cancel_flags.lock() {
+            match job_id {
+                Some(id) => {
+                    if let Some(flag) = flags.get(id) {
+                        flag.store(true, Ordering::Relaxed);
+                    }
+                }
+                None => {
+                    for flag in flags.values() {
+                        flag.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+        if let Ok(cf) = self.active_cancel_flag.lock() {
+            if let Some((active_id, flag)) = cf.as_ref() {
+                if job_id.map(|id| id == active_id).unwrap_or(true) {
+                    flag.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+        if let Ok(sflags) = self.active_suspend_flags.lock() {
+            match job_id {
+                Some(id) => {
+                    if let Some(flag) = sflags.get(id) {
+                        flag.store(false, Ordering::Relaxed);
+                    }
+                }
+                None => {
+                    for flag in sflags.values() {
+                        flag.store(false, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn suspend_active_job(&self, job_id: &str) -> bool {
+        let changed = self
+            .active_suspend_flags
+            .lock()
+            .ok()
+            .and_then(|flags| flags.get(job_id).cloned())
+            .map(|flag| {
+                flag.store(true, Ordering::Relaxed);
+                true
+            })
+            .unwrap_or(false);
+        if changed {
+            self.emit_snapshot_changed();
+        }
+        changed
+    }
+
+    pub fn resume_active_job(&self, job_id: &str) -> bool {
+        let changed = self
+            .active_suspend_flags
+            .lock()
+            .ok()
+            .and_then(|flags| flags.get(job_id).cloned())
+            .map(|flag| {
+                flag.store(false, Ordering::Relaxed);
+                true
+            })
+            .unwrap_or(false);
+        if changed {
+            self.emit_snapshot_changed();
+        }
+        changed
+    }
+
+    pub fn suspended_job_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .active_suspend_flags
+            .lock()
+            .ok()
+            .map(|flags| {
+                flags
+                    .iter()
+                    .filter(|(_, flag)| flag.load(Ordering::Relaxed))
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        ids.sort();
+        ids
+    }
+
+    pub fn suspended_job_count(&self) -> usize {
+        self.active_suspend_flags
+            .lock()
+            .ok()
+            .map(|flags| flags.values().filter(|f| f.load(Ordering::Relaxed)).count())
+            .unwrap_or(0)
+    }
+
+    pub fn apply_priority_for_queue(&self, queue_id: &str, priority: ProcessPriority) {
+        if let Ok(pids) = self.active_encode_pids.lock() {
+            for (qid, pid) in pids.values() {
+                if qid == queue_id {
+                    let _ = crate::platform::apply_process_group_priority(*pid, priority);
+                }
+            }
+        }
+        if let Ok(guard) = self.active_encode_pid.lock() {
+            if let Some((ref active_qid, pid)) = *guard {
+                if active_qid == queue_id {
+                    let _ = crate::platform::apply_process_group_priority(pid, priority);
+                }
+            }
+        }
+    }
+
+
+    pub fn set_event_sink<F>(&self, f: F)
+    where
+        F: Fn(&str, serde_json::Value) + Send + Sync + 'static,
+    {
+        if let Ok(mut sink) = self.event_sink.lock() {
+            *sink = Some(Box::new(f));
+        }
+    }
+
+    pub fn emit_event(&self, name: &str, payload: serde_json::Value) {
+        if let Ok(sink) = self.event_sink.lock() {
+            if let Some(ref f) = *sink {
+                f(name, payload);
+            }
+        }
+    }
+
+    pub fn wake_scheduler(&self) {
+        let (lock, cv) = &*self.notify_pair;
+        if let Ok(mut g) = lock.lock() {
+            *g = true;
+            cv.notify_all();
+        }
+    }
+
+    pub fn refresh_tools(&self, force: bool) -> ToolStatus {
+        let configured_dir: Option<String> = self.db.get_setting("tools_dir").ok().flatten();
+        let explicit_ff: Option<String> = self.db.get_setting("ffmpeg_path").ok().flatten();
+        let explicit_fp: Option<String> = self.db.get_setting("ffprobe_path").ok().flatten();
+        let status = discover_and_probe(
+            &self.db,
+            configured_dir.as_deref(),
+            explicit_ff.as_deref(),
+            explicit_fp.as_deref(),
+            force,
+        );
+        if let Ok(mut ts) = self.tool_status.lock() {
+            *ts = status.clone();
+        }
+        status
+    }
+
+    /// Returns cached tool capabilities if their binary paths still exist on disk,
+    /// otherwise re-probes tool locations (self-healing after in-place app/Homebrew updates).
+    pub fn ensure_valid_tool_capabilities(&self) -> Option<ToolCapabilities> {
+        let cached = self
+            .tool_status
+            .lock()
+            .ok()
+            .and_then(|t| t.capabilities.clone());
+        if let Some(ref caps) = cached {
+            let ff = Path::new(&caps.ffmpeg_path);
+            let fp = Path::new(&caps.ffprobe_path);
+            let ff_ok = !ff.is_absolute() || ff.is_file();
+            let fp_ok = !fp.is_absolute() || fp.is_file();
+            if ff_ok && fp_ok {
+                return cached;
+            }
+        }
+        self.refresh_tools(true).capabilities
+    }
+
+    pub fn reconcile_on_launch(&self) -> Result<(), String> {
+        // 1. Reconcile pending publish intents
+        for intent in self.db.list_pending_publish_intents()? {
+            let final_p = Path::new(&intent.final_path);
+            let staged_p = Path::new(&intent.staged_path);
+            let mut handled = false;
+
+            if final_p.exists() {
+                if let Ok(fp) = capture_file_identity(final_p) {
+                    if fp.file_id == intent.staged_file_id && fp.size_bytes == intent.staged_size {
+                        let _ = self.db.update_publish_intent_state(
+                            &intent.intent_id,
+                            "published",
+                            None,
+                        );
+                        if let Ok(Some(mut job)) = self.db.get_job(&intent.job_id) {
+                            job.status = JobStatus::Completed;
+                            job.output_bytes = Some(intent.staged_size);
+                            job.output_fingerprint = Some(fp);
+                            job.status_reason = Some("Recovered completed publication".to_string());
+                            job.completed_at = Some(Utc::now().timestamp());
+                            job.updated_at = Utc::now().timestamp();
+                            let _ = self.db.upsert_job(&job);
+                        }
+                        handled = true;
+                    }
+                }
+            }
+
+            if !handled && staged_p.exists() {
+                if let Ok(fp) = capture_file_identity(staged_p) {
+                    if fp.file_id == intent.staged_file_id && fp.size_bytes == intent.staged_size {
+                        if intent.state == "awaiting_confirmation" {
+                            if let Ok(Some(mut job)) = self.db.get_job(&intent.job_id) {
+                                job.status = JobStatus::NeedsAttention;
+                                job.output_bytes = Some(intent.staged_size);
+                                job.error_stage = Some("confirm_replace".to_string());
+                                job.error_message = Some(
+                                    "Encoded & verified before restart. Compare and confirm how to finalize."
+                                        .to_string(),
+                                );
+                                job.updated_at = Utc::now().timestamp();
+                                let _ = self.db.upsert_job(&job);
+                            }
+                            continue;
+                        }
+                        match publish_staged_file(staged_p, final_p, true) {
+                            PublishOutcome::Published => {
+                                let _ = self.db.update_publish_intent_state(
+                                    &intent.intent_id,
+                                    "published",
+                                    None,
+                                );
+                                if let Ok(Some(mut job)) = self.db.get_job(&intent.job_id) {
+                                    job.status = JobStatus::Completed;
+                                    job.output_bytes = Some(intent.staged_size);
+                                    job.output_fingerprint =
+                                        capture_file_identity_with_blake3(final_p).ok();
+                                    job.completed_at = Some(Utc::now().timestamp());
+                                    job.updated_at = Utc::now().timestamp();
+                                    let _ = self.db.upsert_job(&job);
+                                }
+                            }
+                            PublishOutcome::DestinationExists | PublishOutcome::Error(_) => {
+                                let _ = self.db.update_publish_intent_state(
+                                    &intent.intent_id,
+                                    "needs_attention",
+                                    None,
+                                );
+                                if let Ok(Some(mut job)) = self.db.get_job(&intent.job_id) {
+                                    job.status = JobStatus::NeedsAttention;
+                                    job.error_stage = Some("publishing".to_string());
+                                    job.error_message = Some(
+                                        "Recovered interrupted publication; destination conflict or volume guarantee uncertain."
+                                            .to_string(),
+                                    );
+                                    job.updated_at = Utc::now().timestamp();
+                                    let _ = self.db.upsert_job(&job);
+                                }
+                            }
+                        }
+                        handled = true;
+                    }
+                }
+            }
+
+            if !handled {
+                let _ = self
+                    .db
+                    .update_publish_intent_state(&intent.intent_id, "uncertain", None);
+                if let Ok(Some(mut job)) = self.db.get_job(&intent.job_id) {
+                    job.status = JobStatus::NeedsAttention;
+                    job.error_stage = Some("publishing".to_string());
+                    job.error_message = Some(
+                        "Uncertain publication state across restart; staged output missing."
+                            .to_string(),
+                    );
+                    job.updated_at = Utc::now().timestamp();
+                    let _ = self.db.upsert_job(&job);
+                }
+            }
+        }
+
+        // 2. Reconcile stale active attempts & remove ONLY tracked orphaned staging files
+        for (attempt_id, job_id, staging_dir, partial_path) in self.db.list_stale_attempts()? {
+            let _ = self
+                .db
+                .record_attempt_finish(&attempt_id, None, "interrupted");
+            let p = Path::new(&partial_path);
+            if p.is_file() && partial_path.contains(".ffq-staging") {
+                let _ = std::fs::remove_file(p);
+            }
+            let sd = Path::new(&staging_dir);
+            // Non-recursive remove_dir only deletes the staging folder when empty,
+            // preserving any unexpected user files inside it for inspection.
+            if sd.is_dir() && staging_dir.contains(".ffq-staging") {
+                let _ = std::fs::remove_dir(sd);
+            }
+            if let Ok(Some(mut job)) = self.db.get_job(&job_id) {
+                if matches!(
+                    job.status,
+                    JobStatus::Probing | JobStatus::Encoding | JobStatus::Verifying
+                ) {
+                    job.status = JobStatus::Interrupted;
+                    job.status_reason = Some("Interrupted by previous exit".to_string());
+                    job.updated_at = Utc::now().timestamp();
+                    let _ = self.db.upsert_job(&job);
+                }
+            }
+        }
+
+        // 3. Reconcile any leftover jobs in active states without stale attempt rows
+        //    and migrate legacy "Canceled (Not selected)" rows back to clean Listed items.
+        let (auto_retry_interrupted, auto_resume_queue) = self.get_queue_recovery_settings();
+        let mut auto_retried_queues: HashSet<String> = HashSet::new();
+
+        for mut job in self
+            .db
+            .list_jobs_for_launch_reconcile(auto_retry_interrupted)?
+        {
+            if matches!(
+                job.status,
+                JobStatus::Probing
+                    | JobStatus::Encoding
+                    | JobStatus::Verifying
+                    | JobStatus::Publishing
+            ) {
+                job.status = JobStatus::Interrupted;
+                job.status_reason = Some("Interrupted by previous exit".to_string());
+                job.updated_at = Utc::now().timestamp();
+                let _ = self.db.upsert_job(&job);
+            } else if job.status == JobStatus::Canceled
+                && job.status_reason.as_deref() == Some("Not selected")
+            {
+                job.status = JobStatus::Listed;
+                job.status_reason = None;
+                job.updated_at = Utc::now().timestamp();
+                let _ = self.db.upsert_job(&job);
+            }
+
+            if auto_retry_interrupted
+                && job.status == JobStatus::Interrupted
+                && Path::new(&job.source_path).is_file()
+            {
+                let is_plan_ready = job.plan.as_ref().map(|p| p.is_ready).unwrap_or(false);
+                if is_plan_ready {
+                    job.status = JobStatus::Ready;
+                    job.status_reason = Some("Auto-queued after previous interruption".to_string());
+                    job.error_stage = None;
+                    job.error_message = None;
+                    job.diagnostics = None;
+                    job.staged_path = None;
+                    job.staged_bytes = None;
+                    job.current_attempt_id = None;
+                    job.full_decode_verified = false;
+                    job.updated_at = Utc::now().timestamp();
+                    if self.db.upsert_job(&job).is_ok() {
+                        auto_retried_queues.insert(job.queue_id.clone());
+                    }
+                }
+            }
+        }
+
+        // 4. Pause previously running or queued tabs on launch unless auto-resume is enabled
+        let mut resumed_any_queue = false;
+        for mut q in self.db.list_queues()? {
+            if q.tab_type != TabType::Encode {
+                continue;
+            }
+            let (has_waiting_ready, has_unconsented_waiting) = self
+                .db
+                .queue_launch_readiness_flags(&q.id)
+                .unwrap_or((false, false));
+            let was_interrupted_retried = auto_retried_queues.contains(&q.id);
+            let has_unconsented_trash =
+                q.cleanup_policy == CleanupPolicy::TrashAfterEachFile && has_unconsented_waiting;
+
+            if q.is_running || has_waiting_ready || was_interrupted_retried {
+                if auto_resume_queue
+                    && (q.is_running || !q.is_paused || was_interrupted_retried)
+                    && has_waiting_ready
+                    && !has_unconsented_trash
+                {
+                    q.is_running = true;
+                    q.is_paused = false;
+                    q.pause_after_current = false;
+                    q.waiting_reason = None;
+                    resumed_any_queue = true;
+                } else {
+                    q.is_running = false;
+                    q.is_paused = true;
+                    q.pause_after_current = false;
+                    q.waiting_reason = Some(if has_unconsented_trash && auto_resume_queue {
+                        "Paused after app restart — cleanup consent required to resume".to_string()
+                    } else {
+                        "Paused after app restart — click Resume Queue to continue".to_string()
+                    });
+                }
+                let _ = self.db.upsert_queue(&q);
+            }
+        }
+        if resumed_any_queue {
+            self.wake_scheduler();
+        }
+
+        // 5. Reconcile cleanup intents & organizer operations
+        reconcile_cleanup_intents_on_launch(&self.db)?;
+        crate::organize::reconcile_organizer_on_launch(&self.db)?;
+        Ok(())
+    }
+
+}

@@ -1,0 +1,853 @@
+use super::enqueue::{
+    keep_pending_variants_for_comparison, repair_aliased_template_destinations,
+    validate_preflight_before_run,
+};
+use super::{
+    apply_config_and_recipe_to_job, apply_queue_config_to_job, clear_stale_job_attempt_state,
+    ffprobe_from_scheduler, PendingJobPatch, StartQueueResponse,
+};
+use crate::cleanup::record_batch_cleanup_consent;
+use crate::db::Database;
+use crate::models::*;
+use crate::planner::{
+    build_track_plan, derive_destination_root_from_job, probe_file,
+    resolve_destination_path_with_config,
+};
+use crate::platform::{capture_file_identity, disk_space_for_path};
+use crate::scheduler::Scheduler;
+use chrono::Utc;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+pub fn start_queue_in_scheduler(
+    sched: &Scheduler,
+    queue_id: &str,
+    consent_confirmed: Option<bool>,
+    selected_job_ids: Option<Vec<String>>,
+) -> Result<StartQueueResponse, String> {
+    let _guard = sched.cleanup_lock.lock();
+    let mut q = sched
+        .db
+        .get_queue(queue_id)?
+        .ok_or_else(|| "Queue not found".to_string())?;
+    let mut jobs = sched.db.list_jobs_for_queue(queue_id)?;
+
+    let ffprobe_opt = ffprobe_from_scheduler(sched);
+    let mut reserved = sched.db.list_all_destination_paths()?;
+    if let Some(sel_ids) = selected_job_ids {
+        let sel_set: HashSet<String> = sel_ids.into_iter().collect();
+        let mut changed = false;
+        let mut next_pos = sched.db.next_job_position(queue_id)?;
+        for j in &mut jobs {
+            if sel_set.contains(&j.id)
+                && matches!(
+                    j.status,
+                    JobStatus::Listed
+                        | JobStatus::Canceled
+                        | JobStatus::Failed
+                        | JobStatus::Interrupted
+                )
+            {
+                let _ = apply_queue_config_to_job(
+                    &q,
+                    j,
+                    &mut reserved,
+                    ffprobe_opt.as_ref(),
+                    true,
+                    false,
+                );
+                if j.plan.as_ref().map(|p| p.is_ready).unwrap_or(false) {
+                    j.status = JobStatus::Ready;
+                    j.status_reason = None;
+                    j.error_stage = None;
+                    j.error_message = None;
+                    j.position = next_pos;
+                    next_pos += 1;
+                    j.updated_at = Utc::now().timestamp();
+                    sched.db.upsert_job(j)?;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            sched.emit_snapshot_changed();
+        }
+        let selected_ready: Vec<JobRecord> = jobs
+            .iter()
+            .filter(|j| {
+                sel_set.contains(&j.id) && matches!(j.status, JobStatus::Ready | JobStatus::Queued)
+            })
+            .cloned()
+            .collect();
+        if selected_ready.is_empty() {
+            return Err("No checked ready files selected to encode.".to_string());
+        }
+    }
+
+    if repair_aliased_template_destinations(&sched.db, &q, &mut jobs)? {
+        sched.emit_snapshot_changed();
+    }
+
+    let variant_changes = keep_pending_variants_for_comparison(&q, &mut jobs, &mut reserved);
+    for job in jobs.iter().filter(|job| variant_changes.contains(&job.id)) {
+        sched.db.upsert_job(job)?;
+    }
+
+    let ready_jobs: Vec<JobRecord> = jobs
+        .iter()
+        .filter(|j| matches!(j.status, JobStatus::Ready | JobStatus::Queued))
+        .cloned()
+        .collect();
+    let ready_refs: Vec<&JobRecord> = ready_jobs.iter().collect();
+    validate_preflight_before_run(&q, &ready_refs)?;
+
+    if q.cleanup_policy == CleanupPolicy::TrashAfterEachFile && !ready_jobs.is_empty() {
+        let unconsented: Vec<JobRecord> = ready_jobs
+            .iter()
+            .filter(|j| j.consent_id.is_none())
+            .cloned()
+            .collect();
+        if !unconsented.is_empty() && consent_confirmed != Some(true) {
+            let total_bytes = unconsented.iter().map(|j| j.input_bytes).sum();
+            return Ok(StartQueueResponse {
+                started: false,
+                requires_cleanup_consent: true,
+                consent_batch_id: Some(Uuid::new_v4().to_string()),
+                consent_jobs: unconsented,
+                consent_total_bytes: total_bytes,
+                destination_root: q.destination_root.clone(),
+            });
+        }
+        if !unconsented.is_empty() && consent_confirmed == Some(true) {
+            let batch_id = Uuid::new_v4().to_string();
+            let ids: Vec<String> = unconsented.iter().map(|j| j.id.clone()).collect();
+            let _ = record_batch_cleanup_consent(&sched.db, queue_id, &batch_id, &ids)?;
+        }
+    }
+
+    q.is_running = true;
+    q.is_paused = false;
+    q.pause_after_current = false;
+    q.waiting_reason = None;
+    sched.db.upsert_queue(&q)?;
+    sched.wake_scheduler();
+    sched.emit_snapshot_changed();
+
+    Ok(StartQueueResponse {
+        started: true,
+        requires_cleanup_consent: false,
+        consent_batch_id: None,
+        consent_jobs: Vec::new(),
+        consent_total_bytes: 0,
+        destination_root: q.destination_root,
+    })
+}
+
+pub fn check_close_status_in_scheduler(sched: &Scheduler) -> Result<bool, String> {
+    let has_active = sched.has_active_encode();
+    let any_running = sched
+        .db
+        .list_queues()?
+        .iter()
+        .any(|q| q.is_running && !q.is_paused);
+    Ok(has_active || any_running)
+}
+
+pub fn suspended_job_count_in_scheduler(sched: &Scheduler) -> usize {
+    sched.suspended_job_count()
+}
+
+pub fn suspend_job_in_scheduler(sched: &Scheduler, job_id: &str) -> Result<bool, String> {
+    Ok(sched.suspend_active_job(job_id))
+}
+
+pub fn resume_job_in_scheduler(sched: &Scheduler, job_id: &str) -> Result<bool, String> {
+    Ok(sched.resume_active_job(job_id))
+}
+
+pub fn stop_all_queues_for_quit(sched: &Scheduler) -> Result<(), String> {
+    sched.cancel_active_job(None);
+    for mut q in sched.db.list_queues()? {
+        if q.is_running {
+            q.is_running = false;
+            q.is_paused = true;
+            q.waiting_reason = Some("Stopped on quit".to_string());
+            let _ = sched.db.upsert_queue(&q);
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    Ok(())
+}
+
+/// Stop a single job whether it is actively running or waiting in the queue.
+pub fn stop_job_in_scheduler(sched: &Scheduler, job_id: &str) -> Result<(), String> {
+    sched.cancel_active_job(Some(job_id));
+    if let Some(mut job) = sched.db.get_job(job_id)? {
+        if matches!(
+            job.status,
+            JobStatus::Queued | JobStatus::Ready | JobStatus::Probing
+        ) {
+            let prior_status = job.status;
+            job.status = JobStatus::Canceled;
+            job.status_reason = Some(match prior_status {
+                JobStatus::Probing => "Canceled by user while probing".to_string(),
+                _ => "Canceled by user while waiting in queue".to_string(),
+            });
+            job.error_message = None;
+            job.updated_at = Utc::now().timestamp();
+            sched.db.upsert_job(&job)?;
+            sched.emit_snapshot_changed();
+        }
+    }
+    Ok(())
+}
+
+/// Stop all active and waiting jobs in a queue and pause the queue so no further jobs start.
+pub fn stop_all_queue_jobs_in_scheduler(
+    sched: &Scheduler,
+    queue_id: &str,
+) -> Result<usize, String> {
+    if let Some(mut q) = sched.db.get_queue(queue_id)? {
+        q.is_paused = true;
+        q.is_running = false;
+        q.pause_after_current = false;
+        q.waiting_reason = Some("Stopped by you".to_string());
+        sched.db.upsert_queue(&q)?;
+    }
+
+    let now = Utc::now().timestamp();
+    let jobs = sched.db.list_jobs_for_queue(queue_id)?;
+    let mut stopped = 0usize;
+    for mut job in jobs {
+        match job.status {
+            JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing => {
+                sched.cancel_active_job(Some(&job.id));
+                stopped += 1;
+            }
+            JobStatus::Probing => {
+                sched.cancel_active_job(Some(&job.id));
+                job.status = JobStatus::Canceled;
+                job.status_reason = Some("Canceled by user while probing".to_string());
+                job.error_message = None;
+                job.updated_at = now;
+                sched.db.upsert_job(&job)?;
+                stopped += 1;
+            }
+            JobStatus::Queued | JobStatus::Ready => {
+                job.status = JobStatus::Canceled;
+                job.status_reason = Some("Canceled by user while waiting in queue".to_string());
+                job.error_message = None;
+                job.updated_at = now;
+                sched.db.upsert_job(&job)?;
+                stopped += 1;
+            }
+            _ => {}
+        }
+    }
+    sched.emit_snapshot_changed();
+    Ok(stopped)
+}
+
+pub fn resume_pending_probes_in_scheduler(sched: std::sync::Arc<Scheduler>, initial_delay_ms: u64) {
+    std::thread::spawn(move || {
+        if initial_delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(initial_delay_ms));
+        }
+        let Ok(mut all_jobs) = sched.db.list_all_jobs() else {
+            return;
+        };
+        let fp_opt = sched
+            .ensure_valid_tool_capabilities()
+            .map(|c| PathBuf::from(&c.ffprobe_path));
+        let Some(fp_bin) = fp_opt.filter(|p| p.is_file()) else {
+            return;
+        };
+        let now = Utc::now().timestamp();
+        let mut heal_batch = Vec::new();
+        let mut to_probe = Vec::new();
+        for job in &mut all_jobs {
+            if job.source_path.starts_with("mock://") {
+                continue;
+            }
+            if job.probe.is_none()
+                && job.status == JobStatus::NeedsAttention
+                && matches!(job.error_stage.as_deref(), Some("probe" | "preflight"))
+                && job
+                    .error_message
+                    .as_deref()
+                    .map(|m| {
+                        m.contains("Failed to run ffprobe") || m.contains("ffprobe not configured")
+                    })
+                    .unwrap_or(false)
+            {
+                job.status = JobStatus::Listed;
+                job.status_reason = Some("Computing media stats…".to_string());
+                job.error_stage = None;
+                job.error_message = None;
+                job.updated_at = now;
+                heal_batch.push(job.clone());
+            }
+            if job.probe.is_none()
+                && job.error_message.is_none()
+                && matches!(
+                    job.status,
+                    JobStatus::Listed | JobStatus::Ready | JobStatus::Queued | JobStatus::Probing
+                )
+            {
+                to_probe.push(job.clone());
+            }
+        }
+        if !heal_batch.is_empty() {
+            let _ = sched.db.upsert_jobs_batch(&heal_batch);
+        }
+        let any_updated = !to_probe.is_empty();
+        if !to_probe.is_empty() {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(2, 8)
+                .min(to_probe.len());
+            let idx = std::sync::atomic::AtomicUsize::new(0);
+            let finished = std::sync::Mutex::new(Vec::with_capacity(to_probe.len()));
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| loop {
+                        let i = idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= to_probe.len() {
+                            break;
+                        }
+                        let mut job = to_probe[i].clone();
+                        let src = PathBuf::from(&job.source_path);
+                        match probe_file(&fp_bin, &src) {
+                            Ok(pr) => {
+                                let pl =
+                                    build_track_plan(&src, &pr, &job.recipe, &job.compat_overrides);
+                                if !pl.is_ready {
+                                    job.status = JobStatus::NeedsAttention;
+                                    job.error_stage = Some("planning".to_string());
+                                    job.error_message =
+                                        pl.issues.first().map(|i| i.summary.clone());
+                                } else {
+                                    if !matches!(job.status, JobStatus::Queued | JobStatus::Ready) {
+                                        job.status = JobStatus::Listed;
+                                    }
+                                    job.error_stage = None;
+                                    job.error_message = None;
+                                }
+                                job.probe = Some(pr);
+                                job.plan = Some(pl);
+                                job.status_reason = None;
+                            }
+                            Err(err) => {
+                                job.status = JobStatus::NeedsAttention;
+                                job.status_reason = None;
+                                job.error_stage = Some("probe".to_string());
+                                job.error_message = Some(err);
+                            }
+                        }
+                        job.updated_at = Utc::now().timestamp();
+                        if let Ok(mut g) = finished.lock() {
+                            g.push(job);
+                        }
+                    });
+                }
+            });
+            if let Ok(updated_jobs) = finished.into_inner() {
+                if !updated_jobs.is_empty() {
+                    let _ = sched.db.upsert_jobs_batch(&updated_jobs);
+                }
+            }
+        }
+        if any_updated {
+            sched.emit_snapshot_changed();
+            sched.wake_scheduler();
+        }
+    });
+}
+
+/// Resumes all paused Encode queues that still have ready/interrupted jobs.
+pub fn start_all_ready_queues_in_scheduler(
+    sched: &Scheduler,
+    consent_confirmed: Option<bool>,
+) -> Result<StartQueueResponse, String> {
+    let _guard = sched.cleanup_lock.lock();
+    let queues = sched.db.list_queues()?;
+
+    for q in &queues {
+        if q.tab_type == TabType::Encode && q.is_paused {
+            for j in sched.db.list_jobs_for_queue(&q.id)? {
+                if j.status == JobStatus::Interrupted {
+                    let _ = sched.retry_job_with_fresh_preflight(&j.id);
+                }
+            }
+        }
+    }
+
+    let all_jobs = sched.db.list_all_jobs()?;
+    let mut candidate_queues: Vec<(QueueTab, Vec<JobRecord>)> = Vec::new();
+    for q in queues {
+        if q.tab_type != TabType::Encode {
+            continue;
+        }
+        let q_ready: Vec<JobRecord> = all_jobs
+            .iter()
+            .filter(|j| {
+                j.queue_id == q.id
+                    && matches!(j.status, JobStatus::Ready | JobStatus::Queued)
+                    && j.plan.as_ref().map(|p| p.is_ready).unwrap_or(false)
+            })
+            .cloned()
+            .collect();
+        if !q_ready.is_empty() {
+            candidate_queues.push((q, q_ready));
+        }
+    }
+
+    if candidate_queues.is_empty() {
+        return Err("No items waiting in the Encode Queue.".to_string());
+    }
+    let mut reserved: HashSet<String> = all_jobs
+        .iter()
+        .map(|job| job.destination_path.to_ascii_lowercase())
+        .collect();
+    for (q, q_ready) in &mut candidate_queues {
+        let _ = repair_aliased_template_destinations(&sched.db, q, q_ready)?;
+        let mut queue_jobs: Vec<JobRecord> = all_jobs
+            .iter()
+            .filter(|job| job.queue_id == q.id)
+            .cloned()
+            .collect();
+        for ready in q_ready.iter() {
+            if let Some(existing) = queue_jobs.iter_mut().find(|job| job.id == ready.id) {
+                *existing = ready.clone();
+            }
+        }
+        let variant_changes =
+            keep_pending_variants_for_comparison(q, &mut queue_jobs, &mut reserved);
+        for updated in queue_jobs
+            .into_iter()
+            .filter(|job| variant_changes.contains(&job.id))
+        {
+            sched.db.upsert_job(&updated)?;
+            if let Some(ready) = q_ready.iter_mut().find(|job| job.id == updated.id) {
+                *ready = updated;
+            }
+        }
+        let refs: Vec<&JobRecord> = q_ready.iter().collect();
+        validate_preflight_before_run(q, &refs)?;
+    }
+
+    let mut all_unconsented = Vec::new();
+    for (q, q_ready) in &candidate_queues {
+        if q.cleanup_policy == CleanupPolicy::TrashAfterEachFile {
+            for j in q_ready {
+                if j.consent_id.is_none() {
+                    all_unconsented.push(j.clone());
+                }
+            }
+        }
+    }
+    if !all_unconsented.is_empty() && consent_confirmed != Some(true) {
+        let total_bytes = all_unconsented.iter().map(|j| j.input_bytes).sum();
+        return Ok(StartQueueResponse {
+            started: false,
+            requires_cleanup_consent: true,
+            consent_batch_id: Some(Uuid::new_v4().to_string()),
+            consent_jobs: all_unconsented,
+            consent_total_bytes: total_bytes,
+            destination_root: candidate_queues
+                .first()
+                .and_then(|(q, _)| q.destination_root.clone()),
+        });
+    }
+
+    for (mut q, q_ready) in candidate_queues {
+        if q.cleanup_policy == CleanupPolicy::TrashAfterEachFile && consent_confirmed == Some(true)
+        {
+            let ids: Vec<String> = q_ready
+                .iter()
+                .filter(|j| j.consent_id.is_none())
+                .map(|j| j.id.clone())
+                .collect();
+            if !ids.is_empty() {
+                let batch_id = Uuid::new_v4().to_string();
+                let _ = record_batch_cleanup_consent(&sched.db, &q.id, &batch_id, &ids)?;
+            }
+        }
+        q.is_running = true;
+        q.is_paused = false;
+        q.pause_after_current = false;
+        q.waiting_reason = None;
+        sched.db.upsert_queue(&q)?;
+    }
+
+    sched.wake_scheduler();
+    sched.emit_snapshot_changed();
+    Ok(StartQueueResponse {
+        started: true,
+        requires_cleanup_consent: false,
+        consent_batch_id: None,
+        consent_jobs: Vec::new(),
+        consent_total_bytes: 0,
+        destination_root: None,
+    })
+}
+
+fn resume_queues_if_no_consent(sched: &Scheduler, touched_queues: &HashSet<String>) {
+    for qid in touched_queues {
+        if let Ok(Some(mut q)) = sched.db.get_queue(qid) {
+            let needs_consent = q.cleanup_policy == CleanupPolicy::TrashAfterEachFile
+                && sched
+                    .db
+                    .list_jobs_for_queue(qid)
+                    .map(|js| {
+                        js.iter().any(|j| {
+                            matches!(j.status, JobStatus::Ready | JobStatus::Queued)
+                                && j.consent_id.is_none()
+                        })
+                    })
+                    .unwrap_or(false);
+            if !needs_consent {
+                q.is_running = true;
+                q.is_paused = false;
+                q.pause_after_current = false;
+                q.waiting_reason = None;
+                let _ = sched.db.upsert_queue(&q);
+            }
+        }
+    }
+}
+
+/// Retries failed/canceled/interrupted/needs-attention jobs with fresh preflight checks.
+pub fn retry_jobs_in_scheduler(sched: &Scheduler, job_ids: &[String]) -> Result<usize, String> {
+    let _guard = sched.cleanup_lock.lock();
+    let mut count = 0usize;
+    let mut errors = Vec::new();
+    let mut touched_queues = HashSet::new();
+    for id in job_ids {
+        match sched.retry_job_with_fresh_preflight(id) {
+            Ok(job) => {
+                if job.status == JobStatus::Ready {
+                    touched_queues.insert(job.queue_id);
+                }
+                count += 1;
+            }
+            Err(e) => errors.push(e),
+        }
+    }
+    resume_queues_if_no_consent(sched, &touched_queues);
+    sched.wake_scheduler();
+    sched.emit_snapshot_changed();
+    if count == 0 && !errors.is_empty() {
+        return Err(errors.join("\n"));
+    }
+    Ok(count)
+}
+
+/// Retries failed/canceled/interrupted/needs-attention jobs with tolerant decoding enabled
+/// (omits `-xerror` and adds `-err_detect ignore_err -fflags +discardcorrupt+genpts`).
+pub fn retry_jobs_tolerant_in_scheduler(
+    sched: &Scheduler,
+    job_ids: &[String],
+) -> Result<usize, String> {
+    let _guard = sched.cleanup_lock.lock();
+    let mut count = 0usize;
+    let mut errors = Vec::new();
+    let mut touched_queues = HashSet::new();
+    let now = Utc::now().timestamp();
+    for id in job_ids {
+        let Some(mut job) = sched.db.get_job(id)? else {
+            errors.push("Job not found".to_string());
+            continue;
+        };
+        if !job.status.is_retryable() {
+            errors.push(
+                "Only failed, canceled, interrupted, or needs-attention jobs can be retried."
+                    .to_string(),
+            );
+            continue;
+        }
+        job.recipe.tolerant_decode = true;
+        job.recipe.is_custom = !job.recipe.matches_builtin_defaults();
+        job.updated_at = now;
+        sched.db.upsert_job(&job)?;
+        match sched.retry_job_with_fresh_preflight(id) {
+            Ok(mut retried) => {
+                if retried.status == JobStatus::Ready {
+                    retried.status_reason = Some("Retrying with tolerant decode".to_string());
+                    retried.updated_at = Utc::now().timestamp();
+                    let _ = sched.db.upsert_job(&retried);
+                    touched_queues.insert(retried.queue_id);
+                }
+                count += 1;
+            }
+            Err(e) => errors.push(e),
+        }
+    }
+    resume_queues_if_no_consent(sched, &touched_queues);
+    sched.wake_scheduler();
+    sched.emit_snapshot_changed();
+    if count == 0 && !errors.is_empty() {
+        return Err(errors.join("\n"));
+    }
+    Ok(count)
+}
+
+fn resolve_saved_preset_recipe(
+    db: &Database,
+    preset_id: &str,
+    preset_kind: Option<&str>,
+) -> Result<(String, EncodeRecipe), String> {
+    let want_preset = matches!(preset_kind, None | Some("preset"));
+    let want_profile = matches!(preset_kind, None | Some("profile"));
+
+    if want_preset {
+        if let Some(p) = db
+            .list_named_presets()?
+            .into_iter()
+            .find(|p| p.id == preset_id)
+        {
+            let mut r = p.recipe;
+            r.preset_name = Some(p.name.clone());
+            r.is_custom = !r.matches_builtin_defaults();
+            return Ok((p.name, r));
+        }
+    }
+
+    if want_profile {
+        if let Some(prof) = db.list_profiles()?.into_iter().find(|p| p.id == preset_id) {
+            let mut r = prof.recipe;
+            r.preset_name = Some(prof.name.clone());
+            r.is_custom = !r.matches_builtin_defaults();
+            return Ok((prof.name, r));
+        }
+    }
+
+    Err("Saved preset was not found.".to_string())
+}
+
+/// Retries a job (including larger completed/below-savings or active jobs) using a saved
+/// `NamedPreset` or workflow `Profile`. If the job is currently active (`Encoding`, etc.), stops the
+/// active attempt cleanly and queues a fresh job row with the chosen preset so there is no worker race.
+pub fn retry_job_with_preset_in_scheduler(
+    sched: &Scheduler,
+    job_id: &str,
+    preset_id: &str,
+    preset_kind: Option<&str>,
+) -> Result<JobRecord, String> {
+    let _guard = sched.cleanup_lock.lock();
+    let job = sched
+        .db
+        .get_job(job_id)?
+        .ok_or_else(|| "Job not found".to_string())?;
+    let q = sched
+        .db
+        .get_queue(&job.queue_id)?
+        .ok_or_else(|| "Queue not found".to_string())?;
+    let (preset_name, preset_recipe) =
+        resolve_saved_preset_recipe(&sched.db, preset_id, preset_kind)?;
+
+    if job.cleanup_outcome == CleanupOutcome::Trashed
+        || (job.status == JobStatus::Completed
+            && job.output_mode == OutputMode::ReplaceOriginal
+            && job.destination_path == job.source_path)
+    {
+        return Err(
+            "Original source was already replaced/trashed; cannot retry with another preset."
+                .to_string(),
+        );
+    }
+
+    let src_path = Path::new(&job.source_path);
+    if !src_path.is_file() {
+        return Err(format!(
+            "Source file is missing ({}); cannot retry with another preset.",
+            job.source_path
+        ));
+    }
+
+    let is_active = matches!(
+        job.status,
+        JobStatus::Probing | JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing
+    );
+
+    let ffprobe_opt = ffprobe_from_scheduler(sched);
+    let mut reserved = sched.db.list_all_destination_paths()?;
+    let now = Utc::now().timestamp();
+
+    if is_active {
+        sched.cancel_active_job(Some(&job.id));
+    }
+
+    // Always keep the existing job row and any old encoded output on disk intact,
+    // and insert a fresh job directly underneath at `job.position + 1`.
+    let mut updated = job.clone();
+    clear_stale_job_attempt_state(&mut updated, true);
+    updated.id = Uuid::new_v4().to_string();
+    updated.status = JobStatus::Listed;
+    updated.created_at = now;
+    updated.updated_at = now;
+    updated.completed_at = None;
+    let normalized_position = sched
+        .db
+        .normalize_and_shift_positions_after_job(&job.queue_id, &job.id)?;
+    updated.position = normalized_position + 1;
+
+    apply_config_and_recipe_to_job(
+        &q,
+        &preset_recipe,
+        &mut updated,
+        &mut reserved,
+        ffprobe_opt.as_ref(),
+        true,
+        true,
+    )?;
+    if let Ok(fp) = capture_file_identity(src_path) {
+        updated.source_fingerprint = Some(fp);
+    }
+    if updated.status == JobStatus::Ready {
+        updated.status_reason = Some(format!("Retrying with preset \"{preset_name}\""));
+    }
+
+    sched.db.upsert_job(&updated)?;
+
+    // Keep multiple variants for the same source in comparison mode so retrying with
+    // a preset in ReplaceOriginal mode cannot overwrite the source before siblings finish.
+    let mut queue_jobs = sched.db.list_jobs_for_queue(&job.queue_id)?;
+    let variant_changes = keep_pending_variants_for_comparison(&q, &mut queue_jobs, &mut reserved);
+    for changed_job in queue_jobs {
+        if !variant_changes.contains(&changed_job.id) {
+            continue;
+        }
+        if changed_job.id == updated.id {
+            updated = changed_job.clone();
+        }
+        sched.db.upsert_job(&changed_job)?;
+    }
+
+    if updated.status == JobStatus::Ready {
+        let mut touched = HashSet::new();
+        touched.insert(updated.queue_id.clone());
+        resume_queues_if_no_consent(sched, &touched);
+    }
+    sched.wake_scheduler();
+    sched.emit_snapshot_changed();
+    Ok(updated)
+}
+
+/// Updates a single pending or needs-attention job's recipe, overrides, or destination path.
+pub fn update_pending_job_in_scheduler(
+    sched: &Scheduler,
+    job_id: &str,
+    patch: PendingJobPatch,
+) -> Result<JobRecord, String> {
+    let mut job = sched
+        .db
+        .get_job(job_id)?
+        .ok_or_else(|| "Job not found".to_string())?;
+    if !job.status.is_pending_editable() {
+        return Err("Only pending or needs-attention jobs can be modified.".to_string());
+    }
+
+    if let Some(mut r) = patch.recipe {
+        if r.family == PresetFamily::Archive {
+            let (min_crf, max_crf) = r.codec.crf_range();
+            r.crf = r.crf.clamp(min_crf, max_crf);
+        }
+        if patch.destination_path.is_none() && r != job.recipe {
+            let mut reserved: HashSet<String> = sched
+                .db
+                .list_all_jobs()?
+                .into_iter()
+                .filter(|j| j.id != job.id)
+                .map(|j| j.destination_path.to_ascii_lowercase())
+                .collect();
+            let q_opt = sched.db.get_queue(&job.queue_id)?;
+            let out_cfg = q_opt
+                .as_ref()
+                .map(|q| q.output_config.clone())
+                .unwrap_or_default();
+            let q_root = q_opt
+                .and_then(|q| q.destination_root)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    derive_destination_root_from_job(
+                        Path::new(&job.destination_path),
+                        Path::new(&job.source_rel_path),
+                    )
+                });
+            let new_dest = resolve_destination_path_with_config(
+                Path::new(&job.source_path),
+                Path::new(&job.source_rel_path),
+                &q_root,
+                &r,
+                &out_cfg,
+                &mut reserved,
+            )?;
+            job.destination_path = new_dest.to_string_lossy().to_string();
+        }
+        job.recipe = r;
+        job.consent_id = None;
+    }
+    if let Some(ov) = patch.compat_overrides {
+        job.compat_overrides = ov;
+    }
+    if let Some(dp) = patch.destination_path {
+        let p = PathBuf::from(&dp);
+        if p == Path::new(&job.source_path) && job.output_mode != OutputMode::ReplaceOriginal {
+            return Err("Destination cannot be the same as source file unless Replace Original mode is enabled.".to_string());
+        }
+        job.destination_path = dp;
+    }
+
+    if let Some(parent) = Path::new(&job.destination_path).parent() {
+        if let Ok(vs) = disk_space_for_path(parent) {
+            job.dest_volume_id = Some(vs.volume_id);
+        }
+    }
+
+    if let Some(fp_bin) = ffprobe_from_scheduler(sched) {
+        match probe_file(&fp_bin, Path::new(&job.source_path)) {
+            Ok(probe) => {
+                let plan = build_track_plan(
+                    Path::new(&job.source_path),
+                    &probe,
+                    &job.recipe,
+                    &job.compat_overrides,
+                );
+                let was_listed = job.status == JobStatus::Listed
+                    || (job.status == JobStatus::NeedsAttention
+                        && matches!(
+                            job.error_stage.as_deref(),
+                            Some("probe" | "planning" | "preflight") | None
+                        ));
+                job.status = if plan.is_ready {
+                    if was_listed {
+                        JobStatus::Listed
+                    } else {
+                        JobStatus::Ready
+                    }
+                } else {
+                    JobStatus::NeedsAttention
+                };
+                job.error_stage = None;
+                job.error_message = plan.issues.first().map(|i| i.summary.clone());
+                job.probe = Some(probe);
+                job.plan = Some(plan);
+            }
+            Err(e) => {
+                job.status = JobStatus::NeedsAttention;
+                job.error_stage = Some("preflight".to_string());
+                job.error_message = Some(e);
+            }
+        }
+    }
+
+    sched.previews.mark_sample_stale_if_matching(&job.id);
+    job.updated_at = Utc::now().timestamp();
+    sched.db.upsert_job(&job)?;
+    sched.emit_snapshot_changed();
+    Ok(job)
+}
+
