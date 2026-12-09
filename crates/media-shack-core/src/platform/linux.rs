@@ -1,6 +1,7 @@
 use crate::models::{DestinationCapabilities, ProcessPriority, SourceFingerprint};
 use crate::platform::common::{
-    compute_full_blake3, compute_head_tail_hash, verify_no_symlink_ancestors_impl,
+    compute_full_blake3, compute_head_tail_hash, is_cargo_test_executable,
+    verify_no_symlink_ancestors_impl,
 };
 use crate::platform::{PublishOutcome, VolumeStats};
 use std::ffi::CString;
@@ -170,18 +171,7 @@ pub fn spawn_supervised_ffmpeg(
 
     let mut exe = std::env::current_exe().map_err(|e| format!("current_exe error: {e}"))?;
     let mut use_supervisor = true;
-    let exe_name = exe.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let parent_name = exe
-        .parent()
-        .and_then(|p| p.file_name())
-        .and_then(|n| n.to_str());
-    let is_cargo_test_bin = parent_name == Some("deps")
-        || (parent_name == Some("out") && exe.to_string_lossy().contains("/target/"))
-        || (exe.to_string_lossy().contains("/target/")
-            && !matches!(
-                exe_name,
-                "media-shack" | "media-shack-gpui" | "video-recover"
-            ));
+    let is_cargo_test_bin = is_cargo_test_executable(&exe);
     if is_cargo_test_bin {
         if let Some(candidate) = exe
             .ancestors()

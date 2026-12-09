@@ -4,6 +4,66 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// Returns whether `exe` looks like a Cargo test executable.
+///
+/// Cargo places normal test executables under `deps`, but test executables
+/// built by package build scripts can be placed under `build/.../out`. The
+/// latter path must be recognized by its Cargo directory shape rather than a
+/// literal `/target/` substring because `CARGO_TARGET_DIR` is user-configurable.
+pub fn is_cargo_test_executable(exe: &Path) -> bool {
+    let exe_name = exe.file_name().and_then(|name| name.to_str()).unwrap_or("");
+    let parent_name = exe
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str());
+    let under_cargo_build_output = cargo_build_output_dir(exe);
+
+    parent_name == Some("deps")
+        || under_cargo_build_output
+        || (exe.to_string_lossy().contains("/target/")
+            && !matches!(
+                exe_name,
+                "media-shack" | "media-shack-gpui" | "video-recover"
+            ))
+}
+
+fn cargo_build_output_dir(exe: &Path) -> bool {
+    let Some(out_dir) = exe
+        .parent()
+        .filter(|path| path.file_name().is_some_and(|name| name == "out"))
+    else {
+        return false;
+    };
+    let Some(package_or_hash_dir) = out_dir.parent() else {
+        return false;
+    };
+
+    // Cargo commonly uses `build/<package>-<hash>/out`, while some test
+    // harnesses are emitted under `build/<package>/<hash>/out`.
+    let flat_layout = package_or_hash_dir
+        .parent()
+        .is_some_and(|path| path.file_name().is_some_and(|name| name == "build"))
+        && package_or_hash_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.rsplit_once('-'))
+            .is_some_and(|(_, hash)| is_cargo_fingerprint(hash));
+    let nested_layout = package_or_hash_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(is_cargo_fingerprint)
+        && package_or_hash_dir
+            .parent()
+            .and_then(Path::parent)
+            .is_some_and(|path| path.file_name().is_some_and(|name| name == "build"));
+
+    flat_layout || nested_layout
+}
+
+fn is_cargo_fingerprint(value: &str) -> bool {
+    value.len() == 16 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileStatIdentity {
     pub volume_id: String,
@@ -445,6 +505,38 @@ pub fn capture_file_identity_impl(path: &Path) -> Result<SourceFingerprint, Stri
         sampled_blake3: None,
         full_blake3: None,
     })
+}
+
+#[cfg(test)]
+mod cargo_test_executable_tests {
+    use super::is_cargo_test_executable;
+    use std::path::Path;
+
+    #[test]
+    fn recognizes_cargo_test_output_with_default_and_custom_target_dirs() {
+        assert!(is_cargo_test_executable(Path::new(
+            "/repo/target/aarch64-apple-darwin/release/build/media-shack-core/0123456789abcdef/out/media_shack_core_test"
+        )));
+        assert!(is_cargo_test_executable(Path::new(
+            "/tmp/build-cache/release/build/media-shack-core-0123456789abcdef/out/media_shack_core_test"
+        )));
+        assert!(is_cargo_test_executable(Path::new(
+            "/tmp/build-cache/x86_64-unknown-linux-gnu/release/deps/media_shack_core_test-0123456789abcdef"
+        )));
+    }
+
+    #[test]
+    fn does_not_classify_unrelated_out_paths_or_named_app_binaries_as_tests() {
+        assert!(!is_cargo_test_executable(Path::new(
+            "/opt/tools/out/worker"
+        )));
+        assert!(!is_cargo_test_executable(Path::new(
+            "/opt/build/scripts/out/worker"
+        )));
+        assert!(!is_cargo_test_executable(Path::new(
+            "/repo/target/release/media-shack"
+        )));
+    }
 }
 
 #[cfg(target_os = "windows")]

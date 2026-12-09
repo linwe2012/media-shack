@@ -133,6 +133,7 @@ jobs:
         with:
           shared-key: "${{ matrix.name }}"
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Cache pinned Cargo Tauri CLI (2.12.6)
         id: tauri-cli-cache
@@ -441,6 +442,7 @@ jobs:
         with:
           shared-key: "test-macos-arm64"
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Compute monthly cache key for bundled media tools
         id: media-cache-date
