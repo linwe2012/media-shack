@@ -2085,39 +2085,34 @@ impl MediaShackApp {
             )
     }
 
-    pub(in crate::ui) fn render_workspace_main(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let total_count = self.filter.cached_active_count;
-        let active_tab = self.active_tab();
-        let active_mode = active_tab.map(|t| t.tab_type).unwrap_or(TabType::Encode);
-
-        let mut container = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .h_full()
+    pub(in crate::ui) fn render_status_banner(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(ref msg) = self.status_message else {
+            return div().into_any_element();
+        };
+        let is_err = self.status_is_error;
+        let banner_bg = if is_err {
+            Palette::danger_soft()
+        } else {
+            Palette::accent_soft()
+        };
+        let banner_border = if is_err {
+            Palette::danger()
+        } else {
+            Palette::accent_border()
+        };
+        let banner_fg = if is_err {
+            Palette::danger()
+        } else {
+            Palette::accent_text()
+        };
+        let msg_for_copy = msg.clone();
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .bg(Palette::canvas())
             .px(px(12.0))
-            .py(px(6.0))
-            .gap(px(6.0));
-
-        if let Some(ref msg) = self.status_message {
-            let is_err = self.status_is_error;
-            let banner_bg = if is_err {
-                Palette::danger_soft()
-            } else {
-                Palette::accent_soft()
-            };
-            let banner_border = if is_err {
-                Palette::danger()
-            } else {
-                Palette::accent_border()
-            };
-            let banner_fg = if is_err {
-                Palette::danger()
-            } else {
-                Palette::accent_text()
-            };
-            container = container.child(
+            .pt(px(6.0))
+            .child(
                 div()
                     .flex()
                     .items_center()
@@ -2143,8 +2138,7 @@ impl MediaShackApp {
                             })
                             .child(msg.clone()),
                     )
-                    .child({
-                        let msg_for_copy = msg.clone();
+                    .child(
                         div()
                             .flex()
                             .items_center()
@@ -2180,10 +2174,26 @@ impl MediaShackApp {
                                         cx.notify();
                                     }))
                                     .child(lucide_icon(IconName::X, 12.0, banner_fg)),
-                            )
-                    }),
-            );
-        }
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    pub(in crate::ui) fn render_workspace_main(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let total_count = self.filter.cached_active_count;
+        let active_tab = self.active_tab();
+        let active_mode = active_tab.map(|t| t.tab_type).unwrap_or(TabType::Encode);
+
+        let mut container = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .px(px(12.0))
+            .py(px(6.0))
+            .gap(px(6.0));
 
         if let Some(ref prog) = self.import_progress {
             container = container.child(self.render_import_progress_card(prog, cx));

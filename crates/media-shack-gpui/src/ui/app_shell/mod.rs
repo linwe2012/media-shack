@@ -27,8 +27,26 @@ use crate::backend::{
 };
 use crate::db::JobRowSummary;
 use crate::models::{
-    CompatOverrides, EncodeRecipe, JobProgressEvent, JobStatus, QueueTab, TabType,
+    CompatOverrides, EncodeRecipe, JobProgressEvent, JobStatus, QueueTab, TabJobSummary, TabType,
 };
+
+fn tab_summary_changed(prev: Option<&TabJobSummary>, next: Option<&TabJobSummary>) -> bool {
+    match (prev, next) {
+        (None, None) => false,
+        (Some(_), None) | (None, Some(_)) => true,
+        (Some(a), Some(b)) => {
+            a.total_count != b.total_count
+                || a.total_bytes != b.total_bytes
+                || a.encoding_count != b.encoding_count
+                || a.active_count != b.active_count
+                || a.queued_count != b.queued_count
+                || a.queued_bytes != b.queued_bytes
+                || a.done_count != b.done_count
+                || a.done_bytes != b.done_bytes
+                || a.active_bytes != b.active_bytes
+        }
+    }
+}
 use crate::mpv_player::{MpvPlayer, MpvStatus};
 use crate::ui::library_view::LibraryUiState;
 use crate::ui::organize_view::OrganizeUiState;
@@ -359,11 +377,32 @@ impl MediaShackApp {
                         .get(&active_qid)
                         .map(|s| s.active_count > 0)
                         .unwrap_or(false);
-                    // Only invalidate the active tab cache if its count changed or it's actively encoding.
-                    // If the active tab is currently loading asynchronously, let that load finish
-                    // instead of spawning a duplicate `force = true` 100k SQLite query.
+                    // Invalidate the active tab cache if its count, summary metrics, or active encoding
+                    // state changed (including idle transitions like active_count 1 -> 0, retry, cancel,
+                    // or replace-original). If the active tab is currently loading asynchronously, let
+                    // that load finish instead of spawning a duplicate `force = true` 100k SQLite query.
                     let already_loading =
                         app.loading_tab_id.as_deref() == Some(active_qid.as_str());
+                    let prev_summaries = app.meta.as_ref().map(|prev| &prev.tab_job_summaries);
+                    let summary_changed = tab_summary_changed(
+                        prev_summaries.and_then(|s| s.get(&active_qid)),
+                        m.tab_job_summaries.get(&active_qid),
+                    );
+                    let stale_inactive_tabs: Vec<String> = app
+                        .tab_rows_cache
+                        .keys()
+                        .filter(|qid| qid.as_str() != active_qid.as_str())
+                        .filter(|qid| {
+                            tab_summary_changed(
+                                prev_summaries.and_then(|s| s.get(qid.as_str())),
+                                m.tab_job_summaries.get(qid.as_str()),
+                            )
+                        })
+                        .cloned()
+                        .collect();
+                    for stale_qid in stale_inactive_tabs {
+                        app.tab_rows_cache.remove(&stale_qid);
+                    }
                     let count_changed = app
                         .tab_rows_cache
                         .get(&active_qid)
@@ -390,8 +429,11 @@ impl MediaShackApp {
                     {
                         app.ensure_queue_jobs_loaded(&active_qid, true, cx);
                     }
-                    if count_changed || active_is_encoding {
+                    if !already_loading && (count_changed || active_is_encoding || summary_changed) {
                         app.ensure_tab_rows_loaded(&active_qid, true, cx);
+                        if let Some(detail_id) = app.transcode.detail_job_id.clone() {
+                            app.ensure_detail_job_loaded(&detail_id, cx);
+                        }
                     } else if !already_loading {
                         app.rebuild_filtered_cache();
                         if !app.preview.poster_warmed_tabs.contains(&active_qid) {
@@ -1538,6 +1580,9 @@ impl Render for MediaShackApp {
                     .when(!self.settings.settings_open && !self.library_view_active, |el| {
                         el.child(self.render_action_bar(cx))
                     })
+                    .when(self.status_message.is_some(), |el| {
+                        el.child(self.render_status_banner(cx))
+                    })
                     .child(
                         div()
                             .flex()
@@ -1590,6 +1635,41 @@ impl Render for MediaShackApp {
 #[cfg(test)]
 mod app_shell_tests {
     use super::helpers::{apply_face_consent_toggle, earliest_visible_poster_retry_deadline};
+    use super::tab_summary_changed;
+    use crate::models::TabJobSummary;
+
+    #[test]
+    fn tab_summary_changed_detects_idle_status_and_byte_transitions() {
+        let base = TabJobSummary {
+            total_count: 5,
+            total_bytes: 1_000,
+            encoding_count: 0,
+            active_count: 1,
+            queued_count: 2,
+            queued_bytes: 500,
+            done_count: 0,
+            done_bytes: 0,
+            active_bytes: 250,
+            sources: Vec::new(),
+        };
+        assert!(!tab_summary_changed(None, None));
+        assert!(tab_summary_changed(None, Some(&base)));
+        assert!(tab_summary_changed(Some(&base), None));
+        assert!(!tab_summary_changed(Some(&base), Some(&base)));
+
+        // Last active job finishes (total_count unchanged, active_count 1 -> 0).
+        let mut finished = base.clone();
+        finished.active_count = 0;
+        finished.active_bytes = 0;
+        finished.done_count = 1;
+        finished.done_bytes = 250;
+        assert!(tab_summary_changed(Some(&base), Some(&finished)));
+
+        // Idle replace-original updates total_bytes while counts stay flat.
+        let mut replaced = finished.clone();
+        replaced.total_bytes = 720;
+        assert!(tab_summary_changed(Some(&finished), Some(&replaced)));
+    }
     use std::collections::{HashMap, HashSet};
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
