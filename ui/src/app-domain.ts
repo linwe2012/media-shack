@@ -18,6 +18,8 @@ export type ReplaceBehavior = "auto_delete_original" | "keep_for_comparison";
 export type ProcessPriority = "background" | "below_normal" | "normal";
 export type ErrorPolicy = "continue" | "pause_on_first";
 
+export type DenoiseFilter = "off" | "chroma_speckles" | "general";
+
 export interface EncodeRecipe {
   schema_version: number;
   family: PresetFamily;
@@ -32,6 +34,7 @@ export interface EncodeRecipe {
   film_grain?: number | null;
   film_grain_denoise?: boolean;
   hevc_denoise?: number | null;
+  denoise_filter?: DenoiseFilter;
   max_height?: number | null;
   custom_flags?: string | null;
   tolerant_decode?: boolean;

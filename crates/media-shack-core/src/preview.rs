@@ -299,6 +299,7 @@ impl PreviewManager {
             } else {
                 job.plan.as_ref().and_then(|p| p.target_pix_fmt.clone())
             };
+            let mut vf_parts: Vec<String> = Vec::new();
             if let Some(mh) = job.recipe.max_height.filter(|&v| v > 0) {
                 let target_dims = job
                     .probe
@@ -312,9 +313,15 @@ impl PreviewManager {
                         crate::models::compute_downsample_dimensions(s.width?, s.height?, mh)
                     });
                 if let Some((tw, th)) = target_dims {
-                    args.push("-filter:v:0".to_string());
-                    args.push(format!("scale={tw}:{th}:flags=lanczos"));
+                    vf_parts.push(format!("scale={tw}:{th}:flags=lanczos"));
                 }
+            }
+            if let Some(denoise_vf) = job.recipe.denoise_filter.ffmpeg_vf() {
+                vf_parts.push(denoise_vf.to_string());
+            }
+            if !vf_parts.is_empty() {
+                args.push("-filter:v:0".to_string());
+                args.push(vf_parts.join(","));
             }
             if let Some(ref pf) = effective_pix {
                 args.push("-pix_fmt:v:0".to_string());

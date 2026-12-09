@@ -372,6 +372,27 @@
       </div>
 
       <div class="field-block">
+        <div class="setup-row-between" style="gap:6px;">
+          <span class="field-label" style="display:inline-flex;align-items:center;white-space:nowrap;">
+            <span>Pre-Encode Video Denoise</span>
+            <button type="button" class="help-q-btn" data-help-toggle="help-vf-denoise-box" aria-expanded={Boolean(help["help-vf-denoise-box"])} class:active={help["help-vf-denoise-box"]} onclick={() => help["help-vf-denoise-box"] = !help["help-vf-denoise-box"]} title="What does Pre-Encode Video Denoise do?">?</button>
+          </span>
+        </div>
+        <div class="seg-grid-3" role="group" aria-label="Pre-Encode Video Denoise presets">
+          {#each [
+            { v: "off" as const, l: "Off", t: "No pre-encode video denoise filter" },
+            { v: "chroma_speckles" as const, l: "Chroma Speckles", t: "High-ISO / old-sensor random RGB speckles (hqdn3d=1.5:6:3:8)" },
+            { v: "general" as const, l: "General", t: "Balanced temporal + spatial denoise for noisy footage (hqdn3d=2.5:4:4:6)" },
+          ] as opt (opt.v)}
+            <button type="button" class="seg-btn" class:active={(recipe?.denoise_filter ?? "off") === opt.v} aria-pressed={(recipe?.denoise_filter ?? "off") === opt.v} title={opt.t} onclick={() => setRecipe("denoise_filter", opt.v)}>{opt.l}</button>
+          {/each}
+        </div>
+        <div id="help-vf-denoise-box" class="help-tip-box" class:hidden={!help["help-vf-denoise-box"]}>
+          <strong>Pre-Encode Video Denoise (<code>-vf hqdn3d</code>):</strong><br>Runs before encoding (works with HEVC, AV1, and hardware encoders) and shows up in Live Compare / 15s Preview.<br>• <strong>Chroma Speckles (<code>1.5:6:3:8</code>):</strong> Targets random red/green/blue speckles moving every frame from high-ISO or older sensors using temporal + chroma-heavy denoising while keeping luma detail sharp.<br>• <strong>General (<code>2.5:4:4:6</code>):</strong> Balanced spatial + temporal cleanup for general noisy footage.
+        </div>
+      </div>
+
+      <div class="field-block">
         <div class="check-row-card" style="padding-top:2px;">
           <div class="min-w-0">
             <div class="check-title" style="display:inline-flex;align-items:center;">

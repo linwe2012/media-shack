@@ -92,6 +92,31 @@ fn default_film_grain_denoise() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DenoiseFilter {
+    #[default]
+    Off,
+    /// High-ISO / old-sensor random RGB speckles: light luma, strong chroma spatial + temporal.
+    ChromaSpeckles,
+    /// Balanced spatial + temporal cleanup for general noisy footage.
+    General,
+}
+
+impl DenoiseFilter {
+    pub fn ffmpeg_vf(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::ChromaSpeckles => Some("hqdn3d=1.5:6:3:8"),
+            Self::General => Some("hqdn3d=2.5:4:4:6"),
+        }
+    }
+
+    pub fn is_active(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EncodeRecipe {
     pub schema_version: u32,
@@ -113,6 +138,8 @@ pub struct EncodeRecipe {
     pub film_grain_denoise: bool,
     #[serde(default)]
     pub hevc_denoise: Option<u16>,
+    #[serde(default)]
+    pub denoise_filter: DenoiseFilter,
     #[serde(default)]
     pub max_height: Option<u32>,
     #[serde(default)]
@@ -157,6 +184,7 @@ impl EncodeRecipe {
             film_grain: None,
             film_grain_denoise: true,
             hevc_denoise: None,
+            denoise_filter: DenoiseFilter::Off,
             max_height: None,
             custom_flags: None,
             tolerant_decode: false,
@@ -183,6 +211,7 @@ impl EncodeRecipe {
             && self.aq_mode.is_none()
             && self.film_grain.unwrap_or(0) == 0
             && self.hevc_denoise.unwrap_or(0) == 0
+            && !self.denoise_filter.is_active()
             && self.max_height.unwrap_or(0) == 0
             && self
                 .custom_flags
@@ -215,6 +244,7 @@ impl EncodeRecipe {
             || self.crf != other.crf
             || !self.effort.trim().eq_ignore_ascii_case(other.effort.trim())
             || self.ten_bit != other.ten_bit
+            || self.denoise_filter != other.denoise_filter
             || self.max_height.filter(|&v| v > 0) != other.max_height.filter(|&v| v > 0)
         {
             return false;
@@ -706,6 +736,8 @@ pub struct SourceFingerprint {
     pub mtime_ns: i64,
     pub head_hash: String,
     pub link_count: u64,
+    #[serde(default)]
+    pub sampled_blake3: Option<String>,
     #[serde(default)]
     pub full_blake3: Option<String>,
 }

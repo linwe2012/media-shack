@@ -104,6 +104,7 @@ impl MediaShackApp {
         let help_tolerant = self.transcode.setup_help_open.contains("tolerant");
         let help_fgs = self.transcode.setup_help_open.contains("fgs");
         let help_hevc_nr = self.transcode.setup_help_open.contains("hevc_nr");
+        let help_vf_denoise = self.transcode.setup_help_open.contains("vf_denoise");
         let help_flags = self.transcode.setup_help_open.contains("flags");
         let help_tmpl = self.transcode.setup_help_open.contains("tmpl");
 
@@ -1923,6 +1924,96 @@ impl MediaShackApp {
                                             )
                                         }),
                                 )
+                            })
+                            // Pre-Encode Video Denoise (-vf hqdn3d) — codec-agnostic
+                            .child({
+                                let tab_vf = tab.clone();
+                                let cur_vf = recipe.denoise_filter;
+                                let vf_presets: [(media_shack_core::models::DenoiseFilter, &str, &str); 3] = [
+                                    (media_shack_core::models::DenoiseFilter::Off, "off", "Off"),
+                                    (media_shack_core::models::DenoiseFilter::ChromaSpeckles, "chroma_speckles", "Chroma Speckles"),
+                                    (media_shack_core::models::DenoiseFilter::General, "general", "General"),
+                                ];
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(5.0))
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(Palette::muted())
+                                                    .child("Pre-Encode Video Denoise")
+                                                    .child(help_btn(
+                                                        "help-btn-vf-denoise",
+                                                        "vf_denoise",
+                                                        help_vf_denoise,
+                                                        cx,
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap(px(3.0))
+                                            .p(px(2.0))
+                                            .rounded(px(7.0))
+                                            .bg(Palette::canvas())
+                                            .border_1()
+                                            .border_color(Palette::border())
+                                            .children(vf_presets.into_iter().map(|(val, key, lbl)| {
+                                                let on = cur_vf == val;
+                                                let tab_btn = tab_vf.clone();
+                                                div()
+                                                    .id(SharedString::from(format!("vf-denoise-opt-{key}")))
+                                                    .flex_1()
+                                                    .py(px(4.0))
+                                                    .rounded(px(5.0))
+                                                    .flex()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .bg(if on {
+                                                        Palette::seg_active()
+                                                    } else {
+                                                        rgba(0x00000000)
+                                                    })
+                                                    .text_color(if on {
+                                                        Palette::text()
+                                                    } else {
+                                                        Palette::muted()
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        let mut next = tab_btn.clone();
+                                                        next.recipe.denoise_filter = val;
+                                                        if this.backend.update_queue_tab(&next).is_ok() {
+                                                            this.reload_meta_only(cx);
+                                                        }
+                                                    }))
+                                                    .child(lbl)
+                                            })),
+                                    )
+                                    .when(help_vf_denoise, |d| {
+                                        d.child(
+                                            div()
+                                                .p(px(8.0))
+                                                .rounded(px(7.0))
+                                                .bg(Palette::canvas())
+                                                .border_1()
+                                                .border_color(Palette::border())
+                                                .text_xs()
+                                                .text_color(Palette::muted())
+                                                .child("Pre-Encode Video Denoise (-vf hqdn3d): Chroma Speckles (1.5:6:3:8) targets random moving RGB speckles from high-ISO / older sensors using temporal + chroma-heavy denoising while keeping luma detail sharp; General (2.5:4:4:6) cleans general noisy footage."),
+                                        )
+                                    })
                             })
                             // 10-bit Color Depth toggle
                             .child(

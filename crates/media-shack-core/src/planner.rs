@@ -1102,6 +1102,9 @@ fn assemble_ffmpeg_argv(
         if let Some((tw, th)) = target_dimensions {
             vf_parts.push(format!("scale={tw}:{th}:flags=lanczos"));
         }
+        if let Some(denoise_vf) = recipe.denoise_filter.ffmpeg_vf() {
+            vf_parts.push(denoise_vf.to_string());
+        }
         if !vf_parts.is_empty() {
             args.push(format!("-filter:{v_spec}"));
             args.push(vf_parts.join(","));
@@ -1693,6 +1696,45 @@ mod fgs_denoise_tests {
             .expect("expected -x265-params");
         assert_eq!(plan.argv[idx + 1], "aq-mode=3:nr-inter=300:nr-intra=300");
         assert_eq!(plan.argv.iter().filter(|a| *a == "-x265-params").count(), 1);
+    }
+
+    #[test]
+    fn chroma_speckles_denoise_filter_emits_hqdn3d_vf() {
+        let probe = sample_probe();
+        let mut recipe = EncodeRecipe::default_for(
+            PresetFamily::Archive,
+            PresetVariant::Balanced,
+            VideoCodec::Hevc,
+            ContainerFormat::Mkv,
+        );
+        recipe.denoise_filter = DenoiseFilter::ChromaSpeckles;
+        let plan = build_track_plan(
+            Path::new("/tmp/in.mp4"),
+            &probe,
+            &recipe,
+            &CompatOverrides::default(),
+        );
+        let idx = plan
+            .argv
+            .iter()
+            .position(|a| a == "-filter:v:0")
+            .expect("expected -filter:v:0");
+        assert_eq!(plan.argv[idx + 1], "hqdn3d=1.5:6:3:8");
+
+        recipe.denoise_filter = DenoiseFilter::General;
+        recipe.max_height = Some(720);
+        let plan2 = build_track_plan(
+            Path::new("/tmp/in.mp4"),
+            &probe,
+            &recipe,
+            &CompatOverrides::default(),
+        );
+        let idx2 = plan2
+            .argv
+            .iter()
+            .position(|a| a == "-filter:v:0")
+            .expect("expected -filter:v:0 with scale+denoise");
+        assert!(plan2.argv[idx2 + 1].ends_with(",hqdn3d=2.5:4:4:6"));
     }
 
     #[test]

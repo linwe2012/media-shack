@@ -11,6 +11,7 @@ export function isCustomRecipe(recipe: EncodeRecipe) {
   return recipe.crf !== crf || recipe.effort !== effort
     || Boolean(recipe.tune) || !recipe.ten_bit || Boolean(recipe.aq_mode)
     || (recipe.film_grain ?? 0) > 0 || (recipe.hevc_denoise ?? 0) > 0
+    || (recipe.denoise_filter ?? "off") !== "off"
     || (recipe.max_height ?? 0) > 0
     || Boolean(recipe.custom_flags?.trim()) || Boolean(recipe.tolerant_decode);
 }
@@ -25,6 +26,7 @@ export function applyCodecDefaults(recipe: EncodeRecipe) {
     recipe.film_grain = null;
     recipe.film_grain_denoise = true;
     recipe.hevc_denoise = null;
+    recipe.denoise_filter = "off";
     recipe.max_height = null;
   } else {
     [recipe.crf, recipe.effort] = defaults[recipe.variant][recipe.codec];
@@ -52,6 +54,7 @@ export function recipesMatchExactly(a: EncodeRecipe, b: EncodeRecipe): boolean {
     || a.crf !== b.crf
     || a.effort.trim().toLowerCase() !== b.effort.trim().toLowerCase()
     || Boolean(a.ten_bit) !== Boolean(b.ten_bit)
+    || (a.denoise_filter ?? "off") !== (b.denoise_filter ?? "off")
     || ((a.max_height ?? 0) > 0 ? a.max_height : 0) !== ((b.max_height ?? 0) > 0 ? b.max_height : 0)
   ) {
     return false;
