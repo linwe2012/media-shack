@@ -133,6 +133,12 @@
     }
   });
 
+  $effect(() => {
+    if (!settingsView.showStatusBar) {
+      bgTasksPopoverOpen = false;
+    }
+  });
+
   function openSettingsTab(): void {
     window.dispatchEvent(new CustomEvent('ms-open-settings-tab'));
     window.dispatchEvent(new CustomEvent('ms-request-switch-view', { detail: { view: 'settings' } }));
@@ -1069,6 +1075,7 @@
               onclick={(e) => {
                 e.stopPropagation();
                 lineagePopoverOpen = false;
+                bgTasksPopoverOpen = false;
                 runningEncodesPopoverOpen = !runningEncodesPopoverOpen;
               }}
             >
@@ -1342,7 +1349,7 @@
               aria-expanded={lineagePopoverOpen}
               aria-haspopup="dialog"
               title={`${chromeState.lineage.firstPath} · ${chromeState.lineage.totalBytesLabel} (Click to manage folders & rescan)`}
-              onclick={(e) => { e.stopPropagation(); runningEncodesPopoverOpen = false; lineagePopoverOpen = !lineagePopoverOpen; }}
+              onclick={(e) => { e.stopPropagation(); runningEncodesPopoverOpen = false; bgTasksPopoverOpen = false; lineagePopoverOpen = !lineagePopoverOpen; }}
             >
               <svg width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M2.25 12.75V12A2.25 2.25 0 0 1 4.5 9.75h15A2.25 2.25 0 0 1 21.75 12v.75m-8.69-6.44-2.12-2.12a1.5 1.5 0 0 0-1.061-.44H4.5A2.25 2.25 0 0 0 2.25 6v12a2.25 2.25 0 0 0 2.25 2.25h15A2.25 2.25 0 0 0 21.75 18V9a2.25 2.25 0 0 0-2.25-2.25h-5.379a1.5 1.5 0 0 1-1.06-.44Z"/></svg>
               <span class="status-bar-lineage-path truncate">{chromeState.lineage.firstPath}</span>
