@@ -103,6 +103,37 @@ pub struct RotateRequest {
     pub container: ContainerFormat,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChapterMarker {
+    pub start_secs: f64,
+    #[serde(default)]
+    pub end_secs: Option<f64>,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VideoChaptersInspection {
+    pub path: String,
+    pub file_name: String,
+    pub container: Option<String>,
+    pub duration_secs: Option<f64>,
+    pub is_mpeg_ts: bool,
+    pub recommended_container: ContainerFormat,
+    pub suggested_output_path: String,
+    pub chapters: Vec<ChapterMarker>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChaptersRequest {
+    pub queue_id: String,
+    pub input_path: String,
+    pub output_path: Option<String>,
+    #[serde(default = "default_mkv")]
+    pub container: ContainerFormat,
+    pub chapters: Vec<ChapterMarker>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VideoOpProgress {
     pub op_id: String,
@@ -1184,6 +1215,498 @@ pub fn run_rotate_operation(
     })
 }
 
+pub fn default_chapters_output_path(input_path: &str, container: ContainerFormat) -> String {
+    let src = Path::new(input_path);
+    let parent = src
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let raw_stem = src
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "video".to_string());
+    let safe_stem = sanitize_path_segment(&raw_stem);
+    let ext = container.ext();
+    for n in 0u32..1000 {
+        let file_name = if n == 0 {
+            format!("{safe_stem}.chapters.{ext}")
+        } else {
+            format!("{safe_stem}.chapters ({n}).{ext}")
+        };
+        let candidate = parent.join(file_name);
+        if !candidate.exists() {
+            return candidate.to_string_lossy().to_string();
+        }
+    }
+    parent
+        .join(format!("{safe_stem}.chapters.{}.{ext}", Uuid::new_v4()))
+        .to_string_lossy()
+        .to_string()
+}
+
+/// Parse a timestamp like `1:02:03.500`, `02:15`, or `95.25` into seconds.
+pub fn parse_timestamp_secs(raw: &str) -> Result<f64, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("Timestamp cannot be empty.".to_string());
+    }
+    let parts: Vec<&str> = s.split(':').collect();
+    let secs = match parts.as_slice() {
+        [sec] => sec
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| format!("Invalid timestamp '{s}'. Use MM:SS or HH:MM:SS."))?,
+        [min, sec] => {
+            let m = min
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| format!("Invalid minutes in '{s}'."))?;
+            let sc = sec
+                .trim()
+                .parse::<f64>()
+                .map_err(|_| format!("Invalid seconds in '{s}'."))?;
+            if !(0.0..60.0).contains(&sc) {
+                return Err(format!("Seconds must be between 0 and 59.999 in '{s}'."));
+            }
+            (m as f64) * 60.0 + sc
+        }
+        [hr, min, sec] => {
+            let h = hr
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| format!("Invalid hours in '{s}'."))?;
+            let m = min
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| format!("Invalid minutes in '{s}'."))?;
+            let sc = sec
+                .trim()
+                .parse::<f64>()
+                .map_err(|_| format!("Invalid seconds in '{s}'."))?;
+            if m >= 60 {
+                return Err(format!("Minutes must be between 0 and 59 in '{s}'."));
+            }
+            if !(0.0..60.0).contains(&sc) {
+                return Err(format!("Seconds must be between 0 and 59.999 in '{s}'."));
+            }
+            (h as f64) * 3600.0 + (m as f64) * 60.0 + sc
+        }
+        _ => {
+            return Err(format!(
+                "Invalid timestamp '{s}'. Use SS, MM:SS, or HH:MM:SS(.mmm)."
+            ))
+        }
+    };
+    if !secs.is_finite() || secs < 0.0 {
+        return Err(format!("Timestamp '{s}' must be non-negative."));
+    }
+    Ok(secs)
+}
+
+/// Format seconds as `HH:MM:SS` (or `MM:SS` under 1 hour), preserving milliseconds when non-zero.
+pub fn format_timestamp_hms(secs: f64) -> String {
+    let clamped = if secs.is_finite() && secs >= 0.0 {
+        secs
+    } else {
+        0.0
+    };
+    let total_ms = (clamped * 1000.0).round() as u64;
+    let ms = total_ms % 1000;
+    let total_s = total_ms / 1000;
+    let h = total_s / 3600;
+    let m = (total_s % 3600) / 60;
+    let s = total_s % 60;
+    let base = if h > 0 {
+        format!("{h:02}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    };
+    if ms > 0 {
+        format!("{base}.{ms:03}")
+    } else {
+        base
+    }
+}
+
+/// Parse YouTube-style chapter lines (`00:00 Intro`, `01:23 - Chapter 2`, `1:02:05.500 Finale`).
+pub fn parse_chapter_list_text(text: &str) -> Result<Vec<ChapterMarker>, String> {
+    let mut out = Vec::new();
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        let mut split_iter = line.splitn(2, char::is_whitespace);
+        let ts_token = split_iter.next().unwrap_or("");
+        let rest = split_iter.next().unwrap_or("").trim();
+        let start_secs = parse_timestamp_secs(ts_token)
+            .map_err(|e| format!("Line {}: {e}", idx + 1))?;
+        let cleaned_title = rest
+            .trim_start_matches(['-', '–', '—', '|', ':'])
+            .trim()
+            .to_string();
+        let title = if cleaned_title.is_empty() {
+            format!("Chapter {}", out.len() + 1)
+        } else {
+            cleaned_title
+        };
+        out.push(ChapterMarker {
+            start_secs,
+            end_secs: None,
+            title,
+        });
+    }
+    if out.is_empty() {
+        return Err("No valid chapter lines found. Example: 00:00 Intro".to_string());
+    }
+    out.sort_by(|a, b| {
+        a.start_secs
+            .partial_cmp(&b.start_secs)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    Ok(out)
+}
+
+pub fn format_chapter_list_text(chapters: &[ChapterMarker]) -> String {
+    chapters
+        .iter()
+        .map(|c| format!("{} {}", format_timestamp_hms(c.start_secs), c.title.trim()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn escape_ffmetadata_value(val: &str) -> String {
+    val.replace('\\', "\\\\")
+        .replace('=', "\\=")
+        .replace(';', "\\;")
+        .replace('#', "\\#")
+        .replace('\r', "")
+        .replace('\n', " ")
+}
+
+/// Sort, validate, and compute contiguous `end_secs` for a list of user chapter markers.
+pub fn normalize_chapters(
+    chapters: &[ChapterMarker],
+    duration_secs: Option<f64>,
+) -> Result<Vec<ChapterMarker>, String> {
+    if chapters.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut sorted: Vec<ChapterMarker> = chapters.to_vec();
+    for c in &sorted {
+        if !c.start_secs.is_finite() || c.start_secs < 0.0 {
+            return Err("Chapter start times must be non-negative numbers.".to_string());
+        }
+    }
+    sorted.sort_by(|a, b| {
+        a.start_secs
+            .partial_cmp(&b.start_secs)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let mut out = Vec::with_capacity(sorted.len());
+    for i in 0..sorted.len() {
+        let start_ms = (sorted[i].start_secs * 1000.0).round() as i64;
+        if i > 0 {
+            let prev_ms = (sorted[i - 1].start_secs * 1000.0).round() as i64;
+            if start_ms <= prev_ms {
+                return Err(format!(
+                    "Duplicate chapter timestamp at {}. Each chapter must have a unique start time.",
+                    format_timestamp_hms(sorted[i].start_secs)
+                ));
+            }
+        }
+        let next_start = sorted.get(i + 1).map(|n| n.start_secs);
+        let computed_end = match next_start {
+            Some(ns) => ns,
+            None => match duration_secs {
+                Some(d) if d.is_finite() && d > sorted[i].start_secs => d,
+                _ => sorted[i]
+                    .end_secs
+                    .filter(|e| e.is_finite() && *e > sorted[i].start_secs)
+                    .unwrap_or(sorted[i].start_secs + 1.0),
+            },
+        };
+        let trimmed = sorted[i].title.trim();
+        let title = if trimmed.is_empty() {
+            format!("Chapter {}", i + 1)
+        } else {
+            trimmed.to_string()
+        };
+        out.push(ChapterMarker {
+            start_secs: sorted[i].start_secs,
+            end_secs: Some(computed_end),
+            title,
+        });
+    }
+    Ok(out)
+}
+
+/// Build an FFMETADATA1 chapter file from custom chapter markers.
+pub fn build_custom_chapters_ffmetadata(
+    chapters: &[ChapterMarker],
+    duration_secs: Option<f64>,
+) -> Result<String, String> {
+    let normalized = normalize_chapters(chapters, duration_secs)?;
+    let mut out = String::from(";FFMETADATA1\n");
+    for ch in &normalized {
+        let start_ms = (ch.start_secs * 1000.0).round() as i64;
+        let end_secs = ch.end_secs.unwrap_or(ch.start_secs + 1.0);
+        let end_ms = ((end_secs * 1000.0).round() as i64).max(start_ms + 1);
+        let escaped_title = escape_ffmetadata_value(&ch.title);
+        out.push_str("\n[CHAPTER]\nTIMEBASE=1/1000\n");
+        out.push_str(&format!(
+            "START={start_ms}\nEND={end_ms}\ntitle={escaped_title}\n"
+        ));
+    }
+    Ok(out)
+}
+
+pub fn build_chapters_ffmpeg_argv(
+    input_path: &Path,
+    chapters_meta_path: Option<&Path>,
+    output_partial_path: &Path,
+    container: ContainerFormat,
+    needs_aac_adtstoasc: bool,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let mut warnings = Vec::new();
+    if is_mpeg_ts_path(input_path) {
+        warnings.push(format!(
+            "MPEG-TS/M2TS containers do not support chapters; remuxed losslessly to .{}.",
+            container.ext()
+        ));
+    }
+
+    let mut args = vec![
+        "-hide_banner".to_string(),
+        "-y".to_string(),
+        "-nostats".to_string(),
+        "-progress".to_string(),
+        "pipe:1".to_string(),
+        "-protocol_whitelist".to_string(),
+        "file,pipe".to_string(),
+        "-fflags".to_string(),
+        "+genpts".to_string(),
+        "-i".to_string(),
+        input_path.to_string_lossy().to_string(),
+    ];
+
+    if let Some(chap_p) = chapters_meta_path {
+        args.extend(["-i".to_string(), chap_p.to_string_lossy().to_string()]);
+    }
+
+    args.extend(["-map".to_string(), "0:v?".to_string()]);
+    args.extend(["-map".to_string(), "0:a?".to_string()]);
+    if container == ContainerFormat::Mkv {
+        args.extend(["-map".to_string(), "0:s?".to_string()]);
+    }
+    args.extend(["-map_metadata".to_string(), "0".to_string()]);
+
+    if chapters_meta_path.is_some() {
+        args.extend(["-map_chapters".to_string(), "1".to_string()]);
+    } else {
+        args.extend(["-map_chapters".to_string(), "-1".to_string()]);
+    }
+
+    args.extend(["-c".to_string(), "copy".to_string()]);
+
+    if container == ContainerFormat::Mp4 {
+        if needs_aac_adtstoasc {
+            args.extend(["-bsf:a".to_string(), "aac_adtstoasc".to_string()]);
+        }
+        args.extend(["-movflags".to_string(), "+faststart".to_string()]);
+    }
+
+    args.extend([
+        "-avoid_negative_ts".to_string(),
+        "make_zero".to_string(),
+        "-f".to_string(),
+        container.muxer().to_string(),
+        output_partial_path.to_string_lossy().to_string(),
+    ]);
+
+    Ok((args, warnings))
+}
+
+pub fn inspect_video_chapters(
+    ffprobe_path: &Path,
+    input_path: &str,
+) -> Result<VideoChaptersInspection, String> {
+    let p = Path::new(input_path);
+    if let Some(blocked) = is_blocked_input_path(p) {
+        return Err(blocked);
+    }
+    let probe = probe_file(ffprobe_path, p)?;
+    let file_name = p
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| input_path.to_string());
+    let fmt_lower = probe.format.format_name.to_ascii_lowercase();
+    let is_mpeg_ts = is_mpeg_ts_path(p) || fmt_lower.contains("mpegts");
+    let has_non_mp4_audio_or_subs = probe.streams.iter().any(|s| {
+        s.codec_type == "subtitle"
+            || (s.codec_type == "audio"
+                && !matches!(
+                    s.codec_name.to_ascii_lowercase().as_str(),
+                    "aac" | "ac3" | "eac3" | "mp3" | "mp2" | "alac" | "flac" | "opus"
+                ))
+    });
+    let ext_is_mp4_family = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| matches!(e.to_ascii_lowercase().as_str(), "mp4" | "m4v" | "mov"))
+        .unwrap_or(false);
+    let recommended_container = if !is_mpeg_ts && ext_is_mp4_family && !has_non_mp4_audio_or_subs {
+        ContainerFormat::Mp4
+    } else {
+        ContainerFormat::Mkv
+    };
+
+    let mut warnings = Vec::new();
+    if is_mpeg_ts {
+        warnings.push(
+            "MPEG-TS / M2TS containers do not support chapters natively; saving will losslessly remux into MKV or MP4."
+                .to_string(),
+        );
+    }
+
+    let chapters: Vec<ChapterMarker> = probe
+        .chapters
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let start_secs = c
+                .start_time
+                .as_deref()
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(0.0);
+            let end_secs = c.end_time.as_deref().and_then(|s| s.parse::<f64>().ok());
+            let title = c
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("Chapter {}", i + 1));
+            ChapterMarker {
+                start_secs,
+                end_secs,
+                title,
+            }
+        })
+        .collect();
+
+    let suggested_output_path = default_chapters_output_path(input_path, recommended_container);
+    Ok(VideoChaptersInspection {
+        path: input_path.to_string(),
+        file_name,
+        container: Some(probe.format.format_name),
+        duration_secs: probe.format.duration_secs,
+        is_mpeg_ts,
+        recommended_container,
+        suggested_output_path,
+        chapters,
+        warnings,
+    })
+}
+
+pub fn run_chapters_operation(
+    ffmpeg_path: &Path,
+    ffprobe_path: &Path,
+    op_id: &str,
+    req: &ChaptersRequest,
+    cancel_flag: &Arc<AtomicBool>,
+    on_progress: &(dyn Fn(VideoOpProgress) + Send + Sync),
+) -> Result<VideoOpResult, String> {
+    let input_path = Path::new(&req.input_path);
+    if let Some(blocked) = is_blocked_input_path(input_path) {
+        return Err(blocked);
+    }
+    let probe = probe_file(ffprobe_path, input_path)?;
+    let has_aac = probe
+        .streams
+        .iter()
+        .any(|s| s.codec_type == "audio" && s.codec_name.eq_ignore_ascii_case("aac"));
+    let needs_aac_adtstoasc =
+        req.container == ContainerFormat::Mp4 && is_mpeg_ts_path(input_path) && has_aac;
+
+    let final_output_str = req
+        .output_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| default_chapters_output_path(&req.input_path, req.container));
+    let final_path = PathBuf::from(&final_output_str);
+    if final_path == input_path {
+        return Err(
+            "Output path must be different from the source file to keep the original safe."
+                .to_string(),
+        );
+    }
+    let partial_path = final_path.with_extension(format!(
+        "{}.ms-part-{}",
+        req.container.ext(),
+        &op_id[..op_id.len().min(8)]
+    ));
+
+    let mut temp_file: Option<PathBuf> = None;
+    let chapters_meta_path = if req.chapters.is_empty() {
+        None
+    } else {
+        let ffmeta = build_custom_chapters_ffmetadata(&req.chapters, probe.format.duration_secs)?;
+        let mp = std::env::temp_dir().join(format!("ms-chapters-{op_id}.ffmeta"));
+        std::fs::write(&mp, ffmeta)
+            .map_err(|e| format!("Failed writing chapter metadata: {e}"))?;
+        temp_file = Some(mp.clone());
+        Some(mp)
+    };
+
+    let (argv, warnings) = build_chapters_ffmpeg_argv(
+        input_path,
+        chapters_meta_path.as_deref(),
+        &partial_path,
+        req.container,
+        needs_aac_adtstoasc,
+    )?;
+
+    let stage = if req.chapters.is_empty() {
+        "Clearing chapter markers"
+    } else {
+        "Writing chapter markers"
+    };
+
+    let exec_res = execute_ffmpeg_video_op(
+        ffmpeg_path,
+        &argv,
+        op_id,
+        &req.queue_id,
+        "chapters",
+        stage,
+        probe.format.duration_secs,
+        &partial_path,
+        &final_path,
+        cancel_flag,
+        on_progress,
+    );
+
+    if let Some(tf) = temp_file {
+        let _ = std::fs::remove_file(tf);
+    }
+
+    let (output_bytes, elapsed_secs) = exec_res?;
+    Ok(VideoOpResult {
+        op_id: op_id.to_string(),
+        kind: "chapters".to_string(),
+        output_path: final_output_str,
+        output_bytes,
+        duration_secs: probe.format.duration_secs,
+        elapsed_secs,
+        warnings,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1288,5 +1811,72 @@ mod tests {
         assert!(meta.contains(";FFMETADATA1"));
         assert!(meta.contains("START=0\nEND=10500\ntitle=00000.MTS"));
         assert!(meta.contains("START=10500\nEND=30500\ntitle=00001.MTS"));
+    }
+
+    #[test]
+    fn parse_and_format_timestamps_and_youtube_chapter_list() {
+        assert!((parse_timestamp_secs("00:00").unwrap() - 0.0).abs() < 1e-6);
+        assert!((parse_timestamp_secs("02:15.5").unwrap() - 135.5).abs() < 1e-6);
+        assert!((parse_timestamp_secs("1:02:03").unwrap() - 3723.0).abs() < 1e-6);
+        assert!(parse_timestamp_secs("01:75").is_err());
+        assert_eq!(format_timestamp_hms(135.5), "02:15.500");
+        assert_eq!(format_timestamp_hms(3723.0), "01:02:03");
+
+        let parsed = parse_chapter_list_text(
+            "01:30 - Second Part\n00:00 Intro\n# comment\n05:00 Finale",
+        )
+        .expect("parse list");
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].title, "Intro");
+        assert_eq!(parsed[1].title, "Second Part");
+        assert_eq!(parsed[2].title, "Finale");
+        assert_eq!(
+            format_chapter_list_text(&parsed),
+            "00:00 Intro\n01:30 Second Part\n05:00 Finale"
+        );
+    }
+
+    #[test]
+    fn custom_chapters_ffmetadata_and_argv_support_write_and_clear() {
+        let markers = vec![
+            ChapterMarker {
+                start_secs: 15.0,
+                end_secs: None,
+                title: "Act 1 = Start".to_string(),
+            },
+            ChapterMarker {
+                start_secs: 0.0,
+                end_secs: None,
+                title: "Intro".to_string(),
+            },
+        ];
+        let meta = build_custom_chapters_ffmetadata(&markers, Some(60.0)).expect("ffmeta");
+        assert!(meta.contains("START=0\nEND=15000\ntitle=Intro"));
+        assert!(meta.contains("START=15000\nEND=60000\ntitle=Act 1 \\= Start"));
+
+        let (write_argv, warnings) = build_chapters_ffmpeg_argv(
+            Path::new("/cam/clip.m2ts"),
+            Some(Path::new("/tmp/ch.ffmeta")),
+            Path::new("/cam/clip.chapters.mp4.part"),
+            ContainerFormat::Mp4,
+            true,
+        )
+        .expect("write argv");
+        assert!(write_argv.contains(&"-map_chapters".to_string()));
+        let mc_idx = write_argv.iter().position(|a| a == "-map_chapters").unwrap();
+        assert_eq!(write_argv[mc_idx + 1], "1");
+        assert!(write_argv.contains(&"aac_adtstoasc".to_string()));
+        assert!(warnings.iter().any(|w| w.contains("MPEG-TS/M2TS")));
+
+        let (clear_argv, _) = build_chapters_ffmpeg_argv(
+            Path::new("/vid/movie.mkv"),
+            None,
+            Path::new("/vid/movie.chapters.mkv.part"),
+            ContainerFormat::Mkv,
+            false,
+        )
+        .expect("clear argv");
+        let mc_idx = clear_argv.iter().position(|a| a == "-map_chapters").unwrap();
+        assert_eq!(clear_argv[mc_idx + 1], "-1");
     }
 }

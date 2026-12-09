@@ -4,13 +4,17 @@ use crate::models::{ContainerFormat, VideoTransform};
 use crate::ui::components::*;
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::{Sizable, Size as ComponentSize};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use media_shack_core::video_ops::{
-    default_merge_output_path, default_rotate_output_path, is_mpeg_ts_path, sort_paths_naturally,
-    MergeMode, MergePreflightReport, MergeRequest, RotateMode, RotateRequest, VideoOpProgress,
-    VideoOpResult,
+    default_chapters_output_path, default_merge_output_path, default_rotate_output_path,
+    format_chapter_list_text, format_timestamp_hms, is_mpeg_ts_path, parse_chapter_list_text,
+    parse_timestamp_secs, sort_paths_naturally, ChapterMarker, ChaptersRequest, MergeMode,
+    MergePreflightReport, MergeRequest, RotateMode, RotateRequest, VideoChaptersInspection,
+    VideoOpProgress, VideoOpResult,
 };
 use std::collections::HashSet;
 use std::path::Path;
@@ -23,6 +27,7 @@ pub(in crate::ui) enum EditSubTool {
     #[default]
     Merge,
     Rotate,
+    Chapters,
 }
 
 pub(in crate::ui) struct EditUiState {
@@ -39,14 +44,35 @@ pub(in crate::ui) struct EditUiState {
     pub rotate_transform: VideoTransform,
     pub rotate_mode: RotateMode,
     pub rotate_container: ContainerFormat,
+    pub chapters_path: Option<String>,
+    pub chapters_inspection: Option<VideoChaptersInspection>,
+    pub chapters_loading: bool,
+    pub chapters_draft: Vec<ChapterMarker>,
+    pub chapters_container: ContainerFormat,
+    pub chapters_import_open: bool,
+    pub chapter_time_input: Entity<InputState>,
+    pub chapter_title_input: Entity<InputState>,
+    pub chapter_import_input: Entity<InputState>,
     pub op_busy: bool,
     pub op_progress: Option<VideoOpProgress>,
     pub op_result: Option<VideoOpResult>,
     pub op_error: Option<String>,
 }
 
-impl Default for EditUiState {
-    fn default() -> Self {
+impl EditUiState {
+    pub fn new(window: &mut Window, cx: &mut Context<MediaShackApp>) -> Self {
+        let chapter_time_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("00:00")
+                .default_value("00:00")
+        });
+        let chapter_title_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Chapter title (e.g. Intro, Scene 2)")
+        });
+        let chapter_import_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("00:00 Intro | 01:25 Scene 2 (one per line or paste list)")
+        });
         Self {
             sub_tool: EditSubTool::Merge,
             synced_queue_id: String::new(),
@@ -61,6 +87,15 @@ impl Default for EditUiState {
             rotate_transform: VideoTransform::Rotate90Cw,
             rotate_mode: RotateMode::LosslessMetadata,
             rotate_container: ContainerFormat::Mkv,
+            chapters_path: None,
+            chapters_inspection: None,
+            chapters_loading: false,
+            chapters_draft: Vec::new(),
+            chapters_container: ContainerFormat::Mkv,
+            chapters_import_open: false,
+            chapter_time_input,
+            chapter_title_input,
+            chapter_import_input,
             op_busy: false,
             op_progress: None,
             op_result: None,
@@ -140,6 +175,23 @@ impl MediaShackApp {
         all.into_iter().next()
     }
 
+    fn effective_chapters_target(&self) -> Option<String> {
+        let all = self.effective_edit_merge_paths();
+        if let Some(ref p) = self.edit_ui.chapters_path {
+            if all.iter().any(|x| x == p) {
+                return Some(p.clone());
+            }
+        }
+        if let Some(ix) = self.selected_job_index {
+            if let Some(row) = self.active_rows().and_then(|r| r.get(ix)) {
+                if !row.source_path.starts_with("mock://") {
+                    return Some(row.source_path.clone());
+                }
+            }
+        }
+        all.into_iter().next()
+    }
+
     fn ensure_edit_order_synced(&mut self) {
         let qid = self.active_queue_id();
         let ordered = self.effective_edit_merge_paths();
@@ -157,7 +209,8 @@ impl MediaShackApp {
         }
         let inputs = self.effective_included_merge_paths();
         if inputs.len() < 2 {
-            self.edit_ui.op_error = Some("Select at least 2 clips to check compatibility.".to_string());
+            self.edit_ui.op_error =
+                Some("Select at least 2 clips to check compatibility.".to_string());
             cx.notify();
             return;
         }
@@ -187,6 +240,131 @@ impl MediaShackApp {
             });
         })
         .detach();
+    }
+
+    pub(in crate::ui) fn inspect_edit_chapters(
+        &mut self,
+        input_path: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.edit_ui.chapters_loading {
+            return;
+        }
+        self.edit_ui.chapters_path = Some(input_path.clone());
+        self.edit_ui.chapters_loading = true;
+        self.edit_ui.op_error = None;
+        cx.notify();
+
+        let backend = self.backend.clone();
+        let target_check = input_path.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { backend.service.edit_inspect_chapters(input_path) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.edit_ui.chapters_loading = false;
+                if app.edit_ui.chapters_path.as_deref() != Some(target_check.as_str()) {
+                    cx.notify();
+                    return;
+                }
+                match res {
+                    Ok(insp) => {
+                        app.edit_ui.chapters_container = insp.recommended_container;
+                        app.edit_ui.chapters_draft = insp.chapters.clone();
+                        app.edit_ui.chapters_inspection = Some(insp);
+                    }
+                    Err(err) => {
+                        app.edit_ui.op_error = Some(err.clone());
+                        app.set_error(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(in crate::ui) fn add_edit_chapter(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let raw_time = self.edit_ui.chapter_time_input.read(cx).value().to_string();
+        let raw_title = self
+            .edit_ui
+            .chapter_title_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let start_secs = match parse_timestamp_secs(&raw_time) {
+            Ok(s) => s,
+            Err(err) => {
+                self.edit_ui.op_error = Some(err);
+                cx.notify();
+                return;
+            }
+        };
+        let title = if raw_title.is_empty() {
+            format!("Chapter {}", self.edit_ui.chapters_draft.len() + 1)
+        } else {
+            raw_title
+        };
+        self.edit_ui.chapters_draft.push(ChapterMarker {
+            start_secs,
+            end_secs: None,
+            title,
+        });
+        self.edit_ui.chapters_draft.sort_by(|a, b| {
+            a.start_secs
+                .partial_cmp(&b.start_secs)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        self.edit_ui.op_error = None;
+        let next_ts = format_timestamp_hms(start_secs + 60.0);
+        self.edit_ui
+            .chapter_time_input
+            .update(cx, |s, cx| s.set_value(next_ts, window, cx));
+        self.edit_ui
+            .chapter_title_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+    }
+
+    pub(in crate::ui) fn import_edit_chapters_text(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let raw = self
+            .edit_ui
+            .chapter_import_input
+            .read(cx)
+            .value()
+            .to_string();
+        // Support both newline-separated and `|`-separated single-line pastes in GPUI InputState
+        let normalized = if raw.contains('\n') {
+            raw
+        } else {
+            raw.replace(" | ", "\n")
+        };
+        match parse_chapter_list_text(&normalized) {
+            Ok(parsed) => {
+                let count = parsed.len();
+                self.edit_ui.chapters_draft = parsed;
+                self.edit_ui.chapters_import_open = false;
+                self.edit_ui.op_error = None;
+                self.edit_ui
+                    .chapter_import_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.set_status(format!("Imported {count} chapter marker(s)."));
+            }
+            Err(err) => {
+                self.edit_ui.op_error = Some(err);
+            }
+        }
+        cx.notify();
     }
 
     pub(in crate::ui) fn run_edit_merge(&mut self, cx: &mut Context<Self>) {
@@ -389,6 +567,107 @@ impl MediaShackApp {
         .detach();
     }
 
+    pub(in crate::ui) fn run_edit_write_chapters(&mut self, cx: &mut Context<Self>) {
+        if self.edit_ui.op_busy {
+            return;
+        }
+        let Some(input_path) = self.effective_chapters_target() else {
+            self.edit_ui.op_error = Some("Select a video clip first.".to_string());
+            cx.notify();
+            return;
+        };
+        let clearing = self.edit_ui.chapters_draft.is_empty();
+        let req = ChaptersRequest {
+            queue_id: self.active_queue_id(),
+            input_path,
+            output_path: None,
+            container: self.edit_ui.chapters_container,
+            chapters: self.edit_ui.chapters_draft.clone(),
+        };
+        self.edit_ui.op_busy = true;
+        self.edit_ui.op_error = None;
+        self.edit_ui.op_result = None;
+        self.edit_ui.op_progress = Some(VideoOpProgress {
+            op_id: String::new(),
+            queue_id: req.queue_id.clone(),
+            kind: "chapters".to_string(),
+            stage: if clearing {
+                "Clearing chapter markers…".to_string()
+            } else {
+                "Writing chapter markers…".to_string()
+            },
+            percent: 0.0,
+            out_time_secs: 0.0,
+            total_duration_secs: None,
+            bytes_written: 0,
+        });
+        cx.notify();
+
+        let progress_slot: Arc<Mutex<Option<VideoOpProgress>>> = Arc::new(Mutex::new(None));
+        let done_flag = Arc::new(AtomicBool::new(false));
+        let poll_slot = progress_slot.clone();
+        let poll_done = done_flag.clone();
+        cx.spawn(async move |this, cx| {
+            while !poll_done.load(Ordering::Acquire) {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let latest = poll_slot.lock().ok().and_then(|g| g.clone());
+                if let Some(prog) = latest {
+                    if this
+                        .update(cx, |app, cx| {
+                            if app.edit_ui.op_busy {
+                                app.edit_ui.op_progress = Some(prog);
+                                cx.notify();
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+
+        let backend = self.backend.clone();
+        let worker_slot = progress_slot;
+        let worker_done = done_flag;
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let out = backend.service.edit_write_chapters(req, move |prog| {
+                        if let Ok(mut g) = worker_slot.lock() {
+                            *g = Some(prog);
+                        }
+                    });
+                    worker_done.store(true, Ordering::Release);
+                    out
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.edit_ui.op_busy = false;
+                app.edit_ui.op_progress = None;
+                match res {
+                    Ok(result) => {
+                        app.set_status(format!(
+                            "Saved chapters to {}",
+                            short_name(&result.output_path)
+                        ));
+                        app.edit_ui.op_result = Some(result);
+                    }
+                    Err(err) => {
+                        app.edit_ui.op_error = Some(err.clone());
+                        app.set_error(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(in crate::ui) fn cancel_edit_op(&mut self, cx: &mut Context<Self>) {
         if self.backend.service.edit_cancel_op(None) {
             self.set_status("Canceling active Edit operation…");
@@ -484,6 +763,25 @@ impl MediaShackApp {
                                 sub_tool == EditSubTool::Rotate,
                                 cx.listener(|this, _, _, cx| {
                                     this.edit_ui.sub_tool = EditSubTool::Rotate;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(choice_pill(
+                                "edit-subtool-chapters",
+                                "Chapters",
+                                sub_tool == EditSubTool::Chapters,
+                                cx.listener(|this, _, _, cx| {
+                                    this.edit_ui.sub_tool = EditSubTool::Chapters;
+                                    if let Some(target) = this.effective_chapters_target() {
+                                        let already_loaded = this
+                                            .edit_ui
+                                            .chapters_inspection
+                                            .as_ref()
+                                            .is_some_and(|i| i.path == target);
+                                        if !already_loaded && !this.edit_ui.chapters_loading {
+                                            this.inspect_edit_chapters(target, cx);
+                                        }
+                                    }
                                     cx.notify();
                                 }),
                             )),
@@ -647,14 +945,20 @@ impl MediaShackApp {
             );
         }
 
-        if sub_tool == EditSubTool::Merge {
-            scroll_col = scroll_col.child(self.render_edit_merge_panel(
-                &all_paths,
-                &included_paths,
-                cx,
-            ));
-        } else {
-            scroll_col = scroll_col.child(self.render_edit_rotate_panel(&all_paths, cx));
+        match sub_tool {
+            EditSubTool::Merge => {
+                scroll_col = scroll_col.child(self.render_edit_merge_panel(
+                    &all_paths,
+                    &included_paths,
+                    cx,
+                ));
+            }
+            EditSubTool::Rotate => {
+                scroll_col = scroll_col.child(self.render_edit_rotate_panel(&all_paths, cx));
+            }
+            EditSubTool::Chapters => {
+                scroll_col = scroll_col.child(self.render_edit_chapters_panel(&all_paths, cx));
+            }
         }
 
         div()
@@ -765,8 +1069,7 @@ impl MediaShackApp {
                     .children(all_paths.iter().enumerate().map(|(idx, path)| {
                         let included = !self.edit_ui.merge_excluded.contains(path)
                             || self.edit_ui.synced_queue_id != self.active_queue_id();
-                        let row_meta = rows
-                            .and_then(|r| r.iter().find(|j| j.source_path == *path));
+                        let row_meta = rows.and_then(|r| r.iter().find(|j| j.source_path == *path));
                         let codec_str = row_meta
                             .map(|r| {
                                 if r.video_codec.is_empty() {
@@ -824,7 +1127,9 @@ impl MediaShackApp {
                                             if this.edit_ui.merge_excluded.contains(&p_toggle) {
                                                 this.edit_ui.merge_excluded.remove(&p_toggle);
                                             } else {
-                                                this.edit_ui.merge_excluded.insert(p_toggle.clone());
+                                                this.edit_ui
+                                                    .merge_excluded
+                                                    .insert(p_toggle.clone());
                                             }
                                             this.edit_ui.preflight = None;
                                             cx.notify();
@@ -1461,6 +1766,445 @@ impl MediaShackApp {
             )
     }
 
+    fn render_edit_chapters_panel(
+        &self,
+        all_paths: &[String],
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let target = self.effective_chapters_target();
+        let target_is_ts = target
+            .as_deref()
+            .is_some_and(|p| is_mpeg_ts_path(Path::new(p)));
+        let suggested_out = target
+            .as_deref()
+            .map(|p| default_chapters_output_path(p, self.edit_ui.chapters_container))
+            .unwrap_or_else(|| "—".to_string());
+        let can_run = target.is_some() && !self.edit_ui.op_busy && !self.edit_ui.chapters_loading;
+        let existing_count = self
+            .edit_ui
+            .chapters_inspection
+            .as_ref()
+            .map(|i| i.chapters.len())
+            .unwrap_or(0);
+        let reload_target = target.clone();
+        let has_preview_time = self.preview.preview_job_id.is_some()
+            && self.preview.preview_time_secs.is_finite()
+            && self.preview.preview_time_secs >= 0.0;
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            // 1. Target Video Picker
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .p(px(14.0))
+                    .rounded(px(12.0))
+                    .bg(Palette::surface())
+                    .border_1()
+                    .border_color(Palette::border())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::text())
+                                    .child(if self.edit_ui.chapters_loading {
+                                        "Target Video · Reading chapters…".to_string()
+                                    } else if let Some(ref insp) = self.edit_ui.chapters_inspection
+                                    {
+                                        format!(
+                                            "Target Video · {} embedded chapter(s)",
+                                            insp.chapters.len()
+                                        )
+                                    } else {
+                                        "Target Video".to_string()
+                                    }),
+                            )
+                            .when_some(reload_target, |el, p_reload| {
+                                el.child(modal_btn(
+                                    "edit-chap-reload",
+                                    if self.edit_ui.chapters_loading {
+                                        "Reading…"
+                                    } else {
+                                        "Reload Chapters"
+                                    },
+                                    false,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.inspect_edit_chapters(p_reload.clone(), cx);
+                                    }),
+                                ))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(6.0))
+                            .children(all_paths.iter().enumerate().map(|(i, p)| {
+                                let is_sel = target.as_deref() == Some(p.as_str());
+                                let p_pick = p.clone();
+                                choice_pill(
+                                    SharedString::from(format!("edit-chap-clip-{i}")),
+                                    short_name(p),
+                                    is_sel,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.inspect_edit_chapters(p_pick.clone(), cx);
+                                    }),
+                                )
+                            })),
+                    ),
+            )
+            // 2. Chapter Markers Editor Card
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .p(px(14.0))
+                    .rounded(px(12.0))
+                    .bg(Palette::surface())
+                    .border_1()
+                    .border_color(Palette::border())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::text())
+                                    .child(format!(
+                                        "Chapter Markers ({})",
+                                        self.edit_ui.chapters_draft.len()
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(modal_btn(
+                                        "edit-chap-toggle-import",
+                                        if self.edit_ui.chapters_import_open {
+                                            "Hide Text Import"
+                                        } else {
+                                            "Import / Export Text"
+                                        },
+                                        false,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.edit_ui.chapters_import_open =
+                                                !this.edit_ui.chapters_import_open;
+                                            if this.edit_ui.chapters_import_open
+                                                && !this.edit_ui.chapters_draft.is_empty()
+                                            {
+                                                let line = format_chapter_list_text(
+                                                    &this.edit_ui.chapters_draft,
+                                                )
+                                                .replace('\n', " | ");
+                                                this.edit_ui.chapter_import_input.update(
+                                                    cx,
+                                                    |s, cx| s.set_value(line, window, cx),
+                                                );
+                                            }
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .when(!self.edit_ui.chapters_draft.is_empty(), |el| {
+                                        el.child(modal_btn(
+                                            "edit-chap-clear-all",
+                                            "Clear All",
+                                            false,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.edit_ui.chapters_draft.clear();
+                                                cx.notify();
+                                            }),
+                                        ))
+                                    }),
+                            ),
+                    )
+                    // Add chapter input row
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .w(px(96.0))
+                                    .flex_shrink_0()
+                                    .child(
+                                        Input::new(&self.edit_ui.chapter_time_input)
+                                            .with_size(ComponentSize::XSmall),
+                                    ),
+                            )
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Input::new(&self.edit_ui.chapter_title_input)
+                                        .with_size(ComponentSize::XSmall),
+                                ),
+                            )
+                            .when(has_preview_time, |el| {
+                                el.child(modal_btn(
+                                    "edit-chap-use-preview-time",
+                                    "Use Preview Time",
+                                    false,
+                                    cx.listener(|this, _, window, cx| {
+                                        let ts = format_timestamp_hms(
+                                            this.preview.preview_time_secs,
+                                        );
+                                        this.edit_ui.chapter_time_input.update(cx, |s, cx| {
+                                            s.set_value(ts, window, cx);
+                                        });
+                                        cx.notify();
+                                    }),
+                                ))
+                            })
+                            .child(modal_btn(
+                                "edit-chap-add-btn",
+                                "+ Add",
+                                false,
+                                cx.listener(|this, _, window, cx| {
+                                    this.add_edit_chapter(window, cx);
+                                }),
+                            )),
+                    )
+                    // Collapsible YouTube-style bulk text import row
+                    .when(self.edit_ui.chapters_import_open, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .p(px(8.0))
+                                .rounded(px(8.0))
+                                .bg(Palette::canvas())
+                                .border_1()
+                                .border_color(Palette::border())
+                                .child(
+                                    div().flex_1().min_w_0().child(
+                                        Input::new(&self.edit_ui.chapter_import_input)
+                                            .with_size(ComponentSize::XSmall),
+                                    ),
+                                )
+                                .child(modal_btn(
+                                    "edit-chap-apply-import",
+                                    "Apply Text",
+                                    false,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.import_edit_chapters_text(window, cx);
+                                    }),
+                                )),
+                        )
+                    })
+                    // Chapter list or clean empty state
+                    .when(self.edit_ui.chapters_draft.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .p(px(10.0))
+                                .rounded(px(8.0))
+                                .bg(Palette::canvas())
+                                .border_1()
+                                .border_color(Palette::border())
+                                .text_xs()
+                                .text_color(Palette::muted())
+                                .child(if existing_count > 0 {
+                                    "All chapters removed from draft. Save to write a clean copy with chapters cleared, or add new markers above."
+                                } else {
+                                    "No chapter markers yet. Enter a timestamp (MM:SS or HH:MM:SS) and title above, or use Import / Export Text."
+                                }),
+                        )
+                    })
+                    .children(self.edit_ui.chapters_draft.iter().enumerate().map(
+                        |(idx, ch)| {
+                            div()
+                                .id(SharedString::from(format!("edit-chap-row-{idx}")))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .rounded(px(8.0))
+                                .bg(Palette::canvas())
+                                .border_1()
+                                .border_color(Palette::border())
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .w(px(22.0))
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(Palette::muted())
+                                                .child(format!("#{}", idx + 1)),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(6.0))
+                                                .py(px(2.0))
+                                                .rounded(px(5.0))
+                                                .bg(Palette::accent_soft())
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(Palette::accent_text())
+                                                .child(format_timestamp_hms(ch.start_secs)),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .text_color(Palette::text())
+                                                .truncate()
+                                                .child(ch.title.clone()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("edit-chap-del-{idx}")))
+                                        .w(px(22.0))
+                                        .h(px(22.0))
+                                        .rounded(px(5.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(Palette::hover_bg()))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if idx < this.edit_ui.chapters_draft.len() {
+                                                this.edit_ui.chapters_draft.remove(idx);
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .child(lucide_icon(IconName::X, 12.0, Palette::muted())),
+                                )
+                        },
+                    )),
+            )
+            // 3. Output Container & Single Primary CTA Card
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .p(px(14.0))
+                    .rounded(px(12.0))
+                    .bg(Palette::surface())
+                    .border_1()
+                    .border_color(Palette::border())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::muted())
+                                    .child("Output Container"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(4.0))
+                                    .child(choice_pill(
+                                        "edit-cc-mkv",
+                                        "MKV (Recommended)",
+                                        self.edit_ui.chapters_container == ContainerFormat::Mkv,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.edit_ui.chapters_container = ContainerFormat::Mkv;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(choice_pill(
+                                        "edit-cc-mp4",
+                                        "MP4 (+faststart)",
+                                        self.edit_ui.chapters_container == ContainerFormat::Mp4,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.edit_ui.chapters_container = ContainerFormat::Mp4;
+                                            cx.notify();
+                                        }),
+                                    )),
+                            ),
+                    )
+                    .when(target_is_ts, |el| {
+                        el.child(
+                            div()
+                                .p(px(8.0))
+                                .rounded(px(7.0))
+                                .bg(Palette::warn_soft())
+                                .border_1()
+                                .border_color(Palette::warn())
+                                .text_xs()
+                                .text_color(Palette::warn())
+                                .child(format!(
+                                    "MPEG-TS / M2TS containers do not support embedded chapters; saving will losslessly remux to .{}.",
+                                    self.edit_ui.chapters_container.ext()
+                                )),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .pt(px(4.0))
+                            .border_t_1()
+                            .border_color(Palette::border())
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(Palette::muted())
+                                    .truncate()
+                                    .child(format!("Output: {suggested_out}")),
+                            )
+                            .child(
+                                div()
+                                    .when(!can_run, |d| d.opacity(0.5))
+                                    .child(modal_btn(
+                                        "edit-run-chapters-btn",
+                                        if self.edit_ui.op_busy {
+                                            "Saving…".to_string()
+                                        } else if self.edit_ui.chapters_draft.is_empty()
+                                            && existing_count > 0
+                                        {
+                                            "Clear Chapters (Lossless)".to_string()
+                                        } else {
+                                            "Save Chapters (Lossless)".to_string()
+                                        },
+                                        true,
+                                        cx.listener(move |this, _, _, cx| {
+                                            if can_run {
+                                                this.run_edit_write_chapters(cx);
+                                            }
+                                        }),
+                                    )),
+                            ),
+                    ),
+            )
+    }
+
     pub(in crate::ui) fn render_edit_setup_panel(
         &self,
         el: Stateful<Div>,
@@ -1507,7 +2251,13 @@ impl MediaShackApp {
                     div()
                         .text_xs()
                         .text_color(Palette::muted())
-                        .child("• Non-destructive: Outputs are written atomically beside the first input clip so originals stay untouched."),
+                        .child("• Chapters: Inspect, add, or import YouTube-style timestamp lists (00:00 Intro) and save chapter markers losslessly into MKV or MP4."),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(Palette::muted())
+                        .child("• Non-destructive: Outputs are written atomically beside the input clip so originals stay untouched."),
                 ),
         )
     }

@@ -59,7 +59,7 @@ SHARED_CAPABILITIES = [
     ("face_engine", ["faces_set_engine_mode", "faces_purge_all_biometrics"], ["faces_set_engine_mode", "faces_purge_all_biometrics"]),
     ("ocr_review_queue", ["ocr_list_detections"], ["ocr_list_detections"]),
     ("persisted_ui_filters", ["save_ui_filters", "get_ui_filters"], ["save_ui_filters", "get_ui_filters"]),
-    ("edit_video_ops", ["edit_analyze_merge", "edit_run_merge", "edit_run_rotate", "edit_cancel_op"], ["edit_analyze_merge", "edit_run_merge", "edit_run_rotate", "edit_cancel_op"]),
+    ("edit_video_ops", ["edit_analyze_merge", "edit_run_merge", "edit_run_rotate", "edit_inspect_chapters", "edit_write_chapters", "edit_cancel_op"], ["edit_analyze_merge", "edit_run_merge", "edit_run_rotate", "edit_inspect_chapters", "edit_write_chapters", "edit_cancel_op"]),
 ]
 
 CANONICAL_PALETTE_IDS = [

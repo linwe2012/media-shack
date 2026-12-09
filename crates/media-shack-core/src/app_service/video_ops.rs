@@ -1,9 +1,10 @@
-//! AppService façade methods for the Edit workspace (Merge & Rotate video operations).
+//! AppService façade methods for the Edit workspace (Merge, Rotate & Chapters video operations).
 
 use super::AppService;
 use crate::video_ops::{
-    analyze_merge_inputs, run_merge_operation, run_rotate_operation, MergePreflightReport,
-    MergeRequest, RotateRequest, VideoOpProgress, VideoOpResult,
+    analyze_merge_inputs, inspect_video_chapters, run_chapters_operation, run_merge_operation,
+    run_rotate_operation, ChaptersRequest, MergePreflightReport, MergeRequest, RotateRequest,
+    VideoChaptersInspection, VideoOpProgress, VideoOpResult,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -61,6 +62,33 @@ impl AppService {
             map.insert(op_id.clone(), cancel_flag.clone());
         }
         let res = run_rotate_operation(&ffmpeg, &ffprobe, &op_id, &req, &cancel_flag, &on_progress);
+        if let Ok(mut map) = self.active_video_ops.lock() {
+            map.remove(&op_id);
+        }
+        res
+    }
+
+    pub fn edit_inspect_chapters(
+        &self,
+        input_path: String,
+    ) -> Result<VideoChaptersInspection, String> {
+        let (_, ffprobe) = self.require_ffmpeg_and_ffprobe()?;
+        inspect_video_chapters(&ffprobe, &input_path)
+    }
+
+    pub fn edit_write_chapters(
+        &self,
+        req: ChaptersRequest,
+        on_progress: impl Fn(VideoOpProgress) + Send + Sync,
+    ) -> Result<VideoOpResult, String> {
+        let (ffmpeg, ffprobe) = self.require_ffmpeg_and_ffprobe()?;
+        let op_id = Uuid::new_v4().to_string();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        if let Ok(mut map) = self.active_video_ops.lock() {
+            map.insert(op_id.clone(), cancel_flag.clone());
+        }
+        let res =
+            run_chapters_operation(&ffmpeg, &ffprobe, &op_id, &req, &cancel_flag, &on_progress);
         if let Ok(mut map) = self.active_video_ops.lock() {
             map.remove(&op_id);
         }

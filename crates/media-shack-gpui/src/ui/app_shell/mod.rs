@@ -868,7 +868,7 @@ impl MediaShackApp {
             library_ui,
             tasks_ui: TasksUiState::default(),
             queue_ui: QueuePageState::default(),
-            edit_ui: EditUiState::default(),
+            edit_ui: EditUiState::new(window, cx),
         };
         if let Some(val) = initial_ui_filters.as_ref() {
             app.apply_persisted_ui_filters_value(val);

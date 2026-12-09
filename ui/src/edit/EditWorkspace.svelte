@@ -7,14 +7,26 @@
   import SwitchRow from "../components/SwitchRow.svelte";
   import {
     editWorkspaceState,
+    formatChapterLines,
+    formatChapterTimestamp,
     isMpegTsPath,
     naturalCompareStrings,
+    parseChapterLines,
+    parseChapterTimestamp,
+    type ChapterMarker,
     type EditSubTool,
     type MergeMode,
     type MergePreflightReport,
     type RotateMode,
+    type VideoChaptersInspection,
     type VideoOpResult,
   } from "./edit-workspace.svelte";
+
+  interface ChapterDraftRow {
+    uid: number;
+    timeText: string;
+    title: string;
+  }
 
   const queue = $derived(editWorkspaceState.queue);
   const jobs = $derived(editWorkspaceState.jobs);
@@ -45,6 +57,22 @@
   let rotateContainer = $state<ContainerFormat>("mkv");
   let rotateOutputPath = $state("");
 
+  // Chapters & Markers state (preserved across tool switches)
+  let chaptersJobId = $state<string | null>(null);
+  let chaptersInspection = $state<VideoChaptersInspection | null>(null);
+  let chaptersLoading = $state(false);
+  let chaptersInspectError = $state<string | null>(null);
+  let lastInspectedChaptersPath = $state("");
+  let chaptersDraft = $state<ChapterDraftRow[]>([]);
+  let nextChapterUid = 1;
+  let newChapterTime = $state("00:00");
+  let newChapterTitle = $state("");
+  let chapterFormError = $state<string | null>(null);
+  let chaptersImportOpen = $state(false);
+  let chaptersImportText = $state("");
+  let chaptersContainer = $state<ContainerFormat>("mkv");
+  let chaptersOutputPath = $state("");
+
   // Shared execution state
   let runningKind = $state<EditSubTool | null>(null);
   let canceling = $state(false);
@@ -74,11 +102,19 @@
       lastAnalyzedSig = "";
       mergeOutputPath = "";
       rotateOutputPath = "";
+      chaptersInspection = null;
+      chaptersInspectError = null;
+      lastInspectedChaptersPath = "";
+      chaptersDraft = [];
+      chaptersOutputPath = "";
+      chapterFormError = null;
       lastResult = null;
       lastError = null;
-      rotateJobId = editWorkspaceState.selectedJobId && currentSet.has(editWorkspaceState.selectedJobId)
+      const defaultJobId = editWorkspaceState.selectedJobId && currentSet.has(editWorkspaceState.selectedJobId)
         ? editWorkspaceState.selectedJobId
         : (naturallySorted[0] ?? null);
+      rotateJobId = defaultJobId;
+      chaptersJobId = defaultJobId;
       return;
     }
 
@@ -102,12 +138,20 @@
           ? editWorkspaceState.selectedJobId
           : (orderedIds[0] ?? null);
     }
+
+    if (!chaptersJobId || !currentSet.has(chaptersJobId)) {
+      chaptersJobId =
+        editWorkspaceState.selectedJobId && currentSet.has(editWorkspaceState.selectedJobId)
+          ? editWorkspaceState.selectedJobId
+          : (orderedIds[0] ?? null);
+    }
   });
 
   $effect(() => {
     const extSel = editWorkspaceState.selectedJobId;
     if (extSel && jobById.has(extSel)) {
       rotateJobId = extSel;
+      chaptersJobId = extSel;
     }
   });
 
@@ -137,6 +181,9 @@
     return vStream?.rotation ?? null;
   });
 
+  const chaptersJob = $derived(chaptersJobId ? (jobById.get(chaptersJobId) ?? null) : null);
+  const chaptersIsTs = $derived(chaptersJob ? isMpegTsPath(chaptersJob.source_path) : false);
+
   $effect(() => {
     if (editWorkspaceState.activeTool !== "merge") return;
     const paths = selectedMergePaths;
@@ -152,6 +199,14 @@
       void runPreflightCheck(paths, sig);
     }, 220);
     return () => clearTimeout(timer);
+  });
+
+  $effect(() => {
+    if (editWorkspaceState.activeTool !== "chapters") return;
+    const job = chaptersJob;
+    if (!job || !hooks) return;
+    if (job.source_path === lastInspectedChaptersPath) return;
+    void inspectChaptersForPath(job.source_path);
   });
 
   async function runPreflightCheck(paths: string[], sig: string): Promise<void> {
@@ -175,6 +230,36 @@
     } finally {
       if (mergePathsSig === sig) {
         analyzing = false;
+      }
+    }
+  }
+
+  async function inspectChaptersForPath(path: string): Promise<void> {
+    if (!hooks) return;
+    chaptersLoading = true;
+    chaptersInspectError = null;
+    chapterFormError = null;
+    try {
+      const insp = await hooks.invoke<VideoChaptersInspection>("edit_inspect_chapters", {
+        inputPath: path,
+      });
+      if (chaptersJob?.source_path !== path) return;
+      chaptersInspection = insp;
+      lastInspectedChaptersPath = path;
+      chaptersContainer = insp.recommended_container;
+      chaptersDraft = insp.chapters.map((c) => ({
+        uid: nextChapterUid++,
+        timeText: formatChapterTimestamp(c.start_secs),
+        title: c.title,
+      }));
+      chaptersImportText = formatChapterLines(insp.chapters);
+    } catch (err) {
+      if (chaptersJob?.source_path === path) {
+        chaptersInspectError = String(err);
+      }
+    } finally {
+      if (chaptersJob?.source_path === path) {
+        chaptersLoading = false;
       }
     }
   }
@@ -214,6 +299,98 @@
     orderedIds = next;
   }
 
+  function addChapterRow(): void {
+    chapterFormError = null;
+    const secs = parseChapterTimestamp(newChapterTime);
+    if (secs === null) {
+      chapterFormError = `Invalid timestamp "${newChapterTime}". Use MM:SS or HH:MM:SS.`;
+      return;
+    }
+    const title = newChapterTitle.trim() || `Chapter ${chaptersDraft.length + 1}`;
+    const next = [
+      ...chaptersDraft,
+      { uid: nextChapterUid++, timeText: formatChapterTimestamp(secs), title },
+    ];
+    next.sort((a, b) => (parseChapterTimestamp(a.timeText) ?? 0) - (parseChapterTimestamp(b.timeText) ?? 0));
+    chaptersDraft = next;
+    newChapterTitle = "";
+    newChapterTime = formatChapterTimestamp(secs + 60);
+  }
+
+  function removeChapterRow(uid: number): void {
+    chaptersDraft = chaptersDraft.filter((r) => r.uid !== uid);
+    chapterFormError = null;
+  }
+
+  function sortChaptersByTime(): void {
+    chapterFormError = null;
+    const sorted = [...chaptersDraft].sort((a, b) => {
+      const ta = parseChapterTimestamp(a.timeText) ?? Number.MAX_SAFE_INTEGER;
+      const tb = parseChapterTimestamp(b.timeText) ?? Number.MAX_SAFE_INTEGER;
+      return ta - tb;
+    });
+    chaptersDraft = sorted;
+  }
+
+  function clearAllChapters(): void {
+    chaptersDraft = [];
+    chapterFormError = null;
+  }
+
+  function collectValidChapters(): { markers: ChapterMarker[]; error: string | null } {
+    const markers: ChapterMarker[] = [];
+    for (let i = 0; i < chaptersDraft.length; i++) {
+      const row = chaptersDraft[i];
+      const secs = parseChapterTimestamp(row.timeText);
+      if (secs === null) {
+        return {
+          markers: [],
+          error: `Chapter #${i + 1} has an invalid timestamp "${row.timeText}". Use MM:SS or HH:MM:SS.`,
+        };
+      }
+      markers.push({
+        start_secs: secs,
+        end_secs: null,
+        title: row.title.trim() || `Chapter ${i + 1}`,
+      });
+    }
+    markers.sort((a, b) => a.start_secs - b.start_secs);
+    for (let i = 1; i < markers.length; i++) {
+      if (Math.round(markers[i].start_secs * 1000) <= Math.round(markers[i - 1].start_secs * 1000)) {
+        return {
+          markers: [],
+          error: `Duplicate chapter timestamp at ${formatChapterTimestamp(markers[i].start_secs)}.`,
+        };
+      }
+    }
+    return { markers, error: null };
+  }
+
+  function applyImportedChapters(): void {
+    chapterFormError = null;
+    const parsed = parseChapterLines(chaptersImportText);
+    if (parsed.error) {
+      chapterFormError = parsed.error;
+      return;
+    }
+    chaptersDraft = parsed.chapters.map((c) => ({
+      uid: nextChapterUid++,
+      timeText: formatChapterTimestamp(c.start_secs),
+      title: c.title,
+    }));
+    chaptersImportOpen = false;
+    showToast(`Imported ${parsed.chapters.length} chapter marker${parsed.chapters.length === 1 ? "" : "s"}.`, "info");
+  }
+
+  function syncDraftToImportText(): void {
+    const { markers, error } = collectValidChapters();
+    if (error) {
+      chapterFormError = error;
+      return;
+    }
+    chaptersImportText = formatChapterLines(markers);
+  }
+
   async function browseMergeOutput(): Promise<void> {
     if (!hooks) return;
     const def = mergeOutputPath.trim() || preflight?.suggested_output_path || `merged.${mergeContainer}`;
@@ -227,6 +404,14 @@
     const def = rotateOutputPath.trim() || `${base}.rotated.${rotateContainer}`;
     const picked = await hooks.saveDialog(def);
     if (picked) rotateOutputPath = picked;
+  }
+
+  async function browseChaptersOutput(): Promise<void> {
+    if (!hooks || !chaptersJob) return;
+    const base = chaptersJob.source_path.replace(/\.[^.\\/]+$/, "");
+    const def = chaptersOutputPath.trim() || chaptersInspection?.suggested_output_path || `${base}.chapters.${chaptersContainer}`;
+    const picked = await hooks.saveDialog(def);
+    if (picked) chaptersOutputPath = picked;
   }
 
   async function startMerge(): Promise<void> {
@@ -309,6 +494,56 @@
     }
   }
 
+  async function startWriteChapters(): Promise<void> {
+    if (!hooks || !queue || !chaptersJob || runningKind) return;
+    chapterFormError = null;
+    const { markers, error } = collectValidChapters();
+    if (error) {
+      chapterFormError = error;
+      return;
+    }
+    runningKind = "chapters";
+    canceling = false;
+    lastResult = null;
+    lastError = null;
+    editWorkspaceState.progress = {
+      op_id: "",
+      queue_id: queue.id,
+      kind: "chapters",
+      stage: markers.length === 0 ? "Clearing chapter markers…" : "Writing chapter markers…",
+      percent: 0,
+      out_time_secs: 0,
+      total_duration_secs: chaptersInspection?.duration_secs ?? chaptersJob.probe?.format.duration_secs ?? null,
+      bytes_written: 0,
+    };
+    try {
+      const res = await hooks.invoke<VideoOpResult>("edit_write_chapters", {
+        req: {
+          queue_id: queue.id,
+          input_path: chaptersJob.source_path,
+          output_path: chaptersOutputPath.trim() ? chaptersOutputPath.trim() : null,
+          container: chaptersContainer,
+          chapters: markers,
+        },
+      });
+      lastResult = res;
+      showToast(
+        markers.length === 0
+          ? `Cleared chapters in ${fileNameOf(res.output_path)}`
+          : `Saved ${markers.length} chapter${markers.length === 1 ? "" : "s"} to ${fileNameOf(res.output_path)}`,
+        "success",
+      );
+    } catch (err) {
+      const msg = String(err);
+      lastError = msg;
+      showToast(msg, msg.toLowerCase().includes("cancel") ? "info" : "warn");
+    } finally {
+      runningKind = null;
+      canceling = false;
+      editWorkspaceState.progress = null;
+    }
+  }
+
   async function cancelActiveOp(): Promise<void> {
     if (!hooks || !runningKind || canceling) return;
     canceling = true;
@@ -334,7 +569,7 @@
     <div>
       <h2 class="edit-ws-title">Edit Videos</h2>
       <p class="muted edit-ws-sub">
-        Fast, lossless stream merging for TS/M2TS/MP4 clips and instant metadata rotation or pixel-baked flip.
+        Fast, lossless stream merging, instant rotation or flip, and chapter marker editing for MKV/MP4/TS clips.
       </p>
     </div>
     <SegmentedControl
@@ -342,6 +577,7 @@
       options={[
         { value: "merge", label: "Merge Clips" },
         { value: "rotate", label: "Rotate / Flip" },
+        { value: "chapters", label: "Chapters" },
       ]}
       value={editWorkspaceState.activeTool}
       onchange={(v) => {
@@ -619,7 +855,7 @@
       </div>
     </div>
 
-  {:else}
+  {:else if editWorkspaceState.activeTool === "rotate"}
     <div class="edit-grid">
       <div class="edit-card edit-clips-card">
         <span class="setup-kicker" style="margin:0;">Select Clip to Rotate / Flip ({orderedClips.length})</span>
@@ -749,6 +985,252 @@
           onclick={() => { void startRotate(); }}
         >
           {runningKind === "rotate" ? "Applying…" : "Apply Rotation"}
+        </button>
+      </div>
+    </div>
+
+  {:else}
+    <div class="edit-grid">
+      <div class="edit-card edit-clips-card">
+        <div class="edit-row-between">
+          <span class="setup-kicker" style="margin:0;">Select Video ({orderedClips.length})</span>
+          {#if chaptersJob}
+            <button
+              type="button"
+              class="btn btn-sm btn-ghost"
+              disabled={chaptersLoading}
+              onclick={() => {
+                if (chaptersJob) void inspectChaptersForPath(chaptersJob.source_path);
+              }}
+            >
+              {chaptersLoading ? "Reading…" : "Reload Chapters"}
+            </button>
+          {/if}
+        </div>
+        <div class="edit-clip-list" role="listbox" aria-label="Clips for chapters">
+          {#each orderedClips as clip (clip.id)}
+            {@const isSel = chaptersJobId === clip.id}
+            {@const vid = clip.probe?.streams.find((s) => s.codec_type === "video" && s.disposition.attached_pic === 0)}
+            {@const chapCount = clip.probe?.chapters?.length ?? 0}
+            <button
+              type="button"
+              role="option"
+              aria-selected={isSel}
+              class="edit-clip-row edit-clip-pick"
+              class:is-selected={isSel}
+              onclick={() => {
+                chaptersJobId = clip.id;
+                chaptersOutputPath = "";
+                hooks?.selectJob(clip.id);
+              }}
+            >
+              <span class="edit-clip-main">
+                <span class="truncate" style="font-weight:600;font-size:12.5px;">{fileNameOf(clip.source_path)}</span>
+                <span class="muted tabular-nums" style="font-size:11px;">
+                  {formatBytes(clip.input_bytes)}
+                  {#if clip.probe?.format.duration_secs} · {formatDuration(clip.probe.format.duration_secs)}{/if}
+                  {#if vid?.codec_name} · {vid.codec_name.toUpperCase()}{/if}
+                </span>
+              </span>
+              {#if chapCount > 0}
+                <span class="badge badge-ok">{chapCount} ch</span>
+              {/if}
+              {#if isMpegTsPath(clip.source_path)}
+                <span class="badge">TS/M2TS</span>
+              {/if}
+            </button>
+          {/each}
+        </div>
+      </div>
+
+      <div class="edit-card edit-options-card">
+        <div class="edit-row-between" style="gap:8px;flex-wrap:wrap;">
+          <span class="setup-kicker" style="margin:0;">Chapter Markers ({chaptersDraft.length})</span>
+          <div class="inline-row" style="gap:4px;">
+            <button
+              type="button"
+              class="btn btn-sm btn-ghost"
+              onclick={() => {
+                chaptersImportOpen = !chaptersImportOpen;
+                if (chaptersImportOpen) syncDraftToImportText();
+              }}
+            >
+              {chaptersImportOpen ? "Hide Text List" : "Import / Export List"}
+            </button>
+            {#if chaptersDraft.length > 1}
+              <button type="button" class="btn btn-sm btn-ghost" onclick={sortChaptersByTime}>
+                Sort
+              </button>
+            {/if}
+            {#if chaptersDraft.length > 0}
+              <button type="button" class="btn btn-sm btn-ghost" onclick={clearAllChapters}>
+                Clear All
+              </button>
+            {/if}
+          </div>
+        </div>
+
+        {#if chaptersJob}
+          <div class="edit-target-pill">
+            <div class="truncate" style="font-weight:600;font-size:12px;">{fileNameOf(chaptersJob.source_path)}</div>
+            <div class="muted tabular-nums" style="font-size:11px;">
+              {#if chaptersLoading}
+                Reading embedded chapters…
+              {:else if chaptersInspection}
+                {chaptersInspection.chapters.length} embedded chapter{chaptersInspection.chapters.length === 1 ? "" : "s"}
+                {#if chaptersInspection.duration_secs} · Duration {formatDuration(chaptersInspection.duration_secs)}{/if}
+              {:else}
+                Ready to add chapter markers
+              {/if}
+            </div>
+          </div>
+        {/if}
+
+        {#if chaptersInspectError}
+          <div style="color:var(--err);font-size:11.5px;">Failed reading chapters: {chaptersInspectError}</div>
+        {/if}
+
+        {#if chaptersIsTs}
+          <div class="edit-info-notice">
+            MPEG-TS / M2TS containers do not support embedded chapters. Saving will losslessly remux streams into <strong>.{chaptersContainer}</strong> with your chapter markers.
+          </div>
+        {/if}
+
+        <div class="edit-chapter-add-row">
+          <input
+            type="text"
+            class="full-input mono"
+            style="width:96px;flex:0 0 96px;"
+            placeholder="00:00"
+            aria-label="New chapter timestamp"
+            bind:value={newChapterTime}
+            onkeydown={(e) => { if (e.key === "Enter") { e.preventDefault(); addChapterRow(); } }}
+          />
+          <input
+            type="text"
+            class="full-input"
+            placeholder="Chapter title (e.g. Intro, Scene 2)"
+            aria-label="New chapter title"
+            bind:value={newChapterTitle}
+            onkeydown={(e) => { if (e.key === "Enter") { e.preventDefault(); addChapterRow(); } }}
+          />
+          <button
+            type="button"
+            class="btn btn-sm btn-secondary"
+            disabled={!chaptersJob}
+            onclick={addChapterRow}
+          >
+            + Add
+          </button>
+        </div>
+
+        {#if chaptersImportOpen}
+          <div class="edit-import-box">
+            <label class="field-label" for="edit-chapters-bulk">YouTube-style Chapter List (one per line: MM:SS Title)</label>
+            <textarea
+              id="edit-chapters-bulk"
+              class="full-input mono"
+              rows="5"
+              placeholder={"00:00 Intro\n01:25 Main Topic\n05:10 Summary"}
+              bind:value={chaptersImportText}
+            ></textarea>
+            <div class="inline-row" style="gap:6px;justify-content:flex-end;">
+              <button type="button" class="btn btn-sm btn-ghost" onclick={syncDraftToImportText}>
+                Load Current
+              </button>
+              <button type="button" class="btn btn-sm btn-secondary" onclick={applyImportedChapters}>
+                Apply List
+              </button>
+            </div>
+          </div>
+        {/if}
+
+        {#if chapterFormError}
+          <div style="color:var(--err);font-size:11.5px;">{chapterFormError}</div>
+        {/if}
+
+        <div class="edit-chapter-list" role="list">
+          {#if chaptersDraft.length === 0}
+            <div class="edit-empty-chapters muted">
+              {#if chaptersInspection && chaptersInspection.chapters.length > 0}
+                All chapters removed from draft. Save to write a clean copy with chapters stripped, or add new markers above.
+              {:else}
+                No chapter markers yet. Add a timestamp and title above, or paste a list via <strong>Import / Export List</strong>.
+              {/if}
+            </div>
+          {:else}
+            {#each chaptersDraft as row, idx (row.uid)}
+              <div class="edit-chapter-row" role="listitem">
+                <span class="edit-clip-idx mono muted">{idx + 1}</span>
+                <input
+                  type="text"
+                  class="full-input mono edit-chapter-time"
+                  aria-label={`Chapter ${idx + 1} timestamp`}
+                  bind:value={row.timeText}
+                />
+                <input
+                  type="text"
+                  class="full-input edit-chapter-title"
+                  aria-label={`Chapter ${idx + 1} title`}
+                  bind:value={row.title}
+                />
+                <button
+                  type="button"
+                  class="btn btn-sm btn-ghost"
+                  title="Remove chapter"
+                  aria-label={`Remove chapter ${idx + 1}`}
+                  onclick={() => removeChapterRow(row.uid)}
+                >×</button>
+              </div>
+            {/each}
+          {/if}
+        </div>
+
+        <div class="field-block">
+          <span class="field-label">Output Container</span>
+          <SegmentedControl
+            variant="grid"
+            columns={2}
+            ariaLabel="Chapters Output Container"
+            options={[
+              { value: "mkv", label: "MKV (Recommended)" },
+              { value: "mp4", label: "MP4 (+faststart)" },
+            ]}
+            value={chaptersContainer}
+            onchange={(v) => { chaptersContainer = v as ContainerFormat; }}
+          />
+        </div>
+
+        <div class="field-block">
+          <label class="field-label" for="edit-chapters-out">Output File (optional)</label>
+          <div class="inline-row" style="gap:6px;">
+            <input
+              id="edit-chapters-out"
+              type="text"
+              class="full-input mono"
+              placeholder={chaptersInspection?.suggested_output_path || "Auto-named next to source clip"}
+              bind:value={chaptersOutputPath}
+            />
+            <button type="button" class="btn btn-sm btn-secondary" disabled={!chaptersJob} onclick={() => { void browseChaptersOutput(); }}>
+              Browse…
+            </button>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          class="btn btn-primary"
+          style="width:100%;justify-content:center;margin-top:4px;"
+          disabled={Boolean(runningKind) || !chaptersJob || chaptersLoading}
+          onclick={() => { void startWriteChapters(); }}
+        >
+          {#if runningKind === "chapters"}
+            Saving Chapters…
+          {:else if chaptersDraft.length === 0 && (chaptersInspection?.chapters.length ?? 0) > 0}
+            Clear Chapters (Lossless)
+          {:else}
+            Save Chapters (Lossless)
+          {/if}
         </button>
       </div>
     </div>
@@ -929,5 +1411,55 @@
     border: 1px solid rgba(167, 139, 250, 0.35);
     font-size: 11.5px;
     line-height: 1.4;
+  }
+
+  .edit-chapter-add-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .edit-import-box {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+  }
+
+  .edit-chapter-list {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    max-height: 260px;
+    overflow-y: auto;
+  }
+
+  .edit-chapter-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .edit-chapter-time {
+    width: 92px;
+    flex: 0 0 92px;
+    font-size: 12px;
+  }
+
+  .edit-chapter-title {
+    flex: 1;
+    min-width: 0;
+    font-size: 12px;
+  }
+
+  .edit-empty-chapters {
+    padding: 12px 10px;
+    border-radius: 8px;
+    border: 1px dashed var(--border);
+    font-size: 11.5px;
+    line-height: 1.45;
   }
 </style>

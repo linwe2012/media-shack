@@ -3430,24 +3430,6 @@ pub async fn get_job_detail(
         .map_err(|e| format!("get_job_detail task failed: {e}"))?
 }
 
-fn system_time_to_nanos(t: std::time::SystemTime) -> i64 {
-    t.duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
-        .unwrap_or(0)
-}
-
-#[derive(Debug, Clone, serde::Serialize)]
-struct RescanProgressPayload {
-    queue_id: String,
-    root_path: Option<String>,
-    dirs_checked: usize,
-    percent: u8,
-    current_dir: String,
-    stage: String,
-    detail: String,
-    active: bool,
-}
-
 #[tauri::command]
 pub async fn rescan_tab_folders(
     app: tauri::AppHandle,
@@ -3455,299 +3437,15 @@ pub async fn rescan_tab_folders(
     queue_id: String,
     root_path: Option<String>,
 ) -> Result<RescanDeltaReport, String> {
-    let db = state.scheduler.db.clone();
-    let ffprobe_path = state
-        .scheduler
-        .tool_status
-        .lock()
-        .ok()
-        .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffprobe_path)));
-    let qid_clone = queue_id.clone();
+    let svc = state.service.clone();
     let app_for_emit = app.clone();
-    let root_for_emit = root_path.clone();
-    let report = tokio::task::spawn_blocking(move || -> Result<RescanDeltaReport, String> {
-        let t0 = std::time::Instant::now();
-        let queue = db.get_queue(&qid_clone)?.ok_or_else(|| "Queue not found".to_string())?;
-        let existing_jobs = db.list_jobs_for_queue(&qid_clone)?;
-        let prev_dir_mtimes = db.get_tab_dir_mtimes(&qid_clone)?;
-        let scoped_root = root_path.as_deref().map(str::trim)
-            .filter(|s| !s.is_empty() && !s.starts_with("mock://"));
-        let mut dedup_roots: Vec<PathBuf> = Vec::new();
-        if let Some(rp) = scoped_root {
-            let p = PathBuf::from(rp);
-            if p.is_dir() { dedup_roots.push(p); }
-            else if let Some(parent) = p.parent().filter(|p| p.is_dir()) { dedup_roots.push(parent.to_path_buf()); }
-        } else {
-            let mut root_set: HashSet<PathBuf> = HashSet::new();
-            for j in &existing_jobs {
-                if let Some(sr) = &j.source_root {
-                    let p = PathBuf::from(sr);
-                    if !sr.starts_with("mock://") && p.is_dir() { root_set.insert(p); continue; }
-                }
-                if !j.source_path.starts_with("mock://") {
-                    if let Some(parent) = Path::new(&j.source_path).parent().filter(|p| p.is_dir()) { root_set.insert(parent.to_path_buf()); }
-                }
-            }
-            let mut roots: Vec<PathBuf> = root_set.into_iter().collect();
-            roots.sort_by_key(|p| p.components().count());
-            for r in roots {
-                if !dedup_roots.iter().any(|anc| r.starts_with(anc)) { dedup_roots.push(r); }
-            }
-        }
-        if dedup_roots.is_empty() {
-            return Ok(RescanDeltaReport { queue_id: qid_clone, roots_scanned: 0, dirs_checked: 0,
-                dirs_skipped_unchanged: 0, added_count: 0, updated_count: 0, removed_count: 0,
-                unchanged_count: existing_jobs.len(), elapsed_ms: t0.elapsed().as_millis() as u64 });
-        }
-        let mut reserved_dests: HashSet<String> = HashSet::new();
-        let dest_root = queue.destination_root.as_deref().filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from).unwrap_or_else(|| dedup_roots[0].clone());
-        let recipe = queue.recipe.clone();
-        let mut next_pos = db.next_job_position(&qid_clone)?;
-        let batch_id = Uuid::new_v4().to_string();
-        let now = Utc::now().timestamp();
-        let mut next_dir_mtimes: HashMap<String, i64> = HashMap::new();
-        if scoped_root.is_some() {
-            for (dir, mtime) in &prev_dir_mtimes {
-                if !dedup_roots.iter().any(|r| Path::new(dir).starts_with(r)) { next_dir_mtimes.insert(dir.clone(), *mtime); }
-            }
-        }
-        let mut visited_dirs = HashSet::new();
-        let mut discovered_paths: Vec<PathBuf> = Vec::new();
-        let mut dirs_checked = 0usize;
-        let mut last_emit = std::time::Instant::now();
-        let total_roots = dedup_roots.len();
-        let _ = app_for_emit.emit(
-            "rescan_progress",
-            RescanProgressPayload {
-                queue_id: qid_clone.clone(),
-                root_path: root_for_emit.clone(),
-                dirs_checked: 0,
-                percent: 5,
-                current_dir: dedup_roots[0].to_string_lossy().to_string(),
-                stage: "Scanning folders".to_string(),
-                detail: format!("Walking folders under {}", dedup_roots[0].to_string_lossy()),
-                active: true,
-            },
-        );
-        for (root_idx, root) in dedup_roots.iter().enumerate() {
-            let mut stack = vec![root.clone()];
-            while let Some(dir) = stack.pop() {
-                let dir_str = dir.to_string_lossy().to_string();
-                if !visited_dirs.insert(dir_str.clone()) { continue; }
-                let dir_meta = match std::fs::metadata(&dir) { Ok(m) => m, Err(_) => continue };
-                let mtime_ns = dir_meta.modified().map(system_time_to_nanos).unwrap_or(0);
-                next_dir_mtimes.insert(dir_str.clone(), mtime_ns);
-                dirs_checked += 1;
-                if last_emit.elapsed().as_millis() >= 100 {
-                    last_emit = std::time::Instant::now();
-                    let pct = ((dirs_checked * 40) / (dirs_checked + stack.len() + total_roots.saturating_sub(root_idx + 1)).max(1) + 5).clamp(5, 45) as u8;
-                    let _ = app_for_emit.emit("rescan_progress", RescanProgressPayload {
-                        queue_id: qid_clone.clone(),
-                        root_path: root_for_emit.clone(),
-                        dirs_checked,
-                        percent: pct,
-                        current_dir: dir_str.clone(),
-                        stage: "Scanning folders".to_string(),
-                        detail: format!("{dirs_checked} folders · {} videos found — {dir_str}", discovered_paths.len()),
-                        active: true,
-                    });
-                }
-                let entries = match std::fs::read_dir(&dir) { Ok(rd) => rd, Err(_) => continue };
-                for entry in entries.flatten() {
-                    let ft = match entry.file_type() { Ok(ft) => ft, Err(_) => continue };
-                    let path = entry.path();
-                    if ft.is_dir() && !ft.is_symlink() {
-                        let name = entry.file_name().to_string_lossy().to_string();
-                        if !name.starts_with('.') && name != "node_modules" && name != "$RECYCLE.BIN" { stack.push(path); }
-                    } else if ft.is_file() && crate::planner::is_video_hint_ext(&path) {
-                        // Always inventory and stat files: editing a file does not reliably change its parent directory mtime.
-                        if entry.metadata().is_ok() { discovered_paths.push(path); }
-                    }
-                }
-            }
-        }
-        discovered_paths.sort();
-        discovered_paths.dedup();
-        let reconcile_last_emit = std::sync::Mutex::new((std::time::Instant::now(), String::new()));
-        let reconcile_status = |st: &media_shack_core::RescanIdentityProgress| {
-            let should_emit = reconcile_last_emit
-                .lock()
-                .map(|mut state| {
-                    let stage_changed = state.1 != st.stage;
-                    if stage_changed
-                        || state.0.elapsed().as_millis() >= 100
-                        || st.files_done >= st.files_total
-                    {
-                        state.0 = std::time::Instant::now();
-                        state.1 = st.stage.to_string();
-                        true
-                    } else {
-                        false
-                    }
-                })
-                .unwrap_or(false);
-            if should_emit {
-                let frac_pct = if st.bytes_total > 0 {
-                    (st.bytes_done.saturating_mul(47)) / st.bytes_total
-                } else {
-                    (st.files_done as u64).saturating_mul(47) / (st.files_total.max(1) as u64)
-                };
-                let pct = (45 + frac_pct).clamp(45, 92) as u8;
-                let _ = app_for_emit.emit(
-                    "rescan_progress",
-                    RescanProgressPayload {
-                        queue_id: qid_clone.clone(),
-                        root_path: root_for_emit.clone(),
-                        dirs_checked,
-                        percent: pct,
-                        current_dir: st.detail.clone(),
-                        stage: st.stage.to_string(),
-                        detail: st.detail.clone(),
-                        active: true,
-                    },
-                );
-            }
-        };
-        let identity_report = media_shack_core::reconcile_queue_rescan_identities_with_status(
-            &db,
-            &qid_clone,
-            &dedup_roots,
-            &discovered_paths,
-            None,
-            None,
-            Some(&reconcile_status),
-        )?;
-        reserved_dests.extend(
-            existing_jobs
-                .iter()
-                .filter(|j| !identity_report.pruned_missing_job_ids.contains(&j.id))
-                .map(|j| j.destination_path.to_ascii_lowercase()),
-        );
-        let mut to_upsert = Vec::new();
-        for path in &discovered_paths {
-            let path_str = path.to_string_lossy().to_string();
-            let identity_key = media_shack_core::catalog::normalize_display_path(path);
-            if identity_report.suppress_new_import_paths.contains(&identity_key)
-                || identity_report.ambiguous_paths.contains(&identity_key)
-            {
-                continue;
-            }
-            let Some(fingerprint) = identity_report.fingerprints_by_path.get(&identity_key).cloned() else {
-                // The source changed or became unreadable during fingerprinting. A later rescan
-                // can safely retry it; don't create a row without the identity used for matching.
-                continue;
-            };
-            let meta = match std::fs::metadata(path) { Ok(m) => m, Err(_) => continue };
-            let file_size = meta.len();
-            let root = dedup_roots.iter().filter(|r| path.starts_with(r)).max_by_key(|r| r.components().count()).unwrap_or(&dedup_roots[0]);
-            let rel = path.strip_prefix(root).unwrap_or(path).to_string_lossy().to_string();
-            let final_dest = resolve_destination_path_with_config(path, Path::new(&rel), &dest_root, &recipe, &queue.output_config, &mut reserved_dests)
-                .unwrap_or_else(|_| dest_root.join(&rel));
-            let dest_vol_id = disk_space_for_path(final_dest.parent().unwrap_or(&dest_root)).ok().map(|v| v.volume_id);
-            let pos = next_pos;
-            next_pos += 1;
-            let job_id = Uuid::new_v4().to_string();
-            to_upsert.push(JobRecord {
-                id: job_id, queue_id: qid_clone.clone(), batch_id: batch_id.clone(), position: pos,
-                source_path: path_str, source_rel_path: rel, source_root: Some(root.to_string_lossy().to_string()),
-                source_fingerprint: Some(fingerprint), output_fingerprint: None, destination_path: final_dest.to_string_lossy().to_string(),
-                dest_volume_id: dest_vol_id, output_mode: queue.output_config.mode, replace_behavior: queue.output_config.replace_behavior,
-                staged_path: None, staged_bytes: None, recipe: recipe.clone(), compat_overrides: CompatOverrides::default(),
-                status: JobStatus::Listed, status_reason: Some("Computing media stats…".to_string()), probe: None, plan: None,
-                input_bytes: file_size, output_bytes: None, error_stage: None, error_message: None, diagnostics: None,
-                cleanup_policy: queue.cleanup_policy, cleanup_outcome: CleanupOutcome::None, cleanup_error: None, consent_id: None,
-                full_decode_verified: false, min_savings_enabled: queue.min_savings_enabled, min_savings_pct: queue.min_savings_pct,
-                min_savings_mb: queue.min_savings_mb, tool_versions: None, current_attempt_id: None, encode_elapsed_secs: None,
-                created_at: now, updated_at: now, completed_at: None,
-            });
-        }
-        if !to_upsert.is_empty() {
-            let _ = app_for_emit.emit(
-                "rescan_progress",
-                RescanProgressPayload {
-                    queue_id: qid_clone.clone(),
-                    root_path: root_for_emit.clone(),
-                    dirs_checked,
-                    percent: 94,
-                    current_dir: format!("Saving {} new or changed video(s)…", to_upsert.len()),
-                    stage: "Updating library".to_string(),
-                    detail: format!("Saving {} new or changed video(s) to queue…", to_upsert.len()),
-                    active: true,
-                },
-            );
-            db.upsert_jobs_batch(&to_upsert)?;
-        }
-        let mut reprobed_stale = 0usize;
-        if !identity_report.stale_probe_job_ids.is_empty() {
-            if let Some(fp) = ffprobe_path.as_deref() {
-                let mut refreshed = Vec::new();
-                let stale_total = identity_report.stale_probe_job_ids.len();
-                for (stale_idx, jid) in identity_report.stale_probe_job_ids.iter().enumerate() {
-                    if let Ok(Some(mut j)) = db.get_job(jid) {
-                        let p = Path::new(&j.source_path);
-                        if !j.source_path.starts_with("mock://") && p.is_file() {
-                            let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or(&j.source_path);
-                            let pct = (95 + ((stale_idx * 4) / stale_total.max(1))).clamp(95, 99) as u8;
-                            let _ = app_for_emit.emit(
-                                "rescan_progress",
-                                RescanProgressPayload {
-                                    queue_id: qid_clone.clone(),
-                                    root_path: root_for_emit.clone(),
-                                    dirs_checked,
-                                    percent: pct,
-                                    current_dir: format!("Probing {fname} ({}/{stale_total})", stale_idx + 1),
-                                    stage: "Probing video metadata".to_string(),
-                                    detail: format!("Running ffprobe ({}/{stale_total}) · {fname}", stale_idx + 1),
-                                    active: true,
-                                },
-                            );
-                            if let Ok(pr) = crate::planner::probe_file(fp, p) {
-                                let pl = crate::planner::build_track_plan(p, &pr, &j.recipe, &j.compat_overrides);
-                                if j.status != JobStatus::Completed {
-                                    if let Ok(meta) = std::fs::metadata(p) {
-                                        j.input_bytes = meta.len();
-                                    }
-                                }
-                                j.probe = Some(pr);
-                                j.plan = Some(pl);
-                                j.updated_at = now;
-                                refreshed.push(j);
-                            }
-                        }
-                    }
-                }
-                reprobed_stale = refreshed.len();
-                if !refreshed.is_empty() {
-                    db.upsert_jobs_batch(&refreshed)?;
-                }
-            }
-        }
-        db.replace_tab_dir_mtimes(&qid_clone, &next_dir_mtimes)?;
-        let _ = app_for_emit.emit("rescan_progress", RescanProgressPayload { queue_id: qid_clone.clone(), root_path: root_for_emit.clone(), dirs_checked, percent: 100, current_dir: String::new(), stage: String::new(), detail: String::new(), active: false });
-        let added_count = to_upsert.len();
-        let updated_count = identity_report.updated_count + reprobed_stale;
-        let removed_count = identity_report.pruned_missing_job_ids.len();
-        let unchanged_count = discovered_paths.len().saturating_sub(added_count).saturating_add(identity_report.preserved_missing_job_ids.len());
-        Ok(RescanDeltaReport { queue_id: qid_clone, roots_scanned: dedup_roots.len(), dirs_checked, dirs_skipped_unchanged: 0,
-            added_count, updated_count, removed_count, unchanged_count, elapsed_ms: t0.elapsed().as_millis() as u64 })
+    tokio::task::spawn_blocking(move || {
+        svc.rescan_tab_folders_with_progress(&queue_id, root_path.as_deref(), move |ev| {
+            let _ = app_for_emit.emit("rescan_progress", ev);
+        })
     })
     .await
-    .map_err(|e| format!("rescan_tab_folders task failed: {e}"))??;
-
-    if report.added_count > 0 || report.updated_count > 0 {
-        if let Ok(queue_jobs) = state.scheduler.db.list_jobs_for_queue(&queue_id) {
-            media_shack_core::app_service::enqueue_background_probes(
-                state.scheduler.clone(),
-                queue_jobs,
-                0,
-            );
-        }
-    }
-    if report.added_count > 0 || report.updated_count > 0 || report.removed_count > 0 {
-        let _ = app.emit("snapshot_changed", ());
-    }
-    Ok(report)
+    .map_err(|e| format!("rescan_tab_folders task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -4692,6 +4390,33 @@ pub async fn edit_run_rotate(
     })
     .await
     .map_err(|e| format!("edit_run_rotate task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn edit_inspect_chapters(
+    state: State<'_, AppState>,
+    input_path: String,
+) -> Result<crate::video_ops::VideoChaptersInspection, String> {
+    let svc = state.service.clone();
+    tokio::task::spawn_blocking(move || svc.edit_inspect_chapters(input_path))
+        .await
+        .map_err(|e| format!("edit_inspect_chapters task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn edit_write_chapters(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    req: crate::video_ops::ChaptersRequest,
+) -> Result<crate::video_ops::VideoOpResult, String> {
+    let svc = state.service.clone();
+    tokio::task::spawn_blocking(move || {
+        svc.edit_write_chapters(req, move |prog| {
+            let _ = app.emit("video_op_progress", prog);
+        })
+    })
+    .await
+    .map_err(|e| format!("edit_write_chapters task failed: {e}"))?
 }
 
 #[tauri::command]

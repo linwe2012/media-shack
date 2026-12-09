@@ -524,6 +524,8 @@ pub fn run() {
             commands::edit_analyze_merge,
             commands::edit_run_merge,
             commands::edit_run_rotate,
+            commands::edit_inspect_chapters,
+            commands::edit_write_chapters,
             commands::edit_cancel_op,
         ])
         .on_window_event(|window, event| {

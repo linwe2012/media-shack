@@ -79,6 +79,9 @@
       <p class="muted" style="font-size:11.5px;line-height:1.45;margin:6px 0 0;">
         <strong>Rotate / Flip:</strong> Instant metadata rotation keeps every bit of original video quality (automatically remuxing TS/M2TS to MKV or MP4). Switch to <strong>Bake Pixels</strong> when flipping or targeting legacy players.
       </p>
+      <p class="muted" style="font-size:11.5px;line-height:1.45;margin:6px 0 0;">
+        <strong>Chapters:</strong> Inspect, add, rename, or import YouTube-style timestamp lists (<code>00:00 Intro</code>) and write them losslessly into MKV or MP4 without re-encoding.
+      </p>
     </div>
 
   {:else if cfg.mode === "organize"}

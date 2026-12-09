@@ -1,6 +1,6 @@
 import type { ContainerFormat, JobRecord, QueueTab, VideoTransform } from "../app-domain";
 
-export type EditSubTool = "merge" | "rotate";
+export type EditSubTool = "merge" | "rotate" | "chapters";
 export type MergeMode = "auto" | "seamless_ts" | "standard_concat";
 export type RotateMode = "lossless_metadata" | "bake_pixels";
 
@@ -54,6 +54,32 @@ export interface RotateRequest {
   transform: VideoTransform;
   mode: RotateMode;
   container: ContainerFormat;
+}
+
+export interface ChapterMarker {
+  start_secs: number;
+  end_secs?: number | null;
+  title: string;
+}
+
+export interface VideoChaptersInspection {
+  path: string;
+  file_name: string;
+  container: string | null;
+  duration_secs: number | null;
+  is_mpeg_ts: boolean;
+  recommended_container: ContainerFormat;
+  suggested_output_path: string;
+  chapters: ChapterMarker[];
+  warnings: string[];
+}
+
+export interface ChaptersRequest {
+  queue_id: string;
+  input_path: string;
+  output_path: string | null;
+  container: ContainerFormat;
+  chapters: ChapterMarker[];
 }
 
 export interface VideoOpProgress {
@@ -110,4 +136,73 @@ export function naturalCompareStrings(a: string, b: string): number {
   const nameA = a.split(/[\\/]/).pop() || a;
   const nameB = b.split(/[\\/]/).pop() || b;
   return nameA.localeCompare(nameB, undefined, { numeric: true, sensitivity: "base" });
+}
+
+export function formatChapterTimestamp(secs: number): string {
+  const clamped = Number.isFinite(secs) && secs >= 0 ? secs : 0;
+  const totalMs = Math.round(clamped * 1000);
+  const ms = totalMs % 1000;
+  const totalS = Math.floor(totalMs / 1000);
+  const h = Math.floor(totalS / 3600);
+  const m = Math.floor((totalS % 3600) / 60);
+  const s = totalS % 60;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const base = h > 0 ? `${pad(h)}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+  return ms > 0 ? `${base}.${String(ms).padStart(3, "0")}` : base;
+}
+
+export function parseChapterTimestamp(raw: string): number | null {
+  const s = raw.trim();
+  if (!s) return null;
+  const parts = s.split(":");
+  let secs: number;
+  if (parts.length === 1) {
+    secs = Number(parts[0]);
+  } else if (parts.length === 2) {
+    const m = Number(parts[0]);
+    const sc = Number(parts[1]);
+    if (!Number.isInteger(m) || m < 0 || !Number.isFinite(sc) || sc < 0 || sc >= 60) return null;
+    secs = m * 60 + sc;
+  } else if (parts.length === 3) {
+    const h = Number(parts[0]);
+    const m = Number(parts[1]);
+    const sc = Number(parts[2]);
+    if (!Number.isInteger(h) || h < 0 || !Number.isInteger(m) || m < 0 || m >= 60 || !Number.isFinite(sc) || sc < 0 || sc >= 60) return null;
+    secs = h * 3600 + m * 60 + sc;
+  } else {
+    return null;
+  }
+  return Number.isFinite(secs) && secs >= 0 ? secs : null;
+}
+
+export function parseChapterLines(text: string): { chapters: ChapterMarker[]; error: string | null } {
+  const chapters: ChapterMarker[] = [];
+  const lines = text.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line || line.startsWith("#") || line.startsWith(";")) continue;
+    const match = line.match(/^(\S+)(?:\s+(.*))?$/);
+    if (!match) continue;
+    const startSecs = parseChapterTimestamp(match[1]);
+    if (startSecs === null) {
+      return { chapters: [], error: `Line ${i + 1}: invalid timestamp "${match[1]}". Use MM:SS or HH:MM:SS.` };
+    }
+    const rawTitle = (match[2] ?? "").replace(/^[-–—|:]+\s*/, "").trim();
+    chapters.push({
+      start_secs: startSecs,
+      end_secs: null,
+      title: rawTitle || `Chapter ${chapters.length + 1}`,
+    });
+  }
+  if (chapters.length === 0) {
+    return { chapters: [], error: "No valid chapter lines found. Example: 00:00 Intro" };
+  }
+  chapters.sort((a, b) => a.start_secs - b.start_secs);
+  return { chapters, error: null };
+}
+
+export function formatChapterLines(chapters: ChapterMarker[]): string {
+  return chapters
+    .map((c) => `${formatChapterTimestamp(c.start_secs)} ${c.title.trim()}`)
+    .join("\n");
 }
