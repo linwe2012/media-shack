@@ -2906,19 +2906,6 @@ export function startApp() {
   function updateDualProgressBarsDom(q: QueueTab, jobs: JobRecord[], prog: JobProgressEvent | null) {
     const m = computeDualProgressMetrics(q, jobs, prog);
     if (!m) return;
-    if (queuePageState.view?.dualProgress) {
-      const dp = queuePageState.view.dualProgress;
-      dp.curTitle = m.curTitle;
-      dp.curStat = m.curStat;
-      dp.curPct = m.curPct;
-      dp.curTone = m.curTone;
-      dp.totTitle = m.totTitle;
-      dp.totStat = m.totStat;
-      dp.totOkPct = m.totOkPct;
-      dp.totActivePct = m.totActivePct;
-      dp.totErrPct = m.totErrPct;
-      dp.totWarnPct = m.totWarnPct;
-    }
     if (chromeState.encodeStrip) {
       const es = chromeState.encodeStrip;
       es.curPct = m.curPct;

@@ -20,8 +20,8 @@
   async function loadPair() {
     try {
       const pair = await model.loadPair(seekOffset, zoom100, showDelta, gain);
-      origSrc = pair.orig_data_url;
-      encSrc = pair.enc_data_url;
+      origSrc = pair.orig_data_url ?? "";
+      encSrc = pair.enc_data_url ?? "";
       if (showDelta && pair.delta_data_url) {
         deltaSrc = pair.delta_data_url;
         hasDelta = true;

@@ -241,7 +241,7 @@
         </div>
         {#if visionIsAi}
           <div style="margin-top:8px;">
-            {#if visionEng && !visionEng.rust_models_ready}
+            {#if visionEng && !visionEng.rust_model_ready}
               {@const prog = settingsView.visionDownloadProgress}
               {@const pct = downloadPct(prog)}
               {@const meta = formatDownloadMeta(prog)}
@@ -260,8 +260,8 @@
                   {settingsView.visionDownloading ? (meta ? `Downloading SigLIP2… ${meta}` : "Downloading SigLIP2…") : "Download SigLIP2 Model"}
                 </span>
               </button>
-            {:else if visionEng?.rust_models_ready}
-              <span class="muted mono" style="font-size:11px;">SigLIP2 ready ({formatBytes(visionEng.rust_models_bytes)})</span>
+            {:else if visionEng?.rust_model_ready}
+              <span class="muted mono" style="font-size:11px;">SigLIP2 ready ({formatBytes(visionEng.rust_model_bytes)})</span>
             {/if}
           </div>
         {/if}
