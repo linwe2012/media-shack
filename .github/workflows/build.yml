@@ -5,6 +5,12 @@ on:
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      warm_windows_cache_only:
+        description: "Build only Windows x64 to warm its release Cargo cache"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -19,21 +25,28 @@ jobs:
     outputs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
     steps:
-      - name: Build target matrix (macOS Intel only on minor/major .0 releases or manual dispatch)
+      - name: Build target matrix (optional Windows cache warm-up; macOS Intel on .0 releases or normal dispatch)
         id: set-matrix
         shell: bash
         run: |
-          python3 - "${GITHUB_EVENT_NAME}" "${GITHUB_REF}" <<'PY' >> "$GITHUB_OUTPUT"
+          python3 - "${GITHUB_EVENT_NAME}" "${GITHUB_REF}" "${{ inputs.warm_windows_cache_only }}" <<'PY' >> "$GITHUB_OUTPUT"
           import json, re, sys
           event_name, ref = sys.argv[1], sys.argv[2]
-          include_intel = (
+          warm_windows_only = (
               event_name == "workflow_dispatch"
-              or bool(re.match(r"^refs/tags/v\d+\.\d+\.0$", ref))
+              and sys.argv[3].lower() == "true"
+          )
+          include_intel = (
+              not warm_windows_only
+              and (
+                  event_name == "workflow_dispatch"
+                  or bool(re.match(r"^refs/tags/v\d+\.\d+\.0$", ref))
+              )
           )
           entries = [
               {
                   "name": "macos-arm64",
-                  "os": "macos-latest",
+                  "os": "macos-26",
                   "rust_target": "aarch64-apple-darwin",
                   "build_gpui": True,
                   "bundle_glob": "target/aarch64-apple-darwin/release/bundle/dmg/*.dmg\ntarget/aarch64-apple-darwin/release/bundle/gpui/*.zip",
@@ -46,7 +59,9 @@ jobs:
                   "bundle_glob": "target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe\ntarget/x86_64-pc-windows-msvc/release/bundle/portable/*.zip\ntarget/x86_64-pc-windows-msvc/release/bundle/gpui/*.zip",
               },
           ]
-          if include_intel:
+          if warm_windows_only:
+              entries = [entry for entry in entries if entry["name"] == "windows-x64"]
+          elif include_intel:
               entries.insert(1, {
                   "name": "macos-x64",
                   "os": "macos-15-intel",
@@ -128,10 +143,16 @@ jobs:
         with:
           targets: ${{ matrix.rust_target }}
 
+      - name: Set Windows release LTO mode
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Add-Content -Path $env:GITHUB_ENV -Value 'CARGO_PROFILE_RELEASE_LTO=off' -Encoding utf8
+
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: "${{ matrix.name }}"
+          key: ${{ runner.os == 'Windows' && 'release-lto-off' || '' }}
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -417,6 +438,7 @@ jobs:
           if-no-files-found: error
 
   test:
+    if: github.event_name != 'workflow_dispatch' || inputs.warm_windows_cache_only != true
     runs-on: macos-latest
     steps:
       - name: Checkout repository
