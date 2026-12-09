@@ -75,6 +75,7 @@ Allowed executables (concurrent read-only queue):
   - Process & OS     : ps, pgrep, lsof, uptime, uname, sw_vers, mount (no args),
                        smbutil (statshares|status)
   - Media            : ffprobe (no -report)
+  - npm        (read-only checks only: npm run check)
   - git        (read-only subcommands only: status, log, diff, show, rev-parse,
                 describe, ls-files, shortlog, blame, cat-file, ls-tree, rev-list,
                 merge-base, read-only branch/remote/tag/stash)
@@ -515,8 +516,19 @@ validate_readonly_argv() {
       VALIDATE_ERR="gh subcommand '$gh_sub${gh_act:+ $gh_act}' is not allowed on the read-only queue; submit it to .dev-executor/requests/ instead."
       return 1
       ;;
+    npm)
+      if ! command -v npm >/dev/null 2>&1; then
+        VALIDATE_ERR="Executable 'npm' not found in host PATH."
+        return 1
+      fi
+      if (( argc == 2 )) && [[ "${args[0]}" == "run" && "${args[1]}" == "check" ]]; then
+        return 0
+      fi
+      VALIDATE_ERR="Only 'npm run check' is allowed on the read-only queue; submit other npm commands to .dev-executor/requests/ instead."
+      return 1
+      ;;
     *)
-      VALIDATE_ERR="Executable '$bin' is not allowed on the read-only queue (allowed: df, du, ls, stat, file, wc, head, tail, grep, rg, ps, pgrep, lsof, uptime, uname, sw_vers, mount, smbutil, ffprobe, read-only git, read-only gh). Submit builds/writes/releases to .dev-executor/requests/."
+      VALIDATE_ERR="Executable '$bin' is not allowed on the read-only queue (allowed: df, du, ls, stat, file, wc, head, tail, grep, rg, ps, pgrep, lsof, uptime, uname, sw_vers, mount, smbutil, ffprobe, npm run check, read-only git, read-only gh). Submit builds/writes/releases to .dev-executor/requests/."
       return 1
       ;;
   esac
