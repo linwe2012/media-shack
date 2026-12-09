@@ -23,12 +23,9 @@ use std::sync::{Arc, Mutex};
 
 pub use import_probe::{
     enqueue_background_probes, heal_stale_ffprobe_errors, CommitImportItem, DeltaScanReport,
-    ImportPhase, ImportProgressSnapshot, ImportRealReport, ProbeStatsProgress, RescanProgressEvent,
+    ImportPhase, ImportProgressSnapshot, ImportRealReport, ProbeStatsProgress,
 };
-pub use organize_ai::{
-    LiveExtractedTag, LiveFeedEntry, OrganizeOpKind, OrganizeOpProgress, TabDedupeProgress,
-    TabTagExtractProgress,
-};
+pub use organize_ai::{LiveExtractedTag, LiveFeedEntry, OrganizeOpKind, OrganizeOpProgress};
 pub use queue::{
     BatchJobOutcomes, BatchResolveProgress, JobComparisonAvailability, QueueSettingsPatch,
     ReviewOriginalsProgress, UiMetaSnapshot,
