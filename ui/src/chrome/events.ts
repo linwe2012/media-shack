@@ -99,6 +99,7 @@ export interface AppEventMap {
   "ms-bg-resume-all": void;
   "ms-bg-stop-all": void;
   "ms-bg-stop-category": { category: string };
+  "ms-bg-previews-paused": void;
   "ms-bg-previews-resumed": void;
   "ms-tasks-save-budgets": { budgets: ResourceBudgets };
   "ms-task-pause": { taskId: string };

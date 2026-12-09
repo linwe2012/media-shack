@@ -1649,6 +1649,9 @@ export function startPlatform() {
       setBackgroundPolicy(saved);
       if (saved.previews_enabled && !saved.previews_paused) {
         emitAppEvent("ms-bg-previews-resumed");
+      } else {
+        await invoke("stop_tab_poster_warm").catch(() => {});
+        emitAppEvent("ms-bg-previews-paused");
       }
       await refreshTasksView();
     } catch (err) {
@@ -1667,6 +1670,8 @@ export function startPlatform() {
       };
       const saved = await invoke<BackgroundTaskPolicy>("tasks_save_policy", { policy: next });
       setBackgroundPolicy(saved);
+      await invoke("stop_tab_poster_warm").catch(() => {});
+      emitAppEvent("ms-bg-previews-paused");
       await invoke("tasks_pause_all").catch(() => {});
       await refreshTasksView();
     } catch (err) {

@@ -304,7 +304,11 @@ impl MediaShackApp {
                             }
                             tab_had_failure |= any_failed;
                             app.preview.poster_warm_done = app.preview.poster_warm_done.saturating_add(count);
-                            let still_current = app.preview.poster_tab_preload_gen == preload_gen;
+                            app.record_bg_task_run("previews");
+                            let policy_active = app.settings.bg_task_policy.previews_enabled
+                                && !app.settings.bg_task_policy.previews_paused;
+                            let still_current = policy_active
+                                && app.preview.poster_tab_preload_gen == preload_gen;
                             if still_current && any_failed && app.active_queue_id() == tab_id {
                                 app.schedule_poster_retry_wakeup(cx);
                             }
@@ -348,6 +352,11 @@ impl MediaShackApp {
         visible_range: std::ops::Range<usize>,
         cx: &mut Context<Self>,
     ) {
+        if !self.settings.bg_task_policy.previews_enabled
+            || self.settings.bg_task_policy.previews_paused
+        {
+            return;
+        }
         if !self.transcode.show_preview_col && self.transcode.view_display_mode != ViewDisplayMode::Gallery {
             return;
         }
@@ -362,7 +371,10 @@ impl MediaShackApp {
                 .timer(Duration::from_millis(250))
                 .await;
             let _ = this.update(cx, |app, cx| {
-                if app.preview.poster_scroll_debounce_gen == gen {
+                if app.preview.poster_scroll_debounce_gen == gen
+                    && app.settings.bg_task_policy.previews_enabled
+                    && !app.settings.bg_task_policy.previews_paused
+                {
                     app.schedule_posters_for_filtered_range(visible_range.clone(), cx);
                 }
             });
@@ -379,6 +391,11 @@ impl MediaShackApp {
         visible_range: std::ops::Range<usize>,
         cx: &mut Context<Self>,
     ) {
+        if !self.settings.bg_task_policy.previews_enabled
+            || self.settings.bg_task_policy.previews_paused
+        {
+            return;
+        }
         if !self.transcode.show_preview_col && self.transcode.view_display_mode != ViewDisplayMode::Gallery {
             return;
         }
@@ -464,11 +481,14 @@ impl MediaShackApp {
                             }
                         }
                         app.preview.poster_warm_done = app.preview.poster_warm_done.saturating_add(count);
+                        app.record_bg_task_run("previews");
                         if app.preview.poster_inflight_keys.is_empty() {
                             app.preview.poster_warm_total = 0;
                             app.preview.poster_warm_done = 0;
                         }
-                        let same_tab = app.active_queue_id() == qid;
+                        let policy_active = app.settings.bg_task_policy.previews_enabled
+                            && !app.settings.bg_task_policy.previews_paused;
+                        let same_tab = policy_active && app.active_queue_id() == qid;
                         if same_tab && any_failed {
                             app.schedule_poster_retry_wakeup(cx);
                         }
@@ -498,6 +518,11 @@ impl MediaShackApp {
     /// Schedules a single deduplicated wake-up timer for the earliest outstanding retry deadline
     /// among currently visible rows so an idle gallery automatically retries after a transient failure.
     pub(in crate::ui) fn schedule_poster_retry_wakeup(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.bg_task_policy.previews_enabled
+            || self.settings.bg_task_policy.previews_paused
+        {
+            return;
+        }
         if !self.transcode.show_preview_col && self.transcode.view_display_mode != ViewDisplayMode::Gallery {
             return;
         }
@@ -539,7 +564,11 @@ impl MediaShackApp {
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
             let _ = this.update(cx, |app, cx| {
-                if app.preview.poster_retry_wake_gen != wake_gen || app.active_queue_id() != qid {
+                if app.preview.poster_retry_wake_gen != wake_gen
+                    || app.active_queue_id() != qid
+                    || !app.settings.bg_task_policy.previews_enabled
+                    || app.settings.bg_task_policy.previews_paused
+                {
                     return;
                 }
                 app.preview.poster_retry_wake_at = None;

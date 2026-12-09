@@ -802,6 +802,7 @@ impl MediaShackApp {
                 cache_busy: false,
                 bg_task_policy: backend.tasks_get_policy().unwrap_or_default(),
                 bg_tasks_popover_open: false,
+                bg_last_run_at: HashMap::new(),
             },
             palette: PaletteState {
                 palette_open: false,
@@ -1247,6 +1248,26 @@ impl MediaShackApp {
         .detach();
     }
 
+    pub(in crate::ui) fn record_bg_task_run(&mut self, group: &'static str) {
+        let now = chrono::Utc::now().timestamp();
+        self.settings.bg_last_run_at.insert(group, now);
+    }
+
+    pub(in crate::ui) fn cancel_background_poster_warming(&mut self) {
+        self.preview.poster_tab_preload_gen = self.preview.poster_tab_preload_gen.wrapping_add(1);
+        self.preview.poster_scroll_debounce_gen = self.preview.poster_scroll_debounce_gen.wrapping_add(1);
+        self.preview.poster_retry_wake_gen = self.preview.poster_retry_wake_gen.wrapping_add(1);
+        self.preview.poster_retry_wake_at = None;
+        self.preview.poster_bg_loading_active = false;
+        self.preview.poster_prewarm_active_qid = None;
+        self.preview.poster_last_visible_range = 0..0;
+        if self.preview.poster_inflight_keys.is_empty() {
+            self.preview.poster_warm_total = 0;
+            self.preview.poster_warm_done = 0;
+            self.preview.poster_warm_sources.clear();
+        }
+    }
+
     pub(in crate::ui) fn apply_bg_task_policy(
         &mut self,
         next: media_shack_core::tasks::BackgroundTaskPolicy,
@@ -1255,9 +1276,7 @@ impl MediaShackApp {
         if let Ok(saved) = self.backend.tasks_save_policy(next) {
             self.settings.bg_task_policy = saved.clone();
             if !saved.previews_enabled || saved.previews_paused {
-                self.preview.poster_tab_preload_gen = self.preview.poster_tab_preload_gen.wrapping_add(1);
-                self.preview.poster_bg_loading_active = false;
-                self.preview.poster_prewarm_active_qid = None;
+                self.cancel_background_poster_warming();
             } else {
                 self.ensure_posters_warmed_for_active_tab(cx);
             }

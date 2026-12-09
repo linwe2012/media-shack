@@ -8,6 +8,9 @@ export interface TaskRecord {
   throughput_label: string | null;
   resource_kind: string;
   error_message: string | null;
+  created_at?: number;
+  updated_at?: number;
+  completed_at?: number | null;
 }
 
 export interface ResourceBudgets {

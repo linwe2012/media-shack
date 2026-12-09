@@ -4484,13 +4484,10 @@ pub fn warm_tab_posters(
                     return;
                 }
                 let policy = tm.get_background_policy().unwrap_or_default();
-                if !policy.previews_enabled {
+                if !policy.previews_enabled || policy.previews_paused {
                     return;
                 }
-                if !policy.previews_paused
-                    && PRIORITY_POSTER_ACTIVE.load(Ordering::Relaxed) == 0
-                    && !is_encode_active()
-                {
+                if PRIORITY_POSTER_ACTIVE.load(Ordering::Relaxed) == 0 && !is_encode_active() {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(160));
@@ -4524,7 +4521,12 @@ pub fn warm_tab_posters(
 
             let should_prune = extracted_count > 0 && extracted_count.is_multiple_of(40);
             let should_cancel = || {
-                ACTIVE_POSTER_WARM_GEN.load(Ordering::Relaxed) != gen
+                let policy_stopped = tm
+                    .get_background_policy()
+                    .map(|p| !p.previews_enabled || p.previews_paused)
+                    .unwrap_or(false);
+                policy_stopped
+                    || ACTIVE_POSTER_WARM_GEN.load(Ordering::Relaxed) != gen
                     || PRIORITY_POSTER_ACTIVE.load(Ordering::Relaxed) > 0
                     || is_encode_active()
             };

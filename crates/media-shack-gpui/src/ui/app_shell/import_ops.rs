@@ -327,6 +327,8 @@ impl MediaShackApp {
             let _ = this.update(cx, |app, cx| {
                 app.import_progress = None;
                 app.import_cancel = None;
+                app.record_bg_task_run("scan");
+                app.record_bg_task_run("probing");
                 match res {
                     Ok((report, meta, rows)) => {
                         app.transcode.active_progress = meta.active_progress.clone();
@@ -757,6 +759,7 @@ impl MediaShackApp {
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.is_rescanning = false;
+                app.record_bg_task_run("scan");
                 match res {
                     Ok((report, meta, rows)) => {
                         app.queue_ui

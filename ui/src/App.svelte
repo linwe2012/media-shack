@@ -151,6 +151,37 @@
     { key: 'scan', label: 'Folder Rescan', desc: 'Background folder & catalog scanning', enabledKey: 'scan_enabled', pausedKey: 'scan_paused' },
   ];
 
+  function taskGroupForManagedTask(taskType: string, category: string): 'previews' | 'probing' | 'analysis' | 'ocr' | 'scan' {
+    const tt = taskType.toLowerCase();
+    const cat = category.toLowerCase();
+    if (tt.includes('ocr') || cat.includes('ocr')) return 'ocr';
+    if (tt.includes('poster') || tt.includes('preview') || cat.includes('preview')) return 'previews';
+    if (tt.includes('probe') || cat.includes('probe')) return 'probing';
+    if (tt.includes('scan') || cat.includes('catalog') || cat.includes('scan')) return 'scan';
+    return 'analysis';
+  }
+
+  function formatBgLastRun(key: 'previews' | 'probing' | 'analysis' | 'ocr' | 'scan', runningNow: boolean): string {
+    if (runningNow) return 'Running now';
+    let best = chromeState.bgLastRunAt[key] ?? 0;
+    for (const t of tasksView.tasks) {
+      if (taskGroupForManagedTask(t.task_type, t.category) === key) {
+        const ts = t.completed_at ?? t.updated_at ?? 0;
+        if (ts > best) best = ts;
+      }
+    }
+    if (!best) return 'Last ran: Never';
+    const now = Math.floor(Date.now() / 1000);
+    const diff = Math.max(0, now - best);
+    const d = new Date(best * 1000);
+    const hhmm = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+    if (diff < 60) return 'Last ran just now';
+    if (diff < 3600) return `Last ran ${Math.floor(diff / 60)}m ago · ${hhmm}`;
+    if (diff < 86400) return `Last ran ${Math.floor(diff / 3600)}h ago · ${hhmm}`;
+    const dayStr = d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+    return `Last ran ${dayStr} · ${hhmm}`;
+  }
+
   $effect(() => {
     if (!chromeState.lineage || !settingsView.showStatusBar) {
       lineagePopoverOpen = false;
@@ -1350,6 +1381,7 @@
                             <span class="bg-state-pill" class:is-running={enabled && !paused && isRunningNow} class:is-paused={enabled && paused} class:is-disabled={!enabled}>{!enabled ? 'Disabled' : paused ? 'Paused' : isRunningNow ? 'Running' : 'Idle'}</span>
                           </div>
                           <div class="bg-policy-desc truncate">{item.desc}</div>
+                          <div class="bg-policy-desc truncate" style="font-size:10px;opacity:0.8;">{formatBgLastRun(item.key, isRunningNow)}</div>
                         </div>
                         <div class="bg-policy-controls">
                           {#if enabled}

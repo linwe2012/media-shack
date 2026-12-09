@@ -3062,6 +3062,17 @@ export function startApp() {
   event.listen<{ queue_id: string; done: number; total: number; current_file: string; active: boolean; job_files: [string, string][]; completed_job_id?: string | null; error_job_id?: string | null; error_message?: string | null }>("poster_warm_progress", (e) => {
     const p = e.payload;
     if (!p) return;
+    if (p.completed_job_id || p.error_job_id || !p.active) {
+      chromeState.bgLastRunAt = { ...chromeState.bgLastRunAt, previews: Math.floor(Date.now() / 1000) };
+    }
+    if (!tasksView.policy.previews_enabled || tasksView.policy.previews_paused) {
+      activePosterWarm = null;
+      if (chromeState.posterWarm?.active) {
+        chromeState.posterWarm = { ...chromeState.posterWarm, active: false };
+      }
+      syncFooterTasks();
+      return;
+    }
     if (p.job_files.length && lastPosterWarmState?.queue_id !== p.queue_id) {
       posterWarmErrors.clear();
       posterWarmDoneJobs.clear();
@@ -3130,6 +3141,14 @@ export function startApp() {
       })
       .catch((err) => showToast(String(err), "warn"));
   });
+  onAppEvent("ms-bg-previews-paused", () => {
+    lastWarmedPosterTabSig = "";
+    activePosterWarm = null;
+    if (chromeState.posterWarm?.active) {
+      chromeState.posterWarm = { ...chromeState.posterWarm, active: false };
+    }
+    syncFooterTasks();
+  });
   onAppEvent("ms-settings-show-inline-preview", (detail) => {
     const enabled = detail?.enabled !== false;
     if (!enabled) {
@@ -3151,6 +3170,7 @@ export function startApp() {
     if (!p || !p.queue_id) return;
     const finished = p.done >= p.total;
     if (finished) {
+      chromeState.bgLastRunAt = { ...chromeState.bgLastRunAt, probing: Math.floor(Date.now() / 1000) };
       statsProgressByQueue.delete(p.queue_id);
       const staleBuf = bgBuffersByQueue.get(p.queue_id);
       if (staleBuf) {
@@ -3178,6 +3198,7 @@ export function startApp() {
     if (!p || !p.queue_id) return;
     const key = p.root_path ? `${p.queue_id}::${p.root_path}` : p.queue_id;
     if (!p.active) {
+      chromeState.bgLastRunAt = { ...chromeState.bgLastRunAt, scan: Math.floor(Date.now() / 1000) };
       rescanProgressByKey.delete(key);
     } else {
       rescanProgressByKey.set(key, p);

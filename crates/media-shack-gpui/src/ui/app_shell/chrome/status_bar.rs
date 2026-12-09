@@ -4,10 +4,41 @@ use crate::backend::ImportPhase;
 use crate::models::JobStatus;
 use crate::ui::components::*;
 use crate::ui::theme::Palette;
+use chrono::{DateTime, Local, Utc};
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::collections::HashSet;
+
+fn format_bg_last_run(ts_secs: Option<i64>, running_now: bool) -> String {
+    if running_now {
+        return "Running now".to_string();
+    }
+    let Some(ts) = ts_secs.filter(|&v| v > 0) else {
+        return "Last ran: Never".to_string();
+    };
+    let now = Utc::now().timestamp();
+    let diff = (now - ts).max(0);
+    let local_str = DateTime::<Utc>::from_timestamp(ts, 0)
+        .map(|dt| {
+            let local: DateTime<Local> = dt.into();
+            if diff < 86_400 {
+                local.format("%H:%M").to_string()
+            } else {
+                local.format("%b %d · %H:%M").to_string()
+            }
+        })
+        .unwrap_or_default();
+    if diff < 60 {
+        "Last ran just now".to_string()
+    } else if diff < 3_600 {
+        format!("Last ran {}m ago · {local_str}", diff / 60)
+    } else if diff < 86_400 {
+        format!("Last ran {}h ago · {local_str}", diff / 3_600)
+    } else {
+        format!("Last ran {local_str}")
+    }
+}
 
 impl MediaShackApp {
     pub(in crate::ui) fn render_status_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -957,9 +988,7 @@ impl MediaShackApp {
                                                 .text_xs()
                                                 .text_color(Palette::danger())
                                                 .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.preview.poster_tab_preload_gen = this.preview.poster_tab_preload_gen.wrapping_add(1);
-                                                    this.preview.poster_bg_loading_active = false;
-                                                    this.preview.poster_prewarm_active_qid = None;
+                                                    this.cancel_background_poster_warming();
                                                     if let Err(err) = this.backend.tasks_cancel_all() {
                                                         this.set_error(err);
                                                     }
@@ -1063,9 +1092,7 @@ impl MediaShackApp {
                                                                         .text_size(px(10.5))
                                                                         .text_color(Palette::danger())
                                                                         .on_click(cx.listener(|this, _, _, cx| {
-                                                                            this.preview.poster_tab_preload_gen = this.preview.poster_tab_preload_gen.wrapping_add(1);
-                                                                            this.preview.poster_bg_loading_active = false;
-                                                                            this.preview.poster_prewarm_active_qid = None;
+                                                                            this.cancel_background_poster_warming();
                                                                             cx.notify();
                                                                         }))
                                                                         .child("Stop")
@@ -1276,6 +1303,21 @@ impl MediaShackApp {
                                                         t.state == "running"
                                                             && media_shack_core::tasks::policy_group_for_task(&t.task_type, &t.category) == key
                                                     });
+                                                let last_run_ts = [
+                                                    self.settings.bg_last_run_at.get(key).copied(),
+                                                    self.tasks_ui
+                                                        .tasks
+                                                        .iter()
+                                                        .filter(|t| {
+                                                            media_shack_core::tasks::policy_group_for_task(&t.task_type, &t.category) == key
+                                                        })
+                                                        .map(|t| t.completed_at.unwrap_or(t.updated_at))
+                                                        .max(),
+                                                ]
+                                                .into_iter()
+                                                .flatten()
+                                                .max();
+                                                let last_run_lbl = format_bg_last_run(last_run_ts, running_now);
                                                 let (state_lbl, state_bg, state_fg) = if !enabled {
                                                     ("Disabled", Palette::danger_soft(), Palette::danger())
                                                 } else if paused {
@@ -1329,6 +1371,13 @@ impl MediaShackApp {
                                                                     .text_color(Palette::muted())
                                                                     .truncate()
                                                                     .child(desc),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(10.0))
+                                                                    .text_color(Palette::muted())
+                                                                    .truncate()
+                                                                    .child(last_run_lbl),
                                                             ),
                                                     )
                                                     .child(

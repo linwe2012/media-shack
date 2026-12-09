@@ -2033,6 +2033,7 @@ impl MediaShackApp {
                                             .await;
                                         let _ = this.update(cx, |app, cx| {
                                             app.reloading_ffprobe_tab = false;
+                                            app.record_bg_task_run("probing");
                                             match res {
                                                 Ok(((ok, fail), meta, rows)) => {
                                                     app.transcode.active_progress =

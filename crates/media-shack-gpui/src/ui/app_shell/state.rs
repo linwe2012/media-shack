@@ -368,6 +368,7 @@ pub(in crate::ui) struct SettingsState {
     pub(in crate::ui) cache_busy: bool,
     pub(in crate::ui) bg_task_policy: media_shack_core::tasks::BackgroundTaskPolicy,
     pub(in crate::ui) bg_tasks_popover_open: bool,
+    pub(in crate::ui) bg_last_run_at: HashMap<&'static str, i64>,
 }
 
 #[derive(Clone, Debug)]
