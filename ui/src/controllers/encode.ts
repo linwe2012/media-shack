@@ -13,7 +13,6 @@ import type {
 } from "./context";
 import {
   activeMode,
-  computeDuplicateContentCounts,
   errorGroupKey,
   fmtEncodeTime,
   fmtRatio,
@@ -26,7 +25,6 @@ import {
   jobFileName,
   jobVideoInfo,
   knownJobOutputBytes,
-  reusedEncodeSource,
   statusBadgeClass,
   statusLabel,
 } from "./helpers";
@@ -2087,7 +2085,6 @@ export function createEncodeController(ctx: AppContext) {
     let maxBr = 1;
     let maxDur = 1;
     const variantsBySource = new Map<string, JobRecord[]>();
-    const duplicateContentCounts = computeDuplicateContentCounts(allJobs);
     const globalQueueOrder = allJobs
       .filter(isQueuedJob)
       .slice()
@@ -2256,8 +2253,6 @@ export function createEncodeController(ctx: AppContext) {
         metricPercent: metric.percent,
         metricLabel: metric.label,
         shared: ctx.sharedQueueName(job) || "",
-        duplicateContentCount: duplicateContentCounts.get(job.id) || 1,
-        reusedFrom: reusedEncodeSource(job),
         codec: info.codec,
         modernCodec: isModernCodec(info.codec),
         resolution: info.res,
