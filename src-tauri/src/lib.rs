@@ -5,8 +5,8 @@ pub mod stress_tools;
 
 pub use media_shack_core::{
     analysis, cache, cache_crypto, catalog, cleanup, db, duplicates, integrity, intelligence,
-    metadata_interop, models, organize, planner, platform, preview, queue_ops, recovery, repair,
-    runner, scanner, scheduler, tasks, tools, updater, verify, video_ops,
+    metadata_interop, models, organize, planner, platform, playground, preview, queue_ops, recovery,
+    repair, runner, scanner, scheduler, tasks, tools, updater, verify, video_ops,
 };
 
 use commands::AppState;
@@ -318,6 +318,7 @@ pub fn run() {
             commands::export_repair_report,
             commands::update_queue_settings,
             commands::preview_ffmpeg_command,
+            commands::preview_listed_job,
             commands::apply_queue_settings_to_waiting,
             commands::save_named_preset,
             commands::delete_named_preset,
@@ -354,6 +355,7 @@ pub fn run() {
             commands::check_tab_drive_status,
             commands::get_cleanup_candidates,
             commands::trash_selected_originals,
+            commands::get_replace_original_capabilities,
             commands::replace_original_with_completed_output,
             commands::revert_jobs_to_original,
             commands::delete_job_outputs,
@@ -528,6 +530,11 @@ pub fn run() {
             commands::edit_inspect_chapters,
             commands::edit_write_chapters,
             commands::edit_cancel_op,
+            commands::playground_get_session,
+            commands::playground_start_run,
+            commands::playground_cancel_run,
+            commands::playground_clear_cache,
+            commands::playground_probe_source,
         ])
         .on_window_event(|window, event| {
             #[cfg(target_os = "macos")]
@@ -727,33 +734,7 @@ fn clamp_window_to_work_area(window: &tauri::WebviewWindow) {
 }
 
 fn resolve_app_data_dir(app: &tauri::App) -> PathBuf {
-    if let Some(custom) = std::env::var_os("MEDIA_SHACK_DATA_DIR") {
-        let p = PathBuf::from(custom);
-        if !p.as_os_str().is_empty() {
-            return p;
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            if exe_dir.join("portable.flag").is_file()
-                || exe_dir.join("portable.txt").is_file()
-                || exe_dir.join("data").is_dir()
-            {
-                return exe_dir.join("data");
-            }
-        }
-    }
-    let base = app
-        .path()
-        .app_data_dir()
-        .unwrap_or_else(|_| std::env::temp_dir().join("media-shack"));
-    #[cfg(debug_assertions)]
-    {
-        if let Some(name) = base.file_name().and_then(|n| n.to_str()) {
-            return base.with_file_name(format!("{name}-dev"));
-        }
-    }
-    base
+    media_shack_core::platform::resolve_app_data_dir(app.path().app_data_dir().ok())
 }
 
 fn parse_byte_range(header: &str, total_len: usize) -> Option<(usize, usize)> {

@@ -36,6 +36,7 @@ pub use tools_settings::{AppUiSettings, DevSandboxState};
 pub struct AppService {
     pub scheduler: Arc<Scheduler>,
     pub task_manager: Arc<TaskManager>,
+    pub playground: Arc<crate::playground::PlaygroundManager>,
     pub app_data_dir: PathBuf,
     pub active_scans: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     pub active_video_ops: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
@@ -48,9 +49,13 @@ impl AppService {
         scheduler: Arc<Scheduler>,
         task_manager: Arc<TaskManager>,
     ) -> Self {
+        let playground = Arc::new(crate::playground::PlaygroundManager::new(
+            scheduler.previews.preview_dir.clone(),
+        ));
         Self {
             scheduler,
             task_manager,
+            playground,
             app_data_dir,
             active_scans: Arc::new(Mutex::new(HashMap::new())),
             active_video_ops: Arc::new(Mutex::new(HashMap::new())),
@@ -130,6 +135,42 @@ impl AppService {
                 })
             })
             .unwrap_or((None, None))
+    }
+
+    pub fn playground_get_session(&self) -> Option<crate::playground::PlaygroundSession> {
+        self.playground.get_session()
+    }
+
+    pub fn playground_cancel_run(&self) -> bool {
+        self.playground.cancel_run()
+    }
+
+    pub fn playground_clear_cache(&self) -> Result<u64, String> {
+        self.playground.clear_cache()
+    }
+
+    pub fn playground_probe_source(
+        &self,
+        source_path: &str,
+    ) -> Result<crate::playground::PlaygroundSourceInfo, String> {
+        let (_, ffprobe_opt) = self.tool_paths();
+        crate::playground::PlaygroundManager::probe_source(ffprobe_opt.as_deref(), source_path)
+    }
+
+    pub fn playground_start_run<F>(
+        &self,
+        req: crate::playground::PlaygroundRunRequest,
+        on_update: F,
+    ) -> Result<crate::playground::PlaygroundSession, String>
+    where
+        F: Fn(&crate::playground::PlaygroundSession) + Send + Sync + 'static,
+    {
+        let (ffmpeg_opt, ffprobe_opt) = self.tool_paths();
+        let ffmpeg_bin = ffmpeg_opt
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("ffmpeg"));
+        self.playground
+            .start_run(ffmpeg_bin, ffprobe_opt, req, on_update)
     }
 }
 

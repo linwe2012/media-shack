@@ -25,6 +25,7 @@
   import EncodeStatsView from './encode/EncodeStatsView.svelte';
   import QueuePageView from './encode/QueuePageView.svelte';
   import EditWorkspace from './edit/EditWorkspace.svelte';
+  import PlaygroundWorkspace from './playground/PlaygroundWorkspace.svelte';
   import RepairWorkspace from './repair/RepairWorkspace.svelte';
   import ModeConfigPanel from './sidebar/ModeConfigPanel.svelte';
   import ModeInspectPanel from './sidebar/ModeInspectPanel.svelte';
@@ -296,6 +297,10 @@
             <button data-tab-mode="encode" role="tab" aria-selected={actions.mode === "encode"} class="tab-mode-btn" class:active={actions.mode === "encode"} type="button">
               <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M3.75 13.5l10.5-11.25L12 10.5h8.25L9.75 21.75 12 13.5H3.75z"/></svg>
               <span>Transcode</span>
+            </button>
+            <button data-tab-mode="playground" role="tab" aria-selected={actions.mode === "playground"} class="tab-mode-btn" class:active={actions.mode === "playground"} type="button">
+              <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d={MODES.playground.iconPath}/></svg>
+              <span>Playground</span>
             </button>
             <button data-tab-mode="edit" role="tab" aria-selected={actions.mode === "edit"} class="tab-mode-btn" class:active={actions.mode === "edit"} type="button">
               <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d={MODES.edit.iconPath}/></svg>
@@ -845,6 +850,11 @@
             <div id="tab-encode-queue-view" class="tab-encode-subview hidden">
               <QueuePageView />
             </div>
+          </section>
+
+          <!-- Mode B1: Transcode Playground (Preset Shootout & A x B Sweeps) -->
+          <section id="mode-view-playground" class="mode-view hidden" aria-label="Transcode Playground">
+            <PlaygroundWorkspace />
           </section>
 
           <!-- Mode B2: Edit Videos (Merge Clips / Rotate & Flip) -->

@@ -7,7 +7,7 @@ import type {
 import { chromeState, showToast } from "../chrome/chrome.svelte";
 import { emitAppEvent } from "../chrome/events";
 import type { WorkspaceMode } from "../chrome/modes";
-import { formatBytes as fmtBytes, formatDuration as fmtDuration } from "../format-media";
+import { encodingProgressPct, formatBytes as fmtBytes, formatDuration as fmtDuration } from "../format-media";
 import { settingsView } from "../settings-view.svelte";
 import { isCustomRecipe } from "../setup/recipe";
 import type { QueueSettingsPatch } from "../setup/setup-types";
@@ -73,6 +73,7 @@ export function createSidebarController(ctx: AppContext): SidebarController {
 
     const labels = ({
       encode: ["Queue Setup", "Preview"],
+      playground: ["Playground", "Preview"],
       edit: ["Edit Guide", "Preview"],
       explore: ["Tab Resources", "Inspect & Decide"],
       organize: ["Rules", "Preview"],
@@ -143,7 +144,7 @@ export function createSidebarController(ctx: AppContext): SidebarController {
         await ctx.refreshSnapshot();
       },
       selectProfile: async (profileId) => {
-        if (profileId) await ctx.invoke("select_profile_for_queue", { queueId: q.id, profileId });
+        await ctx.invoke("select_profile_for_queue", { queueId: q.id, profileId: profileId || null });
       },
       manageProfiles: ctx.openProfilesModal,
       applyWaiting: async () => {
@@ -312,7 +313,11 @@ export function createSidebarController(ctx: AppContext): SidebarController {
       isMock,
       mediaUrl: jobMediaStreamUrl(job.id),
       inQueueView: ctx.activeEncodeSubView(ctx.activeQueue()) === "queue",
-      queueRecipeKey: JSON.stringify(ctx.activeQueue()?.recipe ?? null),
+      queueRecipeKey: JSON.stringify({
+        recipe: ctx.activeQueue()?.recipe ?? null,
+        output_config: ctx.activeQueue()?.output_config ?? null,
+        destination_root: ctx.activeQueue()?.destination_root ?? null,
+      }),
       openLiveDelta: () => ctx.openLivePreviewModal(job.id),
       getPoster: () => ctx.getJobPosterForJob(job.id),
       preparePreview: () => ctx.prepareInlinePreviewForJob(job.id),
@@ -367,6 +372,11 @@ export function createSidebarController(ctx: AppContext): SidebarController {
         totalBytesLabel: fmtBytes(totalB),
         protectedBytesLabel: fmtBytes(protB),
         compressBytesLabel: fmtBytes(compB),
+      };
+    } else if (mode === "playground") {
+      sidebarState.modeConfig = {
+        mode: "playground",
+        clipCount: jobs.length,
       };
     } else if (mode === "edit") {
       const totalB = jobs.reduce((a, b) => a + (b.input_bytes || 0), 0);
@@ -475,6 +485,11 @@ export function createSidebarController(ctx: AppContext): SidebarController {
   function renderModeInspectPanel(q: QueueTab, mode: WorkspaceMode, jobs: JobRecord[]) {
     const j = ctx.findJobById(ctx.getSelectedJobId(), q, jobs);
     const snapshot = ctx.getSnapshot();
+
+    if (mode === "playground") {
+      sidebarState.modeInspect = { mode: "empty", message: "Use the Playground gallery, drag-to-seek bar, and 2-Video Compare panel to inspect outputs and live diffs." };
+      return;
+    }
 
     if (mode === "edit") {
       if (!j) {
@@ -702,7 +717,7 @@ export function createSidebarController(ctx: AppContext): SidebarController {
       const pct = job.status === "verifying" || job.status === "publishing"
         ? 99
         : (prog && prog.duration_secs && prog.duration_secs > 0
-          ? Math.max(0, Math.min(100, Math.round((prog.out_time_secs / prog.duration_secs) * 100)))
+          ? Math.round(encodingProgressPct(prog.out_time_secs, prog.duration_secs))
           : null);
       const speedLabel = prog?.speed && prog.speed > 0 ? `${prog.speed.toFixed(2)}×` : "";
       const etaLabel = prog?.eta_secs && prog.eta_secs > 0 ? `ETA ${fmtDuration(prog.eta_secs)}` : "";

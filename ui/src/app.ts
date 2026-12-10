@@ -8,11 +8,12 @@ import { MODES as MODE_META, isWorkspaceMode, type WorkspaceMode } from "./chrom
 import { chromeState, defaultActions, showToast, type ModalBody, type ModalButton } from "./chrome/chrome.svelte";
 import { emitAppEvent, onAppEvent } from "./chrome/events";
 import { settingsView, updateSettingsView, type SettingsModelDownloadProgress, type TagSuggestionRecord } from "./settings-view.svelte";
-import { formatBytes as fmtBytes, formatDuration as fmtDuration } from "./format-media";
+import { encodingProgressPct, formatBytes as fmtBytes, formatDuration as fmtDuration } from "./format-media";
 import type { AppSnapshot, QueueTab, JobRecord, JobProgressEvent, SpeedSample, PreflightReport, CommandArgs, JobDecision, TabOrganizeOverview, OutputConfig, VolumeSpaceInfo, TabWorkspaceMeta, TabJobsPage, TabDedupePage, JobListRow, TabJobRowsPage } from "./app-domain";
 import { encodeState, type ColFilterPopoverView } from './encode/encode-state.svelte';
 import { queuePageState } from './encode/queue-page-state.svelte';
 import { editWorkspaceState, type VideoOpProgress } from './edit/edit-workspace.svelte';
+import { playgroundWorkspaceState, type PlaygroundSession } from './playground/playground-workspace.svelte';
 import { repairWorkspaceState } from './repair/repair-workspace.svelte';
 import { sidebarState } from './sidebar/sidebar-state.svelte';
 import { organizeState, type OrganizeLargestEntry, type OrganizePagerView, type OrganizeSentinelView, type OrganizeSideTabId, type OrganizeTagExtractProgress } from './organize/organize-state.svelte';
@@ -1419,6 +1420,9 @@ export function startApp() {
       if (qBeforeRender) {
         applySavedTabFilters(qBeforeRender.id);
         syncCheckedJobsForQueue(qBeforeRender.id, jobs);
+        if (activeMode(qBeforeRender) === "encode") {
+          pruneFilteredOutCheckedJobs(qBeforeRender, jobs);
+        }
       }
       if (isUiInteractionBusy()) {
         deferredFullRender = true;
@@ -1569,7 +1573,7 @@ export function startApp() {
           progs.push(fallbackProg);
         }
         const pctList = progs
-          .map((p) => (p.duration_secs && p.duration_secs > 0 ? Math.min(100, (p.out_time_secs / p.duration_secs) * 100) : null))
+          .map((p) => (p.duration_secs && p.duration_secs > 0 ? encodingProgressPct(p.out_time_secs, p.duration_secs) : null))
           .filter((v): v is number => v !== null);
         const avgPct = pctList.length > 0
           ? pctList.reduce((a, b) => a + b, 0) / pctList.length
@@ -1859,6 +1863,10 @@ export function startApp() {
       actions.startHidden = actions.queueActive || actions.statsActive;
       persistCheckedJobsForQueue(q.id);
       Object.assign(actions, updateEncodeStartControl(q, jobs));
+    } else if (mode === "playground") {
+      actions.startHidden = true;
+      actions.startDisabled = true;
+      actions.startLabel = "Playground";
     } else if (mode === "edit") {
       actions.startHidden = true;
       actions.startDisabled = true;
@@ -1962,6 +1970,7 @@ export function startApp() {
     const views = {
       explore: $("mode-view-explore"),
       encode: $("mode-view-encode"),
+      playground: $("mode-view-playground"),
       edit: $("mode-view-edit"),
       organize: $("mode-view-organize"),
       repair: $("mode-view-repair"),
@@ -1972,7 +1981,7 @@ export function startApp() {
       chromeState.forwardReady = null;
     }
 
-    if (jobs.length === 0 && mode !== "organize") {
+    if (jobs.length === 0 && mode !== "organize" && mode !== "playground") {
       $("empty-drop-state").classList.remove("hidden");
       renderEmptyState(q, mode);
       restoreSubtabScrollIfChanged(q);
@@ -1988,6 +1997,29 @@ export function startApp() {
     if (mode === "explore") {
       views.explore.classList.remove("hidden");
       renderExploreView(q, jobs);
+    } else if (mode === "playground") {
+      views.playground?.classList.remove("hidden");
+      playgroundWorkspaceState.queue = q;
+      playgroundWorkspaceState.jobs = jobs;
+      playgroundWorkspaceState.profiles = snapshot?.profiles ?? [];
+      playgroundWorkspaceState.namedPresets = snapshot?.named_presets ?? [];
+      playgroundWorkspaceState.hooks = {
+        invoke,
+        pickVideoFile: async () => {
+          if (settingsView.isDevBuild && settingsView.devSandboxEnabled) {
+            showToast("Sandbox Mode is enabled (Dev) — disable Sandbox Mode to load real local files.", "warn");
+            return null;
+          }
+          const res = await dialog.open({ multiple: false });
+          if (!res) return null;
+          return Array.isArray(res) ? (res[0] ?? null) : res;
+        },
+        applyRecipeToQueue: async (recipe, label) => {
+          await patchActiveQueueSettings((patch) => { patch.recipe = { ...recipe }; }, q.id);
+          await switchQueueModeOptimistic(q, "encode", false);
+          showToast(`Applied "${label}" recipe to Transcode queue.`, "success");
+        },
+      };
     } else if (mode === "edit") {
       views.edit?.classList.remove("hidden");
       editWorkspaceState.queue = q;
@@ -2489,6 +2521,7 @@ export function startApp() {
     applySavedTabFilters,
     persistActiveTabFiltersIfChanged,
     resetAllEncodeFilters,
+    pruneFilteredOutCheckedJobs,
     syncEncodeFilterControls,
     renderFilterRulesDrawer,
     openColFilterPopover,
@@ -2903,8 +2936,9 @@ export function startApp() {
     }
   });
   $<HTMLButtonElement>("btn-sel-non-modern").onclick = () => {
-    const jobs = activeQueueJobs();
+    const jobs = encodeCtrl.filterEncodeJobs(activeQueueJobs());
     checkedJobIds.clear();
+    lastEncodeCheckedId = null;
     let count = 0;
     for (const j of jobs) {
       const info = jobVideoInfo(j);
@@ -2920,6 +2954,7 @@ export function startApp() {
   };
   $<HTMLButtonElement>("btn-desel-all").onclick = () => {
     checkedJobIds.clear();
+    lastEncodeCheckedId = null;
     syncEncodeSelectionUi();
     renderActionBar();
     renderSidebar();
@@ -3357,6 +3392,16 @@ export function startApp() {
       editWorkspaceState.progress = e.payload;
     }
   });
+  event.listen<PlaygroundSession>("playground_updated", (e) => {
+    if (e.payload) {
+      playgroundWorkspaceState.session = e.payload;
+    }
+  });
+  void invoke<PlaygroundSession | null>("playground_get_session")
+    .then((sess) => {
+      if (sess) playgroundWorkspaceState.session = sess;
+    })
+    .catch(() => {});
 
   // Custom themed dropdowns replacing macOS WKWebView native NSMenu popups
   function initCustomSelects() {

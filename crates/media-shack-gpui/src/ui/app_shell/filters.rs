@@ -11,6 +11,7 @@ use gpui_kit::component::Size as ComponentSize;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +27,23 @@ pub(in crate::ui) enum ColFilterColumn {
 
 thread_local! {
     static OPEN_COL_FILTER: RefCell<Option<ColFilterColumn>> = const { RefCell::new(None) };
+}
+
+pub(in crate::ui) fn prune_selection_to_visible(
+    selected_ids: &mut HashSet<String>,
+    anchor: &mut Option<String>,
+    visible_ids: &HashSet<&str>,
+) -> bool {
+    if selected_ids.is_empty() {
+        return false;
+    }
+    let prev_len = selected_ids.len();
+    selected_ids.retain(|id| visible_ids.contains(id.as_str()));
+    let pruned = selected_ids.len() != prev_len;
+    if pruned && anchor.as_deref().is_some_and(|a| !selected_ids.contains(a)) {
+        *anchor = None;
+    }
+    pruned
 }
 
 impl MediaShackApp {
@@ -603,6 +621,19 @@ impl MediaShackApp {
             }),
         }
 
+        let pruned_selection = {
+            let visible_ids: HashSet<&str> =
+                indices.iter().map(|&ix| rows[ix].id.as_str()).collect();
+            prune_selection_to_visible(
+                &mut self.selected_ids,
+                &mut self.last_checked_anchor,
+                &visible_ids,
+            )
+        };
+        if pruned_selection {
+            st_sel = self.selected_ids.len();
+        }
+
         self.filter.cached_filtered_indices = indices;
         self.filter.cached_active_count = rows.len();
         self.filter.cached_ready_count = ready_count;
@@ -615,6 +646,12 @@ impl MediaShackApp {
         self.filter.cached_max_bitrate = max_bitrate;
         self.filter.cached_max_duration = max_duration;
         self.filter.last_filter_ms = started.elapsed().as_secs_f64() * 1000.0;
+        if pruned_selection {
+            if self.selected_ids.is_empty() {
+                self.forward_menu_open = false;
+            }
+            self.persist_selected_ids();
+        }
     }
 
     pub(in crate::ui) fn apply_custom_filter_input(&mut self, field: CustomFilterField) {
@@ -2802,6 +2839,7 @@ impl MediaShackApp {
         let from_qid = self.active_queue_id();
         let targets = [
             (TabType::Encode, "New Transcode Tab", IconName::Zap),
+            (TabType::Playground, "New Playground Tab", IconName::LayoutGrid),
             (TabType::Edit, "New Edit Tab", IconName::SlidersHorizontal),
             (TabType::Explore, "New Explore Tab", IconName::Search),
             (TabType::Organize, "New Organize Tab", IconName::FolderOpen),
@@ -3440,5 +3478,59 @@ impl MediaShackApp {
         }
 
         menu.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prune_selection_to_visible;
+    use std::collections::HashSet;
+
+    #[test]
+    fn prune_selection_removes_filtered_out_items_and_keeps_visible() {
+        let mut selected: HashSet<String> = ["a", "b", "c"].into_iter().map(String::from).collect();
+        let mut anchor = Some("b".to_string());
+        let visible: HashSet<&str> = ["b", "d"].into_iter().collect();
+
+        assert!(prune_selection_to_visible(&mut selected, &mut anchor, &visible));
+        assert_eq!(selected.len(), 1);
+        assert!(selected.contains("b"));
+        assert_eq!(anchor.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn prune_selection_clears_anchor_when_anchor_is_filtered_out() {
+        let mut selected: HashSet<String> = ["a", "b"].into_iter().map(String::from).collect();
+        let mut anchor = Some("a".to_string());
+        let visible: HashSet<&str> = ["b"].into_iter().collect();
+
+        assert!(prune_selection_to_visible(&mut selected, &mut anchor, &visible));
+        assert_eq!(selected.len(), 1);
+        assert!(selected.contains("b"));
+        assert_eq!(anchor, None);
+    }
+
+    #[test]
+    fn prune_selection_returns_false_when_all_selected_remain_visible() {
+        let mut selected: HashSet<String> = ["a", "b"].into_iter().map(String::from).collect();
+        let mut anchor = Some("a".to_string());
+        let visible: HashSet<&str> = ["a", "b", "c"].into_iter().collect();
+
+        assert!(!prune_selection_to_visible(&mut selected, &mut anchor, &visible));
+        assert_eq!(selected.len(), 2);
+        assert_eq!(anchor.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn pruned_items_stay_deselected_when_filters_are_later_cleared() {
+        let mut selected: HashSet<String> = ["a", "b"].into_iter().map(String::from).collect();
+        let mut anchor = Some("a".to_string());
+        let filtered_visible: HashSet<&str> = ["b"].into_iter().collect();
+        assert!(prune_selection_to_visible(&mut selected, &mut anchor, &filtered_visible));
+
+        let unfiltered_visible: HashSet<&str> = ["a", "b", "c"].into_iter().collect();
+        assert!(!prune_selection_to_visible(&mut selected, &mut anchor, &unfiltered_visible));
+        assert!(!selected.contains("a"));
+        assert!(selected.contains("b"));
     }
 }

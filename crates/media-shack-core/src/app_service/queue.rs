@@ -12,7 +12,7 @@ use crate::queue_ops::{
     check_close_status_in_scheduler, check_queue_preflight_in_db, delete_job_outputs_in_scheduler,
     delete_job_sources_in_scheduler, dequeue_jobs_in_db, dequeue_jobs_with_cleanup_in_db,
     enqueue_jobs_in_db, execute_single_job_resolution, rename_job_source_in_scheduler,
-    replace_original_with_completed_output_in_db_with_probe, resume_job_in_scheduler,
+    replace_original_with_completed_output_in_db_with_options, resume_job_in_scheduler,
     retry_job_with_preset_in_scheduler, retry_jobs_in_scheduler, retry_jobs_tolerant_in_scheduler,
     revert_jobs_to_original_in_scheduler, start_all_ready_queues_in_scheduler,
     start_queue_in_scheduler, stop_all_queue_jobs_in_scheduler, stop_all_queues_for_quit,
@@ -52,6 +52,7 @@ pub struct UiMetaSnapshot {
     pub parallel_encode_limit: usize,
     pub auto_retry_interrupted_jobs: bool,
     pub auto_resume_queue_on_launch: bool,
+    pub jobs_revision: u64,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -285,6 +286,7 @@ impl AppService {
             parallel_encode_limit,
             auto_retry_interrupted_jobs,
             auto_resume_queue_on_launch,
+            jobs_revision: self.scheduler.snapshot_revision(),
         })
     }
 
@@ -358,6 +360,7 @@ impl AppService {
         let resolved_type = tab_type.unwrap_or(TabType::Encode);
         let tab_name = name.unwrap_or_else(|| match resolved_type {
             TabType::Explore => format!("Explore {}", queues.len() + 1),
+            TabType::Playground => format!("Playground {}", queues.len() + 1),
             TabType::Edit => format!("Edit {}", queues.len() + 1),
             TabType::Organize => format!("Organize {}", queues.len() + 1),
             TabType::Repair => format!("Repair {}", queues.len() + 1),
@@ -498,11 +501,52 @@ impl AppService {
     }
 
     pub fn update_queue_tab(&self, tab: &QueueTab) -> Result<QueueTab, String> {
-        let mut q = tab.clone();
-        let (min_crf, max_crf) = q.recipe.codec.crf_range();
-        q.recipe.crf = q.recipe.crf.clamp(min_crf, max_crf);
-        q.recipe.is_custom = !q.recipe.matches_builtin_defaults();
+        apply_output_regex_to_stem("check", &tab.output_config)?;
+        let mut q = self
+            .scheduler
+            .db
+            .get_queue(&tab.id)?
+            .ok_or_else(|| "Queue not found".to_string())?;
+        let mut recipe = tab.recipe.clone();
+        if recipe.family == PresetFamily::Archive {
+            let (min_crf, max_crf) = recipe.codec.crf_range();
+            recipe.crf = recipe.crf.clamp(min_crf, max_crf);
+        }
+        recipe.is_custom = !recipe.matches_builtin_defaults();
+        let next_min_pct = tab.min_savings_pct.clamp(0.0, 95.0);
+        let next_min_mb = tab.min_savings_mb.clamp(0.0, 100_000.0);
+        let settings_changed = q.recipe != recipe
+            || q.priority != tab.priority
+            || q.recursive_import != tab.recursive_import
+            || q.destination_root != tab.destination_root
+            || q.output_config != tab.output_config
+            || q.keep_awake != tab.keep_awake
+            || q.error_policy != tab.error_policy
+            || q.min_savings_enabled != tab.min_savings_enabled
+            || (q.min_savings_pct - next_min_pct).abs() > f64::EPSILON
+            || (q.min_savings_mb - next_min_mb).abs() > f64::EPSILON
+            || q.cleanup_policy != tab.cleanup_policy
+            || q.full_decode_verify != tab.full_decode_verify;
+        q.name = tab.name.clone();
+        q.tab_type = tab.tab_type;
+        q.recipe = recipe;
+        q.priority = tab.priority;
+        q.recursive_import = tab.recursive_import;
+        q.destination_root = tab.destination_root.clone();
+        q.output_config = tab.output_config.clone();
+        q.keep_awake = tab.keep_awake;
+        q.error_policy = tab.error_policy;
+        q.min_savings_enabled = tab.min_savings_enabled;
+        q.min_savings_pct = next_min_pct;
+        q.min_savings_mb = next_min_mb;
+        q.cleanup_policy = tab.cleanup_policy;
+        q.full_decode_verify = tab.full_decode_verify;
+        if settings_changed {
+            q.profile_id = None;
+            q.profile_name = None;
+        }
         self.scheduler.db.upsert_queue(&q)?;
+        self.scheduler.apply_priority_for_queue(&q.id, q.priority);
         self.scheduler.emit_snapshot_changed();
         Ok(q)
     }
@@ -523,6 +567,21 @@ impl AppService {
             let (min_crf, max_crf) = recipe.codec.crf_range();
             recipe.crf = recipe.crf.clamp(min_crf, max_crf);
         }
+        recipe.is_custom = !recipe.matches_builtin_defaults();
+        let next_min_pct = patch.min_savings_pct.clamp(0.0, 95.0);
+        let next_min_mb = patch.min_savings_mb.clamp(0.0, 100_000.0);
+        let settings_changed = q.recipe != recipe
+            || q.priority != patch.priority
+            || q.recursive_import != patch.recursive_import
+            || q.destination_root != patch.destination_root
+            || q.output_config != patch.output_config
+            || q.keep_awake != patch.keep_awake
+            || q.error_policy != patch.error_policy
+            || q.min_savings_enabled != patch.min_savings_enabled
+            || (q.min_savings_pct - next_min_pct).abs() > f64::EPSILON
+            || (q.min_savings_mb - next_min_mb).abs() > f64::EPSILON
+            || q.cleanup_policy != patch.cleanup_policy
+            || q.full_decode_verify != patch.full_decode_verify;
         q.recipe = recipe;
         q.priority = patch.priority;
         q.recursive_import = patch.recursive_import;
@@ -531,10 +590,14 @@ impl AppService {
         q.keep_awake = patch.keep_awake;
         q.error_policy = patch.error_policy;
         q.min_savings_enabled = patch.min_savings_enabled;
-        q.min_savings_pct = patch.min_savings_pct.clamp(0.0, 95.0);
-        q.min_savings_mb = patch.min_savings_mb.clamp(0.0, 100_000.0);
+        q.min_savings_pct = next_min_pct;
+        q.min_savings_mb = next_min_mb;
         q.cleanup_policy = patch.cleanup_policy;
         q.full_decode_verify = patch.full_decode_verify;
+        if settings_changed {
+            q.profile_id = None;
+            q.profile_name = None;
+        }
         self.scheduler.db.upsert_queue(&q)?;
         self.scheduler.apply_priority_for_queue(&q.id, q.priority);
         self.scheduler.emit_snapshot_changed();
@@ -566,6 +629,75 @@ impl AppService {
             probe,
             overrides,
         ))
+    }
+
+    /// Computes live destination path, track plan, and FFmpeg command for a Listed job
+    /// using the queue's current setup (recipe + output_config + destination_root).
+    pub fn preview_listed_job(
+        &self,
+        queue_id: &str,
+        job_id: &str,
+    ) -> Result<LiveJobPreview, String> {
+        let q = self
+            .scheduler
+            .db
+            .get_queue(queue_id)?
+            .ok_or_else(|| "Queue not found".to_string())?;
+        let job = self
+            .scheduler
+            .db
+            .get_job(job_id)?
+            .ok_or_else(|| "Job not found".to_string())?;
+        let src_path = Path::new(&job.source_path);
+        let dest_root = q
+            .destination_root
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                let derived = derive_destination_root_from_job(
+                    Path::new(&job.destination_path),
+                    Path::new(&job.source_rel_path),
+                );
+                if derived.as_os_str().is_empty() {
+                    src_path
+                        .parent()
+                        .unwrap_or_else(|| Path::new("."))
+                        .to_path_buf()
+                } else {
+                    derived
+                }
+            });
+        let mut reserved = HashSet::new();
+        let destination_path = resolve_destination_path_with_config(
+            src_path,
+            Path::new(&job.source_rel_path),
+            &dest_root,
+            &q.recipe,
+            &q.output_config,
+            &mut reserved,
+        )
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| job.destination_path.clone());
+        let plan = job
+            .probe
+            .as_ref()
+            .map(|pr| build_track_plan(src_path, pr, &q.recipe, &job.compat_overrides));
+        let command = plan
+            .as_ref()
+            .map(|p| p.printable_command.clone())
+            .unwrap_or_else(|| {
+                build_recipe_preview_command(
+                    &q.recipe,
+                    Some(src_path),
+                    job.probe.as_ref(),
+                    Some(&job.compat_overrides),
+                )
+            });
+        Ok(LiveJobPreview {
+            destination_path,
+            plan,
+            command,
+        })
     }
 
     pub fn apply_profile_to_queue(
@@ -631,51 +763,7 @@ impl AppService {
     }
 
     pub fn apply_recipe_to_waiting_jobs(&self, queue_id: &str) -> Result<usize, String> {
-        let q = self
-            .scheduler
-            .db
-            .get_queue(queue_id)?
-            .ok_or_else(|| "Queue tab not found".to_string())?;
-        let jobs = self.scheduler.db.list_jobs_for_queue(queue_id)?;
-        let mut reserved = self.scheduler.db.list_all_destination_paths()?;
-        let mut updated = 0usize;
-        for mut job in jobs {
-            if job.status.is_pending_editable() {
-                reserved.remove(&job.destination_path.to_ascii_lowercase());
-                job.recipe = q.recipe.clone();
-                job.cleanup_policy = q.cleanup_policy;
-                job.min_savings_enabled = q.min_savings_enabled;
-                job.min_savings_pct = q.min_savings_pct;
-                job.min_savings_mb = q.min_savings_mb;
-                job.output_mode = q.output_config.mode;
-                job.replace_behavior = q.output_config.replace_behavior;
-                let src = Path::new(&job.source_path);
-                let dest_root = q
-                    .destination_root
-                    .as_deref()
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| {
-                        src.parent()
-                            .filter(|p| !p.as_os_str().is_empty())
-                            .unwrap_or_else(|| Path::new("."))
-                            .to_path_buf()
-                    });
-                if let Ok(new_dest) = resolve_destination_path_with_config(
-                    src,
-                    Path::new(&job.source_rel_path),
-                    &dest_root,
-                    &job.recipe,
-                    &q.output_config,
-                    &mut reserved,
-                ) {
-                    job.destination_path = new_dest.to_string_lossy().to_string();
-                }
-                self.scheduler.db.upsert_job(&job)?;
-                updated += 1;
-            }
-        }
-        self.scheduler.emit_snapshot_changed();
-        Ok(updated)
+        self.apply_queue_settings_to_waiting(queue_id, None)
     }
 
     pub fn apply_queue_settings_to_waiting(
@@ -969,100 +1057,14 @@ impl AppService {
         if job_ids.is_empty() {
             return Err("Select at least one item to forward.".to_string());
         }
-        let from_q = self
-            .scheduler
-            .db
-            .get_queue(from_queue_id)?
-            .ok_or_else(|| "Source tab not found".to_string())?;
-
-        let dest_tab = if let Some(tid) = target_queue_id {
-            self.scheduler
-                .db
-                .get_queue(tid)?
-                .ok_or_else(|| "Destination tab not found".to_string())?
-        } else {
-            let queues = self.scheduler.db.list_queues()?;
-            let next_order = queues.iter().map(|q| q.tab_order).max().unwrap_or(-1) + 1;
-            let name = format!("{} -> {:?}", from_q.name, new_tab_mode);
-            let q = new_default_tab(Uuid::new_v4().to_string(), name, next_order, new_tab_mode);
-            self.scheduler.db.upsert_queue(&q)?;
-            q
-        };
-
-        let mut meta_map: HashMap<String, TabWorkspaceMeta> = self
-            .scheduler
-            .db
-            .get_workspace_json("ws_tab_meta")
-            .unwrap_or_default();
-        let entry = meta_map.entry(dest_tab.id.clone()).or_default();
-        entry.forwarded_from = Some(from_q.name.clone());
-        if entry.resource_source.is_none() {
-            entry.resource_source = Some(format!("Forwarded from {}", from_q.name));
-        }
-        let _ = self
-            .scheduler
-            .db
-            .set_workspace_json("ws_tab_meta", &meta_map);
-
-        let existing = self.scheduler.db.list_jobs_for_queue(&dest_tab.id)?;
-        let dest_recipe_json = serde_json::to_string(&dest_tab.recipe).unwrap_or_default();
-        let mut existing_keys: HashSet<String> = existing
-            .iter()
-            .map(|j| {
-                if dest_tab.tab_type == TabType::Encode {
-                    format!(
-                        "{}|{}",
-                        j.source_path.to_ascii_lowercase(),
-                        serde_json::to_string(&j.recipe).unwrap_or_default()
-                    )
-                } else {
-                    j.source_path.to_ascii_lowercase()
-                }
-            })
-            .collect();
-        let mut next_pos = self.scheduler.db.next_job_position(&dest_tab.id)?;
-        let now = Utc::now().timestamp();
-        let batch_id = Uuid::new_v4().to_string();
-
-        let mut to_insert = Vec::new();
-        for jid in job_ids {
-            let Some(src_job) = self.scheduler.db.get_job(jid)? else {
-                continue;
-            };
-            let dedup_key = if dest_tab.tab_type == TabType::Encode {
-                format!(
-                    "{}|{}",
-                    src_job.source_path.to_ascii_lowercase(),
-                    dest_recipe_json
-                )
-            } else {
-                src_job.source_path.to_ascii_lowercase()
-            };
-            if !existing_keys.insert(dedup_key) {
-                continue;
-            }
-            let mut cloned = src_job.clone();
-            cloned.id = Uuid::new_v4().to_string();
-            cloned.queue_id = dest_tab.id.clone();
-            cloned.batch_id = batch_id.clone();
-            cloned.position = next_pos;
-            cloned.status = JobStatus::Listed;
-            cloned.cleanup_policy = dest_tab.cleanup_policy;
-            cloned.recipe = dest_tab.recipe.clone();
-            cloned.created_at = now;
-            cloned.updated_at = now;
-            next_pos += 1;
-            to_insert.push(cloned);
-        }
-        if !to_insert.is_empty() {
-            self.scheduler.db.upsert_jobs_batch(&to_insert)?;
-        }
-
-        self.scheduler
-            .db
-            .set_setting("active_queue_id", &dest_tab.id)?;
-        self.scheduler.emit_snapshot_changed();
-        Ok(dest_tab)
+        self.forward_resources_to_tab_with_options(
+            from_queue_id,
+            target_queue_id,
+            None,
+            Some(new_tab_mode),
+            job_ids,
+            false,
+        )
     }
 
     pub fn enqueue_jobs(
@@ -1630,16 +1632,31 @@ impl AppService {
         })
     }
 
+    pub fn get_replace_original_capabilities(
+        &self,
+        job_id: &str,
+    ) -> Result<DestinationCapabilities, String> {
+        let job = self
+            .scheduler
+            .db
+            .get_job(job_id)?
+            .ok_or_else(|| "Job not found.".to_string())?;
+        let src_p = Path::new(&job.source_path);
+        crate::platform::destination_capabilities(src_p)
+    }
+
     pub fn replace_original_with_completed_output(
         &self,
         job_id: &str,
+        permanent_delete: bool,
     ) -> Result<JobRecord, String> {
         let _guard = self.scheduler.cleanup_lock.lock();
         let (_, ffprobe_opt) = self.tool_paths();
-        let job = replace_original_with_completed_output_in_db_with_probe(
+        let job = replace_original_with_completed_output_in_db_with_options(
             &self.scheduler.db,
             job_id,
             ffprobe_opt.as_deref(),
+            permanent_delete,
         )?;
         self.scheduler.emit_snapshot_changed();
         Ok(job)

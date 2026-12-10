@@ -332,6 +332,7 @@ impl MediaShackApp {
                                         TabType::Organize => "Collection File",
                                         TabType::Repair => "Damaged Clip",
                                         TabType::Encode => "File",
+                                        TabType::Playground => "Sample Clip",
                                     })
                                     .when_some(sort_icon(SortBy::NameAsc, SortBy::NameDesc), |el, ic| {
                                         el.child(lucide_icon(ic, 11.0, Palette::accent_text()))
@@ -2541,6 +2542,10 @@ impl MediaShackApp {
             container = container.child(self.render_lineage_bar(cx));
         }
 
+        if active_mode == TabType::Playground && !self.transcode.stats_view_active {
+            return container.child(self.render_playground_workspace(cx));
+        }
+
         if active_mode == TabType::Organize && !self.transcode.stats_view_active {
             return container.child(self.render_organize_workspace(cx));
         }
@@ -2594,6 +2599,7 @@ impl MediaShackApp {
             let empty_modes = [
                 (TabType::Explore, "Explore", IconName::Search),
                 (TabType::Encode, "Transcode", IconName::Zap),
+                (TabType::Playground, "Playground", IconName::LayoutGrid),
                 (TabType::Edit, "Edit", IconName::SlidersHorizontal),
                 (TabType::Organize, "Organize", IconName::FolderOpen),
                 (TabType::Repair, "Repair", IconName::Wrench),

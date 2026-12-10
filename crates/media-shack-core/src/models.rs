@@ -621,6 +621,7 @@ pub enum TabType {
     #[serde(alias = "transcode")]
     #[default]
     Encode,
+    Playground,
     #[serde(alias = "video_tools")]
     Edit,
     #[serde(alias = "dedupe")]
@@ -1549,6 +1550,8 @@ pub struct AppSnapshot {
     pub jobs: Vec<JobRecord>,
     #[serde(default)]
     pub jobs_paged: bool,
+    #[serde(default)]
+    pub jobs_revision: u64,
     #[serde(default)]
     pub dedupe_group_count: usize,
     #[serde(default)]

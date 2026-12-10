@@ -3,10 +3,11 @@ mod context_menu;
 mod edit_view;
 pub(in crate::ui) mod encode_setup;
 mod encode_strip;
-mod filters;
+pub(in crate::ui) mod filters;
 mod helpers;
 mod import_ops;
 mod inline_preview;
+mod playground_view;
 mod posters;
 mod settings_view;
 mod sidebar;
@@ -17,11 +18,12 @@ mod workspace_views;
 #[cfg(test)]
 pub(crate) use helpers::reorder_visible_swap;
 pub(in crate::ui) use helpers::{
-    format_bitrate, format_bytes_pub, format_duration_pub, format_thousands,
+    encoding_progress_pct, format_bitrate, format_bytes_pub, format_duration_pub, format_thousands,
 };
 pub(in crate::ui) use state::SidebarTab;
 
 use self::edit_view::EditUiState;
+use self::playground_view::PlaygroundUiState;
 use self::helpers::apply_face_consent_toggle;
 use self::state::*;
 use crate::backend::{
@@ -70,6 +72,7 @@ pub struct MediaShackApp {
     pub(in crate::ui) backend: Arc<Backend>,
     /// Lightweight metadata snapshot (<1 ms, zero `jobs` rows).
     pub(in crate::ui) meta: Option<UiMetaSnapshot>,
+    pub(super) last_jobs_revision: u64,
     /// Per-tab in-memory scalar row cache (~15–20 MB per 100k rows; zero JSON blobs).
     /// Switching back to an already-opened tab hits RAM directly with zero SQLite queries.
     pub(in crate::ui) tab_rows_cache: HashMap<String, Arc<Vec<JobRowSummary>>>,
@@ -120,6 +123,7 @@ pub struct MediaShackApp {
     pub(in crate::ui) tasks_ui: TasksUiState,
     pub(in crate::ui) queue_ui: QueuePageState,
     pub(in crate::ui) edit_ui: EditUiState,
+    pub(in crate::ui) playground_ui: PlaygroundUiState,
 }
 
 /// Lightweight initial workspace state gathered off the UI thread before
@@ -220,6 +224,7 @@ impl MediaShackApp {
         let vision_engine = None;
         let face_engine = None;
         let cache_overview = None;
+        let initial_jobs_revision = initial_meta.as_ref().map(|m| m.jobs_revision).unwrap_or(0);
         let initial_crf = initial_meta
             .as_ref()
             .and_then(|m| {
@@ -246,6 +251,8 @@ impl MediaShackApp {
         let compare_wipe_slider = cx.new(|_| MediaSlider::new_compact(0.05, 0.95, 0.01, 0.5));
         let inline_compare_seek_slider =
             cx.new(|_| MediaSlider::new_compact(0.0, 60.0, 0.1, 0.0));
+        let playground_seek_slider = cx.new(|_| MediaSlider::new_compact(0.0, 5.0, 0.05, 0.0));
+        let playground_wipe_slider = cx.new(|_| MediaSlider::new_compact(0.05, 0.95, 0.01, 0.5));
 
         let sub_crf = cx.subscribe(&crf_slider, |this, _, event: &MediaSliderEvent, cx| {
             let MediaSliderEvent::Change(val) = *event;
@@ -369,6 +376,29 @@ impl MediaShackApp {
                 cx.notify();
             },
         );
+        let sub_pg_seek = cx.subscribe(
+            &playground_seek_slider,
+            |this, _, event: &MediaSliderEvent, cx| {
+                let MediaSliderEvent::Change(val) = *event;
+                let max_d = this.playground_ui.duration.max(0.5);
+                let target_ts = f64::from(val).clamp(0.0, max_d);
+                this.playground_ui.current_time = target_ts;
+                this.playground_decode_all_at(target_ts, cx);
+                cx.notify();
+            },
+        );
+        let sub_pg_wipe = cx.subscribe(
+            &playground_wipe_slider,
+            |this, _, event: &MediaSliderEvent, cx| {
+                let MediaSliderEvent::Change(val) = *event;
+                let ratio = f64::from(val).clamp(0.05, 0.95);
+                if (this.playground_ui.wipe_ratio - ratio).abs() > 1e-4 {
+                    this.playground_ui.wipe_ratio = ratio;
+                    this.playground_ui.recompute_derived_images();
+                    cx.notify();
+                }
+            },
+        );
         let initial_progress = initial_meta
             .as_ref()
             .and_then(|s| s.active_progress.clone());
@@ -449,6 +479,8 @@ impl MediaShackApp {
                     for stale_qid in stale_inactive_tabs {
                         app.tab_rows_cache.remove(&stale_qid);
                     }
+                    let rev_changed = m.jobs_revision != app.last_jobs_revision;
+                    app.last_jobs_revision = m.jobs_revision;
                     let count_changed = app
                         .tab_rows_cache
                         .get(&active_qid)
@@ -475,10 +507,12 @@ impl MediaShackApp {
                     {
                         app.ensure_queue_jobs_loaded(&active_qid, true, cx);
                     }
-                    if !already_loading && (count_changed || active_is_encoding || summary_changed) {
+                    if !already_loading
+                        && (count_changed || active_is_encoding || summary_changed || rev_changed)
+                    {
                         app.ensure_tab_rows_loaded(&active_qid, true, cx);
                         if let Some(detail_id) = app.transcode.detail_job_id.clone() {
-                            app.ensure_detail_job_loaded(&detail_id, cx);
+                            app.reload_detail_job(&detail_id, cx);
                         }
                     } else if !already_loading {
                         app.rebuild_filtered_cache();
@@ -663,6 +697,7 @@ impl MediaShackApp {
         let mut app = Self {
             backend: backend.clone(),
             meta: initial_meta,
+            last_jobs_revision: initial_jobs_revision,
             tab_rows_cache,
             loading_tab_id: None,
             last_load_ms,
@@ -693,6 +728,8 @@ impl MediaShackApp {
                 sub_compare_seek,
                 sub_compare_wipe,
                 sub_inline_compare_seek,
+                sub_pg_seek,
+                sub_pg_wipe,
                 sub_search,
                 sub_text_rule,
                 sub_ren,
@@ -818,6 +855,7 @@ impl MediaShackApp {
                 detail_job_id: None,
                 detail_job_record: None,
                 pending_cleanup_consent: None,
+                skip_confirm_replace_original_session: false,
                 skip_confirm_replace_larger_session: false,
                 replace_larger_modal: None,
                 batch_resolve_open: false,
@@ -924,6 +962,7 @@ impl MediaShackApp {
             tasks_ui: TasksUiState::default(),
             queue_ui: QueuePageState::default(),
             edit_ui: EditUiState::new(window, cx),
+            playground_ui: PlaygroundUiState::new(playground_seek_slider, playground_wipe_slider),
         };
         if let Some(val) = initial_ui_filters.as_ref() {
             app.apply_persisted_ui_filters_value(val);
@@ -1269,8 +1308,16 @@ impl MediaShackApp {
 
     /// Reloads ONLY lightweight metadata (<1 ms) without touching SQLite `jobs` rows.
     pub(in crate::ui) fn reload_meta_only(&mut self, cx: &mut Context<Self>) {
+        let prev_setup_key = self.active_tab().map(|t| {
+            (
+                t.id.clone(),
+                serde_json::to_string(&(&t.recipe, &t.output_config, &t.destination_root))
+                    .unwrap_or_default(),
+            )
+        });
         match self.backend.ui_meta_snapshot() {
             Ok(m) => {
+                self.last_jobs_revision = m.jobs_revision;
                 self.transcode.active_progress = m.active_progress.clone();
                 self.transcode.active_progresses = m
                     .active_progresses
@@ -1279,6 +1326,16 @@ impl MediaShackApp {
                     .collect();
                 self.sync_encode_run_order();
                 self.meta = Some(m);
+                let next_setup_key = self.active_tab().map(|t| {
+                    (
+                        t.id.clone(),
+                        serde_json::to_string(&(&t.recipe, &t.output_config, &t.destination_root))
+                            .unwrap_or_default(),
+                    )
+                });
+                if next_setup_key != prev_setup_key {
+                    self.transcode.preflight_report = None;
+                }
                 self.sync_live_speed_history_from_meta();
                 self.rebuild_filtered_cache();
             }
@@ -1288,6 +1345,72 @@ impl MediaShackApp {
         }
         self.notify_settings_view(cx);
         cx.notify();
+    }
+
+    /// Syncs all imperative GPUI setup controls (CRF slider + text inputs) to the active tab.
+    pub(in crate::ui) fn sync_active_tab_setup_controls(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self.active_tab().cloned() {
+            let max_c = tab.recipe.codec.crf_range().1 as f32;
+            let cur_crf = tab.recipe.crf as f32;
+            self.transcode.crf_slider.update(cx, |st, cx| {
+                st.set_range_and_value(0.0, max_c, cur_crf, cx);
+            });
+            let cflg = tab.recipe.custom_flags.unwrap_or_default();
+            let tmpl = tab.output_config.path_template.unwrap_or_default();
+            let rxf = tab.output_config.regex_find.unwrap_or_default();
+            let rxr = tab.output_config.regex_replace.unwrap_or_default();
+            self.transcode
+                .custom_flags_input
+                .update(cx, |s, cx| s.set_value(cflg, window, cx));
+            self.transcode
+                .output_tmpl_input
+                .update(cx, |s, cx| s.set_value(tmpl, window, cx));
+            self.transcode
+                .regex_find_input
+                .update(cx, |s, cx| s.set_value(rxf, window, cx));
+            self.transcode
+                .regex_replace_input
+                .update(cx, |s, cx| s.set_value(rxr, window, cx));
+            self.transcode.preflight_report = None;
+        }
+    }
+
+    /// Resets transient per-tab UI state and syncs all setup controls to the newly active tab.
+    pub(in crate::ui) fn sync_active_tab_ui_state(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.stop_inline_preview();
+        self.selected_job_id = None;
+        self.selected_job_index = None;
+        self.transcode.detail_job_id = None;
+        self.transcode.detail_job_record = None;
+        self.transcode.preflight_report = None;
+        self.transcode.queue_checked_ids.clear();
+        self.transcode.queue_checked_anchor = None;
+        self.last_checked_anchor = None;
+        self.tab_drive_status = None;
+        self.forward_menu_open = false;
+        self.transcode.enc_actions_menu_open = false;
+        self.lineage_popover_open = false;
+        self.transcode.running_encodes_popover_open = false;
+        self.transcode.custom_flags_menu_open = false;
+        self.queue_ui.open_menu_job_id = None;
+        self.queue_ui.priority_menu_open = false;
+        self.edit_ui.synced_queue_id.clear();
+        self.edit_ui.preflight = None;
+        self.edit_ui.op_result = None;
+        self.edit_ui.op_error = None;
+        self.edit_ui.rotate_path = None;
+        self.edit_ui.chapters_path = None;
+        self.edit_ui.chapters_inspection = None;
+        self.edit_ui.chapters_draft.clear();
+        self.sync_active_tab_setup_controls(window, cx);
     }
 
     /// Ensures the given tab's compact scalar rows are in `tab_rows_cache`.
@@ -1525,14 +1648,14 @@ impl MediaShackApp {
                     let mut n = 0usize;
                     for p in self.transcode.active_progresses.values().filter(|p| p.queue_id == tab.id) {
                         if let Some(d) = p.duration_secs.filter(|d| *d > 0.0) {
-                            sum += ((p.out_time_secs / d) * 100.0).clamp(0.0, 100.0);
+                            sum += encoding_progress_pct(p.out_time_secs, d);
                             n += 1;
                         }
                     }
                     if n == 0 {
                         if let Some(p) = self.transcode.active_progress.as_ref().filter(|p| p.queue_id == tab.id) {
                             if let Some(d) = p.duration_secs.filter(|d| *d > 0.0) {
-                                sum += ((p.out_time_secs / d) * 100.0).clamp(0.0, 100.0);
+                                sum += encoding_progress_pct(p.out_time_secs, d);
                                 n = 1;
                             }
                         }

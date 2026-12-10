@@ -32,6 +32,7 @@ impl MediaShackApp {
             TabType::Explore => ("Triage Setup", "Preview"),
             TabType::Organize => ("Organize Setup", "Preview"),
             TabType::Repair => ("Repair Setup", "Diagnosis"),
+            TabType::Playground => ("Playground Setup", "Preview"),
         };
 
         div()
@@ -156,6 +157,11 @@ impl MediaShackApp {
                         .when(
                             self.sidebar_tab == SidebarTab::Setup && active_mode == TabType::Repair,
                             |el| self.render_repair_setup_real(el, active_tab.clone(), cx),
+                        )
+                        .when(
+                            self.sidebar_tab == SidebarTab::Setup
+                                && active_mode == TabType::Playground,
+                            |el| self.render_playground_setup_panel(el, cx),
                         )
                         // ──────────────────────────────────────────────────────────────
                         // TAB 2: MODE-SPECIFIC DETAIL / INSPECTOR PANEL

@@ -22,6 +22,7 @@ impl MediaShackApp {
         let modes = [
             (TabType::Explore, "Explore", IconName::Search),
             (TabType::Encode, "Transcode", IconName::Zap),
+            (TabType::Playground, "Playground", IconName::LayoutGrid),
             (TabType::Edit, "Edit", IconName::SlidersHorizontal),
             (TabType::Organize, "Organize", IconName::FolderOpen),
             (TabType::Repair, "Repair", IconName::Wrench),
@@ -98,6 +99,9 @@ impl MediaShackApp {
                                             }
                                             if mode == TabType::Organize {
                                                 this.refresh_organize_overview(id);
+                                            }
+                                            if mode == TabType::Playground {
+                                                this.playground_ensure_default_source(cx);
                                             }
                                             this.reload_meta_only(cx);
                                         }

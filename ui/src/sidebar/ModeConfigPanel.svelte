@@ -84,6 +84,17 @@
       </p>
     </div>
 
+  {:else if cfg.mode === "playground"}
+    <div class="setup-card">
+      <span class="setup-kicker">Transcode Playground</span>
+      <p class="muted" style="font-size:11.5px;line-height:1.45;margin:0;">
+        Compare multiple presets or run an <strong>A &times; B parameter sweep</strong> on a short sample clip.
+      </p>
+      <p class="muted" style="font-size:11.5px;line-height:1.45;margin:6px 0 0;">
+        Use the shared transport bar to <strong>Play All</strong> outputs or <strong>Play All Deltas</strong> simultaneously, drag the progress bar to scrub every tile together, and <strong>Pin A / Pin B</strong> to inspect two videos side-by-side, with a wipe slider, or via live A-vs-B delta.
+      </p>
+    </div>
+
   {:else if cfg.mode === "organize"}
     {@const ocrEng = settingsView.ocrEngine}
     {@const ocrAiActive = Boolean(ocrEng && ocrEng.active_engine === "rust_ai")}

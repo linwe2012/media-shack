@@ -124,6 +124,19 @@ pub(super) fn build_palette_actions(query: &str) -> Vec<PaletteAction> {
             },
         },
         PaletteAction {
+            id: "mode-playground",
+            label: "Switch to Transcode Playground".to_string(),
+            category: "Workspace",
+            keywords: "playground compare presets sweep parameterize delta grid",
+            shortcut: "",
+            run: |app, _w, cx| {
+                app.settings.settings_open = false;
+                app.library_view_active = false;
+                app.switch_active_tab_mode(TabType::Playground, cx);
+                app.playground_ensure_default_source(cx);
+            },
+        },
+        PaletteAction {
             id: "mode-edit",
             label: "Switch to Edit Mode".to_string(),
             category: "Workspace",

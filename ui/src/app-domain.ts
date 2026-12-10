@@ -1,7 +1,7 @@
 import type { LivePreviewInfo, SamplePreviewState } from "./preview/preview-types";
 
 /** Values serialized by the Tauri commands in `src-tauri/src/models.rs`. */
-export type TabType = "explore" | "encode" | "edit" | "organize" | "repair";
+export type TabType = "explore" | "encode" | "playground" | "edit" | "organize" | "repair";
 export type JobStatus =
   | "listed" | "queued" | "probing" | "ready" | "needs_attention"
   | "encoding" | "verifying" | "publishing" | "completed"
@@ -206,6 +206,12 @@ export interface TrackPlan {
   preserve_rotation: boolean;
   muxer: string;
 }
+
+export interface LiveJobPreview {
+  destination_path: string;
+  plan: TrackPlan | null;
+  command: string;
+}
 export interface FormatInfo {
   format_name: string;
   format_long_name: string | null;
@@ -344,6 +350,7 @@ export interface AppSnapshot {
   active_queue_id: string;
   jobs: JobRecord[];
   jobs_paged?: boolean;
+  jobs_revision?: number;
   dedupe_group_count?: number;
   dedupe_recommended_count?: number;
   dedupe_recommended_bytes?: number;

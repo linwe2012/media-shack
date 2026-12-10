@@ -125,6 +125,16 @@
       },
     },
     {
+      id: 'mode-playground',
+      label: 'Switch to Transcode Playground',
+      category: 'Workspace',
+      keywords: 'playground preset matrix sweep compare delta gallery shootout',
+      run: () => {
+        emit('ms-request-switch-view', { view: 'transcode' });
+        clickEl('[data-tab-mode="playground"]');
+      },
+    },
+    {
       id: 'mode-edit',
       label: 'Switch to Edit Mode',
       category: 'Workspace',

@@ -15,6 +15,10 @@ export type ModeConfigView =
       totalBytesLabel: string;
     }
   | {
+      mode: "playground";
+      clipCount: number;
+    }
+  | {
       mode: "organize";
       sideTab: string;
       dedupeAlsoSha256: boolean;

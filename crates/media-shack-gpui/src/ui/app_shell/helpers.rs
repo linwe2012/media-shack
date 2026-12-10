@@ -66,6 +66,19 @@ pub(in crate::ui) fn format_duration_pub(secs: Option<f64>) -> String {
     format_duration(secs)
 }
 
+/// Cap active FFmpeg encoding progress below 100% (`[0.0, 99.0]`) so a job never
+/// reports 100% while FFmpeg is still flushing, muxing, verifying, or publishing.
+pub(in crate::ui) fn encoding_progress_pct(out_time_secs: f64, duration_secs: f64) -> f64 {
+    if !duration_secs.is_finite()
+        || duration_secs <= 0.0
+        || !out_time_secs.is_finite()
+        || out_time_secs <= 0.0
+    {
+        return 0.0;
+    }
+    ((out_time_secs / duration_secs) * 100.0).clamp(0.0, 99.0)
+}
+
 pub(super) fn mode_icon_name(mode: TabType) -> IconName {
     match mode {
         TabType::Explore => IconName::Search,
@@ -73,6 +86,7 @@ pub(super) fn mode_icon_name(mode: TabType) -> IconName {
         TabType::Edit => IconName::SlidersHorizontal,
         TabType::Organize => IconName::FolderOpen,
         TabType::Repair => IconName::Wrench,
+        TabType::Playground => IconName::LayoutGrid,
     }
 }
 
@@ -87,6 +101,7 @@ pub(super) fn mode_accent_color(mode: TabType) -> Rgba {
             TabType::Edit => rgb(0x7C3AED),
             TabType::Organize => rgb(0xB45309),
             TabType::Repair => rgb(0xE11D48),
+            TabType::Playground => rgb(0xDB2777),
         };
     }
     match mode {
@@ -95,6 +110,7 @@ pub(super) fn mode_accent_color(mode: TabType) -> Rgba {
         TabType::Edit => rgb(0xA78BFA),
         TabType::Organize => rgb(0xFBBF24),
         TabType::Repair => rgb(0xFB7185),
+        TabType::Playground => rgb(0xF472B6),
     }
 }
 
@@ -105,6 +121,7 @@ pub(super) fn mode_full_label(mode: TabType) -> &'static str {
         TabType::Edit => "Edit Videos",
         TabType::Organize => "Organize & Deduplicate",
         TabType::Repair => "Repair Videos",
+        TabType::Playground => "Transcode Playground",
     }
 }
 

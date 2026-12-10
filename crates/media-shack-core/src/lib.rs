@@ -14,6 +14,7 @@ pub mod mpv_decoder;
 pub mod organize;
 pub mod planner;
 pub mod platform;
+pub mod playground;
 pub mod preview;
 pub mod queue_ops;
 pub mod queue_rescan;
