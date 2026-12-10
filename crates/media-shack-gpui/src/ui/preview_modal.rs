@@ -137,7 +137,35 @@ impl Default for InlinePreviewCompareState {
 }
 
 impl MediaShackApp {
-    pub(super) fn sync_inline_delta_for_selected(&mut self, _cx: &mut Context<Self>) {
+    pub(super) fn sync_compare_sliders(&self, cx: &mut Context<Self>) {
+        let max_d = self.preview.compare_state.max_duration_secs.max(1.0) as f32;
+        let pos = self
+            .preview
+            .compare_state
+            .timestamp_secs
+            .clamp(0.0, max_d as f64) as f32;
+        let wipe = self.preview.compare_state.wipe_ratio.clamp(0.05, 0.95) as f32;
+        self.preview.compare_seek_slider.update(cx, |s, cx| {
+            s.sync_range_and_value(0.0, max_d, pos, cx);
+        });
+        self.preview.compare_wipe_slider.update(cx, |s, cx| {
+            s.sync_range_and_value(0.05, 0.95, wipe, cx);
+        });
+    }
+
+    pub(super) fn sync_inline_compare_slider(&self, cx: &mut Context<Self>) {
+        let max_d = self.preview.inline_compare.max_duration_secs.max(1.0) as f32;
+        let pos = self
+            .preview
+            .inline_compare
+            .timestamp_secs
+            .clamp(0.0, max_d as f64) as f32;
+        self.preview.inline_compare_seek_slider.update(cx, |s, cx| {
+            s.sync_range_and_value(0.0, max_d, pos, cx);
+        });
+    }
+
+    pub(super) fn sync_inline_delta_for_selected(&mut self, cx: &mut Context<Self>) {
         let selected = self.selected_job_summary().cloned();
         let Some(job) = selected else {
             let sid = self.preview.inline_compare.live_session_id;
@@ -228,6 +256,7 @@ impl MediaShackApp {
             gen: next_gen,
             live_session_id: 0,
         };
+        self.sync_inline_compare_slider(cx);
     }
 
     pub(super) fn fetch_inline_delta_frames(&mut self, cx: &mut Context<Self>) {
@@ -356,6 +385,7 @@ impl MediaShackApp {
                     }
                     if let Some(ts) = bundle.matched_ts_secs {
                         app.preview.inline_compare.timestamp_secs = ts;
+                        app.sync_inline_compare_slider(cx);
                     }
                     app.preview.inline_compare.frames = Some(bundle);
                     cx.notify();
@@ -533,9 +563,6 @@ impl MediaShackApp {
             ));
 
         if ic.can_compare {
-            let max_d = ic.max_duration_secs.max(1.0);
-            let cur_ratio = (ic.timestamp_secs / max_d).clamp(0.0, 1.0);
-            let active_seg = (cur_ratio * 12.0).floor() as usize;
             let jid_orig = jid.clone();
             let jid_enc = jid.clone();
             let jid_delta = jid.clone();
@@ -686,6 +713,7 @@ impl MediaShackApp {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.preview.inline_compare.timestamp_secs =
                                             (this.preview.inline_compare.timestamp_secs - 2.0).max(0.0);
+                                        this.sync_inline_compare_slider(cx);
                                         this.fetch_inline_delta_frames(cx);
                                         cx.notify();
                                     }))
@@ -693,37 +721,9 @@ impl MediaShackApp {
                             )
                             .child(
                                 div()
-                                    .flex()
                                     .flex_1()
-                                    .items_center()
-                                    .gap(px(2.0))
-                                    .h(px(12.0))
-                                    .px(px(2.0))
-                                    .rounded(px(5.0))
-                                    .bg(Palette::canvas())
-                                    .border_1()
-                                    .border_color(Palette::border())
-                                    .children((0..12usize).map(|seg| {
-                                        let frac = (seg as f64 + 0.5) / 12.0;
-                                        let target_ts = (max_d * frac).clamp(0.0, max_d);
-                                        let filled = seg <= active_seg;
-                                        div()
-                                            .id(SharedString::from(format!("inline-scrub-{seg}")))
-                                            .flex_1()
-                                            .h(px(6.0))
-                                            .rounded(px(2.0))
-                                            .cursor_pointer()
-                                            .bg(if filled {
-                                                Palette::accent()
-                                            } else {
-                                                Palette::surface_elevated()
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.preview.inline_compare.timestamp_secs = target_ts;
-                                                this.fetch_inline_delta_frames(cx);
-                                                cx.notify();
-                                            }))
-                                    })),
+                                    .min_w_0()
+                                    .child(self.preview.inline_compare_seek_slider.clone()),
                             )
                             .child(
                                 div()
@@ -741,6 +741,7 @@ impl MediaShackApp {
                                         this.preview.inline_compare.timestamp_secs =
                                             (this.preview.inline_compare.timestamp_secs + 2.0)
                                                 .min(this.preview.inline_compare.max_duration_secs);
+                                        this.sync_inline_compare_slider(cx);
                                         this.fetch_inline_delta_frames(cx);
                                         cx.notify();
                                     }))
@@ -964,6 +965,7 @@ impl MediaShackApp {
             }
         }
         self.preview.compare_state = cs;
+        self.sync_compare_sliders(cx);
         self.preview.preview_compare_open = true;
 
         if self.preview.compare_state.live_mode {
@@ -1060,14 +1062,17 @@ impl MediaShackApp {
                                 if app.preview.compare_state.loop_playback {
                                     loop_reset = true;
                                     app.preview.compare_state.timestamp_secs = 0.0;
+                                    app.sync_compare_sliders(cx);
                                     cx.notify();
                                     return true;
                                 }
                                 app.preview.compare_state.playing = false;
                                 app.backend.set_compare_pair_playing(false);
+                                app.sync_compare_sliders(cx);
                                 cx.notify();
                                 return false;
                             }
+                            app.sync_compare_sliders(cx);
                             cx.notify();
                             true
                         }
@@ -1106,6 +1111,7 @@ impl MediaShackApp {
                             if let Ok(frames) = seek_res {
                                 app.preview.compare_state.frames = Some(frames);
                                 app.preview.compare_state.timestamp_secs = 0.0;
+                                app.sync_compare_sliders(cx);
                                 cx.notify();
                             }
                         }
@@ -1161,6 +1167,7 @@ impl MediaShackApp {
                                     app.preview.compare_state.original_available = true;
                                     app.preview.compare_state.timestamp_secs = 0.0;
                                     app.preview.compare_state.max_duration_secs = st.duration_secs.max(1.0);
+                                    app.sync_compare_sliders(cx);
                                     app.fetch_sample_comparison_frames(cx);
                                 }
                                 done = true;
@@ -1267,6 +1274,7 @@ impl MediaShackApp {
                     if !app.preview.compare_state.live_paused_for_seek {
                         if let Some(ts) = bundle.matched_ts_secs {
                             app.preview.compare_state.timestamp_secs = ts;
+                            app.sync_compare_sliders(cx);
                         }
                         app.preview.compare_state.frames = Some(bundle);
                         cx.notify();
@@ -1284,7 +1292,7 @@ impl MediaShackApp {
 
     /// Run manual live-preview scrubbing or Resume Live (target_ts = None) off the UI thread.
     /// Discards stale async responses if a newer seek or session superseded this request.
-    fn request_live_seek_async(
+    pub(super) fn request_live_seek_async(
         &mut self,
         job_id: String,
         target_ts: Option<f64>,
@@ -1850,10 +1858,10 @@ impl MediaShackApp {
                         ),
                 )
                 .when(cs.expanded_pane == CompareExpandedPane::Wipe, |d| {
-                    let active_wipe_seg = ((cs.wipe_ratio.clamp(0.05, 0.95)) * 20.0).floor() as usize;
                     d.child(
                         div()
                             .flex()
+                            .flex_shrink_0()
                             .items_center()
                             .gap(px(8.0))
                             .child(
@@ -1864,81 +1872,19 @@ impl MediaShackApp {
                             )
                             .child(
                                 div()
-                                    .flex()
                                     .flex_1()
-                                    .items_center()
-                                    .gap(px(2.0))
-                                    .h(px(12.0))
-                                    .px(px(2.0))
-                                    .rounded(px(6.0))
-                                    .bg(Palette::canvas())
-                                    .border_1()
-                                    .border_color(Palette::border())
-                                    .children((0..20usize).map(|seg| {
-                                        let ratio = ((seg as f64 + 0.5) / 20.0).clamp(0.05, 0.95);
-                                        let filled = seg <= active_wipe_seg;
-                                        div()
-                                            .id(SharedString::from(format!("cmp-wipe-{seg}")))
-                                            .flex_1()
-                                            .h(px(6.0))
-                                            .rounded(px(2.0))
-                                            .cursor_pointer()
-                                            .bg(if filled {
-                                                Palette::accent()
-                                            } else {
-                                                Palette::surface_elevated()
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.preview.compare_state.wipe_ratio = ratio;
-                                                cx.notify();
-                                            }))
-                                    })),
+                                    .min_w_0()
+                                    .child(self.preview.compare_wipe_slider.clone()),
                             ),
                     )
                 })
-                // Timeline scrubber bar (20 clickable segments)
-                .child({
-                    let max_d = cs.max_duration_secs.max(1.0);
-                    let cur_ratio = (cs.timestamp_secs / max_d).clamp(0.0, 1.0);
-                    let active_seg = (cur_ratio * 20.0).floor() as usize;
+                // Continuous draggable timeline progress bar
+                .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(px(2.0))
-                        .h(px(14.0))
-                        .px(px(2.0))
-                        .rounded(px(6.0))
-                        .bg(Palette::canvas())
-                        .border_1()
-                        .border_color(Palette::border())
-                        .children((0..20usize).map(|seg| {
-                            let frac = (seg as f64 + 0.5) / 20.0;
-                            let target_ts = (max_d * frac).clamp(0.0, max_d);
-                            let filled = seg <= active_seg;
-                            div()
-                                .id(SharedString::from(format!("cmp-scrub-{seg}")))
-                                .flex_1()
-                                .h(px(8.0))
-                                .rounded(px(2.0))
-                                .cursor_pointer()
-                                .bg(if filled {
-                                    Palette::accent()
-                                } else {
-                                    Palette::surface_elevated()
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.preview.compare_state.timestamp_secs = target_ts;
-                                    if this.preview.compare_state.live_mode {
-                                        if let Some(jid) = this.preview.compare_state.job_id.clone() {
-                                            this.request_live_seek_async(jid, Some(target_ts), cx);
-                                        }
-                                    } else {
-                                        this.fetch_sample_comparison_frames(cx);
-                                    }
-                                    cx.notify();
-                                }))
-                        }))
-                })
+                        .flex_shrink_0()
+                        .w_full()
+                        .child(self.preview.compare_seek_slider.clone()),
+                )
                 .child(
                     div()
                         .flex()
@@ -2008,6 +1954,7 @@ impl MediaShackApp {
                                         let next =
                                             (this.preview.compare_state.timestamp_secs - 2.0).max(0.0);
                                         this.preview.compare_state.timestamp_secs = next;
+                                        this.sync_compare_sliders(cx);
                                         if this.preview.compare_state.live_mode {
                                             if let Some(jid) = this.preview.compare_state.job_id.clone() {
                                                 this.request_live_seek_async(jid, Some(next), cx);
@@ -2026,6 +1973,7 @@ impl MediaShackApp {
                                         let next = (this.preview.compare_state.timestamp_secs + 2.0)
                                             .min(this.preview.compare_state.max_duration_secs);
                                         this.preview.compare_state.timestamp_secs = next;
+                                        this.sync_compare_sliders(cx);
                                         if this.preview.compare_state.live_mode {
                                             if let Some(jid) = this.preview.compare_state.job_id.clone() {
                                                 this.request_live_seek_async(jid, Some(next), cx);

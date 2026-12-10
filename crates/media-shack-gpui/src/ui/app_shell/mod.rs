@@ -242,6 +242,10 @@ impl MediaShackApp {
         let bg_alpha_slider =
             cx.new(|_| MediaSlider::new(0.0, 100.0, 1.0, ui_settings.bg_alpha as f32));
         let preview_seek_slider = cx.new(|_| MediaSlider::new_compact(0.0, 60.0, 0.1, 0.0));
+        let compare_seek_slider = cx.new(|_| MediaSlider::new_compact(0.0, 60.0, 0.1, 0.0));
+        let compare_wipe_slider = cx.new(|_| MediaSlider::new_compact(0.05, 0.95, 0.01, 0.5));
+        let inline_compare_seek_slider =
+            cx.new(|_| MediaSlider::new_compact(0.0, 60.0, 0.1, 0.0));
 
         let sub_crf = cx.subscribe(&crf_slider, |this, _, event: &MediaSliderEvent, cx| {
             let MediaSliderEvent::Change(val) = *event;
@@ -324,6 +328,45 @@ impl MediaShackApp {
                         this.seek_inline_preview(job.id, job.source_path, target_secs, dur, cx);
                     }
                 }
+            },
+        );
+        let sub_compare_seek = cx.subscribe(
+            &compare_seek_slider,
+            |this, _, event: &MediaSliderEvent, cx| {
+                let MediaSliderEvent::Change(val) = *event;
+                let max_d = this.preview.compare_state.max_duration_secs.max(1.0);
+                let target_ts = f64::from(val).clamp(0.0, max_d);
+                this.preview.compare_state.timestamp_secs = target_ts;
+                if this.preview.compare_state.live_mode {
+                    if let Some(jid) = this.preview.compare_state.job_id.clone() {
+                        this.request_live_seek_async(jid, Some(target_ts), cx);
+                    }
+                } else {
+                    this.fetch_sample_comparison_frames(cx);
+                }
+                cx.notify();
+            },
+        );
+        let sub_compare_wipe = cx.subscribe(
+            &compare_wipe_slider,
+            |this, _, event: &MediaSliderEvent, cx| {
+                let MediaSliderEvent::Change(val) = *event;
+                let ratio = f64::from(val).clamp(0.05, 0.95);
+                if (this.preview.compare_state.wipe_ratio - ratio).abs() > 1e-4 {
+                    this.preview.compare_state.wipe_ratio = ratio;
+                    cx.notify();
+                }
+            },
+        );
+        let sub_inline_compare_seek = cx.subscribe(
+            &inline_compare_seek_slider,
+            |this, _, event: &MediaSliderEvent, cx| {
+                let MediaSliderEvent::Change(val) = *event;
+                let max_d = this.preview.inline_compare.max_duration_secs.max(1.0);
+                let target_ts = f64::from(val).clamp(0.0, max_d);
+                this.preview.inline_compare.timestamp_secs = target_ts;
+                this.fetch_inline_delta_frames(cx);
+                cx.notify();
             },
         );
         let initial_progress = initial_meta
@@ -541,6 +584,10 @@ impl MediaShackApp {
             .new(|cx| InputState::new(window, cx).placeholder("Canonical creator (e.g. UserName)"));
         let job_edit_dest_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Destination output path"));
+        let job_edit_custom_flags_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(r#"e.g. -vf "scale=-2:1080" -c:a aac -b:a 128k"#)
+        });
         let batch_resolve_dest_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Optional target folder override"));
         let text_rule_input = cx.new(|cx| {
@@ -643,6 +690,9 @@ impl MediaShackApp {
                 sub_tb,
                 sub_bg,
                 sub_seek,
+                sub_compare_seek,
+                sub_compare_wipe,
+                sub_inline_compare_seek,
                 sub_search,
                 sub_text_rule,
                 sub_ren,
@@ -761,6 +811,7 @@ impl MediaShackApp {
                 preflight_report: None,
                 job_edit_id: None,
                 job_edit_dest_input,
+                job_edit_custom_flags_input,
                 job_edit_recipe: EncodeRecipe::archive_balanced_default(),
                 job_edit_compat_overrides: CompatOverrides::default(),
                 batch_compat_fixing: false,
@@ -794,6 +845,9 @@ impl MediaShackApp {
                 preview_playback_gen: 0,
                 preview_seek_gen: 0,
                 preview_seek_slider,
+                compare_seek_slider,
+                compare_wipe_slider,
+                inline_compare_seek_slider,
                 preview_compare_open: false,
                 preview_popup_open: false,
                 preview_jobs_popover_open: false,
