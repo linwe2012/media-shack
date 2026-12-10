@@ -19,7 +19,7 @@ use crate::tools::discover_and_probe;
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 #[derive(Debug, Clone)]
@@ -59,6 +59,7 @@ pub struct Scheduler {
     pub busy_reason: Arc<Mutex<Option<String>>>,
     pub notify_pair: Arc<(Mutex<bool>, Condvar)>,
     pub event_sink: SchedulerEventSink,
+    pub snapshot_revision: Arc<AtomicU64>,
 }
 
 impl Scheduler {
@@ -100,10 +101,15 @@ impl Scheduler {
             busy_reason: Arc::new(Mutex::new(None)),
             notify_pair: Arc::new((Mutex::new(false), Condvar::new())),
             event_sink: Arc::new(Mutex::new(None)),
+            snapshot_revision: Arc::new(AtomicU64::new(1)),
         };
         s.refresh_tools(false);
         let _ = s.reconcile_on_launch();
         s
+    }
+
+    pub fn snapshot_revision(&self) -> u64 {
+        self.snapshot_revision.load(Ordering::Acquire)
     }
 
     pub fn get_parallel_encode_limit(&self) -> usize {

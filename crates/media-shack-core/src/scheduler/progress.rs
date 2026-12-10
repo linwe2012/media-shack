@@ -337,10 +337,13 @@ impl Scheduler {
             auto_retry_interrupted_jobs,
             auto_resume_queue_on_launch,
             ui_filters,
+            jobs_revision: self.snapshot_revision(),
         })
     }
 
     pub fn emit_snapshot_changed(&self) {
+        self.snapshot_revision
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.emit_event("snapshot_changed", serde_json::json!({}));
     }
 }

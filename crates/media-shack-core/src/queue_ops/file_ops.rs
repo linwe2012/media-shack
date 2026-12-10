@@ -536,6 +536,18 @@ pub fn replace_original_with_completed_output_in_db_with_probe(
     job_id: &str,
     ffprobe_path: Option<&Path>,
 ) -> Result<JobRecord, String> {
+    replace_original_with_completed_output_in_db_with_options(db, job_id, ffprobe_path, true)
+}
+
+/// Replaces the original source file with the verified completed output file for one job,
+/// controlling whether the original is permanently deleted (`permanent_delete = true`) or
+/// moved to OS Trash when supported by the original's volume (`permanent_delete = false`).
+pub fn replace_original_with_completed_output_in_db_with_options(
+    db: &Database,
+    job_id: &str,
+    ffprobe_path: Option<&Path>,
+    permanent_delete: bool,
+) -> Result<JobRecord, String> {
     let mut job = db
         .get_job(job_id)?
         .ok_or_else(|| "Job not found.".to_string())?;
@@ -595,7 +607,8 @@ pub fn replace_original_with_completed_output_in_db_with_probe(
         ));
     }
 
-    let prefer_trash = matches!(destination_capabilities(&replace_dest), Ok(c) if c.supports_trash);
+    let trash_supported = matches!(destination_capabilities(&src_p), Ok(c) if c.supports_trash);
+    let prefer_trash = !permanent_delete && trash_supported;
     let src_fp_fallback = job
         .source_fingerprint
         .clone()
@@ -655,9 +668,14 @@ pub fn replace_original_with_completed_output_in_db_with_probe(
     job.output_bytes = Some(out_bytes);
     job.output_fingerprint = new_out_fp.clone();
     job.status_reason = Some(format!(
-        "Replaced {} with {}",
+        "Replaced {} with {} (original {})",
         src_p.display(),
-        replace_dest.display()
+        replace_dest.display(),
+        if prefer_trash {
+            "moved to Trash"
+        } else {
+            "permanently deleted"
+        }
     ));
     job.updated_at = now;
     db.upsert_job(&job)?;
