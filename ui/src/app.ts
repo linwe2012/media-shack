@@ -1421,7 +1421,7 @@ export function startApp() {
         applySavedTabFilters(qBeforeRender.id);
         syncCheckedJobsForQueue(qBeforeRender.id, jobs);
         if (activeMode(qBeforeRender) === "encode") {
-          pruneFilteredOutCheckedJobs(qBeforeRender, jobs);
+          (encodeCtrl as { pruneFilteredOutCheckedJobs?: (q: QueueTab, jobs: JobRecord[]) => void }).pruneFilteredOutCheckedJobs?.(qBeforeRender, jobs);
         }
       }
       if (isUiInteractionBusy()) {
@@ -2521,7 +2521,6 @@ export function startApp() {
     applySavedTabFilters,
     persistActiveTabFiltersIfChanged,
     resetAllEncodeFilters,
-    pruneFilteredOutCheckedJobs,
     syncEncodeFilterControls,
     renderFilterRulesDrawer,
     openColFilterPopover,
