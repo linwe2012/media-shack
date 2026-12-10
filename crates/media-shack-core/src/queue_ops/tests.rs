@@ -448,7 +448,56 @@ fn enqueue_allows_readding_interrupted_job_with_stale_artifacts_and_different_re
     assert!(after.error_message.is_none());
     assert!(after.staged_path.is_none());
     assert!(after.current_attempt_id.is_none());
-    assert!(!after.compat_overrides.allow_deinterlace);
+    // Source-level compatibility approval (deinterlace) must survive re-queuing with a new recipe.
+    assert!(after.compat_overrides.allow_deinterlace);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn interlaced_video_stays_ready_on_requeue_and_with_queue_level_allow_deinterlace() {
+    let dir = temp_test_dir("interlaced_requeue");
+    let db = Database::open(&dir).unwrap();
+    let mut q = seed_queue(&db, &dir);
+
+    let mut job = seed_job(&db, &dir, &q.id, "interlaced.ts", JobStatus::Listed);
+    job.probe.as_mut().unwrap().streams[0].field_order = Some("tt".to_string());
+    job.compat_overrides.allow_deinterlace = true;
+    db.upsert_job(&job).unwrap();
+
+    // Re-queue with a different codec: source-level allow_deinterlace must stay intact.
+    q.recipe = EncodeRecipe::default_for(
+        PresetFamily::Archive,
+        PresetVariant::Balanced,
+        VideoCodec::Av1,
+        ContainerFormat::Mkv,
+    );
+    db.upsert_queue(&q).unwrap();
+
+    let (resp, ids) =
+        enqueue_jobs_in_db(&db, None, &q.id, std::slice::from_ref(&job.id), Some(true))
+            .expect("interlaced job with prior allow_deinterlace must enqueue cleanly");
+    assert!(resp.started);
+    assert_eq!(ids, vec![job.id.clone()]);
+    let after = db.get_job(&job.id).unwrap().unwrap();
+    assert_eq!(after.status, JobStatus::Ready);
+    assert!(after.compat_overrides.allow_deinterlace);
+
+    // A brand-new interlaced job without per-job overrides is also Ready when Queue Setup enables deinterlace.
+    q.recipe.compat_overrides.allow_deinterlace = true;
+    db.upsert_queue(&q).unwrap();
+    let mut job2 = seed_job(&db, &dir, &q.id, "interlaced2.ts", JobStatus::Listed);
+    job2.probe.as_mut().unwrap().streams[0].field_order = Some("bb".to_string());
+    db.upsert_job(&job2).unwrap();
+
+    let (resp2, ids2) =
+        enqueue_jobs_in_db(&db, None, &q.id, std::slice::from_ref(&job2.id), Some(true))
+            .expect("interlaced job must enqueue cleanly when Queue Setup allows deinterlace");
+    assert!(resp2.started);
+    assert_eq!(ids2, vec![job2.id.clone()]);
+    let after2 = db.get_job(&job2.id).unwrap().unwrap();
+    assert_eq!(after2.status, JobStatus::Ready);
+    assert!(after2.recipe.compat_overrides.allow_deinterlace);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1,7 +1,7 @@
 mod chrome;
 mod context_menu;
 mod edit_view;
-mod encode_setup;
+pub(in crate::ui) mod encode_setup;
 mod encode_strip;
 mod filters;
 mod helpers;

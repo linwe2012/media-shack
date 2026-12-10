@@ -406,12 +406,75 @@ fn infer_bit_depth_from_pix_fmt(pf: &str) -> Option<u8> {
     }
 }
 
+/// Single source of truth for detecting interlaced video streams.
+pub fn stream_is_interlaced(s: &StreamInfo) -> bool {
+    s.field_order
+        .as_deref()
+        .is_some_and(|fo| matches!(fo, "tt" | "bb" | "tb" | "bt"))
+}
+
+/// Single source of truth for detecting HDR / wide-gamut / dynamic-metadata video streams.
+pub fn stream_is_hdr(s: &StreamInfo) -> bool {
+    s.color_transfer
+        .as_deref()
+        .is_some_and(|tr| matches!(tr, "smpte2084" | "arib-std-b67"))
+        || s.color_primaries.as_deref() == Some("bt2020")
+        || s.color_space
+            .as_deref()
+            .is_some_and(|cs| matches!(cs, "bt2020nc" | "bt2020c"))
+        || s.side_data_types.iter().any(|sd| {
+            let sdl = sd.to_ascii_lowercase();
+            sdl.contains("mastering display")
+                || sdl.contains("content light")
+                || sdl.contains("dovi")
+                || sdl.contains("hdr")
+                || sdl.contains("2094")
+        })
+}
+
+/// Single source of truth for building the FFmpeg video filter chain (`-filter:v`).
+/// Order: bwdif deinterlace -> lanczos scale -> HDR-to-SDR tonemap -> denoise -> video transform.
+pub fn build_video_filter_chain(
+    recipe: &EncodeRecipe,
+    apply_deinterlace: bool,
+    target_dimensions: Option<(u32, u32)>,
+    apply_hdr_to_sdr: bool,
+) -> Option<String> {
+    let mut vf_parts: Vec<String> = Vec::new();
+    if apply_deinterlace {
+        vf_parts.push("bwdif=mode=send_frame:parity=auto:deint=all".to_string());
+    }
+    if let Some((tw, th)) = target_dimensions {
+        vf_parts.push(format!("scale={tw}:{th}:flags=lanczos"));
+    }
+    if apply_hdr_to_sdr {
+        vf_parts.push(
+            "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv"
+                .to_string(),
+        );
+    }
+    if let Some(denoise_vf) = recipe.denoise_filter.ffmpeg_vf() {
+        vf_parts.push(denoise_vf.to_string());
+    }
+    if let Some(transform_vf) = recipe.video_transform.ffmpeg_vf() {
+        vf_parts.push(transform_vf.to_string());
+    }
+    if vf_parts.is_empty() {
+        None
+    } else {
+        Some(vf_parts.join(","))
+    }
+}
+
 pub fn build_track_plan(
     input_path: &Path,
     probe: &ProbeResult,
     recipe: &EncodeRecipe,
     overrides: &CompatOverrides,
 ) -> TrackPlan {
+    let eff = recipe.compat_overrides.merge_with(overrides);
+    let overrides = &eff;
+    let force_all = overrides.force_override_gates;
     let mut issues: Vec<CompatIssue> = Vec::new();
     let mut tracks: Vec<TrackDecision> = Vec::new();
     let mut target_pix_fmt: Option<String> = None;
@@ -441,19 +504,23 @@ pub fn build_track_plan(
         if let Some(chosen) = overrides.selected_video_stream {
             if moving_videos.iter().any(|s| s.index == chosen) {
                 Some(chosen)
+            } else if force_all {
+                moving_videos.first().map(|s| s.index)
             } else {
                 None
             }
+        } else if force_all {
+            moving_videos.first().map(|s| s.index)
         } else {
             issues.push(CompatIssue {
                 kind: CompatIssueKind::MultipleMovingVideoStreams,
                 stream_index: None,
                 summary: format!("Multiple video streams ({}) require selection", moving_videos.len()),
-                details: "Multi-angle or multi-track video inputs are blocked in v1 until you select which video stream to process.".to_string(),
+                details: "Multi-angle or multi-track video inputs are blocked until you select which video stream to process or force override gates.".to_string(),
                 can_use_mkv: false,
                 can_remux: true,
-                can_opt_in_fallback: false,
-                fallback_description: None,
+                can_opt_in_fallback: true,
+                fallback_description: Some("Force override to encode the primary video stream".to_string()),
             });
             None
         }
@@ -503,53 +570,42 @@ pub fn build_track_plan(
                 continue;
             }
 
-            // Certify progressive SDR 8/10-bit 4:2:0 (with explicit opt-in overrides)
+            // Certify progressive SDR 8/10-bit 4:2:0 (with explicit opt-in or force-override)
             let mut unsupported_reasons: Vec<String> = Vec::new();
-            let mut is_interlaced = false;
-            let mut is_hdr = false;
-            let hdr_allowed = overrides.allow_hdr_encode || overrides.tonemap_hdr_to_sdr;
-            if let Some(fo) = s.field_order.as_deref() {
-                if matches!(fo, "tt" | "bb" | "tb" | "bt") {
-                    is_interlaced = true;
-                    if !overrides.allow_deinterlace {
-                        unsupported_reasons.push(format!("Interlaced video (field_order={fo})"));
-                    }
-                }
+            let is_interlaced = stream_is_interlaced(s);
+            let is_hdr = stream_is_hdr(s);
+            let deinterlace_allowed = overrides.allow_deinterlace || force_all;
+            let pix_fmt_allowed = overrides.allow_pix_fmt_convert || force_all;
+            let hdr_allowed =
+                overrides.allow_hdr_encode || overrides.tonemap_hdr_to_sdr || force_all;
+            if is_interlaced && !deinterlace_allowed {
+                let fo = s.field_order.as_deref().unwrap_or("interlaced");
+                unsupported_reasons.push(format!("Interlaced video (field_order={fo})"));
             }
             if let Some(tr) = s.color_transfer.as_deref() {
-                if matches!(tr, "smpte2084" | "arib-std-b67") {
-                    is_hdr = true;
-                    if !hdr_allowed {
-                        unsupported_reasons.push(format!("HDR transfer ({tr})"));
-                    }
+                if matches!(tr, "smpte2084" | "arib-std-b67") && !hdr_allowed {
+                    unsupported_reasons.push(format!("HDR transfer ({tr})"));
                 }
             }
             if let Some(cp) = s.color_primaries.as_deref() {
-                if cp == "bt2020" {
-                    is_hdr = true;
-                    if !hdr_allowed {
-                        unsupported_reasons.push(format!("HDR/wide-gamut primaries ({cp})"));
-                    }
+                if cp == "bt2020" && !hdr_allowed {
+                    unsupported_reasons.push(format!("HDR/wide-gamut primaries ({cp})"));
                 }
             }
             if let Some(cs) = s.color_space.as_deref() {
-                if matches!(cs, "bt2020nc" | "bt2020c") {
-                    is_hdr = true;
-                    if !hdr_allowed {
-                        unsupported_reasons.push(format!("HDR/wide-gamut colorspace ({cs})"));
-                    }
+                if matches!(cs, "bt2020nc" | "bt2020c") && !hdr_allowed {
+                    unsupported_reasons.push(format!("HDR/wide-gamut colorspace ({cs})"));
                 }
             }
-            for sd in &s.side_data_types {
-                let sdl = sd.to_ascii_lowercase();
-                if sdl.contains("mastering display")
-                    || sdl.contains("content light")
-                    || sdl.contains("dovi")
-                    || sdl.contains("hdr")
-                    || sdl.contains("2094")
-                {
-                    is_hdr = true;
-                    if !hdr_allowed {
+            if !hdr_allowed {
+                for sd in &s.side_data_types {
+                    let sdl = sd.to_ascii_lowercase();
+                    if sdl.contains("mastering display")
+                        || sdl.contains("content light")
+                        || sdl.contains("dovi")
+                        || sdl.contains("hdr")
+                        || sdl.contains("2094")
+                    {
                         unsupported_reasons.push(format!("HDR/dynamic metadata ({sd})"));
                     }
                 }
@@ -559,7 +615,7 @@ pub fn build_track_plan(
                 "yuv420p" | "yuvj420p" => Some("yuv420p".to_string()),
                 "yuv420p10le" | "yuv420p10be" | "p010le" => Some("yuv420p10le".to_string()),
                 "" => {
-                    if overrides.allow_pix_fmt_convert {
+                    if pix_fmt_allowed {
                         Some(
                             if recipe.ten_bit {
                                 "yuv420p10le"
@@ -574,7 +630,7 @@ pub fn build_track_plan(
                     }
                 }
                 other => {
-                    if overrides.allow_pix_fmt_convert {
+                    if pix_fmt_allowed {
                         Some(
                             if recipe.ten_bit {
                                 "yuv420p10le"
@@ -684,7 +740,7 @@ pub fn build_track_plan(
                     Some(format!("a:{out_audio_idx}")),
                 ));
                 out_audio_idx += 1;
-            } else if overrides.allow_mp4_audio_aac_fallback {
+            } else if overrides.allow_mp4_audio_aac_fallback || force_all {
                 tracks.push(TrackDecision {
                     stream_index: s.index,
                     codec_type: s.codec_type.clone(),
@@ -703,7 +759,7 @@ pub fn build_track_plan(
                     Some(format!("a:{out_audio_idx}")),
                 ));
                 out_audio_idx += 1;
-            } else if overrides.omit_incompatible_tracks {
+            } else if overrides.omit_incompatible_tracks || force_all {
                 tracks.push(TrackDecision {
                     stream_index: s.index,
                     codec_type: s.codec_type.clone(),
@@ -787,7 +843,7 @@ pub fn build_track_plan(
                         ));
                         out_sub_idx += 1;
                     } else if is_convertible_text_sub(&lower)
-                        && overrides.allow_mp4_sub_mov_text_fallback
+                        && (overrides.allow_mp4_sub_mov_text_fallback || force_all)
                     {
                         tracks.push(TrackDecision {
                             stream_index: s.index,
@@ -810,7 +866,7 @@ pub fn build_track_plan(
                             Some(format!("s:{out_sub_idx}")),
                         ));
                         out_sub_idx += 1;
-                    } else if overrides.omit_incompatible_tracks {
+                    } else if overrides.omit_incompatible_tracks || force_all {
                         tracks.push(TrackDecision {
                             stream_index: s.index,
                             codec_type: s.codec_type.clone(),
@@ -885,7 +941,7 @@ pub fn build_track_plan(
                     mapped_streams.push((s.index, TrackAction::Copy, None));
                 }
                 ContainerFormat::Mp4 => {
-                    if overrides.omit_incompatible_tracks {
+                    if overrides.omit_incompatible_tracks || force_all {
                         tracks.push(TrackDecision {
                             stream_index: s.index,
                             codec_type: s.codec_type.clone(),
@@ -953,10 +1009,9 @@ pub fn build_track_plan(
         )
     });
 
-    let apply_deinterlace = overrides.allow_deinterlace
+    let apply_deinterlace = (overrides.allow_deinterlace || force_all)
         && encoded_video_source_stream
-            .and_then(|s| s.field_order.as_deref())
-            .map(|fo| matches!(fo, "tt" | "bb" | "tb" | "bt"))
+            .map(stream_is_interlaced)
             .unwrap_or(false);
 
     let scale_dimensions = if recipe.family == PresetFamily::Archive {
@@ -1241,28 +1296,14 @@ fn assemble_ffmpeg_argv(
             }
         }
 
-        let mut vf_parts: Vec<String> = Vec::new();
-        if apply_deinterlace {
-            vf_parts.push("bwdif=mode=send_frame:parity=auto:deint=all".to_string());
-        }
-        if let Some((tw, th)) = target_dimensions {
-            vf_parts.push(format!("scale={tw}:{th}:flags=lanczos"));
-        }
-        if apply_hdr_to_sdr {
-            vf_parts.push(
-                "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv"
-                    .to_string(),
-            );
-        }
-        if let Some(denoise_vf) = recipe.denoise_filter.ffmpeg_vf() {
-            vf_parts.push(denoise_vf.to_string());
-        }
-        if let Some(transform_vf) = recipe.video_transform.ffmpeg_vf() {
-            vf_parts.push(transform_vf.to_string());
-        }
-        if !vf_parts.is_empty() {
+        if let Some(vf_chain) = build_video_filter_chain(
+            recipe,
+            apply_deinterlace,
+            target_dimensions,
+            apply_hdr_to_sdr,
+        ) {
             args.push(format!("-filter:{v_spec}"));
-            args.push(vf_parts.join(","));
+            args.push(vf_chain);
         }
         if let Some(pf) = target_pix_fmt {
             args.push(format!("-pix_fmt:{v_spec}"));
@@ -2228,5 +2269,107 @@ mod fgs_denoise_tests {
         );
         assert!(real_cmd.contains("\"/videos/holiday clip.mp4\""));
         assert!(real_cmd.contains("-crf:v:0 30"));
+    }
+
+    #[test]
+    fn recipe_level_deinterlace_unblocks_interlaced_video_and_runs_before_denoise() {
+        let mut probe = sample_probe();
+        probe.streams[0].field_order = Some("tt".to_string());
+        probe.streams[0].width = Some(1920);
+        probe.streams[0].height = Some(1080);
+
+        let mut recipe = EncodeRecipe::archive_balanced_default();
+        recipe.denoise_filter = DenoiseFilter::Temporal;
+        recipe.max_height = Some(720);
+
+        // Default: gated when neither recipe nor job overrides allow deinterlace
+        let gated = build_track_plan(
+            Path::new("/tmp/interlaced.ts"),
+            &probe,
+            &recipe,
+            &CompatOverrides::default(),
+        );
+        assert!(!gated.is_ready);
+        assert!(gated.issues[0].summary.contains("Interlaced video"));
+
+        // Recipe-level allow_deinterlace unblocks automatically and runs bwdif FIRST
+        recipe.compat_overrides.allow_deinterlace = true;
+        let ready = build_track_plan(
+            Path::new("/tmp/interlaced.ts"),
+            &probe,
+            &recipe,
+            &CompatOverrides::default(),
+        );
+        assert!(ready.is_ready);
+        let vf_idx = ready
+            .argv
+            .iter()
+            .position(|a| a == "-filter:v:0")
+            .expect("expected -filter:v:0");
+        assert_eq!(
+            ready.argv[vf_idx + 1],
+            "bwdif=mode=send_frame:parity=auto:deint=all,scale=1280:720:flags=lanczos,atadenoise"
+        );
+    }
+
+    #[test]
+    fn force_override_gates_bypasses_all_soft_gates_without_blocking() {
+        let mut probe = sample_probe();
+        probe.streams[0].field_order = Some("tt".to_string());
+        probe.streams[0].pix_fmt = Some("yuv422p10le".to_string());
+        probe.streams[0].color_transfer = Some("smpte2084".to_string());
+        probe.streams[0].color_primaries = Some("bt2020".to_string());
+        probe.streams[0].color_space = Some("bt2020nc".to_string());
+        let mut audio = probe.streams[0].clone();
+        audio.index = 1;
+        audio.codec_type = "audio".to_string();
+        audio.codec_name = "dts".to_string();
+        let mut sub = probe.streams[0].clone();
+        sub.index = 2;
+        sub.codec_type = "subtitle".to_string();
+        sub.codec_name = "hdmv_pgs_subtitle".to_string();
+        probe.streams.push(audio);
+        probe.streams.push(sub);
+
+        let mut recipe = EncodeRecipe::default_for(
+            PresetFamily::Archive,
+            PresetVariant::Balanced,
+            VideoCodec::Hevc,
+            ContainerFormat::Mp4,
+        );
+
+        let gated = build_track_plan(
+            Path::new("/tmp/complex.mkv"),
+            &probe,
+            &recipe,
+            &CompatOverrides::default(),
+        );
+        assert!(!gated.is_ready);
+        assert!(!gated.issues.is_empty());
+
+        recipe.compat_overrides.force_override_gates = true;
+        let forced = build_track_plan(
+            Path::new("/tmp/complex.mkv"),
+            &probe,
+            &recipe,
+            &CompatOverrides::default(),
+        );
+        assert!(forced.is_ready, "force_override_gates must never block");
+        assert!(forced.issues.is_empty());
+        let vf_idx = forced
+            .argv
+            .iter()
+            .position(|a| a == "-filter:v:0")
+            .expect("expected bwdif filter for interlaced video");
+        assert!(forced.argv[vf_idx + 1].contains("bwdif"));
+        assert_eq!(forced.target_pix_fmt.as_deref(), Some("yuv420p10le"));
+        assert!(forced
+            .tracks
+            .iter()
+            .any(|t| t.stream_index == 1 && t.action == TrackAction::TranscodeAudioAac));
+        assert!(forced
+            .tracks
+            .iter()
+            .any(|t| t.stream_index == 2 && t.action == TrackAction::Omit));
     }
 }

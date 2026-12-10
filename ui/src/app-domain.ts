@@ -46,6 +46,7 @@ export interface EncodeRecipe {
   max_height?: number | null;
   custom_flags?: string | null;
   tolerant_decode?: boolean;
+  compat_overrides?: CompatOverrides;
   is_custom: boolean;
   preset_name: string | null;
 }
@@ -148,6 +149,7 @@ export interface CompatOverrides {
   allow_pix_fmt_convert?: boolean;
   allow_hdr_encode?: boolean;
   tonemap_hdr_to_sdr?: boolean;
+  force_override_gates?: boolean;
 }
 
 export interface ProbeResult {

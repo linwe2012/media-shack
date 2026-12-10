@@ -189,6 +189,8 @@ pub struct EncodeRecipe {
     pub custom_flags: Option<String>,
     #[serde(default)]
     pub tolerant_decode: bool,
+    #[serde(default)]
+    pub compat_overrides: CompatOverrides,
     pub is_custom: bool,
     pub preset_name: Option<String>,
 }
@@ -232,6 +234,7 @@ impl EncodeRecipe {
             max_height: None,
             custom_flags: None,
             tolerant_decode: false,
+            compat_overrides: CompatOverrides::default(),
             is_custom: false,
             preset_name: None,
         }
@@ -265,6 +268,7 @@ impl EncodeRecipe {
                 .unwrap_or("")
                 .is_empty()
             && !self.tolerant_decode
+            && self.compat_overrides.is_default()
     }
 
     pub fn parsed_custom_flags(&self) -> Vec<String> {
@@ -278,6 +282,7 @@ impl EncodeRecipe {
         if self.family != other.family
             || self.container != other.container
             || self.tolerant_decode != other.tolerant_decode
+            || self.compat_overrides != other.compat_overrides
             || norm_str(self.custom_flags.as_deref()) != norm_str(other.custom_flags.as_deref())
         {
             return false;
@@ -913,11 +918,15 @@ pub struct CompatIssue {
     pub fallback_description: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompatOverrides {
+    #[serde(default)]
     pub allow_mp4_audio_aac_fallback: bool,
+    #[serde(default)]
     pub allow_mp4_sub_mov_text_fallback: bool,
+    #[serde(default)]
     pub omit_incompatible_tracks: bool,
+    #[serde(default)]
     pub selected_video_stream: Option<usize>,
     #[serde(default)]
     pub allow_deinterlace: bool,
@@ -927,6 +936,43 @@ pub struct CompatOverrides {
     pub allow_hdr_encode: bool,
     #[serde(default)]
     pub tonemap_hdr_to_sdr: bool,
+    #[serde(default)]
+    pub force_override_gates: bool,
+}
+
+impl CompatOverrides {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Combines recipe/queue-level defaults (`self`) with per-job overrides (`job_override`).
+    /// Boolean opt-ins OR-merge; HDR mode lets an explicit per-job choice take precedence.
+    pub fn merge_with(&self, job_override: &Self) -> Self {
+        let (allow_hdr_encode, tonemap_hdr_to_sdr) = if job_override.tonemap_hdr_to_sdr {
+            (false, true)
+        } else if job_override.allow_hdr_encode {
+            (true, false)
+        } else {
+            (self.allow_hdr_encode, self.tonemap_hdr_to_sdr)
+        };
+        Self {
+            allow_mp4_audio_aac_fallback: self.allow_mp4_audio_aac_fallback
+                || job_override.allow_mp4_audio_aac_fallback,
+            allow_mp4_sub_mov_text_fallback: self.allow_mp4_sub_mov_text_fallback
+                || job_override.allow_mp4_sub_mov_text_fallback,
+            omit_incompatible_tracks: self.omit_incompatible_tracks
+                || job_override.omit_incompatible_tracks,
+            selected_video_stream: job_override
+                .selected_video_stream
+                .or(self.selected_video_stream),
+            allow_deinterlace: self.allow_deinterlace || job_override.allow_deinterlace,
+            allow_pix_fmt_convert: self.allow_pix_fmt_convert
+                || job_override.allow_pix_fmt_convert,
+            allow_hdr_encode,
+            tonemap_hdr_to_sdr,
+            force_override_gates: self.force_override_gates || job_override.force_override_gates,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1549,6 +1595,15 @@ pub struct AppSnapshot {
     pub auto_resume_queue_on_launch: bool,
     #[serde(default)]
     pub ui_filters: serde_json::Value,
+    #[serde(default)]
+    pub jobs_revision: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveJobPreview {
+    pub destination_path: String,
+    pub plan: Option<TrackPlan>,
+    pub command: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

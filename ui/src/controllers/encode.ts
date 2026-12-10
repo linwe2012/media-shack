@@ -13,6 +13,7 @@ import type {
 } from "./context";
 import {
   activeMode,
+  computeDuplicateContentCounts,
   errorGroupKey,
   fmtEncodeTime,
   fmtRatio,
@@ -25,6 +26,7 @@ import {
   jobFileName,
   jobVideoInfo,
   knownJobOutputBytes,
+  reusedEncodeSource,
   statusBadgeClass,
   statusLabel,
 } from "./helpers";
@@ -2085,6 +2087,7 @@ export function createEncodeController(ctx: AppContext) {
     let maxBr = 1;
     let maxDur = 1;
     const variantsBySource = new Map<string, JobRecord[]>();
+    const duplicateContentCounts = computeDuplicateContentCounts(allJobs);
     const globalQueueOrder = allJobs
       .filter(isQueuedJob)
       .slice()
@@ -2253,6 +2256,8 @@ export function createEncodeController(ctx: AppContext) {
         metricPercent: metric.percent,
         metricLabel: metric.label,
         shared: ctx.sharedQueueName(job) || "",
+        duplicateContentCount: duplicateContentCounts.get(job.id) || 1,
+        reusedFrom: reusedEncodeSource(job),
         codec: info.codec,
         modernCodec: isModernCodec(info.codec),
         resolution: info.res,
@@ -2544,6 +2549,7 @@ export function createEncodeController(ctx: AppContext) {
           if (action === "fix-pix-fmt") { void ctx.invoke("update_pending_job", { jobId: id, patch: { compat_overrides: { ...job.compat_overrides, allow_pix_fmt_convert: true } } }).then(() => { ctx.checkedJobIds.add(id); void ctx.refreshSnapshot(); }).catch((e) => showToast(String(e), "warn")); return; }
           if (action === "fix-hdr-sdr") { void ctx.invoke("update_pending_job", { jobId: id, patch: { compat_overrides: { ...job.compat_overrides, tonemap_hdr_to_sdr: true, allow_hdr_encode: false } } }).then(() => { ctx.checkedJobIds.add(id); void ctx.refreshSnapshot(); }).catch((e) => showToast(String(e), "warn")); return; }
           if (action === "fix-hdr") { void ctx.invoke("update_pending_job", { jobId: id, patch: { compat_overrides: { ...job.compat_overrides, allow_hdr_encode: true, tonemap_hdr_to_sdr: false } } }).then(() => { ctx.checkedJobIds.add(id); void ctx.refreshSnapshot(); }).catch((e) => showToast(String(e), "warn")); return; }
+          if (action === "fix-force-override") { void ctx.invoke("update_pending_job", { jobId: id, patch: { compat_overrides: { ...job.compat_overrides, force_override_gates: true } } }).then(() => { ctx.checkedJobIds.add(id); void ctx.refreshSnapshot(); }).catch((e) => showToast(String(e), "warn")); return; }
           if (action === "open-staged") { void ctx.invoke("reveal_staged_file", { jobId: id }).catch((error) => showToast(String(error), "warn")); return; }
           if (action === "resolve-same") {
             const ids = ctx.getRenderedEncodeAllJobs().filter((candidate) => isPublishRecoverableJob(candidate) && errorGroupKey(candidate) === errorGroupKey(job)).map((candidate) => candidate.id);

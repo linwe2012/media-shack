@@ -101,7 +101,12 @@ pub(super) fn apply_queue_config_to_job(
 
 pub(super) fn clear_stale_job_attempt_state(job: &mut JobRecord, clear_compat: bool) {
     if clear_compat {
-        job.compat_overrides = CompatOverrides::default();
+        // Preserve source-video compatibility approvals (deinterlace, pixel-format convert,
+        // HDR handling, selected video stream) because the underlying source media is unchanged;
+        // only reset container-specific MP4 fallback overrides when re-queuing with a new recipe.
+        job.compat_overrides.allow_mp4_audio_aac_fallback = false;
+        job.compat_overrides.allow_mp4_sub_mov_text_fallback = false;
+        job.compat_overrides.omit_incompatible_tracks = false;
     }
     job.status_reason = None;
     job.error_stage = None;

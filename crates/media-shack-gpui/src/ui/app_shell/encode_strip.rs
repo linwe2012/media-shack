@@ -6,7 +6,6 @@ use crate::db::JobRowSummary;
 use crate::models::{JobProgressEvent, JobStatus};
 use crate::queue_ops::PendingJobPatch;
 use crate::ui::components::*;
-use crate::ui::job_details::issue_mentions_pix_fmt;
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
@@ -601,30 +600,23 @@ impl MediaShackApp {
                                 }
                             }))
                             .when(is_running || active_count > 0, |el| {
-                                el.child(
-                                    div().w(px(6.0)).h(px(6.0)).rounded_full().bg(Palette::ok()),
-                                )
+                                el.child(status_dot(6.0, Palette::ok()))
                             })
                             .child("Queue")
-                            .child(
-                                div()
-                                    .px(px(if queued_count > 0 { 6.0 } else { 0.0 }))
-                                    .py(px(if queued_count > 0 { 0.5 } else { 0.0 }))
-                                    .rounded_full()
-                                    .bg(if queued_count > 0 {
-                                        Palette::ok_soft()
-                                    } else {
-                                        rgba(0x00000000)
-                                    })
+                            .child(if queued_count > 0 {
+                                status_badge(format_thousands(queued_count), true)
+                                    .py(px(0.5))
                                     .text_size(px(11.0))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if queued_count > 0 {
-                                        Palette::ok()
-                                    } else {
-                                        Palette::muted()
-                                    })
-                                    .child(format_thousands(queued_count)),
-                            ),
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::muted())
+                                    .child(format_thousands(queued_count))
+                                    .into_any_element()
+                            }),
                     ),
             )
             // Center: Dual compact progress bars (Current + Total)
@@ -656,22 +648,10 @@ impl MediaShackApp {
                                         .child("Current"),
                                 )
                                 .child(
-                                    div()
+                                    progress_bar((cur_pct / 100.0) as f32, 6.0, cur_color)
                                         .flex_1()
                                         .min_w(px(36.0))
-                                        .h(px(6.0))
-                                        .rounded_full()
-                                        .bg(Palette::surface_elevated())
-                                        .overflow_hidden()
-                                        .child(
-                                            div()
-                                                .h_full()
-                                                .w(relative(
-                                                    (cur_pct / 100.0).clamp(0.0, 1.0) as f32
-                                                ))
-                                                .rounded_full()
-                                                .bg(cur_color),
-                                        ),
+                                        .bg(Palette::surface_elevated()),
                                 )
                                 .child(
                                     div()
@@ -715,14 +695,10 @@ impl MediaShackApp {
                                         .child(format!("{done_count}/{queued_count} done")),
                                 )
                                 .child(
-                                    div()
-                                        .flex()
+                                    progress_track(6.0)
                                         .flex_1()
                                         .min_w(px(36.0))
-                                        .h(px(6.0))
-                                        .rounded_full()
                                         .bg(Palette::surface_elevated())
-                                        .overflow_hidden()
                                         .children(tot_segs.into_iter().enumerate().map(
                                             |(idx, (pct, col))| {
                                                 div()
@@ -1042,25 +1018,12 @@ impl MediaShackApp {
             .unwrap_or(false);
         let count = items.len();
 
-        div()
-            .id("status-encode-popover-backdrop")
-            .absolute()
-            .inset_0()
-            .occlude()
-            .flex()
-            .flex_col()
-            .items_start()
-            .justify_end()
-            .pl(px(12.0))
-            .pb(px(32.0))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.transcode.running_encodes_popover_open = false;
-                    cx.notify();
-                }),
-            )
-            .child(
+        popover_backdrop(
+            "status-encode-popover-backdrop",
+            cx.listener(|this, _, _, cx| {
+                this.transcode.running_encodes_popover_open = false;
+                cx.notify();
+            }),
                 div()
                     .id("status-encode-popover")
                     .w(px(430.0))
@@ -1231,23 +1194,15 @@ impl MediaShackApp {
                                             ),
                                     )
                                     .child(
-                                        div()
-                                            .w_full()
-                                            .h(px(4.0))
-                                            .rounded_full()
-                                            .bg(Palette::canvas())
-                                            .overflow_hidden()
-                                            .child(
-                                                div()
-                                                    .h_full()
-                                                    .w(relative(ratio))
-                                                    .rounded_full()
-                                                    .bg(Palette::accent()),
-                                            ),
+                                        progress_bar(ratio, 4.0, Palette::accent())
+                                            .bg(Palette::canvas()),
                                     )
                             })),
                     ),
-            )
+        )
+        .items_start()
+        .pl(px(12.0))
+        .pb(px(32.0))
     }
 
     pub(in crate::ui) fn render_transcode_controls_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1370,31 +1325,17 @@ impl MediaShackApp {
                                 )),
                             )
                             .when(self.filter.codec_filter != CodecFilter::All, |el| {
-                                el.child(
-                                    div()
-                                        .id("chip-clr-codec")
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .px(px(7.0))
-                                        .py(px(3.0))
-                                        .rounded_full()
-                                        .cursor_pointer()
-                                        .bg(Palette::accent_soft())
-                                        .text_xs()
-                                        .text_color(Palette::accent_text())
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.filter.codec_filter = CodecFilter::All;
-                                            this.rebuild_filtered_cache();
-                                            cx.notify();
-                                        }))
-                                        .child(format!("Codec: {:?}", self.filter.codec_filter))
-                                        .child(lucide_icon(
-                                            IconName::X,
-                                            10.5,
-                                            Palette::accent_text(),
-                                        )),
-                                )
+                                el.child(dismissible_pill(
+                                    "chip-clr-codec",
+                                    format!("Codec: {:?}", self.filter.codec_filter),
+                                    Palette::accent_soft(),
+                                    Palette::accent_text(),
+                                    cx.listener(|this, _, _, cx| {
+                                        this.filter.codec_filter = CodecFilter::All;
+                                        this.rebuild_filtered_cache();
+                                        cx.notify();
+                                    }),
+                                ))
                             })
                             .when(self.filter.size_min_mb > 0.0, |el| {
                                 let op = if self.filter.size_lt { "<" } else { "≥" };
@@ -1403,93 +1344,48 @@ impl MediaShackApp {
                                 } else {
                                     format!("Size: {op} {:.0} MB", self.filter.size_min_mb)
                                 };
-                                el.child(
-                                    div()
-                                        .id("chip-clr-size")
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .px(px(7.0))
-                                        .py(px(3.0))
-                                        .rounded_full()
-                                        .cursor_pointer()
-                                        .bg(Palette::accent_soft())
-                                        .text_xs()
-                                        .text_color(Palette::accent_text())
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.filter.size_min_mb = 0.0;
-                                            this.filter.size_input_text.clear();
-                                            this.rebuild_filtered_cache();
-                                            cx.notify();
-                                        }))
-                                        .child(lbl)
-                                        .child(lucide_icon(
-                                            IconName::X,
-                                            10.5,
-                                            Palette::accent_text(),
-                                        )),
-                                )
+                                el.child(dismissible_pill(
+                                    "chip-clr-size",
+                                    lbl,
+                                    Palette::accent_soft(),
+                                    Palette::accent_text(),
+                                    cx.listener(|this, _, _, cx| {
+                                        this.filter.size_min_mb = 0.0;
+                                        this.filter.size_input_text.clear();
+                                        this.rebuild_filtered_cache();
+                                        cx.notify();
+                                    }),
+                                ))
                             })
                             .when(self.filter.bitrate_mbps > 0.0, |el| {
                                 let op = if self.filter.bitrate_lt { "<" } else { "≥" };
-                                el.child(
-                                    div()
-                                        .id("chip-clr-br-num")
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .px(px(7.0))
-                                        .py(px(3.0))
-                                        .rounded_full()
-                                        .cursor_pointer()
-                                        .bg(Palette::accent_soft())
-                                        .text_xs()
-                                        .text_color(Palette::accent_text())
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.filter.bitrate_mbps = 0.0;
-                                            this.filter.bitrate_input_text.clear();
-                                            this.rebuild_filtered_cache();
-                                            cx.notify();
-                                        }))
-                                        .child(format!(
-                                            "Bitrate: {op} {:.1} Mbps",
-                                            self.filter.bitrate_mbps
-                                        ))
-                                        .child(lucide_icon(
-                                            IconName::X,
-                                            10.5,
-                                            Palette::accent_text(),
-                                        )),
-                                )
+                                el.child(dismissible_pill(
+                                    "chip-clr-br-num",
+                                    format!("Bitrate: {op} {:.1} Mbps", self.filter.bitrate_mbps),
+                                    Palette::accent_soft(),
+                                    Palette::accent_text(),
+                                    cx.listener(|this, _, _, cx| {
+                                        this.filter.bitrate_mbps = 0.0;
+                                        this.filter.bitrate_input_text.clear();
+                                        this.rebuild_filtered_cache();
+                                        cx.notify();
+                                    }),
+                                ))
                             })
                             .when(self.filter.res_height > 0, |el| {
                                 let op = if self.filter.res_lt { "<" } else { "≥" };
-                                el.child(
-                                    div()
-                                        .id("chip-clr-res")
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .px(px(7.0))
-                                        .py(px(3.0))
-                                        .rounded_full()
-                                        .cursor_pointer()
-                                        .bg(Palette::accent_soft())
-                                        .text_xs()
-                                        .text_color(Palette::accent_text())
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.filter.res_height = 0;
-                                            this.filter.res_input_text.clear();
-                                            this.rebuild_filtered_cache();
-                                            cx.notify();
-                                        }))
-                                        .child(format!("Res: {op} {}p", self.filter.res_height))
-                                        .child(lucide_icon(
-                                            IconName::X,
-                                            10.5,
-                                            Palette::accent_text(),
-                                        )),
-                                )
+                                el.child(dismissible_pill(
+                                    "chip-clr-res",
+                                    format!("Res: {op} {}p", self.filter.res_height),
+                                    Palette::accent_soft(),
+                                    Palette::accent_text(),
+                                    cx.listener(|this, _, _, cx| {
+                                        this.filter.res_height = 0;
+                                        this.filter.res_input_text.clear();
+                                        this.rebuild_filtered_cache();
+                                        cx.notify();
+                                    }),
+                                ))
                             })
                             .when(self.filter.dur_secs > 0, |el| {
                                 let op = if self.filter.dur_lt { "<" } else { "≥" };
@@ -1501,32 +1397,18 @@ impl MediaShackApp {
                                     } else {
                                         format!("Dur: {op} {}s", self.filter.dur_secs)
                                     };
-                                el.child(
-                                    div()
-                                        .id("chip-clr-dur")
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .px(px(7.0))
-                                        .py(px(3.0))
-                                        .rounded_full()
-                                        .cursor_pointer()
-                                        .bg(Palette::accent_soft())
-                                        .text_xs()
-                                        .text_color(Palette::accent_text())
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.filter.dur_secs = 0;
-                                            this.filter.dur_input_text.clear();
-                                            this.rebuild_filtered_cache();
-                                            cx.notify();
-                                        }))
-                                        .child(lbl)
-                                        .child(lucide_icon(
-                                            IconName::X,
-                                            10.5,
-                                            Palette::accent_text(),
-                                        )),
-                                )
+                                el.child(dismissible_pill(
+                                    "chip-clr-dur",
+                                    lbl,
+                                    Palette::accent_soft(),
+                                    Palette::accent_text(),
+                                    cx.listener(|this, _, _, cx| {
+                                        this.filter.dur_secs = 0;
+                                        this.filter.dur_input_text.clear();
+                                        this.rebuild_filtered_cache();
+                                        cx.notify();
+                                    }),
+                                ))
                             })
                             .children(self.filter.text_rules.iter().map(|rule| {
                                 let rid = rule.id;
@@ -1558,26 +1440,18 @@ impl MediaShackApp {
                                 } else {
                                     Palette::accent_soft()
                                 };
-                                div()
-                                    .id(SharedString::from(format!("chip-clr-tr-{rid}")))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .px(px(7.0))
-                                    .py(px(3.0))
-                                    .rounded_full()
-                                    .cursor_pointer()
-                                    .bg(bg)
-                                    .text_xs()
-                                    .text_color(fg)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                dismissible_pill(
+                                    SharedString::from(format!("chip-clr-tr-{rid}")),
+                                    chip_lbl,
+                                    bg,
+                                    fg,
+                                    cx.listener(move |this, _, _, cx| {
                                         this.filter.text_rules.retain(|r| r.id != rid);
                                         this.persist_ui_filters();
                                         this.rebuild_filtered_cache();
                                         cx.notify();
-                                    }))
-                                    .child(chip_lbl)
-                                    .child(lucide_icon(IconName::X, 10.5, fg))
+                                    }),
+                                )
                             })),
                     )
                     .child(
@@ -1671,16 +1545,7 @@ impl MediaShackApp {
                                 el.child(self.render_metric_bar_dropdown("enc", cx))
                             })
                             .when(sel_count > 0, |el| {
-                                el.child(
-                                    div()
-                                        .px(px(8.0))
-                                        .py(px(3.0))
-                                        .rounded_full()
-                                        .bg(Palette::accent_soft())
-                                        .text_xs()
-                                        .text_color(Palette::accent_text())
-                                        .child(format!("{sel_count} selected")),
-                                )
+                                el.child(metric_pill(format!("{sel_count} selected")))
                             })
                             .child(
                                 toolbar_control_btn(
@@ -1829,7 +1694,7 @@ impl MediaShackApp {
                                         }
                                         this.transcode.batch_compat_fixing = true;
                                         this.set_status(
-                                            "Enabling 4:2:0 conversion on gated videos…",
+                                            "Force-overriding gates on blocked videos…",
                                         );
                                         cx.notify();
                                         let backend = this.backend.clone();
@@ -1845,21 +1710,12 @@ impl MediaShackApp {
                                                             continue;
                                                         };
                                                         if !job.status.is_pending_editable()
-                                                            || job.compat_overrides.allow_pix_fmt_convert
+                                                            || job.compat_overrides.force_override_gates
                                                         {
                                                             continue;
                                                         }
-                                                        let needs_pix_fix = job
-                                                            .plan
-                                                            .as_ref()
-                                                            .is_some_and(|p| {
-                                                                p.issues.iter().any(issue_mentions_pix_fmt)
-                                                            });
-                                                        if !needs_pix_fix {
-                                                            continue;
-                                                        }
                                                         let mut ov = job.compat_overrides.clone();
-                                                        ov.allow_pix_fmt_convert = true;
+                                                        ov.force_override_gates = true;
                                                         let patch = PendingJobPatch {
                                                             recipe: None,
                                                             compat_overrides: Some(ov),
@@ -1916,11 +1772,11 @@ impl MediaShackApp {
                                                             }
                                                         } else if updated_count > 0 {
                                                             app.set_status(format!(
-                                                                "Approved 4:2:0 pixel-format conversion for {updated_count} job(s)."
+                                                                "Force-overrode gates for {updated_count} job(s) — ready to queue."
                                                             ));
                                                         } else {
                                                             app.set_status(
-                                                                "No pixel-format gated jobs needed updating.",
+                                                                "No gated jobs needed force-overriding.",
                                                             );
                                                         }
                                                     }
@@ -1932,9 +1788,9 @@ impl MediaShackApp {
                                         .detach();
                                     }))
                                     .child(if self.transcode.batch_compat_fixing {
-                                        "Converting to 4:2:0…"
+                                        "Force Overriding…"
                                     } else {
-                                        "Convert Gated → 4:2:0"
+                                        "Force Override All Gated"
                                     }),
                             )
                         })

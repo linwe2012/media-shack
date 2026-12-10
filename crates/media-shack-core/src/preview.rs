@@ -177,7 +177,11 @@ impl PreviewManager {
         let _ = std::fs::remove_file(&orig_clip);
         let _ = std::fs::remove_file(&enc_clip);
 
-        let video_map_spec = if let Some(idx) = job.compat_overrides.selected_video_stream {
+        let eff_compat = job
+            .recipe
+            .compat_overrides
+            .merge_with(&job.compat_overrides);
+        let video_map_spec = if let Some(idx) = eff_compat.selected_video_stream {
             format!("0:{idx}")
         } else if let Some(vs) = job.probe.as_ref().and_then(|p| {
             p.streams
@@ -302,7 +306,7 @@ impl PreviewManager {
                 }
             }
             let selected_video_stream = job.probe.as_ref().and_then(|p| {
-                if let Some(idx) = job.compat_overrides.selected_video_stream {
+                if let Some(idx) = eff_compat.selected_video_stream {
                     p.streams.iter().find(|s| s.index == idx)
                 } else {
                     p.streams
@@ -310,68 +314,34 @@ impl PreviewManager {
                         .find(|s| s.codec_type == "video" && s.disposition.attached_pic == 0)
                 }
             });
-            let is_hdr = selected_video_stream.is_some_and(|s| {
-                s.color_transfer
-                    .as_deref()
-                    .is_some_and(|tr| matches!(tr, "smpte2084" | "arib-std-b67"))
-                    || s.color_primaries.as_deref() == Some("bt2020")
-                    || s.color_space
-                        .as_deref()
-                        .is_some_and(|cs| matches!(cs, "bt2020nc" | "bt2020c"))
-                    || s.side_data_types.iter().any(|sd| {
-                        let sdl = sd.to_ascii_lowercase();
-                        sdl.contains("mastering display")
-                            || sdl.contains("content light")
-                            || sdl.contains("dovi")
-                            || sdl.contains("hdr")
-                            || sdl.contains("2094")
-                    })
-            });
-            let apply_hdr_to_sdr = job.compat_overrides.tonemap_hdr_to_sdr && is_hdr;
+            let is_hdr = selected_video_stream.is_some_and(crate::planner::stream_is_hdr);
+            let apply_deinterlace = (eff_compat.allow_deinterlace || eff_compat.force_override_gates)
+                && selected_video_stream.is_some_and(crate::planner::stream_is_interlaced);
+            let apply_hdr_to_sdr = eff_compat.tonemap_hdr_to_sdr && is_hdr;
 
             let effective_pix = if job.recipe.ten_bit {
                 Some("yuv420p10le".to_string())
             } else {
                 job.plan.as_ref().and_then(|p| p.target_pix_fmt.clone())
             };
-            let mut vf_parts: Vec<String> = Vec::new();
-            if apply_hdr_to_sdr {
-                vf_parts.push(
-                    "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv"
-                        .to_string(),
-                );
-            }
-            if let Some(mh) = job.recipe.max_height.filter(|&v| v > 0) {
-                let target_dims = job
-                    .probe
-                    .as_ref()
-                    .and_then(|p| {
-                        p.streams
-                            .iter()
-                            .find(|s| s.codec_type == "video" && s.disposition.attached_pic == 0)
-                    })
-                    .and_then(|s| {
-                        let (mut w, mut h) = (s.width?, s.height?);
-                        if !preserve_rot
-                            && matches!(s.rotation.map(|r| r.rem_euclid(360)), Some(90 | 270))
-                        {
-                            std::mem::swap(&mut w, &mut h);
-                        }
-                        crate::models::compute_downsample_dimensions(w, h, mh)
-                    });
-                if let Some((tw, th)) = target_dims {
-                    vf_parts.push(format!("scale={tw}:{th}:flags=lanczos"));
+            let target_dims = job.recipe.max_height.filter(|&v| v > 0).and_then(|mh| {
+                let s = selected_video_stream?;
+                let (mut w, mut h) = (s.width?, s.height?);
+                if !preserve_rot
+                    && matches!(s.rotation.map(|r| r.rem_euclid(360)), Some(90 | 270))
+                {
+                    std::mem::swap(&mut w, &mut h);
                 }
-            }
-            if let Some(denoise_vf) = job.recipe.denoise_filter.ffmpeg_vf() {
-                vf_parts.push(denoise_vf.to_string());
-            }
-            if let Some(transform_vf) = job.recipe.video_transform.ffmpeg_vf() {
-                vf_parts.push(transform_vf.to_string());
-            }
-            if !vf_parts.is_empty() {
+                crate::models::compute_downsample_dimensions(w, h, mh)
+            });
+            if let Some(vf_chain) = crate::planner::build_video_filter_chain(
+                &job.recipe,
+                apply_deinterlace,
+                target_dims,
+                apply_hdr_to_sdr,
+            ) {
                 args.push("-filter:v:0".to_string());
-                args.push(vf_parts.join(","));
+                args.push(vf_chain);
             }
             if let Some(ref pf) = effective_pix {
                 args.push("-pix_fmt:v:0".to_string());

@@ -1,12 +1,29 @@
-use crate::models::{ContainerFormat, PresetFamily, VideoCodec};
+use crate::models::{
+    ContainerFormat, DenoiseFilter, EncodeRecipe, PresetFamily, PresetVariant, VideoCodec,
+    VideoTransform,
+};
 use crate::ui::app_shell::MediaShackApp;
-use crate::ui::components::{modal_backdrop, modal_btn, toggle_chip};
+use crate::ui::components::{lucide_icon, modal_backdrop, modal_btn, toggle_chip};
 use crate::ui::theme::Palette;
+use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{Sizable, Size as ComponentSize};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+
+fn apply_recipe_codec_or_variant_defaults(recipe: &mut EncodeRecipe) {
+    let mut base =
+        EncodeRecipe::default_for(recipe.family, recipe.variant, recipe.codec, recipe.container);
+    base.max_height = recipe.max_height;
+    base.denoise_filter = recipe.denoise_filter;
+    base.video_transform = recipe.video_transform;
+    base.tolerant_decode = recipe.tolerant_decode;
+    base.custom_flags = recipe.custom_flags.clone();
+    base.compat_overrides = recipe.compat_overrides.clone();
+    base.is_custom = !base.matches_builtin_defaults();
+    *recipe = base;
+}
 
 impl MediaShackApp {
     pub(super) fn render_job_edit_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -15,8 +32,96 @@ impl MediaShackApp {
         };
         let r = self.transcode.job_edit_recipe.clone();
         let ov = self.transcode.job_edit_compat_overrides.clone();
-        let show_encode_compat = r.family != PresetFamily::Remux;
+        let is_av1 = r.codec == VideoCodec::Av1;
+        let show_encode = r.family != PresetFamily::Remux;
         let show_mp4_compat = r.container == ContainerFormat::Mp4;
+        let named_presets = self
+            .meta
+            .as_ref()
+            .map(|m| m.named_presets.clone())
+            .unwrap_or_default();
+
+        let mut cmp_recipe = r.clone();
+        cmp_recipe.compat_overrides = ov.clone();
+        let matched_preset = crate::ui::app_shell::encode_setup::find_matching_preset(
+            &cmp_recipe,
+            &named_presets,
+        );
+        let matched_preset_id = matched_preset.map(|pr| pr.id.clone());
+        let preset_badge: (String, bool) = if let Some(pr) = matched_preset {
+            (format!("Matches saved preset \"{}\"", pr.name), true)
+        } else if let Some(ref name) = r.preset_name {
+            (format!("Preset: {name} (modified)"), false)
+        } else if r.matches_builtin_defaults() {
+            (
+                format!(
+                    "Built-in {}",
+                    if r.variant == PresetVariant::Best {
+                        "Best"
+                    } else {
+                        "Balanced"
+                    }
+                ),
+                false,
+            )
+        } else {
+            ("Custom".to_string(), false)
+        };
+
+        let effort_opts: &[(&str, &str)] = if is_av1 {
+            &[("6", "P6"), ("5", "P5"), ("4", "P4"), ("3", "P3")]
+        } else {
+            &[
+                ("medium", "Medium"),
+                ("slow", "Slow"),
+                ("slower", "Slower"),
+                ("veryslow", "Veryslow"),
+            ]
+        };
+
+        let seg_btn = |id: SharedString, label: &'static str, active: bool| {
+            div()
+                .id(id)
+                .flex_1()
+                .py(px(4.5))
+                .px(px(6.0))
+                .rounded(px(5.0))
+                .flex()
+                .justify_center()
+                .cursor_pointer()
+                .text_xs()
+                .bg(if active {
+                    Palette::seg_active()
+                } else {
+                    rgba(0x00000000)
+                })
+                .text_color(if active {
+                    Palette::text()
+                } else {
+                    Palette::muted()
+                })
+                .child(label)
+        };
+
+        let seg_bar = || {
+            div()
+                .flex()
+                .gap(px(3.0))
+                .p(px(2.0))
+                .rounded(px(7.0))
+                .bg(Palette::canvas())
+                .border_1()
+                .border_color(Palette::border())
+        };
+
+        let section_lbl = |text: &'static str| {
+            div()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(Palette::muted())
+                .child(text)
+        };
+
         modal_backdrop(
             "job-edit-backdrop",
             cx.listener(|this, _, _, cx| {
@@ -24,7 +129,8 @@ impl MediaShackApp {
                 cx.notify();
             }),
             div()
-                .w(px(460.0))
+                .w(px(560.0))
+                .max_h(px(680.0))
                 .p(px(18.0))
                 .flex()
                 .flex_col()
@@ -35,304 +141,924 @@ impl MediaShackApp {
                 .border_color(Palette::border_strong())
                 .shadow_lg()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(Palette::text())
-                        .child("Edit Pending Job Recipe & Destination"),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(6.0))
-                        .children(
-                            [(VideoCodec::Hevc, "HEVC"), (VideoCodec::Av1, "AV1")]
-                                .into_iter()
-                                .map(|(codec, lbl)| {
-                                    let on = r.codec == codec;
-                                    div()
-                                        .id(SharedString::from(format!("je-codec-{lbl}")))
-                                        .px(px(10.0))
-                                        .py(px(5.0))
-                                        .rounded(px(6.0))
-                                        .cursor_pointer()
-                                        .text_xs()
-                                        .bg(if on {
-                                            Palette::accent_soft()
-                                        } else {
-                                            Palette::surface_elevated()
-                                        })
-                                        .border_1()
-                                        .border_color(if on {
-                                            Palette::accent_border()
-                                        } else {
-                                            Palette::border()
-                                        })
-                                        .text_color(if on {
-                                            Palette::accent_text()
-                                        } else {
-                                            Palette::text()
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.transcode.job_edit_recipe.codec = codec;
-                                            let (mn, mx) = codec.crf_range();
-                                            this.transcode.job_edit_recipe.crf =
-                                                this.transcode.job_edit_recipe.crf.clamp(mn, mx);
-                                            cx.notify();
-                                        }))
-                                        .child(lbl)
-                                }),
-                        )
-                        .children(
-                            [(ContainerFormat::Mkv, "MKV"), (ContainerFormat::Mp4, "MP4")]
-                                .into_iter()
-                                .map(|(cont, lbl)| {
-                                    let on = r.container == cont;
-                                    div()
-                                        .id(SharedString::from(format!("je-cont-{lbl}")))
-                                        .px(px(10.0))
-                                        .py(px(5.0))
-                                        .rounded(px(6.0))
-                                        .cursor_pointer()
-                                        .text_xs()
-                                        .bg(if on {
-                                            Palette::accent_soft()
-                                        } else {
-                                            Palette::surface_elevated()
-                                        })
-                                        .border_1()
-                                        .border_color(if on {
-                                            Palette::accent_border()
-                                        } else {
-                                            Palette::border()
-                                        })
-                                        .text_color(if on {
-                                            Palette::accent_text()
-                                        } else {
-                                            Palette::text()
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.transcode.job_edit_recipe.container = cont;
-                                            cx.notify();
-                                        }))
-                                        .child(lbl)
-                                }),
-                        ),
-                )
+                // Header
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .justify_between()
-                        .text_xs()
+                        .gap(px(8.0))
                         .child(
                             div()
-                                .text_color(Palette::muted())
-                                .child(format!("Quality CRF: {}", r.crf)),
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(Palette::text())
+                                .child("Edit Pending Job Recipe & Destination"),
                         )
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(6.0))
-                                .child(modal_btn(
-                                    "je-crf-dec",
-                                    "−",
-                                    false,
-                                    cx.listener(|this, _, _, cx| {
-                                        let (mn, _) = this.transcode.job_edit_recipe.codec.crf_range();
-                                        this.transcode.job_edit_recipe.crf =
-                                            this.transcode.job_edit_recipe.crf.saturating_sub(1).max(mn);
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(modal_btn(
-                                    "je-crf-inc",
-                                    "+",
-                                    false,
-                                    cx.listener(|this, _, _, cx| {
-                                        let (_, mx) = this.transcode.job_edit_recipe.codec.crf_range();
-                                        this.transcode.job_edit_recipe.crf =
-                                            (this.transcode.job_edit_recipe.crf + 1).min(mx);
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(modal_btn(
-                                    "je-remux",
-                                    if r.family == PresetFamily::Remux {
-                                        "Mode: Remux"
-                                    } else {
-                                        "Mode: Archive"
-                                    },
-                                    false,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.transcode.job_edit_recipe.family =
-                                            if this.transcode.job_edit_recipe.family == PresetFamily::Remux {
-                                                PresetFamily::Archive
-                                            } else {
-                                                PresetFamily::Remux
-                                            };
-                                        cx.notify();
-                                    }),
-                                )),
+                                .gap(px(4.0))
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded_full()
+                                .bg(if preset_badge.1 {
+                                    Palette::ok_soft()
+                                } else {
+                                    Palette::surface_elevated()
+                                })
+                                .border_1()
+                                .border_color(if preset_badge.1 {
+                                    Palette::ok()
+                                } else {
+                                    Palette::border()
+                                })
+                                .text_size(px(10.5))
+                                .text_color(if preset_badge.1 {
+                                    Palette::ok()
+                                } else {
+                                    Palette::muted()
+                                })
+                                .when(preset_badge.1, |b| {
+                                    b.child(lucide_icon(IconName::Check, 10.5, Palette::ok()))
+                                })
+                                .child(preset_badge.0),
                         ),
                 )
-                .when(show_encode_compat || show_mp4_compat, |card| {
-                    card.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(Palette::muted())
-                                    .child("Compatibility Overrides"),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap(px(6.0))
-                                    .when(show_encode_compat, |row| {
-                                        row.child(toggle_chip(
-                                            "je-ov-pixfmt",
-                                            "Convert Pixel Format → 4:2:0",
-                                            ov.allow_pix_fmt_convert,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.transcode
-                                                    .job_edit_compat_overrides
-                                                    .allow_pix_fmt_convert = !this
-                                                    .transcode
-                                                    .job_edit_compat_overrides
-                                                    .allow_pix_fmt_convert;
-                                                cx.notify();
-                                            }),
-                                        ))
-                                        .child(toggle_chip(
-                                            "je-ov-deint",
-                                            "Deinterlace (bwdif)",
-                                            ov.allow_deinterlace,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.transcode
-                                                    .job_edit_compat_overrides
-                                                    .allow_deinterlace = !this
-                                                    .transcode
-                                                    .job_edit_compat_overrides
-                                                    .allow_deinterlace;
-                                                cx.notify();
-                                            }),
-                                        ))
-                                        .child(toggle_chip(
-                                            "je-ov-hdr-sdr",
-                                            "Convert HDR → SDR",
-                                            ov.tonemap_hdr_to_sdr,
-                                            cx.listener(|this, _, _, cx| {
-                                                let next = !this
-                                                    .transcode
-                                                    .job_edit_compat_overrides
-                                                    .tonemap_hdr_to_sdr;
-                                                this.transcode
-                                                    .job_edit_compat_overrides
-                                                    .tonemap_hdr_to_sdr = next;
-                                                if next {
-                                                    this.transcode
-                                                        .job_edit_compat_overrides
-                                                        .allow_hdr_encode = false;
-                                                }
-                                                cx.notify();
-                                            }),
-                                        ))
-                                        .child(toggle_chip(
-                                            "je-ov-hdr",
-                                            "Allow HDR Output",
-                                            ov.allow_hdr_encode,
-                                            cx.listener(|this, _, _, cx| {
-                                                let next = !this
-                                                    .transcode
-                                                    .job_edit_compat_overrides
-                                                    .allow_hdr_encode;
-                                                this.transcode
-                                                    .job_edit_compat_overrides
-                                                    .allow_hdr_encode = next;
-                                                if next {
-                                                    this.transcode
-                                                        .job_edit_compat_overrides
-                                                        .tonemap_hdr_to_sdr = false;
-                                                }
-                                                cx.notify();
-                                            }),
-                                        ))
-                                    })
-                                    .when(show_mp4_compat, |row| {
-                                        row.child(toggle_chip(
-                                            "je-ov-aac",
-                                            "MP4 Audio → AAC",
-                                            ov.allow_mp4_audio_aac_fallback,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.transcode
-                                                    .job_edit_compat_overrides
-                                                    .allow_mp4_audio_aac_fallback = !this
-                                                    .transcode
-                                                    .job_edit_compat_overrides
-                                                    .allow_mp4_audio_aac_fallback;
-                                                cx.notify();
-                                            }),
-                                        ))
-                                        .child(toggle_chip(
-                                            "je-ov-sub",
-                                            "MP4 Subs → mov_text",
-                                            ov.allow_mp4_sub_mov_text_fallback,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.transcode
-                                                    .job_edit_compat_overrides
-                                                    .allow_mp4_sub_mov_text_fallback = !this
-                                                    .transcode
-                                                    .job_edit_compat_overrides
-                                                    .allow_mp4_sub_mov_text_fallback;
-                                                cx.notify();
-                                            }),
-                                        ))
-                                        .child(toggle_chip(
-                                            "je-ov-omit",
-                                            "Omit Incompatible Tracks",
-                                            ov.omit_incompatible_tracks,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.transcode
-                                                    .job_edit_compat_overrides
-                                                    .omit_incompatible_tracks = !this
-                                                    .transcode
-                                                    .job_edit_compat_overrides
-                                                    .omit_incompatible_tracks;
-                                                cx.notify();
-                                            }),
-                                        ))
-                                    }),
-                            ),
-                    )
-                })
+                // Scrollable body
                 .child(
                     div()
+                        .id("job-edit-scroll")
                         .flex()
                         .flex_col()
-                        .gap(px(4.0))
+                        .flex_1()
+                        .min_h_0()
+                        .gap(px(10.0))
+                        .pr(px(4.0))
+                        .overflow_y_scrollbar()
+                        // Saved Presets picker
+                        .when(!named_presets.is_empty(), |body| {
+                            body.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(section_lbl("Saved Presets"))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap(px(4.0))
+                                            .children(named_presets.into_iter().map(|pr| {
+                                                let on = matched_preset_id.as_deref()
+                                                    == Some(pr.id.as_str());
+                                                let pr_recipe = pr.recipe.clone();
+                                                let pr_name = pr.name.clone();
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "je-preset-{}",
+                                                        pr.id
+                                                    )))
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .px(px(8.0))
+                                                    .py(px(3.5))
+                                                    .rounded(px(6.0))
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .bg(if on {
+                                                        Palette::accent_soft()
+                                                    } else {
+                                                        Palette::surface_elevated()
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if on {
+                                                        Palette::accent_border()
+                                                    } else {
+                                                        Palette::border()
+                                                    })
+                                                    .text_color(if on {
+                                                        Palette::accent_text()
+                                                    } else {
+                                                        Palette::text()
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            let mut next = pr_recipe.clone();
+                                                            next.preset_name =
+                                                                Some(pr_name.clone());
+                                                            let next_ov =
+                                                                next.compat_overrides.clone();
+                                                            let flags = next
+                                                                .custom_flags
+                                                                .clone()
+                                                                .unwrap_or_default();
+                                                            this.transcode.job_edit_recipe = next;
+                                                            this.transcode
+                                                                .job_edit_compat_overrides =
+                                                                next_ov;
+                                                            this.transcode
+                                                                .job_edit_custom_flags_input
+                                                                .update(cx, |s, cx| {
+                                                                    s.set_value(flags, window, cx);
+                                                                });
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                    .when(on, |b| {
+                                                        b.child(lucide_icon(
+                                                            IconName::Check,
+                                                            10.5,
+                                                            Palette::accent_text(),
+                                                        ))
+                                                    })
+                                                    .child(pr.name)
+                                            })),
+                                    ),
+                            )
+                        })
+                        // Mode + Container
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(Palette::muted())
-                                .child("Custom Destination Path"),
+                                .flex()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .child(section_lbl("Mode"))
+                                        .child(
+                                            seg_bar()
+                                                .child(
+                                                    seg_btn(
+                                                        SharedString::from("je-mode-archive"),
+                                                        "Archive",
+                                                        r.family == PresetFamily::Archive,
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.transcode.job_edit_recipe.family =
+                                                            PresetFamily::Archive;
+                                                        apply_recipe_codec_or_variant_defaults(
+                                                            &mut this.transcode.job_edit_recipe,
+                                                        );
+                                                        cx.notify();
+                                                    })),
+                                                )
+                                                .child(
+                                                    seg_btn(
+                                                        SharedString::from("je-mode-remux"),
+                                                        "Remux",
+                                                        r.family == PresetFamily::Remux,
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.transcode.job_edit_recipe.family =
+                                                            PresetFamily::Remux;
+                                                        cx.notify();
+                                                    })),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .child(section_lbl("Container"))
+                                        .child(
+                                            seg_bar()
+                                                .child(
+                                                    seg_btn(
+                                                        SharedString::from("je-cont-MKV"),
+                                                        "MKV",
+                                                        r.container == ContainerFormat::Mkv,
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.transcode.job_edit_recipe.container =
+                                                            ContainerFormat::Mkv;
+                                                        cx.notify();
+                                                    })),
+                                                )
+                                                .child(
+                                                    seg_btn(
+                                                        SharedString::from("je-cont-MP4"),
+                                                        "MP4",
+                                                        r.container == ContainerFormat::Mp4,
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.transcode.job_edit_recipe.container =
+                                                            ContainerFormat::Mp4;
+                                                        cx.notify();
+                                                    })),
+                                                ),
+                                        ),
+                                ),
                         )
+                        // Encode controls
+                        .when(show_encode, |body| {
+                            let (crf_min, crf_max) = r.codec.crf_range();
+                            let fg_val = r.film_grain.unwrap_or(0);
+                            let nr_val = r.hevc_denoise.unwrap_or(0);
+                            let max_h = r.max_height.unwrap_or(0);
+                            body
+                                // Codec + Preset Tier
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(4.0))
+                                                .child(section_lbl("Codec"))
+                                                .child(
+                                                    seg_bar()
+                                                        .child(
+                                                            seg_btn(
+                                                                SharedString::from("je-codec-HEVC"),
+                                                                "HEVC",
+                                                                r.codec == VideoCodec::Hevc,
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.transcode
+                                                                        .job_edit_recipe
+                                                                        .codec = VideoCodec::Hevc;
+                                                                    apply_recipe_codec_or_variant_defaults(
+                                                                        &mut this
+                                                                            .transcode
+                                                                            .job_edit_recipe,
+                                                                    );
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                        )
+                                                        .child(
+                                                            seg_btn(
+                                                                SharedString::from("je-codec-AV1"),
+                                                                "AV1",
+                                                                r.codec == VideoCodec::Av1,
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.transcode
+                                                                        .job_edit_recipe
+                                                                        .codec = VideoCodec::Av1;
+                                                                    apply_recipe_codec_or_variant_defaults(
+                                                                        &mut this
+                                                                            .transcode
+                                                                            .job_edit_recipe,
+                                                                    );
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(4.0))
+                                                .child(section_lbl("Preset Tier"))
+                                                .child(
+                                                    seg_bar()
+                                                        .child(
+                                                            seg_btn(
+                                                                SharedString::from("je-var-bal"),
+                                                                "Balanced",
+                                                                r.variant == PresetVariant::Balanced,
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.transcode
+                                                                        .job_edit_recipe
+                                                                        .variant =
+                                                                        PresetVariant::Balanced;
+                                                                    apply_recipe_codec_or_variant_defaults(
+                                                                        &mut this
+                                                                            .transcode
+                                                                            .job_edit_recipe,
+                                                                    );
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                        )
+                                                        .child(
+                                                            seg_btn(
+                                                                SharedString::from("je-var-best"),
+                                                                "Best",
+                                                                r.variant == PresetVariant::Best,
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.transcode
+                                                                        .job_edit_recipe
+                                                                        .variant =
+                                                                        PresetVariant::Best;
+                                                                    apply_recipe_codec_or_variant_defaults(
+                                                                        &mut this
+                                                                            .transcode
+                                                                            .job_edit_recipe,
+                                                                    );
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                        ),
+                                                ),
+                                        ),
+                                )
+                                // Quality CRF + Encoding Effort
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(Palette::muted())
+                                                .child(format!(
+                                                    "Constant Quality (CRF {crf_min}–{crf_max})"
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .child(modal_btn(
+                                                    "je-crf-dec5",
+                                                    "−5",
+                                                    false,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.transcode.job_edit_recipe.crf = this
+                                                            .transcode
+                                                            .job_edit_recipe
+                                                            .crf
+                                                            .saturating_sub(5)
+                                                            .max(crf_min);
+                                                        cx.notify();
+                                                    }),
+                                                ))
+                                                .child(modal_btn(
+                                                    "je-crf-dec",
+                                                    "−1",
+                                                    false,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.transcode.job_edit_recipe.crf = this
+                                                            .transcode
+                                                            .job_edit_recipe
+                                                            .crf
+                                                            .saturating_sub(1)
+                                                            .max(crf_min);
+                                                        cx.notify();
+                                                    }),
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .min_w(px(54.0))
+                                                        .flex()
+                                                        .justify_center()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(Palette::accent_text())
+                                                        .child(format!("CRF {}", r.crf)),
+                                                )
+                                                .child(modal_btn(
+                                                    "je-crf-inc",
+                                                    "+1",
+                                                    false,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.transcode.job_edit_recipe.crf =
+                                                            (this.transcode.job_edit_recipe.crf + 1)
+                                                                .min(crf_max);
+                                                        cx.notify();
+                                                    }),
+                                                ))
+                                                .child(modal_btn(
+                                                    "je-crf-inc5",
+                                                    "+5",
+                                                    false,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.transcode.job_edit_recipe.crf =
+                                                            (this.transcode.job_edit_recipe.crf + 5)
+                                                                .min(crf_max);
+                                                        cx.notify();
+                                                    }),
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .child(section_lbl("Encoding Effort"))
+                                        .child(seg_bar().children(
+                                            effort_opts.iter().map(|&(key, lbl)| {
+                                                let on = r.effort == key;
+                                                seg_btn(
+                                                    SharedString::from(format!("je-eff-{key}")),
+                                                    lbl,
+                                                    on,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.transcode.job_edit_recipe.effort =
+                                                        key.to_string();
+                                                    cx.notify();
+                                                }))
+                                            }),
+                                        )),
+                                )
+                                // Max Resolution
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .child(section_lbl("Max Resolution"))
+                                        .child(seg_bar().children(
+                                            [
+                                                (0u32, "Original"),
+                                                (2160, "2160p"),
+                                                (1440, "1440p"),
+                                                (1080, "1080p"),
+                                                (720, "720p"),
+                                                (480, "480p"),
+                                            ]
+                                            .into_iter()
+                                            .map(|(h, lbl)| {
+                                                seg_btn(
+                                                    SharedString::from(format!("je-res-{h}")),
+                                                    lbl,
+                                                    max_h == h,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.transcode.job_edit_recipe.max_height =
+                                                        if h == 0 { None } else { Some(h) };
+                                                    cx.notify();
+                                                }))
+                                            }),
+                                        )),
+                                )
+                                // Rotate / Flip
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .child(section_lbl("Rotate / Flip"))
+                                        .child(seg_bar().children(
+                                            [
+                                                (VideoTransform::None, "none", "Off"),
+                                                (VideoTransform::Rotate90Cw, "cw90", "90° CW"),
+                                                (VideoTransform::Rotate180, "r180", "180°"),
+                                                (VideoTransform::Rotate90Ccw, "ccw90", "90° CCW"),
+                                                (VideoTransform::FlipHorizontal, "fh", "Flip H"),
+                                                (VideoTransform::FlipVertical, "fv", "Flip V"),
+                                            ]
+                                            .into_iter()
+                                            .map(|(tr, key, lbl)| {
+                                                seg_btn(
+                                                    SharedString::from(format!("je-tr-{key}")),
+                                                    lbl,
+                                                    r.video_transform == tr,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.transcode.job_edit_recipe.video_transform =
+                                                        tr;
+                                                    cx.notify();
+                                                }))
+                                            }),
+                                        )),
+                                )
+                                // HEVC Fine-Tuning & Noise Reduction OR AV1 FGS
+                                .when(!is_av1, |b| {
+                                    b.child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(4.0))
+                                            .child(section_lbl("HEVC Fine-Tuning (Tune & AQ)"))
+                                            .child(seg_bar().children(
+                                                [
+                                                    (None, "def", "Tune: Default"),
+                                                    (Some("animation"), "ani", "Anime"),
+                                                    (Some("grain"), "grn", "Film / Grain"),
+                                                    (Some("fastdecode"), "fast", "Fast Decode"),
+                                                ]
+                                                .into_iter()
+                                                .map(|(val, key, lbl)| {
+                                                    seg_btn(
+                                                        SharedString::from(format!(
+                                                            "je-tune-{key}"
+                                                        )),
+                                                        lbl,
+                                                        r.tune.as_deref() == val,
+                                                    )
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.transcode.job_edit_recipe.tune =
+                                                                val.map(str::to_string);
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                }),
+                                            ))
+                                            .child(seg_bar().children(
+                                                [
+                                                    (None, "def", "AQ: Default"),
+                                                    (Some(3u8), "3", "AQ 3: Dark/Flat"),
+                                                    (Some(1u8), "1", "AQ 1: Uniform"),
+                                                ]
+                                                .into_iter()
+                                                .map(|(val, key, lbl)| {
+                                                    seg_btn(
+                                                        SharedString::from(format!("je-aq-{key}")),
+                                                        lbl,
+                                                        r.aq_mode == val,
+                                                    )
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.transcode.job_edit_recipe.aq_mode =
+                                                                val;
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                }),
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(4.0))
+                                            .child(section_lbl("HEVC Noise Reduction"))
+                                            .child(seg_bar().children(
+                                                [
+                                                    (0u16, "Off"),
+                                                    (150, "Light"),
+                                                    (300, "Medium"),
+                                                    (600, "Strong"),
+                                                ]
+                                                .into_iter()
+                                                .map(|(val, lbl)| {
+                                                    seg_btn(
+                                                        SharedString::from(format!("je-nr-{val}")),
+                                                        lbl,
+                                                        nr_val == val,
+                                                    )
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.transcode
+                                                                .job_edit_recipe
+                                                                .hevc_denoise = if val > 0 {
+                                                                Some(val)
+                                                            } else {
+                                                                None
+                                                            };
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                }),
+                                            )),
+                                    )
+                                })
+                                .when(is_av1, |b| {
+                                    b.child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .child(section_lbl(
+                                                        "AV1 Film Grain Synthesis (FGS)",
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(if fg_val > 0 {
+                                                                Palette::accent_text()
+                                                            } else {
+                                                                Palette::muted()
+                                                            })
+                                                            .child(if fg_val > 0 {
+                                                                format!("Lv {fg_val}")
+                                                            } else {
+                                                                "Off".to_string()
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(seg_bar().children(
+                                                [
+                                                    (0u8, "Off"),
+                                                    (4, "4"),
+                                                    (8, "8"),
+                                                    (15, "15"),
+                                                    (25, "25"),
+                                                    (40, "40"),
+                                                ]
+                                                .into_iter()
+                                                .map(|(val, lbl)| {
+                                                    seg_btn(
+                                                        SharedString::from(format!("je-fgs-{val}")),
+                                                        lbl,
+                                                        fg_val == val,
+                                                    )
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.transcode
+                                                                .job_edit_recipe
+                                                                .film_grain = if val > 0 {
+                                                                Some(val)
+                                                            } else {
+                                                                None
+                                                            };
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                }),
+                                            ))
+                                            .when(fg_val > 0, |fg_box| {
+                                                let pre_on = r.denoise_filter.is_active();
+                                                fg_box.child(toggle_chip(
+                                                    "je-fgs-denoise",
+                                                    if pre_on {
+                                                        "FGS Denoise (auto-off with Pre-Encode Denoise)"
+                                                    } else {
+                                                        "FGS Denoise before encoding"
+                                                    },
+                                                    !pre_on && r.film_grain_denoise,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        if !pre_on {
+                                                            this.transcode
+                                                                .job_edit_recipe
+                                                                .film_grain_denoise = !this
+                                                                .transcode
+                                                                .job_edit_recipe
+                                                                .film_grain_denoise;
+                                                            cx.notify();
+                                                        }
+                                                    }),
+                                                ))
+                                            }),
+                                    )
+                                })
+                                // Pre-Encode Video Denoise
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .child(section_lbl("Pre-Encode Video Denoise"))
+                                        .child(seg_bar().children(
+                                            [
+                                                (DenoiseFilter::Off, "off", "Off"),
+                                                (DenoiseFilter::Temporal, "temp", "Temporal"),
+                                                (
+                                                    DenoiseFilter::ChromaSpeckles,
+                                                    "chroma",
+                                                    "Chroma Speckles",
+                                                ),
+                                                (DenoiseFilter::General, "gen", "General"),
+                                            ]
+                                            .into_iter()
+                                            .map(|(val, key, lbl)| {
+                                                seg_btn(
+                                                    SharedString::from(format!("je-den-{key}")),
+                                                    lbl,
+                                                    r.denoise_filter == val,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.transcode
+                                                        .job_edit_recipe
+                                                        .denoise_filter = val;
+                                                    cx.notify();
+                                                }))
+                                            }),
+                                        )),
+                                )
+                                // 10-bit & Tolerant Decode
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap(px(6.0))
+                                        .child(toggle_chip(
+                                            "je-tenbit",
+                                            "10-bit Color Depth",
+                                            r.ten_bit,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.transcode.job_edit_recipe.ten_bit =
+                                                    !this.transcode.job_edit_recipe.ten_bit;
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(toggle_chip(
+                                            "je-tolerant",
+                                            "Tolerant Decode (skip corrupt frames)",
+                                            r.tolerant_decode,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.transcode.job_edit_recipe.tolerant_decode =
+                                                    !this.transcode.job_edit_recipe.tolerant_decode;
+                                                cx.notify();
+                                            }),
+                                        )),
+                                )
+                                // Custom FFmpeg Flags
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .child(section_lbl("Custom FFmpeg Flags"))
+                                        .child(
+                                            Input::new(&self.transcode.job_edit_custom_flags_input)
+                                                .with_size(ComponentSize::Small),
+                                        ),
+                                )
+                        })
+                        // Gated Video & Compatibility Overrides
+                        .when(show_encode || show_mp4_compat, |body| {
+                            body.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .child(section_lbl("Gated Video & Compatibility"))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap(px(6.0))
+                                            .child(toggle_chip(
+                                                "je-ov-force-override",
+                                                "Force Override All Gates (Never Block)",
+                                                ov.force_override_gates,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.transcode
+                                                        .job_edit_compat_overrides
+                                                        .force_override_gates = !this
+                                                        .transcode
+                                                        .job_edit_compat_overrides
+                                                        .force_override_gates;
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                            .when(show_encode, |row| {
+                                                row.child(toggle_chip(
+                                                    "je-ov-deint",
+                                                    "Allow Deinterlace (bwdif)",
+                                                    ov.allow_deinterlace,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.transcode
+                                                            .job_edit_compat_overrides
+                                                            .allow_deinterlace = !this
+                                                            .transcode
+                                                            .job_edit_compat_overrides
+                                                            .allow_deinterlace;
+                                                        cx.notify();
+                                                    }),
+                                                ))
+                                                .child(toggle_chip(
+                                                    "je-ov-pixfmt",
+                                                    "Convert Pixel Format → 4:2:0",
+                                                    ov.allow_pix_fmt_convert,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.transcode
+                                                            .job_edit_compat_overrides
+                                                            .allow_pix_fmt_convert = !this
+                                                            .transcode
+                                                            .job_edit_compat_overrides
+                                                            .allow_pix_fmt_convert;
+                                                        cx.notify();
+                                                    }),
+                                                ))
+                                                .child(toggle_chip(
+                                                    "je-ov-hdr-sdr",
+                                                    "Convert HDR → SDR",
+                                                    ov.tonemap_hdr_to_sdr,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        let next = !this
+                                                            .transcode
+                                                            .job_edit_compat_overrides
+                                                            .tonemap_hdr_to_sdr;
+                                                        this.transcode
+                                                            .job_edit_compat_overrides
+                                                            .tonemap_hdr_to_sdr = next;
+                                                        if next {
+                                                            this.transcode
+                                                                .job_edit_compat_overrides
+                                                                .allow_hdr_encode = false;
+                                                        }
+                                                        cx.notify();
+                                                    }),
+                                                ))
+                                                .child(toggle_chip(
+                                                    "je-ov-hdr",
+                                                    "Allow HDR Output",
+                                                    ov.allow_hdr_encode,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        let next = !this
+                                                            .transcode
+                                                            .job_edit_compat_overrides
+                                                            .allow_hdr_encode;
+                                                        this.transcode
+                                                            .job_edit_compat_overrides
+                                                            .allow_hdr_encode = next;
+                                                        if next {
+                                                            this.transcode
+                                                                .job_edit_compat_overrides
+                                                                .tonemap_hdr_to_sdr = false;
+                                                        }
+                                                        cx.notify();
+                                                    }),
+                                                ))
+                                            })
+                                            .when(show_mp4_compat, |row| {
+                                                row.child(toggle_chip(
+                                                    "je-ov-aac",
+                                                    "MP4 Audio → AAC",
+                                                    ov.allow_mp4_audio_aac_fallback,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.transcode
+                                                            .job_edit_compat_overrides
+                                                            .allow_mp4_audio_aac_fallback = !this
+                                                            .transcode
+                                                            .job_edit_compat_overrides
+                                                            .allow_mp4_audio_aac_fallback;
+                                                        cx.notify();
+                                                    }),
+                                                ))
+                                                .child(toggle_chip(
+                                                    "je-ov-sub",
+                                                    "MP4 Subs → mov_text",
+                                                    ov.allow_mp4_sub_mov_text_fallback,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.transcode
+                                                            .job_edit_compat_overrides
+                                                            .allow_mp4_sub_mov_text_fallback = !this
+                                                            .transcode
+                                                            .job_edit_compat_overrides
+                                                            .allow_mp4_sub_mov_text_fallback;
+                                                        cx.notify();
+                                                    }),
+                                                ))
+                                                .child(toggle_chip(
+                                                    "je-ov-omit",
+                                                    "Omit Incompatible Tracks",
+                                                    ov.omit_incompatible_tracks,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.transcode
+                                                            .job_edit_compat_overrides
+                                                            .omit_incompatible_tracks = !this
+                                                            .transcode
+                                                            .job_edit_compat_overrides
+                                                            .omit_incompatible_tracks;
+                                                        cx.notify();
+                                                    }),
+                                                ))
+                                            }),
+                                    ),
+                            )
+                        })
+                        // Custom Destination Path
                         .child(
-                            Input::new(&self.transcode.job_edit_dest_input).with_size(ComponentSize::Small),
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(section_lbl("Custom Destination Path"))
+                                .child(
+                                    Input::new(&self.transcode.job_edit_dest_input)
+                                        .with_size(ComponentSize::Small),
+                                ),
                         ),
                 )
+                // Fixed footer
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .justify_end()
                         .gap(px(8.0))
+                        .pt(px(4.0))
+                        .border_t_1()
+                        .border_color(Palette::border())
                         .child(modal_btn(
                             "je-cancel",
                             "Cancel",
@@ -347,10 +1073,31 @@ impl MediaShackApp {
                             "Apply Job Changes",
                             true,
                             cx.listener(move |this, _, _, cx| {
-                                let dest_txt =
-                                    this.transcode.job_edit_dest_input.read(cx).value().trim().to_string();
+                                let dest_txt = this
+                                    .transcode
+                                    .job_edit_dest_input
+                                    .read(cx)
+                                    .value()
+                                    .trim()
+                                    .to_string();
+                                let flags_txt = this
+                                    .transcode
+                                    .job_edit_custom_flags_input
+                                    .read(cx)
+                                    .value()
+                                    .trim()
+                                    .to_string();
+                                let mut recipe = this.transcode.job_edit_recipe.clone();
+                                recipe.custom_flags = if flags_txt.is_empty() {
+                                    None
+                                } else {
+                                    Some(flags_txt)
+                                };
+                                recipe.compat_overrides =
+                                    this.transcode.job_edit_compat_overrides.clone();
+                                recipe.is_custom = !recipe.matches_builtin_defaults();
                                 let patch = crate::queue_ops::PendingJobPatch {
-                                    recipe: Some(this.transcode.job_edit_recipe.clone()),
+                                    recipe: Some(recipe),
                                     compat_overrides: Some(
                                         this.transcode.job_edit_compat_overrides.clone(),
                                     ),

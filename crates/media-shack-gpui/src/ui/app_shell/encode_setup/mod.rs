@@ -5,6 +5,8 @@ mod recipe_advanced;
 mod storage;
 mod system_rules;
 
+pub(in crate::ui) use recipe_advanced::find_matching_preset;
+
 use super::MediaShackApp;
 use crate::models::{OutputMode, QueueTab};
 use crate::ui::theme::Palette;

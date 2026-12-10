@@ -1,6 +1,6 @@
 use super::setup_help_btn as help_btn;
 use super::super::MediaShackApp;
-use crate::models::{QueueTab, VideoCodec};
+use crate::models::{ContainerFormat, EncodeRecipe, NamedPreset, QueueTab, VideoCodec};
 use crate::ui::components::*;
 use crate::ui::palette::SaveNameKind;
 use crate::ui::theme::Palette;
@@ -9,6 +9,21 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::{Sizable, Size as ComponentSize};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+
+pub(in crate::ui) fn find_matching_preset<'a>(
+    recipe: &EncodeRecipe,
+    named_presets: &'a [NamedPreset],
+) -> Option<&'a NamedPreset> {
+    named_presets
+        .iter()
+        .filter(|pr| recipe.matches_settings(&pr.recipe))
+        .find(|pr| recipe.preset_name.as_deref() == Some(pr.name.as_str()))
+        .or_else(|| {
+            named_presets
+                .iter()
+                .find(|pr| recipe.matches_settings(&pr.recipe))
+        })
+}
 
 impl MediaShackApp {
     pub(super) fn append_encode_setup_recipe_advanced(
@@ -32,6 +47,8 @@ impl MediaShackApp {
         let help_vf_denoise = self.transcode.setup_help_open.contains("vf_denoise");
         let help_transform = self.transcode.setup_help_open.contains("video_transform");
         let help_flags = self.transcode.setup_help_open.contains("flags");
+        let help_compat = self.transcode.setup_help_open.contains("compat");
+        let is_mp4 = recipe.container == ContainerFormat::Mp4;
 
         let tab_10bit = tab.clone();
         let tab_tolerant = tab.clone();
@@ -1040,18 +1057,305 @@ impl MediaShackApp {
                         )
                     }),
             )
+            // Gated Video & Compatibility (applies to all queued jobs & saved presets)
+            .child({
+                let ov = recipe.compat_overrides.clone();
+                let tab_force = tab.clone();
+                let tab_deint = tab.clone();
+                let tab_pix = tab.clone();
+                let tab_hdr = tab.clone();
+                let tab_aac = tab.clone();
+                let tab_sub = tab.clone();
+                let tab_omit = tab.clone();
+                let hdr_mode: &str = if ov.tonemap_hdr_to_sdr {
+                    "sdr"
+                } else if ov.allow_hdr_encode {
+                    "hdr"
+                } else {
+                    "gate"
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(Palette::muted())
+                            .child("Gated Video & Compatibility")
+                            .child(help_btn("help-btn-compat", "compat", help_compat, cx)),
+                    )
+                    .child(
+                        div()
+                            .id("toggle-compat-force-override")
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .pt(px(2.0))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let mut next = tab_force.clone();
+                                next.recipe.compat_overrides.force_override_gates =
+                                    !next.recipe.compat_overrides.force_override_gates;
+                                if this.backend.update_queue_tab(&next).is_ok() {
+                                    this.reload_meta_only(cx);
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(Palette::text())
+                                            .child("Force Override All Gates (Never Block)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(Palette::muted())
+                                            .child("Bypass all gated video & MP4 compatibility blocks"),
+                                    ),
+                            )
+                            .child(render_toggle_pill(ov.force_override_gates)),
+                    )
+                    .child(
+                        div()
+                            .id("toggle-compat-deinterlace")
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .pt(px(2.0))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let mut next = tab_deint.clone();
+                                next.recipe.compat_overrides.allow_deinterlace =
+                                    !next.recipe.compat_overrides.allow_deinterlace;
+                                if this.backend.update_queue_tab(&next).is_ok() {
+                                    this.reload_meta_only(cx);
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(Palette::text())
+                                            .child("Allow Deinterlace (bwdif)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(Palette::muted())
+                                            .child("Deinterlace first (before scale & denoise)"),
+                                    ),
+                            )
+                            .child(render_toggle_pill(ov.allow_deinterlace)),
+                    )
+                    .child(
+                        div()
+                            .id("toggle-compat-pixfmt")
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .pt(px(2.0))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let mut next = tab_pix.clone();
+                                next.recipe.compat_overrides.allow_pix_fmt_convert =
+                                    !next.recipe.compat_overrides.allow_pix_fmt_convert;
+                                if this.backend.update_queue_tab(&next).is_ok() {
+                                    this.reload_meta_only(cx);
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(Palette::text())
+                                            .child("Convert Pixel Format → 4:2:0"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(Palette::muted())
+                                            .child("Allow 4:2:2 / 4:4:4 / legacy pixel formats"),
+                                    ),
+                            )
+                            .child(render_toggle_pill(ov.allow_pix_fmt_convert)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(Palette::muted())
+                                    .child("HDR Handling"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(3.0))
+                                    .p(px(2.0))
+                                    .rounded(px(7.0))
+                                    .bg(Palette::canvas())
+                                    .border_1()
+                                    .border_color(Palette::border())
+                                    .children(
+                                        [
+                                            ("gate", "Gate (Ask)"),
+                                            ("sdr", "HDR → SDR"),
+                                            ("hdr", "Allow HDR"),
+                                        ]
+                                        .into_iter()
+                                        .map(|(key, lbl)| {
+                                            let on = hdr_mode == key;
+                                            let tab_h = tab_hdr.clone();
+                                            div()
+                                                .id(SharedString::from(format!("compat-hdr-{key}")))
+                                                .flex_1()
+                                                .py(px(4.0))
+                                                .rounded(px(5.0))
+                                                .flex()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .bg(if on {
+                                                    Palette::seg_active()
+                                                } else {
+                                                    rgba(0x00000000)
+                                                })
+                                                .text_color(if on {
+                                                    Palette::text()
+                                                } else {
+                                                    Palette::muted()
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let mut next = tab_h.clone();
+                                                    next.recipe.compat_overrides.tonemap_hdr_to_sdr =
+                                                        key == "sdr";
+                                                    next.recipe.compat_overrides.allow_hdr_encode =
+                                                        key == "hdr";
+                                                    if this.backend.update_queue_tab(&next).is_ok() {
+                                                        this.reload_meta_only(cx);
+                                                    }
+                                                }))
+                                                .child(lbl)
+                                        }),
+                                    ),
+                            ),
+                    )
+                    .when(is_mp4, |d| {
+                        d.child(
+                            div()
+                                .id("toggle-compat-mp4-aac")
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .pt(px(2.0))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let mut next = tab_aac.clone();
+                                    next.recipe.compat_overrides.allow_mp4_audio_aac_fallback =
+                                        !next.recipe.compat_overrides.allow_mp4_audio_aac_fallback;
+                                    if this.backend.update_queue_tab(&next).is_ok() {
+                                        this.reload_meta_only(cx);
+                                    }
+                                }))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(Palette::text())
+                                        .child("MP4 Audio → AAC"),
+                                )
+                                .child(render_toggle_pill(ov.allow_mp4_audio_aac_fallback)),
+                        )
+                        .child(
+                            div()
+                                .id("toggle-compat-mp4-sub")
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .pt(px(2.0))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let mut next = tab_sub.clone();
+                                    next.recipe.compat_overrides.allow_mp4_sub_mov_text_fallback =
+                                        !next.recipe.compat_overrides.allow_mp4_sub_mov_text_fallback;
+                                    if this.backend.update_queue_tab(&next).is_ok() {
+                                        this.reload_meta_only(cx);
+                                    }
+                                }))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(Palette::text())
+                                        .child("MP4 Subs → mov_text"),
+                                )
+                                .child(render_toggle_pill(ov.allow_mp4_sub_mov_text_fallback)),
+                        )
+                        .child(
+                            div()
+                                .id("toggle-compat-mp4-omit")
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .pt(px(2.0))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let mut next = tab_omit.clone();
+                                    next.recipe.compat_overrides.omit_incompatible_tracks =
+                                        !next.recipe.compat_overrides.omit_incompatible_tracks;
+                                    if this.backend.update_queue_tab(&next).is_ok() {
+                                        this.reload_meta_only(cx);
+                                    }
+                                }))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(Palette::text())
+                                        .child("Omit Incompatible MP4 Tracks"),
+                                )
+                                .child(render_toggle_pill(ov.omit_incompatible_tracks)),
+                        )
+                    })
+                    .when(help_compat, |d| {
+                        d.child(
+                            div()
+                                .p(px(8.0))
+                                .rounded(px(7.0))
+                                .bg(Palette::canvas())
+                                .border_1()
+                                .border_color(Palette::border())
+                                .text_xs()
+                                .text_color(Palette::muted())
+                                .child("Applies to all queued jobs and saves with presets. Filter order: bwdif deinterlace always runs first, before max-resolution scale, HDR→SDR tonemap, pre-encode denoise, and rotate/flip."),
+                        )
+                    })
+            })
             // Saved Presets (+ Save Preset & Delete)
             .child({
                 let qid_pr = tab.id.clone();
-                let matched_preset = named_presets
-                    .iter()
-                    .filter(|pr| recipe.matches_settings(&pr.recipe))
-                    .find(|pr| recipe.preset_name.as_deref() == Some(pr.name.as_str()))
-                    .or_else(|| {
-                        named_presets
-                            .iter()
-                            .find(|pr| recipe.matches_settings(&pr.recipe))
-                    });
+                let matched_preset = find_matching_preset(&recipe, &named_presets);
                 let matched_preset_id = matched_preset.map(|pr| pr.id.clone());
                 let matched_preset_name = matched_preset.map(|pr| pr.name.clone());
                 div()

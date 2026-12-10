@@ -1,4 +1,6 @@
 <script lang="ts">
+  import type { CompatOverrides, EncodeRecipe } from '../app-domain';
+  import { mergeCompatOverrides, normalizeCompatOverrides } from './recipe';
   import { chromeState, showToast } from '../chrome/chrome.svelte';
   import { emitAppEvent } from '../chrome/events';
   import { settingsView } from '../settings-view.svelte';
@@ -7,6 +9,7 @@
   import type { FrameComparison, JobComparisonAvailability, LiveComparison } from '../preview/preview-types';
   import PreviewLoopToggle from '../components/PreviewLoopToggle.svelte';
   import { previewLoopState } from '../components/previewLoop.svelte';
+  import RecipeControls from './RecipeControls.svelte';
 
   const detail = $derived(chromeState.jobDetails);
   const job = $derived(detail?.job);
@@ -15,7 +18,7 @@
   const liveModalOpen = $derived(
     Boolean(chromeState.modal && !(chromeState.modal.body instanceof HTMLElement) && chromeState.modal.body.kind === 'live')
   );
-  const editable = ['queued', 'ready', 'needs_attention', 'interrupted', 'failed', 'canceled'];
+  const editable = ['listed', 'queued', 'ready', 'needs_attention', 'interrupted', 'failed', 'canceled'];
 
   let videoEl = $state<HTMLVideoElement | null>(null);
   let mediaError = $state(false);
@@ -26,25 +29,17 @@
   let lastPreviewKey = $state<string | null>(null);
   let editJobOpen = $state(false);
   let editJobId = $state<string | null>(null);
-  let editCodec = $state('hevc');
-  let editContainer = $state('mkv');
-  let editFamily = $state('archive');
-  let editCrf = $state(20);
+  let editRecipe = $state<EncodeRecipe | null>(null);
+  let editOverrides = $state<CompatOverrides | null>(null);
   let editDestPath = $state('');
-  let editTonemapHdrToSdr = $state(false);
-  let editAllowHdrEncode = $state(false);
-  let editInitial = $state<{ codec: string; container: string; family: string; crf: number; destPath: string; tonemapHdrToSdr: boolean; allowHdrEncode: boolean } | null>(null);
+  let editInitialSnapshot = $state<string | null>(null);
   let editSaving = $state(false);
   let quickFixBusy = $state(false);
+
+  const setupPresets = $derived(chromeState.queueSetup?.presets ?? []);
   const editDirty = $derived(Boolean(
-    editJobOpen && editInitial && (
-      editCodec !== editInitial.codec
-      || editContainer !== editInitial.container
-      || editFamily !== editInitial.family
-      || Number(editCrf) !== editInitial.crf
-      || editDestPath.trim() !== editInitial.destPath
-      || editTonemapHdrToSdr !== editInitial.tonemapHdrToSdr
-      || editAllowHdrEncode !== editInitial.allowHdrEncode
+    editJobOpen && editInitialSnapshot && (
+      JSON.stringify({ r: editRecipe, ov: editOverrides, dest: editDestPath.trim() }) !== editInitialSnapshot
     )
   ));
 
@@ -101,7 +96,9 @@
     }
     editJobOpen = false;
     editJobId = null;
-    editInitial = null;
+    editRecipe = null;
+    editOverrides = null;
+    editInitialSnapshot = null;
   }
 
   function openJobEditor(targetJob: Record<string, any>) {
@@ -109,26 +106,45 @@
       closeJobEditor();
       return;
     }
-    const r = targetJob.recipe || {};
-    const ov = targetJob.compat_overrides || {};
+    const baseRecipe = (targetJob.status === 'listed' && chromeState.queueSetup?.queue?.recipe)
+      ? chromeState.queueSetup.queue.recipe
+      : (targetJob.recipe || {});
+    const cloned: EncodeRecipe = JSON.parse(JSON.stringify(baseRecipe));
+    const effOv = mergeCompatOverrides(cloned.compat_overrides, targetJob.compat_overrides);
+    cloned.compat_overrides = { ...effOv };
     editJobId = String(targetJob.id || '');
-    editCodec = String(r.codec || 'hevc');
-    editContainer = String(r.container || 'mkv');
-    editFamily = String(r.family || 'archive');
-    editCrf = Number(r.crf ?? 20);
+    editRecipe = cloned;
+    editOverrides = { ...effOv };
     editDestPath = String(targetJob.destination_path || '');
-    editTonemapHdrToSdr = Boolean(ov.tonemap_hdr_to_sdr);
-    editAllowHdrEncode = Boolean(ov.allow_hdr_encode);
-    editInitial = {
-      codec: editCodec,
-      container: editContainer,
-      family: editFamily,
-      crf: editCrf,
-      destPath: editDestPath.trim(),
-      tonemapHdrToSdr: editTonemapHdrToSdr,
-      allowHdrEncode: editAllowHdrEncode,
-    };
+    editInitialSnapshot = JSON.stringify({ r: cloned, ov: effOv, dest: editDestPath.trim() });
     editJobOpen = true;
+  }
+
+  function updateEditRecipe(mutate: (r: EncodeRecipe) => void) {
+    if (!editRecipe) return;
+    const next: EncodeRecipe = JSON.parse(JSON.stringify(editRecipe));
+    mutate(next);
+    editRecipe = next;
+  }
+
+  function updateEditOverrides(mutate: (ov: CompatOverrides) => void) {
+    const next = normalizeCompatOverrides(editOverrides ?? editRecipe?.compat_overrides);
+    mutate(next);
+    editOverrides = next;
+    if (editRecipe) {
+      editRecipe = { ...editRecipe, compat_overrides: { ...next } };
+    }
+  }
+
+  function applyEditPreset(presetId: string) {
+    const preset = setupPresets.find((p) => p.id === presetId);
+    if (!preset) return;
+    const cloned: EncodeRecipe = JSON.parse(JSON.stringify(preset.recipe));
+    const ov = normalizeCompatOverrides(cloned.compat_overrides);
+    cloned.compat_overrides = { ...ov };
+    cloned.preset_name = preset.name;
+    editRecipe = cloned;
+    editOverrides = { ...ov };
   }
 
   $effect(() => {
@@ -137,26 +153,23 @@
       const hadUnsaved = editDirty;
       editJobOpen = false;
       editJobId = null;
-      editInitial = null;
+      editRecipe = null;
+      editOverrides = null;
+      editInitialSnapshot = null;
       if (hadUnsaved) showToast('Switched jobs — unsaved job edits were discarded.', 'info');
     }
   });
 
   async function saveJobEditor(targetJob: Record<string, any>) {
-    if (!detail) return;
+    if (!detail || !editRecipe) return;
     editSaving = true;
     try {
-      const nextRecipe = {
-        ...(targetJob.recipe || {}),
-        codec: editCodec,
-        container: editContainer,
-        family: editFamily,
-        crf: Number(editCrf),
-      };
-      const nextOverrides = {
-        ...(targetJob.compat_overrides || {}),
-        tonemap_hdr_to_sdr: editTonemapHdrToSdr,
-        allow_hdr_encode: editAllowHdrEncode,
+      const nextOverrides = normalizeCompatOverrides(editOverrides ?? editRecipe.compat_overrides);
+      const crfMax = editRecipe.codec === 'av1' ? 63 : 51;
+      const nextRecipe: EncodeRecipe = {
+        ...JSON.parse(JSON.stringify(editRecipe)),
+        crf: Math.min(crfMax, Math.max(0, Number(editRecipe.crf) || 0)),
+        compat_overrides: { ...nextOverrides },
       };
       const trimmedDest = editDestPath.trim();
       const patch: { recipe: Record<string, any>; compat_overrides?: Record<string, any>; destination_path?: string } = {
@@ -169,7 +182,9 @@
       await detail.updatePendingJob(patch);
       editJobOpen = false;
       editJobId = null;
-      editInitial = null;
+      editRecipe = null;
+      editOverrides = null;
+      editInitialSnapshot = null;
       showToast('Updated pending job settings.', 'ok');
     } catch (error) {
       showToast(String(error), 'warn');
@@ -195,9 +210,13 @@
   }
 
   const approvedOverrideLabels = $derived.by(() => {
-    const ov = job?.compat_overrides;
-    if (!ov) return [] as string[];
+    if (!job) return [] as string[];
+    const recipeCompat = job.status === 'listed'
+      ? (chromeState.queueSetup?.queue?.recipe?.compat_overrides ?? job.recipe?.compat_overrides)
+      : job.recipe?.compat_overrides;
+    const ov = mergeCompatOverrides(recipeCompat, job.compat_overrides);
     const labels: string[] = [];
+    if (ov.force_override_gates) labels.push('Force Override All Gates');
     if (ov.tonemap_hdr_to_sdr) labels.push('HDR → SDR');
     if (ov.allow_hdr_encode) labels.push('Allow HDR');
     if (ov.allow_pix_fmt_convert) labels.push('4:2:0 Convert');
@@ -793,63 +812,18 @@
         {/if}
       </div>
       <div class="mono muted" style="font-size:11px;word-break:break-all;">{job.destination_path}</div>
-      {#if editJobOpen && editable.includes(job.status)}
-        <div class="sidebar-panel-stack" style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border);gap:6px;">
-          <div class="inline-row" style="gap:6px;">
-            <label style="flex:1;font-size:11px;">
-              <span class="muted">Codec</span>
-              <select class="input" bind:value={editCodec}>
-                <option value="hevc">HEVC (H.265)</option>
-                <option value="av1">AV1</option>
-              </select>
-            </label>
-            <label style="flex:1;font-size:11px;">
-              <span class="muted">Container</span>
-              <select class="input" bind:value={editContainer}>
-                <option value="mkv">MKV</option>
-                <option value="mp4">MP4</option>
-              </select>
-            </label>
-          </div>
-          <div class="inline-row" style="gap:6px;">
-            <label style="flex:1;font-size:11px;">
-              <span class="muted">Mode</span>
-              <select class="input" bind:value={editFamily}>
-                <option value="archive">Archive (Re-encode)</option>
-                <option value="remux">Remux (Copy video)</option>
-              </select>
-            </label>
-            <label style="width:84px;font-size:11px;">
-              <span class="muted">CRF</span>
-              <input class="input" type="number" min="0" max="63" bind:value={editCrf} />
-            </label>
-          </div>
-          {#if editFamily !== 'remux'}
-            <div class="inline-row" style="gap:10px;flex-wrap:wrap;">
-              <label class="inline-row" style="gap:5px;font-size:11px;cursor:pointer;">
-                <input
-                  type="checkbox"
-                  checked={editTonemapHdrToSdr}
-                  onchange={(e) => {
-                    editTonemapHdrToSdr = e.currentTarget.checked;
-                    if (editTonemapHdrToSdr) editAllowHdrEncode = false;
-                  }}
-                />
-                <span>Convert HDR → SDR</span>
-              </label>
-              <label class="inline-row" style="gap:5px;font-size:11px;cursor:pointer;">
-                <input
-                  type="checkbox"
-                  checked={editAllowHdrEncode}
-                  onchange={(e) => {
-                    editAllowHdrEncode = e.currentTarget.checked;
-                    if (editAllowHdrEncode) editTonemapHdrToSdr = false;
-                  }}
-                />
-                <span>Allow HDR Output</span>
-              </label>
-            </div>
-          {/if}
+      {#if editJobOpen && editRecipe && editOverrides && editable.includes(job.status)}
+        <div class="sidebar-panel-stack" style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border);gap:8px;">
+          <RecipeControls
+            recipe={editRecipe}
+            compatOverrides={editOverrides}
+            presets={setupPresets}
+            idPrefix="jd-edit-"
+            onUpdateRecipe={(fn) => updateEditRecipe(fn)}
+            onUpdateCompat={(fn) => updateEditOverrides(fn)}
+            onChoosePreset={(id) => applyEditPreset(id)}
+          />
+
           <label style="font-size:11px;">
             <span class="muted">Destination Path</span>
             <input class="input mono" type="text" bind:value={editDestPath} />
@@ -869,7 +843,7 @@
         <span class="setup-kicker">Compatibility Issues ({job.plan.issues.length})</span>
         <div class="sidebar-panel-stack" style:gap="8px">
           {#each job.plan.issues as iss, i (i)}
-            {@const ov = (job.compat_overrides || {}) as Record<string, any>}
+            {@const ov = mergeCompatOverrides(job.recipe?.compat_overrides, job.compat_overrides)}
             <div style="font-size:11.5px;line-height:1.4;display:flex;flex-direction:column;gap:6px;">
               <div><strong>{iss.summary}</strong> — {iss.details}</div>
               {#if editable.includes(job.status)}
@@ -970,6 +944,17 @@
                         'Enabled omitting incompatible MP4 tracks.'
                       )}
                     >Omit Incompatible</button>
+                  {/if}
+                  {#if !ov.force_override_gates}
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-primary"
+                      disabled={quickFixBusy}
+                      onclick={() => applyCompatQuickFix(
+                        { compat_overrides: { ...ov, force_override_gates: true } },
+                        'Force-overrode all gates — job is ready to queue.'
+                      )}
+                    >Force Override &amp; Queue</button>
                   {/if}
                 </div>
               {/if}

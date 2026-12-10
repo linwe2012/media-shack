@@ -755,6 +755,9 @@ pub fn update_pending_job_in_scheduler(
             let (min_crf, max_crf) = r.codec.crf_range();
             r.crf = r.crf.clamp(min_crf, max_crf);
         }
+        if let Some(ref ov) = patch.compat_overrides {
+            r.compat_overrides = ov.clone();
+        }
         if patch.destination_path.is_none() && r != job.recipe {
             let mut reserved: HashSet<String> = sched
                 .db
