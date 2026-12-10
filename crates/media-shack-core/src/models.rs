@@ -1595,8 +1595,6 @@ pub struct AppSnapshot {
     pub auto_resume_queue_on_launch: bool,
     #[serde(default)]
     pub ui_filters: serde_json::Value,
-    #[serde(default)]
-    pub jobs_revision: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
