@@ -15,7 +15,8 @@
   const output = $derived(queue?.output_config);
   const replacing = $derived(output?.mode === 'replace_original');
   const space = $derived(setup?.volume);
-  const preflight = $derived(chromeState.preflight?.queueId === queue?.id ? chromeState.preflight : null);
+  const rawPreflight = $derived((chromeState as { preflight?: { queueId?: string; tone?: string; badgeText?: string; sampleTitle?: string; sampleText?: string } | null }).preflight ?? null);
+  const preflight = $derived(rawPreflight?.queueId === queue?.id ? rawPreflight : null);
   const diskPercent = $derived(space?.total_bytes ? Math.min(100, Math.max(4, Math.round(100 * (space.total_bytes - space.free_bytes) / space.total_bytes))) : 0);
   let applying = $state(false);
   const debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
