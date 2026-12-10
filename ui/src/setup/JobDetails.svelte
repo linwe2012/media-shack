@@ -226,8 +226,38 @@
     }
   }
 
+  let liveCommand = $state<string | null>(null);
+  let liveCmdReqVersion = 0;
+
+  $effect(() => {
+    const jid = job?.id;
+    const qid = job?.queue_id;
+    const status = job?.status;
+    const recipeKey = detail?.queueRecipeKey ?? '';
+    if (!jid || !qid || status !== 'listed') {
+      liveCommand = null;
+      return;
+    }
+    void recipeKey;
+    const reqVer = ++liveCmdReqVersion;
+    window.__TAURI__.core
+      .invoke<string>('preview_ffmpeg_command', { queueId: qid, jobId: jid })
+      .then((cmd) => {
+        if (reqVer === liveCmdReqVersion) liveCommand = cmd;
+      })
+      .catch(() => {
+        if (reqVer === liveCmdReqVersion) liveCommand = null;
+      });
+  });
+
+  const effectiveCommand = $derived(
+    job?.status === 'listed'
+      ? (liveCommand ?? job.plan?.printable_command ?? '')
+      : (job?.plan?.printable_command ?? '')
+  );
+
   async function copyCommand() {
-    const cmd = job?.plan?.printable_command?.trim();
+    const cmd = effectiveCommand.trim();
     if (!cmd) return;
     try {
       await navigator.clipboard.writeText(cmd);
@@ -967,8 +997,13 @@
 
     <div class="setup-card">
       <div class="setup-card-head">
-        <span class="setup-kicker">FFmpeg Command</span>
-        {#if job.plan?.printable_command}
+        <span class="inline-row" style="gap:6px;">
+          <span class="setup-kicker">FFmpeg Command</span>
+          {#if job.status === 'listed'}
+            <span class="badge" style="font-size:9.5px;padding:1px 6px;">Live from Queue Setup</span>
+          {/if}
+        </span>
+        {#if effectiveCommand}
           <button
             type="button"
             id="jd-copy-command"
@@ -978,7 +1013,7 @@
           >Copy Command</button>
         {/if}
       </div>
-      <pre class="mono muted" style="font-size:10px;white-space:pre-wrap;word-break:break-all;margin:0;">{job.plan?.printable_command || 'Will be planned before encode'}</pre>
+      <pre class="mono muted" style="font-size:10px;white-space:pre-wrap;word-break:break-all;margin:0;">{effectiveCommand || 'Will be planned before encode'}</pre>
     </div>
 
     {#if job.error_message || job.status_reason || job.diagnostics}
@@ -990,7 +1025,7 @@
               type="button"
               class="btn-link"
               onclick={() => {
-                const text = [job.error_message || job.status_reason, job.plan?.printable_command ? `Command:\n${job.plan.printable_command}` : '', job.diagnostics ? `FFmpeg Log:\n${job.diagnostics}` : ''].filter(Boolean).join('\n\n');
+                const text = [job.error_message || job.status_reason, effectiveCommand ? `Command:\n${effectiveCommand}` : '', job.diagnostics ? `FFmpeg Log:\n${job.diagnostics}` : ''].filter(Boolean).join('\n\n');
                 navigator.clipboard?.writeText(text).then(
                   () => showToast('Copied FFmpeg log to clipboard', 'ok'),
                   () => showToast('Failed to copy log', 'warn'),

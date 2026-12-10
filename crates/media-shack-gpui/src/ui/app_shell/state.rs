@@ -262,6 +262,7 @@ pub(in crate::ui) struct TranscodeState {
     pub(in crate::ui) aq_menu_open: bool,
     pub(in crate::ui) custom_flags_menu_open: bool,
     pub(in crate::ui) setup_advanced_open: bool,
+    pub(in crate::ui) setup_command_open: bool,
     pub(in crate::ui) setup_help_open: HashSet<&'static str>,
     pub(in crate::ui) enc_actions_menu_open: bool,
     pub(in crate::ui) confirm_delete_preset_id: Option<String>,

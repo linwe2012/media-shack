@@ -317,6 +317,7 @@ pub fn run() {
             commands::start_video_repair,
             commands::export_repair_report,
             commands::update_queue_settings,
+            commands::preview_ffmpeg_command,
             commands::apply_queue_settings_to_waiting,
             commands::save_named_preset,
             commands::delete_named_preset,

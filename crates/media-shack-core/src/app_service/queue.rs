@@ -3,8 +3,8 @@ use crate::cleanup::{build_cleanup_candidates, build_cleanup_candidates_for_jobs
 use crate::db::JobRowSummary;
 use crate::models::*;
 use crate::planner::{
-    apply_output_regex_to_stem, build_track_plan, derive_destination_root_from_job, probe_file,
-    resolve_destination_path_with_config,
+    apply_output_regex_to_stem, build_recipe_preview_command, build_track_plan,
+    derive_destination_root_from_job, probe_file, resolve_destination_path_with_config,
 };
 use crate::platform::{disk_space_for_path, TabDriveStatus};
 use crate::queue_ops::{
@@ -539,6 +539,33 @@ impl AppService {
         self.scheduler.apply_priority_for_queue(&q.id, q.priority);
         self.scheduler.emit_snapshot_changed();
         Ok(q)
+    }
+
+    /// Returns the live FFmpeg CLI preview command for the queue's active recipe,
+    /// optionally anchored to a specific job's path, probe, and compatibility overrides.
+    pub fn preview_ffmpeg_command(
+        &self,
+        queue_id: &str,
+        job_id: Option<&str>,
+    ) -> Result<String, String> {
+        let q = self
+            .scheduler
+            .db
+            .get_queue(queue_id)?
+            .ok_or_else(|| "Queue not found".to_string())?;
+        let job = match job_id {
+            Some(jid) if !jid.trim().is_empty() => self.scheduler.db.get_job(jid)?,
+            _ => None,
+        };
+        let input_path = job.as_ref().map(|j| Path::new(j.source_path.as_str()));
+        let probe = job.as_ref().and_then(|j| j.probe.as_ref());
+        let overrides = job.as_ref().map(|j| &j.compat_overrides);
+        Ok(build_recipe_preview_command(
+            &q.recipe,
+            input_path,
+            probe,
+            overrides,
+        ))
     }
 
     pub fn apply_profile_to_queue(

@@ -1014,6 +1014,106 @@ pub fn build_track_plan(
     }
 }
 
+/// Builds the live printable FFmpeg command for an `EncodeRecipe`, using a real job's
+/// path, probe, and overrides when provided, or a representative 1080p SDR H.264 + AAC
+/// sample input otherwise. Reuses `build_track_plan` directly so preview output never
+/// drifts from actual execution.
+pub fn build_recipe_preview_command(
+    recipe: &EncodeRecipe,
+    input_path: Option<&Path>,
+    probe: Option<&ProbeResult>,
+    overrides: Option<&CompatOverrides>,
+) -> String {
+    let path = input_path.unwrap_or_else(|| Path::new("<input.mp4>"));
+    let default_overrides = CompatOverrides::default();
+    let eff_overrides = overrides.unwrap_or(&default_overrides);
+    if let Some(p) = probe {
+        return build_track_plan(path, p, recipe, eff_overrides).printable_command;
+    }
+    let sample = ProbeResult {
+        format: FormatInfo {
+            format_name: "mov,mp4".to_string(),
+            format_long_name: Some("QuickTime / MOV".to_string()),
+            duration_secs: Some(60.0),
+            size_bytes: Some(10_000_000),
+            bit_rate: Some(1_400_000),
+            tags: HashMap::new(),
+        },
+        streams: vec![
+            StreamInfo {
+                index: 0,
+                codec_type: "video".to_string(),
+                codec_name: "h264".to_string(),
+                codec_long_name: None,
+                profile: Some("High".to_string()),
+                width: Some(1920),
+                height: Some(1080),
+                sample_aspect_ratio: None,
+                display_aspect_ratio: None,
+                pix_fmt: Some("yuv420p".to_string()),
+                bit_depth: Some(8),
+                color_range: Some("tv".to_string()),
+                color_space: Some("bt709".to_string()),
+                color_transfer: Some("bt709".to_string()),
+                color_primaries: Some("bt709".to_string()),
+                field_order: Some("progressive".to_string()),
+                r_frame_rate: Some("24/1".to_string()),
+                avg_frame_rate: Some("24/1".to_string()),
+                is_vfr: false,
+                time_base: None,
+                duration_secs: Some(60.0),
+                bit_rate: Some(1_200_000),
+                channels: None,
+                channel_layout: None,
+                sample_rate: None,
+                nb_frames: None,
+                language: None,
+                title: None,
+                rotation: None,
+                side_data_types: Vec::new(),
+                disposition: DispositionInfo::default(),
+                tags: HashMap::new(),
+            },
+            StreamInfo {
+                index: 1,
+                codec_type: "audio".to_string(),
+                codec_name: "aac".to_string(),
+                codec_long_name: None,
+                profile: Some("LC".to_string()),
+                width: None,
+                height: None,
+                sample_aspect_ratio: None,
+                display_aspect_ratio: None,
+                pix_fmt: None,
+                bit_depth: None,
+                color_range: None,
+                color_space: None,
+                color_transfer: None,
+                color_primaries: None,
+                field_order: None,
+                r_frame_rate: None,
+                avg_frame_rate: None,
+                is_vfr: false,
+                time_base: None,
+                duration_secs: Some(60.0),
+                bit_rate: Some(192_000),
+                channels: Some(2),
+                channel_layout: Some("stereo".to_string()),
+                sample_rate: Some(48000),
+                nb_frames: None,
+                language: None,
+                title: None,
+                rotation: None,
+                side_data_types: Vec::new(),
+                disposition: DispositionInfo::default(),
+                tags: HashMap::new(),
+            },
+        ],
+        chapters: Vec::new(),
+    };
+    build_track_plan(path, &sample, recipe, eff_overrides).printable_command
+}
+
 #[allow(clippy::too_many_arguments)]
 fn assemble_ffmpeg_argv(
     input_path: &Path,
@@ -2097,5 +2197,36 @@ mod fgs_denoise_tests {
             .position(|a| a == "-color_trc:v:0")
             .expect("expected -color_trc:v:0");
         assert_eq!(hdr_plan.argv[hdr_trc_idx + 1], "smpte2084");
+    }
+
+    #[test]
+    fn recipe_preview_command_reflects_recipe_without_probe_and_with_probe() {
+        let mut recipe = EncodeRecipe::default_for(
+            PresetFamily::Archive,
+            PresetVariant::Balanced,
+            VideoCodec::Av1,
+            ContainerFormat::Mkv,
+        );
+        recipe.crf = 30;
+        recipe.film_grain = Some(12);
+        recipe.denoise_filter = DenoiseFilter::Temporal;
+
+        let sample_cmd = build_recipe_preview_command(&recipe, None, None, None);
+        assert!(sample_cmd.starts_with("ffmpeg "));
+        assert!(sample_cmd.contains("<input.mp4>"));
+        assert!(sample_cmd.contains("-c:v:0 libsvtav1"));
+        assert!(sample_cmd.contains("-crf:v:0 30"));
+        assert!(sample_cmd.contains("film-grain=12:film-grain-denoise=0"));
+        assert!(sample_cmd.contains("-filter:v:0 atadenoise"));
+
+        let probe = sample_probe();
+        let real_cmd = build_recipe_preview_command(
+            &recipe,
+            Some(Path::new("/videos/holiday clip.mp4")),
+            Some(&probe),
+            None,
+        );
+        assert!(real_cmd.contains("\"/videos/holiday clip.mp4\""));
+        assert!(real_cmd.contains("-crf:v:0 30"));
     }
 }

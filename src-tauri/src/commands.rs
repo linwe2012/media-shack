@@ -409,6 +409,17 @@ pub fn update_queue_settings(
 }
 
 #[tauri::command]
+pub fn preview_ffmpeg_command(
+    state: State<'_, AppState>,
+    queue_id: String,
+    job_id: Option<String>,
+) -> Result<String, String> {
+    state
+        .service
+        .preview_ffmpeg_command(&queue_id, job_id.as_deref())
+}
+
+#[tauri::command]
 pub async fn apply_queue_settings_to_waiting(
     state: State<'_, AppState>,
     queue_id: String,

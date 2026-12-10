@@ -76,6 +76,7 @@ impl MediaShackApp {
         el
             .child(self.render_encode_setup_profile_card(&tab, cx))
             .child(self.render_encode_setup_recipe_card(&tab, cx))
+            .child(self.render_encode_setup_command_card(&tab, cx))
             .child(self.render_encode_setup_storage_card(&tab, replacing, cx))
             .child(self.render_encode_setup_originals_card(&tab, replacing, cx))
             .child(self.render_encode_setup_system_rules_card(&tab, cx))

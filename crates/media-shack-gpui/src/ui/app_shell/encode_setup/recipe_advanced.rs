@@ -284,17 +284,41 @@ impl MediaShackApp {
                             )
                         })
                         .when(help_fgs, |d| {
-                            d.child(
-                                div()
-                                    .p(px(8.0))
-                                    .rounded(px(7.0))
-                                    .bg(Palette::canvas())
-                                    .border_1()
-                                    .border_color(Palette::border())
-                                    .text_xs()
-                                    .text_color(Palette::muted())
-                                    .child("AV1 Film Grain Synthesis (-svtav1-params film-grain=N:film-grain-denoise=1): denoises older/noisy video before encoding and re-synthesizes natural grain on playback. Automatically forces film-grain-denoise=0 when Pre-Encode Video Denoise is enabled."),
-                            )
+                            let rows: [(&str, &str, &str, &str, &str); 4] = [
+                                (
+                                    "Off (0)",
+                                    "Clean digital image, flat anime cel colors, or crisp text",
+                                    "Smooth, stable surfaces with no film texture",
+                                    "Modern digital shoots, anime/animation, screen recordings, CGI",
+                                    "None (keeps original image as-is)",
+                                ),
+                                (
+                                    "4 – 8",
+                                    "Very fine, subtle texture in shadows and skies",
+                                    "Light, organic shimmer without looking noisy",
+                                    "Modern cinema, DSLR/mirrorless clips, light digital ISO grain",
+                                    "Slight smoothing of ultra-fine micro-texture if Denoise is ON",
+                                ),
+                                (
+                                    "12 – 18",
+                                    "Noticeable fine film grain across faces, walls, and shadows",
+                                    "Classic movie/TV grain that eats bitrate if encoded raw",
+                                    "35mm film, Blu-ray movies, older DVD/TV captures",
+                                    "Higher CPU time; can look slightly synthetic on very clean scenes",
+                                ),
+                                (
+                                    "25 – 40",
+                                    "Coarse, prominent vintage grain or heavy analog speckle",
+                                    "Thick, constantly dancing grain across the whole frame",
+                                    "16mm/vintage film, gritty 80s–90s movies, very grainy archives",
+                                    "Looks overly gritty or washes out detail if set higher than source",
+                                ),
+                            ];
+                            d.child(render_visual_choice_guide(
+                                "AV1 Film Grain Synthesis (-svtav1-params): Removes random grain before encoding for smaller files, then re-applies matching synthetic grain on playback.",
+                                &rows,
+                                Some("Denoise before encoding: Leave ON (film-grain-denoise=1) for max bitrate savings when Pre-Encode Video Denoise is Off. Auto-forces film-grain-denoise=0 when Pre-Encode Video Denoise is active."),
+                            ))
                         }),
                 )
             })
@@ -498,17 +522,41 @@ impl MediaShackApp {
                     .child(render_row(row1, cx))
                     .child(render_row(row2, cx))
                     .when(help_vf_denoise, |d| {
-                        d.child(
-                            div()
-                                .p(px(8.0))
-                                .rounded(px(7.0))
-                                .bg(Palette::canvas())
-                                .border_1()
-                                .border_color(Palette::border())
-                                .text_xs()
-                                .text_color(Palette::muted())
-                                .child("Pre-Encode Video Denoise (-vf): Temporal (atadenoise) stops frame-to-frame crawling without softening edges; Chroma Speckles (hqdn3d=1.5:6:3:8) targets random moving RGB speckles; General (hqdn3d=1.5:2:4:5) gently cleans noisy footage while preserving skin/fabric detail. Automatically forces AV1 film-grain-denoise=0."),
-                        )
+                        let rows: [(&str, &str, &str, &str, &str); 4] = [
+                            (
+                                "Off",
+                                "Clean, sharp",
+                                "Stable textures",
+                                "Modern crisp footage, VR videos, or movies whose film grain you want to keep",
+                                "None",
+                            ),
+                            (
+                                "Temporal",
+                                "Clean and sharp (no obvious snow or color dots)",
+                                "Surfaces crawl, shimmer, boil, or pulse frame-to-frame",
+                                "Older digital videos, early H.264/WMV/DivX rips, and \"jumping\" textures",
+                                "Slight ghosting or trailing on very fast motion if pushed too hard",
+                            ),
+                            (
+                                "Chroma Speckles",
+                                "Red, green, or blue color blotches in shadows and flat walls",
+                                "Moving colored confetti/static in dark scenes",
+                                "High-ISO night/indoor clips, older phone or camera sensors",
+                                "Very slight color softening across small colored details",
+                            ),
+                            (
+                                "General",
+                                "Visibly snowy, fuzzy, or messy across both brightness and color",
+                                "Heavy all-over static and flicker",
+                                "Old camcorders, VHS transfers, very rough low-light archives",
+                                "Softens fine skin, hair, and fabric detail the most",
+                            ),
+                        ];
+                        d.child(render_visual_choice_guide(
+                            "Pre-Encode Video Denoise (-vf): Runs before encoding (works with HEVC & AV1, and automatically forces AV1 film-grain-denoise=0 to prevent double denoising).",
+                            &rows,
+                            None,
+                        ))
                     })
             })
             // Rotate / Flip (-vf transpose / hflip / vflip)
@@ -1195,4 +1243,79 @@ impl MediaShackApp {
                     })
             })
     }
+}
+
+fn render_visual_choice_guide(
+    intro: &str,
+    rows: &[(&str, &str, &str, &str, &str)],
+    footer_note: Option<&str>,
+) -> Div {
+    let field_row = |label: &'static str, value: &str| {
+        div()
+            .flex()
+            .gap(px(4.0))
+            .text_size(px(10.5))
+            .child(
+                div()
+                    .w(px(58.0))
+                    .flex_shrink_0()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(Palette::text())
+                    .child(label),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(Palette::muted())
+                    .child(value.to_string()),
+            )
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .p(px(8.0))
+        .rounded(px(7.0))
+        .bg(Palette::canvas())
+        .border_1()
+        .border_color(Palette::border())
+        .child(
+            div()
+                .text_xs()
+                .text_color(Palette::muted())
+                .child(intro.to_string()),
+        )
+        .children(rows.iter().map(|(mode, paused, playing, best_for, tradeoff)| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.5))
+                .p(px(6.0))
+                .rounded(px(6.0))
+                .bg(Palette::surface())
+                .border_1()
+                .border_color(Palette::border())
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(Palette::accent_text())
+                        .child((*mode).to_string()),
+                )
+                .child(field_row("Paused:", paused))
+                .child(field_row("Playing:", playing))
+                .child(field_row("Best for:", best_for))
+                .child(field_row("Watch for:", tradeoff))
+        }))
+        .when_some(footer_note, |d, note| {
+            d.child(
+                div()
+                    .pt(px(2.0))
+                    .text_size(px(10.5))
+                    .text_color(Palette::muted())
+                    .child(note.to_string()),
+            )
+        })
 }

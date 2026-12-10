@@ -1660,6 +1660,66 @@
   color: var(--text);
 }
 
+.help-guide-table-wrap {
+  margin-top: 6px;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+}
+
+.help-guide-table {
+  width: 100%;
+  min-width: 460px;
+  border-collapse: collapse;
+  font-size: 10.5px;
+  line-height: 1.38;
+  text-align: left;
+}
+
+.help-guide-table th,
+.help-guide-table td {
+  padding: 5px 7px;
+  vertical-align: top;
+  border-bottom: 1px solid var(--border);
+}
+
+.help-guide-table tr:last-child td {
+  border-bottom: none;
+}
+
+.help-guide-table thead th {
+  font-size: 9.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--muted);
+  background: var(--surface-2);
+  white-space: nowrap;
+}
+
+.help-guide-table th:first-child,
+.help-guide-table td:first-child {
+  position: sticky;
+  left: 0;
+  background: var(--surface-2);
+  border-right: 1px solid var(--border);
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.help-guide-table td {
+  color: var(--muted);
+}
+
+.help-guide-note {
+  margin-top: 6px;
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
 /* Custom In-App Dropdown Menus (eliminates macOS WKWebView NSMenu serif font bug) */
 .ms-select-wrap {
   position: relative;

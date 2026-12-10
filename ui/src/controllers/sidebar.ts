@@ -122,6 +122,7 @@ export function createSidebarController(ctx: AppContext): SidebarController {
     const selectedWaiting = waiting.filter((job) => ctx.queueCheckedIds.has(job.id)).length;
     const completed = jobs.filter((job) => job.status === "completed");
     const presets = snapshot.named_presets;
+    const selectedJob = ctx.findJobById(ctx.getSelectedJobId(), q, jobs);
     chromeState.queueSetup = {
       queue: q,
       profiles: snapshot.profiles,
@@ -134,6 +135,8 @@ export function createSidebarController(ctx: AppContext): SidebarController {
       stagedCount: jobs.filter(isPublishRecoverableJob).length,
       parallelEncodeLimit: snapshot.parallel_encode_limit ?? 1,
       volume: ctx.findQueueVolumeInfo(q) || null,
+      selectedJobId: selectedJob?.id ?? null,
+      selectedJobName: selectedJob ? jobFileName(selectedJob) : null,
       update: (mutator) => patchActiveQueueSettings(mutator, q.id),
       setParallelLimit: async (limit) => {
         await ctx.invoke("set_parallel_encode_limit", { limit });
@@ -309,6 +312,7 @@ export function createSidebarController(ctx: AppContext): SidebarController {
       isMock,
       mediaUrl: jobMediaStreamUrl(job.id),
       inQueueView: ctx.activeEncodeSubView(ctx.activeQueue()) === "queue",
+      queueRecipeKey: JSON.stringify(ctx.activeQueue()?.recipe ?? null),
       openLiveDelta: () => ctx.openLivePreviewModal(job.id),
       getPoster: () => ctx.getJobPosterForJob(job.id),
       preparePreview: () => ctx.prepareInlinePreviewForJob(job.id),

@@ -745,6 +745,7 @@ impl MediaShackApp {
                 aq_menu_open: false,
                 custom_flags_menu_open: false,
                 setup_advanced_open: false,
+                setup_command_open: false,
                 setup_help_open: HashSet::new(),
                 enc_actions_menu_open: false,
                 confirm_delete_preset_id: None,

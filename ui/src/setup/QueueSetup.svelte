@@ -4,6 +4,9 @@
   import { applyCodecDefaults, recipesMatchExactly } from './recipe';
   import { chromeState, showToast } from '../chrome/chrome.svelte';
   import { formatBytes } from '../format-media';
+  import SwitchRow from '../components/SwitchRow.svelte';
+  import SegmentedControl from '../components/SegmentedControl.svelte';
+  import ProgressBar from '../components/ProgressBar.svelte';
 
   const setup = $derived(chromeState.queueSetup);
   const queue = $derived(setup?.queue);
@@ -29,6 +32,10 @@
       ]);
   let applying = $state(false);
   let advanced = $state(false);
+  let commandOpen = $state(false);
+  let previewCommand = $state('');
+  let previewCommandLoading = $state(false);
+  let previewCmdReqVersion = 0;
   let help = $state<Record<string, boolean>>({});
   let crfDraft = $state<number>();
   const matchedPreset = $derived.by(() => {
@@ -50,6 +57,44 @@
   );
 
   $effect(() => { crfDraft = recipe?.crf ?? 20; });
+
+  const recipeKey = $derived(JSON.stringify(recipe ?? null));
+
+  $effect(() => {
+    const open = commandOpen;
+    const qid = queue?.id;
+    const jid = setup?.selectedJobId ?? null;
+    const rKey = recipeKey;
+    if (!open || !qid) return;
+    void rKey;
+    const reqVer = ++previewCmdReqVersion;
+    previewCommandLoading = true;
+    window.__TAURI__.core
+      .invoke<string>('preview_ffmpeg_command', { queueId: qid, jobId: jid })
+      .then((cmd) => {
+        if (reqVer === previewCmdReqVersion) {
+          previewCommand = cmd;
+          previewCommandLoading = false;
+        }
+      })
+      .catch((err) => {
+        if (reqVer === previewCmdReqVersion) {
+          previewCommand = `Could not build command: ${String(err)}`;
+          previewCommandLoading = false;
+        }
+      });
+  });
+
+  async function copyPreviewCommand() {
+    const cmd = previewCommand.trim();
+    if (!cmd) return;
+    try {
+      await navigator.clipboard.writeText(cmd);
+      showToast('Copied FFmpeg command to clipboard.', 'ok');
+    } catch (error) {
+      showToast(`Could not copy FFmpeg command: ${String(error)}`, 'warn');
+    }
+  }
 
   async function run(action: () => unknown) {
     try {
@@ -215,36 +260,68 @@
 
     <div class="field-block">
       <span class="field-label">Mode</span>
-      <div class="seg-grid-2" data-seg="family" role="group" aria-label="Encoding Mode">
-        <button type="button" data-val="archive" class="seg-btn" class:active={recipe?.family === "archive"} aria-pressed={recipe?.family === "archive"} onclick={() => setRecipe("family", "archive")}>Archive</button>
-        <button type="button" data-val="remux" class="seg-btn" class:active={recipe?.family === "remux"} aria-pressed={recipe?.family === "remux"} onclick={() => setRecipe("family", "remux")}>Remux</button>
-      </div>
+      <SegmentedControl
+        variant="grid"
+        columns={2}
+        dataSeg="family"
+        ariaLabel="Encoding Mode"
+        options={[
+          { value: 'archive', label: 'Archive' },
+          { value: 'remux', label: 'Remux' },
+        ]}
+        value={recipe?.family ?? 'archive'}
+        onchange={(v) => setRecipe('family', v)}
+      />
     </div>
 
     <div id="wrap-encode-controls" class="sidebar-panel-stack" class:hidden={recipe?.family === "remux"}>
       <div class="seg-pair-grid">
         <div class="field-block">
           <span class="field-label">Codec</span>
-          <div class="seg-grid-2" data-seg="codec" role="group" aria-label="Video Codec">
-            <button type="button" data-val="hevc" class="seg-btn" class:active={recipe?.codec === "hevc"} aria-pressed={recipe?.codec === "hevc"} onclick={() => setRecipe("codec", "hevc")}>HEVC</button>
-            <button type="button" data-val="av1" class="seg-btn" class:active={recipe?.codec === "av1"} aria-pressed={recipe?.codec === "av1"} onclick={() => setRecipe("codec", "av1")}>AV1</button>
-          </div>
+          <SegmentedControl
+            variant="grid"
+            columns={2}
+            dataSeg="codec"
+            ariaLabel="Video Codec"
+            options={[
+              { value: 'hevc', label: 'HEVC' },
+              { value: 'av1', label: 'AV1' },
+            ]}
+            value={recipe?.codec ?? 'hevc'}
+            onchange={(v) => setRecipe('codec', v)}
+          />
         </div>
         <div class="field-block">
           <span class="field-label">Container</span>
-          <div class="seg-grid-2" data-seg="container" role="group" aria-label="Container Format">
-            <button type="button" data-val="mkv" class="seg-btn" class:active={recipe?.container === "mkv"} aria-pressed={recipe?.container === "mkv"} onclick={() => setRecipe("container", "mkv")}>MKV</button>
-            <button type="button" data-val="mp4" class="seg-btn" class:active={recipe?.container === "mp4"} aria-pressed={recipe?.container === "mp4"} onclick={() => setRecipe("container", "mp4")}>MP4</button>
-          </div>
+          <SegmentedControl
+            variant="grid"
+            columns={2}
+            dataSeg="container"
+            ariaLabel="Container Format"
+            options={[
+              { value: 'mkv', label: 'MKV' },
+              { value: 'mp4', label: 'MP4' },
+            ]}
+            value={recipe?.container ?? 'mkv'}
+            onchange={(v) => setRecipe('container', v)}
+          />
         </div>
       </div>
 
       <div class="field-block">
         <span class="field-label">Preset Tier</span>
-        <div class="seg-grid-2" data-seg="variant" role="group" aria-label="Preset Tier">
-          <button type="button" data-val="balanced" class="seg-btn" class:active={recipe?.variant === "balanced"} aria-pressed={recipe?.variant === "balanced"} onclick={() => setRecipe("variant", "balanced")}>Balanced</button>
-          <button type="button" data-val="best" class="seg-btn" class:active={recipe?.variant === "best"} aria-pressed={recipe?.variant === "best"} onclick={() => setRecipe("variant", "best")}>Best</button>
-        </div>
+        <SegmentedControl
+          variant="grid"
+          columns={2}
+          dataSeg="variant"
+          ariaLabel="Preset Tier"
+          options={[
+            { value: 'balanced', label: 'Balanced' },
+            { value: 'best', label: 'Best' },
+          ]}
+          value={recipe?.variant ?? 'balanced'}
+          onchange={(v) => setRecipe('variant', v)}
+        />
       </div>
 
       <div class="field-block">
@@ -271,11 +348,15 @@
           <span>Encoding Effort</span>
           <button type="button" class="help-q-btn" data-help-toggle="help-effort-box" aria-expanded={Boolean(help["help-effort-box"])} class:active={help["help-effort-box"]} onclick={() => help["help-effort-box"] = !help["help-effort-box"]} title="What does Encoding Effort change?">?</button>
         </span>
-        <div id="effort-pills" class="seg-grid-4" role="group" aria-label="Encoding Effort">
-          {#each efforts as effort (effort.key)}
-            <button type="button" class="seg-btn" class:active={recipe?.effort === effort.key} aria-pressed={recipe?.effort === effort.key} title={effort.title} onclick={() => setRecipe("effort", effort.key)}>{effort.label}</button>
-          {/each}
-        </div>
+        <SegmentedControl
+          id="effort-pills"
+          variant="grid"
+          columns={4}
+          ariaLabel="Encoding Effort"
+          options={efforts.map((effort) => ({ value: effort.key, label: effort.label, title: effort.title }))}
+          value={recipe?.effort ?? ''}
+          onchange={(v) => setRecipe('effort', v)}
+        />
         <div class="crf-hints"><span>Faster encode</span><span>Smaller file (more CPU time)</span></div>
         <select id="sel-effort" class="hidden" value={recipe?.effort}>
           {#each efforts as effort (effort.key)}<option value={effort.key}>{effort.key}</option>{/each}
@@ -291,12 +372,21 @@
           <span>Max Resolution</span>
           <button type="button" class="help-q-btn" data-help-toggle="help-max-res-box" aria-expanded={Boolean(help["help-max-res-box"])} class:active={help["help-max-res-box"]} onclick={() => help["help-max-res-box"] = !help["help-max-res-box"]} title="How does Max Resolution downsampling work?">?</button>
         </span>
-        <div class="seg-grid-3" role="group" aria-label="Max Resolution">
-          {#each [{ v: null, l: "Original" }, { v: 2160, l: "2160p" }, { v: 1440, l: "1440p" }, { v: 1080, l: "1080p" }, { v: 720, l: "720p" }, { v: 480, l: "480p" }] as opt (opt.l)}
-            {@const curMax = (recipe?.max_height ?? 0) > 0 ? recipe?.max_height : null}
-            <button type="button" class="seg-btn" class:active={curMax === opt.v} aria-pressed={curMax === opt.v} onclick={() => setRecipe("max_height", opt.v)}>{opt.l}</button>
-          {/each}
-        </div>
+        <SegmentedControl
+          variant="grid"
+          columns={3}
+          ariaLabel="Max Resolution"
+          options={[
+            { value: 'original', label: 'Original' },
+            { value: '2160', label: '2160p' },
+            { value: '1440', label: '1440p' },
+            { value: '1080', label: '1080p' },
+            { value: '720', label: '720p' },
+            { value: '480', label: '480p' },
+          ]}
+          value={(recipe?.max_height ?? 0) > 0 ? String(recipe?.max_height) : 'original'}
+          onchange={(v) => setRecipe('max_height', v === 'original' ? null : Number(v))}
+        />
         <div id="help-max-res-box" class="help-tip-box" class:hidden={!help["help-max-res-box"]}>
           <strong>Max Resolution (Downsample only):</strong><br>Caps the video's short edge (e.g. 4K 3840×2160 → 1920×1080, or portrait 2160×3840 → 1080×1920) using high-quality Lanczos scaling. Videos already at or below the cap are never upscaled.
         </div>
@@ -307,18 +397,21 @@
           <span>Rotate / Flip</span>
           <button type="button" class="help-q-btn" data-help-toggle="help-transform-box" aria-expanded={Boolean(help["help-transform-box"])} class:active={help["help-transform-box"]} onclick={() => help["help-transform-box"] = !help["help-transform-box"]} title="How video rotation and flipping work">?</button>
         </span>
-        <div class="seg-grid-3" role="group" aria-label="Rotate or Flip Video">
-          {#each [
-            { v: "none" as const, l: "Off", t: "Keep original orientation" },
-            { v: "rotate_90_cw" as const, l: "90° CW", t: "Rotate 90° clockwise (transpose=1)" },
-            { v: "rotate_180" as const, l: "180°", t: "Rotate 180° upside-down (hflip,vflip)" },
-            { v: "rotate_90_ccw" as const, l: "90° CCW", t: "Rotate 90° counter-clockwise (transpose=2)" },
-            { v: "flip_horizontal" as const, l: "Flip H", t: "Mirror horizontally left-to-right (hflip)" },
-            { v: "flip_vertical" as const, l: "Flip V", t: "Flip vertically top-to-bottom (vflip)" },
-          ] as opt (opt.v)}
-            <button type="button" class="seg-btn" class:active={(recipe?.video_transform ?? "none") === opt.v} aria-pressed={(recipe?.video_transform ?? "none") === opt.v} title={opt.t} onclick={() => setRecipe("video_transform", opt.v)}>{opt.l}</button>
-          {/each}
-        </div>
+        <SegmentedControl
+          variant="grid"
+          columns={3}
+          ariaLabel="Rotate or Flip Video"
+          options={[
+            { value: 'none', label: 'Off', title: 'Keep original orientation' },
+            { value: 'rotate_90_cw', label: '90° CW', title: 'Rotate 90° clockwise (transpose=1)' },
+            { value: 'rotate_180', label: '180°', title: 'Rotate 180° upside-down (hflip,vflip)' },
+            { value: 'rotate_90_ccw', label: '90° CCW', title: 'Rotate 90° counter-clockwise (transpose=2)' },
+            { value: 'flip_horizontal', label: 'Flip H', title: 'Mirror horizontally left-to-right (hflip)' },
+            { value: 'flip_vertical', label: 'Flip V', title: 'Flip vertically top-to-bottom (vflip)' },
+          ]}
+          value={recipe?.video_transform ?? 'none'}
+          onchange={(v) => setRecipe('video_transform', v)}
+        />
         <div id="help-transform-box" class="help-tip-box" class:hidden={!help["help-transform-box"]}>
           <strong>Rotate / Flip (<code>-vf</code>):</strong><br>Bakes orientation changes into the encoded pixels (and clears input rotation tags so players never double-rotate). Works in 15s Sample Preview as well.<br>• <strong>90° CW:</strong> <code>transpose=1</code> · <strong>180°:</strong> <code>hflip,vflip</code> · <strong>90° CCW:</strong> <code>transpose=2</code> · <strong>Flip H/V:</strong> <code>hflip</code> / <code>vflip</code>.
         </div>
@@ -359,23 +452,80 @@
           <input id="inp-film-grain" class="crf-num-pill" type="number" min="0" max="50" step="1" value={recipe?.film_grain ?? 0} onchange={(event) => setFilmGrain(Number(event.currentTarget.value))} aria-label="AV1 Film Grain level (0 to 50)" />
         </div>
         <input id="rng-film-grain" class="full-range" type="range" min="0" max="50" step="1" value={recipe?.film_grain ?? 0} oninput={(event) => setFilmGrain(Number(event.currentTarget.value))} aria-label="AV1 Film Grain level slider (0 to 50)" />
-        <div class="seg-grid-6" style="display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:3px;" role="group" aria-label="AV1 Film Grain Synthesis presets">
-          {#each [{ v: 0, l: "Off" }, { v: 4, l: "4" }, { v: 8, l: "8" }, { v: 15, l: "15" }, { v: 25, l: "25" }, { v: 40, l: "40" }] as opt (opt.v)}
-            <button type="button" class="seg-btn" class:active={(recipe?.film_grain ?? 0) === opt.v} aria-pressed={(recipe?.film_grain ?? 0) === opt.v} title={opt.v === 0 ? "Disable Film Grain Synthesis" : `Set Film Grain Synthesis level to ${opt.v}`} onclick={() => setFilmGrain(opt.v)}>{opt.l}</button>
-          {/each}
-        </div>
+        <SegmentedControl
+          variant="grid"
+          columns={6}
+          ariaLabel="AV1 Film Grain Synthesis presets"
+          options={[
+            { value: '0', label: 'Off', title: 'Disable Film Grain Synthesis' },
+            { value: '4', label: '4', title: 'Set Film Grain Synthesis level to 4' },
+            { value: '8', label: '8', title: 'Set Film Grain Synthesis level to 8' },
+            { value: '15', label: '15', title: 'Set Film Grain Synthesis level to 15' },
+            { value: '25', label: '25', title: 'Set Film Grain Synthesis level to 25' },
+            { value: '40', label: '40', title: 'Set Film Grain Synthesis level to 40' },
+          ]}
+          value={String(recipe?.film_grain ?? 0)}
+          onchange={(v) => setFilmGrain(Number(v))}
+        />
         {#if (recipe?.film_grain ?? 0) > 0}
           {@const preDenoiseActive = (recipe?.denoise_filter ?? "off") !== "off"}
-          <label class="check-row-card" style={preDenoiseActive ? "padding-top:4px;opacity:0.65;cursor:not-allowed;" : "padding-top:4px;cursor:pointer;"}>
-            <div class="min-w-0">
-              <div class="check-title">Denoise before encoding</div>
-              <div class="check-sub">{preDenoiseActive ? "Auto-off (film-grain-denoise=0) while Pre-Encode Denoise is active" : "SVT-AV1 MCTF denoise + re-synthesize grain on decode"}</div>
-            </div>
-            <input id="chk-fgs-denoise" type="checkbox" class="switch-chk" disabled={preDenoiseActive} checked={!preDenoiseActive && (recipe?.film_grain_denoise ?? true)} onchange={(event) => setRecipe("film_grain_denoise", event.currentTarget.checked)} />
-          </label>
+          <SwitchRow
+            variant="card"
+            id="chk-fgs-denoise"
+            title="Denoise before encoding"
+            subtitle={preDenoiseActive ? "Auto-off (film-grain-denoise=0) while Pre-Encode Denoise is active" : "SVT-AV1 MCTF denoise + re-synthesize grain on decode"}
+            style={preDenoiseActive ? "padding-top:4px;opacity:0.65;cursor:not-allowed;" : "padding-top:4px;cursor:pointer;"}
+            disabled={preDenoiseActive}
+            checked={!preDenoiseActive && (recipe?.film_grain_denoise ?? true)}
+            onchange={(checked) => setRecipe("film_grain_denoise", checked)}
+          />
         {/if}
         <div id="help-fgs-box" class="help-tip-box" class:hidden={!help["help-fgs-box"]}>
-          <strong>AV1 Film Grain Synthesis (<code>-svtav1-params</code>):</strong><br>Ideal for older or noisy video. SVT-AV1 denoises the source (<code>film-grain-denoise=1</code>), encodes a clean picture at much lower bitrate, and re-synthesizes natural grain on playback (<code>film-grain=1..50</code>). Automatically sets <code>film-grain-denoise=0</code> when Pre-Encode Video Denoise is enabled to avoid double denoising.<br>• <strong>8:</strong> subtle modern/digital grain · <strong>15:</strong> older DVD/TV noise · <strong>25+:</strong> heavy vintage film grain.
+          <strong>AV1 Film Grain Synthesis (<code>-svtav1-params</code>):</strong> Removes random grain before encoding for smaller files, then re-applies matching synthetic grain on playback.
+          <div class="help-guide-table-wrap">
+            <table class="help-guide-table">
+              <thead>
+                <tr>
+                  <th>Level</th>
+                  <th>What You See When Paused</th>
+                  <th>What You See When Playing</th>
+                  <th>Best For</th>
+                  <th>Trade-Off to Watch For</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>Off (0)</td>
+                  <td>Clean digital image, flat anime cel colors, or crisp text</td>
+                  <td>Smooth, stable surfaces with no film texture</td>
+                  <td>Modern digital shoots, anime/animation, screen recordings, CGI</td>
+                  <td>None (keeps original image as-is)</td>
+                </tr>
+                <tr>
+                  <td>4 – 8</td>
+                  <td>Very fine, subtle texture in shadows and skies</td>
+                  <td>Light, organic shimmer without looking noisy</td>
+                  <td>Modern cinema, DSLR/mirrorless clips, light digital ISO grain</td>
+                  <td>Slight smoothing of ultra-fine micro-texture if Denoise is ON</td>
+                </tr>
+                <tr>
+                  <td>12 – 18</td>
+                  <td>Noticeable fine film grain across faces, walls, and shadows</td>
+                  <td>Classic movie/TV grain that eats bitrate if encoded raw</td>
+                  <td>35mm film, Blu-ray movies, older DVD/TV captures</td>
+                  <td>Higher CPU time; can look slightly synthetic on very clean scenes</td>
+                </tr>
+                <tr>
+                  <td>25 – 40</td>
+                  <td>Coarse, prominent vintage grain or heavy analog speckle</td>
+                  <td>Thick, constantly dancing grain across the whole frame</td>
+                  <td>16mm/vintage film, gritty 80s–90s movies, very grainy archives</td>
+                  <td>Looks overly gritty or washes out detail if set higher than source</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="help-guide-note"><strong>Denoise before encoding:</strong> Leave <strong>ON</strong> (<code>film-grain-denoise=1</code>) for max bitrate savings when Pre-Encode Video Denoise is Off. Automatically forces <code>film-grain-denoise=0</code> when Pre-Encode Video Denoise is active to avoid double denoising.</div>
         </div>
       </div>
 
@@ -387,11 +537,19 @@
           </span>
           <input id="inp-hevc-denoise" class="crf-num-pill" style="width:56px;" type="number" min="0" max="2000" step="50" value={recipe?.hevc_denoise ?? 0} onchange={(event) => setHevcDenoise(Number(event.currentTarget.value))} aria-label="HEVC Noise Reduction strength (0 to 2000)" />
         </div>
-        <div class="seg-grid-4" role="group" aria-label="H.265 Noise Reduction presets">
-          {#each [{ v: 0, l: "Off" }, { v: 150, l: "Light" }, { v: 300, l: "Medium" }, { v: 600, l: "Strong" }] as opt (opt.v)}
-            <button type="button" class="seg-btn" class:active={(recipe?.hevc_denoise ?? 0) === opt.v} aria-pressed={(recipe?.hevc_denoise ?? 0) === opt.v} onclick={() => setHevcDenoise(opt.v)}>{opt.l}</button>
-          {/each}
-        </div>
+        <SegmentedControl
+          variant="grid"
+          columns={4}
+          ariaLabel="H.265 Noise Reduction presets"
+          options={[
+            { value: '0', label: 'Off' },
+            { value: '150', label: 'Light' },
+            { value: '300', label: 'Medium' },
+            { value: '600', label: 'Strong' },
+          ]}
+          value={String(recipe?.hevc_denoise ?? 0)}
+          onchange={(v) => setHevcDenoise(Number(v))}
+        />
         <div id="help-hevc-nr-box" class="help-tip-box" class:hidden={!help["help-hevc-nr-box"]}>
           <strong>H.265 Noise Reduction (<code>-x265-params nr-inter / nr-intra</code>):</strong><br>HEVC equivalent for noisy or older video. Uses libx265's built-in DCT denoiser (0–2000) to suppress grain and save bitrate with minimal speed cost.<br>• <strong>150:</strong> light cleanup · <strong>300:</strong> moderate older footage · <strong>600+:</strong> strong denoising.
         </div>
@@ -404,48 +562,104 @@
             <button type="button" class="help-q-btn" data-help-toggle="help-vf-denoise-box" aria-expanded={Boolean(help["help-vf-denoise-box"])} class:active={help["help-vf-denoise-box"]} onclick={() => help["help-vf-denoise-box"] = !help["help-vf-denoise-box"]} title="What does Pre-Encode Video Denoise do?">?</button>
           </span>
         </div>
-        <div class="seg-grid-2" role="group" aria-label="Pre-Encode Video Denoise presets">
-          {#each [
-            { v: "off" as const, l: "Off", t: "No pre-encode video denoise filter" },
-            { v: "temporal" as const, l: "Temporal", t: "Adaptive temporal shimmer/crawl cleanup without softening edges (atadenoise)" },
-            { v: "chroma_speckles" as const, l: "Chroma Speckles", t: "High-ISO / old-sensor random RGB speckles (hqdn3d=1.5:6:3:8)" },
-            { v: "general" as const, l: "General", t: "Gentle spatial + temporal denoise that preserves skin/fabric detail (hqdn3d=1.5:2:4:5)" },
-          ] as opt (opt.v)}
-            <button type="button" class="seg-btn" class:active={(recipe?.denoise_filter ?? "off") === opt.v} aria-pressed={(recipe?.denoise_filter ?? "off") === opt.v} title={opt.t} onclick={() => setRecipe("denoise_filter", opt.v)}>{opt.l}</button>
-          {/each}
-        </div>
+        <SegmentedControl
+          variant="grid"
+          columns={2}
+          ariaLabel="Pre-Encode Video Denoise presets"
+          options={[
+            { value: 'off', label: 'Off', title: 'No pre-encode video denoise filter' },
+            { value: 'temporal', label: 'Temporal', title: 'Adaptive temporal shimmer/crawl cleanup without softening edges (atadenoise)' },
+            { value: 'chroma_speckles', label: 'Chroma Speckles', title: 'High-ISO / old-sensor random RGB speckles (hqdn3d=1.5:6:3:8)' },
+            { value: 'general', label: 'General', title: 'Gentle spatial + temporal denoise that preserves skin/fabric detail (hqdn3d=1.5:2:4:5)' },
+          ]}
+          value={recipe?.denoise_filter ?? 'off'}
+          onchange={(v) => setRecipe('denoise_filter', v)}
+        />
         <div id="help-vf-denoise-box" class="help-tip-box" class:hidden={!help["help-vf-denoise-box"]}>
-          <strong>Pre-Encode Video Denoise (<code>-vf</code>):</strong><br>Runs before encoding (works with HEVC &amp; AV1, and automatically forces AV1 <code>film-grain-denoise=0</code> to prevent double denoising).<br>• <strong>Temporal (<code>atadenoise</code>):</strong> Stops frame-to-frame crawling and compression swimming without softening crisp edges.<br>• <strong>Chroma Speckles (<code>hqdn3d=1.5:6:3:8</code>):</strong> Targets random moving RGB speckles from high-ISO or older sensors while keeping luma sharp.<br>• <strong>General (<code>hqdn3d=1.5:2:4:5</code>):</strong> Gentle spatial + temporal cleanup that preserves skin and fabric texture.
+          <strong>Pre-Encode Video Denoise (<code>-vf</code>):</strong> Runs before encoding (works with HEVC &amp; AV1, and automatically forces AV1 <code>film-grain-denoise=0</code> to prevent double denoising).
+          <div class="help-guide-table-wrap">
+            <table class="help-guide-table">
+              <thead>
+                <tr>
+                  <th>Mode</th>
+                  <th>What You See When Paused</th>
+                  <th>What You See When Playing</th>
+                  <th>Best For</th>
+                  <th>Trade-Off to Watch For</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>Off</td>
+                  <td>Clean, sharp</td>
+                  <td>Stable textures</td>
+                  <td>Modern crisp footage, VR videos, or movies whose film grain you want to keep</td>
+                  <td>None</td>
+                </tr>
+                <tr>
+                  <td>Temporal</td>
+                  <td>Clean and sharp (no obvious snow or color dots)</td>
+                  <td>Surfaces crawl, shimmer, boil, or pulse frame-to-frame</td>
+                  <td>Older digital videos, early H.264/WMV/DivX rips, and &ldquo;jumping&rdquo; textures</td>
+                  <td>Slight ghosting or trailing on very fast motion if pushed too hard</td>
+                </tr>
+                <tr>
+                  <td>Chroma Speckles</td>
+                  <td>Red, green, or blue color blotches in shadows and flat walls</td>
+                  <td>Moving colored confetti/static in dark scenes</td>
+                  <td>High-ISO night/indoor clips, older phone or camera sensors</td>
+                  <td>Very slight color softening across small colored details</td>
+                </tr>
+                <tr>
+                  <td>General</td>
+                  <td>Visibly snowy, fuzzy, or messy across both brightness and color</td>
+                  <td>Heavy all-over static and flicker</td>
+                  <td>Old camcorders, VHS transfers, very rough low-light archives</td>
+                  <td>Softens fine skin, hair, and fabric detail the most</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
         </div>
       </div>
 
       <div class="field-block">
-        <div class="check-row-card" style="padding-top:2px;">
-          <div class="min-w-0">
-            <div class="check-title" style="display:inline-flex;align-items:center;">
+        <SwitchRow
+          variant="card"
+          id="chk-ten-bit"
+          subtitle="On by default (HEVC Main 10 & AV1)"
+          style="padding-top:2px;"
+          checked={recipe?.ten_bit ?? true}
+          onchange={(checked) => setRecipe("ten_bit", checked)}
+        >
+          {#snippet titleContent()}
+            <span style="display:inline-flex;align-items:center;">
               <label for="chk-ten-bit" style="cursor:pointer;">10-bit Color Depth</label>
               <button type="button" class="help-q-btn" data-help-toggle="help-tenbit-box" aria-expanded={Boolean(help["help-tenbit-box"])} class:active={help["help-tenbit-box"]} onclick={() => help["help-tenbit-box"] = !help["help-tenbit-box"]} title="What does 10-bit Color Depth ON vs OFF do?">?</button>
-            </div>
-            <div class="check-sub">On by default (HEVC Main 10 &amp; AV1)</div>
-          </div>
-          <input id="chk-ten-bit" onchange={(event) => setRecipe("ten_bit", event.currentTarget.checked)} type="checkbox" class="switch-chk" checked={recipe?.ten_bit ?? true} />
-        </div>
+            </span>
+          {/snippet}
+        </SwitchRow>
         <div id="help-tenbit-box" class="help-tip-box" class:hidden={!help["help-tenbit-box"]}>
           <strong>10-bit Color Depth (default: ON):</strong><br>• <strong>On:</strong> Encodes in 10-bit (<code>yuv420p10le</code>, 1024 shades/channel) with smoother gradients, similar or slightly smaller files, and ~15–25% slower encoding.<br>• <strong>Off:</strong> Encodes in 8-bit (<code>yuv420p</code>, 256 shades/channel) for faster encoding and broader legacy player compatibility.
         </div>
       </div>
 
       <div class="field-block">
-        <div class="check-row-card" style="padding-top:2px;">
-          <div class="min-w-0">
-            <div class="check-title" style="display:inline-flex;align-items:center;">
+        <SwitchRow
+          variant="card"
+          id="chk-tolerant-decode"
+          subtitle="Skip corrupt input frames instead of aborting"
+          style="padding-top:2px;"
+          checked={Boolean(recipe?.tolerant_decode)}
+          onchange={(checked) => setRecipe("tolerant_decode", checked)}
+        >
+          {#snippet titleContent()}
+            <span style="display:inline-flex;align-items:center;">
               <label for="chk-tolerant-decode" style="cursor:pointer;">Tolerant Decode</label>
               <button type="button" class="help-q-btn" data-help-toggle="help-tolerant-box" aria-expanded={Boolean(help["help-tolerant-box"])} class:active={help["help-tolerant-box"]} onclick={() => help["help-tolerant-box"] = !help["help-tolerant-box"]} title="What does Tolerant Decode do?">?</button>
-            </div>
-            <div class="check-sub">Skip corrupt input frames instead of aborting</div>
-          </div>
-          <input id="chk-tolerant-decode" onchange={(event) => setRecipe("tolerant_decode", event.currentTarget.checked)} type="checkbox" class="switch-chk" checked={Boolean(recipe?.tolerant_decode)} />
-        </div>
+            </span>
+          {/snippet}
+        </SwitchRow>
         <div id="help-tolerant-box" class="help-tip-box" class:hidden={!help["help-tolerant-box"]}>
           <strong>Tolerant Decode (default: OFF):</strong><br>• <strong>Off:</strong> Strict mode (<code>-xerror</code>); aborts immediately on damaged H.264/HEVC packets so silent corruption is never missed.<br>• <strong>On:</strong> Omits <code>-xerror</code> and adds <code>-err_detect ignore_err -fflags +discardcorrupt+genpts</code> to conceal or skip corrupt frames and finish encoding the rest of the file.
         </div>
@@ -536,15 +750,40 @@
     </div>
   </div>
 
+  <div class="setup-card" style="padding:0;overflow:hidden;">
+    <button id="btn-toggle-setup-command" class="accordion-btn" type="button" aria-expanded={commandOpen} onclick={() => commandOpen = !commandOpen}>
+      <div class="min-w-0" style="flex:1;text-align:left;">
+        <div class="check-title">FFmpeg Command</div>
+        <div class="check-sub truncate">{setup?.selectedJobName ? `Live preview · ${setup.selectedJobName}` : 'Live preview · Sample 1080p input'}</div>
+      </div>
+      <svg class="acc-chev" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="m19.5 8.25-7.5 7.5-7.5-7.5"/></svg>
+    </button>
+    <div id="setup-command-drawer" class="accordion-body" class:hidden={!commandOpen}>
+      <div class="setup-row-between" style="gap:6px;">
+        <span class="muted truncate" style="font-size:10.5px;">{setup?.selectedJobName ? `Target: ${setup.selectedJobName}` : 'Target: Sample 1080p SDR H.264 + AAC'}</span>
+        <button type="button" id="btn-copy-setup-command" class="btn-link" style="font-size:11px;white-space:nowrap;" disabled={!previewCommand || previewCommandLoading} onclick={copyPreviewCommand}>Copy Command</button>
+      </div>
+      <pre id="setup-command-pre" class="mono muted" style="font-size:10px;white-space:pre-wrap;word-break:break-all;margin:0;padding:8px;border-radius:7px;background:var(--surface);border:1px solid var(--border);max-height:180px;overflow:auto;">{previewCommandLoading && !previewCommand ? 'Building FFmpeg command…' : (previewCommand || 'Will be planned before encode')}</pre>
+    </div>
+  </div>
+
   <div class="setup-card">
     <span class="setup-kicker">Encoded File Location &amp; Storage</span>
 
     <div class="field-block">
       <span class="field-label">Where to Put Encoded Files</span>
-      <div class="seg-grid-2" id="seg-output-mode" role="group" aria-label="Output Mode">
-        <button type="button" data-out-mode="template_folder" onclick={() => setOutput("mode", "template_folder")} class="seg-btn" class:active={!replacing} aria-pressed={!replacing}>Save to Folder</button>
-        <button type="button" data-out-mode="replace_original" onclick={() => setOutput("mode", "replace_original")} class="seg-btn" class:active={replacing} aria-pressed={replacing}>Replace Original</button>
-      </div>
+      <SegmentedControl
+        id="seg-output-mode"
+        variant="grid"
+        columns={2}
+        ariaLabel="Output Mode"
+        options={[
+          { value: 'template_folder', label: 'Save to Folder' },
+          { value: 'replace_original', label: 'Replace Original' },
+        ]}
+        value={replacing ? 'replace_original' : 'template_folder'}
+        onchange={(v) => setOutput('mode', v)}
+      />
     </div>
 
     <div id="wrap-out-folder" class="sidebar-panel-stack" class:hidden={replacing}>
@@ -625,7 +864,7 @@
         <span class="muted">Free Space</span>
         <button id="btn-volume-reserve" onclick={() => setup?.configureReserve()} class="btn-link" type="button"><span id="lbl-dest-space">{space ? `${formatBytes(space.free_bytes)} free (${space.mount_point})` : "Auto"}</span></button>
       </div>
-      <div class="disk-bar-track"><div id="disk-bar-fill" class="disk-bar-fill" style:width={`${diskPercent}%`}></div></div>
+      <ProgressBar pct={diskPercent} height={5} ariaLabel="Destination volume usage" className="disk-bar-track" />
     </div>
   </div>
 
@@ -650,24 +889,35 @@
     </div>
 
     <div class="sidebar-panel-stack" style="gap:6px;">
-      <label class="check-row-card" style="cursor:pointer;">
-        <div class="min-w-0">
-          <div class="check-title">Minimum savings guardrail</div>
-          <div class="check-sub">Keep original if &lt; <input id="inp-min-savings-pct" onchange={(event) => { const value = Math.max(0, Number(event.currentTarget.value) || 0); void update((patch) => { patch.min_savings_pct = value; }); }} type="number" min="0" max="95" step="1" value={queue?.min_savings_pct ?? 5} class="pct-inline-inp" />% or &lt; <input id="inp-min-savings-mb" onchange={(event) => { const value = Math.max(0, Number(event.currentTarget.value) || 0); void update((patch) => { patch.min_savings_mb = value; }); }} type="number" min="0" max="50000" step="1" value={queue?.min_savings_mb ?? 0} class="pct-inline-inp" style="width:48px;" /> MB</div>
-        </div>
-        <input type="checkbox" id="chk-min-savings" onchange={(event) => { const value = event.currentTarget.checked; void update((patch) => { patch.min_savings_enabled = value; }); }} class="switch-chk" checked={queue?.min_savings_enabled} />
-      </label>
+      <SwitchRow
+        variant="card"
+        id="chk-min-savings"
+        title="Minimum savings guardrail"
+        interactiveContent={true}
+        checked={Boolean(queue?.min_savings_enabled)}
+        onchange={(value) => { void update((patch) => { patch.min_savings_enabled = value; }); }}
+      >
+        {#snippet subtitleContent()}
+          Keep original if &lt; <input id="inp-min-savings-pct" onchange={(event) => { const value = Math.max(0, Number(event.currentTarget.value) || 0); void update((patch) => { patch.min_savings_pct = value; }); }} type="number" min="0" max="95" step="1" value={queue?.min_savings_pct ?? 5} class="pct-inline-inp" />% or &lt; <input id="inp-min-savings-mb" onchange={(event) => { const value = Math.max(0, Number(event.currentTarget.value) || 0); void update((patch) => { patch.min_savings_mb = value; }); }} type="number" min="0" max="50000" step="1" value={queue?.min_savings_mb ?? 0} class="pct-inline-inp" style="width:48px;" /> MB
+        {/snippet}
+      </SwitchRow>
       <div class="out-preset-chips">
         <button type="button" class="out-chip-btn" data-savings-preset="5:50" onclick={() => useSavingsPreset(50)} class:active={queue?.min_savings_enabled && queue.min_savings_pct === 5 && queue.min_savings_mb === 50} title="Require at least 5% AND 50 MB saved">Preset: 5% &amp; 50 MB</button>
         <button type="button" class="out-chip-btn" data-savings-preset="5:5" onclick={() => useSavingsPreset(5)} class:active={queue?.min_savings_enabled && queue.min_savings_pct === 5 && queue.min_savings_mb === 5} title="Require at least 5% AND 5 MB saved">Preset: 5% &amp; 5 MB</button>
       </div>
-      <label class="check-row-card" style="cursor:pointer;margin-top:4px;">
-        <div class="min-w-0">
-          <div class="check-title">Early abort low-savings encode</div>
-          <div class="check-sub">At <input id="inp-early-abort-check" onchange={(event) => { const v = Math.max(1, Math.min(90, Math.round(Number(event.currentTarget.value) || 10))); void setOutput("early_abort_check_pct", v); }} type="number" min="1" max="90" step="1" value={output?.early_abort_check_pct ?? 10} class="pct-inline-inp" />% done, cancel &amp; skip if est. &lt; <input id="inp-early-abort-min" onchange={(event) => { const v = Math.max(0, Math.min(95, Math.round(Number(event.currentTarget.value) || 0))); void setOutput("early_abort_min_savings_pct", v); }} type="number" min="0" max="95" step="1" value={output?.early_abort_min_savings_pct ?? 10} class="pct-inline-inp" />% smaller</div>
-        </div>
-        <input type="checkbox" id="chk-early-abort" onchange={(event) => { void setOutput("early_abort_enabled", event.currentTarget.checked); }} class="switch-chk" checked={Boolean(output?.early_abort_enabled)} />
-      </label>
+      <SwitchRow
+        variant="card"
+        id="chk-early-abort"
+        title="Early abort low-savings encode"
+        style="margin-top:4px;"
+        interactiveContent={true}
+        checked={Boolean(output?.early_abort_enabled)}
+        onchange={(value) => { void setOutput("early_abort_enabled", value); }}
+      >
+        {#snippet subtitleContent()}
+          At <input id="inp-early-abort-check" onchange={(event) => { const v = Math.max(1, Math.min(90, Math.round(Number(event.currentTarget.value) || 10))); void setOutput("early_abort_check_pct", v); }} type="number" min="1" max="90" step="1" value={output?.early_abort_check_pct ?? 10} class="pct-inline-inp" />% done, cancel &amp; skip if est. &lt; <input id="inp-early-abort-min" onchange={(event) => { const v = Math.max(0, Math.min(95, Math.round(Number(event.currentTarget.value) || 0))); void setOutput("early_abort_min_savings_pct", v); }} type="number" min="0" max="95" step="1" value={output?.early_abort_min_savings_pct ?? 10} class="pct-inline-inp" />% smaller
+        {/snippet}
+      </SwitchRow>
     </div>
 
     <div class="inline-row" style="gap:6px;flex-wrap:wrap;margin-top:2px;">
@@ -708,9 +958,9 @@
           <option value="pause_on_first">Pause on first error</option>
         </select>
       </div>
-      <label class="check-row-card" style="cursor:pointer;"><span class="check-title">Include nested subfolders</span><input type="checkbox" id="chk-recursive" onchange={(event) => { const value = event.currentTarget.checked; void update((patch) => { patch.recursive_import = value; }); }} class="switch-chk" checked={queue?.recursive_import ?? true} /></label>
-      <label class="check-row-card" style="cursor:pointer;"><span class="check-title">Keep computer awake</span><input type="checkbox" id="chk-keep-awake" onchange={(event) => { const value = event.currentTarget.checked; void update((patch) => { patch.keep_awake = value; }); }} class="switch-chk" checked={queue?.keep_awake ?? true} /></label>
-      <label class="check-row-card" style="cursor:pointer;"><span class="check-title">Full A/V decode verify</span><input type="checkbox" id="chk-full-decode" onchange={(event) => { const value = event.currentTarget.checked; void update((patch) => { patch.full_decode_verify = value; }); }} class="switch-chk" checked={queue?.full_decode_verify} /></label>
+      <SwitchRow variant="card" id="chk-recursive" title="Include nested subfolders" style="cursor:pointer;" checked={queue?.recursive_import ?? true} onchange={(value) => { void update((patch) => { patch.recursive_import = value; }); }} />
+      <SwitchRow variant="card" id="chk-keep-awake" title="Keep computer awake" style="cursor:pointer;" checked={queue?.keep_awake ?? true} onchange={(value) => { void update((patch) => { patch.keep_awake = value; }); }} />
+      <SwitchRow variant="card" id="chk-full-decode" title="Full A/V decode verify" style="cursor:pointer;" checked={Boolean(queue?.full_decode_verify)} onchange={(value) => { void update((patch) => { patch.full_decode_verify = value; }); }} />
     </div>
   </div>
 </div>

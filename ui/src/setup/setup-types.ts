@@ -18,6 +18,8 @@ export interface QueueSetupView {
   stagedCount: number;
   parallelEncodeLimit: number;
   volume: VolumeSpaceInfo | null;
+  selectedJobId: string | null;
+  selectedJobName: string | null;
   update: UpdateQueueSettings;
   setParallelLimit: (limit: number) => Promise<void>;
   selectProfile: (id: string) => Promise<void>;
@@ -46,6 +48,7 @@ export interface JobDetailsView {
   isMock: boolean;
   mediaUrl: string;
   inQueueView: boolean;
+  queueRecipeKey: string;
   openLiveDelta: () => void;
   getPoster: () => Promise<{ url: string; sizeBytes: number; cached: boolean }>;
   preparePreview: () => Promise<{ url: string; sizeBytes: number; cached: boolean }>;

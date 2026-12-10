@@ -1192,7 +1192,36 @@ impl MediaShackApp {
         );
 
         // 3. Stream Track Plan, Issues & Printable FFmpeg Command
-        if let Some(plan) = full_job.and_then(|j| j.plan.as_ref()) {
+        let effective_plan: Option<(std::borrow::Cow<'_, crate::models::TrackPlan>, bool)> =
+            if effective_status == JobStatus::Listed {
+                if let (Some(tab), Some(j)) = (self.active_tab(), full_job) {
+                    if let Some(probe) = j.probe.as_ref() {
+                        Some((
+                            std::borrow::Cow::Owned(media_shack_core::planner::build_track_plan(
+                                std::path::Path::new(&j.source_path),
+                                probe,
+                                &tab.recipe,
+                                &j.compat_overrides,
+                            )),
+                            true,
+                        ))
+                    } else {
+                        j.plan
+                            .as_ref()
+                            .map(|p| (std::borrow::Cow::Borrowed(p), false))
+                    }
+                } else {
+                    full_job
+                        .and_then(|j| j.plan.as_ref())
+                        .map(|p| (std::borrow::Cow::Borrowed(p), false))
+                }
+            } else {
+                full_job
+                    .and_then(|j| j.plan.as_ref())
+                    .map(|p| (std::borrow::Cow::Borrowed(p), false))
+            };
+
+        if let Some((plan, is_live_plan)) = effective_plan {
             let cmd_text = plan.printable_command.clone();
             cards.push(
                 div()
@@ -1209,6 +1238,7 @@ impl MediaShackApp {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(6.0))
                             .text_xs()
                             .child(
                                 div()
@@ -1222,7 +1252,20 @@ impl MediaShackApp {
                                         12.5,
                                         Palette::accent_text(),
                                     ))
-                                    .child(format!("Stream Plan ({})", plan.muxer)),
+                                    .child(format!("Stream Plan ({})", plan.muxer))
+                                    .when(is_live_plan, |d| {
+                                        d.child(
+                                            div()
+                                                .px(px(5.0))
+                                                .py(px(1.0))
+                                                .rounded_full()
+                                                .bg(Palette::accent_soft())
+                                                .text_size(px(9.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(Palette::accent_text())
+                                                .child("Live"),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
@@ -1394,6 +1437,100 @@ impl MediaShackApp {
                     )
                     .into_any_element(),
             );
+        } else if effective_status == JobStatus::Listed {
+            if let Some(tab) = self.active_tab() {
+                let cmd_text = media_shack_core::planner::build_recipe_preview_command(
+                    &tab.recipe,
+                    Some(std::path::Path::new(&row.source_path)),
+                    None,
+                    full_job.map(|j| &j.compat_overrides),
+                );
+                let cmd_copy = cmd_text.clone();
+                cards.push(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .p(px(12.0))
+                        .rounded(px(10.0))
+                        .bg(Palette::surface())
+                        .border_1()
+                        .border_color(Palette::border())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(Palette::text())
+                                        .child(lucide_icon(
+                                            IconName::Terminal,
+                                            12.5,
+                                            Palette::accent_text(),
+                                        ))
+                                        .child("FFmpeg Command")
+                                        .child(
+                                            div()
+                                                .px(px(5.0))
+                                                .py(px(1.0))
+                                                .rounded_full()
+                                                .bg(Palette::accent_soft())
+                                                .text_size(px(9.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(Palette::accent_text())
+                                                .child("Live"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("jd-copy-cmd-live")
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded(px(5.0))
+                                        .cursor_pointer()
+                                        .bg(Palette::surface())
+                                        .border_1()
+                                        .border_color(Palette::border())
+                                        .text_color(Palette::accent_text())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                cmd_copy.clone(),
+                                            ));
+                                            this.set_status("Copied FFmpeg command to clipboard.");
+                                            cx.notify();
+                                        }))
+                                        .child(lucide_icon(
+                                            IconName::Copy,
+                                            10.5,
+                                            Palette::accent_text(),
+                                        ))
+                                        .child("Copy Command"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .p(px(8.0))
+                                .rounded(px(6.0))
+                                .bg(Palette::canvas())
+                                .border_1()
+                                .border_color(Palette::border())
+                                .text_size(px(10.5))
+                                .text_color(Palette::muted())
+                                .child(cmd_text),
+                        )
+                        .into_any_element(),
+                );
+            }
         }
 
         // 4. Error, Status Reason & Diagnostics Log Card (when present)
