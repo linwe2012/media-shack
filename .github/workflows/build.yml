@@ -464,7 +464,7 @@ jobs:
 
   test:
     if: (github.event_name != 'workflow_dispatch' || (inputs.warm_windows_cache_only != true && inputs.warm_release_caches != true)) && !(github.event_name == 'push' && github.ref == 'refs/heads/main')
-    runs-on: macos-latest
+    runs-on: macos-26
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
