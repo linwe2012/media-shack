@@ -3,9 +3,20 @@ name: Build and Release
 on:
   push:
     tags: ["v*"]
+    branches: [main]
+    paths:
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - "**/Cargo.toml"
+      - "package-lock.json"
   pull_request:
   workflow_dispatch:
     inputs:
+      warm_release_caches:
+        description: "Build macOS ARM64 and Windows x64 release packages to warm release caches"
+        required: false
+        type: boolean
+        default: false
       warm_windows_cache_only:
         description: "Build only Windows x64 to warm its release Cargo cache"
         required: false
@@ -29,15 +40,23 @@ jobs:
         id: set-matrix
         shell: bash
         run: |
-          python3 - "${GITHUB_EVENT_NAME}" "${GITHUB_REF}" "${{ inputs.warm_windows_cache_only }}" <<'PY' >> "$GITHUB_OUTPUT"
+          python3 - "${GITHUB_EVENT_NAME}" "${GITHUB_REF}" "${{ inputs.warm_windows_cache_only }}" "${{ inputs.warm_release_caches }}" <<'PY' >> "$GITHUB_OUTPUT"
           import json, re, sys
           event_name, ref = sys.argv[1], sys.argv[2]
           warm_windows_only = (
               event_name == "workflow_dispatch"
               and sys.argv[3].lower() == "true"
+              and sys.argv[4].lower() != "true"
+          )
+          warm_release_caches = (
+              event_name == "workflow_dispatch"
+              and sys.argv[4].lower() == "true"
+          )
+          warm_cache = warm_windows_only or warm_release_caches or (
+              event_name == "push" and ref == "refs/heads/main"
           )
           include_intel = (
-              not warm_windows_only
+              not warm_cache
               and (
                   event_name == "workflow_dispatch"
                   or bool(re.match(r"^refs/tags/v\d+\.\d+\.0$", ref))
@@ -148,11 +167,16 @@ jobs:
         shell: pwsh
         run: Add-Content -Path $env:GITHUB_ENV -Value 'CARGO_PROFILE_RELEASE_LTO=off' -Encoding utf8
 
+      - name: Set Apple Silicon release LTO mode
+        if: matrix.rust_target == 'aarch64-apple-darwin'
+        shell: bash
+        run: printf '%s\n' 'CARGO_PROFILE_RELEASE_LTO=off' >> "$GITHUB_ENV"
+
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: "${{ matrix.name }}"
-          key: ${{ runner.os == 'Windows' && 'release-lto-off' || '' }}
+          key: ${{ (runner.os == 'Windows' || matrix.rust_target == 'aarch64-apple-darwin') && 'release-lto-off' || '' }}
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -431,6 +455,7 @@ jobs:
           Write-Host "Packaged GPUI Windows archive: $zipPath"
 
       - name: Upload build artifacts
+        if: (github.event_name != 'push' || github.ref != 'refs/heads/main') && (github.event_name != 'workflow_dispatch' || (inputs.warm_windows_cache_only != true && inputs.warm_release_caches != true))
         uses: actions/upload-artifact@v7
         with:
           name: media-shack-${{ matrix.name }}
@@ -438,7 +463,7 @@ jobs:
           if-no-files-found: error
 
   test:
-    if: github.event_name != 'workflow_dispatch' || inputs.warm_windows_cache_only != true
+    if: (github.event_name != 'workflow_dispatch' || (inputs.warm_windows_cache_only != true && inputs.warm_release_caches != true)) && !(github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: macos-latest
     steps:
       - name: Checkout repository
