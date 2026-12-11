@@ -37,7 +37,8 @@ pub fn is_video_hint_ext(path: &Path) -> bool {
 }
 
 /// Returns true for legacy container/demuxer formats (such as RealMedia `.rm`/`.rmvb`)
-/// whose non-fatal seek-index warnings cause strict `-xerror` to abort immediately.
+/// or fragile legacy video codecs (such as Intel Indeo `indeo2`–`indeo5` and RealVideo `rv10`–`rv40`)
+/// whose non-fatal seek-index warnings or isolated corrupt frames cause strict `-xerror` to abort immediately.
 pub fn requires_tolerant_decode(input_path: &Path, probe: &ProbeResult) -> bool {
     let rm_demuxer = probe
         .format
@@ -47,10 +48,28 @@ pub fn requires_tolerant_decode(input_path: &Path, probe: &ProbeResult) -> bool 
     if rm_demuxer {
         return true;
     }
-    input_path
+    if input_path
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("rmvb") || e.eq_ignore_ascii_case("rm"))
+    {
+        return true;
+    }
+    probe.streams.iter().any(|s| {
+        s.codec_type == "video"
+            && s.disposition.attached_pic == 0
+            && matches!(
+                s.codec_name.to_ascii_lowercase().as_str(),
+                "indeo2"
+                    | "indeo3"
+                    | "indeo4"
+                    | "indeo5"
+                    | "rv10"
+                    | "rv20"
+                    | "rv30"
+                    | "rv40"
+            )
+    })
 }
 
 pub fn probe_file(ffprobe_path: &Path, input_path: &Path) -> Result<ProbeResult, String> {
@@ -1200,6 +1219,8 @@ fn assemble_ffmpeg_argv(
         args.push("ignore_err".to_string());
         args.push("-fflags".to_string());
         args.push("+discardcorrupt+genpts".to_string());
+        args.push("-max_error_rate".to_string());
+        args.push("1.0".to_string());
     } else {
         args.push("-fflags".to_string());
         args.push("+genpts".to_string());
@@ -2098,6 +2119,25 @@ mod fgs_denoise_tests {
         assert!(requires_tolerant_decode(Path::new("/tmp/clip.RMVB"), &mp4_probe));
         assert!(requires_tolerant_decode(Path::new("/tmp/clip.rm"), &mp4_probe));
         assert!(!requires_tolerant_decode(Path::new("/tmp/clip.mp4"), &mp4_probe));
+
+        // Legacy fragile codecs like indeo5 also auto-enable tolerant decode and -max_error_rate 1.0
+        let mut indeo_probe = sample_probe();
+        indeo_probe.format.format_name = "avi".to_string();
+        indeo_probe.streams[0].codec_name = "indeo5".to_string();
+        assert!(requires_tolerant_decode(Path::new("/tmp/old.avi"), &indeo_probe));
+        let indeo_plan = build_track_plan(
+            Path::new("/tmp/old.avi"),
+            &indeo_probe,
+            &recipe,
+            &CompatOverrides::default(),
+        );
+        assert!(!indeo_plan.argv.iter().any(|a| a == "-xerror"));
+        let mer_idx = indeo_plan
+            .argv
+            .iter()
+            .position(|a| a == "-max_error_rate")
+            .expect("expected -max_error_rate for indeo5");
+        assert_eq!(indeo_plan.argv[mer_idx + 1], "1.0");
     }
 
     #[test]

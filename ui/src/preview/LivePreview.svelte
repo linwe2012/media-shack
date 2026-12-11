@@ -570,20 +570,12 @@
     <div class="compare-pane" class:zoom-100={zoom} style="display:flex;flex-direction:column;gap:0;">
       <div class="compare-label">
         <span>Wipe Compare · Original (Left {wipePct}%) | Encoded (Right {100 - wipePct}%)</span>
-        <input
-          type="range"
-          min="0"
-          max="100"
-          step="1"
-          aria-label="Wipe split position"
-          bind:value={wipePct}
-          style="width:140px;"
-        />
+        <span class="muted" style="font-size:11px;">Drag on image to wipe</span>
       </div>
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div
         bind:this={wipeStageEl}
-        style="position:relative;width:100%;min-height:240px;max-height:420px;background:#000;overflow:hidden;cursor:ew-resize;user-select:none;"
+        style="position:relative;width:100%;min-height:240px;max-height:420px;background:#000;overflow:hidden;cursor:ew-resize;touch-action:none;user-select:none;"
         onpointerdown={(e) => {
           wipeDragging = true;
           e.currentTarget.setPointerCapture(e.pointerId);
@@ -593,6 +585,12 @@
           if (wipeDragging) updateWipeFromPointer(e.clientX);
         }}
         onpointerup={(e) => {
+          wipeDragging = false;
+          if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+            e.currentTarget.releasePointerCapture(e.pointerId);
+          }
+        }}
+        onpointercancel={(e) => {
           wipeDragging = false;
           if (e.currentTarget.hasPointerCapture(e.pointerId)) {
             e.currentTarget.releasePointerCapture(e.pointerId);
@@ -616,8 +614,12 @@
           />
         {/if}
         <div
-          style={`position:absolute;top:0;bottom:0;left:${wipePct}%;width:2px;background:var(--accent, #3b82f6);transform:translateX(-1px);pointer-events:none;box-shadow:0 0 0 1px rgba(0,0,0,0.45);`}
-        ></div>
+          style={`position:absolute;top:0;bottom:0;left:${wipePct}%;width:2px;background:#fff;transform:translateX(-1px);pointer-events:none;box-shadow:0 0 8px rgba(0,0,0,0.7);`}
+        >
+          <div
+            style="position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:28px;height:28px;border-radius:50%;background:rgba(15,23,42,0.88);color:#fff;border:1.5px solid #fff;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:700;box-shadow:0 2px 6px rgba(0,0,0,0.45);"
+          >↔</div>
+        </div>
       </div>
     </div>
   {:else}

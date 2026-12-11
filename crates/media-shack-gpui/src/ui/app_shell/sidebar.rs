@@ -345,6 +345,14 @@ impl MediaShackApp {
             el.child(self.render_inline_video_player_card(&job, cx))
         };
         let show_rel_path = !job.source_rel_path.is_empty() && job.source_rel_path != fname;
+        let is_real_source = !job.source_path.is_empty() && !job.source_path.starts_with("mock://");
+        let display_source_path = if show_rel_path {
+            job.source_rel_path.clone()
+        } else {
+            job.source_path.clone()
+        };
+        let fname_copy = fname.clone();
+        let src_path_copy = job.source_path.clone();
         out = out.child(
             div()
                 .flex()
@@ -360,7 +368,7 @@ impl MediaShackApp {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(8.0))
+                        .gap(px(6.0))
                         .child(
                             div()
                                 .min_w_0()
@@ -368,7 +376,7 @@ impl MediaShackApp {
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(Palette::text())
-                                .child(fname.clone()),
+                                .child(fname),
                         )
                         .child(
                             div()
@@ -376,32 +384,56 @@ impl MediaShackApp {
                                 .flex_shrink_0()
                                 .flex()
                                 .items_center()
-                                .gap(px(4.0))
-                                .px(px(7.0))
-                                .py(px(3.0))
+                                .justify_center()
+                                .p(px(4.0))
                                 .rounded(px(5.0))
                                 .cursor_pointer()
-                                .bg(Palette::surface_elevated())
-                                .border_1()
-                                .border_color(Palette::border())
-                                .text_xs()
-                                .text_color(Palette::muted())
                                 .hover(|s| s.bg(Palette::hover_bg()))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(fname.clone()));
-                                    this.set_status("Copied filename to clipboard.");
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        fname_copy.clone(),
+                                    ));
+                                    this.set_status("Copied file name to clipboard.");
                                     cx.notify();
                                 }))
-                                .child(lucide_icon(IconName::Copy, 10.5, Palette::muted()))
-                                .child("Copy"),
+                                .child(lucide_icon(IconName::Copy, 11.5, Palette::muted())),
                         ),
                 )
-                .when(show_rel_path, |d| {
+                .when(is_real_source, |d| {
                     d.child(
                         div()
-                            .text_xs()
-                            .text_color(Palette::muted())
-                            .child(job.source_rel_path.clone()),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(Palette::muted())
+                                    .child(display_source_path),
+                            )
+                            .child(
+                                div()
+                                    .id("sidebar-copy-source-path")
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .p(px(4.0))
+                                    .rounded(px(5.0))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(Palette::hover_bg()))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            src_path_copy.clone(),
+                                        ));
+                                        this.set_status("Copied source path to clipboard.");
+                                        cx.notify();
+                                    }))
+                                    .child(lucide_icon(IconName::Copy, 11.0, Palette::muted())),
+                            ),
                     )
                 })
                 .child(div().text_xs().text_color(Palette::text()).child(format!(

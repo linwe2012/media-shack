@@ -8,6 +8,7 @@ Intended to run in CI and pre-commit hooks.
 """
 
 from pathlib import Path
+import re
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -18,7 +19,8 @@ GPUI_SRC = ROOT / "crates" / "media-shack-gpui" / "src"
 # Backend-only Rust capabilities checked against src-tauri/src/ vs crates/media-shack-gpui/src/.
 # (Includes capabilities whose Tauri UI wiring is owned by parallel agents and deferred until merge.)
 TAURI_BACKEND_CAPABILITIES = [
-    ("app_service_facade", ["AppService::new"], ["AppService::new"]),
+    ("app_service_facade", ["AppService::open"], ["AppService::new"]),
+
     ("product_aware_updater", ["UpdateTargetProduct::Tauri"], ["UpdateTargetProduct::Gpui"]),
     ("close_confirmation_backend", ["stop_for_quit"], ["stop_for_quit"]),
     ("cache_management", ["get_cache_overview", "save_cache_preferences", "clear_cache_category"], ["get_cache_overview", "save_cache_preferences", "clear_cache_category"]),
@@ -98,6 +100,38 @@ def read_tree(directory: Path, exts: tuple[str, ...]) -> str:
     return "\n".join(chunks)
 
 
+NATIVE_DIALOG_RE = re.compile(r"\b(?:window\.)?(?:alert|confirm|prompt)\s*\(")
+
+
+def check_no_native_dialogs(failures: list[str]) -> None:
+    for path in sorted(TAURI_UI.rglob("*")):
+        if not path.is_file() or path.suffix not in (".ts", ".svelte"):
+            continue
+        for lineno, line in enumerate(path.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+            stripped = line.strip()
+            if stripped.startswith("//") or stripped.startswith("*"):
+                continue
+            if NATIVE_DIALOG_RE.search(line):
+                rel = path.relative_to(ROOT)
+                failures.append(f"[no_native_dialogs] blocking browser dialog in {rel}:{lineno}: {stripped}")
+
+
+def check_no_dead_components(failures: list[str]) -> None:
+    components_dir = TAURI_UI / "components"
+    if not components_dir.is_dir():
+        return
+    all_ui_files = [
+        (p, p.read_text(encoding="utf-8", errors="ignore"))
+        for p in TAURI_UI.rglob("*")
+        if p.is_file() and p.suffix in (".ts", ".svelte")
+    ]
+    for comp in sorted(components_dir.glob("*.svelte")):
+        used = any(comp.name in content for p, content in all_ui_files if p != comp)
+        if not used:
+            rel = comp.relative_to(ROOT)
+            failures.append(f"[no_dead_components] unreferenced Svelte component: {rel}")
+
+
 def main() -> int:
     tauri_rs_corpus = read_tree(TAURI_RS, (".rs",))
     tauri_ui_corpus = read_tree(TAURI_UI, (".ts", ".svelte"))
@@ -133,13 +167,16 @@ def main() -> int:
         if f'"{cmd_id}"' not in gpui_palette:
             failures.append(f"[command_palette] missing canonical ID in command_palette.rs: {cmd_id}")
 
+    check_no_native_dialogs(failures)
+    check_no_dead_components(failures)
+
     if failures:
         print("UI/Core parity guard FAILED:", file=sys.stderr)
         for f in failures:
             print(f"  - {f}", file=sys.stderr)
         return 1
 
-    total = len(TAURI_BACKEND_CAPABILITIES) + len(SHARED_CAPABILITIES) + len(CANONICAL_PALETTE_IDS)
+    total = len(TAURI_BACKEND_CAPABILITIES) + len(SHARED_CAPABILITIES) + len(CANONICAL_PALETTE_IDS) + 2
     print(f"UI/Core parity guard OK ({total} checks verified across ui/src, src-tauri/src, and GPUI).")
     return 0
 

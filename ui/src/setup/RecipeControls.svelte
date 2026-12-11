@@ -63,7 +63,26 @@
 
   let help = $state<Record<string, boolean>>({});
   let crfDraft = $state(20);
-  $effect(() => { crfDraft = recipe.crf ?? 20; });
+  let crfEditing = $state(false);
+  let lastSyncedCrf = $state<number | null>(null);
+  $effect(() => {
+    const nextCrf = recipe.crf ?? 20;
+    if (!crfEditing && nextCrf !== lastSyncedCrf) {
+      crfDraft = nextCrf;
+      lastSyncedCrf = nextCrf;
+    }
+  });
+
+  let filmGrainDraft = $state(0);
+  let filmGrainEditing = $state(false);
+  let lastSyncedFilmGrain = $state<number | null>(null);
+  $effect(() => {
+    const nextFg = recipe.film_grain ?? 0;
+    if (!filmGrainEditing && nextFg !== lastSyncedFilmGrain) {
+      filmGrainDraft = nextFg;
+      lastSyncedFilmGrain = nextFg;
+    }
+  });
 
   const id = (base: string) => (idPrefix ? `${idPrefix}${base}` : base);
 
@@ -76,7 +95,9 @@
 
   function commitCrf(value: string) {
     const crf = Math.min(crfMax, Math.max(0, Number(value) || 0));
+    crfEditing = false;
     crfDraft = crf;
+    lastSyncedCrf = crf;
     setRecipe('crf', crf);
   }
 
@@ -94,6 +115,9 @@
 
   function setFilmGrain(value: number) {
     const clamped = Math.min(50, Math.max(0, Math.round(value) || 0));
+    filmGrainEditing = false;
+    filmGrainDraft = clamped;
+    lastSyncedFilmGrain = clamped;
     onUpdateRecipe((r) => {
       r.film_grain = clamped > 0 ? clamped : null;
       if (r.film_grain_denoise === undefined) r.film_grain_denoise = true;
@@ -236,9 +260,13 @@
         <label for={id('inp-crf')} style="cursor:pointer;">Constant Quality (CRF <span id={id('lbl-crf-range')}>0–{crfMax}</span>)</label>
         <button type="button" class="help-q-btn" data-help-toggle={id('help-crf-box')} aria-expanded={Boolean(help['crf'])} class:active={help['crf']} onclick={() => help['crf'] = !help['crf']} title="Which CRF number should I choose?">?</button>
       </span>
-      <input id={id('inp-crf')} class="crf-num-pill" type="number" min="0" max={crfMax} step="1" bind:value={crfDraft} onchange={(event) => commitCrf(event.currentTarget.value)} />
+      <div class="crf-stepper">
+        <button id={id('btn-crf-dec')} type="button" class="crf-step-btn" disabled={(crfDraft ?? 20) <= 0} onclick={() => commitCrf(String((crfDraft ?? 20) - 1))} aria-label="Decrease CRF (higher quality)" title="Decrease CRF (higher quality)">−</button>
+        <input id={id('inp-crf')} class="crf-num-pill" type="number" min="0" max={crfMax} step="1" bind:value={crfDraft} onfocus={() => { crfEditing = true; }} onblur={() => { crfEditing = false; }} onchange={(event) => commitCrf(event.currentTarget.value)} />
+        <button id={id('btn-crf-inc')} type="button" class="crf-step-btn" disabled={(crfDraft ?? 20) >= crfMax} onclick={() => commitCrf(String((crfDraft ?? 20) + 1))} aria-label="Increase CRF (smaller file)" title="Increase CRF (smaller file)">+</button>
+      </div>
     </div>
-    <input id={id('rng-crf')} type="range" aria-label="Constant Quality CRF slider" min="0" max={crfMax} step="1" bind:value={crfDraft} onchange={(event) => commitCrf(event.currentTarget.value)} class="crf-range-full" style={`--range-pct:${Math.round(((crfDraft ?? 20) / crfMax) * 100)}%`} />
+    <input id={id('rng-crf')} type="range" aria-label="Constant Quality CRF slider" min="0" max={crfMax} step="1" bind:value={crfDraft} onpointerdown={() => { crfEditing = true; }} onpointerup={() => { crfEditing = false; }} onpointercancel={() => { crfEditing = false; }} onblur={() => { crfEditing = false; }} onchange={(event) => commitCrf(event.currentTarget.value)} class="crf-range-full" style={`--range-pct:${Math.round(((crfDraft ?? 20) / crfMax) * 100)}%`} />
     <div class="crf-hints"><span>Higher quality</span><span>Smaller file</span></div>
     <div id={id('help-crf-box')} class="help-tip-box" class:hidden={!help['crf']}>
       {#if av1}
@@ -357,9 +385,9 @@
         <label for={id('inp-film-grain')} style="cursor:pointer;">Film Grain Synthesis (FGS)</label>
         <button type="button" class="help-q-btn" data-help-toggle={id('help-fgs-box')} aria-expanded={Boolean(help['fgs'])} class:active={help['fgs']} onclick={() => help['fgs'] = !help['fgs']} title="What does AV1 Film Grain Synthesis do?">?</button>
       </span>
-      <input id={id('inp-film-grain')} class="crf-num-pill" type="number" min="0" max="50" step="1" value={recipe.film_grain ?? 0} onchange={(event) => setFilmGrain(Number(event.currentTarget.value))} aria-label="AV1 Film Grain level (0 to 50)" />
+      <input id={id('inp-film-grain')} class="crf-num-pill" type="number" min="0" max="50" step="1" bind:value={filmGrainDraft} onfocus={() => { filmGrainEditing = true; }} onblur={() => { filmGrainEditing = false; }} onchange={(event) => setFilmGrain(Number(event.currentTarget.value))} aria-label="AV1 Film Grain level (0 to 50)" />
     </div>
-    <input id={id('rng-film-grain')} class="full-range" type="range" min="0" max="50" step="1" value={recipe.film_grain ?? 0} oninput={(event) => setFilmGrain(Number(event.currentTarget.value))} aria-label="AV1 Film Grain level slider (0 to 50)" />
+    <input id={id('rng-film-grain')} class="full-range" type="range" min="0" max="50" step="1" bind:value={filmGrainDraft} onpointerdown={() => { filmGrainEditing = true; }} onpointerup={() => { filmGrainEditing = false; }} onpointercancel={() => { filmGrainEditing = false; }} onblur={() => { filmGrainEditing = false; }} onchange={(event) => setFilmGrain(Number(event.currentTarget.value))} aria-label="AV1 Film Grain level slider (0 to 50)" />
     <SegmentedControl
       variant="grid"
       columns={6}

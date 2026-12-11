@@ -1102,14 +1102,25 @@ impl MediaShackApp {
                     )
                     // Target Recipe + Destination
                     .when(vis.recipe, |el| {
+                        let jid_recipe = job.id.clone();
                         el.child(
                             div()
+                                .id(SharedString::from(format!("qp-rec-{row_i}")))
                                 .w(px(cols.recipe))
                                 .flex_shrink_0()
                                 .overflow_hidden()
                                 .flex()
                                 .flex_col()
                                 .min_w_0()
+                                .rounded(px(6.0))
+                                .px(px(4.0))
+                                .py(px(2.0))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(Palette::hover_bg()))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.open_job_recipe_modal(&jid_recipe, None, window, cx);
+                                }))
                                 .child(
                                     div()
                                         .text_xs()

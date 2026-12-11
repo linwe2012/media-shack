@@ -378,8 +378,19 @@
   {#if settingsView.updateDownloadedPath && !settingsView.updateDownloading}
     <div class="muted" style="font-size:12px;margin-top:8px;">Saved to <span class="mono">{settingsView.updateDownloadedPath}</span></div>
   {/if}
-  {#if update?.update_available && update.release_notes}
-    <div class="update-release-notes">{update.release_notes}</div>
+  {#if update?.update_available && ((update.update_notes?.length ?? 0) > 0 || update.release_notes)}
+    <div class="update-release-notes">
+      <div class="update-notes-heading">What&apos;s Changed</div>
+      {#if update.update_notes && update.update_notes.length > 0}
+        <ul class="update-notes-list">
+          {#each update.update_notes as note}
+            <li>{note}</li>
+          {/each}
+        </ul>
+      {:else}
+        <div class="update-notes-fallback">{update.release_notes}</div>
+      {/if}
+    </div>
   {/if}
 
   <div class="hairline-h settings-divider"></div>

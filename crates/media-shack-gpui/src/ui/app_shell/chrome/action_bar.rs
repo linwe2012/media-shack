@@ -86,24 +86,13 @@ impl MediaShackApp {
                                         })
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(ref id) = qid {
-                                            if let Err(err) =
-                                                this.backend.set_queue_tab_type(id, mode)
-                                            {
-                                                this.set_error(err);
-                                            }
+                                        if qid.is_some() {
                                             if mode == TabType::Explore
                                                 && this.filter.sort_by == SortBy::Order
                                             {
                                                 this.filter.sort_by = SortBy::SizeDesc;
                                             }
-                                            if mode == TabType::Organize {
-                                                this.refresh_organize_overview(id);
-                                            }
-                                            if mode == TabType::Playground {
-                                                this.playground_ensure_default_source(cx);
-                                            }
-                                            this.reload_meta_only(cx);
+                                            this.switch_active_tab_mode(mode, cx);
                                         }
                                     }))
                                     .child(lucide_icon(

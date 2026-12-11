@@ -18,6 +18,8 @@ pub struct UpdateCheckResult {
     pub update_available: bool,
     pub release_name: String,
     pub release_notes: String,
+    #[serde(default)]
+    pub update_notes: Vec<String>,
     pub html_url: String,
     pub published_at: Option<String>,
     pub asset_name: Option<String>,
@@ -101,6 +103,141 @@ pub fn is_newer_version(latest: &str, current: &str) -> bool {
         // Stable release (is_pre == false) is newer than a prerelease of the same tuple.
         std::cmp::Ordering::Equal => !l_pre && c_pre,
     }
+}
+
+fn strip_markdown_links(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(open_bracket) = rest.find('[') {
+        out.push_str(&rest[..open_bracket]);
+        let after_open = &rest[open_bracket + 1..];
+        if let Some(close_bracket) = after_open.find(']') {
+            let label = &after_open[..close_bracket];
+            let after_close = &after_open[close_bracket + 1..];
+            if let Some(after_paren) = after_close.strip_prefix('(') {
+                if let Some(close_paren) = after_paren.find(')') {
+                    out.push_str(label);
+                    rest = &after_paren[close_paren + 1..];
+                    continue;
+                }
+            }
+        }
+        out.push('[');
+        rest = after_open;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn clean_markdown_inline(input: &str) -> String {
+    let no_links = strip_markdown_links(input);
+    no_links
+        .replace("**", "")
+        .replace("__", "")
+        .replace('`', "")
+        .trim()
+        .to_string()
+}
+
+fn is_markdown_table_line(trimmed: &str) -> bool {
+    if trimmed.starts_with('|') && trimmed.ends_with('|') && trimmed.len() >= 2 {
+        return true;
+    }
+    let pipe_count = trimmed.bytes().filter(|&b| b == b'|').count();
+    if pipe_count >= 2 {
+        let is_sep = trimmed
+            .chars()
+            .all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'));
+        if is_sep || trimmed.starts_with('|') {
+            return true;
+        }
+    }
+    false
+}
+
+/// Extract human-readable update messages from a GitHub Release body, excluding
+/// the `## Downloads` section, Markdown download tables, and boilerplate links.
+pub fn extract_update_notes_without_downloads(raw: &str) -> Vec<String> {
+    let normalized = raw.replace("\r\n", "\n");
+    let mut items: Vec<String> = Vec::new();
+    let mut in_downloads_section = false;
+
+    for line in normalized.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+        if hashes > 0 && hashes <= 6 && trimmed.as_bytes().get(hashes) == Some(&b' ') {
+            let heading = clean_markdown_inline(&trimmed[hashes..]);
+            let lower = heading.to_ascii_lowercase();
+            if lower == "downloads" || lower.starts_with("downloads ") {
+                in_downloads_section = true;
+                continue;
+            }
+            in_downloads_section = false;
+            if matches!(
+                lower.as_str(),
+                "what's changed" | "whats changed" | "changelog" | "changes" | "release notes"
+            ) {
+                continue;
+            }
+            if !heading.is_empty() {
+                items.push(heading);
+            }
+            continue;
+        }
+
+        if in_downloads_section || is_markdown_table_line(trimmed) {
+            continue;
+        }
+
+        let stripped_bullet = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .or_else(|| trimmed.strip_prefix("+ "))
+            .or_else(|| trimmed.strip_prefix("• "))
+            .unwrap_or(trimmed);
+
+        let cleaned = clean_markdown_inline(stripped_bullet);
+        if cleaned.is_empty() {
+            continue;
+        }
+
+        let lower = cleaned.to_ascii_lowercase();
+        if lower.starts_with("full changelog:") {
+            continue;
+        }
+
+        let base_key = cleaned
+            .rsplit_once(" (")
+            .map(|(prefix, _)| prefix.trim())
+            .unwrap_or(cleaned.as_str())
+            .to_ascii_lowercase();
+        let duplicate = items.iter().any(|existing| {
+            let ex_key = existing
+                .rsplit_once(" (")
+                .map(|(prefix, _)| prefix.trim())
+                .unwrap_or(existing.as_str())
+                .to_ascii_lowercase();
+            ex_key == base_key
+        });
+        if !duplicate {
+            items.push(cleaned);
+        }
+    }
+
+    items
+}
+
+/// Format cleaned update notes (without the download table) as a plain-text bulleted list.
+pub fn format_release_notes_without_downloads(raw: &str) -> String {
+    extract_update_notes_without_downloads(raw)
+        .into_iter()
+        .map(|item| format!("• {item}"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 pub fn is_portable_install_dir(exe_dir: &Path) -> bool {
@@ -278,6 +415,10 @@ pub fn check_latest_release_for_product(
         .into_json()
         .map_err(|e| format!("Invalid response from GitHub Releases API: {e}"))?;
 
+    let raw_body = rel.body.unwrap_or_default();
+    let update_notes = extract_update_notes_without_downloads(&raw_body);
+    let release_notes = format_release_notes_without_downloads(&raw_body);
+
     if rel.draft || rel.prerelease {
         return Ok(UpdateCheckResult {
             current_version: current.clone(),
@@ -285,7 +426,8 @@ pub fn check_latest_release_for_product(
             tag_name: rel.tag_name,
             update_available: false,
             release_name: rel.name.unwrap_or_default(),
-            release_notes: rel.body.unwrap_or_default(),
+            release_notes,
+            update_notes,
             html_url: rel
                 .html_url
                 .unwrap_or_else(|| GITHUB_RELEASES_PAGE.to_string()),
@@ -310,7 +452,8 @@ pub fn check_latest_release_for_product(
             .name
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(rel.tag_name),
-        release_notes: rel.body.unwrap_or_default(),
+        release_notes,
+        update_notes,
         html_url: rel
             .html_url
             .unwrap_or_else(|| GITHUB_RELEASES_PAGE.to_string()),
@@ -1530,6 +1673,69 @@ mod tests {
                 .unwrap()
                 .name,
             "Media Shack_0.3.10_x64-setup.exe"
+        );
+    }
+
+    #[test]
+    fn extracts_update_notes_excluding_download_table() {
+        let body = r#"Transcode Playground & update notes
+
+## Downloads
+
+| Platform | Edition | Download |
+| --- | --- | --- |
+| macOS (Apple Silicon) | Standard (Tauri) | [Media-Shack_0.4.48_aarch64.dmg](https://example.invalid/release/mac.dmg) |
+| Windows (x64) | Native (GPUI) | [Media-Shack-GPUI_0.4.48_windows-x64.zip](https://example.invalid/release/win.zip) |
+
+## What's Changed
+
+- Add **Transcode Playground** with synchronized playback and seek bar (a1b2c3d)
+- Fix `GPUI` software update notes display ([PR #42](https://example.invalid/pull/42))
+
+**Full Changelog**: https://example.invalid/compare/v0.4.47...v0.4.48
+"#;
+
+        let notes = extract_update_notes_without_downloads(body);
+        assert_eq!(
+            notes,
+            vec![
+                "Transcode Playground & update notes".to_string(),
+                "Add Transcode Playground with synchronized playback and seek bar (a1b2c3d)"
+                    .to_string(),
+                "Fix GPUI software update notes display (PR #42)".to_string(),
+            ]
+        );
+
+        let formatted = format_release_notes_without_downloads(body);
+        assert!(!formatted.contains("Downloads"));
+        assert!(!formatted.contains("| Platform |"));
+        assert!(!formatted.contains("example.invalid"));
+        assert!(!formatted.contains("Full Changelog"));
+        assert!(formatted.contains("• Add Transcode Playground"));
+    }
+
+    #[test]
+    fn deduplicates_tag_message_matching_commit_bullet() {
+        let body = r#"Fix updater changelog list
+
+## Downloads
+
+| Platform | Download |
+| --- | --- |
+| Windows | [installer.zip](https://example.invalid/installer.zip) |
+
+## What's Changed
+
+- Fix updater changelog list (9f8e7d6)
+- Show update notes in GPUI settings (1a2b3c4)
+"#;
+        let notes = extract_update_notes_without_downloads(body);
+        assert_eq!(
+            notes,
+            vec![
+                "Fix updater changelog list".to_string(),
+                "Show update notes in GPUI settings (1a2b3c4)".to_string(),
+            ]
         );
     }
 }

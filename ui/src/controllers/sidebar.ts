@@ -1,4 +1,5 @@
 import type {
+  AppSnapshot,
   EncodeRecipe,
   JobProgressEvent,
   JobRecord,
@@ -36,13 +37,22 @@ export interface SidebarController {
   renderModeConfigPanel: (q: QueueTab, mode: WorkspaceMode, jobs: JobRecord[]) => void;
   renderModeInspectPanel: (q: QueueTab, mode: WorkspaceMode, jobs: JobRecord[]) => void;
   patchActiveQueueSettings: (mutator: (patch: QueueSettingsPatch) => void, queueId?: string) => Promise<void>;
+  reconcilePendingQueueSettings: (snap: AppSnapshot, startedSeq: number) => void;
   syncRunningEncodes: () => void;
   syncFooterTasks: () => void;
   renderFooter: () => void;
 }
 
+interface PendingQueueSettings {
+  queue: QueueTab;
+  version: number;
+  inFlight: number;
+  minSnapshotSeq: number;
+}
+
 export function createSidebarController(ctx: AppContext): SidebarController {
   const settingsWrites = new Map<string, Promise<void>>();
+  const pendingQueueSettings = new Map<string, PendingQueueSettings>();
   let nextEncodeRunSeq = 1;
 
   function renderSidebar() {
@@ -143,9 +153,7 @@ export function createSidebarController(ctx: AppContext): SidebarController {
         await ctx.invoke("set_parallel_encode_limit", { limit });
         await ctx.refreshSnapshot();
       },
-      selectProfile: async (profileId) => {
-        await ctx.invoke("select_profile_for_queue", { queueId: q.id, profileId: profileId || null });
-      },
+      selectProfile: (profileId) => selectProfileForQueue(q.id, profileId || null),
       manageProfiles: ctx.openProfilesModal,
       applyWaiting: async () => {
         const selected = waiting.filter((job) => ctx.queueCheckedIds.has(job.id));
@@ -640,38 +648,194 @@ export function createSidebarController(ctx: AppContext): SidebarController {
     }
   }
 
+  function buildOptimisticQueue(base: QueueTab, patch: QueueSettingsPatch): QueueTab {
+    const nextRecipe: EncodeRecipe = {
+      ...patch.recipe,
+      compat_overrides: patch.recipe.compat_overrides ? { ...patch.recipe.compat_overrides } : undefined,
+    };
+    const nextOutput = { ...defaultOutputConfig(), ...patch.output_config };
+    const changed =
+      JSON.stringify(base.recipe) !== JSON.stringify(nextRecipe) ||
+      base.priority !== patch.priority ||
+      base.recursive_import !== patch.recursive_import ||
+      base.destination_root !== patch.destination_root ||
+      JSON.stringify(base.output_config) !== JSON.stringify(nextOutput) ||
+      base.keep_awake !== patch.keep_awake ||
+      base.error_policy !== patch.error_policy ||
+      base.min_savings_enabled !== patch.min_savings_enabled ||
+      Math.abs((base.min_savings_pct ?? 0) - patch.min_savings_pct) > Number.EPSILON ||
+      Math.abs((base.min_savings_mb ?? 0) - patch.min_savings_mb) > Number.EPSILON ||
+      base.cleanup_policy !== patch.cleanup_policy ||
+      base.full_decode_verify !== patch.full_decode_verify;
+    return {
+      ...base,
+      recipe: nextRecipe,
+      priority: patch.priority,
+      recursive_import: patch.recursive_import,
+      destination_root: patch.destination_root,
+      output_config: nextOutput,
+      keep_awake: patch.keep_awake,
+      error_policy: patch.error_policy,
+      min_savings_enabled: patch.min_savings_enabled,
+      min_savings_pct: patch.min_savings_pct,
+      min_savings_mb: patch.min_savings_mb,
+      cleanup_policy: patch.cleanup_policy,
+      full_decode_verify: patch.full_decode_verify,
+      profile_id: changed ? null : base.profile_id,
+      profile_name: changed ? null : base.profile_name,
+    };
+  }
+
+  function applyQueueToSnapshot(id: string, nextQueue: QueueTab): void {
+    const latestSnap = ctx.getSnapshot();
+    if (!latestSnap) return;
+    const index = latestSnap.queues.findIndex((entry) => entry.id === id);
+    if (index < 0) return;
+    // Never let an encode-settings write clobber a concurrent mode switch (e.g. Encode -> Playground).
+    latestSnap.queues[index] = {
+      ...nextQueue,
+      tab_type: latestSnap.queues[index].tab_type,
+    };
+    if (ctx.activeQueue()?.id === id) renderSidebar();
+  }
+
+  function reconcilePendingQueueSettings(snap: AppSnapshot, startedSeq: number): void {
+    if (pendingQueueSettings.size === 0) return;
+    for (const [qid, entry] of Array.from(pendingQueueSettings.entries())) {
+      const index = snap.queues.findIndex((q) => q.id === qid);
+      if (index < 0) {
+        pendingQueueSettings.delete(qid);
+        continue;
+      }
+      if (entry.inFlight > 0 || startedSeq < entry.minSnapshotSeq) {
+        snap.queues[index] = {
+          ...entry.queue,
+          tab_type: snap.queues[index].tab_type,
+        };
+      } else {
+        pendingQueueSettings.delete(qid);
+      }
+    }
+  }
+
+  function selectProfileForQueue(id: string, profileId: string | null): Promise<void> {
+    const snapshot = ctx.getSnapshot();
+    const baseQueue = pendingQueueSettings.get(id)?.queue ?? snapshot?.queues.find((entry) => entry.id === id);
+    if (!baseQueue) return Promise.resolve();
+    const prevPending = pendingQueueSettings.get(id);
+    const myVersion = (prevPending?.version ?? 0) + 1;
+    const profile = profileId ? snapshot?.profiles.find((p) => p.id === profileId) ?? null : null;
+    const optimistic: QueueTab = {
+      ...baseQueue,
+      profile_id: profileId,
+      profile_name: profile?.name ?? (profileId ? baseQueue.profile_name : null),
+    };
+    pendingQueueSettings.set(id, {
+      queue: optimistic,
+      version: myVersion,
+      inFlight: (prevPending?.inFlight ?? 0) + 1,
+      minSnapshotSeq: Number.MAX_SAFE_INTEGER,
+    });
+    applyQueueToSnapshot(id, optimistic);
+
+    const previous = settingsWrites.get(id) ?? Promise.resolve();
+    const write = previous.catch(() => {}).then(async () => {
+      try {
+        const updated = await ctx.invoke<QueueTab>("select_profile_for_queue", { queueId: id, profileId });
+        const cur = pendingQueueSettings.get(id);
+        if (cur) {
+          cur.inFlight = Math.max(0, cur.inFlight - 1);
+          if (cur.version === myVersion && updated?.id === id) {
+            cur.queue = updated;
+            cur.minSnapshotSeq = ctx.getSnapshotSeq() + 1;
+            applyQueueToSnapshot(id, updated);
+          }
+        } else if (updated?.id === id) {
+          applyQueueToSnapshot(id, updated);
+        }
+      } catch (err) {
+        const cur = pendingQueueSettings.get(id);
+        if (cur) {
+          cur.inFlight = Math.max(0, cur.inFlight - 1);
+          if (cur.version === myVersion) {
+            pendingQueueSettings.delete(id);
+            void ctx.refreshSnapshot();
+          }
+        }
+        throw err;
+      }
+    });
+    settingsWrites.set(id, write);
+    return write.finally(() => {
+      if (settingsWrites.get(id) === write) settingsWrites.delete(id);
+    });
+  }
+
   function patchActiveQueueSettings(mutator: (patch: QueueSettingsPatch) => void, queueId?: string): Promise<void> {
     const active = ctx.activeQueue();
     if (!active || (queueId && active.id !== queueId)) return Promise.resolve();
     const id = active.id;
+    const snapshot = ctx.getSnapshot();
+    const baseQueue = pendingQueueSettings.get(id)?.queue ?? snapshot?.queues.find((entry) => entry.id === id);
+    if (!baseQueue) return Promise.resolve();
+
+    const patch: QueueSettingsPatch = {
+      recipe: {
+        ...baseQueue.recipe,
+        compat_overrides: baseQueue.recipe.compat_overrides ? { ...baseQueue.recipe.compat_overrides } : undefined,
+      },
+      priority: baseQueue.priority,
+      recursive_import: baseQueue.recursive_import,
+      destination_root: baseQueue.destination_root,
+      output_config: { ...defaultOutputConfig(), ...baseQueue.output_config },
+      keep_awake: baseQueue.keep_awake,
+      error_policy: baseQueue.error_policy,
+      min_savings_enabled: baseQueue.min_savings_enabled,
+      min_savings_pct: baseQueue.min_savings_pct,
+      min_savings_mb: baseQueue.min_savings_mb || 0,
+      cleanup_policy: baseQueue.cleanup_policy,
+      full_decode_verify: baseQueue.full_decode_verify,
+    };
+    mutator(patch);
+    patch.recipe.is_custom = isCustomRecipe(patch.recipe);
+
+    const optimistic = buildOptimisticQueue(baseQueue, patch);
+    const prevPending = pendingQueueSettings.get(id);
+    const myVersion = (prevPending?.version ?? 0) + 1;
+    pendingQueueSettings.set(id, {
+      queue: optimistic,
+      version: myVersion,
+      inFlight: (prevPending?.inFlight ?? 0) + 1,
+      minSnapshotSeq: Number.MAX_SAFE_INTEGER,
+    });
+    applyQueueToSnapshot(id, optimistic);
+
     const previous = settingsWrites.get(id) ?? Promise.resolve();
     const write = previous.catch(() => {}).then(async () => {
-      const snapshot = ctx.getSnapshot();
-      const queue = snapshot?.queues.find((entry) => entry.id === id);
-      if (!queue) return;
-      const patch: QueueSettingsPatch = {
-        recipe: { ...queue.recipe },
-        priority: queue.priority,
-        recursive_import: queue.recursive_import,
-        destination_root: queue.destination_root,
-        output_config: { ...defaultOutputConfig(), ...queue.output_config },
-        keep_awake: queue.keep_awake,
-        error_policy: queue.error_policy,
-        min_savings_enabled: queue.min_savings_enabled,
-        min_savings_pct: queue.min_savings_pct,
-        min_savings_mb: queue.min_savings_mb || 0,
-        cleanup_policy: queue.cleanup_policy,
-        full_decode_verify: queue.full_decode_verify,
-      };
-      mutator(patch);
-      patch.recipe.is_custom = isCustomRecipe(patch.recipe);
-      const updated = await ctx.invoke<QueueTab>("update_queue_settings", { queueId: id, patch });
-      const latestSnap = ctx.getSnapshot();
-      if (!latestSnap || updated?.id !== id) return;
-      const index = latestSnap.queues.findIndex((entry) => entry.id === id);
-      if (index < 0) return;
-      latestSnap.queues[index] = updated;
-      if (ctx.activeQueue()?.id === id) renderSidebar();
+      try {
+        const updated = await ctx.invoke<QueueTab>("update_queue_settings", { queueId: id, patch });
+        const cur = pendingQueueSettings.get(id);
+        if (cur) {
+          cur.inFlight = Math.max(0, cur.inFlight - 1);
+          if (cur.version === myVersion && updated?.id === id) {
+            cur.queue = updated;
+            cur.minSnapshotSeq = ctx.getSnapshotSeq() + 1;
+            applyQueueToSnapshot(id, updated);
+          }
+        } else if (updated?.id === id) {
+          applyQueueToSnapshot(id, updated);
+        }
+      } catch (err) {
+        const cur = pendingQueueSettings.get(id);
+        if (cur) {
+          cur.inFlight = Math.max(0, cur.inFlight - 1);
+          if (cur.version === myVersion) {
+            pendingQueueSettings.delete(id);
+            void ctx.refreshSnapshot();
+          }
+        }
+        throw err;
+      }
     });
     settingsWrites.set(id, write);
     return write.finally(() => {
@@ -915,6 +1079,7 @@ export function createSidebarController(ctx: AppContext): SidebarController {
     renderModeConfigPanel,
     renderModeInspectPanel,
     patchActiveQueueSettings,
+    reconcilePendingQueueSettings,
     syncRunningEncodes,
     syncFooterTasks,
     renderFooter,

@@ -11,7 +11,51 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::Duration;
+
+const WIPE_MIN_RATIO: f64 = 0.02;
+const WIPE_MAX_RATIO: f64 = 0.98;
+
+/// Returns `(offset_x, rendered_w)` in local stage coordinates for an image
+/// rendered either at 1:1 (`zoom_100 = true`) or `ObjectFit::Contain` inside `(stage_w, stage_h)`.
+pub(crate) fn contained_image_x_span(
+    stage_w: f32,
+    stage_h: f32,
+    img_w: f32,
+    img_h: f32,
+    zoom_100: bool,
+) -> (f32, f32) {
+    if zoom_100 {
+        let w = if img_w > 0.0 { img_w } else { stage_w.max(1.0) };
+        return (0.0, w.max(1.0));
+    }
+    let sw = stage_w.max(1.0);
+    let sh = stage_h.max(1.0);
+    if img_w <= 0.0 || img_h <= 0.0 {
+        return (0.0, sw);
+    }
+    let scale = (sw / img_w).min(sh / img_h);
+    let rendered_w = (img_w * scale).min(sw).max(1.0);
+    let offset_x = ((sw - rendered_w) * 0.5).max(0.0);
+    (offset_x, rendered_w)
+}
+
+/// Converts a window-space pointer X coordinate into a clamped wipe ratio in `[0.02, 0.98]`.
+pub(crate) fn wipe_ratio_from_pointer_x(
+    mouse_x: f32,
+    stage_origin_x: f32,
+    stage_w: f32,
+    stage_h: f32,
+    img_w: f32,
+    img_h: f32,
+    zoom_100: bool,
+) -> f64 {
+    let (offset_x, rendered_w) = contained_image_x_span(stage_w, stage_h, img_w, img_h, zoom_100);
+    let local_x = mouse_x - stage_origin_x - offset_x;
+    (f64::from(local_x) / f64::from(rendered_w)).clamp(WIPE_MIN_RATIO, WIPE_MAX_RATIO)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CompareExpandedPane {
@@ -39,6 +83,8 @@ pub struct PreviewCompareState {
     pub play_gen: u64,
     pub expanded_pane: CompareExpandedPane,
     pub wipe_ratio: f64,
+    pub wipe_dragging: Rc<Cell<bool>>,
+    pub wipe_stage_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub show_delta: bool,
     pub viz_mode: DeltaVizMode,
     pub full_res: bool,
@@ -71,6 +117,8 @@ impl Default for PreviewCompareState {
             play_gen: 0,
             expanded_pane: CompareExpandedPane::Split,
             wipe_ratio: 0.5,
+            wipe_dragging: Rc::new(Cell::new(false)),
+            wipe_stage_bounds: Rc::new(Cell::new(Bounds::default())),
             show_delta: true,
             viz_mode: DeltaVizMode::Rgb,
             full_res: false,
@@ -144,13 +192,40 @@ impl MediaShackApp {
             .compare_state
             .timestamp_secs
             .clamp(0.0, max_d as f64) as f32;
-        let wipe = self.preview.compare_state.wipe_ratio.clamp(0.05, 0.95) as f32;
         self.preview.compare_seek_slider.update(cx, |s, cx| {
             s.sync_range_and_value(0.0, max_d, pos, cx);
         });
-        self.preview.compare_wipe_slider.update(cx, |s, cx| {
-            s.sync_range_and_value(0.05, 0.95, wipe, cx);
-        });
+    }
+
+    fn update_compare_wipe_from_x(&mut self, mouse_x: Pixels, cx: &mut Context<Self>) {
+        let bounds = self.preview.compare_state.wipe_stage_bounds.get();
+        let stage_w: f32 = bounds.size.width.into();
+        let stage_h: f32 = bounds.size.height.into();
+        if stage_w <= 0.0 {
+            return;
+        }
+        let (img_w, img_h) = self
+            .preview
+            .compare_state
+            .frames
+            .as_ref()
+            .and_then(|f| f.orig_bgra.as_ref().or(f.enc_bgra.as_ref()))
+            .map(|img| (img.width() as f32, img.height() as f32))
+            .unwrap_or((stage_w, stage_h));
+        let origin_x: f32 = bounds.origin.x.into();
+        let ratio = wipe_ratio_from_pointer_x(
+            mouse_x.into(),
+            origin_x,
+            stage_w,
+            stage_h,
+            img_w,
+            img_h,
+            self.preview.compare_state.zoom_100,
+        );
+        if (self.preview.compare_state.wipe_ratio - ratio).abs() > 1e-4 {
+            self.preview.compare_state.wipe_ratio = ratio;
+            cx.notify();
+        }
     }
 
     pub(super) fn sync_inline_compare_slider(&self, cx: &mut Context<Self>) {
@@ -942,6 +1017,8 @@ impl MediaShackApp {
             play_gen: self.preview.compare_state.play_gen.wrapping_add(1),
             expanded_pane: CompareExpandedPane::Split,
             wipe_ratio: 0.5,
+            wipe_dragging: Rc::new(Cell::new(false)),
+            wipe_stage_bounds: Rc::new(Cell::new(Bounds::default())),
             show_delta: true,
             viz_mode: keep_viz,
             full_res: false,
@@ -1790,13 +1867,7 @@ impl MediaShackApp {
                         .overflow_hidden()
                         .gap(px(10.0))
                         .when(cs.expanded_pane == CompareExpandedPane::Wipe, |d| {
-                            d.child(frame_pane(
-                                "cmp-pane-wipe",
-                                "Split Wipe (Original ◀ | ▶ Encoded)",
-                                wipe_image,
-                                cs.loading,
-                                cs.zoom_100,
-                            ))
+                            d.child(self.render_compare_wipe_pane(wipe_image, cs, cx))
                         })
                         .when(
                             matches!(
@@ -1857,27 +1928,7 @@ impl MediaShackApp {
                             },
                         ),
                 )
-                .when(cs.expanded_pane == CompareExpandedPane::Wipe, |d| {
-                    d.child(
-                        div()
-                            .flex()
-                            .flex_shrink_0()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(Palette::muted())
-                                    .child(format!("Wipe {:.0}%", cs.wipe_ratio * 100.0)),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(self.preview.compare_wipe_slider.clone()),
-                            ),
-                    )
-                })
+
                 // Continuous draggable timeline progress bar
                 .child(
                     div()
@@ -2004,6 +2055,251 @@ impl MediaShackApp {
                         ),
                 ),
         )
+    }
+
+    fn render_compare_wipe_pane(
+        &self,
+        wipe_image: Option<std::sync::Arc<RenderImage>>,
+        cs: &PreviewCompareState,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let ratio = cs.wipe_ratio.clamp(WIPE_MIN_RATIO, WIPE_MAX_RATIO);
+        let bounds_cell = cs.wipe_stage_bounds.clone();
+        let dragging_cell = cs.wipe_dragging.clone();
+        let entity_handle = cx.entity().clone();
+        let (nat_w, nat_h) = wipe_image
+            .as_ref()
+            .map(|rimg| {
+                let sz = rimg.size(0);
+                (sz.width.0.max(1) as f32, sz.height.0.max(1) as f32)
+            })
+            .unwrap_or((0.0, 0.0));
+        let stage_bounds = bounds_cell.get();
+        let stage_w: f32 = stage_bounds.size.width.into();
+        let stage_h: f32 = stage_bounds.size.height.into();
+        let divider_left: Option<Pixels> = if cs.zoom_100 && nat_w > 0.0 {
+            Some(px((nat_w * ratio as f32 - 1.0).max(0.0)))
+        } else if stage_w > 0.0 {
+            let (offset_x, rendered_w) =
+                contained_image_x_span(stage_w, stage_h, nat_w, nat_h, false);
+            Some(px((offset_x + rendered_w * ratio as f32 - 1.0).max(0.0)))
+        } else {
+            None
+        };
+
+        let bounds_for_canvas = bounds_cell.clone();
+        let drag_for_canvas = dragging_cell.clone();
+        let ent_for_canvas = entity_handle.clone();
+        let drag_tracker = canvas(
+            move |bounds, _window, _cx| {
+                bounds_for_canvas.set(bounds);
+            },
+            move |_bounds, (), window, _cx| {
+                let drag_move = drag_for_canvas.clone();
+                let ent_move = ent_for_canvas.clone();
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _window, cx| {
+                    if phase == DispatchPhase::Bubble && drag_move.get() {
+                        if ev.pressed_button == Some(MouseButton::Left) {
+                            let mx = ev.position.x;
+                            let _ = ent_move.update(cx, |app, cx| {
+                                app.update_compare_wipe_from_x(mx, cx);
+                            });
+                        } else {
+                            drag_move.set(false);
+                        }
+                    }
+                });
+                let drag_up = drag_for_canvas.clone();
+                window.on_mouse_event(move |_ev: &MouseUpEvent, phase, _window, _cx| {
+                    if phase == DispatchPhase::Bubble && drag_up.get() {
+                        drag_up.set(false);
+                    }
+                });
+            },
+        )
+        .size_full();
+
+        let divider_overlay = {
+            let mut line = div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .w(px(2.0))
+                .bg(rgba(0xFFFFFFEE))
+                .shadow_md();
+            line = if let Some(lx) = divider_left {
+                line.left(lx)
+            } else {
+                line.left(relative(ratio as f32))
+            };
+            line.child(
+                div()
+                    .absolute()
+                    .top(relative(0.5))
+                    .left(px(-13.0))
+                    .mt(px(-14.0))
+                    .w(px(28.0))
+                    .h(px(28.0))
+                    .rounded_full()
+                    .bg(rgba(0x0F172AE0))
+                    .border_1()
+                    .border_color(rgba(0xFFFFFFEE))
+                    .shadow_md()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(0xFFFFFF))
+                    .child("↔"),
+            )
+        };
+
+        let drag_down = dragging_cell.clone();
+        let loading = cs.loading;
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .h_full()
+            .min_w_0()
+            .min_h_0()
+            .rounded(px(9.0))
+            .bg(Palette::canvas())
+            .border_1()
+            .border_color(Palette::border())
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .bg(Palette::surface_elevated())
+                    .border_b_1()
+                    .border_color(Palette::border())
+                    .text_xs()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(Palette::text())
+                            .child("Split Wipe (Original ◀ | ▶ Encoded)"),
+                    )
+                    .child(
+                        div()
+                            .text_color(Palette::muted())
+                            .child(format!("{:.0}% · Drag on image to wipe", ratio * 100.0)),
+                    ),
+            )
+            .child(if cs.zoom_100 {
+                div()
+                    .id("cmp-pane-wipe")
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .p(px(6.0))
+                    .when_some(wipe_image, |d, rimg| {
+                        d.child(
+                            div()
+                                .relative()
+                                .w(px(nat_w))
+                                .h(px(nat_h))
+                                .cursor_col_resize()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                                        drag_down.set(true);
+                                        cx.stop_propagation();
+                                        this.update_compare_wipe_from_x(ev.position.x, cx);
+                                    }),
+                                )
+                                .child(img(rimg).w(px(nat_w)).h(px(nat_h)))
+                                .child(divider_overlay)
+                                .child(div().absolute().inset_0().child(drag_tracker)),
+                        )
+                    })
+                    .when(loading, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(px(8.0))
+                                .left(px(8.0))
+                                .px(px(10.0))
+                                .py(px(4.0))
+                                .rounded_full()
+                                .bg(rgba(0x000000A8))
+                                .border_1()
+                                .border_color(rgba(0xFFFFFF2E))
+                                .text_xs()
+                                .text_color(rgb(0xE4E4E7))
+                                .child("Decoding frame…"),
+                        )
+                    })
+                    .overflow_scrollbar()
+                    .into_any_element()
+            } else {
+                let has_image = wipe_image.is_some();
+                div()
+                    .relative()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .p(px(6.0))
+                    .child(
+                        div()
+                            .relative()
+                            .flex()
+                            .size_full()
+                            .items_center()
+                            .justify_center()
+                            .cursor_col_resize()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                                    drag_down.set(true);
+                                    cx.stop_propagation();
+                                    this.update_compare_wipe_from_x(ev.position.x, cx);
+                                }),
+                            )
+                            .when_some(wipe_image, |d, rimg| {
+                                d.child(
+                                    img(rimg)
+                                        .w_full()
+                                        .h_full()
+                                        .max_w_full()
+                                        .max_h_full()
+                                        .object_fit(ObjectFit::Contain),
+                                )
+                            })
+                            .when(has_image, |d| d.child(divider_overlay))
+                            .child(div().absolute().inset_0().child(drag_tracker)),
+                    )
+                    .when(loading, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(px(8.0))
+                                .left(px(8.0))
+                                .px(px(10.0))
+                                .py(px(4.0))
+                                .rounded_full()
+                                .bg(rgba(0x000000A8))
+                                .border_1()
+                                .border_color(rgba(0xFFFFFF2E))
+                                .text_xs()
+                                .text_color(rgb(0xE4E4E7))
+                                .child("Decoding frame…"),
+                        )
+                    })
+                    .into_any_element()
+            })
     }
 }
 
@@ -2162,4 +2458,40 @@ fn inline_delta_pane(
                     )
                 }),
         )
+}
+
+#[cfg(test)]
+mod wipe_geometry_tests {
+    use super::{contained_image_x_span, wipe_ratio_from_pointer_x};
+
+    #[test]
+    fn contained_image_x_span_handles_landscape_portrait_and_zoom() {
+        // 16:9 image inside 800x450 stage fills full width.
+        let (ox, rw) = contained_image_x_span(800.0, 450.0, 1920.0, 1080.0, false);
+        assert!((ox - 0.0).abs() < 1e-3);
+        assert!((rw - 800.0).abs() < 1e-3);
+
+        // Portrait 9:16 image inside 800x400 stage is pillarboxed to width 225 centered at x=287.5.
+        let (ox, rw) = contained_image_x_span(800.0, 400.0, 900.0, 1600.0, false);
+        assert!((rw - 225.0).abs() < 1e-3);
+        assert!((ox - 287.5).abs() < 1e-3);
+
+        // Zoom 100% uses natural image width with zero offset.
+        let (ox, rw) = contained_image_x_span(800.0, 400.0, 1920.0, 1080.0, true);
+        assert!((ox - 0.0).abs() < 1e-3);
+        assert!((rw - 1920.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn wipe_ratio_from_pointer_x_maps_pillarboxed_edges_and_clamps() {
+        // Stage origin=100, size=800x400, portrait image 900x1600 -> rendered x in [387.5, 612.5].
+        let mid = wipe_ratio_from_pointer_x(500.0, 100.0, 800.0, 400.0, 900.0, 1600.0, false);
+        assert!((mid - 0.5).abs() < 1e-4);
+
+        let left_clamp = wipe_ratio_from_pointer_x(100.0, 100.0, 800.0, 400.0, 900.0, 1600.0, false);
+        assert!((left_clamp - 0.02).abs() < 1e-6);
+
+        let right_clamp = wipe_ratio_from_pointer_x(900.0, 100.0, 800.0, 400.0, 900.0, 1600.0, false);
+        assert!((right_clamp - 0.98).abs() < 1e-6);
+    }
 }

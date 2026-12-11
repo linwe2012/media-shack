@@ -1723,6 +1723,7 @@ pub struct JobRowSummary {
     pub status: JobStatus,
     pub is_queued: bool,
     pub is_replaced: bool,
+    pub needs_probe: bool,
     pub input_bytes: u64,
     pub output_bytes: Option<u64>,
     pub video_codec: String,
@@ -1790,7 +1791,12 @@ impl Database {
                                 OR EXISTS (SELECT 1 FROM job_attempts ja WHERE ja.job_id = jobs.id AND ja.status = 'encoded' AND ja.partial_path IS NOT NULL)
                             ))
                         ) THEN 1 ELSE 0 END AS is_queued,
-                        CASE WHEN cleanup_outcome = 'trashed' THEN 1 ELSE 0 END AS is_replaced
+                        CASE WHEN cleanup_outcome = 'trashed' THEN 1 ELSE 0 END AS is_replaced,
+                        CASE WHEN probe_json IS NULL
+                             AND error_message IS NULL
+                             AND status IN ('listed', 'ready', 'queued', 'probing')
+                             AND source_path NOT LIKE 'mock://%'
+                        THEN 1 ELSE 0 END AS needs_probe
                  FROM jobs
                  WHERE queue_id = ?1
                  ORDER BY position ASC, created_at ASC, id ASC",
@@ -1812,6 +1818,7 @@ impl Database {
                     status: JobStatus::from_str(&st_s),
                     is_queued: r.get::<_, i64>(14)? != 0,
                     is_replaced: r.get::<_, i64>(15)? != 0,
+                    needs_probe: r.get::<_, i64>(16)? != 0,
                     input_bytes: r.get::<_, i64>(6)?.max(0) as u64,
                     output_bytes: r.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u64),
                     video_codec,
@@ -1986,6 +1993,67 @@ mod media_path_tests {
         assert!(!db
             .is_authorized_job_media_path("/nonexistent/unauthorized.mp4", true)
             .unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn job_row_summary_needs_probe_matches_backend_predicate() {
+        let dir = std::env::temp_dir().join(format!("ms-db-needs-probe-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db = Database::open(&dir).expect("open db");
+        let queue = db.list_queues().expect("queues").remove(0);
+
+        // 1. Unprobed Listed local job without error -> needs_probe == true
+        let mut j_pending = make_test_job(&queue.id, "job-pending", "/tmp/a.mp4", "/tmp/a.mkv");
+        j_pending.status = JobStatus::Listed;
+        j_pending.probe = None;
+        j_pending.error_message = None;
+
+        // 2. Unprobed NeedsAttention job with error -> needs_probe == false
+        let mut j_failed = make_test_job(&queue.id, "job-failed", "/tmp/b.mp4", "/tmp/b.mkv");
+        j_failed.status = JobStatus::NeedsAttention;
+        j_failed.probe = None;
+        j_failed.error_message = Some("ffprobe failed".to_string());
+
+        // 3. Already probed Listed job with no video stream / no duration -> needs_probe == false
+        let mut j_probed_empty = make_test_job(&queue.id, "job-probed-empty", "/tmp/c.mp4", "/tmp/c.mkv");
+        j_probed_empty.status = JobStatus::Listed;
+        j_probed_empty.probe = Some(ProbeResult {
+            format: FormatInfo {
+                format_name: "mp4".into(),
+                format_long_name: None,
+                duration_secs: None,
+                size_bytes: None,
+                bit_rate: None,
+                tags: Default::default(),
+            },
+            streams: vec![],
+            chapters: vec![],
+        });
+
+        // 4. Unprobed Completed job -> needs_probe == false
+        let mut j_completed = make_test_job(&queue.id, "job-completed", "/tmp/d.mp4", "/tmp/d.mkv");
+        j_completed.status = JobStatus::Completed;
+        j_completed.probe = None;
+
+        // 5. Unprobed Listed mock:// job -> needs_probe == false
+        let mut j_mock = make_test_job(&queue.id, "job-mock", "mock://demo/e.mp4", "/tmp/e.mkv");
+        j_mock.status = JobStatus::Listed;
+        j_mock.probe = None;
+
+        for j in [&j_pending, &j_failed, &j_probed_empty, &j_completed, &j_mock] {
+            db.upsert_job(j).expect("upsert job");
+        }
+
+        let rows = db.list_job_rows_for_queue(&queue.id).expect("list rows");
+        let by_id: std::collections::HashMap<_, _> = rows.into_iter().map(|r| (r.id.clone(), r)).collect();
+
+        assert!(by_id["job-pending"].needs_probe);
+        assert!(!by_id["job-failed"].needs_probe);
+        assert!(!by_id["job-probed-empty"].needs_probe);
+        assert!(!by_id["job-completed"].needs_probe);
+        assert!(!by_id["job-mock"].needs_probe);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

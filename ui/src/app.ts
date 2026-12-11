@@ -13,7 +13,12 @@ import type { AppSnapshot, QueueTab, JobRecord, JobProgressEvent, SpeedSample, P
 import { encodeState, type ColFilterPopoverView } from './encode/encode-state.svelte';
 import { queuePageState } from './encode/queue-page-state.svelte';
 import { editWorkspaceState, type VideoOpProgress } from './edit/edit-workspace.svelte';
-import { playgroundWorkspaceState, type PlaygroundSession } from './playground/playground-workspace.svelte';
+import {
+  addPlaygroundSources,
+  playgroundWorkspaceState,
+  recordPlaygroundSession,
+  type PlaygroundSession,
+} from './playground/playground-workspace.svelte';
 import { repairWorkspaceState } from './repair/repair-workspace.svelte';
 import { sidebarState } from './sidebar/sidebar-state.svelte';
 import { organizeState, type OrganizeLargestEntry, type OrganizePagerView, type OrganizeSentinelView, type OrganizeSideTabId, type OrganizeTagExtractProgress } from './organize/organize-state.svelte';
@@ -1344,15 +1349,19 @@ export function startApp() {
     renderAll();
   }
 
+  let snapshotSeq = 0;
+
   async function refreshSnapshot() {
     if (snapshotInFlight) {
       snapshotPending = true;
       return;
     }
     snapshotInFlight = true;
+    const startedSeq = ++snapshotSeq;
     const tStart = performance.now();
     try {
       snapshot = await invoke<AppSnapshot>("get_snapshot");
+      sidebarCtrl.reconcilePendingQueueSettings(snapshot, startedSeq);
       const ipcMs = performance.now() - tStart;
       resetPagedCachesForSnapshot();
       const tRenderStart = performance.now();
@@ -2019,6 +2028,7 @@ export function startApp() {
           await switchQueueModeOptimistic(q, "encode", false);
           showToast(`Applied "${label}" recipe to Transcode queue.`, "success");
         },
+        getJobPosterUrl: (jobId) => jobPosterUrl(jobId),
       };
     } else if (mode === "edit") {
       views.edit?.classList.remove("hidden");
@@ -2327,6 +2337,7 @@ export function startApp() {
     getPreflightTimer: () => preflightTimer,
     setPreflightTimer: (t) => { preflightTimer = t; },
 
+    getSnapshotSeq: () => snapshotSeq,
     refreshSnapshot,
     scheduleRefreshSnapshot,
     renderAll,
@@ -2358,6 +2369,32 @@ export function startApp() {
     triggerTabDedupeScan: (q) => organizeCtrl.triggerTabDedupeScan(q),
     openForwardModal: (customJobIds, targetMode, customLabel, useOutputFile) =>
       importCtrl.openForwardModal(customJobIds, targetMode, customLabel, useOutputFile),
+    sendJobsToPlayground: (jobIds) => {
+      const q = activeQueue();
+      const idSet = new Set(jobIds);
+      const seen = new Set<string>();
+      const paths: string[] = [];
+      for (const j of snapshot?.jobs ?? []) {
+        if (!idSet.has(j.id)) continue;
+        if (q && j.queue_id !== q.id) continue;
+        const sp = (j.source_path ?? "").trim();
+        if (!sp || sp.startsWith("mock://") || seen.has(sp)) continue;
+        seen.add(sp);
+        paths.push(sp);
+      }
+      if (paths.length === 0) {
+        showToast("No local video files found in selection for Playground.", "warn");
+        return;
+      }
+      addPlaygroundSources(paths, true);
+      if (q) {
+        void switchQueueModeOptimistic(q, "playground", false);
+      }
+      showToast(
+        `Added ${paths.length} video${paths.length === 1 ? "" : "s"} to Playground.`,
+        "info"
+      );
+    },
     openLivePreviewModal: (jobId) => previewCtrl.openLivePreviewModal(jobId),
     openSamplePreviewModal: (job) => previewCtrl.openSamplePreviewModal(job),
     openStagedCompareModal: (info) => previewCtrl.openStagedCompareModal(info),
@@ -3393,12 +3430,12 @@ export function startApp() {
   });
   event.listen<PlaygroundSession>("playground_updated", (e) => {
     if (e.payload) {
-      playgroundWorkspaceState.session = e.payload;
+      recordPlaygroundSession(e.payload);
     }
   });
   void invoke<PlaygroundSession | null>("playground_get_session")
     .then((sess) => {
-      if (sess) playgroundWorkspaceState.session = sess;
+      if (sess) recordPlaygroundSession(sess);
     })
     .catch(() => {});
 

@@ -11,6 +11,7 @@
   import ResolveStagedModal from './modals/ResolveStagedModal.svelte';
   import BatchResolveModal from './modals/BatchResolveModal.svelte';
   import SavePresetModal from './modals/SavePresetModal.svelte';
+  import JobRecipeModal from './modals/JobRecipeModal.svelte';
   import { chromeState, dismissToast } from './chrome.svelte';
 
   const modal = $derived(chromeState.modal);
@@ -296,6 +297,8 @@
                 {/if}
               </div>
             </div>
+          {:else if modal.body.kind === "jobRecipe"}
+            <JobRecipeModal state={modal.body.state} />
           {:else if modal.body.kind === "retryPreset"}
             {@const rp = modal.body.state}
             <p class="muted" style="margin-bottom:10px;">

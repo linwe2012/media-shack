@@ -612,6 +612,18 @@ impl Scheduler {
             return;
         }
 
+        if let Some(ref probe) = job.probe {
+            let fresh_plan = build_track_plan(
+                Path::new(&job.source_path),
+                probe,
+                &job.recipe,
+                &job.compat_overrides,
+            );
+            if fresh_plan.is_ready {
+                job.plan = Some(fresh_plan);
+            }
+        }
+
         job.status = JobStatus::Encoding;
         job.status_reason = None;
         job.error_stage = None;

@@ -2501,6 +2501,10 @@ export function createEncodeController(ctx: AppContext) {
             ctx.openForwardModal(ids);
             return;
           }
+          if (action === "batch-send-playground") {
+            ctx.sendJobsToPlayground(ids);
+            return;
+          }
           if (action === "batch-start") {
             await ctx.requeueJobsWithCurrentSetup(aq, ids).catch((error) => showToast(String(error), "err"));
             return;
@@ -2543,6 +2547,10 @@ export function createEncodeController(ctx: AppContext) {
           }
           if (action === "forward-single") {
             ctx.openForwardModal([id]);
+            return;
+          }
+          if (action === "send-playground") {
+            ctx.sendJobsToPlayground([id]);
             return;
           }
           if (action === "details") {

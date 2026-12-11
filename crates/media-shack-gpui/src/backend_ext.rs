@@ -309,6 +309,17 @@ impl Backend {
             .retry_job_with_preset(job_id, preset_id, preset_kind)
     }
 
+    pub fn requeue_job_with_recipe(
+        &self,
+        job_id: &str,
+        recipe: EncodeRecipe,
+        compat_overrides: Option<CompatOverrides>,
+        destination_path: Option<String>,
+    ) -> Result<JobRecord, String> {
+        self.service
+            .requeue_job_with_recipe(job_id, recipe, compat_overrides, destination_path)
+    }
+
     pub fn update_pending_job(
         &self,
         job_id: &str,
@@ -2092,6 +2103,7 @@ mod tests {
             status: JobStatus::Listed,
             is_queued: false,
             is_replaced: false,
+            needs_probe: false,
             input_bytes: 1,
             output_bytes: None,
             video_codec: "H264".to_string(),

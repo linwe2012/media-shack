@@ -390,7 +390,7 @@ pub fn composite_wipe_bgra(
     } else {
         orig_bgra
     };
-    let split_x = ((w as f64) * split_ratio.clamp(0.05, 0.95)).round() as u32;
+    let split_x = ((w as f64) * split_ratio.clamp(0.02, 0.98)).round() as u32;
     let mut out = RgbaImage::new(w, h);
     for y in 0..h {
         for x in 0..w {

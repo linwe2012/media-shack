@@ -690,6 +690,19 @@ pub fn retry_job_with_preset(
 }
 
 #[tauri::command]
+pub fn requeue_job_with_recipe(
+    state: State<'_, AppState>,
+    job_id: String,
+    recipe: EncodeRecipe,
+    compat_overrides: Option<CompatOverrides>,
+    destination_path: Option<String>,
+) -> Result<JobRecord, String> {
+    state
+        .service
+        .requeue_job_with_recipe(&job_id, recipe, compat_overrides, destination_path)
+}
+
+#[tauri::command]
 pub fn reveal_output(state: State<'_, AppState>, path: String) -> Result<(), String> {
     state.service.reveal_output(&path)
 }
@@ -886,17 +899,7 @@ pub async fn get_comparison_frame(
 
     let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
         let target = Path::new(&media_path);
-        let jobs = db.list_all_jobs()?;
-        let path_matches_job = |j: &JobRecord| -> bool {
-            Path::new(&j.source_path) == target
-                || Path::new(&j.destination_path) == target
-                || j.staged_path.as_deref() == Some(media_path.as_str())
-                || j.staged_path.as_deref().map(Path::new) == Some(target)
-        };
-        let matched_job = jobs.iter().find(|j| match job_id.as_deref() {
-            Some(jid) => j.id == jid && path_matches_job(j),
-            None => path_matches_job(j),
-        });
+        let matched_job = db.find_job_by_media_path(&media_path, job_id.as_deref())?;
 
         let storyboards_dir = previews.preview_dir.join("storyboards");
         let cache_prefs = crate::cache::get_cache_preferences(&db);
@@ -909,7 +912,7 @@ pub async fn get_comparison_frame(
         };
         let storyboard_ext = if encrypt_caches { "msenc" } else { "jpg" };
         let cache_target = if !full_resolution && cache_storyboards {
-            matched_job.map(|job| {
+            matched_job.as_ref().map(|job| {
                 let meta = std::fs::metadata(target).ok();
                 let current_size = meta.as_ref().map(|m| m.len()).unwrap_or(job.input_bytes);
                 let current_mtime_ns = meta
@@ -976,7 +979,10 @@ pub async fn get_comparison_frame(
             .preview_dir
             .canonicalize()
             .unwrap_or_else(|_| previews.preview_dir.clone());
-        if !canon.starts_with(&preview_canon) && !jobs.iter().any(path_matches_job) {
+        if !canon.starts_with(&preview_canon)
+            && matched_job.is_none()
+            && !db.is_authorized_job_media_path(&media_path, true)?
+        {
             return Err("Path is not an authorized preview or job media path.".to_string());
         }
 
@@ -1291,7 +1297,6 @@ pub fn get_sample_comparison_pair(
     include_delta: bool,
     delta_gain: Option<f64>,
 ) -> Result<FrameComparisonPair, String> {
-    let jobs = state.scheduler.db.list_all_jobs()?;
     let preview_canon = state
         .scheduler
         .previews
@@ -1302,12 +1307,7 @@ pub fn get_sample_comparison_pair(
         let target = Path::new(raw);
         let canon = target.canonicalize().map_err(|e| e.to_string())?;
         if canon.starts_with(&preview_canon)
-            || jobs.iter().any(|j| {
-                Path::new(&j.source_path) == target
-                    || Path::new(&j.destination_path) == target
-                    || j.staged_path.as_deref() == Some(raw)
-                    || j.staged_path.as_deref().map(Path::new) == Some(target)
-            })
+            || state.scheduler.db.is_authorized_job_media_path(raw, true)?
         {
             Ok(canon)
         } else {
@@ -1916,9 +1916,10 @@ pub fn read_local_media_preview(
         .unwrap_or(false);
     let allowed = in_thumb
         || in_faces
-        || state.scheduler.db.list_all_jobs()?.iter().any(|j| {
-            Path::new(&j.source_path) == target || Path::new(&j.destination_path) == target
-        });
+        || state
+            .scheduler
+            .db
+            .is_authorized_job_media_path(&media_path, false)?;
     if !allowed {
         return Err("Unauthorized media preview path.".to_string());
     }
@@ -2131,8 +2132,6 @@ pub async fn tab_run_face_grouping(
     queue_id: String,
 ) -> Result<usize, String> {
     let svc = state.service.clone();
-    // Enable local face grouping explicitly when user launches it inside Organize -> People
-    let _ = svc.faces_set_enabled(true);
     tokio::task::spawn_blocking(move || svc.tab_run_face_grouping(&queue_id))
         .await
         .map_err(|e| e.to_string())?

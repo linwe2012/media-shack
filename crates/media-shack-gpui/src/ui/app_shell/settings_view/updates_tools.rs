@@ -377,6 +377,62 @@ impl SettingsView {
                                                             .child(format!("Saved update package: {path}")),
                                                     )
                                                 },
+                                            )
+                                            .when(
+                                                !upd.update_notes.is_empty()
+                                                    || !upd.release_notes.trim().is_empty(),
+                                                |col| {
+                                                    let notes: Vec<String> =
+                                                        if !upd.update_notes.is_empty() {
+                                                            upd.update_notes.clone()
+                                                        } else {
+                                                            media_shack_core::updater::extract_update_notes_without_downloads(
+                                                                &upd.release_notes,
+                                                            )
+                                                        };
+                                                    col.when(!notes.is_empty(), |col| {
+                                                        col.child(
+                                                            div()
+                                                                .id("st-update-notes")
+                                                                .flex()
+                                                                .flex_col()
+                                                                .gap(px(5.0))
+                                                                .p(px(10.0))
+                                                                .rounded(px(8.0))
+                                                                .bg(Palette::canvas())
+                                                                .border_1()
+                                                                .border_color(Palette::border())
+                                                                .max_h(px(200.0))
+                                                                .overflow_y_scroll()
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                                        .text_color(Palette::muted())
+                                                                        .child("WHAT'S CHANGED"),
+                                                                )
+                                                                .children(notes.into_iter().map(|line| {
+                                                                    div()
+                                                                        .flex()
+                                                                        .items_start()
+                                                                        .gap(px(6.0))
+                                                                        .text_xs()
+                                                                        .child(
+                                                                            div()
+                                                                                .text_color(Palette::accent_text())
+                                                                                .child("•"),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .flex_1()
+                                                                                .min_w_0()
+                                                                                .text_color(Palette::text())
+                                                                                .child(line),
+                                                                        )
+                                                                })),
+                                                        )
+                                                    })
+                                                },
                                             ),
                                     )
                                 },

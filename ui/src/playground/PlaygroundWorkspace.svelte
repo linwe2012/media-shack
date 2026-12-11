@@ -8,9 +8,13 @@
   import {
     BUILTIN_PLAYGROUND_PRESETS,
     PLAYGROUND_AXES,
+    addPlaygroundSources,
     makeDefaultRecipe,
     playgroundWorkspaceState,
     previewUrlForRelPath,
+    recordPlaygroundSession,
+    removePlaygroundSource,
+    setActivePlaygroundSource,
     type PlaygroundAxisKind,
     type PlaygroundPresetItem,
     type PlaygroundRunMode,
@@ -58,12 +62,20 @@
     return Math.max(0, Math.min(100, Math.round(pct)));
   }
 
-  // Setup state
-  let selectedSourcePath = $state<string>("");
+  // Setup state (multi-file source queue synced via playgroundWorkspaceState)
+  const sourcePaths = $derived(playgroundWorkspaceState.sourcePaths);
+  const selectedSourcePath = $derived(playgroundWorkspaceState.activeSourcePath);
+  const sessionsBySource = $derived(playgroundWorkspaceState.sessionsBySource);
   let sourceInfo = $state<PlaygroundSourceInfo | null>(null);
   let startSecs = $state<number>(0);
   let durationSecs = $state<number>(8);
   let runMode = $state<PlaygroundRunMode>("presets");
+  let runAllQueue = $state<string[]>([]);
+
+  // Video Picker modal state
+  let pickerOpen = $state<boolean>(false);
+  let pickerQuery = $state<string>("");
+  let pickerSelected = $state<string[]>([]);
 
   // Presets mode selection
   let selectedPresetIds = $state<string[]>([
@@ -123,12 +135,30 @@
 
   // Derived data from shared workspace state
   const session = $derived(playgroundWorkspaceState.session);
+  let dismissedErrorKey = $state<string | null>(null);
+  const errorBannerKey = $derived(
+    session?.error ? `${session.session_id}:${session.error}` : null,
+  );
   const hooks = $derived(playgroundWorkspaceState.hooks);
   const tabClips = $derived(
     playgroundWorkspaceState.jobs.filter(
       (j) => j.source_path && !j.source_path.startsWith("mock://")
     )
   );
+
+  function clipVideoStream(clip: (typeof tabClips)[number]) {
+    return clip.probe?.streams.find((s) => s.codec_type === "video") ?? null;
+  }
+
+  const filteredPickerClips = $derived.by(() => {
+    const q = pickerQuery.trim().toLowerCase();
+    if (!q) return tabClips;
+    return tabClips.filter((clip) => {
+      const name = (clip.source_path.split(/[\\/]/).pop() ?? clip.source_path).toLowerCase();
+      const codec = (clipVideoStream(clip)?.codec_name ?? "").toLowerCase();
+      return name.includes(q) || codec.includes(q);
+    });
+  });
 
   const allAvailablePresets = $derived.by((): PlaygroundPresetItem[] => {
     const items: PlaygroundPresetItem[] = [...BUILTIN_PLAYGROUND_PRESETS];
@@ -182,14 +212,42 @@
 
   // Sync default source from active tab or existing session
   $effect(() => {
-    if (!selectedSourcePath) {
+    if (sourcePaths.length === 0) {
       if (session?.source_path) {
-        selectedSourcePath = session.source_path;
+        addPlaygroundSources([session.source_path], true);
       } else if (tabClips.length > 0) {
-        selectedSourcePath = tabClips[0].source_path;
-        void probeSelectedSource(tabClips[0].source_path);
+        addPlaygroundSources([tabClips[0].source_path], true);
       }
+    } else if (!selectedSourcePath) {
+      setActivePlaygroundSource(sourcePaths[0]);
     }
+  });
+
+  // Probe whenever the active source clip changes
+  let lastProbedPath = "";
+  $effect(() => {
+    const p = selectedSourcePath;
+    if (p && p !== lastProbedPath) {
+      lastProbedPath = p;
+      void probeSelectedSource(p);
+    } else if (!p) {
+      lastProbedPath = "";
+      sourceInfo = null;
+    }
+  });
+
+  // Advance sequential Run All Clips queue when the current clip finishes
+  $effect(() => {
+    if (runAllQueue.length === 0 || startingRun) return;
+    if (!session || session.running) return;
+    if (session.canceled) {
+      runAllQueue = [];
+      return;
+    }
+    const [nextPath, ...rest] = runAllQueue;
+    runAllQueue = rest;
+    setActivePlaygroundSource(nextPath);
+    void startPlaygroundRun(nextPath);
   });
 
   // Keep scrubDuration synced with session
@@ -234,8 +292,66 @@
     if (!hooks) return;
     const picked = await hooks.pickVideoFile();
     if (!picked) return;
-    selectedSourcePath = picked;
+    addPlaygroundSources([picked], true);
     await probeSelectedSource(picked);
+  }
+
+  function openVideoPicker(): void {
+    pickerQuery = "";
+    pickerSelected = [];
+    pickerOpen = true;
+  }
+
+  function closeVideoPicker(): void {
+    pickerOpen = false;
+  }
+
+  function togglePickerPath(path: string): void {
+    if (pickerSelected.includes(path)) {
+      pickerSelected = pickerSelected.filter((p) => p !== path);
+    } else {
+      pickerSelected = [...pickerSelected, path];
+    }
+  }
+
+  function selectAllVisiblePicker(): void {
+    const next = new Set(pickerSelected);
+    for (const clip of filteredPickerClips) {
+      next.add(clip.source_path);
+    }
+    pickerSelected = [...next];
+  }
+
+  function clearPickerSelection(): void {
+    pickerSelected = [];
+  }
+
+  function confirmVideoPicker(): void {
+    if (pickerSelected.length === 0) return;
+    addPlaygroundSources(pickerSelected, true);
+    showToast(
+      `Added ${pickerSelected.length} video${pickerSelected.length === 1 ? "" : "s"} to Playground.`,
+      "info"
+    );
+    pickerOpen = false;
+    pickerSelected = [];
+  }
+
+  function onWindowKeyDown(e: KeyboardEvent): void {
+    if (pickerOpen && e.key === "Escape") {
+      e.preventDefault();
+      closeVideoPicker();
+    }
+  }
+
+  function clipStatusFor(path: string): "running" | "ready" | "failed" | "idle" {
+    const s = sessionsBySource[path];
+    if (!s) return "idle";
+    if (s.running) return "running";
+    if (s.error) return "failed";
+    if (s.variants.some((v) => v.status === "ready")) return "ready";
+    if (s.variants.some((v) => v.status === "failed")) return "failed";
+    return "idle";
   }
 
   function togglePresetId(id: string): void {
@@ -284,9 +400,10 @@
     }
   }
 
-  async function startPlaygroundRun(): Promise<void> {
+  async function startPlaygroundRun(overridePath?: string): Promise<void> {
     if (!hooks || startingRun) return;
-    if (!selectedSourcePath) {
+    const targetPath = overridePath ?? selectedSourcePath;
+    if (!targetPath) {
       showToast("Choose a source video first.", "warn");
       return;
     }
@@ -310,7 +427,7 @@
     }
 
     const request: PlaygroundRunRequest = {
-      source_path: selectedSourcePath,
+      source_path: targetPath,
       start_secs: Number.isFinite(startSecs) ? Math.max(0, startSecs) : 0,
       duration_secs: Number.isFinite(durationSecs) ? Math.max(3, Math.min(30, durationSecs)) : 8,
       mode: runMode,
@@ -326,16 +443,26 @@
     startingRun = true;
     try {
       const started = await hooks.invoke<PlaygroundSession>("playground_start_run", { request });
-      playgroundWorkspaceState.session = started;
+      recordPlaygroundSession(started);
     } catch (err) {
+      runAllQueue = [];
       showToast(String(err), "warn");
     } finally {
       startingRun = false;
     }
   }
 
+  async function startRunAllClips(): Promise<void> {
+    if (sourcePaths.length === 0 || startingRun || session?.running) return;
+    const [first, ...rest] = sourcePaths;
+    runAllQueue = rest;
+    setActivePlaygroundSource(first);
+    await startPlaygroundRun(first);
+  }
+
   async function stopPlaygroundRun(): Promise<void> {
     if (!hooks) return;
+    runAllQueue = [];
     try {
       await hooks.invoke("playground_cancel_run");
       showToast("Stopping Playground run…", "info");
@@ -347,10 +474,12 @@
   async function clearPlaygroundCache(): Promise<void> {
     if (!hooks || clearingCache) return;
     clearingCache = true;
+    runAllQueue = [];
     pauseAllVideos();
     try {
       const freed = await hooks.invoke<number>("playground_clear_cache");
       playgroundWorkspaceState.session = null;
+      playgroundWorkspaceState.sessionsBySource = {};
       pinA = null;
       pinB = null;
       variantDeltaStats = {};
@@ -745,46 +874,65 @@
   );
 </script>
 
+<svelte:window onkeydown={onWindowKeyDown} />
+
 <div class="pg-root">
   <!-- Setup Card -->
   <section class="pg-setup-card" aria-label="Playground Configuration">
     <div class="pg-setup-top">
-      <div class="pg-source-row">
-        <label class="pg-field pg-source-field">
-          <span class="pg-label">Source Video</span>
-          <div class="pg-source-controls">
+      <!-- Multi-File Source Clips Strip -->
+      <div class="pg-clips-strip">
+        <div class="pg-clips-strip-head">
+          <span class="pg-label">Source Videos ({sourcePaths.length})</span>
+          <div class="pg-clips-strip-actions">
             {#if tabClips.length > 0}
-              <select
-                class="pg-select"
-                value={selectedSourcePath}
-                onchange={(e) => {
-                  const val = (e.currentTarget as HTMLSelectElement).value;
-                  selectedSourcePath = val;
-                  void probeSelectedSource(val);
-                }}
-              >
-                {#if selectedSourcePath && !tabClips.some((c) => c.source_path === selectedSourcePath)}
-                  <option value={selectedSourcePath}>{selectedSourcePath.split(/[\\/]/).pop()}</option>
-                {/if}
-                {#each tabClips as clip (clip.id)}
-                  <option value={clip.source_path}>{clip.source_path.split(/[\\/]/).pop()}</option>
-                {/each}
-              </select>
-            {:else}
-              <input
-                type="text"
-                class="pg-input"
-                readonly
-                value={selectedSourcePath ? selectedSourcePath.split(/[\\/]/).pop() : ""}
-                placeholder="Choose a local video file…"
-              />
+              <button type="button" class="btn btn-sm btn-secondary" onclick={openVideoPicker}>
+                + Pick from Video List…
+              </button>
             {/if}
             <button type="button" class="btn btn-sm btn-secondary" onclick={browseSourceFile}>
               Browse…
             </button>
           </div>
-        </label>
+        </div>
+        {#if sourcePaths.length > 0}
+          <div class="pg-clips-chips" role="tablist" aria-label="Playground source videos">
+            {#each sourcePaths as clipPath (clipPath)}
+              {@const active = clipPath === selectedSourcePath}
+              {@const clipStatus = clipStatusFor(clipPath)}
+              {@const clipName = clipPath.split(/[\\/]/).pop() ?? clipPath}
+              <div class="pg-clip-pill" class:active>
+                <button
+                  type="button"
+                  class="pg-clip-pill-btn"
+                  role="tab"
+                  aria-selected={active}
+                  title={clipPath}
+                  onclick={() => setActivePlaygroundSource(clipPath)}
+                >
+                  <span class="pg-clip-dot is-{clipStatus}" aria-hidden="true"></span>
+                  <span class="pg-clip-name">{clipName}</span>
+                </button>
+                <button
+                  type="button"
+                  class="pg-clip-remove"
+                  title="Remove from Playground"
+                  aria-label={`Remove ${clipName} from Playground`}
+                  onclick={() => removePlaygroundSource(clipPath)}
+                >
+                  ×
+                </button>
+              </div>
+            {/each}
+          </div>
+        {:else}
+          <div class="pg-clips-empty muted">
+            No videos added yet. Click <strong>+ Pick from Video List…</strong> or <strong>Browse…</strong> to add one or more clips.
+          </div>
+        {/if}
+      </div>
 
+      <div class="pg-source-row">
         <label class="pg-field pg-num-field">
           <span class="pg-label">Start (s)</span>
           <input
@@ -825,14 +973,25 @@
         <div class="pg-cta-group">
           {#if session?.running}
             <button type="button" class="btn btn-sm btn-danger" onclick={stopPlaygroundRun}>
-              Stop Run
+              {runAllQueue.length > 0 ? `Stop Run (${runAllQueue.length} queued)` : "Stop Run"}
             </button>
           {:else}
+            {#if sourcePaths.length > 1}
+              <button
+                type="button"
+                class="btn btn-sm btn-secondary"
+                disabled={startingRun || estimatedCount === 0}
+                onclick={() => void startRunAllClips()}
+                title="Run this Playground experiment sequentially across all added clips"
+              >
+                Run All Clips ({sourcePaths.length})
+              </button>
+            {/if}
             <button
               type="button"
               class="btn btn-sm btn-primary"
               disabled={startingRun || !selectedSourcePath || estimatedCount === 0}
-              onclick={startPlaygroundRun}
+              onclick={() => void startPlaygroundRun()}
             >
               {startingRun ? "Starting…" : `Run Playground (${estimatedCount})`}
             </button>
@@ -1015,8 +1174,21 @@
       </div>
       <ProgressBar pct={Math.max(4, runProgressPct)} height={5} ariaLabel="Playground encode progress" />
     </div>
-  {:else if session?.error}
-    <div class="pg-error-banner">{session.error}</div>
+  {:else if session?.error && dismissedErrorKey !== errorBannerKey}
+    <div class="pg-error-banner">
+      <span>{session.error}</span>
+      <button
+        type="button"
+        class="btn btn-sm btn-ghost"
+        aria-label="Dismiss error"
+        title="Dismiss"
+        onclick={() => {
+          dismissedErrorKey = errorBannerKey;
+        }}
+      >
+        ×
+      </button>
+    </div>
   {/if}
 
   <!-- Master Synchronized Transport Bar + Drag-to-Seek Progress Bar -->
@@ -1350,8 +1522,123 @@
     <div class="pg-empty-hint">
       <h3>Transcode Playground</h3>
       <p class="muted">
-        Pick a video clip, choose multiple <strong>Presets</strong> or sweep <strong>Axis A × Axis B</strong> parameters, and run a fast sample shootout. Play all outputs or live deltas simultaneously, drag the shared timeline to scrub every tile together, or pin any two videos for Side-by-Side, Wipe, and A-vs-B diff inspection.
+        Pick one or more video clips, choose multiple <strong>Presets</strong> or sweep <strong>Axis A × Axis B</strong> parameters, and run a fast sample shootout. Play all outputs or live deltas simultaneously, drag the shared timeline to scrub every tile together, or pin any two videos for Side-by-Side, Wipe, and A-vs-B diff inspection.
       </p>
+    </div>
+  {/if}
+
+  <!-- Video Picker Modal -->
+  {#if pickerOpen}
+    <div
+      class="pg-picker-backdrop"
+      role="presentation"
+      onclick={(e) => {
+        if (e.target === e.currentTarget) closeVideoPicker();
+      }}
+    >
+      <div
+        class="pg-picker-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Pick Videos from Video List"
+      >
+        <header class="pg-picker-head">
+          <div>
+            <h3>Pick Videos for Playground</h3>
+            <p class="muted">Select one or more clips from the active tab to compare in Playground.</p>
+          </div>
+          <button type="button" class="btn btn-sm btn-ghost" aria-label="Close picker" onclick={closeVideoPicker}>
+            ×
+          </button>
+        </header>
+
+        <div class="pg-picker-toolbar">
+          <input
+            type="search"
+            class="pg-input"
+            placeholder="Filter by filename or codec…"
+            bind:value={pickerQuery}
+          />
+          <button type="button" class="btn btn-sm btn-secondary" onclick={selectAllVisiblePicker}>
+            Select All ({filteredPickerClips.length})
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm btn-ghost"
+            disabled={pickerSelected.length === 0}
+            onclick={clearPickerSelection}
+          >
+            Clear
+          </button>
+        </div>
+
+        <div class="pg-picker-grid">
+          {#each filteredPickerClips as clip (clip.id)}
+            {@const selected = pickerSelected.includes(clip.source_path)}
+            {@const alreadyIn = sourcePaths.includes(clip.source_path)}
+            {@const clipName = clip.source_path.split(/[\\/]/).pop() ?? clip.source_path}
+            {@const posterUrl = hooks?.getJobPosterUrl?.(clip.id) ?? ""}
+            {@const vStream = clipVideoStream(clip)}
+            {@const durSecs = clip.probe?.format.duration_secs ?? null}
+            {@const sizeBytes = clip.input_bytes || clip.probe?.format.size_bytes || 0}
+            <button
+              type="button"
+              class="pg-picker-card"
+              class:selected
+              aria-pressed={selected}
+              onclick={() => togglePickerPath(clip.source_path)}
+            >
+              <div class="pg-picker-thumb">
+                {#if posterUrl}
+                  <img src={posterUrl} alt="" loading="lazy" />
+                {/if}
+                <span class="pg-picker-check" class:checked={selected} aria-hidden="true">
+                  {selected ? "✓" : ""}
+                </span>
+                {#if alreadyIn}
+                  <span class="pg-picker-in-badge">In Playground</span>
+                {/if}
+              </div>
+              <div class="pg-picker-card-body">
+                <div class="pg-picker-card-title" title={clipName}>{clipName}</div>
+                <div class="pg-picker-card-meta tabular-nums muted">
+                  {#if vStream?.codec_name}
+                    <span>{vStream.codec_name.toUpperCase()}</span>
+                  {/if}
+                  {#if vStream?.width && vStream?.height}
+                    <span>{vStream.width}×{vStream.height}</span>
+                  {/if}
+                  {#if durSecs}
+                    <span>{formatTimecode(durSecs)}</span>
+                  {/if}
+                  {#if sizeBytes}
+                    <span>{formatBytes(sizeBytes)}</span>
+                  {/if}
+                </div>
+              </div>
+            </button>
+          {:else}
+            <div class="pg-picker-empty muted">No matching videos in the active tab.</div>
+          {/each}
+        </div>
+
+        <footer class="pg-picker-foot">
+          <span class="muted tabular-nums">
+            {pickerSelected.length} selected · {sourcePaths.length} already in Playground
+          </span>
+          <div class="pg-picker-foot-actions">
+            <button type="button" class="btn btn-sm btn-ghost" onclick={closeVideoPicker}>Cancel</button>
+            <button
+              type="button"
+              class="btn btn-sm btn-primary"
+              disabled={pickerSelected.length === 0}
+              onclick={confirmVideoPicker}
+            >
+              Add to Playground ({pickerSelected.length})
+            </button>
+          </div>
+        </footer>
+      </div>
     </div>
   {/if}
 </div>
@@ -1394,15 +1681,115 @@
     gap: 4px;
   }
 
-  .pg-source-field {
-    flex: 1 1 260px;
-    min-width: 220px;
+  .pg-clips-strip {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--border);
   }
 
-  .pg-source-controls {
+  .pg-clips-strip-head {
     display: flex;
-    gap: 6px;
     align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .pg-clips-strip-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .pg-clips-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .pg-clip-pill {
+    display: inline-flex;
+    align-items: center;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    max-width: 260px;
+    overflow: hidden;
+  }
+
+  .pg-clip-pill.active {
+    border-color: var(--accent-solid, #3b82f6);
+    background: var(--accent-soft, rgba(59, 130, 246, 0.14));
+  }
+
+  .pg-clip-pill-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 26px;
+    padding: 0 8px;
+    border: 0;
+    background: transparent;
+    color: var(--text);
+    font-size: 11.5px;
+    cursor: pointer;
+    min-width: 0;
+  }
+
+  .pg-clip-pill.active .pg-clip-pill-btn {
+    font-weight: 600;
+  }
+
+  .pg-clip-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .pg-clip-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    background: var(--muted);
+    opacity: 0.5;
+  }
+
+  .pg-clip-dot.is-ready {
+    background: var(--ok, #10b981);
+    opacity: 1;
+  }
+
+  .pg-clip-dot.is-running {
+    background: var(--accent-solid, #3b82f6);
+    opacity: 1;
+  }
+
+  .pg-clip-dot.is-failed {
+    background: var(--err, #ef4444);
+    opacity: 1;
+  }
+
+  .pg-clip-remove {
+    height: 26px;
+    padding: 0 7px;
+    border: 0;
+    border-left: 1px solid var(--border);
+    background: transparent;
+    color: var(--muted);
+    font-size: 13px;
+    cursor: pointer;
+  }
+
+  .pg-clip-remove:hover {
+    color: var(--text);
+    background: rgba(148, 163, 184, 0.14);
+  }
+
+  .pg-clips-empty {
+    font-size: 12px;
+    padding: 4px 0;
   }
 
   .pg-num-field {
@@ -1550,6 +1937,10 @@
   }
 
   .pg-error-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
     padding: 9px 12px;
     border-radius: 8px;
     border: 1px solid var(--err, #ef4444);
@@ -1955,5 +2346,175 @@
     margin: 0;
     font-size: 12.5px;
     line-height: 1.5;
+  }
+
+  .pg-picker-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 1000;
+    background: rgba(0, 0, 0, 0.58);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+  }
+
+  .pg-picker-modal {
+    width: min(860px, 94vw);
+    max-height: 82vh;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 14px 16px;
+    border-radius: 12px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+  }
+
+  .pg-picker-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .pg-picker-head h3 {
+    margin: 0;
+    font-size: 14.5px;
+  }
+
+  .pg-picker-head p {
+    margin: 2px 0 0;
+    font-size: 12px;
+  }
+
+  .pg-picker-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .pg-picker-grid {
+    flex: 1;
+    min-height: 180px;
+    overflow-y: auto;
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(195px, 1fr));
+    gap: 10px;
+    padding: 2px;
+  }
+
+  .pg-picker-card {
+    display: flex;
+    flex-direction: column;
+    text-align: left;
+    padding: 0;
+    border-radius: 9px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--text);
+    overflow: hidden;
+    cursor: pointer;
+    transition: border-color 0.12s ease, box-shadow 0.12s ease;
+  }
+
+  .pg-picker-card.selected {
+    border-color: var(--accent-solid, #3b82f6);
+    box-shadow: 0 0 0 1px var(--accent-solid, #3b82f6);
+  }
+
+  .pg-picker-thumb {
+    position: relative;
+    width: 100%;
+    aspect-ratio: 16 / 9;
+    background: #0b0f19;
+    overflow: hidden;
+  }
+
+  .pg-picker-thumb img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+
+  .pg-picker-check {
+    position: absolute;
+    top: 6px;
+    left: 6px;
+    width: 20px;
+    height: 20px;
+    border-radius: 5px;
+    border: 1.5px solid rgba(255, 255, 255, 0.85);
+    background: rgba(15, 23, 42, 0.65);
+    color: #fff;
+    font-size: 12px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .pg-picker-check.checked {
+    background: var(--accent-solid, #3b82f6);
+    border-color: var(--accent-solid, #3b82f6);
+  }
+
+  .pg-picker-in-badge {
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    padding: 2px 6px;
+    border-radius: 4px;
+    background: rgba(16, 185, 129, 0.88);
+    color: #fff;
+    font-size: 10px;
+    font-weight: 600;
+  }
+
+  .pg-picker-card-body {
+    padding: 7px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .pg-picker-card-title {
+    font-size: 11.5px;
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .pg-picker-card-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    font-size: 10.5px;
+  }
+
+  .pg-picker-empty {
+    grid-column: 1 / -1;
+    text-align: center;
+    padding: 28px;
+    font-size: 12px;
+  }
+
+  .pg-picker-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+    font-size: 12px;
+  }
+
+  .pg-picker-foot-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
   }
 </style>

@@ -1,6 +1,6 @@
 import type { ExploreView, ForwardReadyView } from "../explore/explore-types";
 import type { JobDetailsView, QueueSetupView } from "../setup/setup-types";
-import type { JobProgressEvent, Profile } from "../app-domain";
+import type { CompatOverrides, EncodeRecipe, JobProgressEvent, NamedPreset, Profile } from "../app-domain";
 import type { SamplePreviewState } from "../preview/preview-types";
 import type { ImportProgress, TrashPreviewPlan } from "../file-commands";
 import type { WorkspaceMode } from "./modes";
@@ -103,6 +103,22 @@ export interface RetryPresetModalState {
   fileName: string;
   presets: Array<{ id: string; kind: string; name: string; summary: string }>;
   onPick: (kind: string, id: string) => Promise<void> | void;
+}
+
+export interface JobRecipeModalState {
+  fileName: string;
+  statusLabel: string;
+  isEditable: boolean;
+  canRequeue: boolean;
+  requeueBlockedReason: string | null;
+  originalDestinationPath: string;
+  recipe: EncodeRecipe;
+  compatOverrides: CompatOverrides;
+  destinationPath: string;
+  presets: NamedPreset[];
+  onUpdateRecipe: (mutate: (r: EncodeRecipe) => void) => void;
+  onUpdateCompat: (mutate: (ov: CompatOverrides) => void) => void;
+  onChoosePreset: (presetId: string) => void;
 }
 
 export interface SavePresetModalState {
@@ -251,6 +267,7 @@ export type ModalBody =
   | { kind: "message"; paragraphs: ModalMessageParagraph[] }
   | { kind: "replaceLarger"; state: ReplaceLargerModalState }
   | { kind: "retryPreset"; state: RetryPresetModalState }
+  | { kind: "jobRecipe"; state: JobRecipeModalState }
   | { kind: "tools"; state: ToolsModalState }
   | { kind: "forward"; state: ForwardModalState }
   | { kind: "reviewOriginals"; state: ReviewOriginalsModalState }

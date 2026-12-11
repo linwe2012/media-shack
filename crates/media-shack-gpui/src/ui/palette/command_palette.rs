@@ -667,8 +667,23 @@ impl MediaShackApp {
         if qid.is_empty() {
             return;
         }
+        // Optimistically update in-memory tab_type and guard backend_poll against stale snapshots.
+        self.transcode.pending_tab_type = Some((qid.clone(), mode));
+        if let Some(meta) = self.meta.as_mut() {
+            if let Some(tab) = meta.queues.iter_mut().find(|q| q.id == qid) {
+                tab.tab_type = mode;
+            }
+        }
+        if mode == TabType::Organize {
+            self.refresh_organize_overview(&qid);
+        } else if mode == TabType::Playground {
+            self.playground_ensure_default_source(cx);
+        }
+        cx.notify();
         if let Err(err) = self.backend.set_queue_tab_type(&qid, mode) {
+            self.transcode.pending_tab_type = None;
             self.set_error(err);
+            self.reload_meta_only(cx);
         } else {
             self.reload_meta_only(cx);
         }

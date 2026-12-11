@@ -397,6 +397,7 @@ export interface AppContext {
   setPreflightTimer: (t: ReturnType<typeof setTimeout> | null) => void;
 
   // Cross-controller render & action hooks
+  getSnapshotSeq: () => number;
   refreshSnapshot: () => Promise<void>;
   scheduleRefreshSnapshot: (delayMs?: number) => void;
   renderAll: () => void;
@@ -427,6 +428,7 @@ export interface AppContext {
   schedulePreflightPreview: (q: QueueTab | null, overrideCfg?: import("../app-domain").OutputConfig | null) => void;
   triggerTabDedupeScan: (q: QueueTab | null) => Promise<void>;
   openForwardModal: (customJobIds?: string[] | null, targetMode?: WorkspaceMode | null, customLabel?: string | null, useOutputFile?: boolean | null) => void;
+  sendJobsToPlayground: (jobIds: string[]) => void;
   openLivePreviewModal: (jobId: string) => void;
   openSamplePreviewModal: (job: JobRecord) => void;
   openStagedCompareModal: (info: StagedOutputInfo) => Promise<void>;

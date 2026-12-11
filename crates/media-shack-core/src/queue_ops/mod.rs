@@ -19,11 +19,12 @@ pub use file_ops::{
     trash_selected_originals_in_scheduler, BatchJobOutcomes,
 };
 pub use mutations::{
-    check_close_status_in_scheduler, resume_job_in_scheduler, resume_pending_probes_in_scheduler,
-    retry_job_with_preset_in_scheduler, retry_jobs_in_scheduler, retry_jobs_tolerant_in_scheduler,
-    start_all_ready_queues_in_scheduler, start_queue_in_scheduler,
-    stop_all_queue_jobs_in_scheduler, stop_all_queues_for_quit, stop_job_in_scheduler,
-    suspend_job_in_scheduler, suspended_job_count_in_scheduler, update_pending_job_in_scheduler,
+    check_close_status_in_scheduler, requeue_job_with_recipe_in_scheduler, resume_job_in_scheduler,
+    resume_pending_probes_in_scheduler, retry_job_with_preset_in_scheduler,
+    retry_jobs_in_scheduler, retry_jobs_tolerant_in_scheduler, start_all_ready_queues_in_scheduler,
+    start_queue_in_scheduler, stop_all_queue_jobs_in_scheduler, stop_all_queues_for_quit,
+    stop_job_in_scheduler, suspend_job_in_scheduler, suspended_job_count_in_scheduler,
+    update_pending_job_in_scheduler,
 };
 
 use crate::models::*;

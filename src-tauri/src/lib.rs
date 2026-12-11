@@ -10,12 +10,9 @@ pub use media_shack_core::{
 };
 
 use commands::AppState;
-use db::Database;
 use platform::acquire_instance_lock;
-use scheduler::Scheduler;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use tasks::TaskManager;
 use tauri::{Emitter, Manager};
 use tauri_plugin_decorum::WebviewWindowExt;
 
@@ -207,36 +204,18 @@ pub fn run() {
             let _ = std::fs::create_dir_all(&app_data_dir);
             let instance_lock = acquire_instance_lock(&app_data_dir)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::AlreadyExists, e))?;
-            let database = Database::open(&app_data_dir)
-                .map_err(std::io::Error::other)?;
-            let _ = crate::organize::seed_builtin_collections(&database);
-            let task_manager = Arc::new(TaskManager::new(database.clone()));
-            let _ = task_manager.reconcile_interrupted_tasks_on_launch();
-            let scheduler = Arc::new(Scheduler::new(database.clone()));
-
-            let sched_for_reconcile = scheduler.clone();
-            crate::catalog::start_catalog_reconciler(
-                database,
-                Arc::new(move || {
-                    sched_for_reconcile
-                        .tool_status
-                        .lock()
-                        .ok()
-                        .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffprobe_path)))
-                }),
+            let service = Arc::new(
+                media_shack_core::AppService::open(app_data_dir)
+                    .map_err(std::io::Error::other)?,
             );
+            let scheduler = service.scheduler.clone();
+            let task_manager = service.task_manager.clone();
 
             let app_handle = app.handle().clone();
             scheduler.set_event_sink(move |name, payload| {
                 let _ = app_handle.emit(name, payload);
             });
-            scheduler.start_background_loop();
-            let service = Arc::new(media_shack_core::AppService::new(
-                app_data_dir.clone(),
-                scheduler.clone(),
-                task_manager.clone(),
-            ));
-            let _ = service.resume_pending_probes(500);
+            service.start_background_services(500);
 
             app.manage(AppState {
                 service: service.clone(),
@@ -348,6 +327,7 @@ pub fn run() {
             commands::retry_jobs,
             commands::retry_jobs_tolerant,
             commands::retry_job_with_preset,
+            commands::requeue_job_with_recipe,
             commands::reveal_output,
             commands::open_output_player,
             commands::set_volume_reserve,

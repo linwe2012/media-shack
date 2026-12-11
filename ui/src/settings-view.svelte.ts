@@ -5,6 +5,7 @@ export interface SettingsUpdateCheck {
   update_available: boolean;
   release_name: string;
   release_notes: string;
+  update_notes?: string[];
   html_url: string;
   published_at: string | null;
   asset_name: string | null;

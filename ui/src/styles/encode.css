@@ -2003,9 +2003,35 @@ body.os-windows .window-controls-slot:empty {
   border: 1px solid var(--border);
   font-size: 12px;
   line-height: 1.45;
-  white-space: pre-wrap;
-  max-height: 180px;
+  max-height: 200px;
   overflow-y: auto;
+}
+
+.update-notes-heading {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  margin-bottom: 6px;
+}
+
+.update-notes-list {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.update-notes-list li {
+  color: var(--text);
+  word-break: break-word;
+}
+
+.update-notes-fallback {
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .update-progress-track {

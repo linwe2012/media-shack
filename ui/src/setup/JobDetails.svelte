@@ -244,13 +244,14 @@
     emitAppEvent('ms-settings-preview-muted', { enabled: !previewMuted });
   }
 
-  async function copyFilename() {
-    if (!detail?.name) return;
+  async function copyText(text: string | undefined | null, label: string) {
+    const trimmed = text?.trim();
+    if (!trimmed) return;
     try {
-      await navigator.clipboard.writeText(detail.name);
-      showToast('Copied filename to clipboard.', 'ok');
+      await navigator.clipboard.writeText(trimmed);
+      showToast(`Copied ${label} to clipboard.`, 'ok');
     } catch (error) {
-      showToast(`Could not copy filename: ${String(error)}`, 'warn');
+      showToast(`Could not copy ${label}: ${String(error)}`, 'warn');
     }
   }
 
@@ -749,12 +750,20 @@
         {/if}
       {/if}
 
-      <div class="inline-row" style="justify-content:space-between;gap:8px;">
+      <div class="jd-path-row">
         <div style="min-width:0;flex:1;font-size:12.5px;font-weight:600;word-break:break-all;">{detail.name}</div>
-        <button type="button" class="btn btn-sm btn-secondary" title="Copy filename" aria-label="Copy filename" onclick={copyFilename}>
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/></svg> Copy
+        <button type="button" class="jd-inline-copy-btn" title="Copy file name" aria-label="Copy file name" onclick={() => copyText(detail.name, 'file name')}>
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/></svg>
         </button>
       </div>
+      {#if !detail.isMock && job.source_path}
+        <div class="jd-path-row">
+          <div class="mono muted truncate" style="min-width:0;flex:1;font-size:10.5px;" title={job.source_path}>{job.source_rel_path && job.source_rel_path !== detail.name ? job.source_rel_path : job.source_path}</div>
+          <button type="button" class="jd-inline-copy-btn" title="Copy source path" aria-label="Copy source path" onclick={() => copyText(job.source_path, 'source path')}>
+            <svg width="11.5" height="11.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/></svg>
+          </button>
+        </div>
+      {/if}
       <div class="muted tabular-nums" style:font-size="11px">
         {formatBytes(job.input_bytes)} · {formatDuration(detail.duration)} · {detail.codec}{detail.bitrateMbps > 0 ? ` ${detail.bitrateMbps} Mbps` : ''}
       </div>
@@ -776,29 +785,46 @@
             <span class="muted tabular-nums" style:font-size="11px">Encoded in {job.encode_elapsed_secs.toFixed(1)}s</span>
           {/if}
         </div>
-        <div class="inline-row" style="gap:6px;flex-wrap:wrap;">
-          {#if detail.canRevealOriginal}
-            <button type="button" id="jd-reveal-original" class="btn btn-sm btn-secondary" title="Reveal original source file in file manager" onclick={detail.revealOriginal}>
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
-              Reveal Original
-            </button>
+        <div class="jd-action-groups">
+          {#if detail.canRevealOriginal || detail.canRevealOutput}
+            <div class="jd-action-group">
+              <span class="jd-action-group-label">Files</span>
+              <div class="inline-row" style="gap:6px;flex-wrap:wrap;">
+                {#if detail.canRevealOriginal}
+                  <button type="button" id="jd-reveal-original" class="btn btn-sm btn-secondary" title="Reveal original source file in file manager" onclick={detail.revealOriginal}>
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+                    Reveal Original
+                  </button>
+                {/if}
+                {#if detail.canRevealOutput}
+                  <button type="button" id="jd-reveal-output" class="btn btn-sm btn-secondary" title="Reveal encoded output file in file manager" onclick={detail.revealOutput}>
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+                    Reveal Output
+                  </button>
+                {/if}
+              </div>
+            </div>
           {/if}
-          {#if detail.canRevealOutput}
-            <button type="button" id="jd-reveal-output" class="btn btn-sm btn-secondary" title="Reveal encoded output file in file manager" onclick={detail.revealOutput}>
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
-              Reveal Output
-            </button>
-          {/if}
-          <button type="button" id="jd-reload-probe" class="btn btn-sm btn-secondary" title="Reload ffprobe metadata for this video" onclick={detail.reloadProbe}>Reload Probe</button>
+          <div class="jd-action-group">
+            <span class="jd-action-group-label">Inspect</span>
+            <div class="inline-row" style="gap:6px;flex-wrap:wrap;">
+              <button type="button" id="jd-reload-probe" class="btn btn-sm btn-secondary" title="Reload ffprobe metadata for this video" onclick={detail.reloadProbe}>Reload Probe</button>
+            </div>
+          </div>
           {#if detail.canManageSource}
-            <button type="button" id="jd-rename-video" class="btn btn-sm btn-secondary" title="Rename source video file on disk (F2)" onclick={detail.renameSource}>
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>
-              Rename Video…
-            </button>
-            <button type="button" id="jd-delete-video" class="btn btn-sm btn-danger-outline" title="Move source video to Trash or permanently delete from disk" onclick={detail.deleteSource}>
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
-              Delete Video…
-            </button>
+            <div class="jd-action-group">
+              <span class="jd-action-group-label">Source</span>
+              <div class="inline-row" style="gap:6px;flex-wrap:wrap;">
+                <button type="button" id="jd-rename-video" class="btn btn-sm btn-secondary" title="Rename source video file on disk (F2)" onclick={detail.renameSource}>
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>
+                  Rename Video…
+                </button>
+                <button type="button" id="jd-delete-video" class="btn btn-sm btn-danger-outline" title="Move source video to Trash or permanently delete from disk" onclick={detail.deleteSource}>
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
+                  Delete Video…
+                </button>
+              </div>
+            </div>
           {/if}
         </div>
       </div>
@@ -830,7 +856,14 @@
           </div>
         {/if}
       </div>
-      <div class="mono muted" style="font-size:11px;word-break:break-all;">{effectiveDestPath}</div>
+      <div class="jd-path-row">
+        <div class="mono muted" style="min-width:0;flex:1;font-size:11px;word-break:break-all;">{effectiveDestPath}</div>
+        {#if effectiveDestPath}
+          <button type="button" class="jd-inline-copy-btn" title="Copy output path" aria-label="Copy output path" onclick={() => copyText(effectiveDestPath, 'output path')}>
+            <svg width="11.5" height="11.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/></svg>
+          </button>
+        {/if}
+      </div>
       {#if editJobOpen && editRecipe && editOverrides && editable.includes(job.status)}
         <div class="sidebar-panel-stack" style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border);gap:8px;">
           <RecipeControls
@@ -1055,3 +1088,48 @@
     <div class="setup-card" style="text-align:center;padding:24px;"><span class="muted" style:font-size="12px">Select a video to play it inline and inspect its stream plan, output path, and FFmpeg command.</span></div>
   {/if}
 </div>
+
+<style>
+  .jd-path-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    min-width: 0;
+  }
+  .jd-inline-copy-btn {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border: none;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--muted);
+    cursor: pointer;
+    transition: background 120ms ease, color 120ms ease;
+  }
+  .jd-inline-copy-btn:hover {
+    background: var(--hover-bg, rgba(255, 255, 255, 0.08));
+    color: var(--text);
+  }
+  .jd-action-groups {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .jd-action-group {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .jd-action-group-label {
+    font-size: 10px;
+    font-weight: 600;
+    color: var(--muted);
+    letter-spacing: 0.02em;
+  }
+</style>

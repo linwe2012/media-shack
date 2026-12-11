@@ -648,18 +648,102 @@ impl MediaShackApp {
                                                 cx,
                                             )),
                                     )
-                                    .child(
+                                    .child({
+                                        let cur_crf = recipe.crf;
+                                        let at_min = cur_crf == 0;
+                                        let at_max = cur_crf >= crf_max;
                                         div()
-                                            .px(px(8.0))
-                                            .py(px(2.0))
-                                            .rounded(px(6.0))
-                                            .bg(Palette::canvas())
-                                            .border_1()
-                                            .border_color(Palette::border())
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(Palette::text())
-                                            .child(format!("{}", recipe.crf)),
-                                    ),
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .id("btn-crf-dec")
+                                                    .w(px(20.0))
+                                                    .h(px(20.0))
+                                                    .rounded(px(5.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .bg(Palette::canvas())
+                                                    .border_1()
+                                                    .border_color(Palette::border())
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(if at_min {
+                                                        Palette::muted()
+                                                    } else {
+                                                        Palette::text()
+                                                    })
+                                                    .when(at_min, |d| d.opacity(0.45))
+                                                    .when(!at_min, |d| {
+                                                        d.cursor_pointer()
+                                                            .hover(|s| {
+                                                                s.bg(Palette::hover_bg())
+                                                                    .border_color(Palette::accent_border())
+                                                            })
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                this.set_active_tab_crf(
+                                                                    cur_crf.saturating_sub(1),
+                                                                    true,
+                                                                    false,
+                                                                    cx,
+                                                                );
+                                                            }))
+                                                    })
+                                                    .child("−"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .min_w(px(30.0))
+                                                    .px(px(6.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(6.0))
+                                                    .flex()
+                                                    .justify_center()
+                                                    .bg(Palette::canvas())
+                                                    .border_1()
+                                                    .border_color(Palette::border())
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(Palette::text())
+                                                    .child(format!("{cur_crf}")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("btn-crf-inc")
+                                                    .w(px(20.0))
+                                                    .h(px(20.0))
+                                                    .rounded(px(5.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .bg(Palette::canvas())
+                                                    .border_1()
+                                                    .border_color(Palette::border())
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(if at_max {
+                                                        Palette::muted()
+                                                    } else {
+                                                        Palette::text()
+                                                    })
+                                                    .when(at_max, |d| d.opacity(0.45))
+                                                    .when(!at_max, |d| {
+                                                        d.cursor_pointer()
+                                                            .hover(|s| {
+                                                                s.bg(Palette::hover_bg())
+                                                                    .border_color(Palette::accent_border())
+                                                            })
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                this.set_active_tab_crf(
+                                                                    (cur_crf + 1).min(crf_max),
+                                                                    true,
+                                                                    false,
+                                                                    cx,
+                                                                );
+                                                            }))
+                                                    })
+                                                    .child("+"),
+                                            )
+                                    }),
                             )
                             .child(self.transcode.crf_slider.clone())
                             .child(

@@ -32,6 +32,12 @@ impl MediaShackApp {
         };
         let r = self.transcode.job_edit_recipe.clone();
         let ov = self.transcode.job_edit_compat_overrides.clone();
+        let can_apply = self.transcode.job_edit_can_apply;
+        let can_requeue = self.transcode.job_edit_can_requeue;
+        let file_name = self.transcode.job_edit_file_name.clone();
+        let status_label = self.transcode.job_edit_status_label.clone();
+        let orig_dest = self.transcode.job_edit_orig_dest.clone();
+        let requeue_block_reason = self.transcode.job_edit_requeue_block_reason.clone();
         let is_av1 = r.codec == VideoCodec::Av1;
         let show_encode = r.family != PresetFamily::Remux;
         let show_mp4_compat = r.container == ContainerFormat::Mp4;
@@ -145,46 +151,118 @@ impl MediaShackApp {
                 .child(
                     div()
                         .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(Palette::text())
-                                .child("Edit Pending Job Recipe & Destination"),
-                        )
+                        .flex_col()
+                        .gap(px(6.0))
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(4.0))
-                                .px(px(7.0))
-                                .py(px(2.0))
-                                .rounded_full()
-                                .bg(if preset_badge.1 {
-                                    Palette::ok_soft()
-                                } else {
-                                    Palette::surface_elevated()
-                                })
-                                .border_1()
-                                .border_color(if preset_badge.1 {
-                                    Palette::ok()
-                                } else {
-                                    Palette::border()
-                                })
-                                .text_size(px(10.5))
-                                .text_color(if preset_badge.1 {
-                                    Palette::ok()
-                                } else {
-                                    Palette::muted()
-                                })
-                                .when(preset_badge.1, |b| {
-                                    b.child(lucide_icon(IconName::Check, 10.5, Palette::ok()))
-                                })
-                                .child(preset_badge.0),
-                        ),
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(Palette::text())
+                                        .child(if can_apply {
+                                            "Edit Job Recipe & Destination"
+                                        } else {
+                                            "Job Recipe Details & Re-queue"
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded_full()
+                                        .bg(if preset_badge.1 {
+                                            Palette::ok_soft()
+                                        } else {
+                                            Palette::surface_elevated()
+                                        })
+                                        .border_1()
+                                        .border_color(if preset_badge.1 {
+                                            Palette::ok()
+                                        } else {
+                                            Palette::border()
+                                        })
+                                        .text_size(px(10.5))
+                                        .text_color(if preset_badge.1 {
+                                            Palette::ok()
+                                        } else {
+                                            Palette::muted()
+                                        })
+                                        .when(preset_badge.1, |b| {
+                                            b.child(lucide_icon(IconName::Check, 10.5, Palette::ok()))
+                                        })
+                                        .child(preset_badge.0),
+                                ),
+                        )
+                        .when(!file_name.is_empty(), |hdr| {
+                            hdr.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(Palette::text())
+                                            .child(file_name),
+                                    )
+                                    .when(!status_label.is_empty(), |row| {
+                                        row.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px(px(7.0))
+                                                .py(px(1.5))
+                                                .rounded_full()
+                                                .bg(Palette::surface_elevated())
+                                                .border_1()
+                                                .border_color(Palette::border())
+                                                .text_size(px(10.5))
+                                                .text_color(Palette::muted())
+                                                .child(status_label),
+                                        )
+                                    }),
+                            )
+                        })
+                        .when(!can_apply && can_requeue, |hdr| {
+                            hdr.child(
+                                div()
+                                    .px(px(9.0))
+                                    .py(px(6.0))
+                                    .rounded(px(7.0))
+                                    .bg(Palette::accent_soft())
+                                    .border_1()
+                                    .border_color(Palette::accent_border())
+                                    .text_xs()
+                                    .text_color(Palette::accent_text())
+                                    .child("Editing recipe settings here will not modify this job. Click \"Re-queue with Recipe\" to queue a new copy with your changes."),
+                            )
+                        })
+                        .when_some(requeue_block_reason, |hdr, reason| {
+                            hdr.child(
+                                div()
+                                    .px(px(9.0))
+                                    .py(px(6.0))
+                                    .rounded(px(7.0))
+                                    .bg(Palette::warn_soft())
+                                    .border_1()
+                                    .border_color(Palette::warn())
+                                    .text_xs()
+                                    .text_color(Palette::warn())
+                                    .child(reason),
+                            )
+                        }),
                 )
                 // Scrollable body
                 .child(
@@ -1042,7 +1120,11 @@ impl MediaShackApp {
                                 .flex()
                                 .flex_col()
                                 .gap(px(4.0))
-                                .child(section_lbl("Custom Destination Path"))
+                                .child(section_lbl(if can_apply {
+                                    "Custom Destination Path"
+                                } else {
+                                    "Destination Path (optional — leave unchanged to auto-generate)"
+                                }))
                                 .child(
                                     Input::new(&self.transcode.job_edit_dest_input)
                                         .with_size(ComponentSize::Small),
@@ -1068,66 +1150,126 @@ impl MediaShackApp {
                                 cx.notify();
                             }),
                         ))
-                        .child(modal_btn(
-                            "je-save",
-                            "Apply Job Changes",
-                            true,
-                            cx.listener(move |this, _, _, cx| {
-                                let dest_txt = this
-                                    .transcode
-                                    .job_edit_dest_input
-                                    .read(cx)
-                                    .value()
-                                    .trim()
-                                    .to_string();
-                                let flags_txt = this
-                                    .transcode
-                                    .job_edit_custom_flags_input
-                                    .read(cx)
-                                    .value()
-                                    .trim()
-                                    .to_string();
-                                let mut recipe = this.transcode.job_edit_recipe.clone();
-                                recipe.custom_flags = if flags_txt.is_empty() {
-                                    None
-                                } else {
-                                    Some(flags_txt)
-                                };
-                                recipe.compat_overrides =
-                                    this.transcode.job_edit_compat_overrides.clone();
-                                recipe.is_custom = !recipe.matches_builtin_defaults();
-                                let patch = crate::queue_ops::PendingJobPatch {
-                                    recipe: Some(recipe),
-                                    compat_overrides: Some(
-                                        this.transcode.job_edit_compat_overrides.clone(),
-                                    ),
-                                    destination_path: if dest_txt.is_empty() {
+                        .when(can_requeue, |footer| {
+                            let jid_req = job_id.clone();
+                            let orig_d = orig_dest.clone();
+                            footer.child(modal_btn(
+                                "je-requeue",
+                                "Re-queue with Recipe",
+                                !can_apply,
+                                cx.listener(move |this, _, _, cx| {
+                                    let dest_txt = this
+                                        .transcode
+                                        .job_edit_dest_input
+                                        .read(cx)
+                                        .value()
+                                        .trim()
+                                        .to_string();
+                                    let flags_txt = this
+                                        .transcode
+                                        .job_edit_custom_flags_input
+                                        .read(cx)
+                                        .value()
+                                        .trim()
+                                        .to_string();
+                                    let mut recipe = this.transcode.job_edit_recipe.clone();
+                                    recipe.custom_flags = if flags_txt.is_empty() {
                                         None
                                     } else {
-                                        Some(dest_txt)
-                                    },
-                                };
-                                match this.backend.update_pending_job(&job_id, patch) {
-                                    Ok(updated) => {
-                                        this.transcode.job_edit_id = None;
-                                        if this.transcode.detail_job_id.as_deref()
-                                            == Some(updated.id.as_str())
-                                        {
-                                            this.transcode.detail_job_record = Some(updated);
+                                        Some(flags_txt)
+                                    };
+                                    recipe.compat_overrides =
+                                        this.transcode.job_edit_compat_overrides.clone();
+                                    recipe.is_custom = !recipe.matches_builtin_defaults();
+                                    let dest_opt = (!dest_txt.is_empty() && dest_txt != orig_d)
+                                        .then_some(dest_txt);
+                                    match this.backend.requeue_job_with_recipe(
+                                        &jid_req,
+                                        recipe,
+                                        Some(this.transcode.job_edit_compat_overrides.clone()),
+                                        dest_opt,
+                                    ) {
+                                        Ok(_) => {
+                                            this.transcode.job_edit_id = None;
+                                            this.reload_meta_only(cx);
+                                            let qid = this.active_queue_id();
+                                            if !qid.is_empty() {
+                                                this.ensure_tab_rows_loaded(&qid, true, cx);
+                                                this.ensure_queue_jobs_loaded(&qid, true, cx);
+                                            }
+                                            this.set_status(
+                                                "Queued a new copy with updated recipe.",
+                                            );
                                         }
-                                        this.reload_meta_only(cx);
-                                        let qid = this.active_queue_id();
-                                        if !qid.is_empty() {
-                                            this.ensure_tab_rows_loaded(&qid, true, cx);
-                                            this.ensure_queue_jobs_loaded(&qid, true, cx);
-                                        }
-                                        this.set_status("Updated pending job settings.");
+                                        Err(err) => this.set_error(err),
                                     }
-                                    Err(err) => this.set_error(err),
-                                }
-                                cx.notify();
-                            }),
-                        )),
+                                    cx.notify();
+                                }),
+                            ))
+                        })
+                        .when(can_apply, |footer| {
+                            let jid_save = job_id.clone();
+                            footer.child(modal_btn(
+                                "je-save",
+                                "Apply Job Changes",
+                                true,
+                                cx.listener(move |this, _, _, cx| {
+                                    let dest_txt = this
+                                        .transcode
+                                        .job_edit_dest_input
+                                        .read(cx)
+                                        .value()
+                                        .trim()
+                                        .to_string();
+                                    let flags_txt = this
+                                        .transcode
+                                        .job_edit_custom_flags_input
+                                        .read(cx)
+                                        .value()
+                                        .trim()
+                                        .to_string();
+                                    let mut recipe = this.transcode.job_edit_recipe.clone();
+                                    recipe.custom_flags = if flags_txt.is_empty() {
+                                        None
+                                    } else {
+                                        Some(flags_txt)
+                                    };
+                                    recipe.compat_overrides =
+                                        this.transcode.job_edit_compat_overrides.clone();
+                                    recipe.is_custom = !recipe.matches_builtin_defaults();
+                                    let patch = crate::queue_ops::PendingJobPatch {
+                                        recipe: Some(recipe),
+                                        compat_overrides: Some(
+                                            this.transcode.job_edit_compat_overrides.clone(),
+                                        ),
+                                        destination_path: if dest_txt.is_empty() {
+                                            None
+                                        } else {
+                                            Some(dest_txt)
+                                        },
+                                    };
+                                    match this.backend.update_pending_job(&jid_save, patch) {
+                                        Ok(updated) => {
+                                            this.transcode.job_edit_id = None;
+                                            if this.transcode.detail_job_id.as_deref()
+                                                == Some(updated.id.as_str())
+                                            {
+                                                this.transcode.detail_job_record = Some(updated);
+                                            }
+                                            this.reload_meta_only(cx);
+                                            let qid = this.active_queue_id();
+                                            if !qid.is_empty() {
+                                                this.ensure_tab_rows_loaded(&qid, true, cx);
+                                                this.ensure_queue_jobs_loaded(&qid, true, cx);
+                                            }
+                                            this.set_status("Updated pending job settings.");
+                                        }
+                                        Err(err) => this.set_error(err),
+                                    }
+                                    cx.notify();
+                                }),
+                            ))
+                        }),
                 ),
         )
         .into_any_element()

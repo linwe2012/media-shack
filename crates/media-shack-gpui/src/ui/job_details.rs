@@ -2,7 +2,7 @@ use super::app_shell::{format_bytes_pub, format_duration_pub, MediaShackApp};
 use crate::db::JobRowSummary;
 use crate::models::{
     CleanupOutcome, CompatIssue, CompatIssueKind, ContainerFormat, JobRecord, JobStatus,
-    PresetFamily, TrackAction,
+    OutputMode, PresetFamily, TrackAction,
 };
 use crate::queue_ops::PendingJobPatch;
 use crate::ui::components::{detail_pill_btn, lucide_icon};
@@ -269,6 +269,86 @@ impl MediaShackApp {
         self.ensure_detail_job_loaded(job_id, cx);
     }
 
+    pub(in crate::ui) fn open_job_recipe_modal(
+        &mut self,
+        job_id: &str,
+        fallback_job: Option<JobRecord>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let job = self
+            .backend
+            .get_job(job_id)
+            .ok()
+            .flatten()
+            .or(fallback_job);
+        let Some(j) = job else {
+            return;
+        };
+        let mut recipe = if j.status == JobStatus::Listed {
+            self.active_tab()
+                .map(|t| t.recipe.clone())
+                .unwrap_or_else(|| j.recipe.clone())
+        } else {
+            j.recipe.clone()
+        };
+        let eff_ov = recipe.compat_overrides.merge_with(&j.compat_overrides);
+        recipe.compat_overrides = eff_ov.clone();
+        let custom_flags = recipe.custom_flags.clone().unwrap_or_default();
+        let can_apply = j.status.is_pending_editable();
+        let is_mock = j.source_path.starts_with("mock://");
+        let is_replaced_or_trashed = j.cleanup_outcome == CleanupOutcome::Trashed
+            || (j.status == JobStatus::Completed
+                && j.output_mode == OutputMode::ReplaceOriginal
+                && j.destination_path == j.source_path);
+        let can_requeue = !is_mock && !is_replaced_or_trashed;
+        let requeue_block_reason = if is_mock {
+            Some("Sample/mock items cannot be re-queued.".to_string())
+        } else if is_replaced_or_trashed {
+            Some("Original source file was replaced or moved to Trash, so this job cannot be re-queued.".to_string())
+        } else {
+            None
+        };
+        let file_name = std::path::Path::new(&j.source_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&j.source_rel_path)
+            .to_string();
+        let status_label = match j.status {
+            JobStatus::Listed => "Listed",
+            JobStatus::Ready => "Ready",
+            JobStatus::Queued => "Queued",
+            JobStatus::Probing => "Probing",
+            JobStatus::Encoding => "Encoding",
+            JobStatus::Verifying => "Verifying",
+            JobStatus::Publishing => "Publishing",
+            JobStatus::Completed => "Done",
+            JobStatus::NeedsAttention => "Needs Attention",
+            JobStatus::Failed => "Failed",
+            JobStatus::Canceled => "Canceled",
+            JobStatus::Interrupted => "Interrupted",
+            JobStatus::BelowSavingsTarget => "Below Savings",
+        }
+        .to_string();
+
+        self.transcode.job_edit_id = Some(j.id.clone());
+        self.transcode.job_edit_recipe = recipe;
+        self.transcode.job_edit_compat_overrides = eff_ov;
+        self.transcode.job_edit_file_name = file_name;
+        self.transcode.job_edit_status_label = status_label;
+        self.transcode.job_edit_orig_dest = j.destination_path.clone();
+        self.transcode.job_edit_can_apply = can_apply;
+        self.transcode.job_edit_can_requeue = can_requeue;
+        self.transcode.job_edit_requeue_block_reason = requeue_block_reason;
+        self.transcode.job_edit_dest_input.update(cx, |s, cx| {
+            s.set_value(j.destination_path.clone(), window, cx);
+        });
+        self.transcode.job_edit_custom_flags_input.update(cx, |s, cx| {
+            s.set_value(custom_flags, window, cx);
+        });
+        cx.notify();
+    }
+
     pub(super) fn load_storyboard_for_job(
         &mut self,
         job_id: &str,
@@ -480,11 +560,573 @@ impl MediaShackApp {
             }
         });
 
+        let mut queue_recipe_btns: Vec<AnyElement> = Vec::new();
+        if effective_status == JobStatus::Listed {
+            let jid = job_id.clone();
+            let qid = self.active_queue_id();
+            queue_recipe_btns.push(
+                detail_pill_btn(
+                    "jd-enqueue",
+                    IconName::Play,
+                    "Enqueue & Start",
+                    true,
+                    cx.listener(move |this, _, _, cx| {
+                        this.run_enqueue_with_consent(&qid, std::slice::from_ref(&jid), None, cx);
+                    }),
+                )
+                .into_any_element(),
+            );
+        } else {
+            let jid = job_id.clone();
+            let qid = self.active_queue_id();
+            queue_recipe_btns.push(
+                detail_pill_btn(
+                    "jd-requeue",
+                    IconName::Copy,
+                    "Re-queue Copy",
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        this.run_enqueue_with_consent(&qid, std::slice::from_ref(&jid), None, cx);
+                    }),
+                )
+                .into_any_element(),
+            );
+        }
+        if matches!(effective_status, JobStatus::Ready | JobStatus::Queued) {
+            let jid = job_id.clone();
+            queue_recipe_btns.push(
+                detail_pill_btn(
+                    "jd-dequeue",
+                    IconName::RotateCcw,
+                    "Dequeue",
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        let _ = this.backend.dequeue_jobs(std::slice::from_ref(&jid));
+                        this.transcode.detail_job_id = None;
+                        this.reload_meta_only(cx);
+                        let qid = this.active_queue_id();
+                        this.ensure_tab_rows_loaded(&qid, true, cx);
+                    }),
+                )
+                .into_any_element(),
+            );
+        }
+        if matches!(
+            effective_status,
+            JobStatus::Failed
+                | JobStatus::Interrupted
+                | JobStatus::Canceled
+                | JobStatus::NeedsAttention
+        ) {
+            let jid = job_id.clone();
+            queue_recipe_btns.push(
+                detail_pill_btn(
+                    "jd-retry",
+                    IconName::RefreshCw,
+                    "Retry Job",
+                    true,
+                    cx.listener(move |this, _, _, cx| {
+                        match this.backend.retry_jobs(std::slice::from_ref(&jid)) {
+                            Ok(n) => {
+                                this.transcode.detail_job_id = None;
+                                this.set_status(format!("Retried {n} job(s)."));
+                                this.reload_meta_only(cx);
+                            }
+                            Err(err) => this.set_error(err),
+                        }
+                        cx.notify();
+                    }),
+                )
+                .into_any_element(),
+            );
+        }
+        if effective_status == JobStatus::Failed
+            && !full_job.is_some_and(|j| j.recipe.tolerant_decode)
+        {
+            let jid = job_id.clone();
+            queue_recipe_btns.push(
+                detail_pill_btn(
+                    "jd-retry-tolerant",
+                    IconName::RefreshCw,
+                    "Retry Tolerant",
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        match this.backend.retry_jobs_tolerant(std::slice::from_ref(&jid)) {
+                            Ok(n) => {
+                                this.transcode.detail_job_id = None;
+                                this.set_status(format!(
+                                    "Retrying {n} job(s) with tolerant decode."
+                                ));
+                                this.reload_meta_only(cx);
+                            }
+                            Err(err) => this.set_error(err),
+                        }
+                        cx.notify();
+                    }),
+                )
+                .into_any_element(),
+            );
+        }
+        {
+            let full_opt = full_job.cloned();
+            let jid = job_id.clone();
+            queue_recipe_btns.push(
+                detail_pill_btn(
+                    "jd-edit-job",
+                    IconName::Pencil,
+                    if is_editable {
+                        "Edit Recipe / Dest"
+                    } else {
+                        "View / Re-queue Recipe"
+                    },
+                    false,
+                    cx.listener(move |this, _, window, cx| {
+                        this.open_job_recipe_modal(&jid, full_opt.clone(), window, cx);
+                    }),
+                )
+                .into_any_element(),
+            );
+        }
+        {
+            let jid = job_id.clone();
+            queue_recipe_btns.push(
+                detail_pill_btn(
+                    "jd-forward",
+                    IconName::Send,
+                    "Forward →",
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        this.selected_ids.insert(jid.clone());
+                        this.persist_selected_ids();
+                        this.forward_menu_open = true;
+                        cx.notify();
+                    }),
+                )
+                .into_any_element(),
+            );
+        }
+
+        let mut inspect_btns: Vec<AnyElement> = Vec::new();
+        let mut files_source_btns: Vec<AnyElement> = Vec::new();
+        if !source_path.starts_with("mock://") {
+            let jid_s = job_id.clone();
+            let jid_c = job_id.clone();
+            let jid_pr = job_id.clone();
+            inspect_btns.push(
+                detail_pill_btn(
+                    "jd-sample",
+                    IconName::Sparkles,
+                    "15s Sample",
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        match this.backend.request_sample_preview(&jid_s, Some(0.0)) {
+                            Ok(st) => {
+                                this.preview.compare_state.sample_state = Some(st);
+                                this.preview.preview_compare_open = true;
+                                this.start_sample_poll_timer(&jid_s, cx);
+                            }
+                            Err(err) => this.set_error(err),
+                        }
+                        cx.notify();
+                    }),
+                )
+                .into_any_element(),
+            );
+            inspect_btns.push(
+                detail_pill_btn(
+                    "jd-compare",
+                    IconName::Columns2,
+                    "Live Delta Window",
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        this.open_preview_compare_for_job(&jid_c, cx);
+                    }),
+                )
+                .into_any_element(),
+            );
+            inspect_btns.push(
+                detail_pill_btn(
+                    "jd-reprobe",
+                    IconName::RotateCcw,
+                    "Reload Probe",
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        match this.backend.reload_ffprobe_for_job(&jid_pr) {
+                            Ok(()) => {
+                                this.transcode.detail_job_id = None;
+                                this.ensure_detail_job_loaded(&jid_pr, cx);
+                                this.set_status("Reloaded ffprobe metadata.");
+                            }
+                            Err(err) => this.set_error(err),
+                        }
+                        cx.notify();
+                    }),
+                )
+                .into_any_element(),
+            );
+
+            if can_reveal_original {
+                let sp_rev = source_path.clone();
+                files_source_btns.push(
+                    detail_pill_btn(
+                        "jd-reveal-original",
+                        IconName::FolderOpen,
+                        "Reveal Original",
+                        false,
+                        cx.listener(move |this, _, _, cx| {
+                            if let Err(err) = this.backend.reveal_output(&sp_rev) {
+                                this.set_error(err);
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element(),
+                );
+            }
+            if let Some(out_path) = output_reveal_path.clone() {
+                files_source_btns.push(
+                    detail_pill_btn(
+                        "jd-reveal-output",
+                        IconName::ExternalLink,
+                        "Reveal Output",
+                        false,
+                        cx.listener(move |this, _, _, cx| {
+                            if let Err(err) = this.backend.reveal_output(&out_path) {
+                                this.set_error(err);
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element(),
+                );
+            }
+            if !orig_replaced
+                && !matches!(
+                    effective_status,
+                    JobStatus::Probing
+                        | JobStatus::Encoding
+                        | JobStatus::Verifying
+                        | JobStatus::Publishing
+                )
+            {
+                let jid_ren = job_id.clone();
+                let jid_del = job_id.clone();
+                files_source_btns.push(
+                    detail_pill_btn(
+                        "jd-rename-video",
+                        IconName::Pencil,
+                        "Rename Video…",
+                        false,
+                        cx.listener(move |this, _, window, cx| {
+                            this.open_rename_video_modal(jid_ren.clone(), window, cx);
+                        }),
+                    )
+                    .into_any_element(),
+                );
+                files_source_btns.push(
+                    detail_pill_btn(
+                        "jd-delete-video",
+                        IconName::Trash,
+                        "Delete Video…",
+                        false,
+                        cx.listener(move |this, _, _, cx| {
+                            this.open_delete_source_modal(vec![jid_del.clone()], cx);
+                        }),
+                    )
+                    .into_any_element(),
+                );
+            }
+        }
+
+        let mut output_staging_btns: Vec<AnyElement> = Vec::new();
+        if has_staged {
+            let jid_pub = job_id.clone();
+            let jid_rep = job_id.clone();
+            let jid_kb = job_id.clone();
+            let jid_ds = job_id.clone();
+            output_staging_btns.push(
+                detail_pill_btn(
+                    "jd-pub",
+                    IconName::FileCheck,
+                    "Publish Staged",
+                    true,
+                    cx.listener(move |this, _, _, cx| {
+                        match this.backend.resolve_staged_publish(
+                            &jid_pub,
+                            "publish_no_replace",
+                            None,
+                            false,
+                        ) {
+                            Ok(_) => {
+                                this.transcode.detail_job_id = None;
+                                this.set_status("Published staged output.");
+                                this.reload_meta_only(cx);
+                            }
+                            Err(e) => this.set_error(e),
+                        }
+                        cx.notify();
+                    }),
+                )
+                .into_any_element(),
+            );
+            output_staging_btns.push(
+                detail_pill_btn(
+                    "jd-ft-rep",
+                    IconName::ShieldCheck,
+                    "Fault-Tolerant Replace",
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        this.release_inline_preview_handles();
+                        match this.backend.resolve_staged_publish(
+                            &jid_rep,
+                            "fault_tolerant_replace",
+                            None,
+                            false,
+                        ) {
+                            Ok(_) => {
+                                this.transcode.detail_job_id = None;
+                                this.set_status("Replaced original via fault-tolerant staging.");
+                                this.reload_meta_only(cx);
+                            }
+                            Err(e) => this.set_error(e),
+                        }
+                        cx.notify();
+                    }),
+                )
+                .into_any_element(),
+            );
+            output_staging_btns.push(
+                detail_pill_btn(
+                    "jd-keep-both",
+                    IconName::Layers,
+                    "Keep Both",
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        match this.backend.resolve_staged_publish(
+                            &jid_kb,
+                            "keep_both",
+                            None,
+                            false,
+                        ) {
+                            Ok(_) => {
+                                this.transcode.detail_job_id = None;
+                                this.set_status("Published encoded copy alongside original.");
+                                this.reload_meta_only(cx);
+                            }
+                            Err(e) => this.set_error(e),
+                        }
+                        cx.notify();
+                    }),
+                )
+                .into_any_element(),
+            );
+            output_staging_btns.push(
+                detail_pill_btn(
+                    "jd-discard-staged",
+                    IconName::Trash,
+                    "Discard Staged",
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        match this.backend.resolve_staged_publish(
+                            &jid_ds,
+                            "discard_staged",
+                            None,
+                            false,
+                        ) {
+                            Ok(_) => {
+                                this.transcode.detail_job_id = None;
+                                this.set_status("Discarded staged output.");
+                                this.reload_meta_only(cx);
+                            }
+                            Err(e) => this.set_error(e),
+                        }
+                        cx.notify();
+                    }),
+                )
+                .into_any_element(),
+            );
+        }
+        if is_completed {
+            if can_replace {
+                let jid = job_id.clone();
+                let src_name = full_job
+                    .and_then(|j| {
+                        std::path::Path::new(&j.source_path)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                    })
+                    .unwrap_or(&row.source_rel_path)
+                    .to_string();
+                let dest_name = full_job
+                    .and_then(|j| {
+                        std::path::Path::new(&j.destination_path)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                    })
+                    .unwrap_or("encoded output")
+                    .to_string();
+                let in_bytes = full_job.map(|j| j.input_bytes).unwrap_or(row.input_bytes);
+                let out_bytes = full_job
+                    .and_then(|j| j.output_bytes.or(j.staged_bytes))
+                    .unwrap_or(0);
+                let is_larger = out_bytes > 0 && in_bytes > 0 && out_bytes > in_bytes;
+                if is_larger {
+                    output_staging_btns.push(
+                        div()
+                            .id("jd-replace-orig")
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .px(px(9.0))
+                            .py(px(4.5))
+                            .rounded(px(6.0))
+                            .bg(Palette::warn().opacity(0.14))
+                            .border_1()
+                            .border_color(Palette::warn().opacity(0.50))
+                            .hover(|s| s.bg(Palette::warn().opacity(0.24)))
+                            .cursor_pointer()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(Palette::warn())
+                            .child(lucide_icon(
+                                IconName::TriangleAlert,
+                                12.0,
+                                Palette::warn(),
+                            ))
+                            .child("Replace Original")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.request_replace_original_for_job(
+                                    jid.clone(),
+                                    src_name.clone(),
+                                    dest_name.clone(),
+                                    in_bytes,
+                                    out_bytes,
+                                    true,
+                                    cx,
+                                );
+                            }))
+                            .into_any_element(),
+                    );
+                } else {
+                    output_staging_btns.push(
+                        detail_pill_btn(
+                            "jd-replace-orig",
+                            IconName::ShieldCheck,
+                            "Replace Original",
+                            false,
+                            cx.listener(move |this, _, _, cx| {
+                                this.request_replace_original_for_job(
+                                    jid.clone(),
+                                    src_name.clone(),
+                                    dest_name.clone(),
+                                    in_bytes,
+                                    out_bytes,
+                                    true,
+                                    cx,
+                                );
+                            }),
+                        )
+                        .into_any_element(),
+                    );
+                }
+            } else {
+                output_staging_btns.push(
+                    div()
+                        .id("jd-replace-orig-done")
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .px(px(9.0))
+                        .py(px(4.5))
+                        .rounded(px(6.0))
+                        .bg(Palette::surface())
+                        .border_1()
+                        .border_color(Palette::border())
+                        .opacity(0.58)
+                        .text_xs()
+                        .text_color(Palette::muted())
+                        .child(lucide_icon(
+                            IconName::ShieldCheck,
+                            12.0,
+                            Palette::muted(),
+                        ))
+                        .child("Replaced")
+                        .into_any_element(),
+                );
+            }
+        }
+        if can_revert {
+            let jid = job_id.clone();
+            output_staging_btns.push(
+                detail_pill_btn(
+                    "jd-revert-orig",
+                    IconName::Undo2,
+                    "Revert to Original",
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        this.release_inline_preview_handles();
+                        match this
+                            .backend
+                            .revert_jobs_to_original(std::slice::from_ref(&jid))
+                        {
+                            Ok(res) => {
+                                let msg = res
+                                    .first()
+                                    .and_then(|(_, r)| r.as_ref().err())
+                                    .cloned();
+                                if let Some(err) = msg {
+                                    this.set_error(err);
+                                } else {
+                                    this.transcode.detail_job_id = None;
+                                    this.set_status("Reverted job to original source file.");
+                                    this.reload_meta_only(cx);
+                                }
+                            }
+                            Err(e) => this.set_error(e),
+                        }
+                        cx.notify();
+                    }),
+                )
+                .into_any_element(),
+            );
+        }
+
+        let build_action_group = |label: &'static str, items: Vec<AnyElement>| -> Option<AnyElement> {
+            if items.is_empty() {
+                return None;
+            }
+            Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(Palette::muted())
+                            .child(label),
+                    )
+                    .child(div().flex().flex_wrap().gap(px(5.0)).children(items))
+                    .into_any_element(),
+            )
+        };
+
+        let action_groups: Vec<AnyElement> = [
+            build_action_group("Queue & Recipe", queue_recipe_btns),
+            build_action_group("Inspect & Compare", inspect_btns),
+            build_action_group("Output & Staging", output_staging_btns),
+            build_action_group("Files & Source", files_source_btns),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+
         cards.push(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
+                .gap(px(8.0))
                 .p(px(12.0))
                 .rounded(px(10.0))
                 .bg(Palette::surface())
@@ -513,553 +1155,9 @@ impl MediaShackApp {
                 .child(
                     div()
                         .flex()
-                        .flex_wrap()
-                        .gap(px(5.0))
-                        .child({
-                            let fname = row.filename_ref().to_string();
-                            detail_pill_btn(
-                                "jd-copy-filename",
-                                IconName::Copy,
-                                "Copy filename",
-                                false,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(fname.clone()));
-                                    this.set_status("Copied filename to clipboard.");
-                                    cx.notify();
-                                }),
-                            )
-                        })
-                        .child({
-                            let jid = job_id.clone();
-                            detail_pill_btn(
-                                "jd-forward",
-                                IconName::Send,
-                                "Forward →",
-                                false,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.selected_ids.insert(jid.clone());
-                                    this.persist_selected_ids();
-                                    this.forward_menu_open = true;
-                                    cx.notify();
-                                }),
-                            )
-                        })
-                        .when(effective_status == JobStatus::Listed, |d| {
-                            let jid = job_id.clone();
-                            let qid = self.active_queue_id();
-                            d.child(detail_pill_btn(
-                                "jd-enqueue",
-                                IconName::Play,
-                                "Enqueue & Start",
-                                true,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.run_enqueue_with_consent(
-                                        &qid,
-                                        std::slice::from_ref(&jid),
-                                        None,
-                                        cx,
-                                    );
-                                }),
-                            ))
-                        })
-                        .when(!matches!(effective_status, JobStatus::Listed), |d| {
-                            let jid = job_id.clone();
-                            let qid = self.active_queue_id();
-                            d.child(detail_pill_btn(
-                                "jd-requeue",
-                                IconName::Copy,
-                                "Re-queue Copy",
-                                false,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.run_enqueue_with_consent(
-                                        &qid,
-                                        std::slice::from_ref(&jid),
-                                        None,
-                                        cx,
-                                    );
-                                }),
-                            ))
-                        })
-                        .when(
-                            matches!(effective_status, JobStatus::Ready | JobStatus::Queued),
-                            |d| {
-                                let jid = job_id.clone();
-                                d.child(detail_pill_btn(
-                                    "jd-dequeue",
-                                    IconName::RotateCcw,
-                                    "Dequeue",
-                                    false,
-                                    cx.listener(move |this, _, _, cx| {
-                                        let _ =
-                                            this.backend.dequeue_jobs(std::slice::from_ref(&jid));
-                                        this.transcode.detail_job_id = None;
-                                        this.reload_meta_only(cx);
-                                        let qid = this.active_queue_id();
-                                        this.ensure_tab_rows_loaded(&qid, true, cx);
-                                    }),
-                                ))
-                            },
-                        )
-                        .when(
-                            matches!(
-                                effective_status,
-                                JobStatus::Failed
-                                    | JobStatus::Interrupted
-                                    | JobStatus::Canceled
-                                    | JobStatus::NeedsAttention
-                            ),
-                            |d| {
-                                let jid = job_id.clone();
-                                d.child(detail_pill_btn(
-                                    "jd-retry",
-                                    IconName::RefreshCw,
-                                    "Retry Job",
-                                    true,
-                                    cx.listener(move |this, _, _, cx| {
-                                        match this.backend.retry_jobs(std::slice::from_ref(&jid)) {
-                                            Ok(n) => {
-                                                this.transcode.detail_job_id = None;
-                                                this.set_status(format!("Retried {n} job(s)."));
-                                                this.reload_meta_only(cx);
-                                            }
-                                            Err(err) => this.set_error(err),
-                                        }
-                                        cx.notify();
-                                    }),
-                                ))
-                            },
-                        )
-                        .when(
-                            effective_status == JobStatus::Failed
-                                && !full_job.is_some_and(|j| j.recipe.tolerant_decode),
-                            |d| {
-                                let jid = job_id.clone();
-                                d.child(detail_pill_btn(
-                                    "jd-retry-tolerant",
-                                    IconName::RefreshCw,
-                                    "Retry Tolerant",
-                                    false,
-                                    cx.listener(move |this, _, _, cx| {
-                                        match this
-                                            .backend
-                                            .retry_jobs_tolerant(std::slice::from_ref(&jid))
-                                        {
-                                            Ok(n) => {
-                                                this.transcode.detail_job_id = None;
-                                                this.set_status(format!(
-                                                    "Retrying {n} job(s) with tolerant decode."
-                                                ));
-                                                this.reload_meta_only(cx);
-                                            }
-                                            Err(err) => this.set_error(err),
-                                        }
-                                        cx.notify();
-                                    }),
-                                ))
-                            },
-                        )
-                        .when(is_editable, |d| {
-                            let full_opt = full_job.cloned();
-                            let jid = job_id.clone();
-                            d.child(detail_pill_btn(
-                                "jd-edit-job",
-                                IconName::Pencil,
-                                "Edit Recipe / Dest",
-                                false,
-                                cx.listener(move |this, _, window, cx| {
-                                    let job = this
-                                        .backend
-                                        .get_job(&jid)
-                                        .ok()
-                                        .flatten()
-                                        .or_else(|| full_opt.clone());
-                                    if let Some(j) = job {
-                                        let mut recipe = if j.status == JobStatus::Listed {
-                                            this.active_tab()
-                                                .map(|t| t.recipe.clone())
-                                                .unwrap_or_else(|| j.recipe.clone())
-                                        } else {
-                                            j.recipe.clone()
-                                        };
-                                        let eff_ov = recipe
-                                            .compat_overrides
-                                            .merge_with(&j.compat_overrides);
-                                        recipe.compat_overrides = eff_ov.clone();
-                                        let custom_flags =
-                                            recipe.custom_flags.clone().unwrap_or_default();
-                                        this.transcode.job_edit_id = Some(j.id.clone());
-                                        this.transcode.job_edit_recipe = recipe;
-                                        this.transcode.job_edit_compat_overrides = eff_ov;
-                                        this.transcode.job_edit_dest_input.update(cx, |s, cx| {
-                                            s.set_value(j.destination_path.clone(), window, cx);
-                                        });
-                                        this.transcode.job_edit_custom_flags_input.update(
-                                            cx,
-                                            |s, cx| {
-                                                s.set_value(custom_flags, window, cx);
-                                            },
-                                        );
-                                        cx.notify();
-                                    }
-                                }),
-                            ))
-                        })
-                        .when(!source_path.starts_with("mock://"), |d| {
-                            let jid_s = job_id.clone();
-                            let jid_c = job_id.clone();
-                            let sp_rev = source_path.clone();
-                            let out_rev = output_reveal_path.clone();
-                            let jid_pr = job_id.clone();
-                            d.child(detail_pill_btn(
-                                "jd-sample",
-                                IconName::Sparkles,
-                                "15s Sample",
-                                false,
-                                cx.listener(move |this, _, _, cx| {
-                                    match this.backend.request_sample_preview(&jid_s, Some(0.0)) {
-                                        Ok(st) => {
-                                            this.preview.compare_state.sample_state = Some(st);
-                                            this.preview.preview_compare_open = true;
-                                            this.start_sample_poll_timer(&jid_s, cx);
-                                        }
-                                        Err(err) => this.set_error(err),
-                                    }
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(detail_pill_btn(
-                                "jd-compare",
-                                IconName::Columns2,
-                                "Live Delta Window",
-                                false,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.open_preview_compare_for_job(&jid_c, cx);
-                                }),
-                            ))
-                            .when(can_reveal_original, |d2| {
-                                d2.child(detail_pill_btn(
-                                    "jd-reveal-original",
-                                    IconName::FolderOpen,
-                                    "Reveal Original",
-                                    false,
-                                    cx.listener(move |this, _, _, cx| {
-                                        if let Err(err) = this.backend.reveal_output(&sp_rev) {
-                                            this.set_error(err);
-                                        }
-                                        cx.notify();
-                                    }),
-                                ))
-                            })
-                            .when_some(out_rev, |d2, out_path| {
-                                d2.child(detail_pill_btn(
-                                    "jd-reveal-output",
-                                    IconName::ExternalLink,
-                                    "Reveal Output",
-                                    false,
-                                    cx.listener(move |this, _, _, cx| {
-                                        if let Err(err) = this.backend.reveal_output(&out_path) {
-                                            this.set_error(err);
-                                        }
-                                        cx.notify();
-                                    }),
-                                ))
-                            })
-                            .child(detail_pill_btn(
-                                "jd-reprobe",
-                                IconName::RotateCcw,
-                                "Reload Probe",
-                                false,
-                                cx.listener(move |this, _, _, cx| {
-                                    match this.backend.reload_ffprobe_for_job(&jid_pr) {
-                                        Ok(()) => {
-                                            this.transcode.detail_job_id = None;
-                                            this.ensure_detail_job_loaded(&jid_pr, cx);
-                                            this.set_status("Reloaded ffprobe metadata.");
-                                        }
-                                        Err(err) => this.set_error(err),
-                                    }
-                                    cx.notify();
-                                }),
-                            ))
-                            .when(
-                                !orig_replaced
-                                    && !matches!(
-                                        effective_status,
-                                        JobStatus::Probing
-                                            | JobStatus::Encoding
-                                            | JobStatus::Verifying
-                                            | JobStatus::Publishing
-                                    ),
-                                |d| {
-                                    let jid_ren = job_id.clone();
-                                    let jid_del = job_id.clone();
-                                    d.child(detail_pill_btn(
-                                        "jd-rename-video",
-                                        IconName::Pencil,
-                                        "Rename Video…",
-                                        false,
-                                        cx.listener(move |this, _, window, cx| {
-                                            this.open_rename_video_modal(
-                                                jid_ren.clone(),
-                                                window,
-                                                cx,
-                                            );
-                                        }),
-                                    ))
-                                    .child(detail_pill_btn(
-                                        "jd-delete-video",
-                                        IconName::Trash,
-                                        "Delete Video…",
-                                        false,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.open_delete_source_modal(
-                                                vec![jid_del.clone()],
-                                                cx,
-                                            );
-                                        }),
-                                    ))
-                                },
-                            )
-                        })
-                        .when(has_staged, |d| {
-                            let jid_pub = job_id.clone();
-                            let jid_rep = job_id.clone();
-                            let jid_kb = job_id.clone();
-                            let jid_ds = job_id.clone();
-                            d.child(detail_pill_btn(
-                                "jd-pub",
-                                IconName::FileCheck,
-                                "Publish Staged",
-                                true,
-                                cx.listener(move |this, _, _, cx| {
-                                    match this.backend.resolve_staged_publish(
-                                        &jid_pub,
-                                        "publish_no_replace",
-                                        None,
-                                        false,
-                                    ) {
-                                        Ok(_) => {
-                                            this.transcode.detail_job_id = None;
-                                            this.set_status("Published staged output.");
-                                            this.reload_meta_only(cx);
-                                        }
-                                        Err(e) => this.set_error(e),
-                                    }
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(detail_pill_btn(
-                                "jd-ft-rep",
-                                IconName::ShieldCheck,
-                                "Fault-Tolerant Replace",
-                                false,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.release_inline_preview_handles();
-                                    match this.backend.resolve_staged_publish(
-                                        &jid_rep,
-                                        "fault_tolerant_replace",
-                                        None,
-                                        false,
-                                    ) {
-                                        Ok(_) => {
-                                            this.transcode.detail_job_id = None;
-                                            this.set_status(
-                                                "Replaced original via fault-tolerant staging.",
-                                            );
-                                            this.reload_meta_only(cx);
-                                        }
-                                        Err(e) => this.set_error(e),
-                                    }
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(detail_pill_btn(
-                                "jd-keep-both",
-                                IconName::Layers,
-                                "Keep Both",
-                                false,
-                                cx.listener(move |this, _, _, cx| {
-                                    match this.backend.resolve_staged_publish(
-                                        &jid_kb,
-                                        "keep_both",
-                                        None,
-                                        false,
-                                    ) {
-                                        Ok(_) => {
-                                            this.transcode.detail_job_id = None;
-                                            this.set_status(
-                                                "Published encoded copy alongside original.",
-                                            );
-                                            this.reload_meta_only(cx);
-                                        }
-                                        Err(e) => this.set_error(e),
-                                    }
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(detail_pill_btn(
-                                "jd-discard-staged",
-                                IconName::Trash,
-                                "Discard Staged",
-                                false,
-                                cx.listener(move |this, _, _, cx| {
-                                    match this.backend.resolve_staged_publish(
-                                        &jid_ds,
-                                        "discard_staged",
-                                        None,
-                                        false,
-                                    ) {
-                                        Ok(_) => {
-                                            this.transcode.detail_job_id = None;
-                                            this.set_status("Discarded staged output.");
-                                            this.reload_meta_only(cx);
-                                        }
-                                        Err(e) => this.set_error(e),
-                                    }
-                                    cx.notify();
-                                }),
-                            ))
-                        })
-                        .when(is_completed, |d| {
-                            if can_replace {
-                                let jid = job_id.clone();
-                                let src_name = full_job
-                                    .and_then(|j| {
-                                        std::path::Path::new(&j.source_path)
-                                            .file_name()
-                                            .and_then(|s| s.to_str())
-                                    })
-                                    .unwrap_or(&row.source_rel_path)
-                                    .to_string();
-                                let dest_name = full_job
-                                    .and_then(|j| {
-                                        std::path::Path::new(&j.destination_path)
-                                            .file_name()
-                                            .and_then(|s| s.to_str())
-                                    })
-                                    .unwrap_or("encoded output")
-                                    .to_string();
-                                let in_bytes =
-                                    full_job.map(|j| j.input_bytes).unwrap_or(row.input_bytes);
-                                let out_bytes = full_job
-                                    .and_then(|j| j.output_bytes.or(j.staged_bytes))
-                                    .unwrap_or(0);
-                                let is_larger =
-                                    out_bytes > 0 && in_bytes > 0 && out_bytes > in_bytes;
-                                if is_larger {
-                                    d.child(
-                                        div()
-                                            .id("jd-replace-orig")
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(5.0))
-                                            .px(px(9.0))
-                                            .py(px(4.5))
-                                            .rounded(px(6.0))
-                                            .bg(Palette::warn().opacity(0.14))
-                                            .border_1()
-                                            .border_color(Palette::warn().opacity(0.50))
-                                            .hover(|s| s.bg(Palette::warn().opacity(0.24)))
-                                            .cursor_pointer()
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(Palette::warn())
-                                            .child(lucide_icon(
-                                                IconName::TriangleAlert,
-                                                12.0,
-                                                Palette::warn(),
-                                            ))
-                                            .child("Replace Original")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.request_replace_original_for_job(
-                                                    jid.clone(),
-                                                    src_name.clone(),
-                                                    dest_name.clone(),
-                                                    in_bytes,
-                                                    out_bytes,
-                                                    true,
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                } else {
-                                    d.child(detail_pill_btn(
-                                        "jd-replace-orig",
-                                        IconName::ShieldCheck,
-                                        "Replace Original",
-                                        false,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.request_replace_original_for_job(
-                                                jid.clone(),
-                                                src_name.clone(),
-                                                dest_name.clone(),
-                                                in_bytes,
-                                                out_bytes,
-                                                true,
-                                                cx,
-                                            );
-                                        }),
-                                    ))
-                                }
-                            } else {
-                                d.child(
-                                    div()
-                                        .id("jd-replace-orig-done")
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(5.0))
-                                        .px(px(9.0))
-                                        .py(px(4.5))
-                                        .rounded(px(6.0))
-                                        .bg(Palette::surface())
-                                        .border_1()
-                                        .border_color(Palette::border())
-                                        .opacity(0.58)
-                                        .text_xs()
-                                        .text_color(Palette::muted())
-                                        .child(lucide_icon(
-                                            IconName::ShieldCheck,
-                                            12.0,
-                                            Palette::muted(),
-                                        ))
-                                        .child("Replaced"),
-                                )
-                            }
-                        })
-                        .when(can_revert, |d| {
-                            let jid = job_id.clone();
-                            d.child(detail_pill_btn(
-                                "jd-revert-orig",
-                                IconName::Undo2,
-                                "Revert to Original",
-                                false,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.release_inline_preview_handles();
-                                    match this
-                                        .backend
-                                        .revert_jobs_to_original(std::slice::from_ref(&jid))
-                                    {
-                                        Ok(res) => {
-                                            let msg = res
-                                                .first()
-                                                .and_then(|(_, r)| r.as_ref().err())
-                                                .cloned();
-                                            if let Some(err) = msg {
-                                                this.set_error(err);
-                                            } else {
-                                                this.transcode.detail_job_id = None;
-                                                this.set_status(
-                                                    "Reverted job to original source file.",
-                                                );
-                                                this.reload_meta_only(cx);
-                                            }
-                                        }
-                                        Err(e) => this.set_error(e),
-                                    }
-                                    cx.notify();
-                                }),
-                            ))
-                        }),
+                        .flex_col()
+                        .gap(px(8.0))
+                        .children(action_groups),
                 )
                 .when_some(full_job, |d, j| {
                     let display_dest = if effective_status == JobStatus::Listed {
@@ -1101,20 +1199,58 @@ impl MediaShackApp {
                     } else {
                         j.destination_path.clone()
                     };
+                    let dest_copy = display_dest.clone();
+                    let has_dest = !display_dest.is_empty();
                     d.child(
                         div()
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
-                            .pt(px(4.0))
+                            .pt(px(6.0))
                             .border_t_1()
                             .border_color(Palette::border())
                             .text_xs()
                             .child(
                                 div()
-                                    .text_color(Palette::muted())
-                                    .truncate()
-                                    .child(format!("Dest: {display_dest}")),
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .text_color(Palette::muted())
+                                            .truncate()
+                                            .child(format!("Dest: {display_dest}")),
+                                    )
+                                    .when(has_dest, |row_el| {
+                                        row_el.child(
+                                            div()
+                                                .id("jd-copy-dest-path")
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .p(px(4.0))
+                                                .rounded(px(5.0))
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(Palette::hover_bg()))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                                        dest_copy.clone(),
+                                                    ));
+                                                    this.set_status(
+                                                        "Copied output path to clipboard.",
+                                                    );
+                                                    cx.notify();
+                                                }))
+                                                .child(lucide_icon(
+                                                    IconName::Copy,
+                                                    11.0,
+                                                    Palette::muted(),
+                                                )),
+                                        )
+                                    }),
                             )
                             .when_some(j.output_bytes, |d2, ob| {
                                 d2.child(div().text_color(Palette::ok()).child(format!(

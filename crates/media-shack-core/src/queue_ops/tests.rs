@@ -701,6 +701,59 @@ fn retry_job_with_preset_switches_recipe_from_saved_preset_and_profile() {
 }
 
 #[test]
+fn requeue_job_with_recipe_preserves_completed_job_and_queues_edited_copy() {
+    let dir = temp_test_dir("requeue_with_recipe");
+    let db = Database::open(&dir).unwrap();
+    let sched = Scheduler::new(db.clone());
+    let q = seed_queue(&db, &dir);
+
+    let mut completed = seed_job(&db, &dir, &q.id, "done_clip.mp4", JobStatus::Completed);
+    completed.output_bytes = Some(12_345);
+    completed.recipe.codec = VideoCodec::Hevc;
+    completed.recipe.crf = 22;
+    db.upsert_job(&completed).unwrap();
+
+    let mut custom_recipe = completed.recipe.clone();
+    custom_recipe.codec = VideoCodec::Av1;
+    custom_recipe.crf = 32;
+    custom_recipe.container = ContainerFormat::Mp4;
+
+    let mut custom_overrides = CompatOverrides::default();
+    custom_overrides.allow_deinterlace = true;
+
+    // Passing the original destination_path untouched should auto-resolve a fresh non-colliding path.
+    let requeued = requeue_job_with_recipe_in_scheduler(
+        &sched,
+        &completed.id,
+        custom_recipe,
+        Some(custom_overrides),
+        Some(completed.destination_path.clone()),
+    )
+    .expect("requeue completed job with edited recipe");
+
+    assert_ne!(requeued.id, completed.id);
+    assert_eq!(requeued.position, completed.position + 1);
+    assert_eq!(requeued.status, JobStatus::Ready);
+    assert_eq!(requeued.recipe.codec, VideoCodec::Av1);
+    assert_eq!(requeued.recipe.crf, 32);
+    assert_eq!(requeued.recipe.container, ContainerFormat::Mp4);
+    assert!(requeued.compat_overrides.allow_deinterlace);
+    assert_ne!(requeued.destination_path, completed.destination_path);
+    assert!(requeued.destination_path.ends_with(".mp4"));
+    assert!(requeued.output_bytes.is_none());
+
+    // Original completed job must remain completely untouched.
+    let orig_after = db.get_job(&completed.id).unwrap().unwrap();
+    assert_eq!(orig_after.status, JobStatus::Completed);
+    assert_eq!(orig_after.recipe.codec, VideoCodec::Hevc);
+    assert_eq!(orig_after.recipe.crf, 22);
+    assert_eq!(orig_after.output_bytes, Some(12_345));
+    assert!(!orig_after.compat_overrides.allow_deinterlace);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn rename_job_source_updates_disk_db_siblings_and_guards_collisions() {
     let dir = temp_test_dir("rename_source");
     let db = Database::open(&dir).unwrap();

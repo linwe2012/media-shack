@@ -103,6 +103,7 @@ export interface PlaygroundWorkspaceHooks {
   invoke: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
   pickVideoFile: () => Promise<string | null>;
   applyRecipeToQueue: (recipe: EncodeRecipe, label: string) => Promise<void>;
+  getJobPosterUrl?: (jobId: string) => string;
 }
 
 export interface PlaygroundAxisOption {
@@ -306,6 +307,9 @@ export const playgroundWorkspaceState: {
   jobs: JobRecord[];
   profiles: Profile[];
   namedPresets: NamedPreset[];
+  sourcePaths: string[];
+  activeSourcePath: string;
+  sessionsBySource: Record<string, PlaygroundSession>;
   session: PlaygroundSession | null;
   hooks: PlaygroundWorkspaceHooks | null;
 } = $state({
@@ -313,6 +317,83 @@ export const playgroundWorkspaceState: {
   jobs: [],
   profiles: [],
   namedPresets: [],
+  sourcePaths: [],
+  activeSourcePath: "",
+  sessionsBySource: {},
   session: null,
   hooks: null,
 });
+
+export function addPlaygroundSources(paths: string[], activateFirst = true): number {
+  const valid: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of paths) {
+    const p = raw.trim();
+    if (!p || p.startsWith("mock://") || seen.has(p)) continue;
+    seen.add(p);
+    valid.push(p);
+  }
+  if (valid.length === 0) return 0;
+  const existing = new Set(playgroundWorkspaceState.sourcePaths);
+  let added = 0;
+  const next = [...playgroundWorkspaceState.sourcePaths];
+  for (const p of valid) {
+    if (!existing.has(p)) {
+      existing.add(p);
+      next.push(p);
+      added += 1;
+    }
+  }
+  playgroundWorkspaceState.sourcePaths = next;
+  if (activateFirst || !playgroundWorkspaceState.activeSourcePath) {
+    setActivePlaygroundSource(valid[0]);
+  }
+  return added;
+}
+
+export function removePlaygroundSource(path: string): void {
+  const next = playgroundWorkspaceState.sourcePaths.filter((p) => p !== path);
+  playgroundWorkspaceState.sourcePaths = next;
+  if (path in playgroundWorkspaceState.sessionsBySource) {
+    const copy = { ...playgroundWorkspaceState.sessionsBySource };
+    delete copy[path];
+    playgroundWorkspaceState.sessionsBySource = copy;
+  }
+  if (playgroundWorkspaceState.activeSourcePath === path) {
+    const fallback = next[0] ?? "";
+    setActivePlaygroundSource(fallback);
+  }
+}
+
+export function setActivePlaygroundSource(path: string): void {
+  playgroundWorkspaceState.activeSourcePath = path;
+  if (!path) {
+    playgroundWorkspaceState.session = null;
+    return;
+  }
+  const cached = playgroundWorkspaceState.sessionsBySource[path];
+  if (cached) {
+    playgroundWorkspaceState.session = cached;
+  } else if (playgroundWorkspaceState.session?.source_path !== path) {
+    playgroundWorkspaceState.session = null;
+  }
+}
+
+export function recordPlaygroundSession(sess: PlaygroundSession): void {
+  if (!sess?.source_path) return;
+  if (!playgroundWorkspaceState.sourcePaths.includes(sess.source_path)) {
+    playgroundWorkspaceState.sourcePaths = [...playgroundWorkspaceState.sourcePaths, sess.source_path];
+  }
+  playgroundWorkspaceState.sessionsBySource = {
+    ...playgroundWorkspaceState.sessionsBySource,
+    [sess.source_path]: sess,
+  };
+  if (
+    !playgroundWorkspaceState.activeSourcePath ||
+    playgroundWorkspaceState.activeSourcePath === sess.source_path ||
+    sess.running
+  ) {
+    playgroundWorkspaceState.activeSourcePath = sess.source_path;
+    playgroundWorkspaceState.session = sess;
+  }
+}

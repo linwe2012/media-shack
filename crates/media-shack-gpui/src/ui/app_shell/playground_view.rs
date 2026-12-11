@@ -8,6 +8,7 @@ use crate::ui::components::*;
 use crate::ui::slider::MediaSlider;
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -17,8 +18,10 @@ use media_shack_core::playground::{
     PlaygroundPresetItem, PlaygroundRunMode, PlaygroundRunRequest, PlaygroundSession,
     PlaygroundSourceInfo, PlaygroundVariant, PlaygroundVariantStatus,
 };
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -195,7 +198,13 @@ fn format_time_short(secs: f64) -> String {
 }
 
 pub(in crate::ui) struct PlaygroundUiState {
+    pub(in crate::ui) source_paths: Vec<String>,
     pub(in crate::ui) source_path: String,
+    pub(in crate::ui) sessions_by_source: HashMap<String, PlaygroundSession>,
+    pub(in crate::ui) run_all_queue: Vec<String>,
+    pub(in crate::ui) picker_open: bool,
+    pub(in crate::ui) picker_search_input: Entity<InputState>,
+    pub(in crate::ui) picker_selected: HashSet<String>,
     pub(in crate::ui) source_info: Option<PlaygroundSourceInfo>,
     pub(in crate::ui) start_secs: f64,
     pub(in crate::ui) clip_secs: f64,
@@ -221,8 +230,9 @@ pub(in crate::ui) struct PlaygroundUiState {
     pub(in crate::ui) pin_b: Option<String>,
     pub(in crate::ui) compare_mode: PlaygroundCompareMode,
     pub(in crate::ui) wipe_ratio: f64,
+    pub(in crate::ui) wipe_dragging: Rc<Cell<bool>>,
+    pub(in crate::ui) wipe_stage_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub(in crate::ui) seek_slider: Entity<MediaSlider>,
-    pub(in crate::ui) wipe_slider: Entity<MediaSlider>,
     pub(in crate::ui) playback_gen: u64,
     pub(in crate::ui) decode_gen: u64,
     pub(in crate::ui) decoders: Arc<Mutex<HashMap<String, MpvFrameDecoder>>>,
@@ -236,7 +246,7 @@ pub(in crate::ui) struct PlaygroundUiState {
 impl PlaygroundUiState {
     pub(in crate::ui) fn new(
         seek_slider: Entity<MediaSlider>,
-        wipe_slider: Entity<MediaSlider>,
+        picker_search_input: Entity<InputState>,
     ) -> Self {
         let mut selected_preset_ids = HashSet::new();
         selected_preset_ids.insert("hevc-hq".to_string());
@@ -246,7 +256,13 @@ impl PlaygroundUiState {
 
         let base_codec = VideoCodec::Hevc;
         Self {
+            source_paths: Vec::new(),
             source_path: String::new(),
+            sessions_by_source: HashMap::new(),
+            run_all_queue: Vec::new(),
+            picker_open: false,
+            picker_search_input,
+            picker_selected: HashSet::new(),
             source_info: None,
             start_secs: 0.0,
             clip_secs: 5.0,
@@ -272,8 +288,9 @@ impl PlaygroundUiState {
             pin_b: None,
             compare_mode: PlaygroundCompareMode::SideBySide,
             wipe_ratio: 0.5,
+            wipe_dragging: Rc::new(Cell::new(false)),
+            wipe_stage_bounds: Rc::new(Cell::new(Bounds::default())),
             seek_slider,
-            wipe_slider,
             playback_gen: 0,
             decode_gen: 0,
             decoders: Arc::new(Mutex::new(HashMap::new())),
@@ -396,7 +413,11 @@ impl PlaygroundUiState {
 
 impl MediaShackApp {
     pub(in crate::ui) fn playground_ensure_default_source(&mut self, cx: &mut Context<Self>) {
-        if !self.playground_ui.source_path.is_empty() {
+        if !self.playground_ui.source_paths.is_empty() {
+            if self.playground_ui.source_path.is_empty() {
+                let first = self.playground_ui.source_paths[0].clone();
+                self.playground_switch_active_source(first, cx);
+            }
             return;
         }
         if let Some(rows) = self.active_rows() {
@@ -404,9 +425,116 @@ impl MediaShackApp {
                 .iter()
                 .find(|r| !r.source_path.is_empty() && !r.source_path.starts_with("mock://"))
             {
-                self.playground_select_source(first.source_path.clone(), cx);
+                self.playground_add_sources(vec![first.source_path.clone()], true, cx);
             }
         }
+    }
+
+    pub(in crate::ui) fn playground_add_sources(
+        &mut self,
+        paths: Vec<String>,
+        activate_first: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut valid = Vec::new();
+        for raw in paths {
+            let p = raw.trim().to_string();
+            if p.is_empty() || p.starts_with("mock://") {
+                continue;
+            }
+            if !valid.contains(&p) {
+                valid.push(p);
+            }
+        }
+        if valid.is_empty() {
+            return;
+        }
+        for p in &valid {
+            if !self.playground_ui.source_paths.contains(p) {
+                self.playground_ui.source_paths.push(p.clone());
+            }
+        }
+        if activate_first || self.playground_ui.source_path.is_empty() {
+            let target = valid[0].clone();
+            self.playground_switch_active_source(target, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(in crate::ui) fn playground_add_sources_and_open(
+        &mut self,
+        paths: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let count = paths
+            .iter()
+            .filter(|p| !p.trim().is_empty() && !p.starts_with("mock://"))
+            .count();
+        if count == 0 {
+            self.set_error("No local video files found in selection for Playground.");
+            cx.notify();
+            return;
+        }
+        self.playground_add_sources(paths, true, cx);
+        self.switch_active_tab_mode(TabType::Playground, cx);
+        self.set_status(format!(
+            "Added {count} video{} to Playground.",
+            if count == 1 { "" } else { "s" }
+        ));
+        cx.notify();
+    }
+
+    pub(in crate::ui) fn playground_remove_source(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.playground_ui.source_paths.retain(|p| p != path);
+        self.playground_ui.sessions_by_source.remove(path);
+        self.playground_ui.run_all_queue.retain(|p| p != path);
+        if self.playground_ui.source_path == path {
+            let fallback = self
+                .playground_ui
+                .source_paths
+                .first()
+                .cloned()
+                .unwrap_or_default();
+            self.playground_switch_active_source(fallback, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(in crate::ui) fn playground_switch_active_source(
+        &mut self,
+        path: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.playground_stop_playback();
+        self.playground_ui.clear_decoded_cache();
+        self.playground_ui.current_time = 0.0;
+        self.playground_ui.pin_a = None;
+        self.playground_ui.pin_b = None;
+        self.playground_select_source(path.clone(), cx);
+        if let Some(cached) = self.playground_ui.sessions_by_source.get(&path).cloned() {
+            self.playground_ui.duration = cached.duration_secs.max(1.0);
+            self.playground_ui.seek_slider.update(cx, |s, cx| {
+                s.set_range_and_value(0.0, cached.duration_secs.max(1.0) as f32, 0.0, cx);
+            });
+            self.playground_ui.session = Some(cached);
+            self.playground_decode_all_at(0.0, cx);
+        } else if self
+            .playground_ui
+            .session
+            .as_ref()
+            .is_some_and(|s| s.source_path != path)
+        {
+            self.playground_ui.session = None;
+        }
+        cx.notify();
+    }
+
+    pub(in crate::ui) fn playground_open_picker(&mut self, cx: &mut Context<Self>) {
+        self.playground_ui.picker_selected.clear();
+        self.playground_ui.picker_open = true;
+        cx.notify();
     }
 
     pub(in crate::ui) fn playground_select_source(
@@ -448,19 +576,22 @@ impl MediaShackApp {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
-            multiple: false,
-            prompt: Some("Select Video for Transcode Playground".into()),
+            multiple: true,
+            prompt: Some("Select Video(s) for Transcode Playground".into()),
         });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = rx.await else {
                 return;
             };
-            let Some(path) = paths.into_iter().next() else {
+            let picked: Vec<String> = paths
+                .into_iter()
+                .map(|p| p.to_string_lossy().to_string())
+                .collect();
+            if picked.is_empty() {
                 return;
-            };
-            let path_str = path.to_string_lossy().to_string();
+            }
             let _ = this.update(cx, |app, cx| {
-                app.playground_select_source(path_str, cx);
+                app.playground_add_sources(picked, true, cx);
                 cx.notify();
             });
         })
@@ -468,11 +599,31 @@ impl MediaShackApp {
     }
 
     pub(in crate::ui) fn playground_start_run(&mut self, cx: &mut Context<Self>) {
-        if self.playground_ui.source_path.trim().is_empty() {
+        let target = self.playground_ui.source_path.clone();
+        self.playground_start_run_for_path(target, cx);
+    }
+
+    pub(in crate::ui) fn playground_start_run_all(&mut self, cx: &mut Context<Self>) {
+        if self.playground_ui.source_paths.is_empty() {
+            self.set_error("Add at least one video clip first.");
+            cx.notify();
+            return;
+        }
+        let first = self.playground_ui.source_paths[0].clone();
+        self.playground_ui.run_all_queue = self.playground_ui.source_paths[1..].to_vec();
+        self.playground_start_run_for_path(first, cx);
+    }
+
+    fn playground_start_run_for_path(&mut self, path: String, cx: &mut Context<Self>) {
+        if path.trim().is_empty() {
             self.set_error("Choose a source video first.");
             cx.notify();
             return;
         }
+        if !self.playground_ui.source_paths.contains(&path) {
+            self.playground_ui.source_paths.push(path.clone());
+        }
+        self.playground_ui.source_path = path.clone();
         self.playground_stop_playback();
         self.playground_ui.clear_decoded_cache();
         self.playground_ui.current_time = 0.0;
@@ -486,11 +637,15 @@ impl MediaShackApp {
                 self.playground_ui.seek_slider.update(cx, |s, cx| {
                     s.set_range_and_value(0.0, session.duration_secs.max(1.0) as f32, 0.0, cx);
                 });
+                self.playground_ui
+                    .sessions_by_source
+                    .insert(session.source_path.clone(), session.clone());
                 self.playground_ui.session = Some(session);
                 self.set_status("Transcode Playground started.");
                 self.playground_start_session_poll(cx);
             }
             Err(err) => {
+                self.playground_ui.run_all_queue.clear();
                 self.set_error(err);
             }
         }
@@ -498,17 +653,20 @@ impl MediaShackApp {
     }
 
     pub(in crate::ui) fn playground_cancel_run(&mut self, cx: &mut Context<Self>) {
+        self.playground_ui.run_all_queue.clear();
         self.backend.playground_cancel_run();
         self.set_status("Stopping Playground run…");
         cx.notify();
     }
 
     pub(in crate::ui) fn playground_clear_cache(&mut self, cx: &mut Context<Self>) {
+        self.playground_ui.run_all_queue.clear();
         self.playground_stop_playback();
         self.playground_ui.clear_decoded_cache();
         match self.backend.playground_clear_cache() {
             Ok(bytes) => {
                 self.playground_ui.session = None;
+                self.playground_ui.sessions_by_source.clear();
                 self.playground_ui.pin_a = None;
                 self.playground_ui.pin_b = None;
                 self.set_status(format!(
@@ -545,8 +703,12 @@ impl MediaShackApp {
                         .filter(|v| v.status == PlaygroundVariantStatus::Ready)
                         .count();
                     let still_running = sess.running;
+                    let was_canceled = sess.canceled;
                     let orig_ready = sess.original_sample_path.is_some();
                     app.playground_ui.duration = sess.duration_secs.max(1.0);
+                    app.playground_ui
+                        .sessions_by_source
+                        .insert(sess.source_path.clone(), sess.clone());
                     app.playground_ui.session = Some(sess);
                     if orig_ready && (ready_count != prev_ready_count || !still_running) {
                         prev_ready_count = ready_count;
@@ -555,6 +717,12 @@ impl MediaShackApp {
                     cx.notify();
                     if !still_running {
                         app.playground_ui.polling_session = false;
+                        if was_canceled {
+                            app.playground_ui.run_all_queue.clear();
+                        } else if !app.playground_ui.run_all_queue.is_empty() {
+                            let next = app.playground_ui.run_all_queue.remove(0);
+                            app.playground_start_run_for_path(next, cx);
+                        }
                         return false;
                     }
                     true
@@ -822,17 +990,11 @@ impl MediaShackApp {
             })
             .unwrap_or(0);
 
-        // Quick clip picks from active tab
-        let tab_clips: Vec<(String, String)> = self
-            .active_rows()
-            .map(|rows| {
-                rows.iter()
-                    .filter(|r| !r.source_path.is_empty() && !r.source_path.starts_with("mock://"))
-                    .take(8)
-                    .map(|r| (r.source_path.clone(), r.filename_ref().to_string()))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let has_tab_clips = self.active_rows().is_some_and(|rows| {
+            rows.iter()
+                .any(|r| !r.source_path.is_empty() && !r.source_path.starts_with("mock://"))
+        });
+        let source_clips_count = pg.source_paths.len();
 
         let source_name = if pg.source_path.is_empty() {
             "No source video selected".to_string()
@@ -923,6 +1085,26 @@ impl MediaShackApp {
                                                         )
                                                     }),
                                             )
+                                            .when(has_tab_clips, |d| {
+                                                d.child(
+                                                    div()
+                                                        .id("pg-pick-list-btn")
+                                                        .px(px(9.0))
+                                                        .py(px(4.0))
+                                                        .rounded(px(7.0))
+                                                        .cursor_pointer()
+                                                        .bg(Palette::surface_elevated())
+                                                        .border_1()
+                                                        .border_color(Palette::border_strong())
+                                                        .hover(|s| s.bg(Palette::hover_bg()))
+                                                        .text_xs()
+                                                        .text_color(Palette::text())
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.playground_open_picker(cx);
+                                                        }))
+                                                        .child("+ Pick from Video List…"),
+                                                )
+                                            })
                                             .child(
                                                 div()
                                                     .id("pg-browse-btn")
@@ -1018,34 +1200,122 @@ impl MediaShackApp {
                                             ),
                                     ),
                             )
-                            // Quick pick from active tab clips (if any)
-                            .when(!tab_clips.is_empty(), |d| {
+                            // Multi-file Source Clips Strip
+                            .when(!pg.source_paths.is_empty(), |d| {
                                 d.child(
                                     div()
                                         .flex()
                                         .flex_wrap()
                                         .items_center()
-                                        .gap(px(5.0))
+                                        .gap(px(6.0))
+                                        .pt(px(2.0))
+                                        .border_t_1()
+                                        .border_color(Palette::border())
                                         .child(
                                             div()
                                                 .text_size(px(10.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(Palette::muted())
-                                                .child("From tab:"),
+                                                .child(format!("Clips ({source_clips_count}):")),
                                         )
-                                        .children(tab_clips.into_iter().enumerate().map(
-                                            |(i, (path, name))| {
-                                                let on = pg.source_path == path;
-                                                choice_pill(
-                                                    SharedString::from(format!("pg-tabclip-{i}")),
-                                                    name,
-                                                    on,
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        this.playground_select_source(
-                                                            path.clone(),
-                                                            cx,
-                                                        );
-                                                    }),
-                                                )
+                                        .children(pg.source_paths.iter().enumerate().map(
+                                            |(i, path)| {
+                                                let active = pg.source_path == *path;
+                                                let name = std::path::Path::new(path)
+                                                    .file_name()
+                                                    .and_then(|n| n.to_str())
+                                                    .unwrap_or(path)
+                                                    .to_string();
+                                                let dot_color = match pg.sessions_by_source.get(path) {
+                                                    Some(s) if s.running => Palette::accent(),
+                                                    Some(s) if s.error.is_some() => Palette::danger(),
+                                                    Some(s)
+                                                        if s.variants.iter().any(|v| {
+                                                            v.status == PlaygroundVariantStatus::Ready
+                                                        }) =>
+                                                    {
+                                                        Palette::ok()
+                                                    }
+                                                    _ => Palette::muted(),
+                                                };
+                                                let path_sel = path.clone();
+                                                let path_rem = path.clone();
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .rounded(px(7.0))
+                                                    .overflow_hidden()
+                                                    .bg(if active {
+                                                        Palette::accent_soft()
+                                                    } else {
+                                                        Palette::canvas()
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if active {
+                                                        Palette::accent()
+                                                    } else {
+                                                        Palette::border()
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "pg-clip-sel-{i}"
+                                                            )))
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(5.0))
+                                                            .px(px(8.0))
+                                                            .py(px(3.0))
+                                                            .cursor_pointer()
+                                                            .text_size(px(11.0))
+                                                            .font_weight(if active {
+                                                                FontWeight::SEMIBOLD
+                                                            } else {
+                                                                FontWeight::NORMAL
+                                                            })
+                                                            .text_color(Palette::text())
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.playground_switch_active_source(
+                                                                        path_sel.clone(),
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .w(px(6.0))
+                                                                    .h(px(6.0))
+                                                                    .rounded_full()
+                                                                    .bg(dot_color),
+                                                            )
+                                                            .child(name),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "pg-clip-rem-{i}"
+                                                            )))
+                                                            .px(px(6.0))
+                                                            .py(px(3.0))
+                                                            .border_l_1()
+                                                            .border_color(Palette::border())
+                                                            .cursor_pointer()
+                                                            .text_size(px(11.0))
+                                                            .text_color(Palette::muted())
+                                                            .hover(|s| {
+                                                                s.bg(Palette::hover_bg())
+                                                                    .text_color(Palette::text())
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.playground_remove_source(
+                                                                        &path_rem, cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child("×"),
+                                                    )
                                             },
                                         )),
                                 )
@@ -1166,6 +1436,32 @@ impl MediaShackApp {
                                                         }))
                                                         .child(format!(
                                                             "Stop ({completed_variants}/{total_variants})"
+                                                        )),
+                                                )
+                                            })
+                                            .when(!is_running && source_clips_count > 1, |d| {
+                                                d.child(
+                                                    div()
+                                                        .id("pg-run-all-clips")
+                                                        .px(px(10.0))
+                                                        .py(px(5.0))
+                                                        .rounded(px(7.0))
+                                                        .when(planned_count > 0, |b| b.cursor_pointer())
+                                                        .when(planned_count == 0, |b| b.opacity(0.45))
+                                                        .bg(Palette::surface_elevated())
+                                                        .border_1()
+                                                        .border_color(Palette::border_strong())
+                                                        .hover(|s| s.bg(Palette::hover_bg()))
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(Palette::text())
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            if planned_count > 0 {
+                                                                this.playground_start_run_all(cx);
+                                                            }
+                                                        }))
+                                                        .child(format!(
+                                                            "Run All Clips ({source_clips_count})"
                                                         )),
                                                 )
                                             })
@@ -1678,6 +1974,39 @@ impl MediaShackApp {
             )
     }
 
+    fn update_playground_wipe_from_x(&mut self, mouse_x: Pixels, cx: &mut Context<Self>) {
+        let bounds = self.playground_ui.wipe_stage_bounds.get();
+        let stage_w: f32 = bounds.size.width.into();
+        let stage_h: f32 = bounds.size.height.into();
+        if stage_w <= 0.0 {
+            return;
+        }
+        let (img_w, img_h) = self
+            .playground_ui
+            .compare_wipe_image
+            .as_ref()
+            .map(|rimg| {
+                let sz = rimg.size(0);
+                (sz.width.0.max(1) as f32, sz.height.0.max(1) as f32)
+            })
+            .unwrap_or((stage_w, stage_h));
+        let origin_x: f32 = bounds.origin.x.into();
+        let ratio = crate::ui::preview_modal::wipe_ratio_from_pointer_x(
+            mouse_x.into(),
+            origin_x,
+            stage_w,
+            stage_h,
+            img_w,
+            img_h,
+            false,
+        );
+        if (self.playground_ui.wipe_ratio - ratio).abs() > 1e-4 {
+            self.playground_ui.wipe_ratio = ratio;
+            self.playground_ui.recompute_derived_images();
+            cx.notify();
+        }
+    }
+
     fn render_playground_compare_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let pg = &self.playground_ui;
         let pin_a = pg.pin_a.as_deref().unwrap_or(ORIGINAL_KEY);
@@ -1834,45 +2163,167 @@ impl MediaShackApp {
                 )
             })
             .when(pg.compare_mode == PlaygroundCompareMode::Wipe, |d| {
+                let ratio = pg.wipe_ratio.clamp(0.02, 0.98);
+                let bounds_cell = pg.wipe_stage_bounds.clone();
+                let dragging_cell = pg.wipe_dragging.clone();
+                let entity_handle = cx.entity().clone();
+                let (nat_w, nat_h) = wipe_img
+                    .as_ref()
+                    .map(|rimg| {
+                        let sz = rimg.size(0);
+                        (sz.width.0.max(1) as f32, sz.height.0.max(1) as f32)
+                    })
+                    .unwrap_or((0.0, 0.0));
+                let stage_bounds = bounds_cell.get();
+                let stage_w: f32 = stage_bounds.size.width.into();
+                let stage_h: f32 = stage_bounds.size.height.into();
+                let divider_left: Option<Pixels> = if stage_w > 0.0 {
+                    let (offset_x, rendered_w) =
+                        crate::ui::preview_modal::contained_image_x_span(
+                            stage_w, stage_h, nat_w, nat_h, false,
+                        );
+                    Some(px((offset_x + rendered_w * ratio as f32 - 1.0).max(0.0)))
+                } else {
+                    None
+                };
+                let bounds_for_canvas = bounds_cell.clone();
+                let drag_for_canvas = dragging_cell.clone();
+                let ent_for_canvas = entity_handle.clone();
+                let drag_tracker = canvas(
+                    move |bounds, _window, _cx| {
+                        bounds_for_canvas.set(bounds);
+                    },
+                    move |_bounds, (), window, _cx| {
+                        let drag_move = drag_for_canvas.clone();
+                        let ent_move = ent_for_canvas.clone();
+                        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _window, cx| {
+                            if phase == DispatchPhase::Bubble && drag_move.get() {
+                                if ev.pressed_button == Some(MouseButton::Left) {
+                                    let mx = ev.position.x;
+                                    let _ = ent_move.update(cx, |app, cx| {
+                                        app.update_playground_wipe_from_x(mx, cx);
+                                    });
+                                } else {
+                                    drag_move.set(false);
+                                }
+                            }
+                        });
+                        let drag_up = drag_for_canvas.clone();
+                        window.on_mouse_event(move |_ev: &MouseUpEvent, phase, _window, _cx| {
+                            if phase == DispatchPhase::Bubble && drag_up.get() {
+                                drag_up.set(false);
+                            }
+                        });
+                    },
+                )
+                .size_full();
+                let drag_down = dragging_cell.clone();
+                let has_wipe = wipe_img.is_some();
+                let mut divider = div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(2.0))
+                    .bg(rgba(0xFFFFFFEE))
+                    .shadow_md();
+                divider = if let Some(lx) = divider_left {
+                    divider.left(lx)
+                } else {
+                    divider.left(relative(ratio as f32))
+                };
+                divider = divider.child(
+                    div()
+                        .absolute()
+                        .top(relative(0.5))
+                        .left(px(-13.0))
+                        .mt(px(-14.0))
+                        .w(px(28.0))
+                        .h(px(28.0))
+                        .rounded_full()
+                        .bg(rgba(0x0F172AE0))
+                        .border_1()
+                        .border_color(rgba(0xFFFFFFEE))
+                        .shadow_md()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(0xFFFFFF))
+                        .child("↔"),
+                );
                 d.child(
                     div()
+                        .relative()
+                        .w_full()
+                        .h(px(240.0))
+                        .rounded(px(8.0))
+                        .overflow_hidden()
+                        .bg(Palette::canvas())
+                        .border_1()
+                        .border_color(Palette::border())
                         .flex()
-                        .flex_col()
-                        .gap(px(6.0))
+                        .items_center()
+                        .justify_center()
+                        .cursor_col_resize()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                                drag_down.set(true);
+                                cx.stop_propagation();
+                                this.update_playground_wipe_from_x(ev.position.x, cx);
+                            }),
+                        )
+                        .when_some(wipe_img, |b, im| {
+                            b.child(
+                                img(ImageSource::Render(im))
+                                    .size_full()
+                                    .object_fit(ObjectFit::Contain),
+                            )
+                        })
+                        .when(has_wipe, |b| b.child(divider))
                         .child(
                             div()
-                                .w_full()
-                                .h(px(240.0))
-                                .rounded(px(8.0))
-                                .overflow_hidden()
-                                .bg(Palette::canvas())
-                                .border_1()
-                                .border_color(Palette::border())
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .when_some(wipe_img, |b, im| {
-                                    b.child(
-                                        img(ImageSource::Render(im))
-                                            .size_full()
-                                            .object_fit(ObjectFit::Contain),
-                                    )
-                                }),
+                                .absolute()
+                                .top(px(8.0))
+                                .left(px(8.0))
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(rgba(0x0F172ACC))
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xFFFFFF))
+                                .child(format!("A: {label_a} ({:.0}%)", ratio * 100.0)),
                         )
                         .child(
                             div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .text_xs()
-                                .child(div().text_color(Palette::muted()).child("Wipe Split:"))
-                                .child(div().flex_1().child(pg.wipe_slider.clone()))
-                                .child(
-                                    div()
-                                        .text_color(Palette::text())
-                                        .child(format!("{:.0}%", pg.wipe_ratio * 100.0)),
-                                ),
-                        ),
+                                .absolute()
+                                .top(px(8.0))
+                                .right(px(8.0))
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(rgba(0x0F172ACC))
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xFFFFFF))
+                                .child(format!("B: {label_b} ({:.0}%)", (1.0 - ratio) * 100.0)),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .bottom(px(8.0))
+                                .right(px(8.0))
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(rgba(0x0F172AA8))
+                                .text_size(px(10.0))
+                                .text_color(rgba(0xE2E8F0EE))
+                                .child("Drag on image to wipe"),
+                        )
+                        .child(div().absolute().inset_0().child(drag_tracker)),
                 )
             })
             .when(pg.compare_mode == PlaygroundCompareMode::Delta, |d| {
@@ -2202,5 +2653,382 @@ impl MediaShackApp {
         }
 
         div().flex().flex_wrap().gap(px(10.0)).children(cards)
+    }
+
+    pub(in crate::ui) fn render_playground_picker_modal(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let pg = &self.playground_ui;
+        let query = pg
+            .picker_search_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase();
+        let rows: Vec<_> = self
+            .active_rows()
+            .map(|list| {
+                list.iter()
+                    .filter(|r| {
+                        if r.source_path.is_empty() || r.source_path.starts_with("mock://") {
+                            return false;
+                        }
+                        if query.is_empty() {
+                            return true;
+                        }
+                        let name = r.filename_ref().to_lowercase();
+                        let codec = r.video_codec.as_deref().unwrap_or("").to_lowercase();
+                        name.contains(&query) || codec.contains(&query)
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let visible_paths: Vec<String> = rows.iter().map(|r| r.source_path.clone()).collect();
+        let visible_count = visible_paths.len();
+        let selected_count = pg.picker_selected.len();
+        let existing_count = pg.source_paths.len();
+
+        let cards: Vec<AnyElement> = rows
+            .into_iter()
+            .enumerate()
+            .map(|(idx, row)| {
+                let sp = row.source_path.clone();
+                let selected = pg.picker_selected.contains(&sp);
+                let already_in = pg.source_paths.contains(&sp);
+                let poster = self.preview.poster_cache_paths.get(&sp).cloned();
+                let title = row.filename_ref().to_string();
+                let mut meta_parts = Vec::new();
+                if let Some(ref c) = row.video_codec {
+                    meta_parts.push(c.to_uppercase());
+                }
+                if let (Some(w), Some(h)) = (row.width, row.height) {
+                    meta_parts.push(format!("{w}×{h}"));
+                }
+                if row.duration_secs.is_some() {
+                    meta_parts.push(format_duration(row.duration_secs));
+                }
+                if row.source_bytes > 0 {
+                    meta_parts.push(format_bytes(row.source_bytes));
+                }
+                let meta_str = meta_parts.join(" · ");
+                let sp_click = sp.clone();
+
+                div()
+                    .id(SharedString::from(format!("pg-picker-card-{idx}")))
+                    .flex()
+                    .flex_col()
+                    .w(px(195.0))
+                    .rounded(px(9.0))
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .bg(Palette::canvas())
+                    .border_1()
+                    .border_color(if selected {
+                        Palette::accent()
+                    } else {
+                        Palette::border()
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.playground_ui.picker_selected.contains(&sp_click) {
+                            this.playground_ui.picker_selected.remove(&sp_click);
+                        } else {
+                            this.playground_ui.picker_selected.insert(sp_click.clone());
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .h(px(110.0))
+                            .bg(rgb(0x0B0F19))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when_some(poster, |b, p| {
+                                b.child(
+                                    img(ImageSource::from(p))
+                                        .size_full()
+                                        .object_fit(ObjectFit::Cover),
+                                )
+                            })
+                            .when(!self.preview.poster_cache_paths.contains_key(&sp), |b| {
+                                b.child(lucide_icon(IconName::Film, 20.0, Palette::muted()))
+                            })
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(6.0))
+                                    .left(px(6.0))
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .rounded(px(5.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(if selected {
+                                        Palette::accent()
+                                    } else {
+                                        rgba(0x0F172AA8)
+                                    })
+                                    .border_1()
+                                    .border_color(if selected {
+                                        Palette::accent()
+                                    } else {
+                                        rgba(0xFFFFFFCC)
+                                    })
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(0xFFFFFF))
+                                    .child(if selected { "✓" } else { "" }),
+                            )
+                            .when(already_in, |b| {
+                                b.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(6.0))
+                                        .right(px(6.0))
+                                        .px(px(5.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(Palette::ok())
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xFFFFFF))
+                                        .child("In Playground"),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .p(px(7.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::text())
+                                    .truncate()
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(Palette::muted())
+                                    .truncate()
+                                    .child(meta_str),
+                            ),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        div()
+            .id("pg-picker-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x00000099))
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(24.0))
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.playground_ui.picker_open = false;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id("pg-picker-modal")
+                    .w(px(840.0))
+                    .max_w(relative(0.92))
+                    .max_h(relative(0.84))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .p(px(16.0))
+                    .rounded(px(12.0))
+                    .bg(Palette::surface())
+                    .border_1()
+                    .border_color(Palette::border_strong())
+                    .shadow_lg()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    // Header
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Palette::text())
+                                            .child("Pick Videos for Playground"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(Palette::muted())
+                                            .child("Select one or more clips from the active tab to compare in Playground."),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("pg-picker-close")
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .text_sm()
+                                    .text_color(Palette::muted())
+                                    .hover(|s| s.bg(Palette::hover_bg()).text_color(Palette::text()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.playground_ui.picker_open = false;
+                                        cx.notify();
+                                    }))
+                                    .child("×"),
+                            ),
+                    )
+                    // Search & select controls
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(div().flex_1().child(Input::new(&pg.picker_search_input)))
+                            .child(choice_pill(
+                                "pg-picker-sel-all",
+                                format!("Select All ({visible_count})"),
+                                false,
+                                cx.listener(move |this, _, _, cx| {
+                                    for p in &visible_paths {
+                                        this.playground_ui.picker_selected.insert(p.clone());
+                                    }
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(choice_pill(
+                                "pg-picker-clear",
+                                "Clear",
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.playground_ui.picker_selected.clear();
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    // Scrollable grid
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h(px(180.0))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .id("pg-picker-grid-scroll")
+                                    .size_full()
+                                    .flex()
+                                    .flex_wrap()
+                                    .content_start()
+                                    .gap(px(10.0))
+                                    .children(cards)
+                                    .when(visible_count == 0, |d| {
+                                        d.child(
+                                            div()
+                                                .w_full()
+                                                .py(px(28.0))
+                                                .text_center()
+                                                .text_xs()
+                                                .text_color(Palette::muted())
+                                                .child("No matching videos in the active tab."),
+                                        )
+                                    })
+                                    .overflow_y_scrollbar(),
+                            ),
+                    )
+                    // Footer
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .pt(px(8.0))
+                            .border_t_1()
+                            .border_color(Palette::border())
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(Palette::muted())
+                                    .child(format!(
+                                        "{selected_count} selected · {existing_count} already in Playground"
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .id("pg-picker-cancel")
+                                            .px(px(10.0))
+                                            .py(px(5.0))
+                                            .rounded(px(7.0))
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .text_color(Palette::muted())
+                                            .hover(|s| s.bg(Palette::hover_bg()))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.playground_ui.picker_open = false;
+                                                cx.notify();
+                                            }))
+                                            .child("Cancel"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("pg-picker-confirm")
+                                            .px(px(12.0))
+                                            .py(px(5.0))
+                                            .rounded(px(7.0))
+                                            .when(selected_count > 0, |b| b.cursor_pointer())
+                                            .when(selected_count == 0, |b| b.opacity(0.45))
+                                            .bg(Palette::accent())
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Palette::accent_fg())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if this.playground_ui.picker_selected.is_empty() {
+                                                    return;
+                                                }
+                                                let chosen: Vec<String> = this
+                                                    .playground_ui
+                                                    .picker_selected
+                                                    .drain()
+                                                    .collect();
+                                                let n = chosen.len();
+                                                this.playground_ui.picker_open = false;
+                                                this.playground_add_sources(chosen, true, cx);
+                                                this.set_status(format!(
+                                                    "Added {n} video{} to Playground.",
+                                                    if n == 1 { "" } else { "s" }
+                                                ));
+                                                cx.notify();
+                                            }))
+                                            .child(format!("Add to Playground ({selected_count})")),
+                                    ),
+                            ),
+                    ),
+            )
     }
 }

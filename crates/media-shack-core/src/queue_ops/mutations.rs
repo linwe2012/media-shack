@@ -627,14 +627,14 @@ fn resolve_saved_preset_recipe(
     Err("Saved preset was not found.".to_string())
 }
 
-/// Retries a job (including larger completed/below-savings or active jobs) using a saved
-/// `NamedPreset` or workflow `Profile`. If the job is currently active (`Encoding`, etc.), stops the
-/// active attempt cleanly and queues a fresh job row with the chosen preset so there is no worker race.
-pub fn retry_job_with_preset_in_scheduler(
+fn clone_and_enqueue_job_with_recipe_in_scheduler(
     sched: &Scheduler,
     job_id: &str,
-    preset_id: &str,
-    preset_kind: Option<&str>,
+    mut recipe: EncodeRecipe,
+    compat_overrides: Option<CompatOverrides>,
+    destination_path: Option<String>,
+    status_reason_label: String,
+    cancel_if_active: bool,
 ) -> Result<JobRecord, String> {
     let _guard = sched.cleanup_lock.lock();
     let job = sched
@@ -645,8 +645,6 @@ pub fn retry_job_with_preset_in_scheduler(
         .db
         .get_queue(&job.queue_id)?
         .ok_or_else(|| "Queue not found".to_string())?;
-    let (preset_name, preset_recipe) =
-        resolve_saved_preset_recipe(&sched.db, preset_id, preset_kind)?;
 
     if job.cleanup_outcome == CleanupOutcome::Trashed
         || (job.status == JobStatus::Completed
@@ -654,7 +652,7 @@ pub fn retry_job_with_preset_in_scheduler(
             && job.destination_path == job.source_path)
     {
         return Err(
-            "Original source was already replaced/trashed; cannot retry with another preset."
+            "Original source was already replaced/trashed; cannot re-queue with another recipe."
                 .to_string(),
         );
     }
@@ -662,10 +660,16 @@ pub fn retry_job_with_preset_in_scheduler(
     let src_path = Path::new(&job.source_path);
     if !src_path.is_file() {
         return Err(format!(
-            "Source file is missing ({}); cannot retry with another preset.",
+            "Source file is missing ({}); cannot re-queue with another recipe.",
             job.source_path
         ));
     }
+
+    if recipe.family == PresetFamily::Archive {
+        let (min_crf, max_crf) = recipe.codec.crf_range();
+        recipe.crf = recipe.crf.clamp(min_crf, max_crf);
+    }
+    recipe.is_custom = !recipe.matches_builtin_defaults();
 
     let is_active = matches!(
         job.status,
@@ -676,14 +680,18 @@ pub fn retry_job_with_preset_in_scheduler(
     let mut reserved = sched.db.list_all_destination_paths()?;
     let now = Utc::now().timestamp();
 
-    if is_active {
+    if cancel_if_active && is_active {
         sched.cancel_active_job(Some(&job.id));
     }
 
     // Always keep the existing job row and any old encoded output on disk intact,
     // and insert a fresh job directly underneath at `job.position + 1`.
     let mut updated = job.clone();
-    clear_stale_job_attempt_state(&mut updated, true);
+    clear_stale_job_attempt_state(&mut updated, compat_overrides.is_none());
+    if let Some(ov) = compat_overrides {
+        updated.compat_overrides = ov.clone();
+        recipe.compat_overrides = ov;
+    }
     updated.id = Uuid::new_v4().to_string();
     updated.status = JobStatus::Listed;
     updated.created_at = now;
@@ -696,24 +704,46 @@ pub fn retry_job_with_preset_in_scheduler(
 
     apply_config_and_recipe_to_job(
         &q,
-        &preset_recipe,
+        &recipe,
         &mut updated,
         &mut reserved,
         ffprobe_opt.as_ref(),
         true,
         true,
     )?;
+
+    if let Some(dp) = destination_path
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        if dp != job.destination_path {
+            let p = PathBuf::from(&dp);
+            if p == src_path && updated.output_mode != OutputMode::ReplaceOriginal {
+                return Err(
+                    "Destination cannot be the same as source file unless Replace Original mode is enabled."
+                        .to_string(),
+                );
+            }
+            updated.destination_path = dp;
+            if let Some(parent) = p.parent() {
+                if let Ok(vs) = disk_space_for_path(parent) {
+                    updated.dest_volume_id = Some(vs.volume_id);
+                }
+            }
+        }
+    }
+
     if let Ok(fp) = capture_file_identity(src_path) {
         updated.source_fingerprint = Some(fp);
     }
     if updated.status == JobStatus::Ready {
-        updated.status_reason = Some(format!("Retrying with preset \"{preset_name}\""));
+        updated.status_reason = Some(status_reason_label);
     }
 
     sched.db.upsert_job(&updated)?;
 
-    // Keep multiple variants for the same source in comparison mode so retrying with
-    // a preset in ReplaceOriginal mode cannot overwrite the source before siblings finish.
+    // Keep multiple variants for the same source in comparison mode so re-queuing with
+    // another recipe in ReplaceOriginal mode cannot overwrite the source before siblings finish.
     let mut queue_jobs = sched.db.list_jobs_for_queue(&job.queue_id)?;
     let variant_changes = keep_pending_variants_for_comparison(&q, &mut queue_jobs, &mut reserved);
     for changed_job in queue_jobs {
@@ -734,6 +764,48 @@ pub fn retry_job_with_preset_in_scheduler(
     sched.wake_scheduler();
     sched.emit_snapshot_changed();
     Ok(updated)
+}
+
+/// Retries a job (including larger completed/below-savings or active jobs) using a saved
+/// `NamedPreset` or workflow `Profile`. If the job is currently active (`Encoding`, etc.), stops the
+/// active attempt cleanly and queues a fresh job row with the chosen preset so there is no worker race.
+pub fn retry_job_with_preset_in_scheduler(
+    sched: &Scheduler,
+    job_id: &str,
+    preset_id: &str,
+    preset_kind: Option<&str>,
+) -> Result<JobRecord, String> {
+    let (preset_name, preset_recipe) =
+        resolve_saved_preset_recipe(&sched.db, preset_id, preset_kind)?;
+    clone_and_enqueue_job_with_recipe_in_scheduler(
+        sched,
+        job_id,
+        preset_recipe,
+        None,
+        None,
+        format!("Retrying with preset \"{preset_name}\""),
+        true,
+    )
+}
+
+/// Re-queues any job (completed, active, or pending) as a brand-new job directly underneath the
+/// original row using a custom edited recipe/overrides without modifying the original job.
+pub fn requeue_job_with_recipe_in_scheduler(
+    sched: &Scheduler,
+    job_id: &str,
+    recipe: EncodeRecipe,
+    compat_overrides: Option<CompatOverrides>,
+    destination_path: Option<String>,
+) -> Result<JobRecord, String> {
+    clone_and_enqueue_job_with_recipe_in_scheduler(
+        sched,
+        job_id,
+        recipe,
+        compat_overrides,
+        destination_path,
+        "Re-queued with custom recipe".to_string(),
+        false,
+    )
 }
 
 /// Updates a single pending or needs-attention job's recipe, overrides, or destination path.

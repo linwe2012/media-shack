@@ -171,6 +171,9 @@ impl MediaShackApp {
                     if let Ok(st) = res {
                         let online = st.offline_mounts.is_empty();
                         app.tab_drive_status = Some(st);
+                        if online {
+                            app.transcode.dismissed_drive_offline_banner_tabs.remove(&qid);
+                        }
                         app.tab_drive_status_queue_id = Some(qid);
                         if online {
                             app.reload_meta_only(cx);
@@ -361,6 +364,7 @@ impl MediaShackApp {
                         app.transcode.active_progress = meta.active_progress.clone();
                         app.meta = Some(meta);
                         app.tab_rows_cache.insert(qid.clone(), Arc::new(rows));
+                        app.transcode.dismissed_pending_probes_banner_tabs.remove(&qid);
                         app.last_from_cache = false;
                         app.rebuild_filtered_cache();
         app.ensure_posters_warmed_for_active_tab(cx);
@@ -795,6 +799,7 @@ impl MediaShackApp {
                         app.transcode.active_progress = meta.active_progress.clone();
                         app.meta = Some(meta);
                         app.tab_rows_cache.insert(qid.clone(), Arc::new(rows));
+                        app.transcode.dismissed_pending_probes_banner_tabs.remove(&qid);
                         app.last_from_cache = false;
                         app.rebuild_filtered_cache();
         app.ensure_posters_warmed_for_active_tab(cx);
@@ -986,6 +991,7 @@ impl MediaShackApp {
                         app.transcode.active_progress = meta.active_progress.clone();
                         app.meta = Some(meta);
                         app.tab_rows_cache.insert(qid.clone(), Arc::new(rows));
+                        app.transcode.dismissed_pending_probes_banner_tabs.remove(&qid);
                         app.last_from_cache = false;
                         app.rebuild_filtered_cache();
                         app.ensure_posters_warmed_for_active_tab(cx);
@@ -1020,6 +1026,11 @@ impl MediaShackApp {
                 RESUMING_PROBES.with(|c| c.set(false));
                 match res {
                     Ok(n) => {
+                        if n == 0 && !qid.is_empty() {
+                            app.transcode
+                                .dismissed_pending_probes_banner_tabs
+                                .insert(qid.clone());
+                        }
                         app.set_status(if n > 0 {
                             format!(
                                 "Resumed background ffprobe for {} pending video(s).",
@@ -1258,18 +1269,22 @@ impl MediaShackApp {
         if self.import_progress.is_some() {
             return None;
         }
-        let pending_count = self.active_rows().map(|rows| {
-            rows.iter()
-                .filter(|r| {
-                    !r.source_path.starts_with("mock://")
-                        && (r.video_codec.is_empty() || r.duration_secs.is_none())
-                })
-                .count()
-        })?;
+        let active_qid = self.active_queue_id();
+        if self
+            .transcode
+            .dismissed_pending_probes_banner_tabs
+            .contains(&active_qid)
+        {
+            return None;
+        }
+        let pending_count = self
+            .active_rows()
+            .map(|rows| rows.iter().filter(|r| r.needs_probe).count())?;
         if pending_count == 0 {
             return None;
         }
         let busy = RESUMING_PROBES.with(Cell::get);
+        let qid_dismiss = active_qid;
         Some(
             div()
                 .flex()
@@ -1295,14 +1310,41 @@ impl MediaShackApp {
                             format_thousands(pending_count)
                         )),
                 )
-                .child(modal_btn(
-                    "btn-resume-pending-probes",
-                    if busy { "Probing…" } else { "Resume Probes" },
-                    false,
-                    cx.listener(|this, _, _, cx| {
-                        this.trigger_resume_pending_probes(cx);
-                    }),
-                ))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .flex_shrink_0()
+                        .child(modal_btn(
+                            "btn-resume-pending-probes",
+                            if busy { "Probing…" } else { "Resume Probes" },
+                            false,
+                            cx.listener(|this, _, _, cx| {
+                                this.trigger_resume_pending_probes(cx);
+                            }),
+                        ))
+                        .child(
+                            div()
+                                .id("bn-dismiss-pending-probes")
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px(20.0))
+                                .h(px(20.0))
+                                .rounded(px(5.0))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(Palette::hover_bg()))
+                                .tooltip(shell_tooltip("Dismiss"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.transcode
+                                        .dismissed_pending_probes_banner_tabs
+                                        .insert(qid_dismiss.clone());
+                                    cx.notify();
+                                }))
+                                .child(lucide_icon(IconName::X, 12.0, Palette::muted())),
+                        ),
+                )
                 .into_any_element(),
         )
     }

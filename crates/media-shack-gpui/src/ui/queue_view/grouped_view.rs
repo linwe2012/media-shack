@@ -703,20 +703,12 @@ impl MediaShackApp {
                         .w(px(cols.recipe))
                         .overflow_hidden()
                         .bg(slot_bg)
-                        .hover(|s| s.bg(Palette::surface_elevated()))
+                        .hover(|s| s.bg(Palette::hover_bg()))
                         .cursor_pointer()
                         .when(!is_last, |d| d.border_b_1().border_color(Palette::border()))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.selected_job_id = Some(jid_sel_recipe.clone());
-                            if let Some(rows) = this.active_rows() {
-                                this.selected_job_index =
-                                    rows.iter().position(|r| r.id == jid_sel_recipe);
-                            }
-                            this.sidebar_tab = SidebarTab::JobDetails;
-                            this.sidebar_open = true;
-                            this.ensure_detail_job_loaded(&jid_sel_recipe, cx);
-                            this.sync_inline_preview_for_selected(cx);
-                            cx.notify();
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.open_job_recipe_modal(&jid_sel_recipe, None, window, cx);
                         }))
                         .child(
                             div()

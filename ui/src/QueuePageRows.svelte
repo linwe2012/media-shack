@@ -498,10 +498,10 @@
                 <td class="min-w-0 qp-group-recipe-cell" data-column="recipe">
                   <div class="qp-tree-row">
                     <span class="qp-tree-branch" aria-hidden="true">{isLastInGroup ? '└' : '├'}</span>
-                    <div class="min-w-0" style="flex:1;">
+                    <button type="button" class="qp-recipe-btn" title="View full recipe details, edit, or re-queue with a modified recipe" onclick={(event) => { event.stopPropagation(); triggerRowAction(row.id, 'inspect-recipe'); }}>
                       <div class="truncate" style="font-weight:600;">{row.target}</div>
                       <div class="mono muted truncate" style="font-size:10.5px;" title={row.destinationPath}>→ {row.destinationName}</div>
-                    </div>
+                    </button>
                   </div>
                 </td>
               {/if}
@@ -653,7 +653,7 @@
               <div class="mono muted truncate" style="font-size:10.5px;">{row.mediaSummary}</div>
             </div>
           </div></td>
-          {#if visibleCols.recipe}<td class="min-w-0" data-column="recipe"><div class="truncate">{row.target}</div><div class="mono muted truncate" style="font-size:10.5px;" title={row.destinationPath}>→ {row.destinationName}</div></td>{/if}
+          {#if visibleCols.recipe}<td class="min-w-0" data-column="recipe"><button type="button" class="qp-recipe-btn" title="View full recipe details, edit, or re-queue with a modified recipe" onclick={(event) => { event.stopPropagation(); triggerRowAction(row.id, 'inspect-recipe'); }}><div class="truncate">{row.target}</div><div class="mono muted truncate" style="font-size:10.5px;" title={row.destinationPath}>→ {row.destinationName}</div></button></td>{/if}
           {#if visibleCols.source}<td class="tabular-nums" data-column="source" style="text-align:right;font-weight:600;">{row.sourceSize}</td>{/if}
           {#if visibleCols.compression}<td data-column="compression" data-q-ratio-cell><div class="tabular-nums">
             <div class="truncate" style:font-weight="600" style:color={compression.warn ? 'var(--warn, #f59e0b)' : compression.kind === 'done' ? 'var(--ok)' : compression.kind === 'live' ? 'var(--accent-text)' : compression.kind === 'known' ? 'var(--warn, #f59e0b)' : undefined} title={compression.label}>{compression.label}</div>
@@ -756,6 +756,7 @@
       {#each (ctxRow.overflowActions || []).filter((a) => a.id !== 'remove') as action (action.id)}
         <button type="button" role="menuitem" class="qp-row-menu-item" title={action.title} onclick={() => { const id = ctxRow.id; closeMenu(); triggerRowAction(id, action.id); }}>{action.label}</button>
       {/each}
+      <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const n = ctxRow.name; closeMenu(); navigator.clipboard?.writeText(n).then(() => showToast('Copied file name', 'ok'), () => showToast('Failed to copy file name', 'warn')); }}>Copy File Name</button>
       {#if ctxRow.sourcePath && !ctxRow.sourcePath.startsWith('mock://')}
         <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const p = ctxRow.sourcePath; closeMenu(); navigator.clipboard?.writeText(p).then(() => showToast('Copied source path', 'ok'), () => showToast('Failed to copy path', 'warn')); }}>Copy Source Path</button>
       {/if}
@@ -768,3 +769,24 @@
     {/if}
   </div>
 {/if}
+
+<style>
+  .qp-recipe-btn {
+    display: block;
+    width: 100%;
+    flex: 1;
+    min-width: 0;
+    text-align: left;
+    background: transparent;
+    border: none;
+    padding: 2px 4px;
+    margin: -2px -4px;
+    border-radius: 6px;
+    cursor: pointer;
+    color: inherit;
+    font: inherit;
+  }
+  .qp-recipe-btn:hover {
+    background: var(--hover-bg, rgba(255, 255, 255, 0.06));
+  }
+</style>

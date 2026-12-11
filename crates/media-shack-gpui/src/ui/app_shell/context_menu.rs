@@ -324,6 +324,7 @@ impl MediaShackApp {
             let header = format!("{count} videos selected");
             let ids_start = batch_ids.to_vec();
             let ids_fwd = batch_ids.to_vec();
+            let ids_pg = batch_ids.to_vec();
             let ids_del = batch_ids.to_vec();
             let ids_rem = batch_ids.to_vec();
             let entries = vec![
@@ -347,6 +348,29 @@ impl MediaShackApp {
                         this.persist_selected_ids();
                         this.forward_menu_open = true;
                         cx.notify();
+                    },
+                ),
+                CtxEntry::action(
+                    "batch-send-playground",
+                    format!("Send {count} to Playground"),
+                    false,
+                    move |this, _, cx| {
+                        let paths: Vec<String> = this
+                            .active_rows()
+                            .map(|rows| {
+                                let id_set: std::collections::HashSet<&str> =
+                                    ids_pg.iter().map(|s| s.as_str()).collect();
+                                rows.iter()
+                                    .filter(|r| {
+                                        id_set.contains(r.id.as_str())
+                                            && !r.source_path.is_empty()
+                                            && !r.source_path.starts_with("mock://")
+                                    })
+                                    .map(|r| r.source_path.clone())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        this.playground_add_sources_and_open(paths, cx);
                     },
                 ),
                 CtxEntry::action("batch-clear", "Clear Selection", false, |this, _, cx| {
@@ -500,14 +524,26 @@ impl MediaShackApp {
                 },
             ));
 
+            let fname_copy = header.clone();
+            entries.push(CtxEntry::action(
+                "copy-filename",
+                "Copy File Name",
+                false,
+                move |this, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(fname_copy.clone()));
+                    this.set_status("Copied file name.");
+                    cx.notify();
+                },
+            ));
+
             let sp_copy = row.source_path.clone();
             entries.push(CtxEntry::action(
                 "copy-path",
-                "Copy File Path",
+                "Copy Source Path",
                 false,
                 move |this, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(sp_copy.clone()));
-                    this.set_status("Copied file path.");
+                    this.set_status("Copied source path.");
                     cx.notify();
                 },
             ));
@@ -545,6 +581,18 @@ impl MediaShackApp {
                 cx.notify();
             },
         ));
+
+        if !is_mock {
+            let sp_pg = row.source_path.clone();
+            entries.push(CtxEntry::action(
+                "send-playground",
+                "Send to Playground",
+                false,
+                move |this, _, cx| {
+                    this.playground_add_sources_and_open(vec![sp_pg.clone()], cx);
+                },
+            ));
+        }
 
         if !is_busy {
             entries.push(CtxEntry::Separator);
@@ -847,6 +895,17 @@ impl MediaShackApp {
                 ));
             }
 
+            let fname_copy = header.clone();
+            entries.push(CtxEntry::action(
+                "qp-copy-filename",
+                "Copy File Name",
+                false,
+                move |this, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(fname_copy.clone()));
+                    this.set_status("Copied file name.");
+                    cx.notify();
+                },
+            ));
             let src_copy = job.source_path.clone();
             entries.push(CtxEntry::action(
                 "qp-copy-src",
@@ -1080,14 +1139,25 @@ impl MediaShackApp {
                     cx.notify();
                 },
             ));
+            let fname_copy = filename.to_string();
+            entries.push(CtxEntry::action(
+                "lib-copy-filename",
+                "Copy File Name",
+                false,
+                move |this, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(fname_copy.clone()));
+                    this.set_status("Copied file name.");
+                    cx.notify();
+                },
+            ));
             let sp_copy = source_path.to_string();
             entries.push(CtxEntry::action(
                 "lib-copy-path",
-                "Copy File Path",
+                "Copy Source Path",
                 false,
                 move |this, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(sp_copy.clone()));
-                    this.set_status("Copied file path.");
+                    this.set_status("Copied source path.");
                     cx.notify();
                 },
             ));

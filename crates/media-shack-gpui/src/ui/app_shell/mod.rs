@@ -248,27 +248,13 @@ impl MediaShackApp {
             cx.new(|_| MediaSlider::new(0.0, 100.0, 1.0, ui_settings.bg_alpha as f32));
         let preview_seek_slider = cx.new(|_| MediaSlider::new_compact(0.0, 60.0, 0.1, 0.0));
         let compare_seek_slider = cx.new(|_| MediaSlider::new_compact(0.0, 60.0, 0.1, 0.0));
-        let compare_wipe_slider = cx.new(|_| MediaSlider::new_compact(0.05, 0.95, 0.01, 0.5));
         let inline_compare_seek_slider =
             cx.new(|_| MediaSlider::new_compact(0.0, 60.0, 0.1, 0.0));
         let playground_seek_slider = cx.new(|_| MediaSlider::new_compact(0.0, 5.0, 0.05, 0.0));
-        let playground_wipe_slider = cx.new(|_| MediaSlider::new_compact(0.05, 0.95, 0.01, 0.5));
 
         let sub_crf = cx.subscribe(&crf_slider, |this, _, event: &MediaSliderEvent, cx| {
             let MediaSliderEvent::Change(val) = *event;
-            if let Some(mut tab) = this.active_tab().cloned() {
-                let (min_c, max_c) = tab.recipe.codec.crf_range();
-                let new_crf = (val.round() as u32).clamp(min_c, max_c);
-                if tab.recipe.crf != new_crf {
-                    tab.recipe.crf = new_crf;
-                    if let Err(err) = this.backend.update_queue_tab(&tab) {
-                        this.set_error(err);
-                        cx.notify();
-                    } else {
-                        this.reload_meta_only(cx);
-                    }
-                }
-            }
+            this.set_active_tab_crf(val.round() as u32, false, true, cx);
         });
         let sub_tb = cx.subscribe_in(
             &titlebar_alpha_slider,
@@ -354,17 +340,6 @@ impl MediaShackApp {
                 cx.notify();
             },
         );
-        let sub_compare_wipe = cx.subscribe(
-            &compare_wipe_slider,
-            |this, _, event: &MediaSliderEvent, cx| {
-                let MediaSliderEvent::Change(val) = *event;
-                let ratio = f64::from(val).clamp(0.05, 0.95);
-                if (this.preview.compare_state.wipe_ratio - ratio).abs() > 1e-4 {
-                    this.preview.compare_state.wipe_ratio = ratio;
-                    cx.notify();
-                }
-            },
-        );
         let sub_inline_compare_seek = cx.subscribe(
             &inline_compare_seek_slider,
             |this, _, event: &MediaSliderEvent, cx| {
@@ -385,18 +360,6 @@ impl MediaShackApp {
                 this.playground_ui.current_time = target_ts;
                 this.playground_decode_all_at(target_ts, cx);
                 cx.notify();
-            },
-        );
-        let sub_pg_wipe = cx.subscribe(
-            &playground_wipe_slider,
-            |this, _, event: &MediaSliderEvent, cx| {
-                let MediaSliderEvent::Change(val) = *event;
-                let ratio = f64::from(val).clamp(0.05, 0.95);
-                if (this.playground_ui.wipe_ratio - ratio).abs() > 1e-4 {
-                    this.playground_ui.wipe_ratio = ratio;
-                    this.playground_ui.recompute_derived_images();
-                    cx.notify();
-                }
             },
         );
         let initial_progress = initial_meta
@@ -500,6 +463,24 @@ impl MediaShackApp {
                         .map(|p| (p.job_id.clone(), p.clone()))
                         .collect();
                     app.sync_encode_run_order();
+                    let mut m = m;
+                    if let Some((ref p_qid, p_crf)) = app.transcode.pending_crf {
+                        if let Some(tab) = m.queues.iter_mut().find(|q| q.id == *p_qid) {
+                            tab.recipe.crf = p_crf;
+                            tab.recipe.is_custom = !tab.recipe.matches_builtin_defaults();
+                        }
+                    }
+                    if let Some((ref p_qid, p_mode)) = app.transcode.pending_tab_type {
+                        if let Some(tab) = m.queues.iter_mut().find(|q| q.id == *p_qid) {
+                            if tab.tab_type == p_mode {
+                                app.transcode.pending_tab_type = None;
+                            } else {
+                                tab.tab_type = p_mode;
+                            }
+                        } else {
+                            app.transcode.pending_tab_type = None;
+                        }
+                    }
                     app.meta = Some(m);
                     app.sync_live_speed_history_from_meta();
                     if app.transcode.queue_view_active
@@ -627,6 +608,9 @@ impl MediaShackApp {
         let text_rule_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Include path or text in video (Enter to add)…")
         });
+        let playground_picker_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Filter by filename or codec…")
+        });
 
         let organize_ui = OrganizeUiState::new(initial_similario, initial_custom_vocab, window, cx);
         let library_ui = LibraryUiState::new(window, cx);
@@ -637,6 +621,15 @@ impl MediaShackApp {
             |this, _, ev: &InputEvent, window, cx| {
                 if matches!(ev, InputEvent::PressEnter { .. }) {
                     this.add_text_filter_rule(window, cx);
+                }
+            },
+        );
+
+        let sub_pg_picker_search = cx.subscribe(
+            &playground_picker_search_input,
+            |_this, _inp, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
                 }
             },
         );
@@ -726,10 +719,9 @@ impl MediaShackApp {
                 sub_bg,
                 sub_seek,
                 sub_compare_seek,
-                sub_compare_wipe,
                 sub_inline_compare_seek,
                 sub_pg_seek,
-                sub_pg_wipe,
+                sub_pg_picker_search,
                 sub_search,
                 sub_text_rule,
                 sub_ren,
@@ -805,6 +797,8 @@ impl MediaShackApp {
                 next_encode_run_seq: 1,
                 running_encodes_popover_open: false,
                 dismissed_paused_banner_tabs: HashSet::new(),
+                dismissed_pending_probes_banner_tabs: HashSet::new(),
+                dismissed_drive_offline_banner_tabs: HashSet::new(),
                 view_display_mode: ViewDisplayMode::List,
                 show_row_num_col: true,
                 show_preview_col: true,
@@ -828,6 +822,9 @@ impl MediaShackApp {
                 scroll_handle: UniformListScrollHandle::new(),
                 gallery_scroll_handle: UniformListScrollHandle::new(),
                 crf_slider,
+                crf_commit_seq: 0,
+                pending_crf: None,
+                pending_tab_type: None,
                 tune_menu_open: false,
                 aq_menu_open: false,
                 custom_flags_menu_open: false,
@@ -851,6 +848,12 @@ impl MediaShackApp {
                 job_edit_custom_flags_input,
                 job_edit_recipe: EncodeRecipe::archive_balanced_default(),
                 job_edit_compat_overrides: CompatOverrides::default(),
+                job_edit_file_name: String::new(),
+                job_edit_status_label: String::new(),
+                job_edit_orig_dest: String::new(),
+                job_edit_can_apply: true,
+                job_edit_can_requeue: false,
+                job_edit_requeue_block_reason: None,
                 batch_compat_fixing: false,
                 detail_job_id: None,
                 detail_job_record: None,
@@ -884,7 +887,6 @@ impl MediaShackApp {
                 preview_seek_gen: 0,
                 preview_seek_slider,
                 compare_seek_slider,
-                compare_wipe_slider,
                 inline_compare_seek_slider,
                 preview_compare_open: false,
                 preview_popup_open: false,
@@ -962,7 +964,10 @@ impl MediaShackApp {
             tasks_ui: TasksUiState::default(),
             queue_ui: QueuePageState::default(),
             edit_ui: EditUiState::new(window, cx),
-            playground_ui: PlaygroundUiState::new(playground_seek_slider, playground_wipe_slider),
+            playground_ui: PlaygroundUiState::new(
+                playground_seek_slider,
+                playground_picker_search_input,
+            ),
         };
         if let Some(val) = initial_ui_filters.as_ref() {
             app.apply_persisted_ui_filters_value(val);
@@ -1347,6 +1352,89 @@ impl MediaShackApp {
         cx.notify();
     }
 
+    /// Updates the active tab's CRF immediately in-memory for lag-free slider dragging
+    /// and stepper clicks, then persists to SQLite asynchronously (debounced during drags).
+    pub(in crate::ui) fn set_active_tab_crf(
+        &mut self,
+        raw_crf: u32,
+        sync_slider: bool,
+        debounce: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let active_qid = self.active_queue_id();
+        if active_qid.is_empty() {
+            return;
+        }
+        let Some(meta) = self.meta.as_mut() else {
+            return;
+        };
+        let Some(tab) = meta.queues.iter_mut().find(|q| q.id == active_qid) else {
+            return;
+        };
+        let (min_c, max_c) = tab.recipe.codec.crf_range();
+        let new_crf = raw_crf.clamp(min_c, max_c);
+        if tab.recipe.crf == new_crf {
+            return;
+        }
+        tab.recipe.crf = new_crf;
+        tab.recipe.is_custom = !tab.recipe.matches_builtin_defaults();
+        tab.profile_id = None;
+        tab.profile_name = None;
+        let tab_to_save = tab.clone();
+        self.transcode.preflight_report = None;
+        if sync_slider {
+            self.transcode.crf_slider.update(cx, |st, cx| {
+                st.set_range_and_value(min_c as f32, max_c as f32, new_crf as f32, cx);
+            });
+        }
+        self.transcode.crf_commit_seq = self.transcode.crf_commit_seq.wrapping_add(1);
+        let seq = self.transcode.crf_commit_seq;
+        self.transcode.pending_crf = Some((active_qid.clone(), new_crf));
+        cx.notify();
+
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            if debounce {
+                cx.background_executor()
+                    .timer(Duration::from_millis(140))
+                    .await;
+                loop {
+                    let (stale, dragging) = this
+                        .read_with(cx, |app, cx| {
+                            (
+                                app.transcode.crf_commit_seq != seq,
+                                app.transcode.crf_slider.read(cx).is_dragging(),
+                            )
+                        })
+                        .unwrap_or((true, false));
+                    if stale {
+                        return;
+                    }
+                    if !dragging {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(60))
+                        .await;
+                }
+            }
+            let res = cx
+                .background_executor()
+                .spawn(async move { backend.update_queue_tab(&tab_to_save) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.transcode.crf_commit_seq == seq {
+                    app.transcode.pending_crf = None;
+                    if let Err(err) = res {
+                        app.set_error(err);
+                        app.reload_meta_only(cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Syncs all imperative GPUI setup controls (CRF slider + text inputs) to the active tab.
     pub(in crate::ui) fn sync_active_tab_setup_controls(
         &mut self,
@@ -1391,6 +1479,8 @@ impl MediaShackApp {
         self.transcode.detail_job_id = None;
         self.transcode.detail_job_record = None;
         self.transcode.preflight_report = None;
+        self.transcode.pending_crf = None;
+        self.transcode.pending_tab_type = None;
         self.transcode.queue_checked_ids.clear();
         self.transcode.queue_checked_anchor = None;
         self.last_checked_anchor = None;
@@ -1798,6 +1888,9 @@ impl Render for MediaShackApp {
             })
             .when(self.tasks_modal_open, |el| {
                 el.child(self.render_tasks_modal(cx))
+            })
+            .when(self.playground_ui.picker_open, |el| {
+                el.child(self.render_playground_picker_modal(cx))
             })
             .when(self.lineage_popover_open && self.settings.ui_settings.show_status_bar, |el| {
                 el.child(self.render_lineage_popover(cx))

@@ -12,7 +12,8 @@ use crate::queue_ops::{
     check_close_status_in_scheduler, check_queue_preflight_in_db, delete_job_outputs_in_scheduler,
     delete_job_sources_in_scheduler, dequeue_jobs_in_db, dequeue_jobs_with_cleanup_in_db,
     enqueue_jobs_in_db, execute_single_job_resolution, rename_job_source_in_scheduler,
-    replace_original_with_completed_output_in_db_with_options, resume_job_in_scheduler,
+    replace_original_with_completed_output_in_db_with_options,
+    requeue_job_with_recipe_in_scheduler, resume_job_in_scheduler,
     retry_job_with_preset_in_scheduler, retry_jobs_in_scheduler, retry_jobs_tolerant_in_scheduler,
     revert_jobs_to_original_in_scheduler, start_all_ready_queues_in_scheduler,
     start_queue_in_scheduler, stop_all_queue_jobs_in_scheduler, stop_all_queues_for_quit,
@@ -528,7 +529,9 @@ impl AppService {
             || q.cleanup_policy != tab.cleanup_policy
             || q.full_decode_verify != tab.full_decode_verify;
         q.name = tab.name.clone();
-        q.tab_type = tab.tab_type;
+        // Preserve DB `q.tab_type`: mode switches go through `set_queue_tab_type`,
+        // so delayed/debounced settings saves with a stale `QueueTab` clone must
+        // never revert a tab back from Playground/Explore/etc. to Encode.
         q.recipe = recipe;
         q.priority = tab.priority;
         q.recursive_import = tab.recursive_import;
@@ -1257,6 +1260,22 @@ impl AppService {
         preset_kind: Option<&str>,
     ) -> Result<JobRecord, String> {
         retry_job_with_preset_in_scheduler(&self.scheduler, job_id, preset_id, preset_kind)
+    }
+
+    pub fn requeue_job_with_recipe(
+        &self,
+        job_id: &str,
+        recipe: EncodeRecipe,
+        compat_overrides: Option<CompatOverrides>,
+        destination_path: Option<String>,
+    ) -> Result<JobRecord, String> {
+        requeue_job_with_recipe_in_scheduler(
+            &self.scheduler,
+            job_id,
+            recipe,
+            compat_overrides,
+            destination_path,
+        )
     }
 
     pub fn update_pending_job(
@@ -2292,5 +2311,49 @@ impl AppService {
             out.push((ts, path));
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_queue_tab_preserves_db_tab_type_against_stale_clone() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let svc = AppService::new_for_test(tmp.path().to_path_buf()).expect("svc");
+        let tab = svc
+            .create_queue_tab(Some("My Videos".to_string()), Some(TabType::Encode))
+            .expect("create tab");
+
+        // Capture a stale clone while the tab is still in Encode mode (simulating an
+        // in-flight or debounced CRF/custom-flags settings write).
+        let mut stale_encode_clone = tab.clone();
+        stale_encode_clone.recipe.crf = 23;
+
+        // User switches the tab to Playground mode.
+        let pg_tab = svc
+            .set_queue_tab_type(&tab.id, TabType::Playground)
+            .expect("switch to playground");
+        assert_eq!(pg_tab.tab_type, TabType::Playground);
+
+        // Delayed settings write arrives carrying the stale `TabType::Encode` clone.
+        let after = svc
+            .update_queue_tab(&stale_encode_clone)
+            .expect("update_queue_tab");
+        assert_eq!(
+            after.tab_type,
+            TabType::Playground,
+            "update_queue_tab must not revert Playground mode back to Encode"
+        );
+        assert_eq!(after.recipe.crf, 23, "settings update should still apply");
+
+        let reloaded = svc
+            .scheduler
+            .db
+            .get_queue(&tab.id)
+            .expect("db get_queue")
+            .expect("tab exists");
+        assert_eq!(reloaded.tab_type, TabType::Playground);
     }
 }

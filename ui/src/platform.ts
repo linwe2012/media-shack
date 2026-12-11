@@ -1918,24 +1918,79 @@ export function startPlatform() {
     }
   }
 
+  function extractUpdateNotesWithoutDownloads(raw: string): string[] {
+    if (!raw) return [];
+    const lines = raw.replace(/\r\n/g, "\n").split("\n");
+    const items: string[] = [];
+    let inDownloads = false;
+
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+
+      const headingMatch = trimmed.match(/^#{1,6}\s+(.+)$/);
+      if (headingMatch) {
+        const title = headingMatch[1]
+          .replace(/\[([^\]]+)\]\(([^)]+)\)/g, "$1")
+          .replace(/\*\*(.+?)\*\*/g, "$1")
+          .replace(/__(.+?)__/g, "$1")
+          .replace(/`([^`]+)`/g, "$1")
+          .trim();
+        const lower = title.toLowerCase();
+        if (lower === "downloads" || lower.startsWith("downloads ")) {
+          inDownloads = true;
+          continue;
+        }
+        inDownloads = false;
+        if (["what's changed", "whats changed", "changelog", "changes", "release notes"].includes(lower)) {
+          continue;
+        }
+        if (title) items.push(title);
+        continue;
+      }
+
+      if (inDownloads) continue;
+
+      // Skip Markdown table rows and separator lines.
+      if ((trimmed.startsWith("|") && trimmed.endsWith("|")) || /^[\|\-:\s]+$/.test(trimmed) && trimmed.includes("|")) {
+        continue;
+      }
+
+      const cleaned = trimmed
+        .replace(/^\s*[-*+•]\s+/, "")
+        .replace(/\[([^\]]+)\]\(([^)]+)\)/g, "$1")
+        .replace(/\*\*(.+?)\*\*/g, "$1")
+        .replace(/__(.+?)__/g, "$1")
+        .replace(/`([^`]+)`/g, "$1")
+        .trim();
+
+      if (!cleaned) continue;
+      if (cleaned.toLowerCase().startsWith("full changelog:")) continue;
+
+      const baseKey = cleaned.replace(/\s+\([^)]*\)$/, "").trim().toLowerCase();
+      if (!items.some((ex) => ex.replace(/\s+\([^)]*\)$/, "").trim().toLowerCase() === baseKey)) {
+        items.push(cleaned);
+      }
+    }
+
+    return items;
+  }
+
   function formatReleaseNotesForDisplay(raw: string): string {
-    if (!raw) return "";
-    return raw
-      .replace(/\r\n/g, "\n")
-      .replace(/^#{1,6}\s+(.+)$/gm, (_m, title: string) => title.trim().toUpperCase())
-      .replace(/^\s*[-*+]\s+/gm, "• ")
-      .replace(/\*\*(.+?)\*\*/g, "$1")
-      .replace(/__(.+?)__/g, "$1")
-      .replace(/`([^`]+)`/g, "$1")
-      .replace(/\[([^\]]+)\]\(([^)]+)\)/g, "$1 ($2)")
-      .replace(/\n{3,}/g, "\n\n")
-      .trim();
+    const items = extractUpdateNotesWithoutDownloads(raw);
+    return items.map((item) => `• ${item}`).join("\n");
   }
 
   function normalizeUpdateCheck(res: SettingsUpdateCheck): SettingsUpdateCheck {
+    const notes = Array.isArray(res.update_notes) && res.update_notes.length > 0
+      ? res.update_notes
+      : extractUpdateNotesWithoutDownloads(res.release_notes || "");
     return {
       ...res,
-      release_notes: formatReleaseNotesForDisplay(res.release_notes || ""),
+      update_notes: notes,
+      release_notes: notes.length > 0
+        ? notes.map((item) => `• ${item}`).join("\n")
+        : formatReleaseNotesForDisplay(res.release_notes || ""),
     };
   }
 

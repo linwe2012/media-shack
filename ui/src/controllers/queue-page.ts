@@ -1,10 +1,12 @@
 import type {
+  CompatOverrides,
+  EncodeRecipe,
   JobProgressEvent,
   JobRecord,
   QueueTab,
   SpeedSample,
 } from "../app-domain";
-import { showToast } from "../chrome/chrome.svelte";
+import { showToast, type JobRecipeModalState } from "../chrome/chrome.svelte";
 import type { StagedOutputInfo, StartQueueResponse } from "../file-commands";
 import { encodingProgressPct, formatBytes as fmtBytes, formatDuration as fmtDuration } from "../format-media";
 import { queuePageState } from "../encode/queue-page-state.svelte";
@@ -720,6 +722,173 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
     const job = queueJobsById.get(progress.job_id);
     if (!job || job.status !== "encoding") return;
     queuePageState.rowsController?.updateProgress(job.id, buildProgressSummary(progress, true), buildQueueCompressionView(job, progress), buildQueueBitrateDiffView(job, progress));
+  }
+
+  function normalizeCompatOverrides(...sources: Array<Partial<CompatOverrides> | null | undefined>): CompatOverrides {
+    const out: CompatOverrides = {
+      allow_mp4_audio_aac_fallback: false,
+      allow_mp4_sub_mov_text_fallback: false,
+      omit_incompatible_tracks: false,
+      selected_video_stream: null,
+      allow_deinterlace: false,
+      allow_pix_fmt_convert: false,
+      allow_hdr_encode: false,
+      tonemap_hdr_to_sdr: false,
+      force_override_gates: false,
+    };
+    for (const src of sources) {
+      if (!src) continue;
+      if (src.allow_mp4_audio_aac_fallback !== undefined) out.allow_mp4_audio_aac_fallback = src.allow_mp4_audio_aac_fallback;
+      if (src.allow_mp4_sub_mov_text_fallback !== undefined) out.allow_mp4_sub_mov_text_fallback = src.allow_mp4_sub_mov_text_fallback;
+      if (src.omit_incompatible_tracks !== undefined) out.omit_incompatible_tracks = src.omit_incompatible_tracks;
+      if (src.selected_video_stream !== undefined) out.selected_video_stream = src.selected_video_stream;
+      if (src.allow_deinterlace !== undefined) out.allow_deinterlace = src.allow_deinterlace;
+      if (src.allow_pix_fmt_convert !== undefined) out.allow_pix_fmt_convert = src.allow_pix_fmt_convert;
+      if (src.allow_hdr_encode !== undefined) out.allow_hdr_encode = src.allow_hdr_encode;
+      if (src.tonemap_hdr_to_sdr !== undefined) out.tonemap_hdr_to_sdr = src.tonemap_hdr_to_sdr;
+      if (src.force_override_gates !== undefined) out.force_override_gates = src.force_override_gates;
+    }
+    return out;
+  }
+
+  function openJobRecipeModal(job: JobRecord) {
+    const draftRecipe: EncodeRecipe = structuredClone(job.recipe);
+    const draftCompat: CompatOverrides = normalizeCompatOverrides(
+      job.recipe.compat_overrides,
+      job.compat_overrides,
+    );
+    draftRecipe.compat_overrides = { ...draftCompat };
+    const isEditable = [
+      "listed",
+      "ready",
+      "queued",
+      "needs_attention",
+      "failed",
+      "canceled",
+      "interrupted",
+    ].includes(job.status);
+    const isMock = String(job.source_path || "").startsWith("mock://");
+    const isReplacedOrTrashed =
+      job.cleanup_outcome === "trashed" ||
+      (job.status === "completed" &&
+        job.output_mode === "replace_original" &&
+        job.destination_path === job.source_path);
+    const canRequeue = !isMock && !isReplacedOrTrashed;
+    const requeueBlockedReason = isMock
+      ? "Sample/mock items cannot be re-queued."
+      : isReplacedOrTrashed
+        ? "Original source file was replaced or moved to Trash, so this job cannot be re-queued."
+        : null;
+    const origDest = job.destination_path || "";
+    const presets = ctx.getSnapshot()?.named_presets || [];
+
+    const modalState: JobRecipeModalState = {
+      fileName: jobFileName(job),
+      statusLabel: statusLabel(job.status),
+      isEditable,
+      canRequeue,
+      requeueBlockedReason,
+      recipe: draftRecipe,
+      compatOverrides: draftCompat,
+      presets,
+      destinationPath: origDest,
+      originalDestinationPath: origDest,
+      onUpdateRecipe: (patch) => {
+        modalState.recipe = {
+          ...modalState.recipe,
+          ...patch,
+          compat_overrides: { ...modalState.compatOverrides },
+        };
+        renderModal();
+      },
+      onUpdateCompat: (patch) => {
+        modalState.compatOverrides = {
+          ...modalState.compatOverrides,
+          ...patch,
+        };
+        modalState.recipe = {
+          ...modalState.recipe,
+          compat_overrides: { ...modalState.compatOverrides },
+        };
+        renderModal();
+      },
+      onChoosePreset: (presetId) => {
+        const found = presets.find((p) => p.id === presetId);
+        if (!found) return;
+        const nextRecipe: EncodeRecipe = structuredClone(found.recipe);
+        nextRecipe.preset_name = found.name;
+        const nextCompat: CompatOverrides = normalizeCompatOverrides(nextRecipe.compat_overrides);
+        modalState.recipe = nextRecipe;
+        modalState.compatOverrides = nextCompat;
+        renderModal();
+      },
+    };
+
+    const actions: Array<{ label: string; cls: string; onClick: () => void | Promise<void> }> = [
+      { label: "Cancel", cls: "btn btn-ghost", onClick: ctx.closeModal },
+    ];
+    if (canRequeue) {
+      actions.push({
+        label: "Re-queue with Recipe",
+        cls: isEditable ? "btn btn-secondary" : "btn btn-primary",
+        onClick: async () => {
+          const finalCompat = { ...modalState.compatOverrides };
+          const finalRecipe: EncodeRecipe = {
+            ...modalState.recipe,
+            compat_overrides: finalCompat,
+          };
+          const trimmedDest = modalState.destinationPath.trim();
+          try {
+            await ctx.invoke("requeue_job_with_recipe", {
+              jobId: job.id,
+              recipe: finalRecipe,
+              compatOverrides: finalCompat,
+              destinationPath: trimmedDest && trimmedDest !== origDest ? trimmedDest : null,
+            });
+            ctx.closeModal();
+            showToast("Queued a new copy with updated recipe.", "success");
+            await ctx.refreshSnapshot();
+          } catch (error) {
+            showToast(String(error), "warn");
+          }
+        },
+      });
+    }
+    if (isEditable) {
+      actions.push({
+        label: "Apply Job Changes",
+        cls: "btn btn-primary",
+        onClick: async () => {
+          const finalCompat = { ...modalState.compatOverrides };
+          const finalRecipe: EncodeRecipe = {
+            ...modalState.recipe,
+            compat_overrides: finalCompat,
+          };
+          const trimmedDest = modalState.destinationPath.trim();
+          try {
+            await ctx.invoke("update_pending_job", {
+              jobId: job.id,
+              patch: {
+                recipe: finalRecipe,
+                compat_overrides: finalCompat,
+                destination_path: trimmedDest || null,
+              },
+            });
+            ctx.closeModal();
+            showToast("Updated pending job settings.", "success");
+            await ctx.refreshSnapshot();
+          } catch (error) {
+            showToast(String(error), "warn");
+          }
+        },
+      });
+    }
+
+    const title = isEditable ? "Edit Job Recipe & Destination" : "Job Recipe Details & Re-queue";
+    const renderModal = () => {
+      ctx.openModalEl(title, { kind: "jobRecipe", state: modalState }, actions);
+    };
+    renderModal();
   }
 
   function openEnqueueConsentModal(q: QueueTab, resp: StartQueueResponse, jobIds: string[]) {
@@ -1602,6 +1771,10 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
           if (!currentQueue || currentQueue.id !== q.id) return;
           const job = queueJobsById.get(id);
           if (!job) return;
+          if (action === "inspect-recipe") {
+            openJobRecipeModal(job);
+            return;
+          }
           if (action === "filter-same-video") {
             const sp = (job.source_path || "").trim();
             if (!sp) return;

@@ -739,6 +739,7 @@
       <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const ids = ctxMenu!.batchIds; closeMenu(); props.onBatchAction?.(ids, 'batch-start'); }}>Start / Add {ctxMenu.batchIds.length} to Queue</button>
       <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const ids = ctxMenu!.batchIds; closeMenu(); props.onBatchAction?.(ids, 'batch-reload-probe'); }}>Reload ffprobe for {ctxMenu.batchIds.length} videos</button>
       <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const ids = ctxMenu!.batchIds; closeMenu(); props.onBatchAction?.(ids, 'batch-forward'); }}>Forward {ctxMenu.batchIds.length} to Tab…</button>
+      <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const ids = ctxMenu!.batchIds; closeMenu(); props.onBatchAction?.(ids, 'batch-send-playground'); }}>Send {ctxMenu.batchIds.length} to Playground</button>
       <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const ids = ctxMenu!.batchIds; closeMenu(); props.onBatchAction?.(ids, 'batch-clear-selection'); }}>Clear Selection</button>
       <button type="button" role="menuitem" class="qp-row-menu-item is-danger" onclick={() => { const ids = ctxMenu!.batchIds; closeMenu(); props.onBatchAction?.(ids, 'batch-delete-sources'); }}>Delete {ctxMenu.batchIds.length} Source Video{ctxMenu.batchIds.length === 1 ? '' : 's'}…</button>
       <button type="button" role="menuitem" class="qp-row-menu-item is-danger" onclick={() => { const ids = ctxMenu!.batchIds; closeMenu(); props.onBatchAction?.(ids, 'batch-remove'); }}>Remove {ctxMenu.batchIds.length} from Tab</button>
@@ -755,10 +756,14 @@
       {#each (ctxRow.overflowActions || []).filter((a) => a.id !== 'remove') as action (action.id)}
         <button type="button" role="menuitem" class="qp-row-menu-item" class:is-danger={action.id === 'delete-source'} title={action.title} onclick={() => { const id = ctxRow.id; closeMenu(); props.onAction(id, action.id); }}>{action.label}</button>
       {/each}
+      <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const n = ctxRow.name; closeMenu(); navigator.clipboard?.writeText(n).then(() => showToast('Copied file name', 'ok'), () => showToast('Failed to copy file name', 'warn')); }}>Copy File Name</button>
       {#if ctxRow.sourcePath && !ctxRow.sourcePath.startsWith('mock://')}
-        <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const p = ctxRow.sourcePath; closeMenu(); navigator.clipboard?.writeText(p).then(() => showToast('Copied file path', 'ok'), () => showToast('Failed to copy path', 'warn')); }}>Copy File Path</button>
+        <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const p = ctxRow.sourcePath; closeMenu(); navigator.clipboard?.writeText(p).then(() => showToast('Copied source path', 'ok'), () => showToast('Failed to copy path', 'warn')); }}>Copy Source Path</button>
       {/if}
       <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const id = ctxRow.id; closeMenu(); props.onAction(id, 'forward-single'); }}>Forward to Tab…</button>
+      {#if ctxRow.sourcePath && !ctxRow.sourcePath.startsWith('mock://')}
+        <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const id = ctxRow.id; closeMenu(); props.onAction(id, 'send-playground'); }}>Send to Playground</button>
+      {/if}
       {#if ctxRow.actions.some((a) => a.id === 'remove') || (ctxRow.overflowActions || []).some((a) => a.id === 'remove')}
         <button type="button" role="menuitem" class="qp-row-menu-item is-danger" onclick={() => { const id = ctxRow.id; closeMenu(); props.onAction(id, 'remove'); }}>Remove from Tab</button>
       {/if}

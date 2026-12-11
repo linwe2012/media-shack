@@ -2686,13 +2686,8 @@ impl MediaShackApp {
                                             .border_color(if on { Palette::accent_border() } else { Palette::border() })
                                             .text_color(if on { Palette::text() } else { Palette::muted() })
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let Some(ref id) = qid_m {
-                                                    if let Err(err) = this.backend.set_queue_tab_type(id, mode) {
-                                                        this.set_error(err);
-                                                        cx.notify();
-                                                    } else {
-                                                        this.reload_meta_only(cx);
-                                                    }
+                                                if qid_m.is_some() {
+                                                    this.switch_active_tab_mode(mode, cx);
                                                 }
                                             }))
                                             .child(lucide_icon(
@@ -2776,6 +2771,10 @@ impl MediaShackApp {
             !st.offline_mounts.is_empty()
                 && self.tab_drive_status_queue_id.as_deref()
                     == Some(self.active_queue_id().as_str())
+                && !self
+                    .transcode
+                    .dismissed_drive_offline_banner_tabs
+                    .contains(&self.active_queue_id())
         }) {
             let mounts_label = drive_st
                 .offline_mounts
@@ -2787,6 +2786,7 @@ impl MediaShackApp {
             let total_cnt = drive_st.total_checked;
             let checking = self.tab_drive_checking;
             let qid_recheck = self.active_queue_id();
+            let qid_dismiss = qid_recheck.clone();
             container = container.child(
                 div()
                     .flex()
@@ -2833,24 +2833,51 @@ impl MediaShackApp {
                     )
                     .child(
                         div()
-                            .id("btn-recheck-drive")
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
                             .flex_shrink_0()
-                            .px(px(9.0))
-                            .py(px(4.0))
-                            .rounded(px(6.0))
-                            .cursor_pointer()
-                            .bg(Palette::surface())
-                            .border_1()
-                            .border_color(Palette::warn())
-                            .hover(|s| s.bg(Palette::hover_bg()))
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(Palette::warn())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.refresh_tab_drive_status(&qid_recheck, cx);
-                                cx.notify();
-                            }))
-                            .child(if checking { "Checking…" } else { "Recheck Drive" }),
+                            .child(
+                                div()
+                                    .id("btn-recheck-drive")
+                                    .flex_shrink_0()
+                                    .px(px(9.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .bg(Palette::surface())
+                                    .border_1()
+                                    .border_color(Palette::warn())
+                                    .hover(|s| s.bg(Palette::hover_bg()))
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::warn())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.refresh_tab_drive_status(&qid_recheck, cx);
+                                        cx.notify();
+                                    }))
+                                    .child(if checking { "Checking…" } else { "Recheck Drive" }),
+                            )
+                            .child(
+                                div()
+                                    .id("bn-dismiss-drive-offline")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .rounded(px(5.0))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(Palette::hover_bg()))
+                                    .tooltip(shell_tooltip("Dismiss"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.transcode
+                                            .dismissed_drive_offline_banner_tabs
+                                            .insert(qid_dismiss.clone());
+                                        cx.notify();
+                                    }))
+                                    .child(lucide_icon(IconName::X, 12.0, Palette::warn())),
+                            ),
                     ),
             );
         }
