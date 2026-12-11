@@ -17,10 +17,14 @@ pub fn is_cargo_test_executable(exe: &Path) -> bool {
         .and_then(Path::file_name)
         .and_then(|name| name.to_str());
     let under_cargo_build_output = cargo_build_output_dir(exe);
+    let under_target_dir = exe
+        .ancestors()
+        .skip(1)
+        .any(|ancestor| ancestor.file_name().is_some_and(|name| name == "target"));
 
     parent_name == Some("deps")
         || under_cargo_build_output
-        || (exe.to_string_lossy().contains("/target/")
+        || (under_target_dir
             && !matches!(
                 exe_name,
                 "media-shack" | "media-shack-gpui" | "video-recover"
@@ -532,6 +536,12 @@ mod cargo_test_executable_tests {
         )));
         assert!(!is_cargo_test_executable(Path::new(
             "/opt/build/scripts/out/worker"
+        )));
+        assert!(is_cargo_test_executable(Path::new(
+            "/repo/target/release/other-bin"
+        )));
+        assert!(!is_cargo_test_executable(Path::new(
+            "/repo/not-target/release/other-bin"
         )));
         assert!(!is_cargo_test_executable(Path::new(
             "/repo/target/release/media-shack"
