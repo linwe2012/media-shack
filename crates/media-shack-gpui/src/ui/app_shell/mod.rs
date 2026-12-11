@@ -1186,6 +1186,7 @@ impl MediaShackApp {
             status: "downloading".to_string(),
         });
         self.settings.settings_banner = Some(format!("Downloading {asset_name}…"));
+        self.settings.settings_banner_is_error = false;
         self.notify_settings_view(cx);
         cx.notify();
 
@@ -1258,6 +1259,7 @@ impl MediaShackApp {
                             .then_some(outcome.downloaded_path.clone());
                     app.tasks_ui.update_error = None;
                     app.settings.settings_banner = Some(outcome.message.clone());
+                    app.settings.settings_banner_is_error = false;
                     if let Some(fp) = final_prog {
                         app.tasks_ui.update_progress = Some(fp);
                     }
@@ -1307,6 +1309,7 @@ impl MediaShackApp {
                     }
                     app.tasks_ui.update_error = Some(err.clone());
                     app.settings.settings_banner = Some(err);
+                    app.settings.settings_banner_is_error = true;
                     app.notify_settings_view(cx);
                     cx.notify();
                 }

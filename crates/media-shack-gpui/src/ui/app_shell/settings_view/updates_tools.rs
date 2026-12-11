@@ -7,6 +7,28 @@ use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpdateBadgeTone {
+    Checking,
+    Error,
+    Available,
+    UpToDate,
+}
+
+fn classify_update_badge_tone(checking: bool, badge_text: &str) -> UpdateBadgeTone {
+    if checking {
+        return UpdateBadgeTone::Checking;
+    }
+    let lower = badge_text.trim().to_ascii_lowercase();
+    if lower.contains("fail") || lower.contains("error") {
+        UpdateBadgeTone::Error
+    } else if lower.contains("available") {
+        UpdateBadgeTone::Available
+    } else {
+        UpdateBadgeTone::UpToDate
+    }
+}
+
 impl SettingsView {
     pub(super) fn render_updates_card(
         &self,
@@ -80,20 +102,41 @@ impl SettingsView {
                                                             .text_color(Palette::text())
                                                             .child("Software Updates"),
                                                     )
-                                                    .child(
+                                                    .child({
+                                                        let (badge_bg, badge_fg) = match classify_update_badge_tone(
+                                                            update_checking,
+                                                            &update_badge_text,
+                                                        ) {
+                                                            UpdateBadgeTone::Checking => (
+                                                                Palette::surface_elevated(),
+                                                                Palette::muted(),
+                                                            ),
+                                                            UpdateBadgeTone::Error => (
+                                                                Palette::danger_soft(),
+                                                                Palette::danger(),
+                                                            ),
+                                                            UpdateBadgeTone::Available => (
+                                                                Palette::accent_soft(),
+                                                                Palette::accent_text(),
+                                                            ),
+                                                            UpdateBadgeTone::UpToDate => (
+                                                                Palette::ok_soft(),
+                                                                Palette::ok(),
+                                                            ),
+                                                        };
                                                         div()
                                                             .px(px(7.0))
                                                             .py(px(1.0))
                                                             .rounded_full()
-                                                            .bg(Palette::ok_soft())
+                                                            .bg(badge_bg)
                                                             .text_xs()
-                                                            .text_color(Palette::ok())
+                                                            .text_color(badge_fg)
                                                             .child(if update_checking {
                                                                 "Checking…".to_string()
                                                             } else {
                                                                 update_badge_text.clone()
-                                                            }),
-                                                    ),
+                                                            })
+                                                    }),
                                             )
                                             .child(
                                                 div()
@@ -128,6 +171,7 @@ impl SettingsView {
                                                 this.settings.update_checking = true;
                                                 this.settings.settings_banner =
                                                     Some("Checking GitHub releases for updates…".to_string());
+                                                this.settings.settings_banner_is_error = false;
                                                 cx.spawn(async move |this, cx| {
                                                     let res = cx
                                                         .background_executor()
@@ -142,6 +186,7 @@ impl SettingsView {
                                                         app.settings.update_checking = false;
                                                         match res {
                                                             Ok(info) => {
+                                                                app.settings.settings_banner_is_error = false;
                                                                 if info.update_available {
                                                                     app.settings.update_badge_text =
                                                                         format!("{} available", info.tag_name);
@@ -161,6 +206,7 @@ impl SettingsView {
                                                             Err(err) => {
                                                                 app.settings.update_badge_text = "Check failed".to_string();
                                                                 app.settings.settings_banner = Some(format!("Update check: {err}"));
+                                                                app.settings.settings_banner_is_error = true;
                                                             }
                                                         }
                                                         app.notify_settings_view(cx);
@@ -1121,5 +1167,38 @@ impl SettingsView {
                             ))
 
 
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{classify_update_badge_tone, UpdateBadgeTone};
+
+    #[test]
+    fn update_badge_tone_classifies_error_checking_available_and_ok() {
+        assert_eq!(
+            classify_update_badge_tone(true, "Up to date"),
+            UpdateBadgeTone::Checking
+        );
+        assert_eq!(
+            classify_update_badge_tone(true, "Check failed"),
+            UpdateBadgeTone::Checking
+        );
+        assert_eq!(
+            classify_update_badge_tone(false, "Check failed"),
+            UpdateBadgeTone::Error
+        );
+        assert_eq!(
+            classify_update_badge_tone(false, "v0.4.57 available"),
+            UpdateBadgeTone::Available
+        );
+        assert_eq!(
+            classify_update_badge_tone(false, "Update 0.4.57 available"),
+            UpdateBadgeTone::Available
+        );
+        assert_eq!(
+            classify_update_badge_tone(false, "Up to date"),
+            UpdateBadgeTone::UpToDate
+        );
     }
 }

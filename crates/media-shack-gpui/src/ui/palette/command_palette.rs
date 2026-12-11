@@ -369,6 +369,7 @@ pub(super) fn build_palette_actions(query: &str) -> Vec<PaletteAction> {
                 app.settings.update_checking = true;
                 app.settings.settings_banner =
                     Some("Checking GitHub releases for updates…".to_string());
+                app.settings.settings_banner_is_error = false;
                 app.notify_settings_view(cx);
                 cx.notify();
                 let backend = app.backend.clone();
@@ -381,6 +382,7 @@ pub(super) fn build_palette_actions(query: &str) -> Vec<PaletteAction> {
                         app.settings.update_checking = false;
                         match res {
                             Ok(info) => {
+                                app.settings.settings_banner_is_error = false;
                                 if info.update_available {
                                     app.settings.update_badge_text =
                                         format!("{} available", info.tag_name);
@@ -400,6 +402,7 @@ pub(super) fn build_palette_actions(query: &str) -> Vec<PaletteAction> {
                             Err(err) => {
                                 app.settings.update_badge_text = "Check failed".to_string();
                                 app.settings.settings_banner = Some(format!("Update check: {err}"));
+                                app.settings.settings_banner_is_error = true;
                             }
                         }
                         app.notify_settings_view(cx);

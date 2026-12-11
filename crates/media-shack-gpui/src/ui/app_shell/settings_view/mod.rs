@@ -26,17 +26,23 @@ impl SettingsView {
 
     /// Creates a click/event listener that mutates `MediaShackApp` and notifies ONLY
     /// `SettingsView`, avoiding a full `MediaShackApp` shell re-render.
+    ///
+    /// IMPORTANT: `app_weak.update(...)` runs *outside* any `view_weak.update(...)` borrow so
+    /// synchronous `MediaShackApp` helpers that call `self.notify_settings_view(cx)` (such as
+    /// `start_app_update_download`, `reload_meta_only`, or `set_faces_enabled`) never trigger
+    /// a GPUI re-entrant entity-update panic on `SettingsView`.
     pub(super) fn app_listener_local<E: 'static>(
         &self,
         cx: &mut Context<Self>,
         f: impl Fn(&mut MediaShackApp, &E, &mut Window, &mut Context<MediaShackApp>) + 'static,
     ) -> impl Fn(&E, &mut Window, &mut App) + 'static {
+        let app_weak = self.app.clone();
         let view_weak = cx.weak_entity();
         move |ev, window, cx| {
-            let _ = view_weak.update(cx, |view, view_cx| {
-                let _ = view.app.update(view_cx, |app, app_cx| {
-                    f(app, ev, window, app_cx);
-                });
+            let _ = app_weak.update(cx, |app, app_cx| {
+                f(app, ev, window, app_cx);
+            });
+            let _ = view_weak.update(cx, |_, view_cx| {
                 view_cx.notify();
             });
         }
@@ -50,13 +56,14 @@ impl SettingsView {
         cx: &mut Context<Self>,
         f: impl Fn(&mut MediaShackApp, &E, &mut Window, &mut Context<MediaShackApp>) + 'static,
     ) -> impl Fn(&E, &mut Window, &mut App) + 'static {
+        let app_weak = self.app.clone();
         let view_weak = cx.weak_entity();
         move |ev, window, cx| {
-            let _ = view_weak.update(cx, |view, view_cx| {
-                let _ = view.app.update(view_cx, |app, app_cx| {
-                    f(app, ev, window, app_cx);
-                    app_cx.notify();
-                });
+            let _ = app_weak.update(cx, |app, app_cx| {
+                f(app, ev, window, app_cx);
+                app_cx.notify();
+            });
+            let _ = view_weak.update(cx, |_, view_cx| {
                 view_cx.notify();
             });
         }
