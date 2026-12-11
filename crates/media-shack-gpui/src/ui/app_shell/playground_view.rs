@@ -3512,30 +3512,32 @@ impl MediaShackApp {
                                         .child(
                                             div()
                                                 .id(SharedString::from(format!("pg-np-edit-{i}")))
-                                                .px(px(6.0))
-                                                .py(px(3.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .w(px(24.0))
+                                                .py(px(4.0))
                                                 .border_l_1()
                                                 .border_color(Palette::border())
                                                 .cursor_pointer()
-                                                .text_size(px(10.5))
-                                                .text_color(Palette::muted())
-                                                .hover(|s| s.bg(Palette::hover_bg()).text_color(Palette::text()))
+                                                .hover(|s| s.bg(Palette::hover_bg()))
                                                 .on_click(cx.listener(move |this, _, window, cx| {
                                                     this.playground_open_edit_preset(&np_edit, window, cx);
                                                 }))
-                                                .child("Edit"),
+                                                .child(lucide_icon(IconName::Pencil, 11.5, Palette::muted())),
                                         )
                                         .child(
                                             div()
                                                 .id(SharedString::from(format!("pg-np-dup-{i}")))
-                                                .px(px(6.0))
-                                                .py(px(3.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .w(px(24.0))
+                                                .py(px(4.0))
                                                 .border_l_1()
                                                 .border_color(Palette::border())
                                                 .cursor_pointer()
-                                                .text_size(px(10.5))
-                                                .text_color(Palette::muted())
-                                                .hover(|s| s.bg(Palette::hover_bg()).text_color(Palette::text()))
+                                                .hover(|s| s.bg(Palette::hover_bg()))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.playground_duplicate_preset(
                                                         &np_dup.name,
@@ -3544,45 +3546,55 @@ impl MediaShackApp {
                                                         cx,
                                                     );
                                                 }))
-                                                .child("Dup"),
+                                                .child(lucide_icon(IconName::Copy, 11.5, Palette::muted())),
                                         )
                                         .child(
                                             div()
                                                 .id(SharedString::from(format!("pg-np-vis-{i}")))
-                                                .px(px(6.0))
-                                                .py(px(3.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .w(px(24.0))
+                                                .py(px(4.0))
                                                 .border_l_1()
                                                 .border_color(Palette::border())
                                                 .cursor_pointer()
-                                                .text_size(px(10.5))
-                                                .text_color(if np.playground_only {
-                                                    Palette::warn()
-                                                } else {
-                                                    Palette::muted()
-                                                })
-                                                .hover(|s| s.bg(Palette::hover_bg()).text_color(Palette::text()))
+                                                .hover(|s| s.bg(Palette::hover_bg()))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.playground_toggle_preset_playground_only(
                                                         &np_vis, cx,
                                                     );
                                                 }))
-                                                .child(if np.playground_only { "Show" } else { "Hide" }),
+                                                .child(lucide_icon(
+                                                    if np.playground_only {
+                                                        IconName::EyeOff
+                                                    } else {
+                                                        IconName::Eye
+                                                    },
+                                                    11.5,
+                                                    if np.playground_only {
+                                                        Palette::warn()
+                                                    } else {
+                                                        Palette::muted()
+                                                    },
+                                                )),
                                         )
                                         .child(
                                             div()
                                                 .id(SharedString::from(format!("pg-np-del-{i}")))
-                                                .px(px(6.0))
-                                                .py(px(3.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .w(px(24.0))
+                                                .py(px(4.0))
                                                 .border_l_1()
                                                 .border_color(Palette::border())
                                                 .cursor_pointer()
-                                                .text_size(px(11.0))
-                                                .text_color(Palette::muted())
-                                                .hover(|s| s.bg(Palette::hover_bg()).text_color(Palette::danger()))
+                                                .hover(|s| s.bg(Palette::hover_bg()))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.playground_delete_preset(&np_del, cx);
                                                 }))
-                                                .child("×"),
+                                                .child(lucide_icon(IconName::X, 11.5, Palette::muted())),
                                         )
                                 })),)
                 )
@@ -3649,18 +3661,19 @@ impl MediaShackApp {
                                     .child(
                                         div()
                                             .id(SharedString::from(format!("pg-pre-dup-{}", p.id)))
-                                            .px(px(6.0))
-                                            .py(px(3.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .w(px(24.0))
+                                            .py(px(4.0))
                                             .border_l_1()
                                             .border_color(Palette::border())
                                             .cursor_pointer()
-                                            .text_size(px(10.5))
-                                            .text_color(Palette::muted())
-                                            .hover(|s| s.bg(Palette::hover_bg()).text_color(Palette::text()))
+                                            .hover(|s| s.bg(Palette::hover_bg()))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.playground_duplicate_preset(&label, &r, false, cx);
                                             }))
-                                            .child("Dup"),
+                                            .child(lucide_icon(IconName::Copy, 11.5, Palette::muted())),
                                     )
                             })),
                     ),

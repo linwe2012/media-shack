@@ -982,12 +982,17 @@ export function startPlatform() {
     }, 180);
   }
 
+  let libSearchTimer: ReturnType<typeof setTimeout> | null = null;
   $("inp-lib-search").oninput = (e) => {
     state.activeCollectionId = null;
     state.filter.search_text = controlValue(e);
     state.filter.offset = 0;
     persistLibraryFilter();
-    refreshLibrary();
+    if (libSearchTimer) clearTimeout(libSearchTimer);
+    libSearchTimer = setTimeout(() => {
+      libSearchTimer = null;
+      void refreshLibrary();
+    }, 250);
   };
   $("chk-lib-semantic").onchange = () => refreshLibrary();
   $("sel-lib-type").onchange = (e) => { state.activeCollectionId = null; state.filter.media_type = controlValue(e); state.filter.offset = 0; persistLibraryFilter(); refreshLibrary(); };
@@ -1534,19 +1539,34 @@ export function startPlatform() {
     }
   };
 
+  let peopleRefreshSeq = 0;
   async function refreshPeopleView() {
-    state.faceGroups = await invoke<FaceGroup[]>("faces_list_groups");
-    const selected = state.faceGroups.find((group) => group.id === state.selectedFaceGroupId) || state.faceGroups[0] || null;
-    state.selectedFaceGroupId = selected?.id ?? null;
-    const observations = selected
-      ? await invoke<FaceObservation[]>("faces_list_observations", { groupId: selected.id })
-      : [];
-    updatePeopleView(state.faceGroups, state.selectedFaceGroupId, observations);
+    const reqSeq = ++peopleRefreshSeq;
+    try {
+      const groups = await invoke<FaceGroup[]>("faces_list_groups");
+      if (reqSeq !== peopleRefreshSeq) return;
+      state.faceGroups = groups;
+      const selected = state.faceGroups.find((group) => group.id === state.selectedFaceGroupId) || state.faceGroups[0] || null;
+      state.selectedFaceGroupId = selected?.id ?? null;
+      const observations = selected
+        ? await invoke<FaceObservation[]>("faces_list_observations", { groupId: selected.id })
+        : [];
+      if (reqSeq !== peopleRefreshSeq) return;
+      updatePeopleView(state.faceGroups, state.selectedFaceGroupId, observations);
+    } catch (err) {
+      if (reqSeq === peopleRefreshSeq) showToast(`Failed to refresh people view: ${String(err)}`, "warn");
+    }
   }
 
   // =========================================================================
   // REPAIR & INTEGRITY VIEW
   // =========================================================================
+
+  const repairFileKeyForPath = (path: string): string | null => (
+    state.activeFileKey && state.catalogPage.items.some((it) => it.file_key === state.activeFileKey && it.path === path)
+      ? state.activeFileKey
+      : null
+  );
 
   $("btn-rep-pick-damaged").onclick = async () => {
     const p = await dialog.open({ multiple: false });
@@ -1560,7 +1580,7 @@ export function startPlatform() {
     const path = control("inp-rep-damaged").value.trim();
     if (!path) return showToast("Select a damaged video file first.", "warn");
     try {
-      const d = await invoke<RepairDiagnosis>("repair_diagnose", { path, fileKey: state.activeFileKey });
+      const d = await invoke<RepairDiagnosis>("repair_diagnose", { path, fileKey: repairFileKeyForPath(path) });
       setRepairDiagnosis(d);
       refreshRepairView();
     } catch (err) { showToast(String(err), "err"); }
@@ -1577,7 +1597,7 @@ export function startPlatform() {
         damagedPath,
         referencePath: control("inp-rep-ref").value.trim() || null,
         outputDir: null,
-        sourceFileKey: state.activeFileKey,
+        sourceFileKey: repairFileKeyForPath(damagedPath),
       });
       setRepairResult(res);
       refreshLibrary();
@@ -1716,7 +1736,7 @@ export function startPlatform() {
       setBackgroundPolicy(saved);
       await invoke("stop_tab_poster_warm").catch(() => {});
       emitAppEvent("ms-bg-previews-paused");
-      await invoke("tasks_pause_all").catch(() => {});
+      await invoke("tasks_pause_all");
       await refreshTasksView();
     } catch (err) {
       showToast(String(err), "warn");
@@ -1734,7 +1754,7 @@ export function startPlatform() {
       };
       const saved = await invoke<BackgroundTaskPolicy>("tasks_save_policy", { policy: next });
       setBackgroundPolicy(saved);
-      await invoke("tasks_resume_all").catch(() => {});
+      await invoke("tasks_resume_all");
       if (saved.previews_enabled) {
         emitAppEvent("ms-bg-previews-resumed");
       }
@@ -1746,7 +1766,7 @@ export function startPlatform() {
   onAppEvent("ms-bg-stop-all", async () => {
     try {
       await invoke("stop_tab_poster_warm").catch(() => {});
-      await invoke("tasks_cancel_all").catch(() => {});
+      await invoke("tasks_cancel_all");
       await refreshTasksView();
     } catch (err) {
       showToast(String(err), "warn");
@@ -2410,10 +2430,6 @@ export function startPlatform() {
     updateSettingsView({ aliasSaving: true });
     try {
       await invoke("ocr_save_creator_alias", { alias, canonical });
-      const fromEl = document.getElementById("settings-alias-from");
-      const toEl = document.getElementById("settings-alias-to");
-      if (fromEl instanceof HTMLInputElement) fromEl.value = "";
-      if (toEl instanceof HTMLInputElement) toEl.value = "";
       showToast(`Saved alias ${alias} → ${canonical}.`, "success");
       await refreshSettingsView();
     } catch (err) {

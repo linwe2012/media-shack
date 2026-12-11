@@ -1253,26 +1253,33 @@
                       type="button"
                       class="pg-preset-act"
                       title="Edit preset"
+                      aria-label={`Edit ${np.name}`}
                       onclick={() => openEditPresetModal(np)}
                     >
-                      Edit
+                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/><path d="m15 5 4 4"/></svg>
                     </button>
                     <button
                       type="button"
                       class="pg-preset-act"
                       title="Duplicate preset"
+                      aria-label={`Duplicate ${np.name}`}
                       onclick={() => void duplicatePreset(np.name, np.recipe, Boolean(np.playground_only))}
                     >
-                      Dup
+                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
                     </button>
                     <button
                       type="button"
                       class="pg-preset-act"
                       class:is-pg-only={np.playground_only}
-                      title={np.playground_only ? "Show in Transcode & Queue" : "Hide from Transcode (Playground-only)"}
+                      title={np.playground_only ? "Hidden from Transcode (click to show in app)" : "Visible in Transcode (click to hide as Playground-only)"}
+                      aria-label={np.playground_only ? `Show ${np.name} in Transcode` : `Hide ${np.name} from Transcode`}
                       onclick={() => void togglePresetPlaygroundOnly(np)}
                     >
-                      {np.playground_only ? "Show" : "Hide"}
+                      {#if np.playground_only}
+                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" x2="22" y1="2" y2="22"/></svg>
+                      {:else}
+                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+                      {/if}
                     </button>
                     <button
                       type="button"
@@ -1281,7 +1288,7 @@
                       aria-label={`Delete ${np.name}`}
                       onclick={() => void deleteSavedPreset(np)}
                     >
-                      ×
+                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
                     </button>
                   </div>
                 </div>
@@ -1308,9 +1315,10 @@
                   type="button"
                   class="pg-preset-act"
                   title="Duplicate as editable saved preset"
+                  aria-label={`Duplicate ${preset.label}`}
                   onclick={() => void duplicatePreset(preset.label, preset.recipe, false)}
                 >
-                  Dup
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
                 </button>
               </div>
             {/each}
@@ -1330,9 +1338,10 @@
                   type="button"
                   class="pg-preset-act"
                   title="Duplicate profile as editable saved preset"
+                  aria-label={`Duplicate ${prof.name}`}
                   onclick={() => void duplicatePreset(prof.name, prof.recipe, false)}
                 >
-                  Dup
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
                 </button>
               </div>
             {/each}
@@ -2419,13 +2428,15 @@
   }
 
   .pg-preset-act {
-    padding: 0 7px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 26px;
+    padding: 0;
     border: 0;
     border-left: 1px solid var(--border);
     background: transparent;
     color: var(--muted);
-    font-size: 10.5px;
-    font-weight: 500;
     cursor: pointer;
   }
 

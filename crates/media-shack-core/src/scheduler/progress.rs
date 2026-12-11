@@ -88,6 +88,60 @@ impl Scheduler {
         queues: &[QueueTab],
         jobs: &[JobRecord],
     ) -> Vec<VolumeSpaceInfo> {
+        const VOLUME_INFO_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+        let mut candidate_paths: HashSet<PathBuf> = HashSet::new();
+        let mut covered_queues: HashSet<&str> = HashSet::new();
+        for q in queues {
+            if let Some(ref dr) = q.destination_root {
+                if !dr.starts_with("mock://") {
+                    candidate_paths.insert(PathBuf::from(dr));
+                    covered_queues.insert(q.id.as_str());
+                }
+            }
+        }
+        // Sample at most one representative destination directory per queue that lacks an explicit destination_root,
+        // avoiding hundreds of redundant statfs/stat syscalls across subfolders on the same volume.
+        for j in jobs {
+            if covered_queues.contains(j.queue_id.as_str()) {
+                continue;
+            }
+            if j.source_path.starts_with("mock://") || j.destination_path.starts_with("mock://") {
+                continue;
+            }
+            if let Some(p) = Path::new(&j.destination_path).parent() {
+                if !p.as_os_str().is_empty() {
+                    candidate_paths.insert(p.to_path_buf());
+                    covered_queues.insert(j.queue_id.as_str());
+                }
+            }
+        }
+
+        let mut cache_key: Vec<String> = candidate_paths
+            .iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect();
+        cache_key.sort();
+
+        let blocked = self
+            .blocked_volumes
+            .lock()
+            .ok()
+            .map(|b| b.clone())
+            .unwrap_or_default();
+
+        if let Ok(guard) = self.volume_info_cache.lock() {
+            if let Some((cached_at, ref key, ref cached_vols)) = *guard {
+                if cached_at.elapsed() < VOLUME_INFO_TTL && *key == cache_key {
+                    let mut out = cached_vols.clone();
+                    for v in &mut out {
+                        v.blocked_reason = blocked.get(&v.volume_id).cloned();
+                    }
+                    return out;
+                }
+            }
+        }
+
         let mut seen: HashMap<String, VolumeSpaceInfo> = HashMap::new();
         let reserves: HashMap<String, u64> = self
             .db
@@ -96,31 +150,6 @@ impl Scheduler {
             .into_iter()
             .map(|(vid, _, rb)| (vid, rb))
             .collect();
-        let blocked = self
-            .blocked_volumes
-            .lock()
-            .ok()
-            .map(|b| b.clone())
-            .unwrap_or_default();
-
-        let mut candidate_paths: HashSet<PathBuf> = HashSet::new();
-        for q in queues {
-            if let Some(ref dr) = q.destination_root {
-                if !dr.starts_with("mock://") {
-                    candidate_paths.insert(PathBuf::from(dr));
-                }
-            }
-        }
-        for j in jobs {
-            if j.source_path.starts_with("mock://") || j.destination_path.starts_with("mock://") {
-                continue;
-            }
-            if let Some(p) = Path::new(&j.destination_path).parent() {
-                if !p.as_os_str().is_empty() {
-                    candidate_paths.insert(p.to_path_buf());
-                }
-            }
-        }
 
         for p in candidate_paths {
             if let Ok(vs) = disk_space_for_path(&p) {
@@ -137,7 +166,11 @@ impl Scheduler {
             }
         }
 
-        seen.into_values().collect()
+        let result: Vec<VolumeSpaceInfo> = seen.into_values().collect();
+        if let Ok(mut guard) = self.volume_info_cache.lock() {
+            *guard = Some((std::time::Instant::now(), cache_key, result.clone()));
+        }
+        result
     }
 
     pub fn build_snapshot(&self) -> Result<AppSnapshot, String> {
@@ -157,7 +190,7 @@ impl Scheduler {
         }
 
         let t_summaries = std::time::Instant::now();
-        let tab_job_summaries = self.db.list_tab_job_summaries()?;
+        let tab_job_summaries = self.cached_tab_job_summaries()?;
         let summaries_ms = t_summaries.elapsed().as_secs_f64() * 1000.0;
         let active_total_jobs = tab_job_summaries
             .get(&active_queue_id)
@@ -341,6 +374,12 @@ impl Scheduler {
         self.snapshot_revision
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.emit_event("snapshot_changed", serde_json::json!({}));
+    }
+
+    /// Emits a lightweight queue metadata update without bumping `snapshot_revision` / `jobs_revision`,
+    /// keeping `tab_summaries_cache` warm and avoiding full job-list reloads on Queue Setup or mode edits.
+    pub fn emit_queue_meta_changed(&self, queue_id: &str) {
+        self.emit_event("queue_meta_changed", serde_json::json!({ "queue_id": queue_id }));
     }
 }
 

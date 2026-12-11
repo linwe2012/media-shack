@@ -61,6 +61,8 @@ pub struct Scheduler {
     pub notify_pair: Arc<(Mutex<bool>, Condvar)>,
     pub event_sink: SchedulerEventSink,
     pub snapshot_revision: Arc<AtomicU64>,
+    pub volume_info_cache: Arc<Mutex<Option<(std::time::Instant, Vec<String>, Vec<VolumeSpaceInfo>)>>>,
+    pub tab_summaries_cache: Arc<Mutex<Option<(u64, HashMap<String, TabJobSummary>)>>>,
 }
 
 impl Scheduler {
@@ -104,6 +106,8 @@ impl Scheduler {
             notify_pair: Arc::new((Mutex::new(false), Condvar::new())),
             event_sink: Arc::new(Mutex::new(None)),
             snapshot_revision: Arc::new(AtomicU64::new(1)),
+            volume_info_cache: Arc::new(Mutex::new(None)),
+            tab_summaries_cache: Arc::new(Mutex::new(None)),
         };
         s.refresh_tools(false);
         let _ = s.reconcile_on_launch();
@@ -112,6 +116,28 @@ impl Scheduler {
 
     pub fn snapshot_revision(&self) -> u64 {
         self.snapshot_revision.load(Ordering::Acquire)
+    }
+
+    pub fn invalidate_volume_info_cache(&self) {
+        if let Ok(mut guard) = self.volume_info_cache.lock() {
+            *guard = None;
+        }
+    }
+
+    pub fn cached_tab_job_summaries(&self) -> Result<HashMap<String, TabJobSummary>, String> {
+        let rev = self.snapshot_revision();
+        if let Ok(guard) = self.tab_summaries_cache.lock() {
+            if let Some((cached_rev, ref map)) = *guard {
+                if cached_rev == rev {
+                    return Ok(map.clone());
+                }
+            }
+        }
+        let fresh = self.db.list_tab_job_summaries()?;
+        if let Ok(mut guard) = self.tab_summaries_cache.lock() {
+            *guard = Some((rev, fresh.clone()));
+        }
+        Ok(fresh)
     }
 
     pub fn active_speed_history_snapshot(&self) -> Vec<SpeedSample> {

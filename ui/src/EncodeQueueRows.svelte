@@ -216,6 +216,28 @@
     });
   }
 
+  const inFlightRowActions = new Set<string>();
+
+  function runGuardedAction(id: string, action: string): void {
+    if (action === 'details') {
+      props.onAction(id, action);
+      return;
+    }
+    const key = `${id}:${action}`;
+    if (inFlightRowActions.has(key)) return;
+    inFlightRowActions.add(key);
+    try {
+      const res = props.onAction(id, action) as unknown;
+      Promise.resolve(res).finally(() => {
+        setTimeout(() => {
+          inFlightRowActions.delete(key);
+        }, 180);
+      });
+    } catch {
+      inFlightRowActions.delete(key);
+    }
+  }
+
   let lastCheckboxShiftKey = false;
 
   function onTableClick(event: MouseEvent) {
@@ -471,7 +493,7 @@
                 {/if}
                 <div class="tc-gallery-actions">
                   {#each row.actions.filter((a) => a.id !== 'remove') as action (action.id)}
-                    <button type="button" class={action.className} title={action.title} aria-label={action.title} disabled={Boolean(action.disabled)} onclick={() => { if (!action.disabled) props.onAction(row.id, action.id); }}>
+                    <button type="button" class={action.className} title={action.title} aria-label={action.title} disabled={Boolean(action.disabled)} onclick={() => { if (!action.disabled) runGuardedAction(row.id, action.id); }}>
                       {#if action.id === 'reveal-source'}
                         <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" /></svg>
                       {:else}{action.label}{/if}
@@ -483,14 +505,14 @@
                       {#if openMenuRowId === row.id}
                         <div class="qp-row-menu is-fixed" role="menu" use:positionMenu>
                           {#each row.overflowActions as action (action.id)}
-                            <button type="button" role="menuitem" class="qp-row-menu-item" class:is-danger={action.id === 'remove'} title={action.title} onclick={(event) => { event.stopPropagation(); closeMenu(); props.onAction(row.id, action.id); }}>{action.label}</button>
+                            <button type="button" role="menuitem" class="qp-row-menu-item" class:is-danger={action.id === 'remove'} title={action.title} onclick={(event) => { event.stopPropagation(); closeMenu(); runGuardedAction(row.id, action.id); }}>{action.label}</button>
                           {/each}
                         </div>
                       {/if}
                     </div>
                   {/if}
                   {#each row.actions.filter((a) => a.id === 'remove') as action (action.id)}
-                    <button type="button" class={action.className} title={action.title} aria-label={action.title} disabled={Boolean(action.disabled)} onclick={() => { if (!action.disabled) props.onAction(row.id, action.id); }}>{action.label}</button>
+                    <button type="button" class={action.className} title={action.title} aria-label={action.title} disabled={Boolean(action.disabled)} onclick={() => { if (!action.disabled) runGuardedAction(row.id, action.id); }}>{action.label}</button>
                   {/each}
                 </div>
               </div>
@@ -748,24 +770,24 @@
         {ctxRow.name}
       </div>
       {#if ctxRow.selectable}
-        <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const id = ctxRow.id; closeMenu(); props.onAction(id, 'enqueue-single'); }}>Add to Queue &amp; Start</button>
+        <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const id = ctxRow.id; closeMenu(); runGuardedAction(id, 'enqueue-single'); }}>Add to Queue &amp; Start</button>
       {/if}
       {#each ctxRow.actions.filter((a) => a.id !== 'remove') as action (action.id)}
-        <button type="button" role="menuitem" class="qp-row-menu-item" disabled={Boolean(action.disabled)} title={action.title} onclick={() => { const id = ctxRow.id; closeMenu(); if (!action.disabled) props.onAction(id, action.id); }}>{action.label}</button>
+        <button type="button" role="menuitem" class="qp-row-menu-item" disabled={Boolean(action.disabled)} title={action.title} onclick={() => { const id = ctxRow.id; closeMenu(); if (!action.disabled) runGuardedAction(id, action.id); }}>{action.label}</button>
       {/each}
       {#each (ctxRow.overflowActions || []).filter((a) => a.id !== 'remove') as action (action.id)}
-        <button type="button" role="menuitem" class="qp-row-menu-item" class:is-danger={action.id === 'delete-source'} title={action.title} onclick={() => { const id = ctxRow.id; closeMenu(); props.onAction(id, action.id); }}>{action.label}</button>
+        <button type="button" role="menuitem" class="qp-row-menu-item" class:is-danger={action.id === 'delete-source'} title={action.title} onclick={() => { const id = ctxRow.id; closeMenu(); runGuardedAction(id, action.id); }}>{action.label}</button>
       {/each}
       <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const n = ctxRow.name; closeMenu(); navigator.clipboard?.writeText(n).then(() => showToast('Copied file name', 'ok'), () => showToast('Failed to copy file name', 'warn')); }}>Copy File Name</button>
       {#if ctxRow.sourcePath && !ctxRow.sourcePath.startsWith('mock://')}
         <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const p = ctxRow.sourcePath; closeMenu(); navigator.clipboard?.writeText(p).then(() => showToast('Copied source path', 'ok'), () => showToast('Failed to copy path', 'warn')); }}>Copy Source Path</button>
       {/if}
-      <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const id = ctxRow.id; closeMenu(); props.onAction(id, 'forward-single'); }}>Forward to Tab…</button>
+      <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const id = ctxRow.id; closeMenu(); runGuardedAction(id, 'forward-single'); }}>Forward to Tab…</button>
       {#if ctxRow.sourcePath && !ctxRow.sourcePath.startsWith('mock://')}
-        <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const id = ctxRow.id; closeMenu(); props.onAction(id, 'send-playground'); }}>Send to Playground</button>
+        <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const id = ctxRow.id; closeMenu(); runGuardedAction(id, 'send-playground'); }}>Send to Playground</button>
       {/if}
       {#if ctxRow.actions.some((a) => a.id === 'remove') || (ctxRow.overflowActions || []).some((a) => a.id === 'remove')}
-        <button type="button" role="menuitem" class="qp-row-menu-item is-danger" onclick={() => { const id = ctxRow.id; closeMenu(); props.onAction(id, 'remove'); }}>Remove from Tab</button>
+        <button type="button" role="menuitem" class="qp-row-menu-item is-danger" onclick={() => { const id = ctxRow.id; closeMenu(); runGuardedAction(id, 'remove'); }}>Remove from Tab</button>
       {/if}
     {/if}
   </div>
