@@ -2678,7 +2678,7 @@ impl MediaShackApp {
                             return true;
                         }
                         let name = r.filename_ref().to_lowercase();
-                        let codec = r.video_codec.as_deref().unwrap_or("").to_lowercase();
+                        let codec = r.video_codec.to_lowercase();
                         name.contains(&query) || codec.contains(&query)
                     })
                     .cloned()
@@ -2701,17 +2701,17 @@ impl MediaShackApp {
                 let poster = self.preview.poster_cache_paths.get(&sp).cloned();
                 let title = row.filename_ref().to_string();
                 let mut meta_parts = Vec::new();
-                if let Some(ref c) = row.video_codec {
-                    meta_parts.push(c.to_uppercase());
+                if !row.video_codec.is_empty() {
+                    meta_parts.push(row.video_codec.clone());
                 }
-                if let (Some(w), Some(h)) = (row.width, row.height) {
+                if let (Some(w), Some(h)) = (row.video_width, row.video_height) {
                     meta_parts.push(format!("{w}×{h}"));
                 }
                 if row.duration_secs.is_some() {
                     meta_parts.push(format_duration(row.duration_secs));
                 }
-                if row.source_bytes > 0 {
-                    meta_parts.push(format_bytes(row.source_bytes));
+                if row.effective_bytes() > 0 {
+                    meta_parts.push(format_bytes(row.effective_bytes()));
                 }
                 let meta_str = meta_parts.join(" · ");
                 let sp_click = sp.clone();
