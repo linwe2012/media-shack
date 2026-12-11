@@ -1,7 +1,9 @@
 <script lang="ts">
+  import { positionElementAtPoint, positionElementBelowTrigger } from './components/queue-row-menu';
   import { flushSync, untrack } from 'svelte';
   import { SvelteMap, SvelteSet } from 'svelte/reactivity';
   import { showToast } from './chrome/chrome.svelte';
+  import ProgressBar from './components/ProgressBar.svelte';
   import type { QueuePageGroupSummary, QueuePageRow, QueuePageViewState } from './queue-page-types';
 
   type Props = QueuePageViewState & {
@@ -241,39 +243,11 @@
   }
 
   function positionAtPoint(node: HTMLElement, pt: { x: number; y: number }): void {
-    const menuRect = node.getBoundingClientRect();
-    const pad = 8;
-    let left = pt.x;
-    if (left + menuRect.width > window.innerWidth - pad) {
-      left = Math.max(pad, window.innerWidth - menuRect.width - pad);
-    }
-    let top = pt.y;
-    if (top + menuRect.height > window.innerHeight - pad) {
-      top = Math.max(pad, window.innerHeight - menuRect.height - pad);
-    }
-    node.style.left = `${Math.round(left)}px`;
-    node.style.top = `${Math.round(top)}px`;
+    positionElementAtPoint(node, pt);
   }
 
   function positionMenu(node: HTMLElement): void {
-    const trigger = openMenuTriggerEl;
-    if (!trigger) return;
-    const rect = trigger.getBoundingClientRect();
-    const menuRect = node.getBoundingClientRect();
-    const pad = 8;
-    let left = rect.right - menuRect.width;
-    if (left < pad) left = pad;
-    if (left + menuRect.width > window.innerWidth - pad) {
-      left = Math.max(pad, window.innerWidth - menuRect.width - pad);
-    }
-    let top = rect.bottom + 4;
-    if (top + menuRect.height > window.innerHeight - pad && rect.top - menuRect.height - 4 >= pad) {
-      top = rect.top - menuRect.height - 4;
-    } else if (top + menuRect.height > window.innerHeight - pad) {
-      top = Math.max(pad, window.innerHeight - menuRect.height - pad);
-    }
-    node.style.left = `${Math.round(left)}px`;
-    node.style.top = `${Math.round(top)}px`;
+    positionElementBelowTrigger(node, openMenuTriggerEl);
   }
 
   $effect(() => {
@@ -579,7 +553,7 @@
                 {#if bitrateDiff.detail}<div class="mono muted truncate" style="font-size:10.5px;" title={bitrateDiff.detail}>{bitrateDiff.detail}</div>{/if}
               </div></td>{/if}
               {#if visibleCols.status}<td data-column="status" data-q-status-cell>
-                {#if progress}<div class="tabular-nums"><div class="truncate" style="font-size:11px;font-weight:600;color:var(--accent-text);" title={progress.summary}>{progress.summary}</div><div class="progress-track" style="height:5px;margin-top:3px;"><div class="progress-fill" style:width={`${progress.percent}%`}></div></div></div>
+                {#if progress}<div class="tabular-nums"><div class="truncate" style="font-size:11px;font-weight:600;color:var(--accent-text);" title={progress.summary}>{progress.summary}</div><ProgressBar pct={progress.percent} height={5} style="margin-top:3px;" ariaLabel={progress.summary} /></div>
                 {:else}<span class="badge" class:badge-active={row.statusClass === 'active'} class:badge-ok={row.statusClass === 'ok'} class:badge-warn={row.statusClass === 'warn'} class:badge-err={row.statusClass === 'err'} title={row.status}>{row.status}</span>{/if}
               </td>{/if}
               <td class="col-actions" data-column="actions" style="text-align:left;">
@@ -667,7 +641,15 @@
               </span>
             {/if}
             <div class="min-w-0" style="flex:1;">
-              <div class="truncate"><strong title={row.sourcePath}>{row.name}</strong></div>
+              <div class="inline-row" style="gap:5px;min-width:0;">
+                <strong class="truncate" title={row.sourcePath}>{row.name}</strong>
+                {#if (row.duplicateContentCount ?? 1) >= 2}
+                  <span class="qp-dup-badge tabular-nums" title={`Duplicate file (${row.duplicateContentCount} copies in queue) — encodes once and applies to all copies`}>Dup {row.duplicateContentCount}×</span>
+                {/if}
+                {#if row.reusedFrom}
+                  <span class="qp-reused-badge" title={`Reused verified encode from ${row.reusedFrom} without re-encoding`}>Reused</span>
+                {/if}
+              </div>
               <div class="mono muted truncate" style="font-size:10.5px;">{row.mediaSummary}</div>
             </div>
           </div></td>
@@ -682,7 +664,7 @@
             {#if bitrateDiff.detail}<div class="mono muted truncate" style="font-size:10.5px;" title={bitrateDiff.detail}>{bitrateDiff.detail}</div>{/if}
           </div></td>{/if}
           {#if visibleCols.status}<td data-column="status" data-q-status-cell>
-            {#if progress}<div class="tabular-nums"><div class="truncate" style="font-size:11px;font-weight:600;color:var(--accent-text);" title={progress.summary}>{progress.summary}</div><div class="progress-track" style="height:5px;margin-top:3px;"><div class="progress-fill" style:width={`${progress.percent}%`}></div></div></div>
+            {#if progress}<div class="tabular-nums"><div class="truncate" style="font-size:11px;font-weight:600;color:var(--accent-text);" title={progress.summary}>{progress.summary}</div><ProgressBar pct={progress.percent} height={5} style="margin-top:3px;" ariaLabel={progress.summary} /></div>
             {:else}<span class="badge" class:badge-active={row.statusClass === 'active'} class:badge-ok={row.statusClass === 'ok'} class:badge-warn={row.statusClass === 'warn'} class:badge-err={row.statusClass === 'err'} title={row.status}>{row.status}</span>{/if}
           </td>{/if}
           <td class="col-actions" data-column="actions" style="text-align:left;">

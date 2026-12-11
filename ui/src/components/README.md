@@ -8,8 +8,7 @@ Always import shared controls from `./components/*` (and reuse the canonical CSS
 | --- | --- |
 | `AddMediaButtons.svelte` | Unified `Files \| Folder` segmented control (shared by the top Action Bar and Status Bar Lineage Popover) |
 | `EmptyMediaActions.svelte` | Unified `Browse Folder…` (primary) + `Add Files…` (secondary) empty-state action pair |
-| `mediaActionsHtml.ts` | Matching HTML builder (`renderEmptyMediaActionsHtml`) for imperative DOM panes (`app.ts`) so they stay identical to `EmptyMediaActions.svelte` |
-| `SwitchRow.svelte` | Unified toggle switch row/tile (`<input type="checkbox" class="switch-chk">`) for Settings and preferences |
-| `SegmentedControl.svelte` | Unified segmented switcher (`.mode-switcher`) |
+| `SwitchRow.svelte` | Unified toggle switch row/tile/card (`<input type="checkbox" class="switch-chk">`) for Settings, Sidebar, and Queue Setup |
+| `SegmentedControl.svelte` | Unified segmented switcher (`.mode-switcher`) and compact option grid (`.seg-grid-*`) |
 | `ProgressBar.svelte` | Unified determinate / indeterminate progress bar (`.progress-track`) |
 | `DropdownMenu.svelte` | Unified floating dropdown / popover menu container (`.ms-dropdown-menu`) |

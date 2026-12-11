@@ -1065,16 +1065,37 @@ impl MediaShackApp {
                     let display_dest = if effective_status == JobStatus::Listed {
                         self.active_tab()
                             .map(|tab| {
+                                let src_path = std::path::Path::new(&j.source_path);
+                                let dest_root = tab
+                                    .destination_root
+                                    .as_deref()
+                                    .map(std::path::PathBuf::from)
+                                    .unwrap_or_else(|| {
+                                        let derived =
+                                            media_shack_core::planner::derive_destination_root_from_job(
+                                                std::path::Path::new(&j.destination_path),
+                                                std::path::Path::new(&j.source_rel_path),
+                                            );
+                                        if derived.as_os_str().is_empty() {
+                                            src_path
+                                                .parent()
+                                                .unwrap_or_else(|| std::path::Path::new("."))
+                                                .to_path_buf()
+                                        } else {
+                                            derived
+                                        }
+                                    });
+                                let mut reserved = std::collections::HashSet::new();
                                 media_shack_core::planner::resolve_destination_path_with_config(
-                                    std::path::Path::new(&j.source_path),
-                                    j.source_root.as_deref().map(std::path::Path::new),
-                                    &tab.output_config,
-                                    tab.destination_root.as_deref().map(std::path::Path::new),
+                                    src_path,
+                                    std::path::Path::new(&j.source_rel_path),
+                                    &dest_root,
                                     &tab.recipe,
-                                    &std::collections::HashSet::new(),
+                                    &tab.output_config,
+                                    &mut reserved,
                                 )
-                                .to_string_lossy()
-                                .to_string()
+                                .map(|p| p.to_string_lossy().to_string())
+                                .unwrap_or_else(|_| j.destination_path.clone())
                             })
                             .unwrap_or_else(|| j.destination_path.clone())
                     } else {

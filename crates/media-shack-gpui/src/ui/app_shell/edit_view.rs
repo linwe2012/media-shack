@@ -257,6 +257,7 @@ impl MediaShackApp {
 
         let backend = self.backend.clone();
         let target_check = input_path.clone();
+        let target_qid = self.active_queue_id();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
@@ -264,7 +265,9 @@ impl MediaShackApp {
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.edit_ui.chapters_loading = false;
-                if app.edit_ui.chapters_path.as_deref() != Some(target_check.as_str()) {
+                if app.active_queue_id() != target_qid
+                    || app.edit_ui.chapters_path.as_deref() != Some(target_check.as_str())
+                {
                     cx.notify();
                     return;
                 }

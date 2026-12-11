@@ -4,9 +4,8 @@ use crate::backend_ext::{OrganizeOpKind, OrganizeOpProgress};
 use crate::db::JobRowSummary;
 use crate::models::{RemovalReason, TabOrganizeOverview, TrashPreviewPlan};
 use crate::ui::app_shell::{format_bitrate, format_bytes_pub, format_thousands, MediaShackApp, SidebarTab};
-use crate::ui::components::{checkbox, lucide_icon, modal_btn};
+use crate::ui::components::{checkbox, dismissible_pill, modal_btn, pill_badge};
 use crate::ui::theme::Palette;
-use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::Size as ComponentSize;
@@ -294,17 +293,14 @@ impl MediaShackApp {
                                                                     )
                                                                     .children(tags.into_iter().take(3).map(
                                                                         |t| {
-                                                                            div()
-                                                                                .flex_shrink_0()
-                                                                                .px(px(5.0))
-                                                                                .py(px(1.0))
-                                                                                .rounded_full()
-                                                                                .bg(Palette::accent_soft())
-                                                                                .text_size(px(10.0))
-                                                                                .text_color(
-                                                                                    Palette::accent_text(),
-                                                                                )
-                                                                                .child(t)
+                                                                            pill_badge(
+                                                                                t,
+                                                                                Palette::accent_soft(),
+                                                                                Palette::accent_text(),
+                                                                            )
+                                                                            .px(px(5.0))
+                                                                            .py(px(1.0))
+                                                                            .text_size(px(10.0))
                                                                         },
                                                                     )),
                                                             )
@@ -673,13 +669,12 @@ impl MediaShackApp {
                                                     .child(format!("Group #{}", gi + 1)),
                                             )
                                             .child(
-                                                div()
-                                                    .px(px(6.0))
-                                                    .py(px(1.5))
-                                                    .rounded_full()
-                                                    .bg(Palette::accent_soft())
-                                                    .text_color(Palette::accent_text())
-                                                    .child(grp.match_type.clone()),
+                                                pill_badge(
+                                                    grp.match_type.clone(),
+                                                    Palette::accent_soft(),
+                                                    Palette::accent_text(),
+                                                )
+                                                .text_xs(),
                                             ),
                                     )
                                     .child(
@@ -788,39 +783,18 @@ impl MediaShackApp {
                                                     .text_color(Palette::muted())
                                                     .child(format_bytes_pub(item.input_bytes)),
                                             )
-                                            .child(
-                                                div()
-                                                    .px(px(6.0))
-                                                    .py(px(1.5))
-                                                    .rounded_full()
-                                                    .bg(if item.trashed {
-                                                        Palette::surface_elevated()
-                                                    } else if is_prot {
-                                                        Palette::accent_soft()
-                                                    } else if is_keep {
-                                                        Palette::ok_soft()
-                                                    } else {
-                                                        Palette::warn_soft()
-                                                    })
-                                                    .text_color(if item.trashed {
-                                                        Palette::muted()
-                                                    } else if is_prot {
-                                                        Palette::accent_text()
-                                                    } else if is_keep {
-                                                        Palette::ok()
-                                                    } else {
-                                                        Palette::warn()
-                                                    })
-                                                    .child(if item.trashed {
-                                                        "Trashed"
-                                                    } else if is_prot {
-                                                        "Protected ★"
-                                                    } else if is_keep {
-                                                        "Keep"
-                                                    } else {
-                                                        "Redundant"
-                                                    }),
-                                            ),
+                                            .child({
+                                                let (role_lbl, role_bg, role_fg) = if item.trashed {
+                                                    ("Trashed", Palette::surface_elevated(), Palette::muted())
+                                                } else if is_prot {
+                                                    ("Protected ★", Palette::accent_soft(), Palette::accent_text())
+                                                } else if is_keep {
+                                                    ("Keep", Palette::ok_soft(), Palette::ok())
+                                                } else {
+                                                    ("Redundant", Palette::warn_soft(), Palette::warn())
+                                                };
+                                                pill_badge(role_lbl, role_bg, role_fg).text_xs()
+                                            }),
                                     )
                             }))
                     }).collect::<Vec<_>>()})
@@ -972,52 +946,39 @@ impl MediaShackApp {
                                     .when_some(self.settings.ocr_engine.as_ref(), |d, eng| {
                                         let is_fallback = eng.active_engine == "heuristic_only";
                                         d.child(
-                                            div()
-                                                .min_w_0()
-                                                .max_w_full()
-                                                .truncate()
-                                                .px(px(6.0))
-                                                .py(px(1.5))
-                                                .rounded_full()
-                                                .bg(if is_fallback {
+                                            pill_badge(
+                                                format!("OCR: {}", eng.active_engine_label),
+                                                if is_fallback {
                                                     Palette::warn_soft()
                                                 } else {
                                                     Palette::ok_soft()
-                                                })
-                                                .text_size(px(10.0))
-                                                .text_color(if is_fallback {
+                                                },
+                                                if is_fallback {
                                                     Palette::warn()
                                                 } else {
                                                     Palette::ok()
-                                                })
-                                                .child(format!("OCR: {}", eng.active_engine_label)),
+                                                },
+                                            )
+                                            .text_size(px(10.0)),
                                         )
                                     })
                                     .when_some(self.settings.vision_engine.as_ref(), |d, eng| {
                                         let is_neural = eng.active_engine == "rust_ai";
                                         d.child(
-                                            div()
-                                                .min_w_0()
-                                                .max_w_full()
-                                                .truncate()
-                                                .px(px(6.0))
-                                                .py(px(1.5))
-                                                .rounded_full()
-                                                .bg(if is_neural {
+                                            pill_badge(
+                                                format!("Tag Matching: {}", eng.active_engine_label),
+                                                if is_neural {
                                                     Palette::accent_soft()
                                                 } else {
                                                     Palette::surface_elevated()
-                                                })
-                                                .text_size(px(10.0))
-                                                .text_color(if is_neural {
+                                                },
+                                                if is_neural {
                                                     Palette::accent_text()
                                                 } else {
                                                     Palette::muted()
-                                                })
-                                                .child(format!(
-                                                    "Tag Matching: {}",
-                                                    eng.active_engine_label
-                                                )),
+                                                },
+                                            )
+                                            .text_size(px(10.0)),
                                         )
                                     }),
                             )
@@ -1242,16 +1203,14 @@ impl MediaShackApp {
                                                         .child(lbl)
                                                 })
                                                 .child(
-                                                    div()
-                                                        .px(px(5.0))
-                                                        .py(px(1.0))
-                                                        .rounded_full()
-                                                        .bg(Palette::accent_soft())
-                                                        .text_color(Palette::accent_text())
-                                                        .child(format!(
-                                                            "{:.0}%",
-                                                            cand.confidence * 100.0
-                                                        )),
+                                                    pill_badge(
+                                                        format!("{:.0}%", cand.confidence * 100.0),
+                                                        Palette::accent_soft(),
+                                                        Palette::accent_text(),
+                                                    )
+                                                    .px(px(5.0))
+                                                    .py(px(1.0))
+                                                    .text_xs(),
                                                 )
                                                 .child(
                                                     div()
@@ -1379,13 +1338,14 @@ impl MediaShackApp {
                                                         .child("Learned"),
                                                 )
                                                 .child(
-                                                    div()
-                                                        .px(px(5.0))
-                                                        .py(px(1.0))
-                                                        .rounded_full()
-                                                        .bg(Palette::ok_soft())
-                                                        .text_color(Palette::ok())
-                                                        .child(format!("{:.0}%", s.score * 100.0)),
+                                                    pill_badge(
+                                                        format!("{:.0}%", s.score * 100.0),
+                                                        Palette::ok_soft(),
+                                                        Palette::ok(),
+                                                    )
+                                                    .px(px(5.0))
+                                                    .py(px(1.0))
+                                                    .text_xs(),
                                                 )
                                                 .child(
                                                     div()
@@ -1529,13 +1489,14 @@ impl MediaShackApp {
                                                     }),
                                             )
                                             .child(
-                                                div()
-                                                    .px(px(5.0))
-                                                    .py(px(1.0))
-                                                    .rounded_full()
-                                                    .bg(Palette::ok_soft())
-                                                    .text_color(Palette::ok())
-                                                    .child(format!("{:.0}%", h.confidence * 100.0)),
+                                                pill_badge(
+                                                    format!("{:.0}%", h.confidence * 100.0),
+                                                    Palette::ok_soft(),
+                                                    Palette::ok(),
+                                                )
+                                                .px(px(5.0))
+                                                .py(px(1.0))
+                                                .text_xs(),
                                             )
                                             .child({
                                                 let (badge_lbl, badge_bg, badge_fg) = if h.classification == "watermark" {
@@ -1728,35 +1689,27 @@ impl MediaShackApp {
                                         } else {
                                             format!("{} · {t}", tag_origin_short(src))
                                         };
-                                        div()
-                                            .id(SharedString::from(format!("org-wm-ut-{i}-{ti}")))
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(3.0))
-                                            .px(px(6.0))
-                                            .py(px(1.5))
-                                            .rounded_full()
-                                            .cursor_pointer()
-                                            .bg(pill_bg)
-                                            .text_size(px(10.5))
-                                            .text_color(pill_fg)
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                cx.stop_propagation();
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                        dismissible_pill(
+                                            SharedString::from(format!("org-wm-ut-{i}-{ti}")),
+                                            pill_label,
+                                            pill_bg,
+                                            pill_fg,
+                                            cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
                                                 if let Err(e) = this.backend.tab_untag_resource(&jid_u, &t_u) {
                                                     this.set_error(e);
                                                 }
                                                 this.refresh_organize_overview(&q_u);
                                                 cx.notify();
-                                            }))
-                                            .child(pill_label)
-                                            .child(lucide_icon(
-                                                IconName::X,
-                                                9.5,
-                                                pill_fg,
-                                            ))
+                                            }),
+                                        )
+                                        .gap(px(3.0))
+                                        .px(px(6.0))
+                                        .py(px(1.5))
+                                        .text_size(px(10.5))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
                                     })),
                             )
                     })),

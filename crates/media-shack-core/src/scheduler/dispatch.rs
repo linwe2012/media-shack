@@ -8,9 +8,9 @@ use crate::planner::{
     apply_output_regex_to_stem, build_track_plan, probe_file, resolve_destination_path_with_config,
 };
 use crate::platform::{
-    capture_file_identity, capture_file_identity_with_blake3, destination_capabilities,
-    disk_space_for_path, fault_tolerant_replace_file, publish_staged_file,
-    validate_destination_volume_mount, PowerAssertion, PublishOutcome,
+    capture_file_identity, capture_file_identity_with_blake3, capture_full_blake3_for_path,
+    destination_capabilities, disk_space_for_path, fault_tolerant_replace_file,
+    publish_staged_file, validate_destination_volume_mount, PowerAssertion, PublishOutcome,
 };
 use crate::runner::{
     run_ffmpeg_attempt_with_pid, EarlyAbortPolicy, EncodeRunOutcome, PreviewPacketBuffer,
@@ -552,6 +552,26 @@ impl Scheduler {
             return;
         }
 
+        // Fast path: if an identical source file with matching encode settings already completed
+        // in this queue, reuse its verified encoded output instead of encoding a second time.
+        if self.try_reuse_completed_duplicate_encode(
+            &queue,
+            &mut job,
+            Some(&ffprobe_path),
+            Some(&ffmpeg_path),
+        ) {
+            if let Ok(Some(mut latest_q)) = self.db.get_queue(&queue.id) {
+                if latest_q.pause_after_current {
+                    latest_q.pause_after_current = false;
+                    latest_q.is_paused = true;
+                    latest_q.waiting_reason = Some("Paused by you".to_string());
+                    let _ = self.db.upsert_queue(&latest_q);
+                }
+            }
+            self.emit_snapshot_changed();
+            return;
+        }
+
         // 2. Record attempt before spawning FFmpeg
         let attempt_id = Uuid::new_v4().to_string();
         let has_custom_dest = job.output_mode == OutputMode::ReplaceOriginal
@@ -1076,6 +1096,21 @@ impl Scheduler {
             }
         }
 
+        // Capture exact pre-replace source BLAKE3 when any sibling in the queue shares this file
+        // size so we can fan out the verified encoded output to queued duplicates (and let
+        // late-queued duplicates reuse it) without ever re-encoding identical content.
+        let primary_source_full_blake3 = if self
+            .db
+            .has_same_size_sibling_in_queue(&queue.id, &job.id, job.input_bytes)
+            .unwrap_or(false)
+        {
+            ensure_source_full_blake3(job.source_fingerprint.as_mut(), Path::new(&job.source_path))
+        } else {
+            job.source_fingerprint
+                .as_ref()
+                .and_then(|fp| fp.full_blake3.clone())
+        };
+
         // Durable publication
         job.status = JobStatus::Publishing;
         job.updated_at = Utc::now().timestamp();
@@ -1234,6 +1269,18 @@ impl Scheduler {
                         diagnostics,
                         true,
                     );
+                    if let Some(ref b3) = primary_source_full_blake3 {
+                        self.fan_out_duplicate_jobs(
+                            queue,
+                            job,
+                            &final_dest,
+                            report.output_bytes,
+                            report.full_decode_verified,
+                            b3,
+                            Some(ffprobe_path),
+                            Some(ffmpeg_path),
+                        );
+                    }
                 }
                 Err(e) => {
                     let _ = self
@@ -1304,6 +1351,18 @@ impl Scheduler {
                     diagnostics,
                     false,
                 );
+                if let Some(ref b3) = primary_source_full_blake3 {
+                    self.fan_out_duplicate_jobs(
+                        queue,
+                        job,
+                        &final_dest,
+                        report.output_bytes,
+                        report.full_decode_verified,
+                        b3,
+                        Some(ffprobe_path),
+                        Some(ffmpeg_path),
+                    );
+                }
             }
             PublishOutcome::DestinationExists => {
                 let _ = self
@@ -1632,4 +1691,919 @@ impl Scheduler {
         self.emit_snapshot_changed();
     }
 
+    fn try_reuse_completed_duplicate_encode(
+        &self,
+        queue: &QueueTab,
+        job: &mut JobRecord,
+        ffprobe_path: Option<&Path>,
+        ffmpeg_path: Option<&Path>,
+    ) -> bool {
+        let Ok(completed_jobs) = self.db.list_completed_jobs_for_queue(&queue.id) else {
+            return false;
+        };
+        let matching_candidates: Vec<JobRecord> = completed_jobs
+            .into_iter()
+            .filter(|c| {
+                c.id != job.id
+                    && quick_source_content_may_match(job, c)
+                    && jobs_share_encode_settings(job, c)
+                    && Path::new(&c.destination_path).is_file()
+            })
+            .collect();
+        if matching_candidates.is_empty() {
+            return false;
+        }
+
+        let Some(job_b3) =
+            ensure_source_full_blake3(job.source_fingerprint.as_mut(), Path::new(&job.source_path))
+        else {
+            return false;
+        };
+
+        for mut cand in matching_candidates {
+            // For ReplaceOriginal, cand.source_path now holds the encoded bytes after replacement,
+            // so we must only trust the pre-replace full_blake3 recorded in source_fingerprint.
+            let cand_b3 = if cand.output_mode == OutputMode::ReplaceOriginal {
+                cand.source_fingerprint
+                    .as_ref()
+                    .and_then(|fp| fp.full_blake3.clone())
+            } else {
+                ensure_source_full_blake3(
+                    cand.source_fingerprint.as_mut(),
+                    Path::new(&cand.source_path),
+                )
+            };
+            if cand_b3.as_deref() != Some(job_b3.as_str()) {
+                continue;
+            }
+
+            let encoded_path = Path::new(&cand.destination_path);
+            let Ok(encoded_fp) = capture_file_identity(encoded_path) else {
+                continue;
+            };
+            if let Some(ref expected_out_fp) = cand.output_fingerprint {
+                if encoded_fp.size_bytes != expected_out_fp.size_bytes
+                    || encoded_fp.head_hash != expected_out_fp.head_hash
+                {
+                    continue;
+                }
+            }
+            let output_bytes = cand.output_bytes.unwrap_or(encoded_fp.size_bytes);
+            let primary_name = Path::new(&cand.source_path)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| cand.source_rel_path.clone());
+
+            if self.publish_reused_output_for_job(
+                queue,
+                job,
+                &primary_name,
+                encoded_path,
+                output_bytes,
+                cand.full_decode_verified,
+                ffprobe_path,
+                ffmpeg_path,
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fan_out_duplicate_jobs(
+        &self,
+        queue: &QueueTab,
+        primary: &JobRecord,
+        encoded_file: &Path,
+        output_bytes: u64,
+        full_decode_verified: bool,
+        primary_full_blake3: &str,
+        ffprobe_path: Option<&Path>,
+        ffmpeg_path: Option<&Path>,
+    ) {
+        if !encoded_file.is_file() {
+            return;
+        }
+        let Ok(candidates) = self.db.list_ready_or_queued_jobs_for_queue(&queue.id) else {
+            return;
+        };
+        let in_flight_jobs = self
+            .in_flight_jobs
+            .lock()
+            .ok()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let in_flight_dests = self
+            .in_flight_dests
+            .lock()
+            .ok()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let primary_name = Path::new(&primary.source_path)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| primary.source_rel_path.clone());
+
+        let mut any_fanned_out = false;
+        for mut cand in candidates {
+            if cand.id == primary.id
+                || in_flight_jobs.contains(&cand.id)
+                || !cand.plan.as_ref().map(|p| p.is_ready).unwrap_or(false)
+                || !quick_source_content_may_match(primary, &cand)
+                || !jobs_share_encode_settings(primary, &cand)
+            {
+                continue;
+            }
+            let dest_key = if cand.output_mode == OutputMode::ReplaceOriginal {
+                cand.source_path.to_ascii_lowercase()
+            } else {
+                cand.destination_path.to_ascii_lowercase()
+            };
+            if in_flight_dests.contains(&dest_key) {
+                continue;
+            }
+
+            let Some(cand_b3) = ensure_source_full_blake3(
+                cand.source_fingerprint.as_mut(),
+                Path::new(&cand.source_path),
+            ) else {
+                continue;
+            };
+            if cand_b3 != primary_full_blake3 {
+                continue;
+            }
+
+            let Ok(Some(mut claimed)) = self.db.claim_job_for_dispatch(&cand.id) else {
+                continue;
+            };
+            if let Some(ref mut fp) = claimed.source_fingerprint {
+                if fp.full_blake3.is_none() {
+                    fp.full_blake3 = Some(cand_b3);
+                }
+            }
+            if self.publish_reused_output_for_job(
+                queue,
+                &mut claimed,
+                &primary_name,
+                encoded_file,
+                output_bytes,
+                full_decode_verified,
+                ffprobe_path,
+                ffmpeg_path,
+            ) {
+                any_fanned_out = true;
+            }
+        }
+        if any_fanned_out {
+            self.emit_snapshot_changed();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_reused_output_for_job(
+        &self,
+        queue: &QueueTab,
+        job: &mut JobRecord,
+        primary_source_name: &str,
+        encoded_file: &Path,
+        output_bytes: u64,
+        full_decode_verified: bool,
+        ffprobe_path: Option<&Path>,
+        ffmpeg_path: Option<&Path>,
+    ) -> bool {
+        let src_path = PathBuf::from(&job.source_path);
+        let mut final_dest = PathBuf::from(&job.destination_path);
+        let dest_parent = final_dest.parent().unwrap_or_else(|| Path::new("."));
+
+        // Re-verify duplicate source file has not changed since import/enqueue.
+        let fp_res = if job
+            .source_fingerprint
+            .as_ref()
+            .and_then(|p| p.full_blake3.as_ref())
+            .is_some()
+        {
+            capture_file_identity_with_blake3(&src_path)
+        } else {
+            capture_file_identity(&src_path)
+        };
+        match fp_res {
+            Ok(mut fp) => {
+                if let Some(ref prev_fp) = job.source_fingerprint {
+                    if !source_fingerprint_matches(prev_fp, &fp) {
+                        self.release_preflight_claim(job);
+                        return false;
+                    }
+                    if fp.full_blake3.is_none() {
+                        fp.full_blake3 = prev_fp.full_blake3.clone();
+                    }
+                }
+                job.source_fingerprint = Some(fp);
+            }
+            Err(_) => {
+                self.release_preflight_claim(job);
+                return false;
+            }
+        }
+
+        if job.output_mode == OutputMode::TemplateFolder && final_dest == src_path {
+            self.release_preflight_claim(job);
+            return false;
+        }
+        if let Ok(caps) = destination_capabilities(dest_parent) {
+            if caps.is_read_only || !caps.is_writable {
+                self.release_preflight_claim(job);
+                return false;
+            }
+        }
+
+        let Ok(vol_stats) = disk_space_for_path(dest_parent) else {
+            self.release_preflight_claim(job);
+            return false;
+        };
+        if let Some(ref expected_vid) = job.dest_volume_id {
+            if &vol_stats.volume_id != expected_vid
+                && validate_destination_volume_mount(&final_dest, &vol_stats).is_err()
+            {
+                self.release_preflight_claim(job);
+                return false;
+            }
+        } else {
+            job.dest_volume_id = Some(vol_stats.volume_id.clone());
+        }
+        let reserve_bytes = self
+            .db
+            .get_volume_reserve(&vol_stats.volume_id)
+            .ok()
+            .flatten()
+            .unwrap_or(0);
+        if vol_stats.free_bytes.saturating_sub(reserve_bytes) < output_bytes {
+            self.release_preflight_claim(job);
+            return false;
+        }
+
+        let attempt_id = Uuid::new_v4().to_string();
+        let has_custom_dest = job.output_mode == OutputMode::ReplaceOriginal
+            || queue
+                .output_config
+                .path_template
+                .as_deref()
+                .map(|t| !t.trim().is_empty())
+                .unwrap_or(false);
+        let dest_root_for_staging = if has_custom_dest {
+            dest_parent
+                .ancestors()
+                .find(|p| !p.as_os_str().is_empty() && p.is_dir())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| dest_parent.to_path_buf())
+        } else {
+            queue
+                .destination_root
+                .as_deref()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| dest_parent.to_path_buf())
+        };
+        let staging_dir = dest_root_for_staging.join(".ffq-staging").join(&attempt_id);
+        let partial_path = staging_dir.join(format!(
+            "reuse.{}.{}.ffq-part",
+            attempt_id,
+            job.recipe.container.ext()
+        ));
+
+        if std::fs::create_dir_all(&staging_dir).is_err()
+            || std::fs::copy(encoded_file, &partial_path).is_err()
+        {
+            let _ = std::fs::remove_dir_all(&staging_dir);
+            self.release_preflight_claim(job);
+            return false;
+        }
+
+        let Ok(staged_fp) = capture_file_identity(&partial_path) else {
+            let _ = std::fs::remove_dir_all(&staging_dir);
+            self.release_preflight_claim(job);
+            return false;
+        };
+        let intent_id = Uuid::new_v4().to_string();
+        if self
+            .db
+            .save_publish_intent(
+                &intent_id,
+                &job.id,
+                &attempt_id,
+                &partial_path.to_string_lossy(),
+                &staged_fp.volume_id,
+                &staged_fp.file_id,
+                output_bytes,
+                &final_dest.to_string_lossy(),
+            )
+            .is_err()
+        {
+            let _ = std::fs::remove_dir_all(&staging_dir);
+            self.release_preflight_claim(job);
+            return false;
+        }
+
+        job.status = JobStatus::Publishing;
+        job.encode_elapsed_secs = Some(0.0);
+        job.updated_at = Utc::now().timestamp();
+        let _ = self.db.upsert_job(job);
+        self.emit_snapshot_changed();
+
+        let reuse_summary = format!("Reused encode from {primary_source_name}");
+
+        if job.output_mode == OutputMode::ReplaceOriginal {
+            if job.replace_behavior == ReplaceBehavior::KeepForComparison {
+                if !crate::platform::paths_refer_to_same_file(&src_path, &final_dest)
+                    && !final_dest.exists()
+                    && publish_staged_file(&partial_path, &final_dest, true)
+                        == PublishOutcome::Published
+                {
+                    let _ =
+                        self.db
+                            .update_publish_intent_state(&intent_id, "published", None);
+                    let _ = std::fs::remove_dir_all(&staging_dir);
+                    job.status = JobStatus::NeedsAttention;
+                    job.output_bytes = Some(output_bytes);
+                    job.output_fingerprint =
+                        capture_file_identity_with_blake3(&final_dest).ok();
+                    job.full_decode_verified = full_decode_verified;
+                    job.status_reason = Some(reuse_summary);
+                    job.error_stage = Some("confirm_replace".to_string());
+                    job.error_message = Some(
+                        "Reused encoded output saved alongside original. Compare quality before removing original."
+                            .to_string(),
+                    );
+                    job.cleanup_outcome = CleanupOutcome::Pending;
+                    job.updated_at = Utc::now().timestamp();
+                    let _ = self.db.upsert_job(job);
+                    return true;
+                }
+                let _ = self.db.update_publish_intent_state(
+                    &intent_id,
+                    "awaiting_confirmation",
+                    None,
+                );
+                job.status = JobStatus::NeedsAttention;
+                job.staged_path = Some(partial_path.to_string_lossy().to_string());
+                job.staged_bytes = Some(output_bytes);
+                job.output_bytes = Some(output_bytes);
+                job.full_decode_verified = full_decode_verified;
+                job.status_reason = Some(reuse_summary);
+                job.error_stage = Some("confirm_replace".to_string());
+                job.error_message = Some(
+                    "Reused verified encode. Compare Original vs Encoded before replacing (staged file preserved)."
+                        .to_string(),
+                );
+                job.updated_at = Utc::now().timestamp();
+                let _ = self.db.upsert_job(job);
+                return true;
+            }
+
+            let src_fp_for_protect = job
+                .source_fingerprint
+                .clone()
+                .or_else(|| capture_file_identity(&src_path).ok());
+            match crate::cleanup::is_file_protected(
+                &self.db,
+                Some(&src_path),
+                src_fp_for_protect.as_ref(),
+            ) {
+                Ok(true) => {
+                    let _ =
+                        self.db
+                            .update_publish_intent_state(&intent_id, "needs_attention", None);
+                    job.status = JobStatus::NeedsAttention;
+                    job.staged_path = Some(partial_path.to_string_lossy().to_string());
+                    job.staged_bytes = Some(output_bytes);
+                    job.output_bytes = Some(output_bytes);
+                    job.full_decode_verified = full_decode_verified;
+                    job.error_stage = Some("publishing".to_string());
+                    job.error_message = Some(
+                        "Original source file is protected (Protect / Keep Original) and cannot be replaced automatically. Original and verified staged output were preserved."
+                            .to_string(),
+                    );
+                    job.updated_at = Utc::now().timestamp();
+                    let _ = self.db.upsert_job(job);
+                    return true;
+                }
+                Err(e) => {
+                    let _ =
+                        self.db
+                            .update_publish_intent_state(&intent_id, "needs_attention", None);
+                    job.status = JobStatus::NeedsAttention;
+                    job.staged_path = Some(partial_path.to_string_lossy().to_string());
+                    job.staged_bytes = Some(output_bytes);
+                    job.output_bytes = Some(output_bytes);
+                    job.full_decode_verified = full_decode_verified;
+                    job.error_stage = Some("publishing".to_string());
+                    job.error_message = Some(format!(
+                        "Cannot verify file protection state before automatic replacement ({e}); original and verified staged output were preserved."
+                    ));
+                    job.updated_at = Utc::now().timestamp();
+                    let _ = self.db.upsert_job(job);
+                    return true;
+                }
+                Ok(false) => {}
+            }
+
+            if !crate::platform::paths_refer_to_same_file(&src_path, &final_dest)
+                && final_dest.exists()
+            {
+                let _ =
+                    self.db
+                        .update_publish_intent_state(&intent_id, "needs_attention", None);
+                job.status = JobStatus::NeedsAttention;
+                job.staged_path = Some(partial_path.to_string_lossy().to_string());
+                job.staged_bytes = Some(output_bytes);
+                job.output_bytes = Some(output_bytes);
+                job.full_decode_verified = full_decode_verified;
+                job.error_stage = Some("publishing".to_string());
+                job.error_message = Some(format!(
+                    "Destination '{}' already exists as a different sibling file (source is '{}'); refusing to overwrite. Original and verified staged output were preserved — resolve to a fresh filename.",
+                    final_dest.display(),
+                    src_path.display()
+                ));
+                job.updated_at = Utc::now().timestamp();
+                let _ = self.db.upsert_job(job);
+                return true;
+            }
+
+            let prefer_trash =
+                matches!(destination_capabilities(&final_dest), Ok(c) if c.supports_trash);
+            match fault_tolerant_replace_file(
+                &partial_path,
+                &src_path,
+                &final_dest,
+                output_bytes,
+                job.source_fingerprint.as_ref(),
+                prefer_trash,
+                false,
+            ) {
+                Ok(_) => {
+                    let _ = self
+                        .db
+                        .update_publish_intent_state(&intent_id, "published", None);
+                    let _ = std::fs::remove_dir_all(&staging_dir);
+                    self.complete_published_job(
+                        job,
+                        ffprobe_path,
+                        ffmpeg_path,
+                        &final_dest,
+                        output_bytes,
+                        full_decode_verified,
+                        reuse_summary,
+                        "",
+                        true,
+                    );
+                }
+                Err(e) => {
+                    let _ = self
+                        .db
+                        .update_publish_intent_state(&intent_id, "failed", None);
+                    job.status = JobStatus::NeedsAttention;
+                    job.staged_path = Some(partial_path.to_string_lossy().to_string());
+                    job.staged_bytes = Some(output_bytes);
+                    job.output_bytes = Some(output_bytes);
+                    job.full_decode_verified = full_decode_verified;
+                    job.error_stage = Some("publishing".to_string());
+                    job.error_message = Some(e);
+                    job.updated_at = Utc::now().timestamp();
+                    let _ = self.db.upsert_job(job);
+                }
+            }
+            return true;
+        }
+
+        let mut publish_res = publish_staged_file(&partial_path, &final_dest, true);
+        if publish_res == PublishOutcome::DestinationExists {
+            let mut reserved: HashSet<String> = self
+                .db
+                .list_all_jobs()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|j| j.destination_path.to_ascii_lowercase())
+                .collect();
+            let dest_root = queue
+                .destination_root
+                .as_deref()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| final_dest.parent().unwrap_or(Path::new(".")).to_path_buf());
+            if let Ok(resolved) = resolve_destination_path_with_config(
+                Path::new(&job.source_path),
+                Path::new(&job.source_rel_path),
+                &dest_root,
+                &job.recipe,
+                &queue.output_config,
+                &mut reserved,
+            ) {
+                final_dest = resolved;
+                job.destination_path = final_dest.to_string_lossy().to_string();
+                let _ = self.db.update_publish_intent_state(
+                    &intent_id,
+                    "pending",
+                    Some(&job.destination_path),
+                );
+                publish_res = publish_staged_file(&partial_path, &final_dest, true);
+            }
+        }
+
+        match publish_res {
+            PublishOutcome::Published => {
+                let _ = self
+                    .db
+                    .update_publish_intent_state(&intent_id, "published", None);
+                let _ = std::fs::remove_dir_all(&staging_dir);
+                self.complete_published_job(
+                    job,
+                    ffprobe_path,
+                    ffmpeg_path,
+                    &final_dest,
+                    output_bytes,
+                    full_decode_verified,
+                    reuse_summary,
+                    "",
+                    false,
+                );
+            }
+            PublishOutcome::DestinationExists => {
+                let _ = self
+                    .db
+                    .update_publish_intent_state(&intent_id, "failed", None);
+                job.status = JobStatus::NeedsAttention;
+                job.output_bytes = Some(output_bytes);
+                job.full_decode_verified = full_decode_verified;
+                job.error_stage = Some("publishing".to_string());
+                job.error_message = Some(
+                    "Destination file already exists; staged output preserved for your decision."
+                        .to_string(),
+                );
+                job.updated_at = Utc::now().timestamp();
+                let _ = self.db.upsert_job(job);
+            }
+            PublishOutcome::Error(e) => {
+                let _ = self
+                    .db
+                    .update_publish_intent_state(&intent_id, "failed", None);
+                job.status = JobStatus::NeedsAttention;
+                job.output_bytes = Some(output_bytes);
+                job.full_decode_verified = full_decode_verified;
+                job.error_stage = Some("publishing".to_string());
+                job.error_message = Some(e);
+                job.updated_at = Utc::now().timestamp();
+                let _ = self.db.upsert_job(job);
+            }
+        }
+        true
+    }
+}
+
+fn jobs_share_encode_settings(a: &JobRecord, b: &JobRecord) -> bool {
+    if !a.recipe.matches_settings(&b.recipe) || a.compat_overrides != b.compat_overrides {
+        return false;
+    }
+    if a.min_savings_enabled != b.min_savings_enabled {
+        return false;
+    }
+    if a.min_savings_enabled
+        && ((a.min_savings_pct - b.min_savings_pct).abs() > 1e-6
+            || (a.min_savings_mb - b.min_savings_mb).abs() > 1e-6)
+    {
+        return false;
+    }
+    true
+}
+
+fn quick_source_content_may_match(a: &JobRecord, b: &JobRecord) -> bool {
+    if a.input_bytes == 0 || a.input_bytes != b.input_bytes {
+        return false;
+    }
+    if let (Some(afp), Some(bfp)) = (a.source_fingerprint.as_ref(), b.source_fingerprint.as_ref()) {
+        if afp.head_hash != bfp.head_hash {
+            return false;
+        }
+        if let (Some(sa), Some(sb)) = (afp.sampled_blake3.as_deref(), bfp.sampled_blake3.as_deref())
+        {
+            if sa != sb {
+                return false;
+            }
+        }
+        if let (Some(fa), Some(fb)) = (afp.full_blake3.as_deref(), bfp.full_blake3.as_deref()) {
+            if fa != fb {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn ensure_source_full_blake3(fp: Option<&mut SourceFingerprint>, path: &Path) -> Option<String> {
+    if let Some(existing) = fp.as_ref().and_then(|f| f.full_blake3.clone()) {
+        return Some(existing);
+    }
+    let computed = capture_full_blake3_for_path(path, None, None).ok()?;
+    if let Some(f) = fp {
+        f.full_blake3 = Some(computed.clone());
+    }
+    Some(computed)
+}
+
+#[cfg(test)]
+mod duplicate_reuse_tests {
+    use super::*;
+    use crate::db::Database;
+
+    fn make_ready_plan() -> TrackPlan {
+        TrackPlan {
+            tracks: Vec::new(),
+            issues: Vec::new(),
+            is_ready: true,
+            has_omitted_tracks: false,
+            has_approved_conversions: false,
+            argv: Vec::new(),
+            printable_command: String::new(),
+            target_pix_fmt: None,
+            target_dimensions: None,
+            preserve_rotation: true,
+            muxer: "matroska".to_string(),
+        }
+    }
+
+    fn make_job(
+        queue_id: &str,
+        id: &str,
+        position: i64,
+        src: &Path,
+        dest: &Path,
+        output_mode: OutputMode,
+        status: JobStatus,
+    ) -> JobRecord {
+        let fp = capture_file_identity(src).expect("capture fp");
+        let now = Utc::now().timestamp();
+        JobRecord {
+            id: id.to_string(),
+            queue_id: queue_id.to_string(),
+            batch_id: "batch-1".to_string(),
+            position,
+            source_path: src.to_string_lossy().to_string(),
+            source_rel_path: src
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .to_string(),
+            source_root: src.parent().map(|p| p.to_string_lossy().to_string()),
+            source_fingerprint: Some(fp.clone()),
+            destination_path: dest.to_string_lossy().to_string(),
+            dest_volume_id: Some(fp.volume_id),
+            output_mode,
+            replace_behavior: ReplaceBehavior::AutoDeleteOriginal,
+            staged_path: None,
+            staged_bytes: None,
+            recipe: EncodeRecipe::archive_balanced_default(),
+            compat_overrides: CompatOverrides::default(),
+            status,
+            status_reason: None,
+            probe: None,
+            plan: Some(make_ready_plan()),
+            input_bytes: fp.size_bytes,
+            output_bytes: None,
+            output_fingerprint: None,
+            error_stage: None,
+            error_message: None,
+            diagnostics: None,
+            cleanup_policy: CleanupPolicy::KeepOriginals,
+            cleanup_outcome: CleanupOutcome::None,
+            cleanup_error: None,
+            consent_id: None,
+            full_decode_verified: false,
+            min_savings_enabled: false,
+            min_savings_pct: 15.0,
+            min_savings_mb: 0.0,
+            tool_versions: None,
+            current_attempt_id: None,
+            encode_elapsed_secs: None,
+            created_at: now,
+            updated_at: now,
+            completed_at: None,
+        }
+    }
+
+    #[test]
+    fn fan_out_replaces_all_duplicate_copies_without_reencoding() {
+        let dir = std::env::temp_dir().join(format!("ms-dup-fanout-{}", Uuid::new_v4()));
+        let dir_a = dir.join("a");
+        let dir_b = dir.join("b");
+        let dir_c = dir.join("c");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::create_dir_all(&dir_c).unwrap();
+
+        let db = Database::open(&dir).unwrap();
+        let sched = Scheduler::new(db.clone());
+        let queue = db.list_queues().unwrap().remove(0);
+
+        let same_payload = vec![0x42u8; 4096];
+        let other_payload = vec![0x99u8; 4096];
+        let encoded_payload = b"encoded-hevc-output-bytes".to_vec();
+
+        let src_a = dir_a.join("clip.mkv");
+        let src_b = dir_b.join("clip_copy.mkv");
+        let src_c = dir_c.join("different.mkv");
+        std::fs::write(&src_a, &same_payload).unwrap();
+        std::fs::write(&src_b, &same_payload).unwrap();
+        std::fs::write(&src_c, &other_payload).unwrap();
+
+        let primary_b3 = capture_full_blake3_for_path(&src_a, None, None).unwrap();
+        let mut primary = make_job(
+            &queue.id,
+            "job-a",
+            0,
+            &src_a,
+            &src_a,
+            OutputMode::ReplaceOriginal,
+            JobStatus::Completed,
+        );
+        if let Some(ref mut fp) = primary.source_fingerprint {
+            fp.full_blake3 = Some(primary_b3.clone());
+        }
+        // Simulate primary already replaced on disk with encoded output
+        std::fs::write(&src_a, &encoded_payload).unwrap();
+        primary.output_bytes = Some(encoded_payload.len() as u64);
+        primary.output_fingerprint = capture_file_identity(&src_a).ok();
+
+        let dup_b = make_job(
+            &queue.id,
+            "job-b",
+            1,
+            &src_b,
+            &src_b,
+            OutputMode::ReplaceOriginal,
+            JobStatus::Ready,
+        );
+        let diff_c = make_job(
+            &queue.id,
+            "job-c",
+            2,
+            &src_c,
+            &src_c,
+            OutputMode::ReplaceOriginal,
+            JobStatus::Ready,
+        );
+        db.upsert_job(&primary).unwrap();
+        db.upsert_job(&dup_b).unwrap();
+        db.upsert_job(&diff_c).unwrap();
+
+        sched.fan_out_duplicate_jobs(
+            &queue,
+            &primary,
+            &src_a,
+            encoded_payload.len() as u64,
+            true,
+            &primary_b3,
+            None,
+            None,
+        );
+
+        let after_b = db.get_job("job-b").unwrap().unwrap();
+        assert_eq!(after_b.status, JobStatus::Completed);
+        assert_eq!(
+            after_b.status_reason.as_deref(),
+            Some("Reused encode from clip.mkv")
+        );
+        assert_eq!(std::fs::read(&src_b).unwrap(), encoded_payload);
+
+        let after_c = db.get_job("job-c").unwrap().unwrap();
+        assert_eq!(after_c.status, JobStatus::Ready);
+        assert_eq!(std::fs::read(&src_c).unwrap(), other_payload);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fan_out_preserves_protected_duplicate_without_overwriting() {
+        let dir = std::env::temp_dir().join(format!("ms-dup-protect-{}", Uuid::new_v4()));
+        let dir_a = dir.join("a");
+        let dir_b = dir.join("b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        let db = Database::open(&dir).unwrap();
+        let sched = Scheduler::new(db.clone());
+        let queue = db.list_queues().unwrap().remove(0);
+
+        let same_payload = vec![0x55u8; 4096];
+        let encoded_payload = b"encoded-protected-check".to_vec();
+
+        let src_a = dir_a.join("clip.mkv");
+        let src_b = dir_b.join("protected_copy.mkv");
+        std::fs::write(&src_a, &same_payload).unwrap();
+        std::fs::write(&src_b, &same_payload).unwrap();
+
+        let primary_b3 = capture_full_blake3_for_path(&src_a, None, None).unwrap();
+        let mut primary = make_job(
+            &queue.id,
+            "job-a",
+            0,
+            &src_a,
+            &src_a,
+            OutputMode::ReplaceOriginal,
+            JobStatus::Completed,
+        );
+        if let Some(ref mut fp) = primary.source_fingerprint {
+            fp.full_blake3 = Some(primary_b3.clone());
+        }
+        std::fs::write(&src_a, &encoded_payload).unwrap();
+
+        let dup_b = make_job(
+            &queue.id,
+            "job-b",
+            1,
+            &src_b,
+            &src_b,
+            OutputMode::ReplaceOriginal,
+            JobStatus::Ready,
+        );
+        db.upsert_job(&primary).unwrap();
+        db.upsert_job(&dup_b).unwrap();
+
+        crate::cleanup::sync_protection_entry(&db, &src_b, true, None).unwrap();
+
+        sched.fan_out_duplicate_jobs(
+            &queue,
+            &primary,
+            &src_a,
+            encoded_payload.len() as u64,
+            true,
+            &primary_b3,
+            None,
+            None,
+        );
+
+        let after_b = db.get_job("job-b").unwrap().unwrap();
+        assert_eq!(after_b.status, JobStatus::NeedsAttention);
+        assert_eq!(std::fs::read(&src_b).unwrap(), same_payload);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn try_reuse_completed_duplicate_encode_publishes_template_folder_copy() {
+        let dir = std::env::temp_dir().join(format!("ms-dup-reuse-tpl-{}", Uuid::new_v4()));
+        let src_dir = dir.join("src");
+        let out_dir = dir.join("out");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let db = Database::open(&dir).unwrap();
+        let sched = Scheduler::new(db.clone());
+        let mut queue = db.list_queues().unwrap().remove(0);
+        queue.destination_root = Some(out_dir.to_string_lossy().to_string());
+        db.upsert_queue(&queue).unwrap();
+
+        let same_payload = vec![0x77u8; 4096];
+        let encoded_payload = b"encoded-template-output".to_vec();
+
+        let src_a = src_dir.join("one.mp4");
+        let src_b = src_dir.join("two.mp4");
+        let dst_a = out_dir.join("one.hevc.mkv");
+        let dst_b = out_dir.join("two.hevc.mkv");
+        std::fs::write(&src_a, &same_payload).unwrap();
+        std::fs::write(&src_b, &same_payload).unwrap();
+        std::fs::write(&dst_a, &encoded_payload).unwrap();
+
+        let mut primary = make_job(
+            &queue.id,
+            "job-1",
+            0,
+            &src_a,
+            &dst_a,
+            OutputMode::TemplateFolder,
+            JobStatus::Completed,
+        );
+        primary.output_bytes = Some(encoded_payload.len() as u64);
+        primary.output_fingerprint = capture_file_identity(&dst_a).ok();
+        primary.full_decode_verified = true;
+
+        let mut late_dup = make_job(
+            &queue.id,
+            "job-2",
+            1,
+            &src_b,
+            &dst_b,
+            OutputMode::TemplateFolder,
+            JobStatus::Probing,
+        );
+        db.upsert_job(&primary).unwrap();
+        db.upsert_job(&late_dup).unwrap();
+
+        assert!(sched.try_reuse_completed_duplicate_encode(&queue, &mut late_dup, None, None));
+        let after = db.get_job("job-2").unwrap().unwrap();
+        assert_eq!(after.status, JobStatus::Completed);
+        assert_eq!(
+            after.status_reason.as_deref(),
+            Some("Reused encode from one.mp4")
+        );
+        assert_eq!(std::fs::read(&dst_b).unwrap(), encoded_payload);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -162,6 +162,36 @@ pub fn make_tab_dedupe_item(j: &JobRecord, role: &str) -> TabDedupeItem {
     }
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TabDedupeProgress {
+    pub queue_id: String,
+    pub phase: String,
+    pub done: usize,
+    pub total: usize,
+    pub pct: f64,
+    pub current_file: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TabTagExtractProgress {
+    pub queue_id: String,
+    pub done: usize,
+    pub completed: usize,
+    pub total: usize,
+    pub percent: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speed_per_sec: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eta_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recent_file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recent_tags: Option<Vec<String>>,
+    pub active: bool,
+}
+
 impl AppService {
     pub fn run_tab_dedupe_scan(
         &self,
@@ -179,6 +209,412 @@ impl AppService {
             None,
             None,
         )
+    }
+
+    /// Runs tab deduplication (exact BLAKE3/SHA-256 + optional perceptual video/image/mock matching),
+    /// invoking `on_progress` with structured progress updates and persisting groups to SQLite.
+    pub fn run_tab_dedupe_scan_with_callback(
+        &self,
+        queue_id: &str,
+        also_sha256: bool,
+        include_perceptual: bool,
+        min_similarity_pct: Option<f64>,
+        on_progress: impl Fn(&TabDedupeProgress) + Send + Sync + 'static,
+    ) -> Result<Vec<TabDedupeGroup>, String> {
+        let on_progress = Arc::new(on_progress);
+        let threshold_pct = match min_similarity_pct {
+            Some(pct) => set_perceptual_match_threshold(&self.scheduler.db, pct)?,
+            None => get_perceptual_match_threshold(&self.scheduler.db)
+                .unwrap_or(crate::duplicates::DEFAULT_PERCEPTUAL_MATCH_PCT),
+        };
+        let jobs = self.scheduler.db.list_jobs_for_queue(queue_id)?;
+        let (ffmpeg_opt, ffprobe_opt) = self.tool_paths();
+        let total_jobs = jobs.len();
+        let hash_span = if include_perceptual { 55.0 } else { 95.0 };
+
+        on_progress(&TabDedupeProgress {
+            queue_id: queue_id.to_string(),
+            phase: "Exact hashing".to_string(),
+            done: 0,
+            total: total_jobs,
+            pct: 0.0,
+            current_file: String::new(),
+        });
+
+        let mut by_hash: HashMap<String, Vec<JobRecord>> = HashMap::new();
+        let mut cached_perceptual: HashMap<String, Vec<(u64, u64)>> = HashMap::new();
+        let use_hash_cache = crate::cache::get_cache_preferences(&self.scheduler.db).file_hashes;
+        let emit_step = (total_jobs / 100).max(1);
+
+        for (idx, j) in jobs.iter().enumerate() {
+            let p = Path::new(&j.source_path);
+            let fname = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&j.source_rel_path);
+            if idx == 0 || idx + 1 == total_jobs || (idx + 1).is_multiple_of(emit_step) {
+                let frac = if total_jobs > 0 {
+                    (idx + 1) as f64 / total_jobs as f64
+                } else {
+                    1.0
+                };
+                on_progress(&TabDedupeProgress {
+                    queue_id: queue_id.to_string(),
+                    phase: "Exact hashing".to_string(),
+                    done: idx + 1,
+                    total: total_jobs,
+                    pct: frac * hash_span,
+                    current_file: fname.to_string(),
+                });
+            }
+            if j.source_path.starts_with("mock://") {
+                if let Some(b3) = j
+                    .source_fingerprint
+                    .as_ref()
+                    .and_then(|fp| fp.full_blake3.clone())
+                {
+                    by_hash.entry(b3).or_default().push(j.clone());
+                }
+                continue;
+            }
+            if !p.is_file() {
+                continue;
+            }
+            let fp_opt = capture_file_identity(p).ok();
+            let (size_b, mtime_ns) = fp_opt
+                .as_ref()
+                .map(|f| (f.size_bytes, f.mtime_ns))
+                .unwrap_or((j.input_bytes, 0));
+
+            let mut b3_val: Option<String> = None;
+            if use_hash_cache {
+                if let Ok(Some((b3, sha_opt, perc_opt))) = self
+                    .scheduler
+                    .db
+                    .get_cached_file_hash(&j.source_path, size_b, mtime_ns)
+                {
+                    if !also_sha256 || sha_opt.is_some() {
+                        b3_val = Some(b3);
+                    }
+                    if let Some(pj) = perc_opt {
+                        if let Ok(parsed) = serde_json::from_str::<Vec<(u64, u64)>>(&pj) {
+                            if !parsed.is_empty() {
+                                cached_perceptual.insert(j.id.clone(), parsed);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let final_b3 = if let Some(b) = b3_val {
+                b
+            } else if let Ok((b3, sha_opt)) = compute_file_hashes(p, also_sha256) {
+                if use_hash_cache {
+                    let _ = self.scheduler.db.upsert_cached_file_hash(
+                        &j.source_path,
+                        size_b,
+                        mtime_ns,
+                        &b3,
+                        sha_opt.as_deref(),
+                        None,
+                    );
+                }
+                b3
+            } else {
+                continue;
+            };
+            by_hash.entry(final_b3).or_default().push(j.clone());
+        }
+
+        let mut out_groups: Vec<TabDedupeGroup> = Vec::new();
+        let mut grouped_ids: HashSet<String> = HashSet::new();
+
+        for (hash, mut members) in by_hash {
+            if members.len() < 2 {
+                continue;
+            }
+            members.sort_by_key(|a| a.position);
+            let items = members
+                .iter()
+                .enumerate()
+                .map(|(i, j)| {
+                    grouped_ids.insert(j.id.clone());
+                    make_tab_dedupe_item(j, if i == 0 { "keep" } else { "trash" })
+                })
+                .collect();
+            out_groups.push(TabDedupeGroup {
+                id: format!("dg-exact-{}", &hash[..hash.len().min(12)]),
+                match_type: if also_sha256 {
+                    "Exact Match · BLAKE3 + SHA-256 identical (cached)".to_string()
+                } else {
+                    "Exact Match · Byte-identical (cached)".to_string()
+                },
+                similarity: 100.0,
+                items,
+            });
+        }
+
+        if include_perceptual {
+            let mut mock_vis_groups: HashMap<String, Vec<JobRecord>> = HashMap::new();
+            for j in &jobs {
+                if !grouped_ids.contains(&j.id) && j.source_path.starts_with("mock://") {
+                    if let Some(hh) = j.source_fingerprint.as_ref().map(|f| f.head_hash.as_str()) {
+                        if hh.starts_with("mock-vis-") {
+                            mock_vis_groups
+                                .entry(hh.to_string())
+                                .or_default()
+                                .push(j.clone());
+                        }
+                    }
+                }
+            }
+            for (vis_key, mut cluster) in mock_vis_groups {
+                if cluster.len() < 2 {
+                    continue;
+                }
+                cluster.sort_by(|a, b| {
+                    let area = |j: &JobRecord| -> u64 {
+                        j.probe
+                            .as_ref()
+                            .and_then(|p| p.streams.iter().find(|s| s.codec_type == "video"))
+                            .map(|v| v.width.unwrap_or(0) as u64 * v.height.unwrap_or(0) as u64)
+                            .unwrap_or(0)
+                    };
+                    area(b)
+                        .cmp(&area(a))
+                        .then_with(|| b.input_bytes.cmp(&a.input_bytes))
+                });
+                let sim = 91.5
+                    + ((vis_key.bytes().fold(0u32, |a, b| a.wrapping_add(b as u32)) % 68) as f64)
+                        * 0.1;
+                let items = cluster
+                    .iter()
+                    .map(|j| make_tab_dedupe_item(j, "review"))
+                    .collect();
+                out_groups.push(TabDedupeGroup {
+                    id: format!("dg-vis-{}", &vis_key[9..vis_key.len().min(18)]),
+                    match_type: format!("Visual Match · {:.1}% similar", sim),
+                    similarity: sim,
+                    items,
+                });
+            }
+
+            let mut video_candidates: Vec<JobRecord> = Vec::new();
+            let mut image_candidates: Vec<JobRecord> = Vec::new();
+            for j in &jobs {
+                if grouped_ids.contains(&j.id)
+                    || j.source_path.starts_with("mock://")
+                    || !Path::new(&j.source_path).is_file()
+                {
+                    continue;
+                }
+                if crate::catalog::classify_media_type(Path::new(&j.source_path)) == "image" {
+                    image_candidates.push(j.clone());
+                } else {
+                    video_candidates.push(j.clone());
+                }
+            }
+
+            if video_candidates.len() >= 2 {
+                if let Some(ref ff) = ffmpeg_opt {
+                    let video_paths: Vec<PathBuf> = video_candidates
+                        .iter()
+                        .map(|j| PathBuf::from(&j.source_path))
+                        .collect();
+                    let cancel_flag = Arc::new(AtomicBool::new(false));
+                    let cb = on_progress.clone();
+                    let qid_prog = queue_id.to_string();
+                    if let Ok(sim_groups) = crate::duplicates::find_similar_videos_with_similario(
+                        &self.scheduler.db,
+                        ff,
+                        ffprobe_opt.as_deref(),
+                        &video_paths,
+                        threshold_pct,
+                        use_hash_cache,
+                        &cancel_flag,
+                        move |done, total, fname| {
+                            let frac = if total > 0 {
+                                done as f64 / total as f64
+                            } else {
+                                1.0
+                            };
+                            cb(&TabDedupeProgress {
+                                queue_id: qid_prog.clone(),
+                                phase: "Perceptual 3D-DCT (similario)".to_string(),
+                                done,
+                                total,
+                                pct: 55.0 + frac * 37.0,
+                                current_file: fname.to_string(),
+                            });
+                        },
+                    ) {
+                        for grp in sim_groups {
+                            let mut cluster: Vec<JobRecord> = grp
+                                .indices
+                                .into_iter()
+                                .filter_map(|idx| video_candidates.get(idx).cloned())
+                                .collect();
+                            if cluster.len() < 2 {
+                                continue;
+                            }
+                            cluster.sort_by(|a, b| {
+                                let area = |j: &JobRecord| -> u64 {
+                                    j.probe
+                                        .as_ref()
+                                        .and_then(|p| {
+                                            p.streams.iter().find(|s| s.codec_type == "video")
+                                        })
+                                        .map(|v| {
+                                            v.width.unwrap_or(0) as u64
+                                                * v.height.unwrap_or(0) as u64
+                                        })
+                                        .unwrap_or(0)
+                                };
+                                area(b)
+                                    .cmp(&area(a))
+                                    .then_with(|| b.input_bytes.cmp(&a.input_bytes))
+                            });
+                            let items = cluster
+                                .iter()
+                                .map(|j| make_tab_dedupe_item(j, "review"))
+                                .collect();
+                            out_groups.push(TabDedupeGroup {
+                                id: format!("dg-vis-{}", Uuid::new_v4().simple()),
+                                match_type: grp.kind_label,
+                                similarity: grp.similarity_pct,
+                                items,
+                            });
+                        }
+                    }
+                }
+            }
+
+            if image_candidates.len() >= 2 {
+                let img_total = image_candidates.len();
+                let img_step = (img_total / 100).max(1);
+                let mut sigs: Vec<(JobRecord, Vec<(u64, u64)>)> = Vec::new();
+                for (ridx, j) in image_candidates.into_iter().enumerate() {
+                    let p = Path::new(&j.source_path);
+                    let fname = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&j.source_rel_path);
+                    if ridx == 0 || ridx + 1 == img_total || (ridx + 1).is_multiple_of(img_step) {
+                        let frac = if img_total > 0 {
+                            (ridx + 1) as f64 / img_total as f64
+                        } else {
+                            1.0
+                        };
+                        on_progress(&TabDedupeProgress {
+                            queue_id: queue_id.to_string(),
+                            phase: "Perceptual images".to_string(),
+                            done: ridx + 1,
+                            total: img_total,
+                            pct: 92.0 + frac * 5.0,
+                            current_file: fname.to_string(),
+                        });
+                    }
+                    if let Some(cached_sig) = cached_perceptual.remove(&j.id) {
+                        sigs.push((j, cached_sig));
+                        continue;
+                    }
+                    if let Ok(img) = image::open(p) {
+                        let hashes = vec![compute_frame_phash_dhash(&img)];
+                        if use_hash_cache {
+                            if let Ok(fp) = capture_file_identity(p) {
+                                if let Ok(pj) = serde_json::to_string(&hashes) {
+                                    let existing_b3 = self
+                                        .scheduler
+                                        .db
+                                        .get_cached_file_hash(
+                                            &j.source_path,
+                                            fp.size_bytes,
+                                            fp.mtime_ns,
+                                        )
+                                        .ok()
+                                        .flatten()
+                                        .map(|(b3, _, _)| b3)
+                                        .unwrap_or_else(|| fp.head_hash.clone());
+                                    let _ = self.scheduler.db.upsert_cached_file_hash(
+                                        &j.source_path,
+                                        fp.size_bytes,
+                                        fp.mtime_ns,
+                                        &existing_b3,
+                                        None,
+                                        Some(&pj),
+                                    );
+                                }
+                            }
+                        }
+                        sigs.push((j, hashes));
+                    }
+                }
+                let mut used = vec![false; sigs.len()];
+                for i in 0..sigs.len() {
+                    if used[i] {
+                        continue;
+                    }
+                    let mut cluster = vec![sigs[i].0.clone()];
+                    let mut best_sim = 0.0f64;
+                    for k in (i + 1)..sigs.len() {
+                        if used[k] {
+                            continue;
+                        }
+                        let pairs = sigs[i].1.len().min(sigs[k].1.len());
+                        if pairs == 0 {
+                            continue;
+                        }
+                        let mut total_dist = 0u32;
+                        for idx in 0..pairs {
+                            let d_p = (sigs[i].1[idx].0 ^ sigs[k].1[idx].0).count_ones();
+                            let d_d = (sigs[i].1[idx].1 ^ sigs[k].1[idx].1).count_ones();
+                            total_dist += d_p.min(d_d);
+                        }
+                        let avg_dist = total_dist as f64 / pairs as f64;
+                        let sim = ((64.0 - avg_dist) / 64.0) * 100.0;
+                        if sim >= threshold_pct {
+                            used[k] = true;
+                            cluster.push(sigs[k].0.clone());
+                            best_sim = best_sim.max(sim);
+                        }
+                    }
+                    if cluster.len() >= 2 {
+                        used[i] = true;
+                        cluster.sort_by_key(|a| std::cmp::Reverse(a.input_bytes));
+                        let items = cluster
+                            .iter()
+                            .map(|j| make_tab_dedupe_item(j, "review"))
+                            .collect();
+                        out_groups.push(TabDedupeGroup {
+                            id: format!("dg-vis-{}", Uuid::new_v4().simple()),
+                            match_type: format!("Visual Match · {:.1}% similar", best_sim),
+                            similarity: best_sim,
+                            items,
+                        });
+                    }
+                }
+            }
+        }
+
+        on_progress(&TabDedupeProgress {
+            queue_id: queue_id.to_string(),
+            phase: "Completed".to_string(),
+            done: total_jobs,
+            total: total_jobs,
+            pct: 100.0,
+            current_file: String::new(),
+        });
+
+        let mut all_map: HashMap<String, Vec<TabDedupeGroup>> = self
+            .scheduler
+            .db
+            .get_workspace_json("ws_tab_dedupe_groups")?;
+        all_map.insert(queue_id.to_string(), out_groups.clone());
+        self.scheduler
+            .db
+            .set_workspace_json("ws_tab_dedupe_groups", &all_map)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(out_groups)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -701,6 +1137,152 @@ impl AppService {
         }
         self.scheduler.emit_snapshot_changed();
         Ok((ocr_hits, visual_hits))
+    }
+
+    /// Runs OCR watermark + SigLIP 2 visual tagging for all jobs in `queue_id`, invoking
+    /// `on_progress` with speed, ETA, and per-file tag updates.
+    pub fn tab_extract_watermarks_with_callback(
+        &self,
+        queue_id: &str,
+        mut on_progress: impl FnMut(&TabTagExtractProgress),
+    ) -> Result<usize, String> {
+        let jobs = self.scheduler.db.list_jobs_for_queue(queue_id)?;
+        let (ff_opt, fp_opt) = self.tool_paths();
+        let ff = ff_opt.ok_or_else(|| "FFmpeg not configured.".to_string())?;
+        let total = jobs.len();
+        let mut hits = 0usize;
+        let mut completed = 0usize;
+        let started_at = std::time::Instant::now();
+
+        for (idx, j) in jobs.into_iter().enumerate() {
+            let fname = Path::new(&j.source_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&j.source_path)
+                .to_string();
+            let pct_start = if total > 0 {
+                (idx as f64 / total as f64) * 98.0
+            } else {
+                98.0
+            };
+            let elapsed_now = started_at.elapsed().as_secs_f64();
+            let speed_now = if completed >= 1 && elapsed_now >= 0.25 {
+                Some(completed as f64 / elapsed_now)
+            } else {
+                None
+            };
+            let eta_now = speed_now.and_then(|r| {
+                let rem = total.saturating_sub(completed);
+                if rem > 0 && r > 0.0 {
+                    Some((rem as f64 / r).round() as u64)
+                } else {
+                    None
+                }
+            });
+            on_progress(&TabTagExtractProgress {
+                queue_id: queue_id.to_string(),
+                done: idx + 1,
+                completed,
+                total,
+                percent: pct_start,
+                speed_per_sec: speed_now,
+                eta_secs: eta_now,
+                current_file: Some(fname.clone()),
+                recent_file: None,
+                recent_tags: None,
+                active: true,
+            });
+
+            let mut video_tags: Vec<String> = Vec::new();
+            let mut seen_lower: HashSet<String> = HashSet::new();
+            let p = Path::new(&j.source_path);
+            if p.exists() {
+                if let Ok((fk, aid)) =
+                    ensure_path_in_catalog(&self.scheduler.db, p, fp_opt.as_deref())
+                {
+                    if let Ok(recs) =
+                        run_ocr_and_watermark_analysis(&self.scheduler.db, &ff, &fk)
+                    {
+                        hits += recs.len();
+                        for r in &recs {
+                            let t = if !r.normalized_text.trim().is_empty() {
+                                r.normalized_text.trim().to_string()
+                            } else {
+                                r.raw_text.trim().to_string()
+                            };
+                            if !t.is_empty() && seen_lower.insert(t.to_ascii_lowercase()) {
+                                video_tags.push(t);
+                            }
+                        }
+                    }
+                    if let Ok(vtags) = crate::intelligence::extract_visual_tags_for_file(
+                        &self.scheduler.db,
+                        &ff,
+                        &fk,
+                        5,
+                    ) {
+                        hits += vtags;
+                    }
+                    for t in crate::intelligence::list_extracted_tags_for_asset(
+                        &self.scheduler.db,
+                        &aid,
+                        8,
+                    ) {
+                        if seen_lower.insert(t.to_ascii_lowercase()) {
+                            video_tags.push(t);
+                        }
+                    }
+                }
+            }
+            completed += 1;
+            let elapsed = started_at.elapsed().as_secs_f64();
+            let speed = if completed >= 1 && elapsed >= 0.25 {
+                Some(completed as f64 / elapsed)
+            } else {
+                None
+            };
+            let eta = speed.and_then(|r| {
+                let rem = total.saturating_sub(completed);
+                if rem > 0 && r > 0.0 {
+                    Some((rem as f64 / r).round() as u64)
+                } else {
+                    None
+                }
+            });
+            let pct_done = if total > 0 {
+                (completed as f64 / total as f64) * 98.0
+            } else {
+                98.0
+            };
+            on_progress(&TabTagExtractProgress {
+                queue_id: queue_id.to_string(),
+                done: completed,
+                completed,
+                total,
+                percent: pct_done,
+                speed_per_sec: speed,
+                eta_secs: eta,
+                current_file: Some(fname.clone()),
+                recent_file: Some(fname),
+                recent_tags: Some(video_tags),
+                active: true,
+            });
+        }
+        on_progress(&TabTagExtractProgress {
+            queue_id: queue_id.to_string(),
+            done: total,
+            completed: total,
+            total,
+            percent: 100.0,
+            speed_per_sec: None,
+            eta_secs: None,
+            current_file: None,
+            recent_file: None,
+            recent_tags: None,
+            active: false,
+        });
+        self.scheduler.emit_snapshot_changed();
+        Ok(hits)
     }
 
     pub fn get_visual_tag_custom_vocab(&self) -> Vec<String> {

@@ -285,6 +285,7 @@ pub(in crate::ui) struct TranscodeState {
     pub(in crate::ui) detail_job_id: Option<String>,
     pub(in crate::ui) detail_job_record: Option<JobRecord>,
     pub(in crate::ui) pending_cleanup_consent: Option<PendingCleanupConsent>,
+    pub(in crate::ui) skip_confirm_replace_original_session: bool,
     pub(in crate::ui) skip_confirm_replace_larger_session: bool,
     pub(in crate::ui) replace_larger_modal: Option<ReplaceLargerModalState>,
     pub(in crate::ui) batch_resolve_open: bool,

@@ -21,23 +21,7 @@
       : checkedKeys.filter((key) => key !== fileKey);
   }
 
-  function bytes(value: number): string {
-    if (value === 0) return '0 B';
-    const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
-    let amount = value;
-    let unit = 0;
-    while (amount >= 1024 && unit < units.length - 1) { amount /= 1024; unit += 1; }
-    return `${amount.toFixed(unit === 0 ? 0 : amount >= 100 ? 1 : 2)} ${units[unit]}`;
-  }
-
-  function duration(value: number | null): string {
-    if (value == null || !Number.isFinite(value) || value === 0) return '—';
-    const seconds = Math.floor(value);
-    const hours = Math.floor(seconds / 3600);
-    const minutes = Math.floor((seconds % 3600) / 60);
-    const rest = seconds % 60;
-    return hours > 0 ? `${hours}:${String(minutes).padStart(2, '0')}:${String(rest).padStart(2, '0')}` : `${minutes}:${String(rest).padStart(2, '0')}`;
-  }
+  import { formatBytesBinary as bytes, formatDurationOrDash as duration } from './format-media';
 
   function thumbnail(path: string | null): string | null {
     if (!path) return null;

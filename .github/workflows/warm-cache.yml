@@ -1,0 +1,113 @@
+name: Warm Main Dependency Caches
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - "**/Cargo.toml"
+      - "package-lock.json"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  warm-release-cache:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos-arm64-tauri
+            platform: macos-arm64
+            os: macos-26
+            rust_target: aarch64-apple-darwin
+            edition: tauri
+          - name: macos-arm64-gpui
+            platform: macos-arm64
+            os: macos-26
+            rust_target: aarch64-apple-darwin
+            edition: gpui
+          - name: windows-x64-tauri
+            platform: windows-x64
+            os: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+            edition: tauri
+          - name: windows-x64-gpui
+            platform: windows-x64
+            os: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+            edition: gpui
+
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_LTO: "off"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Exclude build paths from Windows Defender
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $paths = @(
+            $env:GITHUB_WORKSPACE,
+            $env:RUNNER_TEMP,
+            "$env:USERPROFILE\.cargo",
+            "$env:USERPROFILE\.rustup",
+            "$env:LOCALAPPDATA\npm-cache"
+          ) | Where-Object { $_ }
+          foreach ($p in $paths) {
+            Add-MpPreference -ExclusionPath $p -ErrorAction SilentlyContinue
+          }
+
+      - name: Configure lld-link on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $llvmBin = "C:\Program Files\LLVM\bin"
+          if (Test-Path "$llvmBin\lld-link.exe") {
+            echo $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            $env:PATH = "$llvmBin;$env:PATH"
+          }
+          if (Get-Command lld-link -ErrorAction SilentlyContinue) {
+            Add-Content -Path $env:GITHUB_ENV -Value 'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link' -Encoding utf8
+            Write-Host "Enabled lld-link for Windows linking."
+          }
+
+      - name: Install Node.js 24 and build UI assets (Tauri only)
+        if: matrix.edition == 'tauri'
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Build frontend dist for Tauri context
+        if: matrix.edition == 'tauri'
+        run: |
+          npm ci
+          npm run build
+
+      - name: Install Rust 1.93.0
+        uses: dtolnay/rust-toolchain@1.93.0
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "${{ matrix.name }}"
+          key: "release-lto-off"
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Warm Tauri release dependency cache
+        if: matrix.edition == 'tauri'
+        run: cargo build --release --target ${{ matrix.rust_target }} -p media-shack --bin media-shack --bin video-recover
+
+      - name: Warm GPUI release dependency cache
+        if: matrix.edition == 'gpui'
+        run: cargo build --release --target ${{ matrix.rust_target }} -p media-shack-gpui -p media-shack --bin video-recover

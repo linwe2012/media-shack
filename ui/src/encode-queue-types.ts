@@ -11,6 +11,8 @@ export type EncodeQueueRow = {
   metricPercent: number;
   metricLabel: string;
   shared: string;
+  duplicateContentCount?: number;
+  reusedFrom?: string | null;
   codec: string;
   modernCodec: boolean;
   iconKind: 'running' | 'done' | 'failed' | 'paused' | 'waiting';

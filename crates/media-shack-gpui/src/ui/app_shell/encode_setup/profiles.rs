@@ -82,6 +82,21 @@ impl MediaShackApp {
                                                         "Applied queue settings to {n} waiting item(s)."
                                                     ));
                                                     this.reload_meta_only(cx);
+                                                    this.ensure_tab_rows_loaded(
+                                                        &qid_apply_waiting,
+                                                        true,
+                                                        cx,
+                                                    );
+                                                    this.ensure_queue_jobs_loaded(
+                                                        &qid_apply_waiting,
+                                                        true,
+                                                        cx,
+                                                    );
+                                                    if let Some(did) =
+                                                        this.transcode.detail_job_id.clone()
+                                                    {
+                                                        this.reload_detail_job(&did, cx);
+                                                    }
                                                 }
                                                 Err(e) => {
                                                     this.status_message = Some(e);
@@ -149,7 +164,7 @@ impl MediaShackApp {
                     .hover(|s| s.border_color(Palette::accent_border()))
                     .text_xs()
                     .text_color(Palette::text())
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         if profiles_cycle.is_empty() {
                             this.status_message = Some(
                                 "No saved Workflow Profiles yet — using Custom / Queue Settings."
@@ -166,20 +181,13 @@ impl MediaShackApp {
                                     .map(|p| p.id.as_str())
                             }
                         };
-                        if let Ok(updated) = this
+                        if this
                             .backend
                             .apply_profile_to_queue(&qid_cycle_profile, next_pid)
+                            .is_ok()
                         {
-                            let max_c = updated.recipe.codec.crf_range().1 as f32;
-                            this.transcode.crf_slider.update(cx, |st, cx| {
-                                st.set_range_and_value(
-                                    0.0,
-                                    max_c,
-                                    updated.recipe.crf as f32,
-                                    cx,
-                                );
-                            });
                             this.reload_meta_only(cx);
+                            this.sync_active_tab_setup_controls(window, cx);
                         }
                     }))
                     .child(

@@ -316,6 +316,12 @@ pub fn reconcile_queue_rescan_identities_with_status(
         on_progress(total_bytes, total_bytes);
     }
 
+    let queue = db.get_queue(queue_id)?;
+    let mut reserved_dests: HashSet<String> = all_jobs
+        .iter()
+        .map(|j| j.destination_path.to_ascii_lowercase())
+        .collect();
+
     let active_paths: HashSet<String> = all_jobs
         .iter()
         .filter(|j| is_active(&j.status))
@@ -334,10 +340,13 @@ pub fn reconcile_queue_rescan_identities_with_status(
     }
 
     let mut prunable_ids: HashSet<String> = HashSet::new();
+    // Displaced source groups: (old_path_key, source_group, was_same_path_mismatch)
+    let mut displaced_groups: Vec<(String, SourceGroup<'_>, bool)> = Vec::new();
+    let mut unmatched_same_path_legacy_paths: HashSet<String> = HashSet::new();
 
-    // First handle identities at paths that are still present. When a file at the same path
-    // was replaced with different bytes, prune the stale non-active rows so the caller creates
-    // a single fresh Listed row without leaving duplicate old rows behind.
+    // Pass A: handle identities at paths that are still present. Unchanged files are a no-op
+    // (no DB rewrite and updated_count stays 0). Non-matching same-path groups enter displaced
+    // move/swap matching before deciding whether to prune and mark content_changed.
     for (path_key, group) in &by_source_path {
         let Some(current) = report.fingerprints_by_path.get(path_key) else {
             continue;
@@ -352,18 +361,20 @@ pub fn reconcile_queue_rescan_identities_with_status(
         for source_group in source_groups {
             if identity_matches_expected(&source_group.fingerprint, current) {
                 any_match = true;
+                let mut updates: Vec<RescanJobReferenceUpdate> = Vec::new();
                 for job in &source_group.jobs {
                     matched_job_ids.insert(job.id.clone());
                     if job_needs_reprobe(job, current) {
                         report.stale_probe_job_ids.insert(job.id.clone());
                     }
-                }
-                let updates: Vec<RescanJobReferenceUpdate> = source_group
-                    .jobs
-                    .iter()
-                    .map(|job| {
-                        let replaces_same_path = job.destination_path == job.source_path;
-                        RescanJobReferenceUpdate {
+                    let replaces_same_path = job.destination_path == job.source_path;
+                    let update_output = replaces_same_path
+                        && (job.status == JobStatus::Completed || job.output_fingerprint.is_some());
+                    let source_changed = job.source_fingerprint.as_ref() != Some(current);
+                    let output_changed =
+                        update_output && job.output_fingerprint.as_ref() != Some(current);
+                    if source_changed || output_changed {
+                        updates.push(RescanJobReferenceUpdate {
                             job_id: job.id.clone(),
                             old_source_path: job.source_path.clone(),
                             expected_source_fingerprint: job.source_fingerprint.clone(),
@@ -373,18 +384,20 @@ pub fn reconcile_queue_rescan_identities_with_status(
                             new_source_fingerprint: Some(current.clone()),
                             old_destination_path: job.destination_path.clone(),
                             expected_output_fingerprint: job.output_fingerprint.clone(),
-                            new_destination_path: replaces_same_path
+                            new_destination_path: update_output
                                 .then(|| job.destination_path.clone()),
-                            new_output_fingerprint: replaces_same_path.then(|| current.clone()),
-                        }
-                    })
-                    .collect();
-                if db.relink_rescan_reference_group(&updates, current)? {
+                            new_output_fingerprint: update_output.then(|| current.clone()),
+                        });
+                    }
+                }
+                if !updates.is_empty() && db.relink_rescan_reference_group(&updates, current)? {
                     for update in updates {
                         report.relinked_job_ids.insert(update.job_id);
                         report.updated_count += 1;
                     }
                 }
+            } else {
+                displaced_groups.push((path_key.clone(), source_group, true));
             }
         }
         // Backfill legacy rows imported before fingerprinting existed when their recorded size
@@ -408,6 +421,9 @@ pub fn reconcile_queue_rescan_identities_with_status(
                     .iter()
                     .map(|job| {
                         let replaces_same_path = job.destination_path == job.source_path;
+                        let update_output = replaces_same_path
+                            && (job.status == JobStatus::Completed
+                                || job.output_fingerprint.is_some());
                         RescanJobReferenceUpdate {
                             job_id: job.id.clone(),
                             old_source_path: job.source_path.clone(),
@@ -418,9 +434,9 @@ pub fn reconcile_queue_rescan_identities_with_status(
                             new_source_fingerprint: Some(current.clone()),
                             old_destination_path: job.destination_path.clone(),
                             expected_output_fingerprint: job.output_fingerprint.clone(),
-                            new_destination_path: replaces_same_path
+                            new_destination_path: update_output
                                 .then(|| job.destination_path.clone()),
-                            new_output_fingerprint: replaces_same_path.then(|| current.clone()),
+                            new_output_fingerprint: update_output.then(|| current.clone()),
                         }
                     })
                     .collect();
@@ -434,17 +450,27 @@ pub fn reconcile_queue_rescan_identities_with_status(
         }
         if any_match {
             report.suppress_new_import_paths.insert(path_key.clone());
+            // Prune any remaining legacy (fingerprintless) non-active rows at this matched path.
             for job in group {
-                if !matched_job_ids.contains(&job.id) && !is_active(&job.status) {
+                if job.source_fingerprint.is_none()
+                    && !matched_job_ids.contains(&job.id)
+                    && !is_active(&job.status)
+                {
                     prunable_ids.insert(job.id.clone());
                 }
             }
         } else {
-            report.content_changed_paths.insert(path_key.clone());
+            // Any legacy (fingerprintless) non-active rows at a content-changed path cannot
+            // participate in move matching and should be pruned.
+            let mut had_legacy = false;
             for job in group {
-                if !is_active(&job.status) {
+                if job.source_fingerprint.is_none() && !is_active(&job.status) {
                     prunable_ids.insert(job.id.clone());
+                    had_legacy = true;
                 }
+            }
+            if had_legacy {
+                unmatched_same_path_legacy_paths.insert(path_key.clone());
             }
         }
     }
@@ -502,74 +528,31 @@ pub fn reconcile_queue_rescan_identities_with_status(
         }
     }
 
-    // Build missing source groups by distinct old path and expected identity. Variants at one
-    // source are a single group; unmatched non-active missing rows are pruned.
-    let mut missing_groups = Vec::new();
+    // Add missing source groups into displaced_groups alongside non-matching same-path groups
+    // so renames, moves, and swaps (A <-> B) are all resolved uniformly.
     for (path_key, group) in &by_source_path {
         if !missing_source_paths.contains(path_key) {
             continue;
         }
         for source_group in group_jobs_by_source_identity(group) {
-            missing_groups.push((path_key.clone(), source_group));
+            displaced_groups.push((path_key.clone(), source_group, false));
         }
     }
     let mut claimed_paths: HashSet<String> = report.suppress_new_import_paths.clone();
-    for (old_path, source_group) in &missing_groups {
-        ensure_legacy_full_blake3_for_size(
-            db,
-            &mut report.fingerprints_by_path,
-            &claimed_paths,
-            &source_group.fingerprint,
-            cancel_flag,
-            status,
-            files_done,
-            files_total,
-            hashed_files,
-            cached_files,
-            processed,
-            total_bytes,
-        )?;
-        if source_group.jobs.iter().any(|job| is_active(&job.status)) {
-            for job in &source_group.jobs {
-                report.preserved_missing_job_ids.insert(job.id.clone());
-            }
-            let active_matches: Vec<String> = report
-                .fingerprints_by_path
-                .iter()
-                .filter(|(_, fp)| identity_matches_expected(&source_group.fingerprint, fp))
-                .map(|(path, _)| path.clone())
-                .collect();
-            if active_matches.len() == 1 {
-                report
-                    .suppress_new_import_paths
-                    .insert(active_matches[0].clone());
-            } else if active_matches.len() > 1 {
-                report.ambiguous_paths.extend(active_matches);
-            }
-            continue;
-        }
-        let old_count = all_reference_path_count(&jobs, &source_group.fingerprint);
-        let matches: Vec<String> = report
-            .fingerprints_by_path
-            .iter()
-            .filter(|(_, fp)| identity_matches_expected(&source_group.fingerprint, fp))
-            .map(|(path, _)| path.clone())
-            .collect();
-        if old_count != 1
-            || matches.len() != 1
-            || claimed_paths.contains(&matches.first().cloned().unwrap_or_default())
-            || active_paths.contains(&matches.first().cloned().unwrap_or_default())
-        {
-            for job in &source_group.jobs {
-                prunable_ids.insert(job.id.clone());
-            }
-            continue;
-        }
-        let new_path = matches[0].clone();
+    let mut resolved_displaced: Vec<bool> = vec![false; displaced_groups.len()];
+
+    // Helper closure to build and commit a relink update for a displaced source group.
+    let mut relink_displaced_group = |old_path: &str,
+                                      source_group: &SourceGroup<'_>,
+                                      new_path: String,
+                                      claimed_paths: &mut HashSet<String>,
+                                      report: &mut QueueRescanIdentityReport|
+     -> Result<(), String> {
         let current = report
             .fingerprints_by_path
             .get(&new_path)
-            .expect("candidate fingerprint exists");
+            .expect("candidate fingerprint exists")
+            .clone();
         let root = scanned_roots
             .iter()
             .filter(|root| Path::new(&new_path).starts_with(root))
@@ -588,6 +571,41 @@ pub fn reconcile_queue_rescan_identities_with_status(
             .iter()
             .map(|job| {
                 let replaces_same_path = job.destination_path == job.source_path;
+                let update_output = replaces_same_path
+                    && (job.status == JobStatus::Completed || job.output_fingerprint.is_some());
+                let new_destination_path = if replaces_same_path {
+                    Some(new_path.clone())
+                } else if job.status.is_pending_editable() {
+                    if let Some(ref q) = queue {
+                        reserved_dests.remove(&job.destination_path.to_ascii_lowercase());
+                        let dest_root = q
+                            .destination_root
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| {
+                                Path::new(&new_path)
+                                    .parent()
+                                    .filter(|p| !p.as_os_str().is_empty())
+                                    .unwrap_or_else(|| Path::new("."))
+                                    .to_path_buf()
+                            });
+                        crate::planner::resolve_destination_path_with_config(
+                            Path::new(&new_path),
+                            Path::new(&new_rel),
+                            &dest_root,
+                            &job.recipe,
+                            &q.output_config,
+                            &mut reserved_dests,
+                        )
+                        .ok()
+                        .map(|p| p.to_string_lossy().to_string())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 RescanJobReferenceUpdate {
                     job_id: job.id.clone(),
                     old_source_path: job.source_path.clone(),
@@ -598,19 +616,19 @@ pub fn reconcile_queue_rescan_identities_with_status(
                     new_source_fingerprint: Some(current.clone()),
                     old_destination_path: job.destination_path.clone(),
                     expected_output_fingerprint: job.output_fingerprint.clone(),
-                    new_destination_path: replaces_same_path.then(|| new_path.clone()),
-                    new_output_fingerprint: replaces_same_path.then(|| current.clone()),
+                    new_destination_path,
+                    new_output_fingerprint: update_output.then(|| current.clone()),
                 }
             })
             .collect();
-        if db.relink_rescan_reference_group(&updates, current)? {
+        if db.relink_rescan_reference_group(&updates, &current)? {
             for update in updates {
                 report.relinked_job_ids.insert(update.job_id);
                 report.suppress_new_import_paths.insert(new_path.clone());
                 claimed_paths.insert(new_path.clone());
                 report
                     .relinked_paths
-                    .insert(old_path.clone(), new_path.clone());
+                    .insert(old_path.to_string(), new_path.clone());
                 report.updated_count += 1;
             }
         } else {
@@ -619,6 +637,184 @@ pub fn reconcile_queue_rescan_identities_with_status(
             }
             report.suppress_new_import_paths.insert(new_path.clone());
             claimed_paths.insert(new_path);
+        }
+        Ok(())
+    };
+
+    // First preserve any active in-flight displaced groups (never relink or prune active jobs).
+    for (idx, (_old_path, source_group, _was_same_path)) in displaced_groups.iter().enumerate() {
+        if source_group.jobs.iter().any(|job| is_active(&job.status)) {
+            resolved_displaced[idx] = true;
+            for job in &source_group.jobs {
+                report.preserved_missing_job_ids.insert(job.id.clone());
+            }
+            let active_matches: Vec<String> = report
+                .fingerprints_by_path
+                .iter()
+                .filter(|(path, fp)| {
+                    !claimed_paths.contains(*path)
+                        && identity_matches_expected(&source_group.fingerprint, fp)
+                })
+                .map(|(path, _)| path.clone())
+                .collect();
+            if active_matches.len() == 1 {
+                report
+                    .suppress_new_import_paths
+                    .insert(active_matches[0].clone());
+                claimed_paths.insert(active_matches[0].clone());
+            } else if active_matches.len() > 1 {
+                report.ambiguous_paths.extend(active_matches);
+            }
+        }
+    }
+
+    // Ensure legacy full_blake3 hashes are computed before move matching.
+    for (idx, (_old_path, source_group, _was_same_path)) in displaced_groups.iter().enumerate() {
+        if resolved_displaced[idx] {
+            continue;
+        }
+        ensure_legacy_full_blake3_for_size(
+            db,
+            &mut report.fingerprints_by_path,
+            &claimed_paths,
+            &source_group.fingerprint,
+            cancel_flag,
+            status,
+            files_done,
+            files_total,
+            hashed_files,
+            cached_files,
+            processed,
+            total_bytes,
+        )?;
+    }
+
+    // Pass B1: match displaced groups by native OS (volume_id, file_id) + matching content
+    // against unclaimed, non-active paths first. This cleanly resolves same-volume renames even
+    // when duplicate copies exist on disk, as well as A <-> B file swaps.
+    let mut displaced_native_counts: HashMap<(&str, &str), usize> = HashMap::new();
+    for (idx, (_old_path, source_group, _was_same_path)) in displaced_groups.iter().enumerate() {
+        if resolved_displaced[idx] {
+            continue;
+        }
+        if !source_group.fingerprint.volume_id.is_empty()
+            && !source_group.fingerprint.file_id.is_empty()
+        {
+            *displaced_native_counts
+                .entry((
+                    source_group.fingerprint.volume_id.as_str(),
+                    source_group.fingerprint.file_id.as_str(),
+                ))
+                .or_insert(0) += 1;
+        }
+    }
+    for (idx, (old_path, source_group, _was_same_path)) in displaced_groups.iter().enumerate() {
+        if resolved_displaced[idx] {
+            continue;
+        }
+        if source_group.fingerprint.volume_id.is_empty()
+            || source_group.fingerprint.file_id.is_empty()
+        {
+            continue;
+        }
+        let native_key = (
+            source_group.fingerprint.volume_id.as_str(),
+            source_group.fingerprint.file_id.as_str(),
+        );
+        if displaced_native_counts
+            .get(&native_key)
+            .copied()
+            .unwrap_or(0)
+            != 1
+        {
+            continue;
+        }
+        let native_matches: Vec<String> = report
+            .fingerprints_by_path
+            .iter()
+            .filter(|(path, fp)| {
+                !claimed_paths.contains(*path)
+                    && !active_paths.contains(*path)
+                    && native_id_matches(&source_group.fingerprint, fp)
+                    && identity_matches_expected(&source_group.fingerprint, fp)
+            })
+            .map(|(path, _)| path.clone())
+            .collect();
+        if native_matches.len() == 1 {
+            relink_displaced_group(
+                old_path,
+                source_group,
+                native_matches[0].clone(),
+                &mut claimed_paths,
+                &mut report,
+            )?;
+            resolved_displaced[idx] = true;
+        }
+    }
+
+    // Pass B2: fall back to cross-volume content-hash matching using only remaining unmatched
+    // displaced groups and unclaimed, non-active candidate paths.
+    let mut b2_candidates: Vec<(usize, String)> = Vec::new();
+    for (idx, (_old_path, source_group, _was_same_path)) in displaced_groups.iter().enumerate() {
+        if resolved_displaced[idx] {
+            continue;
+        }
+        let unmatched_old_count = displaced_groups
+            .iter()
+            .enumerate()
+            .filter(|(other_idx, (_, other_group, _))| {
+                !resolved_displaced[*other_idx]
+                    && identity_matches_expected(&source_group.fingerprint, &other_group.fingerprint)
+            })
+            .count();
+        let unclaimed_matches: Vec<String> = report
+            .fingerprints_by_path
+            .iter()
+            .filter(|(path, fp)| {
+                !claimed_paths.contains(*path)
+                    && !active_paths.contains(*path)
+                    && identity_matches_expected(&source_group.fingerprint, fp)
+            })
+            .map(|(path, _)| path.clone())
+            .collect();
+        if unmatched_old_count == 1 && unclaimed_matches.len() == 1 {
+            b2_candidates.push((idx, unclaimed_matches[0].clone()));
+        }
+    }
+    for (idx, new_path) in b2_candidates {
+        if resolved_displaced[idx]
+            || claimed_paths.contains(&new_path)
+            || active_paths.contains(&new_path)
+        {
+            continue;
+        }
+        let (old_path, source_group, _) = &displaced_groups[idx];
+        relink_displaced_group(
+            old_path,
+            source_group,
+            new_path,
+            &mut claimed_paths,
+            &mut report,
+        )?;
+        resolved_displaced[idx] = true;
+    }
+
+    // Pass B3: prune still-unmatched displaced groups and mark unclaimed same-path mismatches
+    // as content_changed so the caller imports the new file at that path.
+    for (idx, (old_path, source_group, was_same_path)) in displaced_groups.iter().enumerate() {
+        if resolved_displaced[idx] {
+            continue;
+        }
+        for job in &source_group.jobs {
+            prunable_ids.insert(job.id.clone());
+        }
+        if *was_same_path && !claimed_paths.contains(old_path) {
+            report.content_changed_paths.insert(old_path.clone());
+        }
+    }
+    for path_key in unmatched_same_path_legacy_paths {
+        if !claimed_paths.contains(&path_key) {
+            report.content_changed_paths.insert(path_key);
         }
     }
 
@@ -660,10 +856,14 @@ pub fn reconcile_queue_rescan_identities_with_status(
     }
 
     // Completed outputs may be moved independently from their source. Relink only when the
-    // surviving job's output identity has a unique missing prior path and unique candidate.
+    // surviving job's output identity has a unique missing prior path and unique unclaimed
+    // candidate. Skip ReplaceOriginal jobs already relinked in Pass B.
     let mut missing_outputs: HashMap<(String, String), Vec<&JobRecord>> = HashMap::new();
     for job in &jobs {
         if prunable_ids.contains(&job.id) {
+            continue;
+        }
+        if job.source_path == job.destination_path && report.relinked_job_ids.contains(&job.id) {
             continue;
         }
         if job.status == JobStatus::Completed
@@ -717,25 +917,43 @@ pub fn reconcile_queue_rescan_identities_with_status(
             processed,
             total_bytes,
         )?;
-        let old_count = all_reference_path_count(&jobs, expected);
-        let candidates: Vec<String> = report
+        let native_candidates: Vec<String> = report
             .fingerprints_by_path
             .iter()
-            .filter(|(_, fp)| identity_matches_expected(expected, fp))
+            .filter(|(path, fp)| {
+                !claimed_paths.contains(*path)
+                    && !active_paths.contains(*path)
+                    && native_id_matches(expected, fp)
+                    && identity_matches_expected(expected, fp)
+            })
             .map(|(path, _)| path.clone())
             .collect();
-        if old_count != 1
-            || candidates.len() != 1
-            || claimed_paths.contains(&candidates.first().cloned().unwrap_or_default())
-            || active_paths.contains(&candidates.first().cloned().unwrap_or_default())
-        {
+        let new_path_opt = if native_candidates.len() == 1 {
+            Some(native_candidates[0].clone())
+        } else {
+            let old_count = all_reference_path_count(&jobs, expected);
+            let candidates: Vec<String> = report
+                .fingerprints_by_path
+                .iter()
+                .filter(|(path, fp)| {
+                    !claimed_paths.contains(*path)
+                        && !active_paths.contains(*path)
+                        && identity_matches_expected(expected, fp)
+                })
+                .map(|(path, _)| path.clone())
+                .collect();
+            if old_count == 1 && candidates.len() == 1 {
+                Some(candidates[0].clone())
+            } else {
+                None
+            }
+        };
+        let Some(new_path) = new_path_opt else {
             for job in &output_jobs {
                 report.preserved_missing_job_ids.insert(job.id.clone());
             }
-            report.ambiguous_paths.extend(candidates);
             continue;
-        }
-        let new_path = candidates[0].clone();
+        };
         let current = report
             .fingerprints_by_path
             .get(&new_path)
@@ -1121,6 +1339,13 @@ fn identity_matches_expected(expected: &SourceFingerprint, current: &SourceFinge
     } else {
         native_and_metadata_match(expected, current)
     }
+}
+
+fn native_id_matches(a: &SourceFingerprint, b: &SourceFingerprint) -> bool {
+    !a.volume_id.is_empty()
+        && !a.file_id.is_empty()
+        && a.volume_id == b.volume_id
+        && a.file_id == b.file_id
 }
 
 fn native_and_metadata_match(a: &SourceFingerprint, b: &SourceFingerprint) -> bool {
@@ -2032,5 +2257,196 @@ mod tests {
         let b_key = crate::catalog::normalize_display_path(&b);
         assert!(report.fingerprints_by_path.get(&a_key).unwrap().full_blake3.is_none());
         assert!(report.fingerprints_by_path.get(&b_key).unwrap().full_blake3.is_none());
+    }
+
+    #[test]
+    fn noop_rescan_does_not_count_unchanged_files_as_updated() {
+        let (temp, db, queue_id) = db();
+        let root = temp.path().join("media");
+        std::fs::create_dir_all(&root).unwrap();
+        let clip = root.join("clip.mp4");
+        std::fs::write(&clip, b"unchanged video bytes").unwrap();
+        let fp = capture_file_identity_with_hash_cache(&db, &clip, None, None).unwrap();
+        let row = job(&queue_id, &clip, fp, JobStatus::Listed);
+        db.upsert_job(&row).unwrap();
+
+        let report = reconcile_queue_rescan_identities(
+            &db,
+            &queue_id,
+            &[root],
+            &[clip.clone()],
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(report.updated_count, 0);
+        assert!(report.relinked_job_ids.is_empty());
+        assert!(report.content_changed_paths.is_empty());
+        assert!(report.pruned_missing_job_ids.is_empty());
+        assert!(report
+            .suppress_new_import_paths
+            .contains(&crate::catalog::normalize_display_path(&clip)));
+    }
+
+    #[test]
+    fn same_volume_rename_relinks_even_when_duplicate_copy_exists() {
+        let (temp, db, queue_id) = db();
+        let root = temp.path().join("media");
+        std::fs::create_dir_all(&root).unwrap();
+        let orig = root.join("orig.mp4");
+        let dup = root.join("dup.mp4");
+        std::fs::write(&orig, b"identical duplicate content").unwrap();
+        std::fs::write(&dup, b"identical duplicate content").unwrap();
+        let orig_fp = capture_file_identity_with_hash_cache(&db, &orig, None, None).unwrap();
+        let dup_fp = capture_file_identity_with_hash_cache(&db, &dup, None, None).unwrap();
+
+        let orig_job = job(&queue_id, &orig, orig_fp, JobStatus::Completed);
+        let dup_job = job(&queue_id, &dup, dup_fp, JobStatus::Listed);
+        db.upsert_job(&orig_job).unwrap();
+        db.upsert_job(&dup_job).unwrap();
+
+        // Rename orig -> renamed on the same volume while dup stays untouched.
+        let renamed = root.join("renamed.mp4");
+        std::fs::rename(&orig, &renamed).unwrap();
+
+        let report = reconcile_queue_rescan_identities(
+            &db,
+            &queue_id,
+            &[root],
+            &[renamed.clone(), dup.clone()],
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(report.relinked_job_ids.contains(&orig_job.id));
+        assert!(report.pruned_missing_job_ids.is_empty());
+        assert_eq!(
+            db.get_job(&orig_job.id).unwrap().unwrap().source_path,
+            crate::catalog::normalize_display_path(&renamed)
+        );
+        assert_eq!(
+            db.get_job(&dup_job.id).unwrap().unwrap().source_path,
+            crate::catalog::normalize_display_path(&dup)
+        );
+    }
+
+    #[test]
+    fn swapped_files_preserve_both_histories_without_pruning() {
+        let (temp, db, queue_id) = db();
+        let root = temp.path().join("media");
+        std::fs::create_dir_all(&root).unwrap();
+        let a = root.join("a.mp4");
+        let b = root.join("b.mp4");
+        let tmp = root.join("tmp.mp4");
+        std::fs::write(&a, b"content alpha").unwrap();
+        std::fs::write(&b, b"content beta!").unwrap();
+        let fp_a = capture_file_identity_with_hash_cache(&db, &a, None, None).unwrap();
+        let fp_b = capture_file_identity_with_hash_cache(&db, &b, None, None).unwrap();
+
+        let mut job_a = job(&queue_id, &a, fp_a, JobStatus::Completed);
+        job_a.status_reason = Some("history A".to_string());
+        let mut job_b = job(&queue_id, &b, fp_b, JobStatus::Completed);
+        job_b.status_reason = Some("history B".to_string());
+        db.upsert_job(&job_a).unwrap();
+        db.upsert_job(&job_b).unwrap();
+
+        // Swap A <-> B on disk.
+        std::fs::rename(&a, &tmp).unwrap();
+        std::fs::rename(&b, &a).unwrap();
+        std::fs::rename(&tmp, &b).unwrap();
+
+        let report = reconcile_queue_rescan_identities(
+            &db,
+            &queue_id,
+            &[root],
+            &[a.clone(), b.clone()],
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(report.relinked_job_ids.contains(&job_a.id));
+        assert!(report.relinked_job_ids.contains(&job_b.id));
+        assert!(report.pruned_missing_job_ids.is_empty());
+        assert!(report.content_changed_paths.is_empty());
+        let loaded_a = db.get_job(&job_a.id).unwrap().unwrap();
+        let loaded_b = db.get_job(&job_b.id).unwrap().unwrap();
+        assert_eq!(loaded_a.source_path, crate::catalog::normalize_display_path(&b));
+        assert_eq!(loaded_a.status_reason.as_deref(), Some("history A"));
+        assert_eq!(loaded_b.source_path, crate::catalog::normalize_display_path(&a));
+        assert_eq!(loaded_b.status_reason.as_deref(), Some("history B"));
+    }
+
+    #[test]
+    fn moved_replace_original_job_relinks_cleanly_without_ambiguous_or_preserved_missing() {
+        let (temp, db, queue_id) = db();
+        let root = temp.path().join("media");
+        std::fs::create_dir_all(&root).unwrap();
+        let old = root.join("replaced.mp4");
+        let moved = root.join("replaced-moved.mp4");
+        std::fs::write(&old, b"replaced output bytes").unwrap();
+        let fp = capture_file_identity_with_hash_cache(&db, &old, None, None).unwrap();
+
+        let mut row = job(&queue_id, &old, fp.clone(), JobStatus::Completed);
+        row.output_mode = OutputMode::ReplaceOriginal;
+        row.destination_path = old.to_string_lossy().to_string();
+        row.output_fingerprint = Some(fp);
+        db.upsert_job(&row).unwrap();
+
+        std::fs::rename(&old, &moved).unwrap();
+
+        let report = reconcile_queue_rescan_identities(
+            &db,
+            &queue_id,
+            &[root],
+            &[moved.clone()],
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(report.relinked_job_ids.contains(&row.id));
+        assert!(report.preserved_missing_job_ids.is_empty());
+        assert!(report.ambiguous_paths.is_empty());
+        assert!(report.pruned_missing_job_ids.is_empty());
+        let loaded = db.get_job(&row.id).unwrap().unwrap();
+        let moved_norm = crate::catalog::normalize_display_path(&moved);
+        assert_eq!(loaded.source_path, moved_norm);
+        assert_eq!(loaded.destination_path, moved_norm);
+    }
+
+    #[test]
+    fn moved_pending_job_recomputes_destination_path() {
+        let (temp, db, queue_id) = db();
+        let root = temp.path().join("media");
+        let sub_a = root.join("a");
+        let sub_b = root.join("b");
+        std::fs::create_dir_all(&sub_a).unwrap();
+        std::fs::create_dir_all(&sub_b).unwrap();
+        let old = sub_a.join("clip.mp4");
+        let moved = sub_b.join("clip_renamed.mp4");
+        std::fs::write(&old, b"pending clip bytes").unwrap();
+        let fp = capture_file_identity_with_hash_cache(&db, &old, None, None).unwrap();
+
+        let pending = job(&queue_id, &old, fp, JobStatus::Listed);
+        db.upsert_job(&pending).unwrap();
+
+        std::fs::rename(&old, &moved).unwrap();
+
+        let report = reconcile_queue_rescan_identities(
+            &db,
+            &queue_id,
+            &[root],
+            &[moved.clone()],
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(report.relinked_job_ids.contains(&pending.id));
+        let loaded = db.get_job(&pending.id).unwrap().unwrap();
+        assert_eq!(loaded.source_path, crate::catalog::normalize_display_path(&moved));
+        assert!(
+            loaded.destination_path.contains("clip_renamed"),
+            "expected destination_path to update for moved pending job, got: {}",
+            loaded.destination_path
+        );
     }
 }

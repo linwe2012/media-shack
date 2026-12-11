@@ -910,6 +910,134 @@ impl Database {
         Ok(items.pop())
     }
 
+    /// Targeted indexed lookup for a job matching `media_path` across `source_path`,
+    /// `destination_path`, or an active staged/partial output path.
+    /// When `job_id` is provided, only that job is inspected.
+    pub fn find_job_by_media_path(
+        &self,
+        media_path: &str,
+        job_id: Option<&str>,
+    ) -> Result<Option<JobRecord>, String> {
+        let target = std::path::Path::new(media_path);
+        let path_matches_job = |j: &JobRecord| -> bool {
+            std::path::Path::new(&j.source_path) == target
+                || std::path::Path::new(&j.destination_path) == target
+                || j.staged_path.as_deref() == Some(media_path)
+                || j.staged_path.as_deref().map(std::path::Path::new) == Some(target)
+        };
+
+        if let Some(jid) = job_id {
+            return Ok(self.get_job(jid)?.filter(path_matches_job));
+        }
+
+        let normalized = crate::catalog::normalize_display_path(target);
+        let candidates: Vec<&str> = if normalized != media_path {
+            vec![media_path, normalized.as_str()]
+        } else {
+            vec![media_path]
+        };
+
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, queue_id, batch_id, position, source_path, source_rel_path,
+                        source_root, source_fingerprint_json, destination_path, dest_volume_id,
+                        recipe_json, compat_overrides_json, status, status_reason,
+                        probe_json, plan_json, input_bytes, output_bytes, error_stage,
+                        error_message, diagnostics, cleanup_policy, cleanup_outcome,
+                        cleanup_error, consent_id, full_decode_verified, min_savings_enabled,
+                        min_savings_pct, tool_versions, current_attempt_id, created_at,
+                        updated_at, completed_at, output_fingerprint_json,
+                        output_mode, replace_behavior,
+                        COALESCE(
+                            (SELECT pi.staged_path FROM publish_intents pi
+                             WHERE pi.job_id = jobs.id
+                               AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
+                             ORDER BY pi.updated_at DESC LIMIT 1),
+                            (SELECT ja.partial_path FROM job_attempts ja
+                             WHERE ja.job_id = jobs.id AND ja.status = 'encoded'
+                             ORDER BY ja.started_at DESC LIMIT 1)
+                        ) AS active_staged_path,
+                        (SELECT pi.staged_size FROM publish_intents pi
+                         WHERE pi.job_id = jobs.id
+                           AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
+                         ORDER BY pi.updated_at DESC LIMIT 1) AS active_staged_size,
+                        min_savings_mb,
+                        encode_elapsed_secs
+                 FROM jobs
+                 WHERE source_path = ?1
+                    OR destination_path = ?1
+                    OR id IN (
+                        SELECT pi.job_id FROM publish_intents pi
+                        WHERE pi.staged_path = ?1
+                          AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
+                    )
+                    OR id IN (
+                        SELECT ja.job_id FROM job_attempts ja
+                        WHERE ja.partial_path = ?1
+                          AND ja.status = 'encoded'
+                    )
+                 LIMIT 1",
+            )
+            .map_err(|e| e.to_string())?;
+
+        for cand in candidates {
+            let mut items = Self::collect_jobs(&mut stmt, params![cand])?;
+            if let Some(job) = items.pop() {
+                if path_matches_job(&job) {
+                    return Ok(Some(job));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Lightweight indexed existence check for whether `media_path` belongs to any job's
+    /// `source_path`, `destination_path`, or (when `include_staged` is true) active staged output.
+    pub fn is_authorized_job_media_path(
+        &self,
+        media_path: &str,
+        include_staged: bool,
+    ) -> Result<bool, String> {
+        let target = std::path::Path::new(media_path);
+        let normalized = crate::catalog::normalize_display_path(target);
+        let candidates: Vec<&str> = if normalized != media_path {
+            vec![media_path, normalized.as_str()]
+        } else {
+            vec![media_path]
+        };
+
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let sql = if include_staged {
+            "SELECT EXISTS(
+                SELECT 1 FROM jobs WHERE source_path = ?1 OR destination_path = ?1
+                UNION ALL
+                SELECT 1 FROM publish_intents
+                 WHERE staged_path = ?1
+                   AND state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
+                UNION ALL
+                SELECT 1 FROM job_attempts
+                 WHERE partial_path = ?1
+                   AND status = 'encoded'
+                LIMIT 1
+            )"
+        } else {
+            "SELECT EXISTS(
+                SELECT 1 FROM jobs WHERE source_path = ?1 OR destination_path = ?1 LIMIT 1
+            )"
+        };
+        let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+        for cand in candidates {
+            let found: i64 = stmt
+                .query_row(params![cand], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            if found != 0 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn collect_jobs<P: rusqlite::Params>(
         stmt: &mut rusqlite::Statement<'_>,
         p: P,
@@ -1699,4 +1827,166 @@ impl Database {
             .map_err(|e| e.to_string())
     }
 
+    /// Fast check for whether another job in the same queue shares the exact same `input_bytes`.
+    pub fn has_same_size_sibling_in_queue(
+        &self,
+        queue_id: &str,
+        exclude_job_id: &str,
+        input_bytes: u64,
+    ) -> Result<bool, String> {
+        if input_bytes == 0 {
+            return Ok(false);
+        }
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let exists: i64 = conn
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM jobs
+                    WHERE queue_id = ?1 AND id != ?2 AND input_bytes = ?3
+                    LIMIT 1
+                 )",
+                params![queue_id, exclude_job_id, input_bytes as i64],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(exists != 0)
+    }
+}
+
+#[cfg(test)]
+mod media_path_tests {
+    use super::*;
+    use uuid::Uuid;
+
+    fn make_test_job(queue_id: &str, id: &str, src: &str, dst: &str) -> JobRecord {
+        let now = Utc::now().timestamp();
+        JobRecord {
+            id: id.to_string(),
+            queue_id: queue_id.to_string(),
+            batch_id: "batch-1".to_string(),
+            position: 0,
+            source_path: src.to_string(),
+            source_rel_path: "clip.mp4".to_string(),
+            source_root: None,
+            source_fingerprint: None,
+            destination_path: dst.to_string(),
+            dest_volume_id: None,
+            output_mode: OutputMode::TemplateFolder,
+            replace_behavior: ReplaceBehavior::AutoDeleteOriginal,
+            staged_path: None,
+            staged_bytes: None,
+            recipe: EncodeRecipe::archive_balanced_default(),
+            compat_overrides: CompatOverrides::default(),
+            status: JobStatus::Completed,
+            status_reason: None,
+            probe: None,
+            plan: None,
+            input_bytes: 1024,
+            output_bytes: Some(512),
+            output_fingerprint: None,
+            error_stage: None,
+            error_message: None,
+            diagnostics: None,
+            cleanup_policy: CleanupPolicy::KeepOriginals,
+            cleanup_outcome: CleanupOutcome::None,
+            cleanup_error: None,
+            consent_id: None,
+            full_decode_verified: false,
+            min_savings_enabled: false,
+            min_savings_pct: 15.0,
+            min_savings_mb: 0.0,
+            tool_versions: None,
+            current_attempt_id: None,
+            encode_elapsed_secs: None,
+            created_at: now,
+            updated_at: now,
+            completed_at: Some(now),
+        }
+    }
+
+    #[test]
+    fn find_job_by_media_path_matches_source_destination_and_staged() {
+        let dir = std::env::temp_dir().join(format!("ms-db-media-path-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db = Database::open(&dir).expect("open db");
+        let queue = db.list_queues().expect("queues").remove(0);
+
+        let src = dir.join("input.mp4");
+        let dst = dir.join("output.mkv");
+        let staged = dir.join("staged.mkv");
+        std::fs::write(&src, b"src").expect("write src");
+        std::fs::write(&dst, b"dst").expect("write dst");
+        std::fs::write(&staged, b"staged").expect("write staged");
+
+        let src_s = src.to_string_lossy().to_string();
+        let dst_s = dst.to_string_lossy().to_string();
+        let staged_s = staged.to_string_lossy().to_string();
+
+        let job = make_test_job(&queue.id, "job-media-1", &src_s, &dst_s);
+        db.upsert_job(&job).expect("upsert job");
+
+        let now = Utc::now().timestamp();
+        {
+            let conn = db.lock_conn().expect("lock");
+            conn.execute(
+                "INSERT INTO publish_intents (
+                    intent_id, job_id, attempt_id, staged_path, staged_volume_id,
+                    staged_file_id, staged_size, final_path, state, created_at, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9, ?9)",
+                params![
+                    "intent-1",
+                    "job-media-1",
+                    "attempt-1",
+                    staged_s,
+                    "vol-1",
+                    "fid-1",
+                    6i64,
+                    dst_s,
+                    now
+                ],
+            )
+            .expect("insert publish intent");
+        }
+
+        // Source, destination, and active staged paths all resolve to the job.
+        assert_eq!(
+            db.find_job_by_media_path(&src_s, None).unwrap().map(|j| j.id),
+            Some("job-media-1".to_string())
+        );
+        assert_eq!(
+            db.find_job_by_media_path(&dst_s, None).unwrap().map(|j| j.id),
+            Some("job-media-1".to_string())
+        );
+        assert_eq!(
+            db.find_job_by_media_path(&staged_s, None).unwrap().map(|j| j.id),
+            Some("job-media-1".to_string())
+        );
+
+        // Explicit job_id filter matches the right job and rejects a mismatched job_id.
+        assert_eq!(
+            db.find_job_by_media_path(&src_s, Some("job-media-1"))
+                .unwrap()
+                .map(|j| j.id),
+            Some("job-media-1".to_string())
+        );
+        assert!(db
+            .find_job_by_media_path(&src_s, Some("other-job"))
+            .unwrap()
+            .is_none());
+        assert!(db
+            .find_job_by_media_path("/nonexistent/unauthorized.mp4", None)
+            .unwrap()
+            .is_none());
+
+        // Lightweight authorization helper respects include_staged.
+        assert!(db.is_authorized_job_media_path(&src_s, false).unwrap());
+        assert!(db.is_authorized_job_media_path(&dst_s, false).unwrap());
+        assert!(!db.is_authorized_job_media_path(&staged_s, false).unwrap());
+        assert!(db.is_authorized_job_media_path(&staged_s, true).unwrap());
+        assert!(!db
+            .is_authorized_job_media_path("/nonexistent/unauthorized.mp4", true)
+            .unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

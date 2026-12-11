@@ -45,6 +45,97 @@ pub struct DeltaScanReport {
     pub preserved_missing_job_ids: HashSet<String>,
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RescanProgressEvent {
+    pub queue_id: String,
+    pub root_path: Option<String>,
+    pub dirs_checked: usize,
+    pub percent: u8,
+    pub current_dir: String,
+    pub stage: String,
+    pub detail: String,
+    pub active: bool,
+}
+
+fn system_time_to_nanos(t: std::time::SystemTime) -> i64 {
+    t.duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
+
+fn should_descend_rescan_dir(path: &Path, recursive_import: bool) -> bool {
+    if !recursive_import {
+        return false;
+    }
+    if crate::scanner::is_app_staging_or_partial(path) {
+        return false;
+    }
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    !name.starts_with('.') && name != "node_modules" && name != "$RECYCLE.BIN"
+}
+
+fn resolve_tab_rescan_roots(
+    db: &crate::db::Database,
+    queue_id: &str,
+    existing_jobs: &[JobRecord],
+    root_path: Option<&str>,
+) -> Vec<PathBuf> {
+    let scoped_root = root_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("mock://"));
+    let mut dedup_roots: Vec<PathBuf> = Vec::new();
+    if let Some(rp) = scoped_root {
+        let p = PathBuf::from(rp);
+        if p.is_dir() {
+            dedup_roots.push(p);
+        } else if let Some(parent) = p.parent().filter(|p| p.is_dir()) {
+            dedup_roots.push(parent.to_path_buf());
+        }
+        return dedup_roots;
+    }
+    let mut root_set: HashSet<PathBuf> = HashSet::new();
+    for j in existing_jobs {
+        if let Some(sr) = &j.source_root {
+            let p = PathBuf::from(sr);
+            if !sr.starts_with("mock://") && p.is_dir() {
+                root_set.insert(p);
+                continue;
+            }
+        }
+        if !j.source_path.starts_with("mock://") {
+            if let Some(parent) = Path::new(&j.source_path).parent().filter(|p| p.is_dir()) {
+                root_set.insert(parent.to_path_buf());
+            }
+        }
+    }
+    if root_set.is_empty() {
+        if let Ok(meta_map) = db.get_workspace_json::<HashMap<String, TabWorkspaceMeta>>("ws_tab_meta") {
+            if let Some(src) = meta_map
+                .get(queue_id)
+                .and_then(|m| m.resource_source.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.starts_with("mock://"))
+            {
+                let p = PathBuf::from(src);
+                if p.is_dir() {
+                    root_set.insert(p);
+                }
+            }
+        }
+    }
+    let mut roots: Vec<PathBuf> = root_set.into_iter().collect();
+    roots.sort_by_key(|p| p.components().count());
+    for r in roots {
+        if !dedup_roots.iter().any(|anc| r.starts_with(anc)) {
+            dedup_roots.push(r);
+        }
+    }
+    dedup_roots
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImportPhase {
     ScanningFiles,
@@ -1111,6 +1202,381 @@ impl AppService {
         self.delta_rescan_tab_source(queue_id, None)
     }
 
+    /// Unified folder rescan with live progress reporting, identity-based reconciliation,
+    /// stale probe refresh, and background probe enqueueing for newly discovered items.
+    pub fn rescan_tab_folders_with_progress(
+        &self,
+        queue_id: &str,
+        root_path: Option<&str>,
+        on_progress: impl Fn(&RescanProgressEvent) + Send + Sync,
+    ) -> Result<RescanDeltaReport, String> {
+        let db = &self.scheduler.db;
+        let (_, ffprobe_path) = self.tool_paths();
+        let t0 = std::time::Instant::now();
+        let queue = db
+            .get_queue(queue_id)?
+            .ok_or_else(|| "Queue not found".to_string())?;
+        let existing_jobs = db.list_jobs_for_queue(queue_id)?;
+        let prev_dir_mtimes = db.get_tab_dir_mtimes(queue_id)?;
+        let root_for_emit = root_path.map(str::to_string);
+        let scoped_root = root_path
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with("mock://"));
+        let dedup_roots = resolve_tab_rescan_roots(db, queue_id, &existing_jobs, root_path);
+        if dedup_roots.is_empty() {
+            return Ok(RescanDeltaReport {
+                queue_id: queue_id.to_string(),
+                roots_scanned: 0,
+                dirs_checked: 0,
+                dirs_skipped_unchanged: 0,
+                added_count: 0,
+                updated_count: 0,
+                removed_count: 0,
+                unchanged_count: existing_jobs.len(),
+                elapsed_ms: t0.elapsed().as_millis() as u64,
+            });
+        }
+
+        let mut reserved_dests: HashSet<String> = HashSet::new();
+        let dest_root = queue
+            .destination_root
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| dedup_roots[0].clone());
+        let recipe = queue.recipe.clone();
+        let mut next_pos = db.next_job_position(queue_id)?;
+        let batch_id = Uuid::new_v4().to_string();
+        let now = Utc::now().timestamp();
+        let mut next_dir_mtimes: HashMap<String, i64> = HashMap::new();
+        if scoped_root.is_some() {
+            for (dir, mtime) in &prev_dir_mtimes {
+                if !dedup_roots.iter().any(|r| Path::new(dir).starts_with(r)) {
+                    next_dir_mtimes.insert(dir.clone(), *mtime);
+                }
+            }
+        }
+        let mut visited_dirs = HashSet::new();
+        let mut discovered_paths: Vec<PathBuf> = Vec::new();
+        let mut dirs_checked = 0usize;
+        let mut last_emit = std::time::Instant::now();
+        let total_roots = dedup_roots.len();
+        on_progress(&RescanProgressEvent {
+            queue_id: queue_id.to_string(),
+            root_path: root_for_emit.clone(),
+            dirs_checked: 0,
+            percent: 5,
+            current_dir: dedup_roots[0].to_string_lossy().to_string(),
+            stage: "Scanning folders".to_string(),
+            detail: format!("Walking folders under {}", dedup_roots[0].to_string_lossy()),
+            active: true,
+        });
+        for (root_idx, root) in dedup_roots.iter().enumerate() {
+            let mut stack = vec![root.clone()];
+            while let Some(dir) = stack.pop() {
+                let dir_str = dir.to_string_lossy().to_string();
+                if !visited_dirs.insert(dir_str.clone()) {
+                    continue;
+                }
+                let dir_meta = match std::fs::metadata(&dir) {
+                    Ok(m) => m,
+                    Err(_) => continue,
+                };
+                let mtime_ns = dir_meta.modified().map(system_time_to_nanos).unwrap_or(0);
+                next_dir_mtimes.insert(dir_str.clone(), mtime_ns);
+                dirs_checked += 1;
+                if last_emit.elapsed().as_millis() >= 100 {
+                    last_emit = std::time::Instant::now();
+                    let pct = ((dirs_checked * 40)
+                        / (dirs_checked + stack.len() + total_roots.saturating_sub(root_idx + 1))
+                            .max(1)
+                        + 5)
+                        .clamp(5, 45) as u8;
+                    on_progress(&RescanProgressEvent {
+                        queue_id: queue_id.to_string(),
+                        root_path: root_for_emit.clone(),
+                        dirs_checked,
+                        percent: pct,
+                        current_dir: dir_str.clone(),
+                        stage: "Scanning folders".to_string(),
+                        detail: format!(
+                            "{dirs_checked} folders · {} videos found — {dir_str}",
+                            discovered_paths.len()
+                        ),
+                        active: true,
+                    });
+                }
+                let entries = match std::fs::read_dir(&dir) {
+                    Ok(rd) => rd,
+                    Err(_) => continue,
+                };
+                for entry in entries.flatten() {
+                    let ft = match entry.file_type() {
+                        Ok(ft) => ft,
+                        Err(_) => continue,
+                    };
+                    let path = entry.path();
+                    if ft.is_dir() && !ft.is_symlink() {
+                        if should_descend_rescan_dir(&path, queue.recursive_import) {
+                            stack.push(path);
+                        }
+                    } else if ft.is_file() && crate::planner::is_video_hint_ext(&path) {
+                        if entry.metadata().is_ok() {
+                            discovered_paths.push(path);
+                        }
+                    }
+                }
+            }
+        }
+        discovered_paths.sort();
+        discovered_paths.dedup();
+
+        let reconcile_last_emit = Mutex::new((std::time::Instant::now(), String::new()));
+        let reconcile_status = |st: &crate::RescanIdentityProgress| {
+            let should_emit = reconcile_last_emit
+                .lock()
+                .map(|mut state| {
+                    let stage_changed = state.1 != st.stage;
+                    if stage_changed
+                        || state.0.elapsed().as_millis() >= 100
+                        || st.files_done >= st.files_total
+                    {
+                        state.0 = std::time::Instant::now();
+                        state.1 = st.stage.to_string();
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if should_emit {
+                let frac_pct = if st.bytes_total > 0 {
+                    (st.bytes_done.saturating_mul(47)) / st.bytes_total
+                } else {
+                    (st.files_done as u64).saturating_mul(47) / (st.files_total.max(1) as u64)
+                };
+                let pct = (45 + frac_pct).clamp(45, 92) as u8;
+                on_progress(&RescanProgressEvent {
+                    queue_id: queue_id.to_string(),
+                    root_path: root_for_emit.clone(),
+                    dirs_checked,
+                    percent: pct,
+                    current_dir: st.detail.clone(),
+                    stage: st.stage.to_string(),
+                    detail: st.detail.clone(),
+                    active: true,
+                });
+            }
+        };
+        let identity_report = crate::reconcile_queue_rescan_identities_with_status(
+            db,
+            queue_id,
+            &dedup_roots,
+            &discovered_paths,
+            None,
+            None,
+            Some(&reconcile_status),
+        )?;
+        reserved_dests.extend(
+            existing_jobs
+                .iter()
+                .filter(|j| !identity_report.pruned_missing_job_ids.contains(&j.id))
+                .map(|j| j.destination_path.to_ascii_lowercase()),
+        );
+        let mut to_upsert = Vec::new();
+        for path in &discovered_paths {
+            let path_str = path.to_string_lossy().to_string();
+            let identity_key = crate::catalog::normalize_display_path(path);
+            if identity_report.suppress_new_import_paths.contains(&identity_key)
+                || identity_report.ambiguous_paths.contains(&identity_key)
+            {
+                continue;
+            }
+            let Some(fingerprint) = identity_report
+                .fingerprints_by_path
+                .get(&identity_key)
+                .cloned()
+            else {
+                continue;
+            };
+            let meta = match std::fs::metadata(path) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            let file_size = meta.len();
+            let root = dedup_roots
+                .iter()
+                .filter(|r| path.starts_with(r))
+                .max_by_key(|r| r.components().count())
+                .unwrap_or(&dedup_roots[0]);
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .to_string();
+            let final_dest = resolve_destination_path_with_config(
+                path,
+                Path::new(&rel),
+                &dest_root,
+                &recipe,
+                &queue.output_config,
+                &mut reserved_dests,
+            )
+            .unwrap_or_else(|_| dest_root.join(&rel));
+            let dest_vol_id = disk_space_for_path(final_dest.parent().unwrap_or(&dest_root))
+                .ok()
+                .map(|v| v.volume_id);
+            let pos = next_pos;
+            next_pos += 1;
+            let job_id = Uuid::new_v4().to_string();
+            to_upsert.push(JobRecord {
+                id: job_id,
+                queue_id: queue_id.to_string(),
+                batch_id: batch_id.clone(),
+                position: pos,
+                source_path: path_str,
+                source_rel_path: rel,
+                source_root: Some(root.to_string_lossy().to_string()),
+                source_fingerprint: Some(fingerprint),
+                output_fingerprint: None,
+                destination_path: final_dest.to_string_lossy().to_string(),
+                dest_volume_id: dest_vol_id,
+                output_mode: queue.output_config.mode,
+                replace_behavior: queue.output_config.replace_behavior,
+                staged_path: None,
+                staged_bytes: None,
+                recipe: recipe.clone(),
+                compat_overrides: CompatOverrides::default(),
+                status: JobStatus::Listed,
+                status_reason: Some("Computing media stats…".to_string()),
+                probe: None,
+                plan: None,
+                input_bytes: file_size,
+                output_bytes: None,
+                error_stage: None,
+                error_message: None,
+                diagnostics: None,
+                cleanup_policy: queue.cleanup_policy,
+                cleanup_outcome: CleanupOutcome::None,
+                cleanup_error: None,
+                consent_id: None,
+                full_decode_verified: false,
+                min_savings_enabled: queue.min_savings_enabled,
+                min_savings_pct: queue.min_savings_pct,
+                min_savings_mb: queue.min_savings_mb,
+                tool_versions: None,
+                current_attempt_id: None,
+                encode_elapsed_secs: None,
+                created_at: now,
+                updated_at: now,
+                completed_at: None,
+            });
+        }
+        if !to_upsert.is_empty() {
+            on_progress(&RescanProgressEvent {
+                queue_id: queue_id.to_string(),
+                root_path: root_for_emit.clone(),
+                dirs_checked,
+                percent: 94,
+                current_dir: format!("Saving {} new or changed video(s)…", to_upsert.len()),
+                stage: "Updating library".to_string(),
+                detail: format!("Saving {} new or changed video(s) to queue…", to_upsert.len()),
+                active: true,
+            });
+            db.upsert_jobs_batch(&to_upsert)?;
+        }
+        let mut reprobed_stale = 0usize;
+        if !identity_report.stale_probe_job_ids.is_empty() {
+            if let Some(fp) = ffprobe_path.as_deref() {
+                let mut refreshed = Vec::new();
+                let stale_total = identity_report.stale_probe_job_ids.len();
+                for (stale_idx, jid) in identity_report.stale_probe_job_ids.iter().enumerate() {
+                    if let Ok(Some(mut j)) = db.get_job(jid) {
+                        let p = Path::new(&j.source_path);
+                        if !j.source_path.starts_with("mock://") && p.is_file() {
+                            let fname = p
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or(&j.source_path);
+                            let pct =
+                                (95 + ((stale_idx * 4) / stale_total.max(1))).clamp(95, 99) as u8;
+                            on_progress(&RescanProgressEvent {
+                                queue_id: queue_id.to_string(),
+                                root_path: root_for_emit.clone(),
+                                dirs_checked,
+                                percent: pct,
+                                current_dir: format!(
+                                    "Probing {fname} ({}/{stale_total})",
+                                    stale_idx + 1
+                                ),
+                                stage: "Probing video metadata".to_string(),
+                                detail: format!(
+                                    "Running ffprobe ({}/{stale_total}) · {fname}",
+                                    stale_idx + 1
+                                ),
+                                active: true,
+                            });
+                            if let Ok(pr) = probe_file(fp, p) {
+                                let pl = build_track_plan(p, &pr, &j.recipe, &j.compat_overrides);
+                                if j.status != JobStatus::Completed {
+                                    if let Ok(meta) = std::fs::metadata(p) {
+                                        j.input_bytes = meta.len();
+                                    }
+                                }
+                                j.probe = Some(pr);
+                                j.plan = Some(pl);
+                                j.updated_at = now;
+                                refreshed.push(j);
+                            }
+                        }
+                    }
+                }
+                reprobed_stale = refreshed.len();
+                if !refreshed.is_empty() {
+                    db.upsert_jobs_batch(&refreshed)?;
+                }
+            }
+        }
+        db.replace_tab_dir_mtimes(queue_id, &next_dir_mtimes)?;
+        on_progress(&RescanProgressEvent {
+            queue_id: queue_id.to_string(),
+            root_path: root_for_emit,
+            dirs_checked,
+            percent: 100,
+            current_dir: String::new(),
+            stage: String::new(),
+            detail: String::new(),
+            active: false,
+        });
+        let added_count = to_upsert.len();
+        let updated_count = identity_report.updated_count + reprobed_stale;
+        let removed_count = identity_report.pruned_missing_job_ids.len();
+        let unchanged_count = discovered_paths
+            .len()
+            .saturating_sub(added_count)
+            .saturating_add(identity_report.preserved_missing_job_ids.len());
+        let report = RescanDeltaReport {
+            queue_id: queue_id.to_string(),
+            roots_scanned: dedup_roots.len(),
+            dirs_checked,
+            dirs_skipped_unchanged: 0,
+            added_count,
+            updated_count,
+            removed_count,
+            unchanged_count,
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+        };
+        if report.added_count > 0 || report.updated_count > 0 {
+            if let Ok(queue_jobs) = db.list_jobs_for_queue(queue_id) {
+                enqueue_background_probes(self.scheduler.clone(), queue_jobs, 0);
+            }
+        }
+        if report.added_count > 0 || report.updated_count > 0 || report.removed_count > 0 {
+            self.scheduler.emit_snapshot_changed();
+        }
+        Ok(report)
+    }
+
     pub fn remove_tab_source(
         &self,
         queue_id: &str,
@@ -1201,23 +1667,22 @@ impl AppService {
                 .unwrap_or_default()
         });
 
-        let real_root = if !source_str.is_empty() && !source_str.starts_with("mock://") {
-            let p = PathBuf::from(&source_str);
-            if p.is_dir() {
-                Some(p)
-            } else {
-                None
-            }
+        let dedup_roots = if source_str.starts_with("mock://") {
+            Vec::new()
         } else {
-            None
+            resolve_tab_rescan_roots(&self.scheduler.db, queue_id, &existing_rows, target_source)
         };
 
-        if let Some(root_dir) = real_root {
+        if !dedup_roots.is_empty() {
             let dir_cache = self.scheduler.db.get_dir_scan_cache(queue_id)?;
             let mut existing_by_path: HashMap<String, (String, u64)> =
                 HashMap::with_capacity(existing_rows.len());
             for r in &existing_rows {
-                if target_source.is_some() && !Path::new(&r.source_path).starts_with(&root_dir) {
+                if target_source.is_some()
+                    && !dedup_roots
+                        .iter()
+                        .any(|root| Path::new(&r.source_path).starts_with(root))
+                {
                     continue;
                 }
                 let norm = crate::catalog::normalize_display_path(Path::new(&r.source_path));
@@ -1226,47 +1691,54 @@ impl AppService {
 
             let mut updated_dirs: Vec<(String, i64)> = Vec::new();
             let mut new_or_mod_files: Vec<(PathBuf, u64)> = Vec::new();
+            let mut visited_dirs: HashSet<String> = HashSet::new();
             let mut scanned_dirs = 0usize;
             let mut unchanged_dirs = 0usize;
 
-            let mut stack = vec![root_dir.clone()];
-            while let Some(dir) = stack.pop() {
-                scanned_dirs += 1;
-                let dir_key = dir.to_string_lossy().to_string();
-                let dir_mtime = std::fs::metadata(&dir)
-                    .ok()
-                    .and_then(|m| m.modified().ok())
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_nanos() as i64)
-                    .unwrap_or(0);
-                if dir_cache.get(&dir_key).copied() == Some(dir_mtime) && dir_mtime > 0 {
-                    unchanged_dirs += 1;
-                }
-                updated_dirs.push((dir_key, dir_mtime));
-
-                let entries = std::fs::read_dir(&dir)
-                    .map_err(|e| format!("Could not scan {}: {e}", dir.display()))?;
-                for entry in entries {
-                    let entry = entry
-                        .map_err(|e| format!("Could not read entries in {}: {e}", dir.display()))?;
-                    let path = entry.path();
-                    let meta = std::fs::symlink_metadata(&path)
-                        .map_err(|e| format!("Could not inspect {}: {e}", path.display()))?;
-                    if meta.file_type().is_symlink() {
+            for root_dir in &dedup_roots {
+                let mut stack = vec![root_dir.clone()];
+                while let Some(dir) = stack.pop() {
+                    let dir_key = dir.to_string_lossy().to_string();
+                    if !visited_dirs.insert(dir_key.clone()) {
                         continue;
                     }
-                    if meta.is_dir() {
-                        if queue.recursive_import
-                            && !crate::scanner::is_app_staging_or_partial(&path)
-                        {
-                            stack.push(path);
+                    scanned_dirs += 1;
+                    let dir_mtime = std::fs::metadata(&dir)
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos() as i64)
+                        .unwrap_or(0);
+                    if dir_cache.get(&dir_key).copied() == Some(dir_mtime) && dir_mtime > 0 {
+                        unchanged_dirs += 1;
+                    }
+                    updated_dirs.push((dir_key, dir_mtime));
+
+                    let entries = std::fs::read_dir(&dir)
+                        .map_err(|e| format!("Could not scan {}: {e}", dir.display()))?;
+                    for entry in entries {
+                        let entry = entry.map_err(|e| {
+                            format!("Could not read entries in {}: {e}", dir.display())
+                        })?;
+                        let path = entry.path();
+                        let meta = std::fs::symlink_metadata(&path)
+                            .map_err(|e| format!("Could not inspect {}: {e}", path.display()))?;
+                        if meta.file_type().is_symlink() {
+                            continue;
                         }
-                    } else if meta.is_file() && crate::planner::is_video_hint_ext(&path) {
-                        let size_bytes = meta.len();
-                        new_or_mod_files.push((path, size_bytes));
+                        if meta.is_dir() {
+                            if should_descend_rescan_dir(&path, queue.recursive_import) {
+                                stack.push(path);
+                            }
+                        } else if meta.is_file() && crate::planner::is_video_hint_ext(&path) {
+                            let size_bytes = meta.len();
+                            new_or_mod_files.push((path, size_bytes));
+                        }
                     }
                 }
             }
+            new_or_mod_files.sort_by(|a, b| a.0.cmp(&b.0));
+            new_or_mod_files.dedup_by(|a, b| a.0 == b.0);
 
             let discovered_paths: Vec<PathBuf> = new_or_mod_files
                 .iter()
@@ -1275,7 +1747,7 @@ impl AppService {
             let identity = crate::reconcile_queue_rescan_identities(
                 &self.scheduler.db,
                 queue_id,
-                std::slice::from_ref(&root_dir),
+                &dedup_roots,
                 &discovered_paths,
                 None,
                 None,
@@ -1318,8 +1790,13 @@ impl AppService {
                 .collect();
 
             for (next_pos, (path, size_bytes, probe, plan)) in (start_pos..).zip(probed_entries) {
+                let root_dir = dedup_roots
+                    .iter()
+                    .filter(|r| path.starts_with(r))
+                    .max_by_key(|r| r.components().count())
+                    .unwrap_or(&dedup_roots[0]);
                 let rel = path
-                    .strip_prefix(&root_dir)
+                    .strip_prefix(root_dir)
                     .unwrap_or(path)
                     .to_string_lossy()
                     .to_string();
@@ -1373,7 +1850,7 @@ impl AppService {
                     position: next_pos,
                     source_path: path_key.clone(),
                     source_rel_path: rel,
-                    source_root: Some(crate::catalog::normalize_display_path(&root_dir)),
+                    source_root: Some(crate::catalog::normalize_display_path(root_dir)),
                     source_fingerprint: Some(source_fingerprint),
                     destination_path: computed_dest.to_string_lossy().to_string(),
                     dest_volume_id: None,

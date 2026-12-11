@@ -1,4 +1,6 @@
+use super::buttons::lucide_icon;
 use crate::ui::theme::Palette;
+use gpui_kit::assets::IconName;
 use gpui_kit::*;
 
 /// Shared single-layer sidebar card matching Transcode's `Queue Setup` cards (`Palette::surface()`).
@@ -34,6 +36,75 @@ pub fn modal_backdrop(
         .bg(rgba(0x00000099))
         .on_click(on_dismiss)
         .child(child)
+}
+
+/// Shared full-viewport transparent backdrop for click-outside dismissal of bottom-anchored popovers.
+pub fn popover_backdrop(
+    id: &'static str,
+    on_dismiss: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    child: impl IntoElement,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .absolute()
+        .inset_0()
+        .occlude()
+        .flex()
+        .flex_col()
+        .justify_end()
+        .on_mouse_down(MouseButton::Left, on_dismiss)
+        .child(child)
+}
+
+/// Shared circular status indicator dot.
+pub fn status_dot(size: f32, color: Rgba) -> Div {
+    div()
+        .w(px(size))
+        .h(px(size))
+        .rounded_full()
+        .flex_shrink_0()
+        .bg(color)
+}
+
+/// Shared compact tinted `rounded_full()` pill badge with explicit background and foreground colors.
+pub fn pill_badge(label: impl Into<SharedString>, bg: Rgba, fg: Rgba) -> Div {
+    div()
+        .flex_shrink_0()
+        .min_w_0()
+        .max_w_full()
+        .truncate()
+        .px(px(6.0))
+        .py(px(1.5))
+        .rounded_full()
+        .bg(bg)
+        .text_size(px(10.5))
+        .text_color(fg)
+        .child(label.into())
+}
+
+/// Shared dismissible `rounded_full()` pill chip with trailing `X` icon.
+pub fn dismissible_pill(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    bg: Rgba,
+    fg: Rgba,
+    on_dismiss: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .px(px(7.0))
+        .py(px(3.0))
+        .rounded_full()
+        .cursor_pointer()
+        .bg(bg)
+        .text_xs()
+        .text_color(fg)
+        .on_click(on_dismiss)
+        .child(label.into())
+        .child(lucide_icon(IconName::X, 10.0, fg))
 }
 
 /// Compact accent pill badge used for metrics (PSNR/SSIM/VMAF, etc.).

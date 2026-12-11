@@ -957,7 +957,7 @@ impl MediaShackApp {
                         .or_else(|| job.probe.as_ref().and_then(|pr| pr.format.duration_secs))
                         .unwrap_or(1.0)
                         .max(0.1);
-                    let pct = ((p.out_time_secs / dur) * 100.0).clamp(0.0, 100.0);
+                    let pct = crate::ui::app_shell::encoding_progress_pct(p.out_time_secs, dur);
                     let mut parts = vec![format!("{pct:.1}%")];
                     if let Some(sp) = p.speed {
                         parts.push(format!("{sp:.2}x"));

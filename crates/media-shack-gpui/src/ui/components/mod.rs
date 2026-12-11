@@ -23,7 +23,10 @@ pub use menus::{
 };
 pub use progress::{progress_bar, progress_track};
 pub use segmented::{seg_track, sidebar_seg_pair, toolbar_seg_group};
-pub use surfaces::{metric_pill, modal_backdrop, sidebar_card, status_badge, status_row};
+pub use surfaces::{
+    dismissible_pill, metric_pill, modal_backdrop, pill_badge, popover_backdrop, sidebar_card,
+    status_badge, status_dot, status_row,
+};
 pub use toggles::{
     checkbox, choice_pill, render_toggle_pill, sidebar_multi_select_chip, sidebar_multi_select_row,
     sidebar_multi_select_row_group, sidebar_multi_select_stack, toggle_chip,

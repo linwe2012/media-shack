@@ -160,10 +160,10 @@ pub fn decrypt_bytes(master_key: &[u8; 32], ciphertext: &[u8]) -> Result<Vec<u8>
 
 #[cfg(target_os = "windows")]
 fn wrap_key_for_disk(raw: &[u8; 32]) -> Result<Vec<u8>, String> {
+    use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Cryptography::{
         CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
-    use windows_sys::Win32::System::Memory::LocalFree;
 
     let in_blob = CRYPT_INTEGER_BLOB {
         cbData: raw.len() as u32,
@@ -197,10 +197,10 @@ fn wrap_key_for_disk(raw: &[u8; 32]) -> Result<Vec<u8>, String> {
 
 #[cfg(target_os = "windows")]
 fn unwrap_key_from_disk(stored: &[u8]) -> Result<[u8; 32], String> {
+    use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Cryptography::{
         CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
-    use windows_sys::Win32::System::Memory::LocalFree;
 
     let in_blob = CRYPT_INTEGER_BLOB {
         cbData: stored.len() as u32,

@@ -406,11 +406,7 @@ impl MediaShackApp {
                     .or(aj.duration_secs)
                     .unwrap_or(0.0);
                 let out_t = lp.map(|p| p.out_time_secs).unwrap_or(0.0);
-                let pct = if dur > 0.0 {
-                    ((out_t / dur) * 100.0).clamp(0.0, 100.0)
-                } else {
-                    0.0
-                };
+                let pct = encoding_progress_pct(out_t, dur);
                 (pct, format!("{pct:.1}%"), Palette::accent())
             }
         } else if waiting_count > 0 {
@@ -979,7 +975,7 @@ impl MediaShackApp {
                     JobStatus::Verifying | JobStatus::Publishing => Some(99.0),
                     _ => p.duration_secs.and_then(|d| {
                         if d > 0.0 {
-                            Some(((p.out_time_secs / d) * 100.0).clamp(0.0, 100.0))
+                            Some(encoding_progress_pct(p.out_time_secs, d))
                         } else {
                             None
                         }

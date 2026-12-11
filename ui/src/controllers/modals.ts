@@ -52,6 +52,8 @@ export interface ModalsController {
 }
 
 export function createModalsController(ctx: AppContext): ModalsController {
+  let preflightSeq = 0;
+
   function openModalEl(title: string, bodyEl: ModalBody, buttons: readonly ModalButton[], opts: { wide?: boolean } = {}) {
     const wide = Boolean(opts.wide);
     chromeState.modalExpanded = Boolean(wide && chromeState.modal?.wide && chromeState.modalExpanded);
@@ -479,50 +481,57 @@ export function createModalsController(ctx: AppContext): ModalsController {
   }
 
   function renderPreflightBox(report: PreflightReport | null, q: QueueTab | null) {
-    const box = ctx.$("out-preflight-box");
-    const statusEl = ctx.$("lbl-preflight-status");
-    const sampleEl = ctx.$("lbl-out-preview-sample");
-    if (!box || !statusEl || !sampleEl) return;
-
-    box.classList.remove("has-err", "has-warn");
+    if (!q) {
+      chromeState.preflight = null;
+      return;
+    }
     if (!report) {
-      statusEl.className = "badge";
-      statusEl.textContent = "Preflight pending";
-      sampleEl.textContent = "Add files to preview resolved paths";
+      chromeState.preflight = {
+        queueId: q.id,
+        tone: "pending",
+        badgeText: "Preflight pending",
+        sampleText: "Add files to preview resolved paths",
+      };
       return;
     }
-
     if (!report.ok || (report.blocking_errors && report.blocking_errors.length > 0)) {
-      box.classList.add("has-err");
-      statusEl.className = "badge badge-err";
-      statusEl.textContent = `${report.blocking_errors.length} preflight error(s)`;
-      sampleEl.textContent = report.regex_error || report.blocking_errors[0] || "Fix destination settings";
+      const errMsg = report.regex_error || report.blocking_errors[0] || "Fix destination settings";
+      chromeState.preflight = {
+        queueId: q.id,
+        tone: "err",
+        badgeText: `${report.blocking_errors.length} preflight error(s)`,
+        sampleText: errMsg,
+        sampleTitle: errMsg,
+      };
       return;
     }
-
     const first = report.previews && report.previews[0];
-    if (report.warnings && report.warnings.length > 0) {
-      box.classList.add("has-warn");
-      statusEl.className = "badge badge-warn";
-      statusEl.textContent = first?.fs_type ? `Ready · ${first.fs_type.toUpperCase()} (safe fallback)` : "Preflight warnings";
-    } else {
-      statusEl.className = "badge badge-ok";
-      statusEl.textContent = first?.fs_type ? `Ready · ${first.fs_type.toUpperCase()}` : "Preflight OK";
-    }
-    if (first) {
-      sampleEl.textContent = `→ ${first.destination_path}`;
-      sampleEl.title = first.destination_path;
-    } else {
-      sampleEl.textContent = q?.output_config?.mode === "replace_original" ? "Will replace originals in source folder" : "No waiting files in tab";
-    }
+    const hasWarnings = Boolean(report.warnings && report.warnings.length > 0);
+    const tone = hasWarnings ? "warn" : "ok";
+    const badgeText = hasWarnings
+      ? (first?.fs_type ? `Ready · ${first.fs_type.toUpperCase()} (safe fallback)` : "Preflight warnings")
+      : (first?.fs_type ? `Ready · ${first.fs_type.toUpperCase()}` : "Preflight OK");
+    const sampleText = first
+      ? `→ ${first.destination_path}`
+      : (q.output_config?.mode === "replace_original" ? "Will replace originals in source folder" : "No waiting files in tab");
+    chromeState.preflight = {
+      queueId: q.id,
+      tone,
+      badgeText,
+      sampleText,
+      sampleTitle: first ? first.destination_path : undefined,
+    };
   }
 
   function schedulePreflightPreview(q: QueueTab | null, overrideCfg?: OutputConfig | null) {
-    if (!q || q.tab_type !== "encode") return;
+    if (!q || q.tab_type !== "encode") {
+      if (!q) chromeState.preflight = null;
+      return;
+    }
     const snapshot = ctx.getSnapshot();
     const cfg = overrideCfg || q.output_config || defaultOutputConfig();
     const jobsCount = (snapshot?.jobs || []).filter((j) => j.queue_id === q.id && !["completed", "below_savings_target"].includes(j.status)).length;
-    const key = JSON.stringify([q.id, q.destination_root || "", q.recipe?.container, q.recipe?.codec, q.recipe?.crf, q.cleanup_policy, cfg, jobsCount]);
+    const key = JSON.stringify([q.id, q.destination_root || "", q.recipe?.container, q.recipe?.codec, q.recipe?.crf, q.cleanup_policy, cfg, jobsCount, snapshot?.jobs_revision ?? 0]);
     const lastReport = ctx.getLastPreflightReport();
     if (key === ctx.getLastPreflightKey() && lastReport) {
       renderPreflightBox(lastReport, q);
@@ -530,17 +539,22 @@ export function createModalsController(ctx: AppContext): ModalsController {
     }
     const existingTimer = ctx.getPreflightTimer();
     if (existingTimer !== null) clearTimeout(existingTimer);
+    const seq = ++preflightSeq;
+    const targetQueueId = q.id;
     ctx.setPreflightTimer(setTimeout(async () => {
+      if (seq !== preflightSeq || ctx.activeQueue()?.id !== targetQueueId) return;
       try {
         const rep = await ctx.invoke<PreflightReport>("check_queue_preflight", {
-          queueId: q.id,
+          queueId: targetQueueId,
           outputConfigOverride: cfg,
           destinationRootOverride: q.destination_root || null,
         });
+        if (seq !== preflightSeq || ctx.activeQueue()?.id !== targetQueueId) return;
         ctx.setLastPreflightKey(key);
         ctx.setLastPreflightReport(rep);
         renderPreflightBox(rep, q);
       } catch (err) {
+        if (seq !== preflightSeq || ctx.activeQueue()?.id !== targetQueueId) return;
         const errRep: PreflightReport = { ok: false, regex_error: String(err), blocking_errors: [String(err)], warnings: [], previews: [] };
         ctx.setLastPreflightReport(errRep);
         renderPreflightBox(errRep, q);
@@ -1070,15 +1084,28 @@ export function createModalsController(ctx: AppContext): ModalsController {
     ]);
   }
 
-  async function executeReplaceOriginalWithCompletedJob(job: JobRecord, srcName: string, destName: string) {
+  async function executeReplaceOriginalWithCompletedJob(
+    job: JobRecord,
+    srcName: string,
+    destName: string,
+    permanentDelete: boolean,
+  ) {
     try {
       await releaseActiveVideoHandles();
-      await ctx.invoke("replace_original_with_completed_output", { jobId: job.id });
+      await ctx.invoke("replace_original_with_completed_output", {
+        jobId: job.id,
+        permanentDelete,
+      });
       ctx.bumpJobPoster(job.id);
       ctx.setEncodeRowsCache(null);
       ctx.bgBuffersByQueue.delete(job.queue_id);
       await ctx.refreshSnapshot();
-      showToast(`Replaced original "${srcName}" with "${destName}".`, "success");
+      showToast(
+        permanentDelete
+          ? `Replaced original "${srcName}" with "${destName}" (original permanently deleted).`
+          : `Replaced original "${srcName}" with "${destName}" (original moved to Trash).`,
+        "success",
+      );
     } catch (err) {
       showToast(String(err), "warn");
     }
@@ -1087,79 +1114,91 @@ export function createModalsController(ctx: AppContext): ModalsController {
   async function replaceOriginalWithCompletedJob(job: JobRecord) {
     const srcName = job.source_path.split(/[\\/]/).pop() || jobFileName(job);
     const destName = job.destination_path.split(/[\\/]/).pop() || job.destination_path;
-    if (isJobOutputLargerThanOriginal(job)) {
-      if (!settingsView.confirmReplaceLarger || settingsView.confirmReplaceLargerSessionMuted) {
-        await executeReplaceOriginalWithCompletedJob(job, srcName, destName);
-        return;
-      }
-      const outBytes = knownJobOutputBytes(job);
-      const pctLarger = Math.round(((outBytes - job.input_bytes) / job.input_bytes) * 100);
-      const diffBytes = outBytes - job.input_bytes;
-      let submitting = false;
-      const rlState = {
-        srcName,
-        destName,
-        inputBytesLabel: fmtBytes(job.input_bytes),
-        outputBytesLabel: fmtBytes(outBytes),
-        pctLarger,
-        diffBytesLabel: fmtBytes(diffBytes),
-        dontAskAgain: false,
-        scope: "session" as "session" | "forever",
-      };
+    const isLarger = isJobOutputLargerThanOriginal(job);
 
-      openModalEl("Replace with larger output?", { kind: "replaceLarger", state: rlState }, [
-        { label: "Cancel", cls: "btn btn-secondary", onClick: closeModal },
-        {
-          label: "Replace Anyway",
-          cls: "btn btn-warn",
-          onClick: async () => {
-            if (submitting) return;
-            submitting = true;
-            const { dontAskAgain, scope } = rlState;
-            if (dontAskAgain) {
-              if (scope === "forever") {
-                emitAppEvent("ms-settings-confirm-replace-larger", { enabled: false, sessionMuted: false });
-              } else {
-                emitAppEvent("ms-settings-confirm-replace-larger", { sessionMuted: true });
-              }
-            }
-            closeModal();
-            await executeReplaceOriginalWithCompletedJob(job, srcName, destName);
-          },
-        },
-      ]);
+    let trashSupported = true;
+    let trashNote: string | null = null;
+    try {
+      const caps = await ctx.invoke<{ supports_trash: boolean; trash_note?: string | null }>(
+        "get_replace_original_capabilities",
+        { jobId: job.id },
+      );
+      trashSupported = Boolean(caps?.supports_trash);
+      if (!trashSupported) {
+        const note = caps?.trash_note?.trim();
+        trashNote = note || "OS Trash is unavailable on this volume — permanent delete is always on.";
+      }
+    } catch {
+      trashSupported = true;
+    }
+
+    const defaultPerm = !trashSupported || settingsView.replaceOriginalPermanentDelete;
+    const skipConfirm = isLarger
+      ? (!settingsView.confirmReplaceLarger || settingsView.confirmReplaceLargerSessionMuted)
+      : (!settingsView.confirmReplaceOriginal || settingsView.confirmReplaceOriginalSessionMuted);
+
+    if (skipConfirm) {
+      await executeReplaceOriginalWithCompletedJob(job, srcName, destName, defaultPerm);
       return;
     }
+
+    const outBytes = knownJobOutputBytes(job);
+    const hasSizes = job.input_bytes > 0 && outBytes > 0;
+    const pctLarger = hasSizes && outBytes > job.input_bytes
+      ? Math.round(((outBytes - job.input_bytes) / job.input_bytes) * 100)
+      : 0;
+    const diffBytes = Math.max(0, outBytes - job.input_bytes);
+    const savedBytes = Math.max(0, job.input_bytes - outBytes);
+    const savedPct = hasSizes && job.input_bytes > outBytes
+      ? Math.round((savedBytes / job.input_bytes) * 100)
+      : 0;
+
+    let submitting = false;
+    const rlState = {
+      isLarger,
+      hasSizes,
+      srcName,
+      destName,
+      inputBytesLabel: fmtBytes(job.input_bytes),
+      outputBytesLabel: fmtBytes(outBytes),
+      pctLarger,
+      diffBytesLabel: fmtBytes(diffBytes),
+      savedPct,
+      savedBytesLabel: fmtBytes(savedBytes),
+      permanentDelete: defaultPerm,
+      trashSupported,
+      trashNote,
+      dontAskAgain: false,
+      scope: "session" as "session" | "forever",
+    };
+
     openModalEl(
-      "Replace Original File?",
-      {
-        kind: "message",
-        paragraphs: [
-          {
-            segments: [
-              { text: `Replace original ` },
-              { text: `"${srcName}"`, bold: true },
-              { text: ` with encoded ` },
-              { text: `"${destName}"`, bold: true },
-              { text: `?` },
-            ],
-          },
-          {
-            segments: [
-              { text: "The original file will be moved to Trash and this output will become the replacement in the original folder." },
-            ],
-            muted: true,
-          },
-        ],
-      },
+      isLarger ? "Replace with larger output?" : "Replace Original File?",
+      { kind: "replaceLarger", state: rlState },
       [
         { label: "Cancel", cls: "btn btn-secondary", onClick: closeModal },
         {
-          label: "Replace Original",
-          cls: "btn btn-primary",
+          label: isLarger ? "Replace Anyway" : "Replace Original",
+          cls: isLarger ? "btn btn-warn" : "btn btn-primary",
           onClick: async () => {
+            if (submitting) return;
+            submitting = true;
+            const effectivePerm = !rlState.trashSupported || rlState.permanentDelete;
+            if (rlState.trashSupported && rlState.permanentDelete !== settingsView.replaceOriginalPermanentDelete) {
+              emitAppEvent("ms-settings-replace-permanent-delete", { enabled: rlState.permanentDelete });
+            }
+            if (rlState.dontAskAgain) {
+              const evName = isLarger
+                ? "ms-settings-confirm-replace-larger"
+                : "ms-settings-confirm-replace-original";
+              if (rlState.scope === "forever") {
+                emitAppEvent(evName, { enabled: false, sessionMuted: false });
+              } else {
+                emitAppEvent(evName, { sessionMuted: true });
+              }
+            }
             closeModal();
-            await executeReplaceOriginalWithCompletedJob(job, srcName, destName);
+            await executeReplaceOriginalWithCompletedJob(job, srcName, destName, effectivePerm);
           },
         },
       ],

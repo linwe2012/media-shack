@@ -6,7 +6,7 @@ import type {
 } from "../app-domain";
 import { showToast } from "../chrome/chrome.svelte";
 import type { StagedOutputInfo, StartQueueResponse } from "../file-commands";
-import { formatBytes as fmtBytes, formatDuration as fmtDuration } from "../format-media";
+import { encodingProgressPct, formatBytes as fmtBytes, formatDuration as fmtDuration } from "../format-media";
 import { queuePageState } from "../encode/queue-page-state.svelte";
 import type {
   QueuePageGroupSummary,
@@ -17,6 +17,7 @@ import type { AppContext } from "./context";
 import {
   activeMode,
   buildProgressSummary,
+  computeDuplicateContentCounts,
   deletableOutputBytes,
   errorGroupKey,
   escapeHtml,
@@ -29,6 +30,7 @@ import {
   jobHasDeletableOutput,
   jobVideoInfo,
   knownJobOutputBytes,
+  reusedEncodeSource,
   statusBadgeClass,
   statusLabel,
 } from "./helpers";
@@ -455,7 +457,7 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
     const p = prog && prog.job_id === job.id ? prog : null;
     const dur = p?.duration_secs || jobVideoInfo(job).dur || 0;
     const outTime = p?.out_time_secs || 0;
-    const pct = dur > 0 ? Math.min(100, (outTime / dur) * 100) : 0;
+    const pct = encodingProgressPct(outTime, dur);
     const bytesOut = p?.bytes_written || 0;
     const ratio = p?.est_final_ratio || null;
     const estFinalBytes = ratio && ratio > 0 ? Math.round(job.input_bytes / ratio) : null;
@@ -625,7 +627,7 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
           const dur = rp?.duration_secs || rj.probe?.format?.duration_secs || 0;
           const pct = ["verifying", "publishing"].includes(rj.status)
             ? 99
-            : (dur > 0 && rp ? Math.min(100, Math.max(0, (rp.out_time_secs / dur) * 100)) : 0);
+            : (rp ? encodingProgressPct(rp.out_time_secs, dur) : 0);
           const spd = rp?.speed && rp.speed > 0 ? `${rp.speed.toFixed(2)}x` : "";
           const eta = rp?.eta_secs && rp.eta_secs > 0 ? `ETA ${fmtDuration(rp.eta_secs)}` : "";
           const meta = [`${pct.toFixed(1)}%`, spd, eta].filter(Boolean).join(" · ");
@@ -806,6 +808,7 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
     const waitingByQueue = new Map<string, JobRecord[]>();
     const sameSourceCounts = new Map<string, number>();
     const sameSourcePresets = new Map<string, Set<string>>();
+    const duplicateContentCounts = computeDuplicateContentCounts(allQueued);
     const replacedBySource = new Map<string, { jobId: string; rank: number }>();
     const pendingBySource = new Map<string, number>();
     for (let i = 0; i < allQueued.length; i++) {
@@ -1013,6 +1016,8 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
         sameSourceCount,
         sameSourcePresetCount,
         sameSourceFilterActive: Boolean(activeSameVideoPath && srcKey && activeSameVideoPath === srcKey),
+        duplicateContentCount: duplicateContentCounts.get(job.id) || 1,
+        reusedFrom: reusedEncodeSource(job),
         progress: (active && !isSuspended) ? buildProgressSummary(active, true) : null,
         compression: buildQueueCompressionView(job, active), bitrateDiff: buildQueueBitrateDiffView(job, active), actions, overflowActions,
         error: ((
@@ -1125,8 +1130,12 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
     const removableVisible = visible.filter((j) =>
       !["probing", "encoding", "verifying", "publishing"].includes(j.status)
     );
-    const checkedRemovable = allQueued.filter((j) =>
-      ctx.queueCheckedIds.has(j.id) && !["probing", "encoding", "verifying", "publishing"].includes(j.status)
+    const removableVisibleIds = new Set(removableVisible.map((j) => j.id));
+    for (const id of Array.from(ctx.queueCheckedIds)) {
+      if (!removableVisibleIds.has(id)) ctx.queueCheckedIds.delete(id);
+    }
+    const checkedRemovable = removableVisible.filter((j) =>
+      ctx.queueCheckedIds.has(j.id)
     );
     const checkedRetryable = checkedRemovable.filter((j) =>
       ["failed", "interrupted", "canceled", "needs_attention"].includes(j.status) && !isPublishRecoverableJob(j)
@@ -1142,7 +1151,7 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
     const checkedRecoverable = checkedRemovable.filter(isPublishRecoverableJob);
     const checkedErrKeys = new Set(checkedRemovable.filter((j) => j.error_message).map(errorGroupKey));
     const sameIssueExpandable = checkedErrKeys.size > 0
-      ? allQueued.filter((j) => j.error_message && checkedErrKeys.has(errorGroupKey(j)) && !ctx.queueCheckedIds.has(j.id) && !["probing", "encoding", "verifying", "publishing"].includes(j.status))
+      ? removableVisible.filter((j) => j.error_message && checkedErrKeys.has(errorGroupKey(j)) && !ctx.queueCheckedIds.has(j.id))
       : [];
     const finishedIds = allQueued.filter((j) => ["completed", "below_savings_target", "canceled"].includes(j.status)).map((j) => j.id);
     const activeProg = snapshot.active_progress && snapshot.active_progress.queue_id === q.id

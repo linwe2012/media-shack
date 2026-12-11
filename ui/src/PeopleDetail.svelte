@@ -8,10 +8,7 @@
     const normalized = path.replace(/\\/g, '/'); const marker = '/analysis_cache/'; const index = normalized.indexOf(marker);
     return index < 0 ? null : `thumb://localhost/${normalized.slice(index + marker.length).split('/').map(encodeURIComponent).join('/')}`;
   }
-  function duration(seconds: number): string {
-    const total = Math.floor(seconds); const hours = Math.floor(total / 3600); const minutes = Math.floor((total % 3600) / 60); const rest = total % 60;
-    return hours > 0 ? `${hours}:${String(minutes).padStart(2, '0')}:${String(rest).padStart(2, '0')}` : `${minutes}:${String(rest).padStart(2, '0')}`;
-  }
+  import { formatDuration as duration } from './format-media';
 </script>
 
 {#if !peopleView.groups.length}

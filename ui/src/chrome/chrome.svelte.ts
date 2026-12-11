@@ -82,12 +82,19 @@ export interface ModalMessageParagraph {
 }
 
 export interface ReplaceLargerModalState {
+  isLarger: boolean;
+  hasSizes: boolean;
   srcName: string;
   destName: string;
   inputBytesLabel: string;
   outputBytesLabel: string;
   pctLarger: number;
   diffBytesLabel: string;
+  savedPct: number;
+  savedBytesLabel: string;
+  permanentDelete: boolean;
+  trashSupported: boolean;
+  trashNote: string | null;
   dontAskAgain: boolean;
   scope: "session" | "forever";
 }
@@ -373,12 +380,21 @@ export interface RunningEncodeItem {
   select: () => void;
 }
 
+export interface PreflightBannerState {
+  queueId: string;
+  tone: "pending" | "ok" | "warn" | "err";
+  badgeText: string;
+  sampleText: string;
+  sampleTitle?: string;
+}
+
 interface ChromeState {
   tabs: ResourceTabView[];
   settings: SettingsTabView | null;
   footer: FooterView;
   queueSetup: QueueSetupView | null;
   jobDetails: JobDetailsView | null;
+  preflight: PreflightBannerState | null;
   explore: ExploreView | null;
   forwardReady: ForwardReadyView | null;
   lineage: LineageView | null;
@@ -433,6 +449,7 @@ export const chromeState: ChromeState = $state({
   importScan: null,
   queueSetup: null,
   jobDetails: null,
+  preflight: null,
   explore: null,
   forwardReady: null,
   footer: {

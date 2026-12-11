@@ -6,13 +6,7 @@
   function saveBudgets(budgets: ResourceBudgets): void {
     emit('ms-tasks-save-budgets', { budgets: { ...budgets } });
   }
-  function bytes(value: number): string {
-    if (value === 0) return '0 B';
-    const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
-    let amount = value; let unit = 0;
-    while (amount >= 1024 && unit < units.length - 1) { amount /= 1024; unit += 1; }
-    return `${amount.toFixed(unit === 0 ? 0 : amount >= 100 ? 1 : 2)} ${units[unit]}`;
-  }
+  import { formatBytesBinary as bytes } from './format-media';
   function fmtMb(mb: number): string {
     return mb >= 1024 ? `${(mb / 1024).toFixed(mb % 1024 === 0 ? 0 : 1)} GB` : `${mb} MB`;
   }

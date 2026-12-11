@@ -393,11 +393,20 @@ impl Backend {
         )
     }
 
+    pub fn get_replace_original_capabilities(
+        &self,
+        job_id: &str,
+    ) -> Result<DestinationCapabilities, String> {
+        self.service.get_replace_original_capabilities(job_id)
+    }
+
     pub fn replace_original_with_completed_output(
         &self,
         job_id: &str,
+        permanent_delete: bool,
     ) -> Result<JobRecord, String> {
-        self.service.replace_original_with_completed_output(job_id)
+        self.service
+            .replace_original_with_completed_output(job_id, permanent_delete)
     }
 
     pub fn trash_selected_originals(

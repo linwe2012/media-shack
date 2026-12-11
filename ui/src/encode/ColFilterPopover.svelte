@@ -31,9 +31,7 @@
     }
   });
 
-  function opSym(op: "ge" | "lt"): string {
-    return op === "lt" ? "<" : "≥";
-  }
+  import { opSym } from '../controllers/helpers';
 
   const resSnaps: Array<[number, string]> = [
     [0, "Any"],

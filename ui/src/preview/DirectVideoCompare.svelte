@@ -8,31 +8,7 @@
   type CompareLayout = 'split' | 'sbs' | 'wipe';
   type DeltaMode = 'off' | 'rgb' | 'heatmap';
 
-  const HEATMAP_STOPS: ReadonlyArray<[number, [number, number, number]]> = [
-    [0.0, [10, 13, 20]],
-    [0.2, [29, 78, 216]],
-    [0.45, [6, 182, 212]],
-    [0.7, [250, 204, 21]],
-    [0.9, [239, 68, 68]],
-    [1.0, [255, 255, 255]],
-  ];
-
-  function sampleHeatmapColor(t: number): [number, number, number] {
-    const clamped = Math.max(0, Math.min(1, t));
-    for (let i = 0; i < HEATMAP_STOPS.length - 1; i++) {
-      const [t0, c0] = HEATMAP_STOPS[i];
-      const [t1, c1] = HEATMAP_STOPS[i + 1];
-      if (clamped <= t1) {
-        const u = (clamped - t0) / Math.max(1e-6, t1 - t0);
-        return [
-          Math.round(c0[0] + (c1[0] - c0[0]) * u),
-          Math.round(c0[1] + (c1[1] - c0[1]) * u),
-          Math.round(c0[2] + (c1[2] - c0[2]) * u),
-        ];
-      }
-    }
-    return [255, 255, 255];
-  }
+  import { computeWipePercentFromPointer, sampleHeatmapColor } from './compare-helpers';
 
   let { jobId, duration, live, onFallback }: {
     jobId: string;
@@ -99,11 +75,8 @@
   }
 
   function updateWipeFromPointer(clientX: number) {
-    if (!wipeStageEl) return;
-    const rect = wipeStageEl.getBoundingClientRect();
-    if (rect.width <= 0) return;
-    const pct = ((clientX - rect.left) / rect.width) * 100;
-    wipePct = Math.max(0, Math.min(100, Math.round(pct)));
+    const next = computeWipePercentFromPointer(wipeStageEl, clientX);
+    if (next !== null) wipePct = next;
   }
 
   function syncTime() {

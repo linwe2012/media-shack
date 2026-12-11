@@ -23,15 +23,7 @@
     return () => document.removeEventListener('click', closeUpdateMenu);
   });
 
-  function formatBytes(bytes: number | null | undefined): string {
-    if (bytes == null) return '—';
-    if (bytes === 0) return '0 B';
-    const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
-    let amount = bytes;
-    let unit = 0;
-    while (amount >= 1024 && unit < units.length - 1) { amount /= 1024; unit += 1; }
-    return `${amount.toFixed(unit === 0 ? 0 : amount >= 100 ? 1 : 2)} ${units[unit]}`;
-  }
+  import { formatBytesBinary as formatBytes } from './format-media';
 
   const accentOptions = [
     { key: 'neutral', label: 'Neutral', color: '#71717A' },
@@ -254,6 +246,15 @@
       onchange={(enabled) => emit('ms-settings-queue-recovery', { autoRetryInterrupted: settingsView.autoRetryInterrupted, autoResumeQueue: enabled })}
     />
     <SwitchRow
+      id="st-confirm-replace-original"
+      title="Confirm before replacing original"
+      subtitle={settingsView.confirmReplaceOriginal && settingsView.confirmReplaceOriginalSessionMuted
+        ? 'Muted for this session — toggle on to re-enable immediately'
+        : 'Ask before replacing an original video with a completed output'}
+      checked={settingsView.confirmReplaceOriginal && !settingsView.confirmReplaceOriginalSessionMuted}
+      onchange={(enabled) => emit('ms-settings-confirm-replace-original', { enabled, sessionMuted: false })}
+    />
+    <SwitchRow
       id="st-confirm-replace-larger"
       title="Confirm replace when output is larger"
       subtitle={settingsView.confirmReplaceLarger && settingsView.confirmReplaceLargerSessionMuted
@@ -261,6 +262,13 @@
         : 'Ask before replacing an original video with a larger encoded output'}
       checked={settingsView.confirmReplaceLarger && !settingsView.confirmReplaceLargerSessionMuted}
       onchange={(enabled) => emit('ms-settings-confirm-replace-larger', { enabled, sessionMuted: false })}
+    />
+    <SwitchRow
+      id="st-replace-permanent-delete"
+      title="Permanently delete original on replace"
+      subtitle="Default on. When off, moves originals to OS Trash on supported volumes (volumes without Trash always delete permanently)."
+      checked={settingsView.replaceOriginalPermanentDelete}
+      onchange={(enabled) => emit('ms-settings-replace-permanent-delete', { enabled })}
     />
   </div>
   <div class="hairline-h settings-divider"></div>

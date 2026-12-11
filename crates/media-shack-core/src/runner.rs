@@ -397,13 +397,26 @@ pub fn run_ffmpeg_attempt_with_pid(
         }
     });
 
-    // Drain stdout (-progress pipe:1) concurrently
-    let duration_secs = params
-        .job
-        .probe
-        .as_ref()
-        .and_then(|p| p.format.duration_secs)
-        .filter(|d| *d > 0.0);
+    // Drain stdout (-progress pipe:1) concurrently.
+    // Use the longest positive duration reported across container format and streams so
+    // files with truncated or missing format.duration don't saturate at 99-100% early.
+    let duration_secs = params.job.probe.as_ref().and_then(|p| {
+        let fmt_dur = p
+            .format
+            .duration_secs
+            .filter(|d| d.is_finite() && *d > 0.0);
+        let stream_max = p
+            .streams
+            .iter()
+            .filter_map(|s| s.duration_secs.filter(|d| d.is_finite() && *d > 0.0))
+            .fold(None::<f64>, |acc, d| Some(acc.map_or(d, |a| a.max(d))));
+        match (fmt_dur, stream_max) {
+            (Some(f), Some(s)) => Some(f.max(s)),
+            (Some(f), None) => Some(f),
+            (None, Some(s)) => Some(s),
+            (None, None) => None,
+        }
+    });
     let input_bytes = params.job.input_bytes;
     let job_id = params.job.id.clone();
     let queue_id = params.job.queue_id.clone();

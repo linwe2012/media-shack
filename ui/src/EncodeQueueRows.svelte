@@ -1,6 +1,8 @@
 <script lang="ts">
+  import { positionElementAtPoint, positionElementBelowTrigger } from './components/queue-row-menu';
   import { flushSync, untrack } from 'svelte';
   import { showToast } from './chrome/chrome.svelte';
+  import ProgressBar from './components/ProgressBar.svelte';
   import type { EncodeQueueRow, EncodeQueueSurfaceState, EncodeViewMode, MetricBarMode, TableColumnsConfig } from './encode-queue-types';
 
   type Props = EncodeQueueSurfaceState & {
@@ -327,39 +329,11 @@
   }
 
   function positionAtPoint(node: HTMLElement, pt: { x: number; y: number }): void {
-    const menuRect = node.getBoundingClientRect();
-    const pad = 8;
-    let left = pt.x;
-    if (left + menuRect.width > window.innerWidth - pad) {
-      left = Math.max(pad, window.innerWidth - menuRect.width - pad);
-    }
-    let top = pt.y;
-    if (top + menuRect.height > window.innerHeight - pad) {
-      top = Math.max(pad, window.innerHeight - menuRect.height - pad);
-    }
-    node.style.left = `${Math.round(left)}px`;
-    node.style.top = `${Math.round(top)}px`;
+    positionElementAtPoint(node, pt);
   }
 
   function positionMenu(node: HTMLElement): void {
-    const trigger = openMenuTriggerEl;
-    if (!trigger) return;
-    const rect = trigger.getBoundingClientRect();
-    const menuRect = node.getBoundingClientRect();
-    const pad = 8;
-    let left = rect.right - menuRect.width;
-    if (left < pad) left = pad;
-    if (left + menuRect.width > window.innerWidth - pad) {
-      left = Math.max(pad, window.innerWidth - menuRect.width - pad);
-    }
-    let top = rect.bottom + 4;
-    if (top + menuRect.height > window.innerHeight - pad && rect.top - menuRect.height - 4 >= pad) {
-      top = rect.top - menuRect.height - 4;
-    } else if (top + menuRect.height > window.innerHeight - pad) {
-      top = Math.max(pad, window.innerHeight - menuRect.height - pad);
-    }
-    node.style.left = `${Math.round(left)}px`;
-    node.style.top = `${Math.round(top)}px`;
+    positionElementBelowTrigger(node, openMenuTriggerEl);
   }
 
   $effect(() => {
@@ -474,7 +448,15 @@
                 {#if metricBarMode !== 'off' && row.metricPercent > 0}
                   <div class="tc-gallery-metric-bg" class:is-bitrate={metricBarMode === 'bitrate'} class:is-duration={metricBarMode === 'duration'} style:width={`${row.metricPercent}%`} aria-hidden="true"></div>
                 {/if}
-                <div class="tc-gallery-title truncate" title={row.sourcePath}>{row.name}</div>
+                <div class="inline-row" style="gap:5px;min-width:0;">
+                  <div class="tc-gallery-title truncate" title={row.sourcePath}>{row.name}</div>
+                  {#if (row.duplicateContentCount ?? 1) >= 2}
+                    <span class="qp-dup-badge tabular-nums" title={`Duplicate file (${row.duplicateContentCount} copies) — encodes once and applies to all copies`}>Dup {row.duplicateContentCount}×</span>
+                  {/if}
+                  {#if row.reusedFrom}
+                    <span class="qp-reused-badge" title={`Reused verified encode from ${row.reusedFrom}`}>Reused</span>
+                  {/if}
+                </div>
                 <div class="tc-gallery-sub tabular-nums">
                   <strong>{row.size}</strong>
                   <span>·</span>
@@ -484,7 +466,7 @@
                 {#if progress}
                   <div class="tabular-nums" style="margin-top:4px;">
                     <div style="font-size:10.5px;font-weight:600;color:var(--accent-text);" class="truncate">{progress.summary}</div>
-                    <div class="progress-track" style="height:4px;margin-top:2px;"><div class="progress-fill" style:width={`${progress.percent}%`}></div></div>
+                    <ProgressBar pct={progress.percent} height={4} style="margin-top:2px;" ariaLabel={progress.summary} />
                   </div>
                 {/if}
                 <div class="tc-gallery-actions">
@@ -611,7 +593,15 @@
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6" /></svg>
             </button>
             <div class="tc-compact-file-text">
-              <span class="job-name truncate" title={row.sourcePath}>{row.name}</span>
+              <div class="inline-row" style="gap:5px;min-width:0;">
+                <span class="job-name truncate" title={row.sourcePath}>{row.name}</span>
+                {#if (row.duplicateContentCount ?? 1) >= 2}
+                  <span class="qp-dup-badge tabular-nums" title={`Duplicate file (${row.duplicateContentCount} copies) — encodes once and applies to all copies`}>Dup {row.duplicateContentCount}×</span>
+                {/if}
+                {#if row.reusedFrom}
+                  <span class="qp-reused-badge" title={`Reused verified encode from ${row.reusedFrom}`}>Reused</span>
+                {/if}
+              </div>
               <small class="tc-compact-path mono muted truncate" title={row.relativePath}>{row.relativePath}</small>
               {#if row.shared}<span class="tc-compact-shared badge badge-warn">{row.shared}</span>{/if}
             </div>
@@ -630,6 +620,12 @@
             <div class="min-w-0" class:tc-compact-file-text={compact} style="flex:1;overflow:hidden;">
               <div class="inline-row" style="gap:5px;min-width:0;">
                 <span class="job-name truncate" title={row.sourcePath}>{row.name}</span>
+                {#if (row.duplicateContentCount ?? 1) >= 2}
+                  <span class="qp-dup-badge tabular-nums" title={`Duplicate file (${row.duplicateContentCount} copies) — encodes once and applies to all copies`}>Dup {row.duplicateContentCount}×</span>
+                {/if}
+                {#if row.reusedFrom}
+                  <span class="qp-reused-badge" title={`Reused verified encode from ${row.reusedFrom}`}>Reused</span>
+                {/if}
                 {#if row.shared}<span class="badge badge-warn" style="flex-shrink:0;">{row.shared}</span>{/if}
               </div>
               <div class="mono muted truncate" class:tc-compact-path={compact} style="font-size:10.5px;" title={row.relativePath}>{row.relativePath}</div>
@@ -647,7 +643,7 @@
           {#if progress}
             <div class="tabular-nums" style:min-width="0">
               <div class="truncate" style="font-size:11px;font-weight:600;color:var(--accent-text);" title={progress.summary}>{progress.summary}</div>
-              <div class="progress-track" style="height:5px;margin-top:3px;"><div class="progress-fill" style:width={`${progress.percent}%`}></div></div>
+              <ProgressBar pct={progress.percent} height={5} style="margin-top:3px;" ariaLabel={progress.summary} />
             </div>
           {:else}
             {@const badgeLabel = row.selectionBadge ? (state.checked ? 'Selected' : 'Ready') : row.status}

@@ -6,7 +6,7 @@ import type {
   QueueTab,
 } from "../app-domain";
 import { isWorkspaceMode, type WorkspaceMode } from "../chrome/modes";
-import { formatBytes as fmtBytes, formatDuration as fmtDuration } from "../format-media";
+import { encodingProgressPct, formatBytes as fmtBytes, formatDuration as fmtDuration } from "../format-media";
 
 export function defaultOutputConfig(): OutputConfig {
   return {
@@ -264,8 +264,7 @@ export function isOneOf<const T extends readonly string[]>(value: unknown, choic
 }
 
 export function buildProgressSummary(prog: JobProgressEvent, forQueueTable: boolean): { percent: number; summary: string } {
-  const dur = prog.duration_secs || 1;
-  const pct = Math.min(100, Math.max(0, (prog.out_time_secs / dur) * 100));
+  const pct = encodingProgressPct(prog.out_time_secs, prog.duration_secs);
   const parts = [`${pct.toFixed(1)}%`];
   if (prog.speed) parts.push(`${prog.speed.toFixed(2)}x`);
   if (!forQueueTable) {
@@ -298,4 +297,50 @@ export function deletableOutputBytes(job: JobRecord | null | undefined): number 
   if (!job) return 0;
   if (job.staged_path && job.staged_path.trim().length > 0) return Number(job.staged_bytes || 0);
   return knownJobOutputBytes(job);
+}
+
+export function jobContentDuplicateKey(job: JobRecord | null | undefined): string | null {
+  const fp = job?.source_fingerprint;
+  if (!fp) return null;
+  const full = fp.full_blake3?.trim();
+  if (full) return `b3:${full}`;
+  const head = fp.head_hash?.trim();
+  if (fp.size_bytes > 0 && head) return `hd:${fp.size_bytes}:${head}`;
+  return null;
+}
+
+export function computeDuplicateContentCounts(jobs: JobRecord[]): Map<string, number> {
+  const pathsByKey = new Map<string, Set<string>>();
+  for (const job of jobs) {
+    const key = jobContentDuplicateKey(job);
+    const sp = (job.source_path || "").trim().toLowerCase();
+    if (!key || !sp) continue;
+    let paths = pathsByKey.get(key);
+    if (!paths) {
+      paths = new Set<string>();
+      pathsByKey.set(key, paths);
+    }
+    paths.add(sp);
+  }
+  const counts = new Map<string, number>();
+  for (const job of jobs) {
+    const key = jobContentDuplicateKey(job);
+    if (!key) continue;
+    const distinctPaths = pathsByKey.get(key)?.size ?? 0;
+    if (distinctPaths >= 2) {
+      counts.set(job.id, distinctPaths);
+    }
+  }
+  return counts;
+}
+
+export function reusedEncodeSource(job: JobRecord | null | undefined): string | null {
+  const reason = job?.status_reason?.trim();
+  if (!reason) return null;
+  const prefix = "Reused encode from ";
+  if (reason.startsWith(prefix)) {
+    const src = reason.slice(prefix.length).trim();
+    return src || "duplicate";
+  }
+  return null;
 }

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { CompatOverrides, EncodeRecipe } from '../app-domain';
+  import type { CompatOverrides, EncodeRecipe, LiveJobPreview } from '../app-domain';
   import { mergeCompatOverrides, normalizeCompatOverrides } from './recipe';
   import { chromeState, showToast } from '../chrome/chrome.svelte';
   import { emitAppEvent } from '../chrome/events';
@@ -149,14 +149,23 @@
 
   $effect(() => {
     const currentId = job?.id ? String(job.id) : null;
-    if (editJobOpen && editJobId && currentId !== editJobId) {
+    const isStillEditable = Boolean(job && editable.includes(job.status));
+    if (editJobOpen && editJobId && (currentId !== editJobId || !isStillEditable)) {
       const hadUnsaved = editDirty;
+      const switchedJob = currentId !== editJobId;
       editJobOpen = false;
       editJobId = null;
       editRecipe = null;
       editOverrides = null;
       editInitialSnapshot = null;
-      if (hadUnsaved) showToast('Switched jobs — unsaved job edits were discarded.', 'info');
+      if (hadUnsaved) {
+        showToast(
+          switchedJob
+            ? 'Switched jobs — unsaved job edits were discarded.'
+            : 'Job started processing — editor closed.',
+          'info',
+        );
+      }
     }
   });
 
@@ -245,7 +254,7 @@
     }
   }
 
-  let liveCommand = $state<string | null>(null);
+  let livePreview = $state<LiveJobPreview | null>(null);
   let liveCmdReqVersion = 0;
 
   $effect(() => {
@@ -254,24 +263,34 @@
     const status = job?.status;
     const recipeKey = detail?.queueRecipeKey ?? '';
     if (!jid || !qid || status !== 'listed') {
-      liveCommand = null;
+      livePreview = null;
       return;
     }
     void recipeKey;
     const reqVer = ++liveCmdReqVersion;
     window.__TAURI__.core
-      .invoke<string>('preview_ffmpeg_command', { queueId: qid, jobId: jid })
-      .then((cmd) => {
-        if (reqVer === liveCmdReqVersion) liveCommand = cmd;
+      .invoke<LiveJobPreview>('preview_listed_job', { queueId: qid, jobId: jid })
+      .then((preview) => {
+        if (reqVer === liveCmdReqVersion) livePreview = preview;
       })
       .catch(() => {
-        if (reqVer === liveCmdReqVersion) liveCommand = null;
+        if (reqVer === liveCmdReqVersion) livePreview = null;
       });
   });
 
+  const effectiveDestPath = $derived(
+    job?.status === 'listed'
+      ? (livePreview?.destination_path ?? job.destination_path)
+      : (job?.destination_path ?? '')
+  );
+  const effectivePlan = $derived(
+    job?.status === 'listed'
+      ? (livePreview?.plan ?? job.plan)
+      : (job?.plan ?? null)
+  );
   const effectiveCommand = $derived(
     job?.status === 'listed'
-      ? (liveCommand ?? job.plan?.printable_command ?? '')
+      ? (livePreview?.command ?? job.plan?.printable_command ?? '')
       : (job?.plan?.printable_command ?? '')
   );
 
@@ -811,7 +830,7 @@
           </div>
         {/if}
       </div>
-      <div class="mono muted" style="font-size:11px;word-break:break-all;">{job.destination_path}</div>
+      <div class="mono muted" style="font-size:11px;word-break:break-all;">{effectiveDestPath}</div>
       {#if editJobOpen && editRecipe && editOverrides && editable.includes(job.status)}
         <div class="sidebar-panel-stack" style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border);gap:8px;">
           <RecipeControls
@@ -838,12 +857,13 @@
       {/if}
     </div>
 
-    {#if job.plan && Array.isArray(job.plan.issues) && job.plan.issues.length > 0}
+    {#if effectivePlan && Array.isArray(effectivePlan.issues) && effectivePlan.issues.length > 0}
       <div class="setup-card" style="border-color:rgba(245,158,11,0.45);background:rgba(245,158,11,0.07);">
-        <span class="setup-kicker">Compatibility Issues ({job.plan.issues.length})</span>
+        <span class="setup-kicker">Compatibility Issues ({effectivePlan.issues.length})</span>
         <div class="sidebar-panel-stack" style:gap="8px">
-          {#each job.plan.issues as iss, i (i)}
-            {@const ov = mergeCompatOverrides(job.recipe?.compat_overrides, job.compat_overrides)}
+          {#each effectivePlan.issues as iss, i (i)}
+            {@const baseCompat = job.status === 'listed' ? (chromeState.queueSetup?.queue?.recipe?.compat_overrides ?? job.recipe?.compat_overrides) : job.recipe?.compat_overrides}
+            {@const ov = mergeCompatOverrides(baseCompat, job.compat_overrides)}
             <div style="font-size:11.5px;line-height:1.4;display:flex;flex-direction:column;gap:6px;">
               <div><strong>{iss.summary}</strong> — {iss.details}</div>
               {#if editable.includes(job.status)}
@@ -964,11 +984,11 @@
       </div>
     {/if}
 
-    {#if job.plan && Array.isArray(job.plan.tracks)}
+    {#if effectivePlan && Array.isArray(effectivePlan.tracks)}
       <div class="setup-card">
-        <span class="setup-kicker">Explicit Stream Plan ({job.plan.tracks.length} tracks)</span>
+        <span class="setup-kicker">Explicit Stream Plan ({effectivePlan.tracks.length} tracks)</span>
         <div class="sidebar-panel-stack" style:gap="5px">
-          {#each job.plan.tracks as track (track.stream_index)}
+          {#each effectivePlan.tracks as track (track.stream_index)}
             <div style="font-size:11px;padding:6px 8px;border-radius:7px;background:var(--surface);border:1px solid var(--border);">
               <span class="mono">#{track.stream_index}</span> <strong>{track.codec_type}</strong> ({track.codec_name}) → {track.action}
             </div>

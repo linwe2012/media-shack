@@ -263,14 +263,7 @@ impl MediaShackApp {
                                 this.transcode.running_encodes_popover_open = !this.transcode.running_encodes_popover_open;
                                 cx.notify();
                             }))
-                            .child(
-                                div()
-                                    .w(px(6.0))
-                                    .h(px(6.0))
-                                    .rounded_full()
-                                    .flex_shrink_0()
-                                    .bg(Palette::accent()),
-                            )
+                            .child(status_dot(6.0, Palette::accent()))
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
@@ -290,19 +283,9 @@ impl MediaShackApp {
                                 let clamped = pct.clamp(0.0, 100.0);
                                 let ratio = (clamped / 100.0).clamp(0.03, 1.0) as f32;
                                 d.child(
-                                    div()
+                                    progress_bar(ratio, 4.0, Palette::accent())
                                         .w(px(44.0))
-                                        .h(px(4.0))
-                                        .rounded_full()
-                                        .bg(Palette::canvas())
-                                        .overflow_hidden()
-                                        .child(
-                                            div()
-                                                .h_full()
-                                                .w(relative(ratio))
-                                                .rounded_full()
-                                                .bg(Palette::accent()),
-                                        ),
+                                        .bg(Palette::canvas()),
                                 )
                                 .child(
                                     div()
@@ -313,14 +296,11 @@ impl MediaShackApp {
                             })
                             .when(extra > 0, |d| {
                                 d.child(
-                                    div()
+                                    pill_badge(format!("+{extra}"), Palette::accent(), rgb(0xffffff))
                                         .px(px(5.0))
-                                        .rounded_full()
-                                        .bg(Palette::accent())
+                                        .py(px(0.0))
                                         .text_size(px(10.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(rgb(0xffffff))
-                                        .child(format!("+{extra}")),
+                                        .font_weight(FontWeight::BOLD),
                                 )
                             })
                             .into_any_element()
@@ -330,17 +310,14 @@ impl MediaShackApp {
                             .items_center()
                             .gap(px(5.0))
                             .flex_shrink_0()
-                            .child(
-                                div()
-                                    .w(px(6.0))
-                                    .h(px(6.0))
-                                    .rounded_full()
-                                    .bg(if power_active {
-                                        Palette::warn()
-                                    } else {
-                                        Palette::muted()
-                                    }),
-                            )
+                            .child(status_dot(
+                                6.0,
+                                if power_active {
+                                    Palette::warn()
+                                } else {
+                                    Palette::muted()
+                                },
+                            ))
                             .when(show_status_text, |el| {
                                 el.child(
                                     div()
@@ -461,19 +438,9 @@ impl MediaShackApp {
                                 let clamped = pct.clamp(0.0, 100.0);
                                 let ratio = (clamped / 100.0).clamp(0.03, 1.0) as f32;
                                 d.child(
-                                    div()
+                                    progress_bar(ratio, 4.0, Palette::accent())
                                         .w(px(44.0))
-                                        .h(px(4.0))
-                                        .rounded_full()
-                                        .bg(Palette::canvas())
-                                        .overflow_hidden()
-                                        .child(
-                                            div()
-                                                .h_full()
-                                                .w(relative(ratio))
-                                                .rounded_full()
-                                                .bg(Palette::accent()),
-                                        ),
+                                        .bg(Palette::canvas()),
                                 )
                                 .child(
                                     div()
@@ -561,16 +528,15 @@ impl MediaShackApp {
                                 lucide_icon(IconName::RefreshCw, 11.0, Palette::accent_text())
                                     .into_any_element()
                             } else {
-                                div()
-                                    .w(px(6.0))
-                                    .h(px(6.0))
-                                    .rounded_full()
-                                    .bg(if paused_cnt > 0 || disabled_cnt > 0 {
+                                status_dot(
+                                    6.0,
+                                    if paused_cnt > 0 || disabled_cnt > 0 {
                                         Palette::warn()
                                     } else {
                                         Palette::muted().opacity(0.55)
-                                    })
-                                    .into_any_element()
+                                    },
+                                )
+                                .into_any_element()
                             })
                             .child(
                                 div()
@@ -625,17 +591,14 @@ impl MediaShackApp {
                                     });
                                     cx.notify();
                                 }))
-                                .child(
-                                    div()
-                                        .w(px(6.0))
-                                        .h(px(6.0))
-                                        .rounded_full()
-                                        .bg(if sandbox_on {
-                                            Palette::accent()
-                                        } else {
-                                            Palette::warn()
-                                        }),
-                                )
+                                .child(status_dot(
+                                    6.0,
+                                    if sandbox_on {
+                                        Palette::accent()
+                                    } else {
+                                        Palette::warn()
+                                    },
+                                ))
                                 .child(if sandbox_on {
                                     "Sandbox"
                                 } else {
@@ -665,17 +628,14 @@ impl MediaShackApp {
                                     this.settings.tools_modal_open = true;
                                     cx.notify();
                                 }))
-                                .child(
-                                    div()
-                                        .w(px(6.0))
-                                        .h(px(6.0))
-                                        .rounded_full()
-                                        .bg(if tools_ok {
-                                            Palette::ok()
-                                        } else {
-                                            Palette::danger()
-                                        }),
-                                )
+                                .child(status_dot(
+                                    6.0,
+                                    if tools_ok {
+                                        Palette::ok()
+                                    } else {
+                                        Palette::danger()
+                                    },
+                                ))
                                 .child(tools_label),
                         )
                         .child(div().w(px(1.0)).h(px(12.0)).bg(Palette::border()))
@@ -733,27 +693,27 @@ impl MediaShackApp {
                                 }
                                 cx.notify();
                             }))
-                            .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(dot_color))
+                            .child(status_dot(6.0, dot_color))
                             .child("Messages")
                             .when(unread_total > 0, |el| {
                                 el.child(
-                                    div()
-                                        .px(px(5.0))
-                                        .py(px(1.0))
-                                        .rounded_full()
-                                        .bg(if unread_errs > 0 {
+                                    pill_badge(
+                                        unread_total.to_string(),
+                                        if unread_errs > 0 {
                                             Palette::danger_soft()
                                         } else {
                                             Palette::accent_soft()
-                                        })
-                                        .text_size(px(10.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(if unread_errs > 0 {
+                                        },
+                                        if unread_errs > 0 {
                                             Palette::danger()
                                         } else {
                                             Palette::accent_text()
-                                        })
-                                        .child(unread_total.to_string()),
+                                        },
+                                    )
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::BOLD),
                                 )
                             })
                     })
@@ -890,25 +850,12 @@ impl MediaShackApp {
             ("scan", "Folder Rescan", "Background folder & catalog scanning", policy.scan_enabled, policy.scan_paused),
         ];
 
-        div()
-            .id("status-bg-tasks-backdrop")
-            .absolute()
-            .inset_0()
-            .occlude()
-            .flex()
-            .flex_col()
-            .items_start()
-            .justify_end()
-            .pl(px(14.0))
-            .pb(px(34.0))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.settings.bg_tasks_popover_open = false;
-                    cx.notify();
-                }),
-            )
-            .child(
+        popover_backdrop(
+            "status-bg-tasks-backdrop",
+            cx.listener(|this, _, _, cx| {
+                this.settings.bg_tasks_popover_open = false;
+                cx.notify();
+            }),
                 div()
                     .id("status-bg-tasks-popover")
                     .w(px(470.0))
@@ -1113,21 +1060,12 @@ impl MediaShackApp {
                                                                         .into_any_element()
                                                                 }),
                                                         )
-                                                        .when(self.preview.poster_bg_loading_active, |el| el.child(
-                                                            div()
-                                                                .h(px(4.0))
-                                                                .w_full()
-                                                                .rounded_full()
-                                                                .bg(Palette::canvas())
-                                                                .overflow_hidden()
-                                                                .child(
-                                                                    div()
-                                                                        .h_full()
-                                                                        .w(relative(pct))
-                                                                        .rounded_full()
-                                                                        .bg(Palette::accent()),
-                                                                ),
-                                                        ))
+                                                        .when(self.preview.poster_bg_loading_active, |el| {
+                                                            el.child(
+                                                                progress_bar(pct, 4.0, Palette::accent())
+                                                                    .bg(Palette::canvas()),
+                                                            )
+                                                        })
                                                         .child(
                                                             div()
                                                                 .flex()
@@ -1260,19 +1198,8 @@ impl MediaShackApp {
                                                             ),
                                                     )
                                                     .child(
-                                                        div()
-                                                            .h(px(4.0))
-                                                            .w_full()
-                                                            .rounded_full()
-                                                            .bg(Palette::canvas())
-                                                            .overflow_hidden()
-                                                            .child(
-                                                                div()
-                                                                    .h_full()
-                                                                    .w(relative(ratio))
-                                                                    .rounded_full()
-                                                                    .bg(Palette::accent()),
-                                                            ),
+                                                        progress_bar(ratio, 4.0, Palette::accent())
+                                                            .bg(Palette::canvas()),
                                                     )
                                             }))
                                             .into_any_element()
@@ -1358,15 +1285,10 @@ impl MediaShackApp {
                                                                             .child(title),
                                                                     )
                                                                     .child(
-                                                                        div()
-                                                                            .px(px(6.0))
+                                                                        pill_badge(state_lbl, state_bg, state_fg)
                                                                             .py(px(1.0))
-                                                                            .rounded_full()
-                                                                            .bg(state_bg)
                                                                             .text_size(px(10.0))
-                                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                                            .text_color(state_fg)
-                                                                            .child(state_lbl),
+                                                                            .font_weight(FontWeight::SEMIBOLD),
                                                                     ),
                                                             )
                                                             .child(
@@ -1457,7 +1379,10 @@ impl MediaShackApp {
                                     ),
                             ),
                     ),
-            )
+        )
+        .items_start()
+        .pl(px(14.0))
+        .pb(px(34.0))
     }
 
     pub(in crate::ui) fn render_message_center_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1471,25 +1396,12 @@ impl MediaShackApp {
             .cloned()
             .collect();
 
-        div()
-            .id("status-message-center-backdrop")
-            .absolute()
-            .inset_0()
-            .occlude()
-            .flex()
-            .flex_col()
-            .items_end()
-            .justify_end()
-            .pr(px(14.0))
-            .pb(px(34.0))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.message_center_open = false;
-                    cx.notify();
-                }),
-            )
-            .child(
+        popover_backdrop(
+            "status-message-center-backdrop",
+            cx.listener(|this, _, _, cx| {
+                this.message_center_open = false;
+                cx.notify();
+            }),
                 div()
                     .id("status-message-center-popover")
                     .w(px(460.0))
@@ -1677,17 +1589,14 @@ impl MediaShackApp {
                                                     .flex()
                                                     .items_center()
                                                     .gap(px(6.0))
-                                                    .child(
-                                                        div()
-                                                            .w(px(6.0))
-                                                            .h(px(6.0))
-                                                            .rounded_full()
-                                                            .bg(if entry.is_error {
-                                                                Palette::danger()
-                                                            } else {
-                                                                Palette::accent()
-                                                            }),
-                                                    )
+                                                    .child(status_dot(
+                                                        6.0,
+                                                        if entry.is_error {
+                                                            Palette::danger()
+                                                        } else {
+                                                            Palette::accent()
+                                                        },
+                                                    ))
                                                     .child(
                                                         div()
                                                             .text_size(px(10.5))
@@ -1743,6 +1652,9 @@ impl MediaShackApp {
                                     )
                             })),
                     ),
-            )
+        )
+        .items_end()
+        .pr(px(14.0))
+        .pb(px(34.0))
     }
 }

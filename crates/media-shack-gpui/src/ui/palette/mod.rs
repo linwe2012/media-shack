@@ -30,6 +30,9 @@ pub struct ReplaceLargerModalState {
     pub dest_name: String,
     pub input_bytes: u64,
     pub output_bytes: u64,
+    pub permanent_delete: bool,
+    pub trash_supported: bool,
+    pub trash_note: Option<String>,
     pub dont_ask_again: bool,
     /// `false` = this session, `true` = forever (persisted in Settings).
     pub scope_forever: bool,

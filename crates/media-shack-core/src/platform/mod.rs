@@ -64,6 +64,38 @@ pub fn install_unhandled_exception_logger(log_path: &Path) {
     let _ = log_path;
 }
 
+/// Resolves the application data directory with consistent precedence across frontends:
+/// 1. `MEDIA_SHACK_DATA_DIR` environment variable (if set and non-empty).
+/// 2. Portable `data/` folder next to the executable when `portable.flag`, `portable.txt`,
+///    or an existing `data/` directory is present.
+/// 3. `default_base` (or `$TMPDIR/media-shack` fallback), suffixed with `-dev` in debug builds.
+pub fn resolve_app_data_dir(default_base: Option<PathBuf>) -> PathBuf {
+    if let Some(custom) = std::env::var_os("MEDIA_SHACK_DATA_DIR") {
+        let p = PathBuf::from(custom);
+        if !p.as_os_str().is_empty() {
+            return p;
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            if exe_dir.join("portable.flag").is_file()
+                || exe_dir.join("portable.txt").is_file()
+                || exe_dir.join("data").is_dir()
+            {
+                return exe_dir.join("data");
+            }
+        }
+    }
+    let base = default_base.unwrap_or_else(|| std::env::temp_dir().join("media-shack"));
+    #[cfg(debug_assertions)]
+    {
+        if let Some(name) = base.file_name().and_then(|n| n.to_str()) {
+            return base.with_file_name(format!("{name}-dev"));
+        }
+    }
+    base
+}
+
 pub fn capture_file_identity(path: &Path) -> Result<SourceFingerprint, String> {
     common::capture_file_identity_impl(path)
 }
@@ -435,6 +467,12 @@ pub fn fault_tolerant_replace_file(
         let _ = f.sync_all();
     }
 
+    if prefer_trash && !keep_backup && path_exists_no_follow(source_path).unwrap_or(false) {
+        check_trash_support(source_path).map_err(|e| {
+            format!("OS Trash is not available for '{}': {e}", source_path.display())
+        })?;
+    }
+
     let tmp_new = dest_parent.join(format!(".ffq-new-{}.tmp", uuid::Uuid::new_v4()));
     let moved_from_staged = if rename_with_sharing_retry(staged_path, &tmp_new).is_ok() {
         true
@@ -443,21 +481,48 @@ pub fn fault_tolerant_replace_file(
         false
     };
 
-    let move_source_aside = same_path || (!keep_backup && !prefer_trash);
+    let restore_staged = |moved: bool| {
+        if moved {
+            let _ = rename_with_sharing_retry(&tmp_new, staged_path);
+        } else {
+            let _ = remove_file_with_sharing_retry(&tmp_new);
+        }
+    };
+
+    let use_trash_for_source = prefer_trash && !keep_backup;
+    let move_source_aside = (!use_trash_for_source && same_path) || (!keep_backup && !prefer_trash);
     let mut orig_backup: Option<PathBuf> = None;
     let prev_backup: Option<PathBuf> = None;
 
-    // Move original out of the way to a same-volume backup if replacing same path or on non-Trash volumes
-    // (catches Windows file locks before publishing final_path, even across extensions).
-    if move_source_aside && path_exists_no_follow(source_path).unwrap_or(false) {
+    // When moving the original to OS Trash for a same-path replacement, trash the original
+    // directly (preserving its real filename and Finder/Explorer Put-Back path) before moving
+    // the staged replacement into place.
+    if use_trash_for_source && same_path && path_exists_no_follow(source_path).unwrap_or(false) {
+        let fp = match expected_source_fp.cloned() {
+            Some(fp) => fp,
+            None => match capture_file_identity(source_path) {
+                Ok(fp) => fp,
+                Err(e) => {
+                    restore_staged(moved_from_staged);
+                    return Err(format!(
+                        "Cannot inspect original before moving to Trash: {e}. Staged output preserved."
+                    ));
+                }
+            },
+        };
+        if let Err(e) = move_to_recoverable_trash_verified(source_path, &fp) {
+            restore_staged(moved_from_staged);
+            return Err(format!(
+                "Failed moving original to OS Trash: {e}. Staged output preserved."
+            ));
+        }
+    } else if move_source_aside && path_exists_no_follow(source_path).unwrap_or(false) {
+        // Move original out of the way to a same-volume backup when permanently deleting or
+        // keeping a `.orig` backup (catches Windows file locks before publishing final_path).
         let src_dir = source_path.parent().unwrap_or(dest_parent);
         let bak = src_dir.join(format!(".ffq-orig-{}.bak", uuid::Uuid::new_v4()));
         if let Err(e) = rename_with_sharing_retry(source_path, &bak) {
-            if moved_from_staged {
-                let _ = rename_with_sharing_retry(&tmp_new, staged_path);
-            } else {
-                let _ = remove_file_with_sharing_retry(&tmp_new);
-            }
+            restore_staged(moved_from_staged);
             return Err(format!(
                 "Cannot move original aside before replacing: {e}. Staged output preserved."
             ));
@@ -468,11 +533,7 @@ pub fn fault_tolerant_replace_file(
         if let Some(ref b) = orig_backup {
             let _ = rename_with_sharing_retry(b, source_path);
         }
-        if moved_from_staged {
-            let _ = rename_with_sharing_retry(&tmp_new, staged_path);
-        } else {
-            let _ = remove_file_with_sharing_retry(&tmp_new);
-        }
+        restore_staged(moved_from_staged);
         return Err(format!(
             "Refusing to overwrite existing unrelated sibling file '{}' (source is '{}'). Staged output preserved.",
             final_path.display(),
@@ -488,11 +549,7 @@ pub fn fault_tolerant_replace_file(
         if let Some(ref pb) = prev_backup {
             let _ = rename_with_sharing_retry(pb, final_path);
         }
-        if moved_from_staged {
-            let _ = rename_with_sharing_retry(&tmp_new, staged_path);
-        } else {
-            let _ = remove_file_with_sharing_retry(&tmp_new);
-        }
+        restore_staged(moved_from_staged);
         return Err(format!(
             "Failed moving new file into {}: {e}. Original restored and staged file preserved.",
             final_path.display()
@@ -554,16 +611,23 @@ pub fn fault_tolerant_replace_file(
     if let Some(bak) = orig_backup {
         let _ = remove_file_with_sharing_retry(&bak);
     } else if !same_path && path_exists_no_follow(source_path).unwrap_or(false) {
-        let trashed = if prefer_trash {
-            if let Some(fp) = expected_source_fp {
-                move_to_recoverable_trash_verified(source_path, fp).is_ok()
-            } else {
-                false
-            }
+        if use_trash_for_source {
+            let fp = match expected_source_fp.cloned() {
+                Some(fp) => fp,
+                None => capture_file_identity(source_path).map_err(|e| {
+                    format!(
+                        "Replacement succeeded at {}, but failed inspecting original before moving to Trash: {e}",
+                        final_path.display()
+                    )
+                })?,
+            };
+            move_to_recoverable_trash_verified(source_path, &fp).map_err(|e| {
+                format!(
+                    "Replacement succeeded at {}, but moving original to OS Trash failed (original kept safely): {e}",
+                    final_path.display()
+                )
+            })?;
         } else {
-            false
-        };
-        if !trashed {
             let _ = remove_file_with_sharing_retry(source_path);
         }
     }
@@ -664,6 +728,8 @@ pub fn validate_destination_volume_mount(
     dest_path: &Path,
     vol_stats: &VolumeStats,
 ) -> Result<(), String> {
+    #[cfg(not(target_os = "macos"))]
+    let _ = vol_stats;
     if let Some((mount_root, _)) = extract_external_mount_root(&dest_path.to_string_lossy()) {
         if !is_mount_root_online(&mount_root) {
             return Err(format!(
@@ -790,5 +856,91 @@ mod mount_tests {
             normalize_windows_explorer_path(Path::new("C:/My Videos/sub/clip.mp4")),
             r"C:\My Videos\sub\clip.mp4"
         );
+    }
+
+    #[test]
+    fn fault_tolerant_replace_permanent_delete_same_path() {
+        let dir = std::env::temp_dir().join(format!("ms-replace-same-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("clip.mp4");
+        let staged = dir.join("clip.encoded.mp4");
+        std::fs::write(&src, b"original-video-bytes-12345").unwrap();
+        std::fs::write(&staged, b"encoded-smaller").unwrap();
+
+        let backup = fault_tolerant_replace_file(
+            &staged,
+            &src,
+            &src,
+            b"encoded-smaller".len() as u64,
+            None,
+            false,
+            false,
+        )
+        .expect("same-path permanent delete replace should succeed");
+
+        assert!(backup.is_none());
+        assert_eq!(std::fs::read(&src).unwrap(), b"encoded-smaller");
+        assert!(!staged.exists());
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(leftovers, vec!["clip.mp4".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fault_tolerant_replace_permanent_delete_cross_extension() {
+        let dir = std::env::temp_dir().join(format!("ms-replace-ext-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("clip.mov");
+        let staged = dir.join("clip.staged.mp4");
+        let final_path = dir.join("clip.mp4");
+        std::fs::write(&src, b"original-mov-bytes-12345").unwrap();
+        std::fs::write(&staged, b"encoded-mp4").unwrap();
+
+        let backup = fault_tolerant_replace_file(
+            &staged,
+            &src,
+            &final_path,
+            b"encoded-mp4".len() as u64,
+            None,
+            false,
+            false,
+        )
+        .expect("cross-extension permanent delete replace should succeed");
+
+        assert!(backup.is_none());
+        assert!(!src.exists());
+        assert!(!staged.exists());
+        assert_eq!(std::fs::read(&final_path).unwrap(), b"encoded-mp4");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fault_tolerant_replace_keeps_orig_backup_when_requested() {
+        let dir = std::env::temp_dir().join(format!("ms-replace-bak-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("clip.mp4");
+        let staged = dir.join("clip.staged.mp4");
+        std::fs::write(&src, b"original-content").unwrap();
+        std::fs::write(&staged, b"new-content").unwrap();
+
+        let backup = fault_tolerant_replace_file(
+            &staged,
+            &src,
+            &src,
+            b"new-content".len() as u64,
+            None,
+            false,
+            true,
+        )
+        .expect("keep_backup replace should succeed")
+        .expect("backup path should be returned");
+
+        assert_eq!(std::fs::read(&src).unwrap(), b"new-content");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"original-content");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

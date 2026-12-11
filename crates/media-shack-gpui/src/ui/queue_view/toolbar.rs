@@ -52,6 +52,7 @@ impl MediaShackApp {
 
         let mut same_source_counts: HashMap<String, usize> = HashMap::new();
         let mut replaced_by_source: HashMap<String, (String, usize)> = HashMap::new();
+        let duplicate_content_counts = compute_duplicate_content_counts(&all_queued);
         for (idx, j) in all_queued.iter().enumerate() {
             let sp = j.source_path.trim();
             if !sp.is_empty() {
@@ -216,7 +217,7 @@ impl MediaShackApp {
             .filter(|j| !is_busy_status(j.status))
             .map(|j| j.id.clone())
             .collect();
-        let checked_removable: Vec<&JobRecord> = all_queued
+        let checked_removable: Vec<&JobRecord> = visible_jobs
             .iter()
             .filter(|j| !is_busy_status(j.status) && self.transcode.queue_checked_ids.contains(&j.id))
             .collect();
@@ -266,7 +267,7 @@ impl MediaShackApp {
         let same_issue_expandable_ids: Vec<String> = if checked_err_keys.is_empty() {
             Vec::new()
         } else {
-            all_queued
+            visible_jobs
                 .iter()
                 .filter(|j| {
                     j.error_message.is_some()
@@ -514,6 +515,7 @@ impl MediaShackApp {
                                         .text_color(Palette::accent_text())
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.queue_ui.same_video_filter_by_tab.remove(&qid_clear);
+                                            this.prune_queue_selection_to_visible();
                                             cx.notify();
                                         }))
                                         .child(lucide_icon(
@@ -1133,6 +1135,10 @@ impl MediaShackApp {
                                 .get(src_key)
                                 .filter(|(rid, _)| rid != &job.id)
                                 .cloned();
+                            let dup_cnt = duplicate_content_counts
+                                .get(&job.id)
+                                .copied()
+                                .unwrap_or(1);
                             table_rows.push(
                                 self.render_queue_row(
                                     row_i,
@@ -1142,6 +1148,7 @@ impl MediaShackApp {
                                     vis,
                                     same_src_cnt,
                                     same_src_active,
+                                    dup_cnt,
                                     replaced_sibling,
                                     &sel_vis_arc,
                                     &all_queued_arc,
@@ -1173,6 +1180,10 @@ impl MediaShackApp {
                             .get(src_key)
                             .filter(|(rid, _)| rid != &job.id)
                             .cloned();
+                        let dup_cnt = duplicate_content_counts
+                            .get(&job.id)
+                            .copied()
+                            .unwrap_or(1);
                         table_rows.push(
                             self.render_queue_row(
                                 row_i,
@@ -1182,6 +1193,7 @@ impl MediaShackApp {
                                 vis,
                                 same_src_cnt,
                                 same_src_active,
+                                dup_cnt,
                                 replaced_sibling,
                                 &sel_vis_arc,
                                 &all_queued_arc,

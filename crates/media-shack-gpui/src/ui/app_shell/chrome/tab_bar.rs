@@ -151,8 +151,7 @@ impl MediaShackApp {
                                         .filter(|p| p.queue_id == tab.id)
                                     {
                                         if let Some(d) = p.duration_secs.filter(|d| *d > 0.0) {
-                                            sum +=
-                                                ((p.out_time_secs / d) * 100.0).clamp(0.0, 100.0);
+                                            sum += encoding_progress_pct(p.out_time_secs, d);
                                             n += 1;
                                         }
                                     }
@@ -163,8 +162,7 @@ impl MediaShackApp {
                                             .filter(|p| p.queue_id == tab.id)
                                         {
                                             if let Some(d) = p.duration_secs.filter(|d| *d > 0.0) {
-                                                sum += ((p.out_time_secs / d) * 100.0)
-                                                    .clamp(0.0, 100.0);
+                                                sum += encoding_progress_pct(p.out_time_secs, d);
                                                 n = 1;
                                             }
                                         }
@@ -246,6 +244,7 @@ impl MediaShackApp {
                                                     move |this, ev: &MouseDownEvent, window, cx| {
                                                         cx.stop_propagation();
                                                         if ev.click_count >= 2 {
+                                                            let prev_qid = this.active_queue_id();
                                                             if let Some(ref mut meta) = this.meta {
                                                                 meta.active_queue_id =
                                                                     qid_dbl.clone();
@@ -256,6 +255,17 @@ impl MediaShackApp {
                                                             {
                                                                 this.set_error(err);
                                                                 cx.notify();
+                                                            }
+                                                            if qid_dbl != prev_qid {
+                                                                this.sync_active_tab_ui_state(
+                                                                    window, cx,
+                                                                );
+                                                                this.selected_ids = this
+                                                                    .backend
+                                                                    .load_checked_jobs(&qid_dbl);
+                                                                this.ensure_tab_rows_loaded(
+                                                                    &qid_dbl, false, cx,
+                                                                );
                                                             }
                                                             this.open_rename_active_tab(window, cx);
                                                         }
@@ -299,63 +309,18 @@ impl MediaShackApp {
                                                 }
                                                 this.settings.settings_open = false;
                                                 this.library_view_active = false;
-                                                this.selected_job_id = None;
-                                                this.selected_job_index = None;
-                                                this.transcode.detail_job_id = None;
-                                                this.transcode.detail_job_record = None;
-                                                this.transcode.preflight_report = None;
-                                                this.transcode.queue_checked_ids.clear();
-                                                this.transcode.queue_checked_anchor = None;
-                                                this.last_checked_anchor = None;
-                                                this.tab_drive_status = None;
+                                                this.sync_active_tab_ui_state(window, cx);
                                                 this.selected_ids =
                                                     this.backend.load_checked_jobs(&qid_select);
                                                 if this.tab_rows_cache.contains_key(&qid_select) {
                                                     this.refresh_tab_drive_status(&qid_select, cx);
                                                 }
-                                                this.forward_menu_open = false;
-                                                this.transcode.enc_actions_menu_open = false;
-                                                this.lineage_popover_open = false;
-                                                this.transcode.running_encodes_popover_open = false;
-                                                let mut next_is_organize = false;
-                                                this.transcode.custom_flags_menu_open = false;
-                                                if let Some(next_tab) = this.active_tab().cloned() {
-                                                    next_is_organize =
-                                                        next_tab.tab_type == TabType::Organize;
-                                                    let tmpl = next_tab
-                                                        .output_config
-                                                        .path_template
-                                                        .unwrap_or_default();
-                                                    let rxf = next_tab
-                                                        .output_config
-                                                        .regex_find
-                                                        .unwrap_or_default();
-                                                    let rxr = next_tab
-                                                        .output_config
-                                                        .regex_replace
-                                                        .unwrap_or_default();
-                                                    let cflg = next_tab
-                                                        .recipe
-                                                        .custom_flags
-                                                        .unwrap_or_default();
-                                                    this.transcode.custom_flags_input.update(cx, |s, cx| {
-                                                        s.set_value(cflg, window, cx)
-                                                    });
-                                                    this.transcode.output_tmpl_input.update(cx, |s, cx| {
-                                                        s.set_value(tmpl, window, cx)
-                                                    });
-                                                    this.transcode.regex_find_input.update(cx, |s, cx| {
-                                                        s.set_value(rxf, window, cx)
-                                                    });
-                                                    this.transcode.regex_replace_input.update(cx, |s, cx| {
-                                                        s.set_value(rxr, window, cx)
-                                                    });
-                                                }
+                                                let next_is_organize = this
+                                                    .active_tab()
+                                                    .is_some_and(|t| t.tab_type == TabType::Organize);
                                                 if next_is_organize {
                                                     this.refresh_organize_overview(&qid_select);
                                                 }
-                                                this.queue_ui.open_menu_job_id = None;
-                                                this.queue_ui.priority_menu_open = false;
                                                 if this.transcode.queue_view_active {
                                                     this.ensure_queue_jobs_loaded(
                                                         &qid_select,
@@ -419,7 +384,7 @@ impl MediaShackApp {
                                                             |_, _, cx| cx.stop_propagation(),
                                                         )
                                                         .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
+                                                            move |this, _, window, cx| {
                                                                 cx.stop_propagation();
                                                                 this.persist_selected_ids();
                                                                 if let Err(err) = this
@@ -435,11 +400,12 @@ impl MediaShackApp {
                                                                     this.status_is_error = false;
                                                                 }
                                                                 this.reload_meta_only(cx);
+                                                                this.sync_active_tab_ui_state(
+                                                                    window, cx,
+                                                                );
                                                                 let next_qid =
                                                                     this.active_queue_id();
                                                                 if !next_qid.is_empty() {
-                                                                    this.selected_job_id = None;
-                                                                    this.selected_job_index = None;
                                                                     this.selected_ids = this
                                                                         .backend
                                                                         .load_checked_jobs(
@@ -610,7 +576,7 @@ impl MediaShackApp {
                             .hover(|s| s.bg(Palette::surface_elevated()))
                             .tooltip(shell_tooltip("New independent resource tab"))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.persist_selected_ids();
                                 this.settings.settings_open = false;
                                 this.library_view_active = false;
@@ -629,6 +595,7 @@ impl MediaShackApp {
                                 }
                                 this.selected_ids.clear();
                                 this.reload_meta_only(cx);
+                                this.sync_active_tab_ui_state(window, cx);
                             }))
                             .child(lucide_icon(IconName::Plus, 14.0, Palette::muted())),
                     ),

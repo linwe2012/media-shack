@@ -60,6 +60,8 @@ export type QueuePageRow = {
   sameSourceCount: number;
   sameSourcePresetCount: number;
   sameSourceFilterActive: boolean;
+  duplicateContentCount?: number;
+  reusedFrom?: string | null;
   progress: { percent: number; summary: string } | null;
   compression: { label: string; detail: string; kind: 'done' | 'live' | 'known' | 'starting' | 'empty'; warn?: boolean };
   bitrateDiff: { label: string; detail: string; kind: 'done' | 'live' | 'known' | 'empty'; warn?: boolean };

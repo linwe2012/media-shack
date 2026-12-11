@@ -227,6 +227,7 @@ impl MediaShackApp {
         vis: QueuePageVisibleCols,
         same_source_count: usize,
         same_source_filter_active: bool,
+        duplicate_content_count: usize,
         replaced_sibling: Option<(String, usize)>,
         sel_vis_arc: &Arc<Vec<String>>,
         all_queued_arc: &Arc<Vec<JobRecord>>,
@@ -398,7 +399,7 @@ impl MediaShackApp {
                     .or_else(|| job.probe.as_ref().and_then(|pr| pr.format.duration_secs))
                     .unwrap_or(1.0)
                     .max(0.1);
-                let pct = ((p.out_time_secs / dur) * 100.0).clamp(0.0, 100.0);
+                let pct = crate::ui::app_shell::encoding_progress_pct(p.out_time_secs, dur);
                 let mut parts = vec![format!("{pct:.1}%")];
                 if let Some(sp) = p.speed {
                     parts.push(format!("{sp:.2}x"));
@@ -1021,6 +1022,7 @@ impl MediaShackApp {
                                                 == Some(src_toggle.as_str())
                                             {
                                                 this.queue_ui.same_video_filter_by_tab.remove(&qid);
+                                                this.prune_queue_selection_to_visible();
                                             } else {
                                                 this.queue_ui
                                                     .same_video_filter_by_tab
@@ -1044,11 +1046,50 @@ impl MediaShackApp {
                                     .min_w_0()
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(Palette::text())
-                                            .truncate()
-                                            .child(job_file_name(&job).to_string()),
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(Palette::text())
+                                                    .truncate()
+                                                    .child(job_file_name(&job).to_string()),
+                                            )
+                                            .when(duplicate_content_count >= 2, |el| {
+                                                el.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .px(px(5.0))
+                                                        .py(px(1.0))
+                                                        .rounded_full()
+                                                        .bg(Palette::warn_soft())
+                                                        .border_1()
+                                                        .border_color(Palette::warn().opacity(0.45))
+                                                        .text_size(px(9.5))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(Palette::warn())
+                                                        .child(format!("Dup {duplicate_content_count}×")),
+                                                )
+                                            })
+                                            .when(reused_encode_source(&job).is_some(), |el| {
+                                                el.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .px(px(5.0))
+                                                        .py(px(1.0))
+                                                        .rounded_full()
+                                                        .bg(Palette::accent_soft())
+                                                        .border_1()
+                                                        .border_color(Palette::accent_border())
+                                                        .text_size(px(9.5))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(Palette::accent_text())
+                                                        .child("Reused"),
+                                                )
+                                            }),
                                     )
                                     .child(
                                         div()

@@ -4,8 +4,11 @@ mod table_rows;
 mod telemetry;
 mod toolbar;
 
-use self::helpers::{job_file_name, parse_actionable_subfilter_key, parse_filter_key};
-use crate::models::{JobProgressEvent, JobRecord, SpeedSample};
+use self::helpers::{
+    is_queued_job_record, job_file_name, parse_actionable_subfilter_key, parse_filter_key,
+};
+use crate::models::{CleanupOutcome, JobProgressEvent, JobRecord, JobStatus, SpeedSample};
+use crate::ui::app_shell::filters::prune_selection_to_visible;
 use crate::ui::app_shell::MediaShackApp;
 use gpui_kit::*;
 use std::collections::{HashMap, HashSet};
@@ -189,6 +192,7 @@ impl MediaShackApp {
             self.queue_ui.filter_by_tab.insert(qid, filter);
             self.persist_queue_page_prefs();
         }
+        self.prune_queue_selection_to_visible();
     }
 
     pub(in crate::ui) fn active_actionable_subfilter(&self) -> &'static str {
@@ -208,6 +212,106 @@ impl MediaShackApp {
                 .insert(qid, parse_actionable_subfilter_key(subfilter));
             self.persist_queue_page_prefs();
         }
+        self.prune_queue_selection_to_visible();
+    }
+
+    pub(in crate::ui) fn prune_queue_selection_to_visible(&mut self) {
+        if self.transcode.queue_checked_ids.is_empty() {
+            return;
+        }
+        let qid = self.active_queue_id();
+        if qid.is_empty() {
+            return;
+        }
+        let Some(jobs) = self.queue_ui.queued_jobs_cache.get(&qid).cloned() else {
+            return;
+        };
+        let all_queued: Vec<&JobRecord> = jobs.iter().filter(|j| is_queued_job_record(j)).collect();
+        let active_same_video = self
+            .queue_ui
+            .same_video_filter_by_tab
+            .get(&qid)
+            .filter(|sp| all_queued.iter().any(|j| j.source_path.trim() == sp.as_str()))
+            .cloned();
+        let scoped_queued: Vec<&JobRecord> = if let Some(ref sp) = active_same_video {
+            all_queued
+                .iter()
+                .copied()
+                .filter(|j| j.source_path.trim() == sp.as_str())
+                .collect()
+        } else {
+            all_queued.clone()
+        };
+        let replaced_source_paths: HashSet<&str> = all_queued
+            .iter()
+            .filter(|j| {
+                j.status == JobStatus::Completed
+                    && (j.cleanup_outcome == CleanupOutcome::Trashed
+                        || j.output_mode == crate::models::OutputMode::ReplaceOriginal
+                        || j.destination_path == j.source_path)
+            })
+            .map(|j| j.source_path.trim())
+            .filter(|sp| !sp.is_empty())
+            .collect();
+        let active_filter = self.active_queue_page_filter();
+        let actionable_subfilter = self.active_actionable_subfilter();
+        let is_busy_status = |s: JobStatus| {
+            matches!(
+                s,
+                JobStatus::Probing
+                    | JobStatus::Encoding
+                    | JobStatus::Verifying
+                    | JobStatus::Publishing
+            )
+        };
+        let visible_ids: HashSet<&str> = scoped_queued
+            .iter()
+            .filter(|j| !is_busy_status(j.status))
+            .filter(|j| match active_filter {
+                "active" => matches!(
+                    j.status,
+                    JobStatus::Ready
+                        | JobStatus::Queued
+                        | JobStatus::Probing
+                        | JobStatus::Encoding
+                        | JobStatus::Verifying
+                        | JobStatus::Publishing
+                ),
+                "completed" => j.status == JobStatus::Completed,
+                "actionable" => {
+                    if actionable_subfilter == "multi_codec" {
+                        false
+                    } else {
+                        let sp = j.source_path.trim();
+                        if !sp.is_empty() && replaced_source_paths.contains(sp) {
+                            false
+                        } else {
+                            (j.status == JobStatus::Completed
+                                && j.cleanup_outcome != CleanupOutcome::Trashed
+                                && !j.destination_path.is_empty()
+                                && j.destination_path != j.source_path)
+                                || (j.status == JobStatus::NeedsAttention
+                                    && j.error_stage.as_deref() == Some("confirm_replace"))
+                        }
+                    }
+                }
+                "failed" => matches!(
+                    j.status,
+                    JobStatus::Failed
+                        | JobStatus::Interrupted
+                        | JobStatus::BelowSavingsTarget
+                        | JobStatus::NeedsAttention
+                        | JobStatus::Canceled
+                ),
+                _ => true,
+            })
+            .map(|j| j.id.as_str())
+            .collect();
+        prune_selection_to_visible(
+            &mut self.transcode.queue_checked_ids,
+            &mut self.transcode.queue_checked_anchor,
+            &visible_ids,
+        );
     }
 
     pub(in crate::ui) fn load_persisted_queue_page_prefs(&mut self) {
@@ -407,6 +511,9 @@ impl MediaShackApp {
                     app.queue_ui
                         .queued_jobs_cache
                         .insert(qid.clone(), Arc::new(jobs));
+                    if qid == app.active_queue_id() {
+                        app.prune_queue_selection_to_visible();
+                    }
                     cx.notify();
                 }
             });

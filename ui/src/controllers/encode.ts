@@ -2,7 +2,7 @@ import type { JobProgressEvent, JobRecord, QueueTab, TabJobsPage } from "../app-
 import { chromeState, showToast } from "../chrome/chrome.svelte";
 import { encodeState, type ColFilterPopoverView } from "../encode/encode-state.svelte";
 import type { EncodeQueueRow, EncodeQueueSurfaceState } from "../encode-queue-types";
-import { formatBytes as fmtBytes, formatDuration as fmtDuration } from "../format-media";
+import { encodingProgressPct, formatBytes as fmtBytes, formatDuration as fmtDuration } from "../format-media";
 import type {
   AppContext,
   BgTabBuffer,
@@ -25,6 +25,7 @@ import {
   jobFileName,
   jobVideoInfo,
   knownJobOutputBytes,
+  opSym,
   statusBadgeClass,
   statusLabel,
 } from "./helpers";
@@ -61,10 +62,6 @@ interface CompiledSearchMatcher {
 
 function isOneOf<const T extends readonly string[]>(value: unknown, choices: T): value is T[number] {
   return typeof value === "string" && choices.some((choice) => choice === value);
-}
-
-function opSym(op: string): string {
-  return op === "lt" ? "<" : "≥";
 }
 
 function formatResFilterLabel(op: string, h: number): string {
@@ -108,8 +105,7 @@ export function canonicalCodecLabel(j: JobRecord): string {
 }
 
 export function buildProgressSummary(prog: JobProgressEvent, forQueueTable: boolean): { percent: number; summary: string } {
-  const dur = prog.duration_secs || 1;
-  const pct = Math.min(100, Math.max(0, (prog.out_time_secs / dur) * 100));
+  const pct = encodingProgressPct(prog.out_time_secs, prog.duration_secs);
   const parts = [`${pct.toFixed(1)}%`];
   if (prog.speed) parts.push(`${prog.speed.toFixed(2)}x`);
   if (!forQueueTable) {
@@ -324,7 +320,7 @@ export function createEncodeController(ctx: AppContext) {
       } else {
         const dur = liveProg?.duration_secs || activeJob.probe?.format?.duration_secs || 0;
         const outTime = liveProg?.out_time_secs || 0;
-        curPct = dur > 0 ? Math.min(100, (outTime / dur) * 100) : 0;
+        curPct = encodingProgressPct(outTime, dur);
         const parts = [`${curPct.toFixed(1)}%`];
         if (liveProg?.speed) parts.push(`${liveProg.speed.toFixed(2)}x`);
         if (liveProg?.eta_secs) parts.push(`ETA ${fmtDuration(liveProg.eta_secs)}`);
@@ -360,7 +356,7 @@ export function createEncodeController(ctx: AppContext) {
       if (["verifying", "publishing"].includes(rj.status)) return sum + (rj.input_bytes || 0) * 0.99;
       const rp = ctx.getJobLiveProgress(rj.id, prog);
       const rDur = rp?.duration_secs || rj.probe?.format?.duration_secs || 0;
-      const rPct = rDur > 0 && rp ? Math.min(100, (rp.out_time_secs / rDur) * 100) : 0;
+      const rPct = rp ? encodingProgressPct(rp.out_time_secs, rDur) : 0;
       return sum + (rj.input_bytes || 0) * (rPct / 100);
     }, 0);
     const totOkPct = totalBytes > 0
@@ -889,6 +885,38 @@ export function createEncodeController(ctx: AppContext) {
   function filterEncodeJobs(jobs: JobRecord[]): JobRecord[] {
     const sm = compileEncodeSearchMatcher();
     return jobs.filter((job) => encodeFilterColumnMatch(job, sm));
+  }
+
+  function pruneFilteredOutCheckedJobs(
+    q: QueueTab | null,
+    allJobs: JobRecord[],
+    visibleJobs?: JobRecord[],
+  ): boolean {
+    if (!q || ctx.checkedJobIds.size === 0 || allJobs.length === 0) return false;
+    const visible = visibleJobs ?? filterEncodeJobs(allJobs);
+    const visibleSelectableIds = new Set<string>();
+    for (const j of visible) {
+      if (isEncodeSelectableJob(j)) visibleSelectableIds.add(j.id);
+    }
+    const snapshot = ctx.getSnapshot();
+    const summary = snapshot?.tab_job_summaries?.[q.id] ?? null;
+    const isComplete = !summary || allJobs.length >= summary.total_count;
+    const loadedIds = isComplete ? null : new Set(allJobs.map((j) => j.id));
+    let pruned = false;
+    for (const id of Array.from(ctx.checkedJobIds)) {
+      if (!visibleSelectableIds.has(id) && (isComplete || loadedIds!.has(id))) {
+        ctx.checkedJobIds.delete(id);
+        pruned = true;
+      }
+    }
+    if (pruned) {
+      const lastChecked = ctx.getLastCheckedJobId();
+      if (lastChecked && !ctx.checkedJobIds.has(lastChecked)) {
+        ctx.setLastCheckedJobId(null);
+      }
+      ctx.persistCheckedJobsForQueue(q.id);
+    }
+    return pruned;
   }
 
   function sortEncodeJobs(list: JobRecord[]): JobRecord[] {
@@ -2017,9 +2045,10 @@ export function createEncodeController(ctx: AppContext) {
     const useCompactList = allJobs.length >= 2500;
     const matchingJobs = allJobs.filter((job) => encodeFilterColumnMatch(job, searchMatcher));
     const jobs = useCompactList ? matchingJobs : sortEncodeJobs(matchingJobs);
+    const prunedSelection = pruneFilteredOutCheckedJobs(q, allJobs, jobs);
 
     const visibleBytes = jobs.reduce((a, b) => a + (b.input_bytes || 0), 0);
-    const checkedJobs = allJobs.filter((j) => ctx.checkedJobIds.has(j.id) && isEncodeSelectableJob(j));
+    const checkedJobs = jobs.filter((j) => ctx.checkedJobIds.has(j.id) && isEncodeSelectableJob(j));
     const checkedBytes = checkedJobs.reduce((a, b) => a + (b.input_bytes || 0), 0);
     const filterLbl = ctx.$("lbl-queue-filter-bar");
     if (filterLbl) {
@@ -2056,11 +2085,13 @@ export function createEncodeController(ctx: AppContext) {
     if (useCompactList) {
       renderCompactEncodeList(q, allJobs, jobs);
       renderEncodeLoadMoreBar(q, encodeCache, encodeBgInfo);
+      if (prunedSelection) ctx.renderActionBar();
       return;
     }
 
     renderEncodeRowsSurface(q, allJobs, jobs, false);
     renderEncodeLoadMoreBar(q, encodeCache, encodeBgInfo);
+    if (prunedSelection) ctx.renderActionBar();
   }
 
   function renderCompactEncodeList(q: QueueTab, allJobs: JobRecord[], visibleJobs: JobRecord[]): void {
@@ -2117,8 +2148,7 @@ export function createEncodeController(ctx: AppContext) {
       const displayBytes = isReplaced && knownOut > 0 ? knownOut : (job.input_bytes || 0);
       const metric = computeMetricBar(displayBytes, info.br || 0, info.mbps || 0, info.dur || 0, maxBytes, maxBr, maxDur);
       const progressEvent = findActiveJobProgress(job.id);
-      const durationSecs = progressEvent?.duration_secs || 1;
-      const percent = progressEvent ? Math.min(100, Math.max(0, (progressEvent.out_time_secs / durationSecs) * 100)) : 0;
+      const percent = progressEvent ? encodingProgressPct(progressEvent.out_time_secs, progressEvent.duration_secs) : 0;
       const ratio = progressEvent?.est_final_ratio && progressEvent.est_final_ratio > 0 ? progressEvent.est_final_ratio : null;
       const savedPct = ratio ? Math.round((1 - 1 / ratio) * 100) : 0;
       const progressParts = progressEvent ? [`${percent.toFixed(1)}%`] : [];
@@ -2641,17 +2671,15 @@ export function createEncodeController(ctx: AppContext) {
     let checkedBytes = 0;
     let selectableVisible = 0;
     let checkedVisible = 0;
-    for (const job of ctx.getRenderedEncodeAllJobs()) {
-      if (ctx.checkedJobIds.has(job.id) && isEncodeSelectableJob(job)) {
-        checkedCount++;
-        checkedBytes += job.input_bytes || 0;
-      }
-    }
     for (const job of ctx.getRenderedEncodeJobs()) {
       if (!isEncodeSelectableJob(job)) continue;
       selectableVisible++;
       const checked = ctx.checkedJobIds.has(job.id);
-      if (checked) checkedVisible++;
+      if (checked) {
+        checkedVisible++;
+        checkedCount++;
+        checkedBytes += job.input_bytes || 0;
+      }
       if (!changedId || job.id === changedId) encodeState.rowsController?.updateSelection(job.id, checked);
     }
     const pill = ctx.$("lbl-encode-sel-pill");
@@ -2685,6 +2713,7 @@ export function createEncodeController(ctx: AppContext) {
     compileEncodeSearchMatcher,
     encodeFilterColumnMatch,
     filterEncodeJobs,
+    pruneFilteredOutCheckedJobs,
     sortEncodeJobs,
     syncEncodeFilterControls,
     renderFilterRulesDrawer,

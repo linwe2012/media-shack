@@ -1,7 +1,8 @@
 use super::helpers::*;
 use super::TelemetryChartMetric;
 use crate::models::{CleanupOutcome, JobProgressEvent, JobRecord, JobStatus, QueueTab};
-use crate::ui::app_shell::{format_bytes_pub, MediaShackApp};
+use crate::ui::app_shell::{encoding_progress_pct, format_bytes_pub, MediaShackApp};
+use crate::ui::components::{pill_badge, progress_bar, progress_track};
 use crate::ui::theme::Palette;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -77,11 +78,7 @@ impl MediaShackApp {
                     .or_else(|| aj.probe.as_ref().and_then(|pr| pr.format.duration_secs))
                     .unwrap_or(0.0);
                 let out_t = live_prog.map(|p| p.out_time_secs).unwrap_or(0.0);
-                let pct = if dur > 0.0 {
-                    ((out_t / dur) * 100.0).clamp(0.0, 100.0)
-                } else {
-                    0.0
-                };
+                let pct = encoding_progress_pct(out_t, dur);
                 let mut parts = vec![format!("{pct:.1}%")];
                 if let Some(sp) = live_prog.and_then(|p| p.speed) {
                     parts.push(format!("{sp:.2}x"));
@@ -362,19 +359,8 @@ impl MediaShackApp {
                                         ),
                                 )
                                 .child(
-                                    div()
-                                        .h(px(6.0))
-                                        .w_full()
-                                        .rounded_full()
-                                        .bg(Palette::canvas())
-                                        .overflow_hidden()
-                                        .child(
-                                            div()
-                                                .h_full()
-                                                .w(relative((cur_pct / 100.0) as f32))
-                                                .rounded_full()
-                                                .bg(cur_bar_color),
-                                        ),
+                                    progress_bar((cur_pct / 100.0) as f32, 6.0, cur_bar_color)
+                                        .bg(Palette::canvas()),
                                 ),
                         )
                     })
@@ -431,13 +417,8 @@ impl MediaShackApp {
                                 .filter(|(pct, _)| *pct > 0.0)
                                 .collect();
                                 let seg_len = tot_segs.len();
-                                div()
-                                    .flex()
-                                    .h(px(6.0))
-                                    .w_full()
-                                    .rounded_full()
+                                progress_track(6.0)
                                     .bg(Palette::canvas())
-                                    .overflow_hidden()
                                     .children(tot_segs.into_iter().enumerate().map(
                                         |(idx, (pct, col))| {
                                             div()
@@ -475,11 +456,7 @@ impl MediaShackApp {
             .or_else(|| job.probe.as_ref().and_then(|pr| pr.format.duration_secs))
             .unwrap_or(0.0);
         let out_time = p.map(|ev| ev.out_time_secs).unwrap_or(0.0);
-        let pct = if dur > 0.0 {
-            ((out_time / dur) * 100.0).clamp(0.0, 100.0)
-        } else {
-            0.0
-        };
+        let pct = encoding_progress_pct(out_time, dur);
         let bytes_out = p.map(|ev| ev.bytes_written).unwrap_or(0);
         let ratio = p.and_then(|ev| ev.est_final_ratio).filter(|r| *r > 0.0);
         let est_size_pct = ratio.map(|r| 100.0 / r);
@@ -614,11 +591,9 @@ impl MediaShackApp {
                         let r_pct =
                             if matches!(rj.status, JobStatus::Verifying | JobStatus::Publishing) {
                                 99.0
-                            } else if r_dur > 0.0 {
-                                rp.map(|ev| ((ev.out_time_secs / r_dur) * 100.0).clamp(0.0, 100.0))
-                                    .unwrap_or(0.0)
                             } else {
-                                0.0
+                                rp.map(|ev| encoding_progress_pct(ev.out_time_secs, r_dur))
+                                    .unwrap_or(0.0)
                             };
                         let mut mparts = vec![format!("{r_pct:.1}%")];
                         if let Some(sp) = rp.and_then(|ev| ev.speed).filter(|&s| s > 0.0) {
@@ -672,16 +647,14 @@ impl MediaShackApp {
                             .min_w_0()
                             .overflow_hidden()
                             .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .px(px(7.0))
-                                    .py(px(1.5))
-                                    .rounded_full()
-                                    .bg(Palette::accent_soft())
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(Palette::accent_text())
-                                    .child(status_label_str(job.status)),
+                                pill_badge(
+                                    status_label_str(job.status),
+                                    Palette::accent_soft(),
+                                    Palette::accent_text(),
+                                )
+                                .px(px(7.0))
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD),
                             )
                             .child(
                                 div()
@@ -703,16 +676,13 @@ impl MediaShackApp {
                             )
                             .when(extra_running > 0, |el| {
                                 el.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .px(px(6.0))
-                                        .py(px(1.0))
-                                        .rounded_full()
-                                        .bg(Palette::accent())
-                                        .text_size(px(10.5))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(rgb(0xffffff))
-                                        .child(format!("+{extra_running}")),
+                                    pill_badge(
+                                        format!("+{extra_running}"),
+                                        Palette::accent(),
+                                        rgb(0xffffff),
+                                    )
+                                    .py(px(1.0))
+                                    .font_weight(FontWeight::BOLD),
                                 )
                             }),
                     )
@@ -799,22 +769,14 @@ impl MediaShackApp {
                                             .child(rj_name),
                                     )
                                     .child(
-                                        div()
-                                            .w(px(72.0))
-                                            .h(px(4.0))
-                                            .rounded_full()
-                                            .bg(Palette::canvas())
-                                            .overflow_hidden()
-                                            .flex_shrink_0()
-                                            .child(
-                                                div()
-                                                    .h_full()
-                                                    .w(relative(
-                                                        (rj_pct / 100.0).clamp(0.03, 1.0) as f32
-                                                    ))
-                                                    .rounded_full()
-                                                    .bg(Palette::accent()),
-                                            ),
+                                        progress_bar(
+                                            (rj_pct / 100.0).clamp(0.03, 1.0) as f32,
+                                            4.0,
+                                            Palette::accent(),
+                                        )
+                                        .w(px(72.0))
+                                        .bg(Palette::canvas())
+                                        .flex_shrink_0(),
                                     )
                                     .child(
                                         div()
@@ -1419,19 +1381,9 @@ impl MediaShackApp {
                                         .child(name),
                                 )
                                 .child(
-                                    div()
+                                    progress_bar(frac, 6.0, bar_col)
                                         .flex_1()
-                                        .h(px(6.0))
-                                        .rounded_full()
-                                        .bg(Palette::canvas())
-                                        .overflow_hidden()
-                                        .child(
-                                            div()
-                                                .h_full()
-                                                .w(relative(frac))
-                                                .rounded_full()
-                                                .bg(bar_col),
-                                        ),
+                                        .bg(Palette::canvas()),
                                 )
                                 .child(
                                     div()

@@ -1432,32 +1432,14 @@ impl MediaShackApp {
                                             Palette::text()
                                         })
                                         .on_click(cx.listener(
-                                            move |this, _, _, cx| {
-                                                if let Ok(updated) = this
+                                            move |this, _, window, cx| {
+                                                if this
                                                     .backend
-                                                    .apply_named_preset_to_queue(
-                                                        &qid_p, &pid,
-                                                    )
+                                                    .apply_named_preset_to_queue(&qid_p, &pid)
+                                                    .is_ok()
                                                 {
-                                                    let max_c = updated
-                                                        .recipe
-                                                        .codec
-                                                        .crf_range()
-                                                        .1
-                                                        as f32;
-                                                    this.transcode.crf_slider.update(
-                                                        cx,
-                                                        |st, cx| {
-                                                            st.set_range_and_value(
-                                                                0.0,
-                                                                max_c,
-                                                                updated.recipe.crf
-                                                                    as f32,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    );
                                                     this.reload_meta_only(cx);
+                                                    this.sync_active_tab_setup_controls(window, cx);
                                                 }
                                             },
                                         ))

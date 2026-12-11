@@ -110,6 +110,7 @@ impl SettingsView {
             s,
             titlebar_alpha_slider,
             bg_alpha_slider,
+            skip_confirm_replace_original_session,
             skip_confirm_replace_larger_session,
             mpv_status,
             mpv_initializing,
@@ -119,6 +120,7 @@ impl SettingsView {
                 app.settings.ui_settings.clone(),
                 app.settings.titlebar_alpha_slider.clone(),
                 app.settings.bg_alpha_slider.clone(),
+                app.transcode.skip_confirm_replace_original_session,
                 app.transcode.skip_confirm_replace_larger_session,
                 app.preview.mpv_status.clone(),
                 app.preview.mpv_initializing,
@@ -632,6 +634,53 @@ impl SettingsView {
                             )
                             .child(
                                 div()
+                                    .id("st-confirm-replace-original")
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.0))
+                                    .cursor_pointer()
+                                    .on_click(self.app_listener_local(cx, |this, _, _, _cx| {
+                                        let currently_on = this.settings.ui_settings.confirm_replace_original
+                                            && !this.transcode.skip_confirm_replace_original_session;
+                                        this.settings.ui_settings.confirm_replace_original = !currently_on;
+                                        this.transcode.skip_confirm_replace_original_session = false;
+                                        this.persist_settings();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(1.0))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(Palette::text())
+                                                    .child("Confirm before replacing original"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(Palette::muted())
+                                                    .child(
+                                                        if s.confirm_replace_original
+                                                            && skip_confirm_replace_original_session
+                                                        {
+                                                            "Muted for this session — toggle on to re-enable immediately"
+                                                        } else {
+                                                            "Ask before replacing an original video with a completed encoded output"
+                                                        },
+                                                    ),
+                                            ),
+                                    )
+                                    .child(render_toggle_pill(
+                                        s.confirm_replace_original
+                                            && !skip_confirm_replace_original_session,
+                                    )),
+                            )
+                            .child(
+                                div()
                                     .id("st-confirm-replace-larger")
                                     .flex()
                                     .items_center()
@@ -675,6 +724,42 @@ impl SettingsView {
                                     .child(render_toggle_pill(
                                         s.confirm_replace_larger
                                             && !skip_confirm_replace_larger_session,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("st-replace-permanent-delete")
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.0))
+                                    .cursor_pointer()
+                                    .on_click(self.app_listener_local(cx, |this, _, _, _cx| {
+                                        this.settings.ui_settings.replace_original_permanent_delete =
+                                            !this.settings.ui_settings.replace_original_permanent_delete;
+                                        this.persist_settings();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(1.0))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(Palette::text())
+                                                    .child("Permanently delete original on replace"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(Palette::muted())
+                                                    .child("When off, moves the original file to OS Trash on supported volumes. Volumes without Trash always delete permanently."),
+                                            ),
+                                    )
+                                    .child(render_toggle_pill(
+                                        s.replace_original_permanent_delete,
                                     )),
                             )
                             .child(

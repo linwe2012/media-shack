@@ -558,3 +558,54 @@ pub(super) fn summarize_source_group(
     }
 }
 
+pub(super) fn job_content_duplicate_key(j: &JobRecord) -> Option<String> {
+    let fp = j.source_fingerprint.as_ref()?;
+    if let Some(full) = fp
+        .full_blake3
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(format!("b3:{full}"));
+    }
+    let head = fp.head_hash.trim();
+    if fp.size_bytes > 0 && !head.is_empty() {
+        return Some(format!("hd:{}:{head}", fp.size_bytes));
+    }
+    None
+}
+
+pub(super) fn compute_duplicate_content_counts(jobs: &[JobRecord]) -> HashMap<String, usize> {
+    let mut paths_by_key: HashMap<String, HashSet<String>> = HashMap::new();
+    for job in jobs {
+        let Some(key) = job_content_duplicate_key(job) else {
+            continue;
+        };
+        let sp = job.source_path.trim().to_ascii_lowercase();
+        if sp.is_empty() {
+            continue;
+        }
+        paths_by_key.entry(key).or_default().insert(sp);
+    }
+    let mut counts = HashMap::new();
+    for job in jobs {
+        if let Some(key) = job_content_duplicate_key(job) {
+            let distinct = paths_by_key.get(&key).map(|s| s.len()).unwrap_or(0);
+            if distinct >= 2 {
+                counts.insert(job.id.clone(), distinct);
+            }
+        }
+    }
+    counts
+}
+
+pub(super) fn reused_encode_source(job: &JobRecord) -> Option<&str> {
+    let reason = job.status_reason.as_deref()?.trim();
+    let rest = reason.strip_prefix("Reused encode from ")?.trim();
+    if rest.is_empty() {
+        Some("duplicate")
+    } else {
+        Some(rest)
+    }
+}
+
