@@ -989,9 +989,8 @@ impl MediaShackApp {
                                                                 );
                                                             },
                                                         );
-                                                        this.status_message = Some(
-                                                            "Applied Anime 10-bit HEVC tuning."
-                                                                .to_string(),
+                                                        this.set_status(
+                                                            "Applied Anime 10-bit HEVC tuning.",
                                                         );
                                                         this.update_active_tab_async(next, cx);
                                                     },

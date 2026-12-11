@@ -144,8 +144,9 @@ pub async fn create_mock_organize_stress_tab(
                 }],
                 chapters: Vec::new(),
             };
+            let qid_prefix: String = q.id.chars().take(8).collect();
             JobRecord {
-                id: format!("mock-{}-{:06}", &q.id[..8], pos),
+                id: format!("mock-{}-{:06}", qid_prefix, pos),
                 queue_id: q.id.clone(),
                 batch_id: batch_id.clone(),
                 position: pos as i64,

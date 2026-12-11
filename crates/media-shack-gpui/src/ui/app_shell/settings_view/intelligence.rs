@@ -116,11 +116,9 @@ impl SettingsView {
                                                 api_key: if key_raw.is_empty() { None } else { Some(key_raw) },
                                             };
                                             if let Err(e) = this.backend.llm_save_config(&cfg) {
-                                                this.settings.settings_banner_is_error = true;
-                                                this.settings.settings_banner = Some(format!("Failed to disable Local LLM: {e}"));
+                                                this.settings.set_error_banner(format!("Failed to disable Local LLM: {e}"));
                                             } else {
-                                                this.settings.settings_banner_is_error = false;
-                                                this.settings.settings_banner = Some("Local LLM Assistant disabled (previous settings kept).".to_string());
+                                                this.settings.set_banner("Local LLM Assistant disabled (previous settings kept).");
                                             }
                                         }
                                     }))
@@ -271,15 +269,13 @@ impl SettingsView {
                                                         };
                                                         match this.backend.llm_save_config(&cfg) {
                                                             Ok(_) => {
-                                                                this.settings.settings_banner_is_error = false;
-                                                                this.settings.settings_banner = Some(format!(
+                                                                this.settings.set_banner(format!(
                                                                     "Saved Local LLM config ({}).",
                                                                     this.settings.ui_settings.llm_provider
                                                                 ));
                                                             }
                                                             Err(e) => {
-                                                                this.settings.settings_banner_is_error = true;
-                                                                this.settings.settings_banner = Some(format!("Failed to save Local LLM config: {e}"));
+                                                                this.settings.set_error_banner(format!("Failed to save Local LLM config: {e}"));
                                                             }
                                                         }
                                                                     }))
@@ -363,12 +359,10 @@ impl SettingsView {
                                                         match this.backend.vision_set_engine_mode(m) {
                                                             Ok(st) => {
                                                                 this.settings.vision_engine = Some(st);
-                                                                this.settings.settings_banner_is_error = false;
-                                                                this.settings.settings_banner = Some(format!("Vision engine set to {lbl}."));
+                                                                this.settings.set_banner(format!("Vision engine set to {lbl}."));
                                                             }
                                                             Err(e) => {
-                                                                this.settings.settings_banner_is_error = true;
-                                                                this.settings.settings_banner = Some(e);
+                                                                this.settings.set_error_banner(e);
                                                             }
                                                         }
                                                     }))
@@ -386,8 +380,7 @@ impl SettingsView {
                                                             return;
                                                         }
                                                         this.organize_ui.vision_downloading = true;
-                                                        this.settings.settings_banner_is_error = false;
-                                                        this.settings.settings_banner = Some("Downloading SigLIP 2 vision model…".to_string());
+                                                        this.settings.set_banner("Downloading SigLIP 2 vision model…");
                                                         let backend = this.backend.clone();
                                                         cx.spawn(async move |this, cx| {
                                                             let res = cx
@@ -399,12 +392,10 @@ impl SettingsView {
                                                                 match res {
                                                                     Ok(st) => {
                                                                         app.settings.vision_engine = Some(st);
-                                                                        app.settings.settings_banner_is_error = false;
-                                                                        app.settings.settings_banner = Some("Downloaded SigLIP 2 vision model.".to_string());
+                                                                        app.settings.set_banner("Downloaded SigLIP 2 vision model.");
                                                                     }
                                                                     Err(e) => {
-                                                                        app.settings.settings_banner_is_error = true;
-                                                                        app.settings.settings_banner = Some(format!("Vision model download failed: {e}"));
+                                                                        app.settings.set_error_banner(format!("Vision model download failed: {e}"));
                                                                     }
                                                                 }
                                                                 app.notify_settings_view(cx);
@@ -462,12 +453,10 @@ impl SettingsView {
                                                         match this.backend.faces_set_engine_mode(m) {
                                                             Ok(st) => {
                                                                 this.settings.face_engine = Some(st);
-                                                                this.settings.settings_banner_is_error = false;
-                                                                this.settings.settings_banner = Some(format!("Face engine set to {lbl}."));
+                                                                this.settings.set_banner(format!("Face engine set to {lbl}."));
                                                             }
                                                             Err(e) => {
-                                                                this.settings.settings_banner_is_error = true;
-                                                                this.settings.settings_banner = Some(e);
+                                                                this.settings.set_error_banner(e);
                                                             }
                                                         }
                                                     }))
@@ -487,8 +476,7 @@ impl SettingsView {
                                                             return;
                                                         }
                                                         this.organize_ui.face_downloading = true;
-                                                        this.settings.settings_banner_is_error = false;
-                                                        this.settings.settings_banner = Some("Downloading face recognition models…".to_string());
+                                                        this.settings.set_banner("Downloading face recognition models…");
                                                         let backend = this.backend.clone();
                                                         cx.spawn(async move |this, cx| {
                                                             let res = cx
@@ -500,12 +488,10 @@ impl SettingsView {
                                                                 match res {
                                                                     Ok(st) => {
                                                                         app.settings.face_engine = Some(st);
-                                                                        app.settings.settings_banner_is_error = false;
-                                                                        app.settings.settings_banner = Some("Downloaded face recognition models.".to_string());
+                                                                        app.settings.set_banner("Downloaded face recognition models.");
                                                                     }
                                                                     Err(e) => {
-                                                                        app.settings.settings_banner_is_error = true;
-                                                                        app.settings.settings_banner = Some(format!("Face model download failed: {e}"));
+                                                                        app.settings.set_error_banner(format!("Face model download failed: {e}"));
                                                                     }
                                                                 }
                                                                 app.notify_settings_view(cx);
@@ -635,8 +621,7 @@ impl SettingsView {
                                                 let from = this.settings.ocr_alias_from_input.read(cx).value().trim().to_string();
                                                 let to = this.settings.ocr_alias_to_input.read(cx).value().trim().to_string();
                                                 if from.is_empty() || to.is_empty() {
-                                                    this.settings.settings_banner_is_error = true;
-                                                    this.settings.settings_banner = Some("Enter both OCR alias and canonical creator.".to_string());
+                                                    this.settings.set_error_banner("Enter both OCR alias and canonical creator.");
                                                         return;
                                                 }
                                                 match this.backend.ocr_save_creator_alias(&from, &to) {
@@ -645,13 +630,10 @@ impl SettingsView {
                                                         this.persist_settings();
                                                         this.settings.ocr_alias_from_input.update(cx, |s, cx| s.set_value("", window, cx));
                                                         this.settings.ocr_alias_to_input.update(cx, |s, cx| s.set_value("", window, cx));
-                                                        this.settings.settings_banner_is_error = false;
-                                                        this.settings.settings_banner =
-                                                            Some(format!("Saved OCR alias {from} → {to}."));
+                                                        this.settings.set_banner(format!("Saved OCR alias {from} → {to}."));
                                                     }
                                                     Err(e) => {
-                                                        this.settings.settings_banner_is_error = true;
-                                                        this.settings.settings_banner = Some(format!("Failed to save OCR alias: {e}"));
+                                                        this.settings.set_error_banner(format!("Failed to save OCR alias: {e}"));
                                                     }
                                                 }
                                             }))
@@ -724,7 +706,7 @@ impl SettingsView {
                                                             true,
                                                             self.app_listener_local(cx, move |this, _, _, _cx| {
                                                                 if let Ok(n) = this.backend.ocr_review_batch(&ids_app, true, Some("creator")) {
-                                                                    this.settings.settings_banner = Some(format!("Approved {n} OCR detection(s)."));
+                                                                    this.settings.set_banner(format!("Approved {n} OCR detection(s)."));
                                                                 }
                                                                             }),
                                                         ))
@@ -734,7 +716,7 @@ impl SettingsView {
                                                             false,
                                                             self.app_listener_local(cx, move |this, _, _, _cx| {
                                                                 if let Ok(n) = this.backend.ocr_review_batch(&ids_rej, false, None) {
-                                                                    this.settings.settings_banner = Some(format!("Rejected {n} OCR detection(s)."));
+                                                                    this.settings.set_banner(format!("Rejected {n} OCR detection(s)."));
                                                                 }
                                                                             }),
                                                         )),
@@ -784,7 +766,7 @@ impl SettingsView {
                                                                     true,
                                                                     self.app_listener_local(cx, move |this, _, _, _cx| {
                                                                         if let Ok(n) = this.backend.ocr_review_batch(std::slice::from_ref(&did_app), true, Some("creator")) {
-                                                                            this.settings.settings_banner = Some(format!("Approved {n} OCR detection."));
+                                                                            this.settings.set_banner(format!("Approved {n} OCR detection."));
                                                                             this.settings.ocr_pending_count = this.backend.ocr_list_detections(Some("pending")).map(|v| v.len()).unwrap_or(0);
                                                                         }
                                                                                             }),
@@ -795,7 +777,7 @@ impl SettingsView {
                                                                     false,
                                                                     self.app_listener_local(cx, move |this, _, _, _cx| {
                                                                         if let Ok(n) = this.backend.ocr_review_batch(std::slice::from_ref(&did_rej), false, None) {
-                                                                            this.settings.settings_banner = Some(format!("Rejected {n} OCR detection."));
+                                                                            this.settings.set_banner(format!("Rejected {n} OCR detection."));
                                                                             this.settings.ocr_pending_count = this.backend.ocr_list_detections(Some("pending")).map(|v| v.len()).unwrap_or(0);
                                                                         }
                                                                                             }),

@@ -78,7 +78,7 @@ impl MediaShackApp {
                                                 .apply_recipe_to_waiting_jobs(&qid_apply_waiting)
                                             {
                                                 Ok(n) => {
-                                                    this.status_message = Some(format!(
+                                                    this.set_status(format!(
                                                         "Applied queue settings to {n} waiting item(s)."
                                                     ));
                                                     this.reload_meta_only(cx);
@@ -99,7 +99,7 @@ impl MediaShackApp {
                                                     }
                                                 }
                                                 Err(e) => {
-                                                    this.status_message = Some(e);
+                                                    this.set_error(e);
                                                     cx.notify();
                                                 }
                                             }
@@ -166,9 +166,8 @@ impl MediaShackApp {
                     .text_color(Palette::text())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if profiles_cycle.is_empty() {
-                            this.status_message = Some(
-                                "No saved Workflow Profiles yet — using Custom / Queue Settings."
-                                    .to_string(),
+                            this.set_status(
+                                "No saved Workflow Profiles yet — using Custom / Queue Settings.",
                             );
                             cx.notify();
                             return;

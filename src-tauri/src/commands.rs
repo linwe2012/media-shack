@@ -1561,6 +1561,9 @@ pub fn resume_job_encode(state: State<'_, AppState>, job_id: String) -> Result<b
 #[tauri::command]
 pub fn stop_and_quit(state: State<'_, AppState>, app: tauri::AppHandle) -> Result<(), String> {
     state.service.stop_for_quit()?;
+    if let Ok(mut guard) = state._instance_lock.lock() {
+        let _ = guard.take();
+    }
     app.exit(0);
     Ok(())
 }
@@ -2401,8 +2404,14 @@ pub async fn download_and_install_update(
 
     if res.requires_restart {
         let app_exit = app.clone();
+        let instance_lock = state._instance_lock.clone();
+        let svc_exit = state.service.clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(200));
+            let _ = svc_exit.stop_for_quit();
+            if let Ok(mut guard) = instance_lock.lock() {
+                let _ = guard.take();
+            }
             app_exit.exit(0);
         });
     }

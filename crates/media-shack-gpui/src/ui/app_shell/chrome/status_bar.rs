@@ -582,12 +582,10 @@ impl MediaShackApp {
                                     this.settings.ui_settings.allow_external_files =
                                         !this.settings.ui_settings.allow_external_files;
                                     this.persist_settings();
-                                    this.status_message = Some(if this.settings.ui_settings.allow_external_files {
+                                    this.set_status(if this.settings.ui_settings.allow_external_files {
                                         "Sandbox Mode disabled (Dev) — external local file & folder access is now allowed."
-                                            .to_string()
                                     } else {
                                         "Sandbox Mode enabled (Dev) — restricted to isolated mock catalog."
-                                            .to_string()
                                     });
                                     cx.notify();
                                 }))

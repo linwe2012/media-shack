@@ -285,6 +285,34 @@ pub fn current_platform_label() -> &'static str {
     }
 }
 
+pub fn current_platform_label_for_product(product: UpdateTargetProduct) -> &'static str {
+    match product {
+        UpdateTargetProduct::Tauri => current_platform_label(),
+        UpdateTargetProduct::Gpui => {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            {
+                "macOS Apple Silicon (.zip)"
+            }
+            #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+            {
+                "macOS Intel (.zip)"
+            }
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            {
+                "Windows x64 (.zip)"
+            }
+            #[cfg(not(any(
+                all(target_os = "macos", target_arch = "aarch64"),
+                all(target_os = "macos", target_arch = "x86_64"),
+                all(target_os = "windows", target_arch = "x86_64"),
+            )))]
+            {
+                "Unsupported auto-installer platform"
+            }
+        }
+    }
+}
+
 fn asset_suffix_candidates() -> &'static [&'static str] {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
@@ -435,7 +463,7 @@ pub fn check_latest_release_for_product(
             asset_name: None,
             asset_url: None,
             asset_size: None,
-            platform_label: current_platform_label().to_string(),
+            platform_label: current_platform_label_for_product(product).to_string(),
         });
     }
 
@@ -461,7 +489,7 @@ pub fn check_latest_release_for_product(
         asset_name: matched.map(|a| a.name.clone()),
         asset_url: matched.map(|a| a.browser_download_url.clone()),
         asset_size: matched.map(|a| a.size),
-        platform_label: current_platform_label().to_string(),
+        platform_label: current_platform_label_for_product(product).to_string(),
     })
 }
 
@@ -774,6 +802,13 @@ fn prepare_macos_self_update<F>(
 where
     F: FnMut(UpdateDownloadProgress),
 {
+    let is_zip = dmg_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.eq_ignore_ascii_case("zip"))
+        .unwrap_or(false);
+    let pkg_kind = if is_zip { "ZIP" } else { "DMG" };
+
     let Ok(cur_exe) = std::env::current_exe() else {
         on_progress(UpdateDownloadProgress {
             downloaded_bytes: downloaded,
@@ -787,7 +822,7 @@ where
             launched: true,
             self_updating: false,
             requires_restart: false,
-            message: "Could not locate running app executable; opened DMG instead.".to_string(),
+            message: format!("Could not locate running app executable; opened {pkg_kind} instead."),
             platform_os: std::env::consts::OS.to_string(),
         });
     };
@@ -805,7 +840,7 @@ where
             launched: true,
             self_updating: false,
             requires_restart: false,
-            message: "Running outside packaged .app bundle; opened DMG instead.".to_string(),
+            message: format!("Running outside packaged .app bundle; opened {pkg_kind} instead."),
             platform_os: std::env::consts::OS.to_string(),
         });
     };
@@ -997,55 +1032,15 @@ rm -rf "$BACKUP" 2>/dev/null || true
     }
 
     let pid = std::process::id();
-    let script_body = format!(
-        r#"#!/bin/sh
-set -u
-OLD_PID={pid}
-STAGED={q_staged}
-TARGET={q_target}
-TARGET_DIR={q_target_parent}
-BACKUP={q_backup}
-SELF_SCRIPT={q_script}
-ADMIN_SCRIPT={q_admin_script}
-DMG_FILE={q_dmg}
-
-i=0
-while kill -0 "$OLD_PID" 2>/dev/null && [ "$i" -lt 120 ]; do
-  sleep 0.25
-  i=$((i + 1))
-done
-
-swap_direct() {{
-  rm -rf "$BACKUP" 2>/dev/null || true
-  if [ -e "$TARGET" ]; then
-    mv "$TARGET" "$BACKUP" || return 1
-  fi
-  if ! mv "$STAGED" "$TARGET" 2>/dev/null; then
-    ditto "$STAGED" "$TARGET" || {{
-      rm -rf "$TARGET" 2>/dev/null || true
-      if [ -e "$BACKUP" ]; then
-        mv "$BACKUP" "$TARGET" 2>/dev/null || true
-      fi
-      return 1
-    }}
-    rm -rf "$STAGED" 2>/dev/null || true
-  fi
-  xattr -cr "$TARGET" >/dev/null 2>&1 || true
-  rm -rf "$BACKUP" 2>/dev/null || true
-  return 0
-}}
-
-if [ -w "$TARGET_DIR" ] && ( [ ! -e "$TARGET" ] || [ -w "$TARGET" ] ); then
-  if ! swap_direct; then
-    exit 1
-  fi
-else
-  /usr/bin/osascript -e 'on run argv' -e 'do shell script (item 1 of argv) with administrator privileges' -e 'end run' "$ADMIN_SCRIPT" || exit 1
-fi
-
-rm -f "$DMG_FILE" "$SELF_SCRIPT" "$ADMIN_SCRIPT" 2>/dev/null || true
-open -n "$TARGET" >/dev/null 2>&1 || open "$TARGET" >/dev/null 2>&1 || true
-"#
+    let script_body = build_macos_self_update_script(
+        pid,
+        &q_staged,
+        &q_target,
+        &q_target_parent,
+        &q_backup,
+        &q_script,
+        &q_admin_script,
+        &q_dmg,
     );
 
     std::fs::write(&script_path, script_body)
@@ -1083,6 +1078,75 @@ open -n "$TARGET" >/dev/null 2>&1 || open "$TARGET" >/dev/null 2>&1 || true
             .to_string(),
         platform_os: std::env::consts::OS.to_string(),
     })
+}
+
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+fn build_macos_self_update_script(
+    pid: u32,
+    q_staged: &str,
+    q_target: &str,
+    q_target_parent: &str,
+    q_backup: &str,
+    q_script: &str,
+    q_admin_script: &str,
+    q_dmg: &str,
+) -> String {
+    format!(
+        r#"#!/bin/sh
+set -u
+OLD_PID={pid}
+STAGED={q_staged}
+TARGET={q_target}
+TARGET_DIR={q_target_parent}
+BACKUP={q_backup}
+SELF_SCRIPT={q_script}
+ADMIN_SCRIPT={q_admin_script}
+DMG_FILE={q_dmg}
+
+i=0
+while kill -0 "$OLD_PID" 2>/dev/null && [ "$i" -lt 120 ]; do
+  sleep 0.25
+  i=$((i + 1))
+done
+if kill -0 "$OLD_PID" 2>/dev/null; then
+  echo "Previous process PID $OLD_PID did not exit within 30s; aborting self-update." >&2
+  exit 1
+fi
+sleep 0.4
+
+swap_direct() {{
+  rm -rf "$BACKUP" 2>/dev/null || true
+  if [ -e "$TARGET" ]; then
+    mv "$TARGET" "$BACKUP" || return 1
+  fi
+  if ! mv "$STAGED" "$TARGET" 2>/dev/null; then
+    ditto "$STAGED" "$TARGET" || {{
+      rm -rf "$TARGET" 2>/dev/null || true
+      if [ -e "$BACKUP" ]; then
+        mv "$BACKUP" "$TARGET" 2>/dev/null || true
+      fi
+      return 1
+    }}
+    rm -rf "$STAGED" 2>/dev/null || true
+  fi
+  xattr -cr "$TARGET" >/dev/null 2>&1 || true
+  rm -rf "$BACKUP" 2>/dev/null || true
+  return 0
+}}
+
+if [ -w "$TARGET_DIR" ] && ( [ ! -e "$TARGET" ] || [ -w "$TARGET" ] ); then
+  if ! swap_direct; then
+    exit 1
+  fi
+else
+  /usr/bin/osascript -e 'on run argv' -e 'do shell script (item 1 of argv) with administrator privileges' -e 'end run' "$ADMIN_SCRIPT" || exit 1
+fi
+
+rm -f "$DMG_FILE" "$SELF_SCRIPT" "$ADMIN_SCRIPT" 2>/dev/null || true
+open -n "$TARGET" >/dev/null 2>&1 || open "$TARGET" >/dev/null 2>&1 || true
+"#
+    )
 }
 
 #[cfg(target_os = "windows")]
@@ -1737,5 +1801,40 @@ mod tests {
                 "Show update notes in GPUI settings (1a2b3c4)".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn platform_label_matches_target_product() {
+        let tauri_label = current_platform_label_for_product(UpdateTargetProduct::Tauri);
+        let gpui_label = current_platform_label_for_product(UpdateTargetProduct::Gpui);
+        assert_eq!(tauri_label, current_platform_label());
+        #[cfg(target_os = "macos")]
+        {
+            assert!(tauri_label.contains(".dmg"));
+            assert!(gpui_label.contains(".zip"));
+        }
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        {
+            assert!(gpui_label.contains(".zip"));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_self_update_script_aborts_if_old_pid_lingers_and_waits_before_relaunch() {
+        let script = build_macos_self_update_script(
+            4242,
+            "'/tmp/staged.app'",
+            "'/Applications/Media Shack GPUI.app'",
+            "'/Applications'",
+            "'/tmp/backup.app'",
+            "'/tmp/apply.sh'",
+            "'/tmp/admin.sh'",
+            "'/tmp/update.zip'",
+        );
+        assert!(script.contains("OLD_PID=4242"));
+        assert!(script.contains("aborting self-update"));
+        assert!(script.contains("exit 1"));
+        assert!(script.contains("sleep 0.4"));
     }
 }

@@ -46,12 +46,10 @@ impl SettingsView {
                                             this.settings.ui_settings.allow_external_files =
                                                 !this.settings.ui_settings.allow_external_files;
                                             this.persist_settings();
-                                            this.settings.settings_banner = Some(if this.settings.ui_settings.allow_external_files {
+                                            this.settings.set_banner(if this.settings.ui_settings.allow_external_files {
                                                 "Sandbox Mode disabled — use + Files or Folder in any tab to read real local media (isolated dev DB; originals untouched)."
-                                                    .to_string()
                                             } else {
                                                 "Sandbox Mode enabled — restricted to isolated synthetic Mock DB."
-                                                    .to_string()
                                             });
                                                                                     }))
                                         .child(

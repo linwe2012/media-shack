@@ -2922,7 +2922,7 @@ impl MediaShackApp {
                                 {
                                     Ok(dest) => {
                                         let dest_id = dest.id.clone();
-                                        this.status_message = Some(format!(
+                                        this.set_status(format!(
                                             "Forwarded {} item(s) to \"{}\".",
                                             ids.len(),
                                             dest.name
@@ -2936,7 +2936,7 @@ impl MediaShackApp {
                                         this.ensure_tab_rows_loaded(&dest_id, true, cx);
                                     }
                                     Err(err) => {
-                                        this.status_message = Some(err);
+                                        this.set_error(err);
                                         cx.notify();
                                     }
                                 }

@@ -2754,9 +2754,8 @@ impl MediaShackApp {
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.settings.ui_settings.allow_external_files = true;
                                                     this.persist_settings();
-                                                    this.status_message = Some(
-                                                        "Sandbox Mode disabled (Dev) — you can now add local folders and files."
-                                                            .to_string(),
+                                                    this.set_status(
+                                                        "Sandbox Mode disabled (Dev) — you can now add local folders and files.",
                                                     );
                                                     cx.notify();
                                                 }))

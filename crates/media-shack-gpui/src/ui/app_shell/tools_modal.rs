@@ -42,13 +42,13 @@ impl MediaShackApp {
                                 .join("; ");
                             app.settings.resource_download_error = Some(errs);
                         } else if !out.downloaded.is_empty() {
-                            app.settings.settings_banner = Some(format!(
+                            app.settings.set_banner(format!(
                                 "Downloaded and verified: {}",
                                 out.downloaded.join(", ")
                             ));
                         } else {
-                            app.settings.settings_banner =
-                                Some("Requested resources are already installed.".to_string());
+                            app.settings
+                                .set_banner("Requested resources are already installed.");
                         }
                         if let Ok(st) = app.backend.get_ocr_engine_status() {
                             app.settings.ocr_engine = Some(st);
@@ -113,18 +113,22 @@ impl MediaShackApp {
                         match res {
                             Ok(ts) => {
                                 if set_banner {
-                                    app.settings.settings_banner = Some(if ts.discovered {
-                                        format!("Configured {tool_name}: {s}")
+                                    if ts.discovered {
+                                        app.settings
+                                            .set_banner(format!("Configured {tool_name}: {s}"));
                                     } else {
-                                        ts.error
-                                            .unwrap_or_else(|| format!("{tool_name} check failed"))
-                                    });
+                                        app.settings.set_error_banner(
+                                            ts.error.unwrap_or_else(|| {
+                                                format!("{tool_name} check failed")
+                                            }),
+                                        );
+                                    }
                                 }
                                 app.reload_meta_only(cx);
                             }
                             Err(err) => {
                                 if set_banner {
-                                    app.settings.settings_banner = Some(err);
+                                    app.settings.set_error_banner(err);
                                 } else {
                                     app.set_error(err);
                                 }

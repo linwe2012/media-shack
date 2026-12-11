@@ -391,6 +391,18 @@ pub(in crate::ui) struct SettingsState {
     pub(in crate::ui) bg_last_run_at: HashMap<&'static str, i64>,
 }
 
+impl SettingsState {
+    pub(in crate::ui) fn set_banner(&mut self, msg: impl Into<String>) {
+        self.settings_banner = Some(msg.into());
+        self.settings_banner_is_error = false;
+    }
+
+    pub(in crate::ui) fn set_error_banner(&mut self, msg: impl Into<String>) {
+        self.settings_banner = Some(msg.into());
+        self.settings_banner_is_error = true;
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(in crate::ui) struct AppMessageEntry {
     pub(in crate::ui) id: u64,

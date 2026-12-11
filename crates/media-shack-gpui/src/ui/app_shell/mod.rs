@@ -1043,7 +1043,7 @@ impl MediaShackApp {
                     if let Ok(info) = res {
                         if info.update_available {
                             app.settings.update_badge_text =
-                                format!("Update {} available", info.latest_version);
+                                format!("{} available", info.tag_name);
                         } else {
                             app.settings.update_badge_text = "Up to date".to_string();
                         }
@@ -1165,6 +1165,55 @@ impl MediaShackApp {
         }
     }
 
+    pub(in crate::ui) fn trigger_update_check(&mut self, cx: &mut Context<Self>) {
+        if self.settings.update_checking {
+            self.notify_settings_view(cx);
+            cx.notify();
+            return;
+        }
+        self.settings.update_checking = true;
+        self.settings
+            .set_banner("Checking GitHub releases for updates…");
+        self.notify_settings_view(cx);
+        cx.notify();
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { backend.check_for_updates() })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.settings.update_checking = false;
+                match res {
+                    Ok(info) => {
+                        if info.update_available {
+                            app.settings.update_badge_text =
+                                format!("{} available", info.tag_name);
+                            app.settings.set_banner(format!(
+                                "Update {} is available (installed v{}).",
+                                info.tag_name, info.current_version
+                            ));
+                        } else {
+                            app.settings.update_badge_text = "Up to date".to_string();
+                            app.settings.set_banner(format!(
+                                "You are on the latest release (v{}).",
+                                info.current_version
+                            ));
+                        }
+                        app.tasks_ui.update_result = Some(info);
+                    }
+                    Err(err) => {
+                        app.settings.update_badge_text = "Check failed".to_string();
+                        app.settings.set_error_banner(format!("Update check: {err}"));
+                    }
+                }
+                app.notify_settings_view(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(in crate::ui) fn start_app_update_download(
         &mut self,
         dl_url: String,
@@ -1185,8 +1234,7 @@ impl MediaShackApp {
             percent: expected_size.map(|_| 0.0),
             status: "downloading".to_string(),
         });
-        self.settings.settings_banner = Some(format!("Downloading {asset_name}…"));
-        self.settings.settings_banner_is_error = false;
+        self.settings.set_banner(format!("Downloading {asset_name}…"));
         self.notify_settings_view(cx);
         cx.notify();
 
@@ -1258,8 +1306,7 @@ impl MediaShackApp {
                         (!outcome.downloaded_path.trim().is_empty())
                             .then_some(outcome.downloaded_path.clone());
                     app.tasks_ui.update_error = None;
-                    app.settings.settings_banner = Some(outcome.message.clone());
-                    app.settings.settings_banner_is_error = false;
+                    app.settings.set_banner(outcome.message.clone());
                     if let Some(fp) = final_prog {
                         app.tasks_ui.update_progress = Some(fp);
                     }
@@ -1308,8 +1355,7 @@ impl MediaShackApp {
                         app.tasks_ui.update_confirm_force = true;
                     }
                     app.tasks_ui.update_error = Some(err.clone());
-                    app.settings.settings_banner = Some(err);
-                    app.settings.settings_banner_is_error = true;
+                    app.settings.set_error_banner(err);
                     app.notify_settings_view(cx);
                     cx.notify();
                 }
@@ -1693,7 +1739,7 @@ impl MediaShackApp {
                         }
                     }
                     Err(err) => {
-                        app.status_message = Some(err);
+                        app.set_error(err);
                     }
                 }
                 cx.notify();

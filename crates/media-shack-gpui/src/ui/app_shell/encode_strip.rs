@@ -1896,7 +1896,7 @@ impl MediaShackApp {
                                                     app.last_from_cache = false;
                                                     app.rebuild_filtered_cache();
                                                     app.ensure_posters_warmed_for_active_tab(cx);
-                                                    app.status_message = Some(format!(
+                                                    app.set_status(format!(
                                                         "Reloaded ffprobe metadata: {} updated{}.",
                                                         format_thousands(ok),
                                                         if fail > 0 {
@@ -1906,7 +1906,7 @@ impl MediaShackApp {
                                                         }
                                                     ));
                                                 }
-                                                Err(err) => app.status_message = Some(err),
+                                                Err(err) => app.set_error(err),
                                             }
                                             cx.notify();
                                         });

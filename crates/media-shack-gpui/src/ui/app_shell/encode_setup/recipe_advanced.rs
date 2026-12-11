@@ -1422,8 +1422,7 @@ impl MediaShackApp {
                                                                         this.reload_meta_only(cx);
                                                                     }
                                                                     Err(e) => {
-                                                                        this.settings.settings_banner = Some(format!("Failed to delete preset: {e}"));
-                                                                        this.settings.settings_banner_is_error = true;
+                                                                        this.settings.set_error_banner(format!("Failed to delete preset: {e}"));
                                                                         cx.notify();
                                                                     }
                                                                 }

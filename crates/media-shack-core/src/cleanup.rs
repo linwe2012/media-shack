@@ -606,10 +606,11 @@ pub fn execute_cleanup_for_job_with_options(
         if let Some(ff) = ffmpeg_path {
             let out_p = Path::new(&job.destination_path);
             if let Err(e) = crate::verify::run_full_decode_check(ff, out_p) {
+                let msg = format!("Full output decode check failed: {e}");
                 job.cleanup_outcome = CleanupOutcome::Failed;
-                job.cleanup_error = Some(format!("Full output decode check failed: {e}"));
+                job.cleanup_error = Some(msg.clone());
                 let _ = db.upsert_job(&job);
-                return Err(job.cleanup_error.clone().unwrap());
+                return Err(msg);
             }
             job.full_decode_verified = true;
             let _ = db.upsert_job(&job);

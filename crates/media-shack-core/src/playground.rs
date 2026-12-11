@@ -316,8 +316,9 @@ pub fn apply_axis_value(
                 let h: u32 = clean
                     .parse()
                     .map_err(|_| format!("Invalid max height value: {val}"))?;
-                recipe.max_height = Some(h.clamp(240, 4320));
-                format!("{}p", recipe.max_height.unwrap())
+                let clamped = h.clamp(240, 4320);
+                recipe.max_height = Some(clamped);
+                format!("{clamped}p")
             }
         }
         PlaygroundAxisKind::Container => match val.to_ascii_lowercase().as_str() {

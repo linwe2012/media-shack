@@ -140,7 +140,7 @@ impl SettingsView {
                                                                 app.settings.cache_busy = false;
                                                                 match res {
                                                                     Ok(ov) => app.settings.cache_overview = Some(ov),
-                                                                    Err(e) => app.settings.settings_banner = Some(e),
+                                                                    Err(e) => app.settings.set_error_banner(e),
                                                                 }
                                                                 app.notify_settings_view(cx);
                                                             });
@@ -195,16 +195,14 @@ impl SettingsView {
                                                                     match res {
                                                                         Ok(cleared) => {
                                                                             app.settings.cache_overview = Some(cleared.overview);
-                                                                            app.settings.settings_banner_is_error = false;
-                                                                            app.settings.settings_banner = Some(format!(
+                                                                            app.settings.set_banner(format!(
                                                                                 "Cleared all caches: freed {} ({} items).",
                                                                                 format_bytes(cleared.freed_bytes),
                                                                                 cleared.removed_items
                                                                             ));
                                                                         }
                                                                         Err(e) => {
-                                                                            app.settings.settings_banner_is_error = true;
-                                                                            app.settings.settings_banner = Some(e);
+                                                                            app.settings.set_error_banner(e);
                                                                         }
                                                                     }
                                                                     app.notify_settings_view(cx);
@@ -358,7 +356,7 @@ impl SettingsView {
                                                             }
                                                             match this.backend.save_cache_preferences(&next) {
                                                                 Ok(ov) => this.settings.cache_overview = Some(ov),
-                                                                Err(e) => this.settings.settings_banner = Some(e),
+                                                                Err(e) => this.settings.set_error_banner(e),
                                                             }
                                                         }))
                                                         .child(
@@ -417,14 +415,12 @@ impl SettingsView {
                                                                             } else {
                                                                                 format!("{} entries", cleared.removed_items)
                                                                             };
-                                                                            app.settings.settings_banner_is_error = false;
-                                                                            app.settings.settings_banner = Some(format!(
+                                                                            app.settings.set_banner(format!(
                                                                                 "Cleared {clabel}: removed {detail}."
                                                                             ));
                                                                         }
                                                                         Err(e) => {
-                                                                            app.settings.settings_banner_is_error = true;
-                                                                            app.settings.settings_banner = Some(e);
+                                                                            app.settings.set_error_banner(e);
                                                                         }
                                                                     }
                                                                     app.notify_settings_view(cx);
@@ -499,16 +495,14 @@ impl SettingsView {
                                                         match this.backend.save_cache_preferences(&next) {
                                                             Ok(ov) => {
                                                                 this.settings.cache_overview = Some(ov);
-                                                                this.settings.settings_banner_is_error = false;
-                                                                this.settings.settings_banner = Some(if next.encrypt_image_caches {
-                                                                    "Cache encryption enabled. Existing cached posters and thumbnails are being encrypted in the background.".to_string()
+                                                                this.settings.set_banner(if next.encrypt_image_caches {
+                                                                    "Cache encryption enabled. Existing cached posters and thumbnails are being encrypted in the background."
                                                                 } else {
-                                                                    "Cache encryption disabled. Existing encrypted caches are being decrypted in the background.".to_string()
+                                                                    "Cache encryption disabled. Existing encrypted caches are being decrypted in the background."
                                                                 });
                                                             }
                                                             Err(e) => {
-                                                                this.settings.settings_banner_is_error = true;
-                                                                this.settings.settings_banner = Some(e);
+                                                                this.settings.set_error_banner(e);
                                                             }
                                                         }
                                                     }))
@@ -614,8 +608,8 @@ impl SettingsView {
                                                 if !active_qid.is_empty() {
                                                     this.ensure_tab_rows_loaded(&active_qid, true, cx);
                                                 }
-                                                this.settings.settings_banner = Some(
-                                                    "Flushed inactive tabs from RAM row cache.".to_string(),
+                                                this.settings.set_banner(
+                                                    "Flushed inactive tabs from RAM row cache.",
                                                 );
                                                 cx.notify();
                                             }))

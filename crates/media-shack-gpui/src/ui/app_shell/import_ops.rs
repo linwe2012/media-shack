@@ -188,15 +188,14 @@ impl MediaShackApp {
 
     pub(in crate::ui) fn trigger_add_files(&mut self, cx: &mut Context<Self>) {
         if cfg!(debug_assertions) && !self.settings.ui_settings.allow_external_files {
-            self.status_message = Some(
-                "Sandbox Mode is enabled (Dev) — disable Sandbox Mode in Settings or the bottom status bar to load real local files."
-                    .to_string(),
+            self.set_status(
+                "Sandbox Mode is enabled (Dev) — disable Sandbox Mode in Settings or the bottom status bar to load real local files.",
             );
             cx.notify();
             return;
         }
         if self.import_progress.is_some() {
-            self.status_message = Some("An import is already in progress.".to_string());
+            self.set_status("An import is already in progress.");
             cx.notify();
             return;
         }
@@ -235,15 +234,14 @@ impl MediaShackApp {
 
     pub(in crate::ui) fn trigger_add_folder(&mut self, cx: &mut Context<Self>) {
         if cfg!(debug_assertions) && !self.settings.ui_settings.allow_external_files {
-            self.status_message = Some(
-                "Sandbox Mode is enabled (Dev) — disable Sandbox Mode in Settings or the bottom status bar to load real local files."
-                    .to_string(),
+            self.set_status(
+                "Sandbox Mode is enabled (Dev) — disable Sandbox Mode in Settings or the bottom status bar to load real local files.",
             );
             cx.notify();
             return;
         }
         if self.import_progress.is_some() {
-            self.status_message = Some("An import is already in progress.".to_string());
+            self.set_status("An import is already in progress.");
             cx.notify();
             return;
         }
@@ -369,12 +367,12 @@ impl MediaShackApp {
                         app.rebuild_filtered_cache();
         app.ensure_posters_warmed_for_active_tab(cx);
                         if report.canceled {
-                            app.status_message = Some(format!(
+                            app.set_status(format!(
                                 "Import canceled ({} dir(s) scanned).",
                                 report.scanned_dirs
                             ));
                         } else if is_folder {
-                            app.status_message = Some(format!(
+                            app.set_status(format!(
                                 "Scanned {} ({} dir(s)) in {:.0} ms · +{} video(s) ({} probed, {} skipped).",
                                 report.source_label,
                                 report.scanned_dirs,
@@ -384,7 +382,7 @@ impl MediaShackApp {
                                 report.skipped_existing
                             ));
                         } else {
-                            app.status_message = Some(format!(
+                            app.set_status(format!(
                                 "Loaded +{} video(s) ({} probed, {} already in tab) in {:.0} ms.",
                                 format_thousands(report.added),
                                 format_thousands(report.probed),
@@ -393,7 +391,7 @@ impl MediaShackApp {
                             ));
                         }
                     }
-                    Err(err) => app.status_message = Some(err),
+                    Err(err) => app.set_error(err),
                 }
                 cx.notify();
             });
@@ -711,7 +709,7 @@ impl MediaShackApp {
         if qid.is_empty() || source_path.is_empty() {
             return;
         }
-        self.status_message = Some(format!("Removing {source_path} from tab…"));
+        self.set_status(format!("Removing {source_path} from tab…"));
         cx.notify();
         let backend = self.backend.clone();
         let qid_bg = qid.clone();
@@ -739,7 +737,7 @@ impl MediaShackApp {
                         app.last_from_cache = false;
                         app.rebuild_filtered_cache();
                         app.refresh_organize_overview(&qid);
-                        app.status_message = Some(if removed > 0 {
+                        app.set_status(if removed > 0 {
                             format!(
                                 "Removed {} ({} {} removed from tab).",
                                 source_path,
@@ -751,7 +749,7 @@ impl MediaShackApp {
                         });
                     }
                     Err(err) => {
-                        app.status_message = Some(format!("Remove folder failed: {err}"));
+                        app.set_error(format!("Remove folder failed: {err}"));
                     }
                 }
                 cx.notify();
@@ -770,7 +768,7 @@ impl MediaShackApp {
             return;
         }
         self.is_rescanning = true;
-        self.status_message = Some(match target_source.as_deref() {
+        self.set_status(match target_source.as_deref() {
             Some(p) => format!("Rescanning {p}…"),
             None => "Running incremental delta rescan…".to_string(),
         });
@@ -808,7 +806,7 @@ impl MediaShackApp {
                         } else {
                             "Delta rescan"
                         };
-                        app.status_message = Some(format!(
+                        app.set_status(format!(
                             "{mode_tag} in {:.1} ms · +{} new, {} modified, {} removed · {} unchanged skipped ({} ffprobe calls, {}/{} dirs unchanged).",
                             report.elapsed_ms,
                             report.added,
@@ -821,7 +819,7 @@ impl MediaShackApp {
                         ));
                     }
                     Err(err) => {
-                        app.status_message = Some(err);
+                        app.set_error(err);
                     }
                 }
                 cx.notify();

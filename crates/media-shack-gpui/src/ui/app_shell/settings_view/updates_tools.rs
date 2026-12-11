@@ -145,7 +145,9 @@ impl SettingsView {
                                                     .child(format!(
                                                         "Installed v{} · {} (GPUI Native)",
                                                         env!("CARGO_PKG_VERSION"),
-                                                        crate::updater::current_platform_label()
+                                                        crate::updater::current_platform_label_for_product(
+                                                            crate::updater::UpdateTargetProduct::Gpui,
+                                                        )
                                                     )),
                                             ),
                                     )
@@ -165,54 +167,7 @@ impl SettingsView {
                                             .text_xs()
                                             .text_color(Palette::text())
                                             .on_click(self.app_listener_local(cx, |this, _, _, cx| {
-                                                if this.settings.update_checking {
-                                                    return;
-                                                }
-                                                this.settings.update_checking = true;
-                                                this.settings.settings_banner =
-                                                    Some("Checking GitHub releases for updates…".to_string());
-                                                this.settings.settings_banner_is_error = false;
-                                                cx.spawn(async move |this, cx| {
-                                                    let res = cx
-                                                        .background_executor()
-                                                        .spawn(async move {
-                                                            crate::updater::check_latest_release_for_product(
-                                                                env!("CARGO_PKG_VERSION"),
-                                                                crate::updater::UpdateTargetProduct::Gpui,
-                                                            )
-                                                        })
-                                                        .await;
-                                                    let _ = this.update(cx, |app, cx| {
-                                                        app.settings.update_checking = false;
-                                                        match res {
-                                                            Ok(info) => {
-                                                                app.settings.settings_banner_is_error = false;
-                                                                if info.update_available {
-                                                                    app.settings.update_badge_text =
-                                                                        format!("{} available", info.tag_name);
-                                                                    app.settings.settings_banner = Some(format!(
-                                                                        "Update {} is available (installed v{}).",
-                                                                        info.tag_name, info.current_version
-                                                                    ));
-                                                                } else {
-                                                                    app.settings.update_badge_text = "Up to date".to_string();
-                                                                    app.settings.settings_banner = Some(format!(
-                                                                        "You are on the latest release (v{}).",
-                                                                        info.current_version
-                                                                    ));
-                                                                }
-                                                                app.tasks_ui.update_result = Some(info);
-                                                            }
-                                                            Err(err) => {
-                                                                app.settings.update_badge_text = "Check failed".to_string();
-                                                                app.settings.settings_banner = Some(format!("Update check: {err}"));
-                                                                app.settings.settings_banner_is_error = true;
-                                                            }
-                                                        }
-                                                        app.notify_settings_view(cx);
-                                                    });
-                                                })
-                                                .detach();
+                                                this.trigger_update_check(cx);
                                             }))
                                             .child(lucide_icon(
                                                 IconName::RotateCcw,
@@ -730,11 +685,15 @@ impl SettingsView {
                                                         let st = this.backend.recheck_tools();
                                                         this.settings.optional_tools = this.backend.detect_optional_tools();
                                                         this.reload_meta_only(cx);
-                                                        this.settings.settings_banner = Some(if st.discovered {
-                                                            "FFmpeg, FFprobe, ExifTool, and PAR2 rechecked.".to_string()
+                                                        if st.discovered {
+                                                            this.settings.set_banner(
+                                                                "FFmpeg, FFprobe, ExifTool, and PAR2 rechecked.",
+                                                            );
                                                         } else {
-                                                            "FFmpeg not found on PATH.".to_string()
-                                                        });
+                                                            this.settings.set_error_banner(
+                                                                "FFmpeg not found on PATH.",
+                                                            );
+                                                        }
                                                         cx.notify();
                                                     }))
                                                     .child(lucide_icon(
@@ -763,11 +722,12 @@ impl SettingsView {
                                                     .on_click(self.app_listener_local(cx, |this, _, _, _cx| {
                                                         match this.backend.backup_catalog_snapshot() {
                                                             Ok(path) => {
-                                                                this.settings.settings_banner =
-                                                                    Some(format!("Catalog backed up via VACUUM INTO → {path}"));
+                                                                this.settings.set_banner(format!(
+                                                                    "Catalog backed up via VACUUM INTO → {path}"
+                                                                ));
                                                             }
                                                             Err(err) => {
-                                                                this.settings.settings_banner = Some(err);
+                                                                this.settings.set_error_banner(err);
                                                             }
                                                         }
                                                     }))
@@ -800,7 +760,7 @@ impl SettingsView {
                                                         if !active_qid.is_empty() {
                                                             this.ensure_tab_rows_loaded(&active_qid, true, cx);
                                                         }
-                                                        this.settings.settings_banner = Some("Flushed inactive tabs from RAM row cache.".to_string());
+                                                        this.settings.set_banner("Flushed inactive tabs from RAM row cache.");
                                                         cx.notify();
                                                     }))
                                                     .child("Flush Cache"),
@@ -837,14 +797,16 @@ impl SettingsView {
                                                  let _ = this.update(cx, |app, cx| {
                                                      match app.backend.locate_ffmpeg_tools(Some(&s), None, None) {
                                                          Ok(ts) => {
-                                                             app.settings.settings_banner = Some(if ts.discovered {
-                                                                 format!("Configured FFmpeg: {s}")
+                                                             if ts.discovered {
+                                                                 app.settings.set_banner(format!("Configured FFmpeg: {s}"));
                                                              } else {
-                                                                 ts.error.unwrap_or_else(|| "FFmpeg check failed".to_string())
-                                                             });
+                                                                 app.settings.set_error_banner(
+                                                                     ts.error.unwrap_or_else(|| "FFmpeg check failed".to_string()),
+                                                                 );
+                                                             }
                                                              app.reload_meta_only(cx);
                                                          }
-                                                         Err(e) => app.settings.settings_banner = Some(e),
+                                                         Err(e) => app.settings.set_error_banner(e),
                                                      }
                                                      cx.notify();
                                                  });
@@ -870,14 +832,16 @@ impl SettingsView {
                                                  let _ = this.update(cx, |app, cx| {
                                                      match app.backend.locate_ffmpeg_tools(None, Some(&s), None) {
                                                          Ok(ts) => {
-                                                             app.settings.settings_banner = Some(if ts.discovered {
-                                                                 format!("Configured ffprobe: {s}")
+                                                             if ts.discovered {
+                                                                 app.settings.set_banner(format!("Configured ffprobe: {s}"));
                                                              } else {
-                                                                 ts.error.unwrap_or_else(|| "ffprobe check failed".to_string())
-                                                             });
+                                                                 app.settings.set_error_banner(
+                                                                     ts.error.unwrap_or_else(|| "ffprobe check failed".to_string()),
+                                                                 );
+                                                             }
                                                              app.reload_meta_only(cx);
                                                          }
-                                                         Err(e) => app.settings.settings_banner = Some(e),
+                                                         Err(e) => app.settings.set_error_banner(e),
                                                      }
                                                      cx.notify();
                                                  });
@@ -892,14 +856,19 @@ impl SettingsView {
                                          self.app_listener_shell(cx, |this, _, _, cx| {
                                              match this.backend.reset_ffmpeg_tools_to_auto() {
                                                  Ok(ts) => {
-                                                     this.settings.settings_banner = Some(if let Some(c) = ts.capabilities {
-                                                         format!("Using auto-discovered FFmpeg: {}", c.ffmpeg_path)
+                                                     if let Some(c) = ts.capabilities {
+                                                         this.settings.set_banner(format!(
+                                                             "Using auto-discovered FFmpeg: {}",
+                                                             c.ffmpeg_path
+                                                         ));
                                                      } else {
-                                                         ts.error.unwrap_or_else(|| "FFmpeg not found".to_string())
-                                                     });
+                                                         this.settings.set_error_banner(
+                                                             ts.error.unwrap_or_else(|| "FFmpeg not found".to_string()),
+                                                         );
+                                                     }
                                                      this.reload_meta_only(cx);
                                                  }
-                                                 Err(e) => this.settings.settings_banner = Some(e),
+                                                 Err(e) => this.settings.set_error_banner(e),
                                              }
                                              cx.notify();
                                          }),

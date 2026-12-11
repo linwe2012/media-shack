@@ -462,7 +462,7 @@ impl MediaShackApp {
         // External player mode: launch the OS external player directly
         if !self.use_internal_mpv_player() {
             if let Err(err) = self.backend.open_in_default_player(&source_path) {
-                self.status_message = Some(err);
+                self.set_error(err);
                 cx.notify();
             }
             return;
@@ -1142,7 +1142,7 @@ impl MediaShackApp {
                                                     if let Err(err) =
                                                         this.backend.open_in_default_player(&sp_ext)
                                                     {
-                                                        this.status_message = Some(err);
+                                                        this.set_error(err);
                                                         cx.notify();
                                                     }
                                                 }))
@@ -1768,7 +1768,7 @@ impl MediaShackApp {
                                                             .backend
                                                             .open_in_default_player(&sp_ext)
                                                         {
-                                                            this.status_message = Some(err);
+                                                            this.set_error(err);
                                                             cx.notify();
                                                         }
                                                     }))
