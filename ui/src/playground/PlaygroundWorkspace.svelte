@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy } from "svelte";
-  import type { EncodeRecipe } from "../app-domain";
+  import type { DenoiseFilter, EncodeRecipe, NamedPreset } from "../app-domain";
   import { showToast } from "../chrome/chrome.svelte";
   import ProgressBar from "../components/ProgressBar.svelte";
   import SegmentedControl from "../components/SegmentedControl.svelte";
@@ -22,45 +22,12 @@
     type PlaygroundSession,
     type PlaygroundSourceInfo,
   } from "./playground-workspace.svelte";
+  import {
+    computeWipePercentFromPointer,
+    sampleHeatmapColor,
+  } from "../preview/compare-helpers";
 
   const MAX_VARIANTS = 16;
-
-  const HEATMAP_STOPS: ReadonlyArray<[number, [number, number, number]]> = [
-    [0.0, [10, 14, 34]],
-    [0.2, [34, 78, 178]],
-    [0.45, [18, 172, 168]],
-    [0.7, [242, 198, 36]],
-    [0.88, [238, 92, 34]],
-    [1.0, [255, 255, 255]],
-  ];
-
-  function sampleHeatmapColor(t: number): [number, number, number] {
-    const clamped = Math.max(0, Math.min(1, t));
-    for (let i = 0; i < HEATMAP_STOPS.length - 1; i++) {
-      const [t0, c0] = HEATMAP_STOPS[i];
-      const [t1, c1] = HEATMAP_STOPS[i + 1];
-      if (clamped <= t1) {
-        const u = (clamped - t0) / Math.max(1e-6, t1 - t0);
-        return [
-          Math.round(c0[0] + (c1[0] - c0[0]) * u),
-          Math.round(c0[1] + (c1[1] - c0[1]) * u),
-          Math.round(c0[2] + (c1[2] - c0[2]) * u),
-        ];
-      }
-    }
-    return [255, 255, 255];
-  }
-
-  function computeWipePercentFromPointer(
-    stageEl: HTMLElement | null,
-    clientX: number,
-  ): number | null {
-    if (!stageEl) return null;
-    const rect = stageEl.getBoundingClientRect();
-    if (rect.width <= 0) return null;
-    const pct = ((clientX - rect.left) / rect.width) * 100;
-    return Math.max(0, Math.min(100, Math.round(pct)));
-  }
 
   // Setup state (multi-file source queue synced via playgroundWorkspaceState)
   const sourcePaths = $derived(playgroundWorkspaceState.sourcePaths);
@@ -76,6 +43,24 @@
   let pickerOpen = $state<boolean>(false);
   let pickerQuery = $state<string>("");
   let pickerSelected = $state<string[]>([]);
+
+  // In-Playground Preset Designer modal state
+  let presetModalOpen = $state<boolean>(false);
+  let presetEditId = $state<string | null>(null);
+  let presetName = $state<string>("");
+  let presetCodec = $state<"hevc" | "av1">("hevc");
+  let presetContainer = $state<"mp4" | "mkv">("mp4");
+  let presetCrf = $state<number>(20);
+  let presetEffort = $state<string>("slow");
+  let presetTenBit = $state<boolean>(true);
+  let presetMaxHeight = $state<string>("orig");
+  let presetDenoiseFilter = $state<DenoiseFilter>("off");
+  let presetFilmGrain = $state<number>(0);
+  let presetHevcDenoise = $state<number>(0);
+  let presetCustomFlags = $state<string>("");
+  let presetPlaygroundOnly = $state<boolean>(false);
+  let presetSaving = $state<boolean>(false);
+  let presetError = $state<string | null>(null);
 
   // Presets mode selection
   let selectedPresetIds = $state<string[]>([
@@ -272,18 +257,23 @@
     }
   });
 
+  let probeRequestSeq = 0;
+
   async function probeSelectedSource(path: string): Promise<void> {
     if (!path || !hooks) return;
+    const reqSeq = ++probeRequestSeq;
     try {
       const info = await hooks.invoke<PlaygroundSourceInfo>("playground_probe_source", {
         sourcePath: path,
       });
+      if (reqSeq !== probeRequestSeq) return;
       sourceInfo = info;
       if (info.duration_secs && info.duration_secs > 0) {
         const d = Math.min(durationSecs, info.duration_secs);
         startSecs = info.duration_secs > d ? Math.round(info.duration_secs * 0.2 * 10) / 10 : 0;
       }
     } catch {
+      if (reqSeq !== probeRequestSeq) return;
       sourceInfo = null;
     }
   }
@@ -338,9 +328,207 @@
   }
 
   function onWindowKeyDown(e: KeyboardEvent): void {
+    if (presetModalOpen && e.key === "Escape") {
+      e.preventDefault();
+      closePresetModal();
+      return;
+    }
     if (pickerOpen && e.key === "Escape") {
       e.preventDefault();
       closeVideoPicker();
+    }
+  }
+
+  function recipeBrief(r: EncodeRecipe): string {
+    const parts = [
+      r.codec.toUpperCase(),
+      `CRF ${r.crf}`,
+      r.effort,
+      r.ten_bit ? "10b" : "8b",
+    ];
+    if (r.max_height) parts.push(`${r.max_height}p`);
+    if (r.denoise_filter && r.denoise_filter !== "off") parts.push(`dn:${r.denoise_filter}`);
+    return parts.join(" · ");
+  }
+
+  function populateDesignerFromRecipe(r: EncodeRecipe): void {
+    presetCodec = r.codec;
+    presetContainer = r.container;
+    presetCrf = r.crf;
+    presetEffort = r.effort;
+    presetTenBit = r.ten_bit;
+    presetMaxHeight = r.max_height ? String(r.max_height) : "orig";
+    presetDenoiseFilter = r.denoise_filter ?? "off";
+    presetFilmGrain = r.film_grain ?? 0;
+    presetHevcDenoise = r.hevc_denoise ?? 0;
+    presetCustomFlags = r.custom_flags ?? "";
+  }
+
+  function openNewPresetModal(): void {
+    presetEditId = null;
+    presetName = "";
+    populateDesignerFromRecipe(makeDefaultRecipe());
+    presetPlaygroundOnly = false;
+    presetError = null;
+    presetModalOpen = true;
+  }
+
+  function openEditPresetModal(np: NamedPreset): void {
+    presetEditId = np.id;
+    presetName = np.name;
+    populateDesignerFromRecipe(np.recipe);
+    presetPlaygroundOnly = Boolean(np.playground_only);
+    presetError = null;
+    presetModalOpen = true;
+  }
+
+  function openSaveVariantAsPresetModal(recipe: EncodeRecipe, suggestedName: string): void {
+    presetEditId = null;
+    presetName = uniqueCopyName(suggestedName, false);
+    populateDesignerFromRecipe(recipe);
+    presetPlaygroundOnly = false;
+    presetError = null;
+    presetModalOpen = true;
+  }
+
+  function closePresetModal(): void {
+    if (presetSaving) return;
+    presetModalOpen = false;
+    presetError = null;
+  }
+
+  function onDesignerCodecChange(nextCodec: "hevc" | "av1"): void {
+    if (presetCodec === nextCodec) return;
+    presetCodec = nextCodec;
+    if (nextCodec === "hevc") {
+      if (["4", "5", "6", "7", "8"].includes(presetEffort.trim())) presetEffort = "slow";
+      if (presetCrf >= 25) presetCrf = 20;
+    } else {
+      if (["fast", "medium", "slow", "slower"].includes(presetEffort.trim().toLowerCase())) {
+        presetEffort = "5";
+      }
+      if (presetCrf <= 22) presetCrf = 27;
+    }
+  }
+
+  function uniqueCopyName(base: string, appendCopy = true): string {
+    const clean = base.replace(/^Preset:\s*/i, "").replace(/^Profile:\s*/i, "").trim() || "Preset";
+    const existing = new Set(playgroundWorkspaceState.namedPresets.map((p) => p.name.toLowerCase()));
+    const first = appendCopy ? `${clean} Copy` : clean;
+    if (!existing.has(first.toLowerCase())) return first;
+    for (let i = 2; i < 100; i++) {
+      const cand = appendCopy ? `${clean} Copy ${i}` : `${clean} (${i})`;
+      if (!existing.has(cand.toLowerCase())) return cand;
+    }
+    return `${clean} ${Date.now()}`;
+  }
+
+  function autoSelectNamedPreset(id: string): void {
+    const key = `named-${id}`;
+    if (!selectedPresetIds.includes(key) && selectedPresetIds.length < MAX_VARIANTS) {
+      selectedPresetIds = [...selectedPresetIds, key];
+    }
+  }
+
+  async function submitPresetModal(): Promise<void> {
+    if (!hooks || presetSaving) return;
+    const trimmed = presetName.trim();
+    if (!trimmed) {
+      presetError = "Preset name cannot be empty.";
+      return;
+    }
+    const parsedMaxH = presetMaxHeight === "orig" ? null : Number(presetMaxHeight);
+    const flags = presetCustomFlags.trim();
+    const recipe = makeDefaultRecipe({
+      codec: presetCodec,
+      container: presetContainer,
+      crf: Math.max(0, Math.min(63, Math.round(Number(presetCrf) || 20))),
+      effort: presetEffort.trim() || (presetCodec === "av1" ? "5" : "slow"),
+      ten_bit: presetTenBit,
+      aq_mode: presetCodec === "hevc" ? 2 : null,
+      max_height: parsedMaxH && Number.isFinite(parsedMaxH) && parsedMaxH > 0 ? parsedMaxH : null,
+      denoise_filter: presetDenoiseFilter,
+      film_grain: presetCodec === "av1" && presetFilmGrain > 0 ? Math.round(presetFilmGrain) : null,
+      hevc_denoise: presetCodec === "hevc" && presetHevcDenoise > 0 ? Math.round(presetHevcDenoise) : null,
+      custom_flags: flags.length > 0 ? flags : null,
+      is_custom: true,
+      preset_name: trimmed,
+    });
+
+    presetSaving = true;
+    presetError = null;
+    try {
+      const saved = await hooks.invoke<NamedPreset>("save_named_preset", {
+        id: presetEditId,
+        name: trimmed,
+        recipe,
+        playgroundOnly: presetPlaygroundOnly,
+      });
+      await hooks.refreshSnapshot?.();
+      autoSelectNamedPreset(saved.id);
+      presetModalOpen = false;
+      showToast(
+        presetEditId ? `Updated preset "${saved.name}".` : `Created preset "${saved.name}".`,
+        "success"
+      );
+    } catch (err) {
+      presetError = String(err);
+    } finally {
+      presetSaving = false;
+    }
+  }
+
+  async function duplicatePreset(
+    baseName: string,
+    recipe: EncodeRecipe,
+    playgroundOnly = false
+  ): Promise<void> {
+    if (!hooks) return;
+    const copyName = uniqueCopyName(baseName, true);
+    try {
+      const saved = await hooks.invoke<NamedPreset>("save_named_preset", {
+        id: null,
+        name: copyName,
+        recipe: { ...recipe, is_custom: true, preset_name: copyName },
+        playgroundOnly,
+      });
+      await hooks.refreshSnapshot?.();
+      autoSelectNamedPreset(saved.id);
+      showToast(`Duplicated preset as "${saved.name}".`, "info");
+    } catch (err) {
+      showToast(String(err), "warn");
+    }
+  }
+
+  async function togglePresetPlaygroundOnly(np: NamedPreset): Promise<void> {
+    if (!hooks) return;
+    const next = !np.playground_only;
+    try {
+      await hooks.invoke<NamedPreset>("set_named_preset_playground_only", {
+        id: np.id,
+        playgroundOnly: next,
+      });
+      await hooks.refreshSnapshot?.();
+      showToast(
+        next
+          ? `"${np.name}" is now Playground-only (hidden from Transcode).`
+          : `"${np.name}" is now visible in Transcode and Playground.`,
+        "info"
+      );
+    } catch (err) {
+      showToast(String(err), "warn");
+    }
+  }
+
+  async function deleteSavedPreset(np: NamedPreset): Promise<void> {
+    if (!hooks) return;
+    try {
+      await hooks.invoke("delete_named_preset", { id: np.id });
+      selectedPresetIds = selectedPresetIds.filter((id) => id !== `named-${np.id}`);
+      await hooks.refreshSnapshot?.();
+      showToast(`Deleted preset "${np.name}".`, "info");
+    } catch (err) {
+      showToast(String(err), "warn");
     }
   }
 
@@ -1030,19 +1218,125 @@
     <!-- Mode-specific controls (Hide irrelevant controls while preserving state) -->
     {#if runMode === "presets"}
       <div class="pg-presets-panel">
-        <div class="pg-preset-chips">
-          {#each allAvailablePresets as preset (preset.id)}
-            {@const active = selectedPresetIds.includes(preset.id)}
-            <button
-              type="button"
-              class="pg-chip"
-              class:active
-              aria-pressed={active}
-              onclick={() => togglePresetId(preset.id)}
-            >
-              <span>{preset.label}</span>
-            </button>
-          {/each}
+        <div class="pg-presets-head">
+          <span class="pg-label">
+            Presets to Compare ({selectedPresetIds.length} / {MAX_VARIANTS} selected)
+          </span>
+          <button type="button" class="btn btn-sm btn-secondary" onclick={openNewPresetModal}>
+            + New Preset
+          </button>
+        </div>
+
+        {#if playgroundWorkspaceState.namedPresets.length > 0}
+          <div class="pg-preset-group">
+            <span class="pg-preset-group-label">Saved Presets</span>
+            <div class="pg-preset-cards">
+              {#each playgroundWorkspaceState.namedPresets as np (np.id)}
+                {@const key = `named-${np.id}`}
+                {@const active = selectedPresetIds.includes(key)}
+                <div class="pg-preset-pill" class:active>
+                  <button
+                    type="button"
+                    class="pg-preset-pill-main"
+                    aria-pressed={active}
+                    title={recipeBrief(np.recipe)}
+                    onclick={() => togglePresetId(key)}
+                  >
+                    <span class="pg-preset-pill-name">{np.name}</span>
+                    <span class="pg-preset-pill-spec">{recipeBrief(np.recipe)}</span>
+                    {#if np.playground_only}
+                      <span class="pg-only-badge" title="Hidden from Transcode & Queue">PG Only</span>
+                    {/if}
+                  </button>
+                  <div class="pg-preset-pill-actions">
+                    <button
+                      type="button"
+                      class="pg-preset-act"
+                      title="Edit preset"
+                      onclick={() => openEditPresetModal(np)}
+                    >
+                      Edit
+                    </button>
+                    <button
+                      type="button"
+                      class="pg-preset-act"
+                      title="Duplicate preset"
+                      onclick={() => void duplicatePreset(np.name, np.recipe, Boolean(np.playground_only))}
+                    >
+                      Dup
+                    </button>
+                    <button
+                      type="button"
+                      class="pg-preset-act"
+                      class:is-pg-only={np.playground_only}
+                      title={np.playground_only ? "Show in Transcode & Queue" : "Hide from Transcode (Playground-only)"}
+                      onclick={() => void togglePresetPlaygroundOnly(np)}
+                    >
+                      {np.playground_only ? "Show" : "Hide"}
+                    </button>
+                    <button
+                      type="button"
+                      class="pg-preset-act is-del"
+                      title="Delete preset"
+                      aria-label={`Delete ${np.name}`}
+                      onclick={() => void deleteSavedPreset(np)}
+                    >
+                      ×
+                    </button>
+                  </div>
+                </div>
+              {/each}
+            </div>
+          </div>
+        {/if}
+
+        <div class="pg-preset-group">
+          <span class="pg-preset-group-label">Built-in Presets</span>
+          <div class="pg-preset-chips">
+            {#each BUILTIN_PLAYGROUND_PRESETS as preset (preset.id)}
+              {@const active = selectedPresetIds.includes(preset.id)}
+              <div class="pg-preset-pill pg-preset-pill-compact" class:active>
+                <button
+                  type="button"
+                  class="pg-preset-pill-main"
+                  aria-pressed={active}
+                  onclick={() => togglePresetId(preset.id)}
+                >
+                  <span>{preset.label}</span>
+                </button>
+                <button
+                  type="button"
+                  class="pg-preset-act"
+                  title="Duplicate as editable saved preset"
+                  onclick={() => void duplicatePreset(preset.label, preset.recipe, false)}
+                >
+                  Dup
+                </button>
+              </div>
+            {/each}
+            {#each playgroundWorkspaceState.profiles as prof (prof.id)}
+              {@const key = `profile-${prof.id}`}
+              {@const active = selectedPresetIds.includes(key)}
+              <div class="pg-preset-pill pg-preset-pill-compact" class:active>
+                <button
+                  type="button"
+                  class="pg-preset-pill-main"
+                  aria-pressed={active}
+                  onclick={() => togglePresetId(key)}
+                >
+                  <span>Profile: {prof.name}</span>
+                </button>
+                <button
+                  type="button"
+                  class="pg-preset-act"
+                  title="Duplicate profile as editable saved preset"
+                  onclick={() => void duplicatePreset(prof.name, prof.recipe, false)}
+                >
+                  Dup
+                </button>
+              </div>
+            {/each}
+          </div>
         </div>
       </div>
     {:else}
@@ -1505,14 +1799,24 @@
               {/if}
             </div>
             {#if variant.status === "ready"}
-              <button
-                type="button"
-                class="btn btn-sm btn-secondary pg-apply-btn"
-                onclick={() => void applyWinnerToQueue(variant.recipe, variant.label)}
-                title="Apply this recipe to the active Transcode queue"
-              >
-                Apply to Queue
-              </button>
+              <div class="pg-tile-actions">
+                <button
+                  type="button"
+                  class="btn btn-sm btn-ghost pg-apply-btn"
+                  onclick={() => openSaveVariantAsPresetModal(variant.recipe, variant.label)}
+                  title="Save this variant's recipe as a reusable preset"
+                >
+                  Save Preset
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm btn-secondary pg-apply-btn"
+                  onclick={() => void applyWinnerToQueue(variant.recipe, variant.label)}
+                  title="Apply this recipe to the active Transcode queue"
+                >
+                  Apply to Queue
+                </button>
+              </div>
             {/if}
           </footer>
         </article>
@@ -1524,6 +1828,197 @@
       <p class="muted">
         Pick one or more video clips, choose multiple <strong>Presets</strong> or sweep <strong>Axis A × Axis B</strong> parameters, and run a fast sample shootout. Play all outputs or live deltas simultaneously, drag the shared timeline to scrub every tile together, or pin any two videos for Side-by-Side, Wipe, and A-vs-B diff inspection.
       </p>
+    </div>
+  {/if}
+
+  <!-- Preset Designer Modal (Create / Edit / Save from Variant) -->
+  {#if presetModalOpen}
+    <div
+      class="pg-picker-backdrop"
+      role="presentation"
+      onclick={(e) => {
+        if (e.target === e.currentTarget) closePresetModal();
+      }}
+    >
+      <div
+        class="pg-preset-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label={presetEditId ? "Edit Preset" : "Create Preset"}
+      >
+        <header class="pg-picker-head">
+          <div>
+            <h3>{presetEditId ? "Edit Preset" : "New Preset"}</h3>
+            <p class="muted">Design an encode preset directly in Playground. Hide it from Transcode if it's only for testing.</p>
+          </div>
+          <button type="button" class="btn btn-sm btn-ghost" aria-label="Close preset designer" onclick={closePresetModal}>
+            ×
+          </button>
+        </header>
+
+        {#if presetError}
+          <div class="pg-error-banner">
+            <span>{presetError}</span>
+          </div>
+        {/if}
+
+        <div class="pg-designer-body">
+          <label class="pg-field">
+            <span class="pg-label">Preset Name</span>
+            <input
+              type="text"
+              class="pg-input"
+              placeholder="e.g. HEVC Anime Sharp CRF 19"
+              bind:value={presetName}
+              onkeydown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  void submitPresetModal();
+                }
+              }}
+            />
+          </label>
+
+          <div class="pg-designer-row">
+            <div class="pg-field">
+              <span class="pg-label">Codec</span>
+              <SegmentedControl
+                size="sm"
+                ariaLabel="Preset Codec"
+                options={[
+                  { value: "hevc", label: "HEVC (x265)" },
+                  { value: "av1", label: "AV1 (SVT-AV1)" },
+                ]}
+                value={presetCodec}
+                onchange={onDesignerCodecChange}
+              />
+            </div>
+            <div class="pg-field">
+              <span class="pg-label">Container</span>
+              <SegmentedControl
+                size="sm"
+                ariaLabel="Preset Container"
+                options={[
+                  { value: "mp4", label: "MP4" },
+                  { value: "mkv", label: "MKV" },
+                ]}
+                value={presetContainer}
+                onchange={(v) => { presetContainer = v; }}
+              />
+            </div>
+            <div class="pg-field">
+              <span class="pg-label">Bit Depth</span>
+              <SegmentedControl
+                size="sm"
+                ariaLabel="Preset Bit Depth"
+                options={[
+                  { value: "10", label: "10-bit" },
+                  { value: "8", label: "8-bit" },
+                ]}
+                value={presetTenBit ? "10" : "8"}
+                onchange={(v) => { presetTenBit = v === "10"; }}
+              />
+            </div>
+          </div>
+
+          <div class="pg-designer-row">
+            <label class="pg-field pg-num-field">
+              <span class="pg-label">CRF (0–63)</span>
+              <input type="number" class="pg-input tabular-nums" min="0" max="63" bind:value={presetCrf} />
+            </label>
+            <label class="pg-field" style="flex:1;min-width:130px;">
+              <span class="pg-label">Effort / Preset</span>
+              <input type="text" class="pg-input" bind:value={presetEffort} />
+            </label>
+            <label class="pg-field" style="min-width:120px;">
+              <span class="pg-label">Max Height</span>
+              <select class="pg-select" bind:value={presetMaxHeight}>
+                <option value="orig">Original</option>
+                <option value="2160">2160p (4K)</option>
+                <option value="1440">1440p</option>
+                <option value="1080">1080p</option>
+                <option value="720">720p</option>
+                <option value="480">480p</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="pg-quick-chips">
+            {#each (presetCodec === "hevc" ? ["fast", "medium", "slow", "slower"] : ["8", "6", "5", "4"]) as ef (ef)}
+              <button
+                type="button"
+                class="pg-chip pg-chip-sm"
+                class:active={presetEffort.toLowerCase() === ef}
+                onclick={() => { presetEffort = ef; }}
+              >
+                Effort: {ef}
+              </button>
+            {/each}
+          </div>
+
+          <div class="pg-designer-row">
+            <label class="pg-field" style="flex:1;min-width:160px;">
+              <span class="pg-label">Pre-Encode Denoise Filter</span>
+              <select class="pg-select" bind:value={presetDenoiseFilter}>
+                <option value="off">Off</option>
+                <option value="temporal">Temporal</option>
+                <option value="chroma_speckles">Chroma Speckles</option>
+                <option value="general">General</option>
+              </select>
+            </label>
+            {#if presetCodec === "av1"}
+              <label class="pg-field pg-num-field" style="width:120px;">
+                <span class="pg-label">AV1 Film Grain</span>
+                <input type="number" class="pg-input tabular-nums" min="0" max="50" bind:value={presetFilmGrain} />
+              </label>
+            {:else}
+              <label class="pg-field pg-num-field" style="width:130px;">
+                <span class="pg-label">HEVC Denoise</span>
+                <input type="number" class="pg-input tabular-nums" min="0" max="2000" step="50" bind:value={presetHevcDenoise} />
+              </label>
+            {/if}
+          </div>
+
+          <label class="pg-field">
+            <span class="pg-label">Custom FFmpeg / Encoder Flags (Optional)</span>
+            <input
+              type="text"
+              class="pg-input"
+              placeholder="e.g. -x265-params strong-intra-smoothing=0"
+              bind:value={presetCustomFlags}
+            />
+          </label>
+
+          <label class="pg-toggle-row">
+            <input type="checkbox" bind:checked={presetPlaygroundOnly} />
+            <div>
+              <strong>Playground-only (hide from Transcode & Queue)</strong>
+              <div class="muted" style="font-size:11.5px;">
+                When enabled, this preset stays available in Playground without cluttering your Transcode preset list.
+              </div>
+            </div>
+          </label>
+        </div>
+
+        <footer class="pg-picker-foot">
+          <span class="muted" style="font-size:11.5px;">
+            {presetEditId ? "Edits update this saved preset in place." : "New presets are auto-selected for comparison."}
+          </span>
+          <div class="pg-picker-foot-actions">
+            <button type="button" class="btn btn-sm btn-ghost" disabled={presetSaving} onclick={closePresetModal}>
+              Cancel
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm btn-primary"
+              disabled={presetSaving || !presetName.trim()}
+              onclick={() => void submitPresetModal()}
+            >
+              {presetSaving ? "Saving…" : presetEditId ? "Save Changes" : "Create Preset"}
+            </button>
+          </div>
+        </footer>
+      </div>
     </div>
   {/if}
 
@@ -1836,8 +2331,170 @@
   }
 
   .pg-presets-panel {
-    padding-top: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-top: 8px;
     border-top: 1px solid var(--border);
+  }
+
+  .pg-presets-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .pg-preset-group {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .pg-preset-group-label {
+    font-size: 10.5px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+  }
+
+  .pg-preset-cards {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .pg-preset-pill {
+    display: inline-flex;
+    align-items: stretch;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    overflow: hidden;
+    transition: border-color 0.12s ease, background 0.12s ease;
+  }
+
+  .pg-preset-pill.active {
+    border-color: var(--accent-solid, #3b82f6);
+    background: var(--accent-soft, rgba(59, 130, 246, 0.14));
+  }
+
+  .pg-preset-pill-main {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 9px;
+    border: 0;
+    background: transparent;
+    color: var(--text);
+    font-size: 12px;
+    cursor: pointer;
+  }
+
+  .pg-preset-pill.active .pg-preset-pill-name,
+  .pg-preset-pill-compact.active .pg-preset-pill-main {
+    font-weight: 600;
+  }
+
+  .pg-preset-pill-spec {
+    font-size: 10.5px;
+    color: var(--muted);
+  }
+
+  .pg-only-badge {
+    padding: 1px 5px;
+    border-radius: 4px;
+    font-size: 9.5px;
+    font-weight: 700;
+    background: rgba(245, 158, 11, 0.16);
+    color: var(--warn, #f59e0b);
+    border: 1px solid rgba(245, 158, 11, 0.35);
+  }
+
+  .pg-preset-pill-actions {
+    display: inline-flex;
+    align-items: stretch;
+    border-left: 1px solid var(--border);
+  }
+
+  .pg-preset-act {
+    padding: 0 7px;
+    border: 0;
+    border-left: 1px solid var(--border);
+    background: transparent;
+    color: var(--muted);
+    font-size: 10.5px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .pg-preset-pill-actions .pg-preset-act:first-child {
+    border-left: 0;
+  }
+
+  .pg-preset-act:hover {
+    background: rgba(148, 163, 184, 0.14);
+    color: var(--text);
+  }
+
+  .pg-preset-act.is-pg-only {
+    color: var(--warn, #f59e0b);
+  }
+
+  .pg-preset-act.is-del:hover {
+    color: var(--err, #ef4444);
+  }
+
+  .pg-tile-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+
+  .pg-preset-modal {
+    width: min(580px, 94vw);
+    max-height: 86vh;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 16px 18px;
+    border-radius: 12px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+  }
+
+  .pg-designer-body {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    overflow-y: auto;
+    padding: 2px 0;
+  }
+
+  .pg-designer-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 10px;
+  }
+
+  .pg-toggle-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 9px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    font-size: 12px;
+    cursor: pointer;
+  }
+
+  .pg-toggle-row input {
+    margin-top: 2px;
   }
 
   .pg-preset-chips,

@@ -218,6 +218,8 @@ impl MediaShackApp {
         self.edit_ui.op_error = None;
         cx.notify();
 
+        let target_qid = self.active_queue_id();
+        let expected_inputs = inputs.clone();
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
@@ -226,6 +228,12 @@ impl MediaShackApp {
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.edit_ui.preflight_busy = false;
+                if app.active_queue_id() != target_qid
+                    || app.effective_included_merge_paths() != expected_inputs
+                {
+                    cx.notify();
+                    return;
+                }
                 match res {
                     Ok(report) => {
                         app.edit_ui.merge_container = report.recommended_container;
@@ -720,7 +728,7 @@ impl MediaShackApp {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(Palette::text())
                                     .child(lucide_icon(
-                                        IconName::SlidersHorizontal,
+                                        IconName::Scissors,
                                         15.0,
                                         Palette::accent_text(),
                                     ))
@@ -2232,7 +2240,7 @@ impl MediaShackApp {
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(Palette::text())
                         .child(lucide_icon(
-                            IconName::SlidersHorizontal,
+                            IconName::Scissors,
                             12.5,
                             Palette::accent_text(),
                         ))

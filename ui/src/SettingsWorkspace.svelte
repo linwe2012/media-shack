@@ -14,7 +14,9 @@
   let percent = $derived(progress?.percent == null ? null : Math.max(0, Math.min(100, progress.percent)));
   let canDownload = $derived(Boolean(update?.update_available && update.asset_url && update.asset_name));
   let hasExtraUpdateActions = $derived(Boolean((canDownload && !settingsView.updateDownloading) || settingsView.updateDownloadedPath));
-  let currentVersion = $derived(update?.current_version ?? '0.3.25');
+  let currentVersion = $derived(update?.current_version ?? '—');
+  let aliasFrom = $state('');
+  let aliasTo = $state('');
 
   function closeUpdateMenu(): void { updateMenuOpen = false; }
 
@@ -943,13 +945,16 @@
   </div>
 
   <div class="settings-alias-bar">
-    <input id="settings-alias-from" class="full-input" type="text" placeholder="OCR alias (e.g. @user_old)" />
+    <input id="settings-alias-from" class="full-input" type="text" placeholder="OCR alias (e.g. @user_old)" bind:value={aliasFrom} />
     <span class="settings-alias-arrow" aria-hidden="true">→</span>
-    <input id="settings-alias-to" class="full-input" type="text" placeholder="Canonical creator (e.g. UserName)" />
+    <input id="settings-alias-to" class="full-input" type="text" placeholder="Canonical creator (e.g. UserName)" bind:value={aliasTo} />
     <button class="btn btn-secondary btn-sm" type="button" disabled={settingsView.aliasSaving} title={settingsView.aliasSaving ? 'Saving alias…' : 'Save OCR creator alias'} onclick={() => {
-      const from = document.getElementById('settings-alias-from');
-      const to = document.getElementById('settings-alias-to');
-      if (from instanceof HTMLInputElement && to instanceof HTMLInputElement) emit('ms-settings-add-alias', { alias: from.value, canonical: to.value });
+      const alias = aliasFrom.trim();
+      const canonical = aliasTo.trim();
+      if (!alias || !canonical) return;
+      emit('ms-settings-add-alias', { alias, canonical });
+      aliasFrom = '';
+      aliasTo = '';
     }}>{settingsView.aliasSaving ? 'Saving…' : 'Save Alias'}</button>
   </div>
 

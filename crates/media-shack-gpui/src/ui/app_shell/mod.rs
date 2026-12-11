@@ -611,6 +611,12 @@ impl MediaShackApp {
         let playground_picker_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Filter by filename or codec…")
         });
+        let playground_preset_name_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("e.g. HEVC Anime Sharp CRF 19")
+        });
+        let playground_preset_flags_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Optional extra ffmpeg/encoder flags…")
+        });
 
         let organize_ui = OrganizeUiState::new(initial_similario, initial_custom_vocab, window, cx);
         let library_ui = LibraryUiState::new(window, cx);
@@ -630,6 +636,16 @@ impl MediaShackApp {
             |_this, _inp, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change) {
                     cx.notify();
+                }
+            },
+        );
+        let sub_pg_preset_name = cx.subscribe(
+            &playground_preset_name_input,
+            |this, _inp, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                } else if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.playground_save_preset_modal(cx);
                 }
             },
         );
@@ -722,6 +738,7 @@ impl MediaShackApp {
                 sub_inline_compare_seek,
                 sub_pg_seek,
                 sub_pg_picker_search,
+                sub_pg_preset_name,
                 sub_search,
                 sub_text_rule,
                 sub_ren,
@@ -967,6 +984,8 @@ impl MediaShackApp {
             playground_ui: PlaygroundUiState::new(
                 playground_seek_slider,
                 playground_picker_search_input,
+                playground_preset_name_input,
+                playground_preset_flags_input,
             ),
         };
         if let Some(val) = initial_ui_filters.as_ref() {
@@ -1891,6 +1910,9 @@ impl Render for MediaShackApp {
             })
             .when(self.playground_ui.picker_open, |el| {
                 el.child(self.render_playground_picker_modal(cx))
+            })
+            .when(self.playground_ui.preset_modal_open, |el| {
+                el.child(self.render_playground_preset_modal(cx))
             })
             .when(self.lineage_popover_open && self.settings.ui_settings.show_status_bar, |el| {
                 el.child(self.render_lineage_popover(cx))

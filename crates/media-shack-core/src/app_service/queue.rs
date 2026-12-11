@@ -260,12 +260,7 @@ impl AppService {
         let named_presets = db.list_named_presets().unwrap_or_default();
         let volumes = self.scheduler.collect_volume_infos(&queues, &[]);
 
-        let active_speed_history = self
-            .scheduler
-            .active_speed_history
-            .lock()
-            .map(|h| h.clone())
-            .unwrap_or_default();
+        let active_speed_history = self.scheduler.active_speed_history_snapshot();
 
         Ok(UiMetaSnapshot {
             queues,
@@ -1333,6 +1328,38 @@ impl AppService {
         Ok(p)
     }
 
+    pub fn save_named_preset_with_options(
+        &self,
+        id: Option<&str>,
+        name: &str,
+        recipe: &EncodeRecipe,
+        playground_only: bool,
+    ) -> Result<NamedPreset, String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("Preset name cannot be empty.".to_string());
+        }
+        let p = self
+            .scheduler
+            .db
+            .save_named_preset_with_options(id, trimmed, recipe, playground_only)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(p)
+    }
+
+    pub fn set_named_preset_playground_only(
+        &self,
+        id: &str,
+        playground_only: bool,
+    ) -> Result<NamedPreset, String> {
+        let p = self
+            .scheduler
+            .db
+            .set_named_preset_playground_only(id, playground_only)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(p)
+    }
+
     pub fn delete_named_preset(&self, id: &str) -> Result<(), String> {
         self.scheduler.db.delete_named_preset(id)?;
         self.scheduler.emit_snapshot_changed();
@@ -2355,5 +2382,65 @@ mod tests {
             .expect("db get_queue")
             .expect("tab exists");
         assert_eq!(reloaded.tab_type, TabType::Playground);
+    }
+
+    #[test]
+    fn named_presets_support_edit_rename_conflict_and_playground_only() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let svc = AppService::new_for_test(tmp.path().to_path_buf()).expect("svc");
+        let mut recipe_a = EncodeRecipe::archive_balanced_default();
+        recipe_a.crf = 19;
+        let mut recipe_b = EncodeRecipe::archive_balanced_default();
+        recipe_b.crf = 25;
+
+        // Create playground-only preset
+        let p1 = svc
+            .save_named_preset_with_options(None, "Lab HEVC 19", &recipe_a, true)
+            .expect("create p1");
+        assert!(p1.playground_only);
+        assert_eq!(p1.recipe.crf, 19);
+
+        // Create app-visible preset
+        let p2 = svc
+            .save_named_preset_with_options(None, "Daily HEVC 25", &recipe_b, false)
+            .expect("create p2");
+        assert!(!p2.playground_only);
+
+        // Backward-compatible save_named_preset preserves playground_only on existing name
+        let mut recipe_a2 = recipe_a.clone();
+        recipe_a2.crf = 18;
+        let p1_updated = svc
+            .save_named_preset("Lab HEVC 19", &recipe_a2)
+            .expect("update p1 compat");
+        assert_eq!(p1_updated.id, p1.id);
+        assert!(p1_updated.playground_only);
+        assert_eq!(p1_updated.recipe.crf, 18);
+
+        // Edit/rename by id
+        let p1_renamed = svc
+            .save_named_preset_with_options(Some(&p1.id), "Lab HEVC 18", &recipe_a2, true)
+            .expect("rename p1");
+        assert_eq!(p1_renamed.id, p1.id);
+        assert_eq!(p1_renamed.name, "Lab HEVC 18");
+        assert!(p1_renamed.playground_only);
+
+        // Renaming onto an existing different preset name errors
+        let conflict = svc.save_named_preset_with_options(
+            Some(&p1.id),
+            "daily hevc 25",
+            &recipe_a2,
+            true,
+        );
+        assert!(conflict.is_err());
+
+        // Toggle playground_only
+        let p1_shown = svc
+            .set_named_preset_playground_only(&p1.id, false)
+            .expect("show p1");
+        assert!(!p1_shown.playground_only);
+
+        let listed = svc.scheduler.db.list_named_presets().expect("list");
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().all(|p| !p.playground_only));
     }
 }

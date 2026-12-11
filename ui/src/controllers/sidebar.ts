@@ -132,7 +132,7 @@ export function createSidebarController(ctx: AppContext): SidebarController {
     const waiting = ctx.activeEncodeSubView(q) === "queue" ? jobs.filter((job) => editable.includes(job.status)) : [];
     const selectedWaiting = waiting.filter((job) => ctx.queueCheckedIds.has(job.id)).length;
     const completed = jobs.filter((job) => job.status === "completed");
-    const presets = snapshot.named_presets;
+    const presets = snapshot.named_presets.filter((p) => !p.playground_only);
     const selectedJob = ctx.findJobById(ctx.getSelectedJobId(), q, jobs);
     chromeState.queueSetup = {
       queue: q,

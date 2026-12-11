@@ -44,7 +44,7 @@ impl MediaShackApp {
         let named_presets = self
             .meta
             .as_ref()
-            .map(|m| m.named_presets.clone())
+            .map(|m| m.named_presets.iter().filter(|p| !p.playground_only).cloned().collect::<Vec<_>>())
             .unwrap_or_default();
 
         let mut cmp_recipe = r.clone();

@@ -13,12 +13,19 @@ import type {
 } from "./context";
 import {
   activeMode,
+  buildProgressSummary,
+  canonicalCodecLabel,
   errorGroupKey,
   fmtEncodeTime,
   fmtRatio,
+  formatBitrateFilterLabel,
+  formatDurFilterLabel,
+  formatMinSizeLabel,
+  formatResFilterLabel,
   isEncodeSelectableJob,
   isJobOutputLargerThanOriginal,
   isModernCodec,
+  isOneOf,
   isPublishRecoverableJob,
   isQueuedJob,
   isRecord,
@@ -60,63 +67,7 @@ interface CompiledSearchMatcher {
   testTextRules: (j: JobRecord) => boolean;
 }
 
-function isOneOf<const T extends readonly string[]>(value: unknown, choices: T): value is T[number] {
-  return typeof value === "string" && choices.some((choice) => choice === value);
-}
-
-function formatResFilterLabel(op: string, h: number): string {
-  if (!h || h <= 0) return "Any";
-  const name = h === 2160 ? "4K (2160p)" : `${h}p`;
-  return `${opSym(op)} ${name}`;
-}
-
-function formatDurFilterLabel(op: string, secs: number): string {
-  if (!secs || secs <= 0) return "Any";
-  let txt: string;
-  if (secs >= 3600 && secs % 60 === 0) txt = `${+(secs / 3600).toFixed(2)}h`;
-  else if (secs >= 60) txt = `${+(secs / 60).toFixed(1)}m`;
-  else txt = `${+Number(secs).toFixed(1)}s`;
-  return `${opSym(op)} ${txt}`;
-}
-
-function formatMinSizeLabel(minMb: number, op = "ge"): string {
-  if (!minMb || minMb <= 0) return "Any Size";
-  if (minMb >= 1024) {
-    const gb = +(minMb / 1024).toFixed(2);
-    return `${opSym(op)} ${gb} GB`;
-  }
-  const mb = +Number(minMb).toFixed(1);
-  return `${opSym(op)} ${mb} MB`;
-}
-
-function formatBitrateFilterLabel(op: string, mbps: number): string {
-  if (!mbps || mbps <= 0) return "Any";
-  return `${opSym(op)} ${+Number(mbps).toFixed(1)} Mbps`;
-}
-
-export function canonicalCodecLabel(j: JobRecord): string {
-  const raw = String(jobVideoInfo(j).codec || "").toUpperCase();
-  if (!raw || raw === "VIDEO" || raw === "STATS…" || raw === "—") return "";
-  if (["H264", "AVC", "AVC1"].includes(raw)) return "H.264";
-  if (["HEVC", "H265", "HVC1", "HEV1"].includes(raw)) return "HEVC";
-  if (["AV1", "AV01"].includes(raw)) return "AV1";
-  if (["PRORES", "APCH", "APCN", "APCS", "APCO", "AP4H", "AP4X"].includes(raw)) return "ProRes";
-  return raw;
-}
-
-export function buildProgressSummary(prog: JobProgressEvent, forQueueTable: boolean): { percent: number; summary: string } {
-  const pct = encodingProgressPct(prog.out_time_secs, prog.duration_secs);
-  const parts = [`${pct.toFixed(1)}%`];
-  if (prog.speed) parts.push(`${prog.speed.toFixed(2)}x`);
-  if (!forQueueTable) {
-    const ratio = prog.est_final_ratio && prog.est_final_ratio > 0 ? prog.est_final_ratio : null;
-    const savedPct = ratio ? Math.round((1 - 1 / ratio) * 100) : 0;
-    parts.push(prog.bytes_written > 0 ? fmtBytes(prog.bytes_written) : "0 B");
-    if (ratio) parts.push(`${ratio.toFixed(2)}:1 (${savedPct >= 0 ? `-${savedPct}%` : `+${Math.abs(savedPct)}%`})`);
-  }
-  parts.push(`ETA ${prog.eta_secs ? fmtDuration(prog.eta_secs) : "—"}`);
-  return { percent: pct, summary: parts.join(" · ") };
-}
+export { buildProgressSummary, canonicalCodecLabel };
 
 export function createEncodeController(ctx: AppContext) {
   let stripStopBusy = false;
@@ -553,27 +504,11 @@ export function createEncodeController(ctx: AppContext) {
         text: txt,
         otherQueueName: otherRunning ? otherRunning.name : null,
         jumpToOther: otherRunning ? () => { void ctx.invoke("select_queue_tab", { queueId: otherRunning.id }); } : null,
-      };
-      requestAnimationFrame(() => {
-        const card = ctx.$("banner-area")?.querySelector<HTMLElement>(".banner-card");
-        if (!card) return;
-        let btn = card.querySelector<HTMLButtonElement>("#bn-dismiss-waiting");
-        if (!btn) {
-          btn = document.createElement("button");
-          btn.type = "button";
-          btn.id = "bn-dismiss-waiting";
-          btn.className = "btn btn-ghost btn-sm";
-          btn.setAttribute("aria-label", "Dismiss banner");
-          btn.title = "Dismiss";
-          btn.textContent = "×";
-          btn.style.marginLeft = "auto";
-          card.appendChild(btn);
-        }
-        btn.onclick = () => {
+        dismiss: () => {
           dismissedWaitingBannerByTab.set(q.id, txt);
           encodeState.waitingBanner = null;
-        };
-      });
+        },
+      };
     } else {
       dismissedWaitingBannerByTab.delete(q.id);
       encodeState.waitingBanner = null;

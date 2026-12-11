@@ -77,7 +77,7 @@ impl Database {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, name, recipe_json, created_at FROM named_presets ORDER BY name ASC",
+                "SELECT id, name, recipe_json, created_at, playground_only FROM named_presets ORDER BY name ASC",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -86,6 +86,7 @@ impl Database {
                 let name: String = r.get(1)?;
                 let rjson: String = r.get(2)?;
                 let created_at: i64 = r.get(3)?;
+                let playground_only: bool = r.get::<_, i64>(4).unwrap_or(0) != 0;
                 let recipe: EncodeRecipe = serde_json::from_str(&rjson)
                     .unwrap_or_else(|_| EncodeRecipe::archive_balanced_default());
                 Ok(NamedPreset {
@@ -93,6 +94,7 @@ impl Database {
                     name,
                     recipe,
                     created_at,
+                    playground_only,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -105,31 +107,139 @@ impl Database {
         name: &str,
         recipe: &EncodeRecipe,
     ) -> Result<NamedPreset, String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("Preset name cannot be empty.".to_string());
+        }
+        let existing_playground_only: bool = {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            conn.query_row(
+                "SELECT playground_only FROM named_presets WHERE name = ?1",
+                params![trimmed],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .map(|v| v != 0)
+            .unwrap_or(false)
+        };
+        self.save_named_preset_with_options(None, trimmed, recipe, existing_playground_only)
+    }
+
+    pub fn save_named_preset_with_options(
+        &self,
+        id: Option<&str>,
+        name: &str,
+        recipe: &EncodeRecipe,
+        playground_only: bool,
+    ) -> Result<NamedPreset, String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("Preset name cannot be empty.".to_string());
+        }
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let now = Utc::now().timestamp();
-        let existing: Option<String> = conn
+        let pg_flag: i64 = if playground_only { 1 } else { 0 };
+        let mut saved_recipe = recipe.clone();
+        saved_recipe.preset_name = Some(trimmed.to_string());
+        let rjson = serde_json::to_string(&saved_recipe).map_err(|e| e.to_string())?;
+
+        if let Some(existing_id) = id.map(str::trim).filter(|s| !s.is_empty()) {
+            let found: Option<i64> = conn
+                .query_row(
+                    "SELECT created_at FROM named_presets WHERE id = ?1",
+                    params![existing_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if let Some(created_at) = found {
+                let conflict: Option<String> = conn
+                    .query_row(
+                        "SELECT id FROM named_presets WHERE lower(name) = lower(?1) AND id != ?2",
+                        params![trimmed, existing_id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?;
+                if conflict.is_some() {
+                    return Err(format!("A preset named '{trimmed}' already exists."));
+                }
+                conn.execute(
+                    "UPDATE named_presets SET name = ?1, recipe_json = ?2, playground_only = ?3 WHERE id = ?4",
+                    params![trimmed, rjson, pg_flag, existing_id],
+                )
+                .map_err(|e| e.to_string())?;
+                return Ok(NamedPreset {
+                    id: existing_id.to_string(),
+                    name: trimmed.to_string(),
+                    recipe: saved_recipe,
+                    created_at,
+                    playground_only,
+                });
+            }
+        }
+
+        let existing: Option<(String, i64)> = conn
             .query_row(
-                "SELECT id FROM named_presets WHERE name = ?1",
-                params![name],
-                |r| r.get(0),
+                "SELECT id, created_at FROM named_presets WHERE name = ?1",
+                params![trimmed],
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
             .map_err(|e| e.to_string())?;
-        let id = existing.unwrap_or_else(|| Uuid::new_v4().to_string());
-        let mut saved_recipe = recipe.clone();
-        saved_recipe.preset_name = Some(name.to_string());
-        let rjson = serde_json::to_string(&saved_recipe).map_err(|e| e.to_string())?;
+        let (final_id, created_at) = existing.unwrap_or_else(|| (Uuid::new_v4().to_string(), now));
         conn.execute(
-            "INSERT OR REPLACE INTO named_presets(id, name, recipe_json, created_at) VALUES (?1, ?2, ?3, ?4)",
-            params![id, name, rjson, now],
+            "INSERT OR REPLACE INTO named_presets(id, name, recipe_json, created_at, playground_only) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![final_id, trimmed, rjson, created_at, pg_flag],
         )
         .map_err(|e| e.to_string())?;
         Ok(NamedPreset {
-            id,
-            name: name.to_string(),
+            id: final_id,
+            name: trimmed.to_string(),
             recipe: saved_recipe,
-            created_at: now,
+            created_at,
+            playground_only,
         })
+    }
+
+    pub fn set_named_preset_playground_only(
+        &self,
+        id: &str,
+        playground_only: bool,
+    ) -> Result<NamedPreset, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let pg_flag: i64 = if playground_only { 1 } else { 0 };
+        let changed = conn
+            .execute(
+                "UPDATE named_presets SET playground_only = ?1 WHERE id = ?2",
+                params![pg_flag, id],
+            )
+            .map_err(|e| e.to_string())?;
+        if changed == 0 {
+            return Err("Preset not found.".to_string());
+        }
+        conn.query_row(
+            "SELECT id, name, recipe_json, created_at, playground_only FROM named_presets WHERE id = ?1",
+            params![id],
+            |r| {
+                let rid: String = r.get(0)?;
+                let name: String = r.get(1)?;
+                let rjson: String = r.get(2)?;
+                let created_at: i64 = r.get(3)?;
+                let pg: bool = r.get::<_, i64>(4).unwrap_or(0) != 0;
+                let recipe: EncodeRecipe = serde_json::from_str(&rjson)
+                    .unwrap_or_else(|_| EncodeRecipe::archive_balanced_default());
+                Ok(NamedPreset {
+                    id: rid,
+                    name,
+                    recipe,
+                    created_at,
+                    playground_only: pg,
+                })
+            },
+        )
+        .map_err(|e| e.to_string())
     }
 
     pub fn delete_named_preset(&self, id: &str) -> Result<(), String> {

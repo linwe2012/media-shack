@@ -1,5 +1,6 @@
 use crate::models::*;
 use crate::runner::PreviewPacketBuffer;
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -22,11 +23,12 @@ pub struct PreviewManager {
     pub live_request_seq: Arc<AtomicU64>,
     pub live_state_lock: Arc<Mutex<()>>,
     pub live_media_time: Arc<Mutex<f64>>,
+    pub live_media_times: Arc<Mutex<HashMap<String, f64>>>,
     pub live_seek_target: Arc<Mutex<Option<f64>>>,
     pub live_last_read: Arc<Mutex<Instant>>,
-    pub active_packet_buffer: Arc<Mutex<Option<(String, PreviewPacketBuffer)>>>,
-    pub active_partial_path: Arc<Mutex<Option<(String, PathBuf, ContainerFormat)>>>,
-    pub active_source_path: Arc<Mutex<Option<(String, PathBuf)>>>,
+    pub active_packet_buffer: Arc<Mutex<HashMap<String, PreviewPacketBuffer>>>,
+    pub active_partial_path: Arc<Mutex<HashMap<String, (PathBuf, ContainerFormat)>>>,
+    pub active_source_path: Arc<Mutex<HashMap<String, PathBuf>>>,
 }
 
 impl PreviewManager {
@@ -44,11 +46,12 @@ impl PreviewManager {
             live_request_seq: Arc::new(AtomicU64::new(0)),
             live_state_lock: Arc::new(Mutex::new(())),
             live_media_time: Arc::new(Mutex::new(0.0)),
+            live_media_times: Arc::new(Mutex::new(HashMap::new())),
             live_seek_target: Arc::new(Mutex::new(None)),
             live_last_read: Arc::new(Mutex::new(Instant::now())),
-            active_packet_buffer: Arc::new(Mutex::new(None)),
-            active_partial_path: Arc::new(Mutex::new(None)),
-            active_source_path: Arc::new(Mutex::new(None)),
+            active_packet_buffer: Arc::new(Mutex::new(HashMap::new())),
+            active_partial_path: Arc::new(Mutex::new(HashMap::new())),
+            active_source_path: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -69,29 +72,71 @@ impl PreviewManager {
         container: ContainerFormat,
         packet_buffer: Option<PreviewPacketBuffer>,
     ) {
-        if let Ok(mut mt) = self.live_media_time.lock() {
-            *mt = 0.0;
-        }
-        if let Ok(mut st) = self.live_seek_target.lock() {
-            *st = None;
-        }
-        if let Ok(mut lj) = self.latest_live_jpeg.lock() {
-            *lj = None;
-        }
-        if let Ok(mut loj) = self.latest_live_orig_jpeg.lock() {
-            *loj = None;
+        if let Ok(mut mts) = self.live_media_times.lock() {
+            mts.insert(job_id.to_string(), 0.0);
         }
         if let Ok(mut ap) = self.active_partial_path.lock() {
-            *ap = Some((job_id.to_string(), partial_path.to_path_buf(), container));
+            ap.insert(job_id.to_string(), (partial_path.to_path_buf(), container));
         }
         if let Ok(mut pb) = self.active_packet_buffer.lock() {
-            *pb = packet_buffer.map(|b| (job_id.to_string(), b));
+            if let Some(buf) = packet_buffer {
+                pb.insert(job_id.to_string(), buf);
+            } else {
+                pb.remove(job_id);
+            }
+        }
+        let viewing_this_job = self
+            .live_info
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|i| i.job_id == job_id))
+            .unwrap_or(false);
+        if viewing_this_job {
+            if let Ok(mut mt) = self.live_media_time.lock() {
+                *mt = 0.0;
+            }
+            if let Ok(mut st) = self.live_seek_target.lock() {
+                *st = None;
+            }
+            if let Ok(mut lj) = self.latest_live_jpeg.lock() {
+                *lj = None;
+            }
+            if let Ok(mut loj) = self.latest_live_orig_jpeg.lock() {
+                *loj = None;
+            }
         }
     }
 
     pub fn set_active_encode_source_path(&self, job_id: &str, source_path: &Path) {
         if let Ok(mut sp) = self.active_source_path.lock() {
-            *sp = Some((job_id.to_string(), source_path.to_path_buf()));
+            sp.insert(job_id.to_string(), source_path.to_path_buf());
+        }
+    }
+
+    pub fn clear_active_encode_source_for_job(&self, job_id: &str) {
+        let viewing_this_job = self
+            .live_info
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|i| i.job_id == job_id))
+            .unwrap_or(false);
+        if viewing_this_job {
+            self.stop_live_preview();
+            if let Ok(mut mt) = self.live_media_time.lock() {
+                *mt = 0.0;
+            }
+        }
+        if let Ok(mut mts) = self.live_media_times.lock() {
+            mts.remove(job_id);
+        }
+        if let Ok(mut ap) = self.active_partial_path.lock() {
+            ap.remove(job_id);
+        }
+        if let Ok(mut sp) = self.active_source_path.lock() {
+            sp.remove(job_id);
+        }
+        if let Ok(mut pb) = self.active_packet_buffer.lock() {
+            pb.remove(job_id);
         }
     }
 
@@ -100,14 +145,17 @@ impl PreviewManager {
         if let Ok(mut mt) = self.live_media_time.lock() {
             *mt = 0.0;
         }
+        if let Ok(mut mts) = self.live_media_times.lock() {
+            mts.clear();
+        }
         if let Ok(mut ap) = self.active_partial_path.lock() {
-            *ap = None;
+            ap.clear();
         }
         if let Ok(mut sp) = self.active_source_path.lock() {
-            *sp = None;
+            sp.clear();
         }
         if let Ok(mut pb) = self.active_packet_buffer.lock() {
-            *pb = None;
+            pb.clear();
         }
     }
 
@@ -119,17 +167,18 @@ impl PreviewManager {
             .active_partial_path
             .lock()
             .ok()
-            .and_then(|g| g.clone())
-            .filter(|(jid, _, _)| jid == job_id)
-            .map(|(_, path, container)| (path, container));
+            .and_then(|g| g.get(job_id).cloned());
         let source = self
             .active_source_path
             .lock()
             .ok()
-            .and_then(|g| g.clone())
-            .filter(|(jid, _)| jid == job_id)
-            .map(|(_, path)| path);
-        let enc_time = self.live_media_time.lock().map(|g| *g).unwrap_or(0.0);
+            .and_then(|g| g.get(job_id).cloned());
+        let enc_time = self
+            .live_media_times
+            .lock()
+            .ok()
+            .and_then(|g| g.get(job_id).copied())
+            .unwrap_or(0.0);
         (partial, source, enc_time)
     }
 
@@ -598,20 +647,17 @@ impl PreviewManager {
                 .active_partial_path
                 .lock()
                 .ok()
-                .and_then(|g| g.clone())
-                .filter(|(jid, _, _)| jid == &job_id);
+                .and_then(|g| g.get(&job_id).cloned());
 
             let pkt_buf_opt = self
                 .active_packet_buffer
                 .lock()
                 .ok()
-                .and_then(|g| g.clone())
-                .filter(|(jid, _)| jid == &job_id)
-                .map(|(_, b)| b);
+                .and_then(|g| g.get(&job_id).cloned());
 
             let mode = match (&partial_opt, &pkt_buf_opt) {
                 (_, Some(_)) => "packet_branch".to_string(),
-                (Some((_, _, ContainerFormat::Mkv)), _) => "direct_mkv".to_string(),
+                (Some((_, ContainerFormat::Mkv)), _) => "direct_mkv".to_string(),
                 _ => "direct_read".to_string(),
             };
 
@@ -656,7 +702,12 @@ impl PreviewManager {
                     if pm.live_session_id.load(Ordering::SeqCst) != session_id {
                         break;
                     }
-                    let current_enc_ts = pm.live_media_time.lock().map(|g| *g).unwrap_or(0.0);
+                    let current_enc_ts = pm
+                        .live_media_times
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.get(&job_id).copied())
+                        .unwrap_or(0.0);
                     let pinned = pm.live_seek_target.lock().ok().and_then(|g| *g);
                     if let Ok(mut li) = pm.live_info.lock() {
                         if let Some(ref mut info) = *li {
@@ -696,7 +747,12 @@ impl PreviewManager {
         expected_session_id: u64,
         expected_request_id: Option<u64>,
     ) -> Result<bool, String> {
-        let current_enc_ts = self.live_media_time.lock().map(|g| *g).unwrap_or(0.0);
+        let current_enc_ts = self
+            .live_media_times
+            .lock()
+            .ok()
+            .and_then(|g| g.get(job_id).copied())
+            .unwrap_or(0.0);
         let seq = self
             .live_info
             .lock()
@@ -707,16 +763,12 @@ impl PreviewManager {
             .active_source_path
             .lock()
             .ok()
-            .and_then(|g| g.clone())
-            .filter(|(jid, _)| jid == job_id)
-            .map(|(_, p)| p);
+            .and_then(|g| g.get(job_id).cloned());
         let pkt_buf = self
             .active_packet_buffer
             .lock()
             .ok()
-            .and_then(|g| g.clone())
-            .filter(|(jid, _)| jid == job_id)
-            .map(|(_, b)| b);
+            .and_then(|g| g.get(job_id).cloned());
 
         let decoded: Option<(Vec<u8>, f64, Option<u32>)> = if let Some(buf) = pkt_buf {
             let stream_bytes = if target_seek.is_some() {
@@ -738,12 +790,11 @@ impl PreviewManager {
             } else {
                 None
             }
-        } else if let Some((_, partial, container)) = self
+        } else if let Some((partial, container)) = self
             .active_partial_path
             .lock()
             .ok()
-            .and_then(|g| g.clone())
-            .filter(|(jid, _, _)| jid == job_id)
+            .and_then(|g| g.get(job_id).cloned())
         {
             if container == ContainerFormat::Mkv && partial.exists() {
                 let seek_ts = target_seek
@@ -1011,6 +1062,33 @@ impl PreviewManager {
             delta_data_url,
             mae_pct,
             psnr_db,
+        }
+    }
+
+    pub fn update_live_media_time_for_job(&self, job_id: &str, media_time: f64) {
+        if let Ok(mut mts) = self.live_media_times.lock() {
+            let entry = mts.entry(job_id.to_string()).or_insert(0.0);
+            if media_time > *entry {
+                *entry = media_time;
+            }
+        }
+        let is_pinned = self.live_seek_target.lock().ok().and_then(|g| *g).is_some();
+        if let Ok(mut li) = self.live_info.lock() {
+            if let Some(ref mut info) = *li {
+                if info.job_id == job_id {
+                    if let Ok(mut mt) = self.live_media_time.lock() {
+                        if media_time > *mt {
+                            *mt = media_time;
+                        }
+                    }
+                    if media_time > info.encoded_secs {
+                        info.encoded_secs = media_time;
+                    }
+                    if !is_pinned && media_time > info.media_time_secs {
+                        info.media_time_secs = media_time;
+                    }
+                }
+            }
         }
     }
 

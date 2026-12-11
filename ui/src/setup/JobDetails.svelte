@@ -469,7 +469,10 @@
 
     void runLivePreviewCommand('start_live_preview', { jobId: targetJobId }).then(
       () => {
-        if (cancelled) return;
+        if (cancelled) {
+          void runLivePreviewCommand('stop_live_preview').catch(() => {});
+          return;
+        }
         started = true;
         void pollOnce();
         timer = setInterval(pollOnce, 900);
@@ -483,6 +486,7 @@
       cancelled = true;
       if (timer !== undefined) clearInterval(timer);
       if (started) {
+        started = false;
         void runLivePreviewCommand('stop_live_preview').catch(() => {});
       }
     };

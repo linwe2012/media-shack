@@ -42,6 +42,7 @@ pub struct Scheduler {
     pub active_progress: Arc<Mutex<Option<JobProgressEvent>>>,
     pub active_progresses: Arc<Mutex<HashMap<String, JobProgressEvent>>>,
     pub active_speed_history: Arc<Mutex<Vec<SpeedSample>>>,
+    pub active_speed_histories: Arc<Mutex<HashMap<String, Vec<SpeedSample>>>>,
     pub active_cancel_flag: ActiveCancelFlagSlot,
     pub active_cancel_flags: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     pub active_suspend_flags: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
@@ -84,6 +85,7 @@ impl Scheduler {
             active_progress: Arc::new(Mutex::new(None)),
             active_progresses: Arc::new(Mutex::new(HashMap::new())),
             active_speed_history: Arc::new(Mutex::new(Vec::new())),
+            active_speed_histories: Arc::new(Mutex::new(HashMap::new())),
             active_cancel_flag: Arc::new(Mutex::new(None)),
             active_cancel_flags: Arc::new(Mutex::new(HashMap::new())),
             active_suspend_flags: Arc::new(Mutex::new(HashMap::new())),
@@ -110,6 +112,28 @@ impl Scheduler {
 
     pub fn snapshot_revision(&self) -> u64 {
         self.snapshot_revision.load(Ordering::Acquire)
+    }
+
+    pub fn active_speed_history_snapshot(&self) -> Vec<SpeedSample> {
+        let primary_job_id = self
+            .active_progress
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|p| p.job_id.clone()));
+        if let Ok(histories) = self.active_speed_histories.lock() {
+            if let Some(ref jid) = primary_job_id {
+                if let Some(hist) = histories.get(jid) {
+                    return hist.clone();
+                }
+            }
+            if let Some((_, hist)) = histories.iter().min_by(|(a, _), (b, _)| a.cmp(b)) {
+                return hist.clone();
+            }
+        }
+        self.active_speed_history
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     pub fn get_parallel_encode_limit(&self) -> usize {

@@ -230,11 +230,14 @@ pub fn catalog_update_asset_metadata(
 }
 
 #[tauri::command]
-pub fn catalog_backup_database(
+pub async fn catalog_backup_database(
     state: State<'_, AppState>,
     dest_path: String,
 ) -> Result<(), String> {
-    state.scheduler.db.backup_database(Path::new(&dest_path))
+    let db = state.scheduler.db.clone();
+    tokio::task::spawn_blocking(move || db.backup_database(Path::new(&dest_path)))
+        .await
+        .map_err(|e| format!("catalog_backup_database task failed: {e}"))?
 }
 
 // ============================================================================
@@ -753,22 +756,27 @@ pub async fn duplicates_trash_copies(
 // ============================================================================
 
 #[tauri::command]
-pub fn metadata_sync_os_tags(
+pub async fn metadata_sync_os_tags(
     state: State<'_, AppState>,
     file_key: String,
     direction: String,
     policy: Option<ConflictPolicy>,
 ) -> Result<MetadataSyncReport, String> {
-    sync_os_tags_for_file(
-        &state.scheduler.db,
-        &file_key,
-        &direction,
-        policy.unwrap_or(ConflictPolicy::Manual),
-    )
+    let db = state.scheduler.db.clone();
+    tokio::task::spawn_blocking(move || {
+        sync_os_tags_for_file(
+            &db,
+            &file_key,
+            &direction,
+            policy.unwrap_or(ConflictPolicy::Manual),
+        )
+    })
+    .await
+    .map_err(|e| format!("metadata_sync_os_tags task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn metadata_write_embedded(
+pub async fn metadata_write_embedded(
     state: State<'_, AppState>,
     file_key: String,
     tags: Vec<String>,
@@ -776,45 +784,51 @@ pub fn metadata_write_embedded(
     creator: Option<String>,
 ) -> Result<String, String> {
     let (ffmpeg_opt, _) = state.service.tool_paths();
-    let et_setting: Option<String> = state
-        .scheduler
-        .db
-        .get_setting("exiftool_path")
-        .ok()
-        .flatten();
-    let et = discover_exiftool(et_setting.as_deref());
-    write_embedded_metadata_lossless(
-        &state.scheduler.db,
-        et.as_deref(),
-        ffmpeg_opt.as_deref(),
-        &file_key,
-        &tags,
-        title.as_deref(),
-        creator.as_deref(),
-    )
+    let db = state.scheduler.db.clone();
+    tokio::task::spawn_blocking(move || {
+        let et_setting: Option<String> = db.get_setting("exiftool_path").ok().flatten();
+        let et = discover_exiftool(et_setting.as_deref());
+        write_embedded_metadata_lossless(
+            &db,
+            et.as_deref(),
+            ffmpeg_opt.as_deref(),
+            &file_key,
+            &tags,
+            title.as_deref(),
+            creator.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| format!("metadata_write_embedded task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn metadata_export_sidecars(
+pub async fn metadata_export_sidecars(
     state: State<'_, AppState>,
     file_key: String,
     write_json: bool,
     write_xmp: bool,
 ) -> Result<Vec<String>, String> {
-    export_sidecars_for_file(&state.scheduler.db, &file_key, write_json, write_xmp)
+    let db = state.scheduler.db.clone();
+    tokio::task::spawn_blocking(move || {
+        export_sidecars_for_file(&db, &file_key, write_json, write_xmp)
+    })
+    .await
+    .map_err(|e| format!("metadata_export_sidecars task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn metadata_import_sidecar(
+pub async fn metadata_import_sidecar(
     state: State<'_, AppState>,
     file_key: String,
     policy: Option<ConflictPolicy>,
 ) -> Result<MetadataSyncReport, String> {
-    import_sidecar_for_file(
-        &state.scheduler.db,
-        &file_key,
-        policy.unwrap_or(ConflictPolicy::Manual),
-    )
+    let db = state.scheduler.db.clone();
+    tokio::task::spawn_blocking(move || {
+        import_sidecar_for_file(&db, &file_key, policy.unwrap_or(ConflictPolicy::Manual))
+    })
+    .await
+    .map_err(|e| format!("metadata_import_sidecar task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -898,15 +912,18 @@ pub async fn integrity_verify_files(
 }
 
 #[tauri::command]
-pub fn integrity_export_manifest(
+pub async fn integrity_export_manifest(
     state: State<'_, AppState>,
     dest_path: String,
     format: String,
     file_keys: Option<Vec<String>>,
 ) -> Result<usize, String> {
-    state
-        .service
-        .export_checksum_manifest(&dest_path, &format, file_keys.as_deref())
+    let svc = state.service.clone();
+    tokio::task::spawn_blocking(move || {
+        svc.export_checksum_manifest(&dest_path, &format, file_keys.as_deref())
+    })
+    .await
+    .map_err(|e| format!("integrity_export_manifest task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -918,18 +935,21 @@ pub fn integrity_list_history(
 }
 
 #[tauri::command]
-pub fn integrity_create_par2(
+pub async fn integrity_create_par2(
     state: State<'_, AppState>,
     target_path: String,
     redundancy_pct: Option<u32>,
 ) -> Result<String, String> {
-    state
-        .service
-        .create_par2_parity(&target_path, redundancy_pct.unwrap_or(10))
+    let svc = state.service.clone();
+    tokio::task::spawn_blocking(move || {
+        svc.create_par2_parity(&target_path, redundancy_pct.unwrap_or(10))
+    })
+    .await
+    .map_err(|e| format!("integrity_create_par2 task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn repair_diagnose(
+pub async fn repair_diagnose(
     state: State<'_, AppState>,
     path: String,
     file_key: Option<String>,
@@ -937,13 +957,12 @@ pub fn repair_diagnose(
     let (ffmpeg_opt, ffprobe_opt) = state.service.tool_paths();
     let ff = ffmpeg_opt.ok_or_else(|| "FFmpeg not configured.".to_string())?;
     let fp = ffprobe_opt.ok_or_else(|| "FFprobe not configured.".to_string())?;
-    diagnose_media_file(
-        &state.scheduler.db,
-        &ff,
-        &fp,
-        Path::new(&path),
-        file_key.as_deref(),
-    )
+    let db = state.scheduler.db.clone();
+    tokio::task::spawn_blocking(move || {
+        diagnose_media_file(&db, &ff, &fp, Path::new(&path), file_key.as_deref())
+    })
+    .await
+    .map_err(|e| format!("repair_diagnose task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -966,11 +985,19 @@ pub async fn repair_execute(
         "ffmpeg",
         serde_json::json!({ "damaged_path": damaged_path }),
     )?;
+    let (cancel, pause) = state.task_manager.register_control_flags(&task.id);
     let db = state.scheduler.db.clone();
     let tm = state.task_manager.clone();
+    let sched = state.scheduler.clone();
     let tid = task.id.clone();
 
     tokio::task::spawn_blocking(move || {
+        tm.wait_for_budget_or_pause(&sched, Some(&pause), Some(&cancel));
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = tm.update_task_progress(&tid, "canceled", 0.0, None, None);
+            let _ = app.emit("tasks_changed", ());
+            return Err("Video repair canceled.".to_string());
+        }
         let _ = tm.update_task_progress(
             &tid,
             "running",
@@ -988,6 +1015,11 @@ pub async fn repair_execute(
             output_dir.as_deref().map(Path::new),
             source_file_key.as_deref(),
         );
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = tm.update_task_progress(&tid, "canceled", 0.0, None, None);
+            let _ = app.emit("tasks_changed", ());
+            return Err("Video repair canceled.".to_string());
+        }
         match &res {
             Ok(r) => {
                 let _ =
@@ -1422,21 +1454,22 @@ pub async fn semantic_index_files(
 }
 
 #[tauri::command]
-pub fn semantic_search(
+pub async fn semantic_search(
     state: State<'_, AppState>,
     query: String,
     filter: Option<CatalogFilter>,
     limit: Option<usize>,
 ) -> Result<Vec<SemanticSearchHit>, String> {
-    if filter.is_none() {
-        return state.service.semantic_search(&query, limit.unwrap_or(50));
-    }
-    semantic_media_search(
-        &state.scheduler.db,
-        &query,
-        filter.as_ref(),
-        limit.unwrap_or(50),
-    )
+    let svc = state.service.clone();
+    let db = state.scheduler.db.clone();
+    tokio::task::spawn_blocking(move || {
+        if filter.is_none() {
+            return svc.semantic_search(&query, limit.unwrap_or(50));
+        }
+        semantic_media_search(&db, &query, filter.as_ref(), limit.unwrap_or(50))
+    })
+    .await
+    .map_err(|e| format!("semantic_search task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1503,11 +1536,19 @@ pub async fn faces_run_grouping(
         "cpu",
         serde_json::json!({ "count": file_keys.len() }),
     )?;
+    let (cancel, pause) = state.task_manager.register_control_flags(&task.id);
     let db = state.scheduler.db.clone();
     let tm = state.task_manager.clone();
+    let sched = state.scheduler.clone();
     let tid = task.id.clone();
 
     tokio::task::spawn_blocking(move || {
+        tm.wait_for_budget_or_pause(&sched, Some(&pause), Some(&cancel));
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = tm.update_task_progress(&tid, "canceled", 0.0, None, None);
+            let _ = app.emit("tasks_changed", ());
+            return Err("Face grouping canceled.".to_string());
+        }
         let _ = tm.update_task_progress(
             &tid,
             "running",
@@ -1517,6 +1558,11 @@ pub async fn faces_run_grouping(
         );
         let _ = app.emit("tasks_changed", ());
         let res = run_face_grouping_for_files(&db, &ff, &file_keys);
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = tm.update_task_progress(&tid, "canceled", 0.0, None, None);
+            let _ = app.emit("tasks_changed", ());
+            return Err("Face grouping canceled.".to_string());
+        }
         match &res {
             Ok(n) => {
                 let _ = tm.update_task_progress(
@@ -1603,22 +1649,26 @@ pub fn llm_save_config(state: State<'_, AppState>, config: LlmConfig) -> Result<
 }
 
 #[tauri::command]
-pub fn llm_propose_organization(
+pub async fn llm_propose_organization(
     state: State<'_, AppState>,
     instruction: String,
     file_keys: Vec<String>,
 ) -> Result<LlmOrganizationProposal, String> {
-    state
-        .service
-        .llm_propose_organization(&instruction, &file_keys)
+    let svc = state.service.clone();
+    tokio::task::spawn_blocking(move || svc.llm_propose_organization(&instruction, &file_keys))
+        .await
+        .map_err(|e| format!("llm_propose_organization task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn analyze_black_frozen(
+pub async fn analyze_black_frozen(
     state: State<'_, AppState>,
     file_key: String,
 ) -> Result<BlackFrozenReport, String> {
-    state.service.analyze_black_frozen(&file_key)
+    let svc = state.service.clone();
+    tokio::task::spawn_blocking(move || svc.analyze_black_frozen(&file_key))
+        .await
+        .map_err(|e| format!("analyze_black_frozen task failed: {e}"))?
 }
 
 #[tauri::command]

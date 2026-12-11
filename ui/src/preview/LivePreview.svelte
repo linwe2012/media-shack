@@ -234,7 +234,12 @@
     }
   }
 
+  let switchingToFinished = false;
+  let consecutivePollErrors = 0;
+
   async function switchToFinishedIfAvailable() {
+    if (switchingToFinished || destroyed) return;
+    switchingToFinished = true;
     try {
       const avail = await window.__TAURI__.core.invoke<JobComparisonAvailability>('get_job_comparison_availability', { jobId });
       if (destroyed) return;
@@ -256,6 +261,8 @@
       }
     } catch {
       // Ignore transient check failure
+    } finally {
+      switchingToFinished = false;
     }
   }
 
@@ -275,6 +282,7 @@
         persistentDecoder = true;
         bundle = initial;
         ready = true;
+        if (pollInterval !== undefined) clearInterval(pollInterval);
         pollInterval = setInterval(() => void poll(), 550);
         return;
       } catch {
@@ -328,6 +336,7 @@
         });
         if (!destroyed && request === version && next) {
           if (!next.info?.active) { await switchToFinishedIfAvailable(); return; }
+          consecutivePollErrors = 0;
           bundle = next;
           error = '';
         }
@@ -342,11 +351,15 @@
           await switchToFinishedIfAvailable();
           return;
         }
+        consecutivePollErrors = 0;
         bundle = next;
         error = '';
       }
-    } catch {
-      // The next polling interval can recover from a frame read that failed.
+    } catch (reason) {
+      consecutivePollErrors += 1;
+      if (!destroyed && consecutivePollErrors >= 2) {
+        error = `Live preview interrupted: ${String(reason)}`;
+      }
     } finally {
       polling = false;
     }
@@ -361,7 +374,6 @@
     if (!ready) return;
     pinned = timestamp;
     scrubbing = false;
-    bundle = null;
     error = '';
     seekPending = true;
     const request = ++version;
@@ -401,11 +413,25 @@
     }
   }
 
-  onMount(() => {
+  $effect(() => {
+    const activeJobId = jobId;
+    let cancelled = false;
+    destroyed = false;
+    ready = false;
+    persistentDecoder = false;
+    snapshotOnly = false;
+    consecutivePollErrors = 0;
+    switchingToFinished = false;
+    directAvailability = null;
+    availability = null;
+    bundle = null;
+    error = '';
+    version += 1;
+
     void window.__TAURI__.core
-      .invoke<JobComparisonAvailability>('get_job_comparison_availability', { jobId })
+      .invoke<JobComparisonAvailability>('get_job_comparison_availability', { jobId: activeJobId })
       .then((avail) => {
-        if (destroyed) return;
+        if (cancelled || destroyed) return;
         availability = avail;
         if (avail.can_compare && avail.original_available) {
           directAvailability = avail;
@@ -415,16 +441,23 @@
         if (avail.is_encoding || (jobStatus === 'encoding' && avail.original_available)) {
           mode = 'live';
           liveSessionStarted = true;
-          void runLivePreviewCommand<LivePreviewInfo>('start_live_preview', { jobId }).then(
+          void runLivePreviewCommand<LivePreviewInfo>('start_live_preview', { jobId: activeJobId }).then(
             (infoRes) => {
-              if (destroyed) return;
+              if (cancelled || destroyed) {
+                if (liveSessionStarted) {
+                  liveSessionStarted = false;
+                  void runLivePreviewCommand('stop_live_preview').catch(() => {});
+                }
+                return;
+              }
               initialInfo = infoRes;
               ready = true;
               void poll();
+              if (pollInterval !== undefined) clearInterval(pollInterval);
               pollInterval = setInterval(poll, 550);
             },
             (reason) => {
-              if (!destroyed) error = String(reason);
+              if (!cancelled && !destroyed) error = String(reason);
             },
           );
         } else if (avail.can_compare && avail.encoded_path) {
@@ -438,15 +471,19 @@
         }
       })
       .catch((reason) => {
-        if (!destroyed) {
+        if (!cancelled && !destroyed) {
           mode = 'unavailable';
           error = String(reason);
         }
       });
 
     return () => {
+      cancelled = true;
       destroyed = true;
-      if (pollInterval !== undefined) clearInterval(pollInterval);
+      if (pollInterval !== undefined) {
+        clearInterval(pollInterval);
+        pollInterval = undefined;
+      }
       if (liveSessionStarted) {
         liveSessionStarted = false;
         void runLivePreviewCommand('stop_live_preview').catch(() => {});

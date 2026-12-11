@@ -71,6 +71,8 @@ icon_assets!(
         Image,
         Layers,
         LayoutGrid,
+        FlaskConical,
+        Scissors,
         ListTodo,
         Maximize2,
         Pencil,

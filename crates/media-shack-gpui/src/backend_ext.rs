@@ -336,6 +336,26 @@ impl Backend {
         self.service.save_named_preset(name, recipe)
     }
 
+    pub fn save_named_preset_with_options(
+        &self,
+        id: Option<&str>,
+        name: &str,
+        recipe: &EncodeRecipe,
+        playground_only: bool,
+    ) -> Result<NamedPreset, String> {
+        self.service
+            .save_named_preset_with_options(id, name, recipe, playground_only)
+    }
+
+    pub fn set_named_preset_playground_only(
+        &self,
+        id: &str,
+        playground_only: bool,
+    ) -> Result<NamedPreset, String> {
+        self.service
+            .set_named_preset_playground_only(id, playground_only)
+    }
+
     pub fn delete_named_preset(&self, id: &str) -> Result<(), String> {
         self.service.delete_named_preset(id)
     }

@@ -83,10 +83,10 @@ pub(super) fn mode_icon_name(mode: TabType) -> IconName {
     match mode {
         TabType::Explore => IconName::Search,
         TabType::Encode => IconName::Zap,
-        TabType::Edit => IconName::SlidersHorizontal,
+        TabType::Edit => IconName::Scissors,
         TabType::Organize => IconName::FolderOpen,
         TabType::Repair => IconName::Wrench,
-        TabType::Playground => IconName::LayoutGrid,
+        TabType::Playground => IconName::FlaskConical,
     }
 }
 

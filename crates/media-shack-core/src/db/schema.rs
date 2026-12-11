@@ -39,7 +39,8 @@ impl Database {
                     id TEXT PRIMARY KEY,
                     name TEXT NOT NULL UNIQUE,
                     recipe_json TEXT NOT NULL,
-                    created_at INTEGER NOT NULL
+                    created_at INTEGER NOT NULL,
+                    playground_only INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE TABLE profiles (
                     id TEXT PRIMARY KEY,
@@ -521,6 +522,20 @@ impl Database {
             )
             .map_err(|e| format!("Migration v4 version insert failed: {e}"))?;
             tx.commit().map_err(|e| e.to_string())?;
+        }
+
+        let has_preset_pg_only: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('named_presets') WHERE name = 'playground_only'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if has_preset_pg_only == 0 {
+            conn.execute_batch(
+                "ALTER TABLE named_presets ADD COLUMN playground_only INTEGER NOT NULL DEFAULT 0;",
+            )
+            .map_err(|e| format!("Schema reconcile named_presets.playground_only failed: {e}"))?;
         }
 
         // Reconcile pre-merge v3 schemas that lacked upstream typed-tab columns/table

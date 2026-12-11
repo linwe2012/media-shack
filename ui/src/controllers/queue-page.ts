@@ -780,7 +780,7 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
         ? "Original source file was replaced or moved to Trash, so this job cannot be re-queued."
         : null;
     const origDest = job.destination_path || "";
-    const presets = ctx.getSnapshot()?.named_presets || [];
+    const presets = (ctx.getSnapshot()?.named_presets || []).filter((p) => !p.playground_only);
 
     const modalState: JobRecipeModalState = {
       fileName: jobFileName(job),
@@ -1045,7 +1045,7 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
         && !String(job.source_path || "").startsWith("mock://");
       const savedPresetOptions = canRetryWithPreset
         ? [
-            ...(snapshot?.named_presets || []).filter((p) => JSON.stringify(p.recipe) !== JSON.stringify(job.recipe)).map((p) => ({
+            ...(snapshot?.named_presets || []).filter((p) => !p.playground_only && JSON.stringify(p.recipe) !== JSON.stringify(job.recipe)).map((p) => ({
               id: p.id, kind: "preset", name: p.name,
               summary: p.recipe.family === "remux" ? `Remux · ${p.recipe.container.toUpperCase()}` : `${p.recipe.codec.toUpperCase()} CRF ${p.recipe.crf} · ${p.recipe.container.toUpperCase()}`,
             })),
@@ -1859,7 +1859,7 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
           if (action === "retry-preset-pick") {
             const curSnap = ctx.getSnapshot();
             const allSaved = [
-              ...(curSnap?.named_presets || []).filter((p) => JSON.stringify(p.recipe) !== JSON.stringify(job.recipe)).map((p) => ({
+              ...(curSnap?.named_presets || []).filter((p) => !p.playground_only && JSON.stringify(p.recipe) !== JSON.stringify(job.recipe)).map((p) => ({
                 id: p.id, kind: "preset", name: p.name,
                 summary: p.recipe.family === "remux" ? `Remux · ${p.recipe.container.toUpperCase()}` : `${p.recipe.codec.toUpperCase()} CRF ${p.recipe.crf} · ${p.recipe.container.toUpperCase()}`,
               })),

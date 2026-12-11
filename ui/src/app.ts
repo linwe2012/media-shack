@@ -1469,13 +1469,16 @@ export function startApp() {
   }
 
   let orgOverviewInflight: string | null = null;
+  let organizeOverviewReqSeq = 0;
   async function loadOrganizeOverview(queueId: string, force = false) {
     if (!queueId) return;
     if (!force && organizeOverviewQueueId === queueId && organizeOverview) return;
     if (orgOverviewInflight === queueId && !force) return;
     orgOverviewInflight = queueId;
+    const reqSeq = ++organizeOverviewReqSeq;
     try {
       const ov = await invoke<TabOrganizeOverview>("tab_get_organize_overview", { queueId });
+      if (reqSeq !== organizeOverviewReqSeq) return;
       organizeOverview = ov;
       organizeOverviewQueueId = queueId;
       const tags = ov?.available_tags || [];
@@ -1490,7 +1493,9 @@ export function startApp() {
       }
     } catch (_) {
     } finally {
-      if (orgOverviewInflight === queueId) orgOverviewInflight = null;
+      if (reqSeq === organizeOverviewReqSeq && orgOverviewInflight === queueId) {
+        orgOverviewInflight = null;
+      }
     }
   }
 
@@ -2029,6 +2034,9 @@ export function startApp() {
           showToast(`Applied "${label}" recipe to Transcode queue.`, "success");
         },
         getJobPosterUrl: (jobId) => jobPosterUrl(jobId),
+        refreshSnapshot: async () => {
+          await refreshSnapshot();
+        },
       };
     } else if (mode === "edit") {
       views.edit?.classList.remove("hidden");
@@ -3309,17 +3317,6 @@ export function startApp() {
     if (!updatedJob || !snapshot) return;
     patchSingleEncodeRowStats(updatedJob);
   });
-  function formatExtractSpeed(rate: number): string {
-    if (!(rate > 0)) return "";
-    return rate >= 1 ? `${rate.toFixed(1)} files/s` : `${(rate * 60).toFixed(1)} files/min`;
-  }
-
-  function formatExtractEta(secs: number): string {
-    const s = Math.max(0, Math.round(secs));
-    if (s >= 3600) return `ETA ${Math.floor(s / 3600)}h ${String(Math.floor((s % 3600) / 60)).padStart(2, "0")}m`;
-    if (s >= 60) return `ETA ${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`;
-    return `ETA ${s}s`;
-  }
 
   event.listen("snapshot_changed", () => scheduleRefreshSnapshot(180));
   event.listen<TabTagExtractProgress>("tab-tag-extract-progress", (e) => {
@@ -3595,12 +3592,30 @@ export function startApp() {
     });
 
     document.querySelectorAll("select").forEach(enhance);
+    const pendingSelectRoots = new Set<Element>();
+    let enhanceRaf = 0;
+    const flushPendingSelects = () => {
+      enhanceRaf = 0;
+      for (const root of pendingSelectRoots) {
+        if (!root.isConnected) continue;
+        if (root instanceof HTMLSelectElement) enhance(root);
+        else root.querySelectorAll("select").forEach(enhance);
+      }
+      pendingSelectRoots.clear();
+    };
     const rootObs = new MutationObserver((muts) => {
       for (const m of muts) {
+        if (m.target instanceof Element && m.target.closest("tbody, .tc-gallery-grid")) continue;
         for (const node of m.addedNodes) {
-          if (node instanceof HTMLSelectElement) enhance(node);
-          else if (node instanceof Element) node.querySelectorAll("select").forEach(enhance);
+          if (node instanceof HTMLSelectElement) {
+            pendingSelectRoots.add(node);
+          } else if (node instanceof Element && node.childElementCount > 0) {
+            pendingSelectRoots.add(node);
+          }
         }
+      }
+      if (pendingSelectRoots.size > 0 && !enhanceRaf) {
+        enhanceRaf = requestAnimationFrame(flushPendingSelects);
       }
     });
     rootObs.observe(document.body, { childList: true, subtree: true });

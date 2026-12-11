@@ -142,11 +142,12 @@ export function isEncodeSelectableJob(j: JobRecord | null | undefined): boolean 
 }
 
 export function canonicalCodecLabel(j: JobRecord): string {
-  const raw = (jobVideoInfo(j).codec || "").toUpperCase();
-  if (!raw || raw === "?") return "OTHER";
-  if (raw === "H264" || raw === "AVC" || raw === "AVC1") return "H264";
+  const raw = String(jobVideoInfo(j).codec || "").toUpperCase();
+  if (!raw || raw === "?" || raw === "VIDEO" || raw === "STATS…" || raw === "—") return "";
+  if (raw === "H264" || raw === "AVC" || raw === "AVC1") return "H.264";
   if (raw === "HEVC" || raw === "H265" || raw === "HVC1" || raw === "HEV1") return "HEVC";
   if (raw === "AV1" || raw === "AV01") return "AV1";
+  if (["PRORES", "APCH", "APCN", "APCS", "APCO", "AP4H", "AP4X"].includes(raw)) return "ProRes";
   if (raw === "VP9" || raw === "VP8") return raw;
   return raw;
 }
@@ -156,26 +157,33 @@ export function opSym(op: string): string {
 }
 
 export function formatResFilterLabel(op: string, h: number): string {
-  const names: Record<number, string> = { 2160: "4K", 1440: "1440p", 1080: "1080p", 720: "720p", 480: "480p" };
+  if (!h || h <= 0) return "Any";
+  const names: Record<number, string> = { 2160: "4K (2160p)", 1440: "1440p", 1080: "1080p", 720: "720p", 480: "480p" };
   return `${opSym(op)} ${names[h] || `${h}p`}`;
 }
 
 export function formatDurFilterLabel(op: string, secs: number): string {
-  const s = opSym(op);
-  if (secs % 3600 === 0 && secs >= 3600) return `${s} ${secs / 3600}h`;
-  if (secs % 60 === 0 && secs >= 60) return `${s} ${secs / 60}m`;
-  return `${s} ${secs}s`;
+  if (!secs || secs <= 0) return "Any";
+  let txt: string;
+  if (secs >= 3600 && secs % 60 === 0) txt = `${+(secs / 3600).toFixed(2)}h`;
+  else if (secs >= 60) txt = `${+(secs / 60).toFixed(1)}m`;
+  else txt = `${+Number(secs).toFixed(1)}s`;
+  return `${opSym(op)} ${txt}`;
 }
 
 export function formatMinSizeLabel(minMb: number, op = "ge"): string {
-  const s = opSym(op);
-  if (minMb >= 1024 && Math.abs(minMb % 1024) < 0.01) return `${s} ${minMb / 1024} GB`;
-  if (minMb >= 1024) return `${s} ${(minMb / 1024).toFixed(2).replace(/\.?0+$/, "")} GB`;
-  return `${s} ${minMb} MB`;
+  if (!minMb || minMb <= 0) return "Any Size";
+  if (minMb >= 1024) {
+    const gb = +(minMb / 1024).toFixed(2);
+    return `${opSym(op)} ${gb} GB`;
+  }
+  const mb = +Number(minMb).toFixed(1);
+  return `${opSym(op)} ${mb} MB`;
 }
 
 export function formatBitrateFilterLabel(op: string, mbps: number): string {
-  return `${opSym(op)} ${mbps} Mbps`;
+  if (!mbps || mbps <= 0) return "Any";
+  return `${opSym(op)} ${+Number(mbps).toFixed(1)} Mbps`;
 }
 
 export function fmtBitrateVal(mbps: number): string {

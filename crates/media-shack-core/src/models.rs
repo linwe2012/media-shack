@@ -421,6 +421,8 @@ pub struct NamedPreset {
     pub name: String,
     pub recipe: EncodeRecipe,
     pub created_at: i64,
+    #[serde(default)]
+    pub playground_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

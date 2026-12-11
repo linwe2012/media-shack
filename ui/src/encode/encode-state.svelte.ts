@@ -12,6 +12,7 @@ export interface WaitingBannerView {
   text: string;
   otherQueueName: string | null;
   jumpToOther: (() => void) | null;
+  dismiss?: (() => void) | null;
 }
 
 export interface EncodeLoadMoreView {

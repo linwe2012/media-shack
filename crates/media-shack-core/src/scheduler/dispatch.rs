@@ -668,9 +668,9 @@ impl Scheduler {
 
         let progress_arc = self.active_progress.clone();
         let progresses_arc = self.active_progresses.clone();
-        let speed_hist_arc = self.active_speed_history.clone();
-        if let Ok(mut sh) = speed_hist_arc.lock() {
-            sh.clear();
+        let speed_histories_arc = self.active_speed_histories.clone();
+        if let Ok(mut map) = speed_histories_arc.lock() {
+            map.insert(job.id.clone(), Vec::new());
         }
         let previews_for_cb = self.previews.clone();
         let sink_arc = self.event_sink.clone();
@@ -704,7 +704,7 @@ impl Scheduler {
                 preview_pipe_dir: Some(&preview_pipe_dir),
                 preview_buffer: pkt_buf,
                 on_progress: Box::new(move |ev| {
-                    previews_for_cb.update_live_media_time(ev.out_time_secs);
+                    previews_for_cb.update_live_media_time_for_job(&ev.job_id, ev.out_time_secs);
                     if let Ok(mut map) = progresses_arc.lock() {
                         map.insert(ev.job_id.clone(), ev.clone());
                     }
@@ -712,7 +712,8 @@ impl Scheduler {
                         *ap = Some(ev.clone());
                     }
                     if let Some(sp) = ev.speed {
-                        if let Ok(mut sh) = speed_hist_arc.lock() {
+                        if let Ok(mut map) = speed_histories_arc.lock() {
+                            let sh = map.entry(ev.job_id.clone()).or_default();
                             sh.push(SpeedSample {
                                 elapsed_secs: ev.elapsed_secs,
                                 out_time_secs: ev.out_time_secs,
@@ -746,7 +747,7 @@ impl Scheduler {
             Some(&self.active_encode_pids),
         );
 
-        self.previews.clear_active_encode_source();
+        self.previews.clear_active_encode_source_for_job(&job.id);
         if let Ok(mut flags) = self.active_cancel_flags.lock() {
             flags.remove(&job.id);
         }
@@ -778,6 +779,9 @@ impl Scheduler {
                     .ok()
                     .and_then(|m| m.values().next().cloned());
             }
+        }
+        if let Ok(mut map) = self.active_speed_histories.lock() {
+            map.remove(&job.id);
         }
         if !self.has_active_encode() {
             if let Ok(mut sh) = self.active_speed_history.lock() {
@@ -1129,54 +1133,114 @@ impl Scheduler {
         let _ = self.db.upsert_job(job);
         self.emit_snapshot_changed();
 
+        let published = self.publish_staged_to_destination(
+            queue,
+            job,
+            &intent_id,
+            staging_dir,
+            partial_path,
+            &mut final_dest,
+            report.output_bytes,
+            report.full_decode_verified,
+            report.summary,
+            Some(diagnostics),
+            false,
+            Some(ffprobe_path),
+            Some(ffmpeg_path),
+        );
+        if published {
+            if let Some(ref b3) = primary_source_full_blake3 {
+                self.fan_out_duplicate_jobs(
+                    queue,
+                    job,
+                    &final_dest,
+                    report.output_bytes,
+                    report.full_decode_verified,
+                    b3,
+                    Some(ffprobe_path),
+                    Some(ffmpeg_path),
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_staged_to_destination(
+        &self,
+        queue: &QueueTab,
+        job: &mut JobRecord,
+        intent_id: &str,
+        staging_dir: &Path,
+        partial_path: &Path,
+        final_dest: &mut PathBuf,
+        output_bytes: u64,
+        full_decode_verified: bool,
+        status_summary: String,
+        diagnostics: Option<&str>,
+        is_reuse: bool,
+        ffprobe_path: Option<&Path>,
+        ffmpeg_path: Option<&Path>,
+    ) -> bool {
         if job.output_mode == OutputMode::ReplaceOriginal {
             let src_path = PathBuf::from(&job.source_path);
             if job.replace_behavior == ReplaceBehavior::KeepForComparison {
-                if !crate::platform::paths_refer_to_same_file(&src_path, &final_dest)
+                if !crate::platform::paths_refer_to_same_file(&src_path, final_dest)
                     && !final_dest.exists()
+                    && publish_staged_file(partial_path, final_dest, true)
+                        == PublishOutcome::Published
                 {
-                    match publish_staged_file(partial_path, &final_dest, true) {
-                        PublishOutcome::Published => {
-                            let _ =
-                                self.db
-                                    .update_publish_intent_state(&intent_id, "published", None);
-                            let _ = std::fs::remove_dir_all(staging_dir);
-                            job.status = JobStatus::NeedsAttention;
-                            job.output_bytes = Some(report.output_bytes);
-                            job.output_fingerprint =
-                                capture_file_identity_with_blake3(&final_dest).ok();
-                            job.full_decode_verified = report.full_decode_verified;
-                            job.error_stage = Some("confirm_replace".to_string());
-                            job.error_message = Some(
-                                "Encoded output saved alongside original. Compare quality before removing original."
-                                    .to_string(),
-                            );
-                            job.cleanup_outcome = CleanupOutcome::Pending;
-                            job.diagnostics = Some(diagnostics.to_string());
-                            job.updated_at = Utc::now().timestamp();
-                            let _ = self.db.upsert_job(job);
-                            return;
-                        }
-                        PublishOutcome::DestinationExists | PublishOutcome::Error(_) => {}
+                    let _ = self
+                        .db
+                        .update_publish_intent_state(intent_id, "published", None);
+                    let _ = std::fs::remove_dir_all(staging_dir);
+                    job.status = JobStatus::NeedsAttention;
+                    job.output_bytes = Some(output_bytes);
+                    job.output_fingerprint = capture_file_identity_with_blake3(final_dest).ok();
+                    job.full_decode_verified = full_decode_verified;
+                    if is_reuse {
+                        job.status_reason = Some(status_summary);
                     }
+                    job.error_stage = Some("confirm_replace".to_string());
+                    job.error_message = Some(if is_reuse {
+                        "Reused encoded output saved alongside original. Compare quality before removing original."
+                            .to_string()
+                    } else {
+                        "Encoded output saved alongside original. Compare quality before removing original."
+                            .to_string()
+                    });
+                    job.cleanup_outcome = CleanupOutcome::Pending;
+                    if let Some(diag) = diagnostics {
+                        job.diagnostics = Some(diag.to_string());
+                    }
+                    job.updated_at = Utc::now().timestamp();
+                    let _ = self.db.upsert_job(job);
+                    return false;
                 }
-                let _ =
-                    self.db
-                        .update_publish_intent_state(&intent_id, "awaiting_confirmation", None);
+                let _ = self
+                    .db
+                    .update_publish_intent_state(intent_id, "awaiting_confirmation", None);
                 job.status = JobStatus::NeedsAttention;
                 job.staged_path = Some(partial_path.to_string_lossy().to_string());
-                job.staged_bytes = Some(report.output_bytes);
-                job.output_bytes = Some(report.output_bytes);
-                job.full_decode_verified = report.full_decode_verified;
+                job.staged_bytes = Some(output_bytes);
+                job.output_bytes = Some(output_bytes);
+                job.full_decode_verified = full_decode_verified;
+                if is_reuse {
+                    job.status_reason = Some(status_summary);
+                }
                 job.error_stage = Some("confirm_replace".to_string());
-                job.error_message = Some(
+                job.error_message = Some(if is_reuse {
+                    "Reused verified encode. Compare Original vs Encoded before replacing (staged file preserved)."
+                        .to_string()
+                } else {
                     "Encoded & verified. Compare Original vs Encoded before replacing (staged file preserved)."
-                        .to_string(),
-                );
-                job.diagnostics = Some(diagnostics.to_string());
+                        .to_string()
+                });
+                if let Some(diag) = diagnostics {
+                    job.diagnostics = Some(diag.to_string());
+                }
                 job.updated_at = Utc::now().timestamp();
                 let _ = self.db.upsert_job(job);
-                return;
+                return false;
             }
 
             // Recheck protection immediately before automatic replacement mutates either path
@@ -1193,74 +1257,80 @@ impl Scheduler {
                 Ok(true) => {
                     let _ =
                         self.db
-                            .update_publish_intent_state(&intent_id, "needs_attention", None);
+                            .update_publish_intent_state(intent_id, "needs_attention", None);
                     job.status = JobStatus::NeedsAttention;
                     job.staged_path = Some(partial_path.to_string_lossy().to_string());
-                    job.staged_bytes = Some(report.output_bytes);
-                    job.output_bytes = Some(report.output_bytes);
-                    job.full_decode_verified = report.full_decode_verified;
+                    job.staged_bytes = Some(output_bytes);
+                    job.output_bytes = Some(output_bytes);
+                    job.full_decode_verified = full_decode_verified;
                     job.error_stage = Some("publishing".to_string());
                     job.error_message = Some(
                         "Original source file is protected (Protect / Keep Original) and cannot be replaced automatically. Original and verified staged output were preserved."
                             .to_string(),
                     );
-                    job.diagnostics = Some(diagnostics.to_string());
+                    if let Some(diag) = diagnostics {
+                        job.diagnostics = Some(diag.to_string());
+                    }
                     job.updated_at = Utc::now().timestamp();
                     let _ = self.db.upsert_job(job);
-                    return;
+                    return false;
                 }
                 Err(e) => {
                     let _ =
                         self.db
-                            .update_publish_intent_state(&intent_id, "needs_attention", None);
+                            .update_publish_intent_state(intent_id, "needs_attention", None);
                     job.status = JobStatus::NeedsAttention;
                     job.staged_path = Some(partial_path.to_string_lossy().to_string());
-                    job.staged_bytes = Some(report.output_bytes);
-                    job.output_bytes = Some(report.output_bytes);
-                    job.full_decode_verified = report.full_decode_verified;
+                    job.staged_bytes = Some(output_bytes);
+                    job.output_bytes = Some(output_bytes);
+                    job.full_decode_verified = full_decode_verified;
                     job.error_stage = Some("publishing".to_string());
                     job.error_message = Some(format!(
                         "Cannot verify file protection state before automatic replacement ({e}); original and verified staged output were preserved."
                     ));
-                    job.diagnostics = Some(diagnostics.to_string());
+                    if let Some(diag) = diagnostics {
+                        job.diagnostics = Some(diag.to_string());
+                    }
                     job.updated_at = Utc::now().timestamp();
                     let _ = self.db.upsert_job(job);
-                    return;
+                    return false;
                 }
                 Ok(false) => {}
             }
 
             // Never overwrite an unrelated existing sibling when the target container changes.
-            if !crate::platform::paths_refer_to_same_file(&src_path, &final_dest)
+            if !crate::platform::paths_refer_to_same_file(&src_path, final_dest)
                 && final_dest.exists()
             {
-                let _ = self
-                    .db
-                    .update_publish_intent_state(&intent_id, "needs_attention", None);
+                let _ =
+                    self.db
+                        .update_publish_intent_state(intent_id, "needs_attention", None);
                 job.status = JobStatus::NeedsAttention;
                 job.staged_path = Some(partial_path.to_string_lossy().to_string());
-                job.staged_bytes = Some(report.output_bytes);
-                job.output_bytes = Some(report.output_bytes);
-                job.full_decode_verified = report.full_decode_verified;
+                job.staged_bytes = Some(output_bytes);
+                job.output_bytes = Some(output_bytes);
+                job.full_decode_verified = full_decode_verified;
                 job.error_stage = Some("publishing".to_string());
                 job.error_message = Some(format!(
                     "Destination '{}' already exists as a different sibling file (source is '{}'); refusing to overwrite. Original and verified staged output were preserved — resolve to a fresh filename.",
                     final_dest.display(),
                     src_path.display()
                 ));
-                job.diagnostics = Some(diagnostics.to_string());
+                if let Some(diag) = diagnostics {
+                    job.diagnostics = Some(diag.to_string());
+                }
                 job.updated_at = Utc::now().timestamp();
                 let _ = self.db.upsert_job(job);
-                return;
+                return false;
             }
 
             let prefer_trash =
-                matches!(destination_capabilities(&final_dest), Ok(c) if c.supports_trash);
+                matches!(destination_capabilities(final_dest), Ok(c) if c.supports_trash);
             match fault_tolerant_replace_file(
                 partial_path,
                 &src_path,
-                &final_dest,
-                report.output_bytes,
+                final_dest,
+                output_bytes,
                 job.source_fingerprint.as_ref(),
                 prefer_trash,
                 false,
@@ -1268,52 +1338,43 @@ impl Scheduler {
                 Ok(_) => {
                     let _ = self
                         .db
-                        .update_publish_intent_state(&intent_id, "published", None);
+                        .update_publish_intent_state(intent_id, "published", None);
                     let _ = std::fs::remove_dir_all(staging_dir);
                     self.complete_published_job(
                         job,
-                        Some(ffprobe_path),
-                        Some(ffmpeg_path),
-                        &final_dest,
-                        report.output_bytes,
-                        report.full_decode_verified,
-                        report.summary,
-                        diagnostics,
+                        ffprobe_path,
+                        ffmpeg_path,
+                        final_dest,
+                        output_bytes,
+                        full_decode_verified,
+                        status_summary,
+                        diagnostics.unwrap_or(""),
                         true,
                     );
-                    if let Some(ref b3) = primary_source_full_blake3 {
-                        self.fan_out_duplicate_jobs(
-                            queue,
-                            job,
-                            &final_dest,
-                            report.output_bytes,
-                            report.full_decode_verified,
-                            b3,
-                            Some(ffprobe_path),
-                            Some(ffmpeg_path),
-                        );
-                    }
+                    return true;
                 }
                 Err(e) => {
                     let _ = self
                         .db
-                        .update_publish_intent_state(&intent_id, "failed", None);
+                        .update_publish_intent_state(intent_id, "failed", None);
                     job.status = JobStatus::NeedsAttention;
                     job.staged_path = Some(partial_path.to_string_lossy().to_string());
-                    job.staged_bytes = Some(report.output_bytes);
-                    job.output_bytes = Some(report.output_bytes);
-                    job.full_decode_verified = report.full_decode_verified;
+                    job.staged_bytes = Some(output_bytes);
+                    job.output_bytes = Some(output_bytes);
+                    job.full_decode_verified = full_decode_verified;
                     job.error_stage = Some("publishing".to_string());
                     job.error_message = Some(e);
-                    job.diagnostics = Some(diagnostics.to_string());
+                    if let Some(diag) = diagnostics {
+                        job.diagnostics = Some(diag.to_string());
+                    }
                     job.updated_at = Utc::now().timestamp();
                     let _ = self.db.upsert_job(job);
+                    return false;
                 }
             }
-            return;
         }
 
-        let mut publish_res = publish_staged_file(partial_path, &final_dest, true);
+        let mut publish_res = publish_staged_file(partial_path, final_dest, true);
         if publish_res == PublishOutcome::DestinationExists {
             let mut reserved: HashSet<String> = self
                 .db
@@ -1335,14 +1396,14 @@ impl Scheduler {
                 &queue.output_config,
                 &mut reserved,
             ) {
-                final_dest = resolved;
+                *final_dest = resolved;
                 job.destination_path = final_dest.to_string_lossy().to_string();
                 let _ = self.db.update_publish_intent_state(
-                    &intent_id,
+                    intent_id,
                     "pending",
                     Some(&job.destination_path),
                 );
-                publish_res = publish_staged_file(partial_path, &final_dest, true);
+                publish_res = publish_staged_file(partial_path, final_dest, true);
             }
         }
 
@@ -1350,60 +1411,55 @@ impl Scheduler {
             PublishOutcome::Published => {
                 let _ = self
                     .db
-                    .update_publish_intent_state(&intent_id, "published", None);
+                    .update_publish_intent_state(intent_id, "published", None);
                 let _ = std::fs::remove_dir_all(staging_dir);
                 self.complete_published_job(
                     job,
-                    Some(ffprobe_path),
-                    Some(ffmpeg_path),
-                    &final_dest,
-                    report.output_bytes,
-                    report.full_decode_verified,
-                    report.summary,
-                    diagnostics,
+                    ffprobe_path,
+                    ffmpeg_path,
+                    final_dest,
+                    output_bytes,
+                    full_decode_verified,
+                    status_summary,
+                    diagnostics.unwrap_or(""),
                     false,
                 );
-                if let Some(ref b3) = primary_source_full_blake3 {
-                    self.fan_out_duplicate_jobs(
-                        queue,
-                        job,
-                        &final_dest,
-                        report.output_bytes,
-                        report.full_decode_verified,
-                        b3,
-                        Some(ffprobe_path),
-                        Some(ffmpeg_path),
-                    );
-                }
+                true
             }
             PublishOutcome::DestinationExists => {
                 let _ = self
                     .db
-                    .update_publish_intent_state(&intent_id, "failed", None);
+                    .update_publish_intent_state(intent_id, "failed", None);
                 job.status = JobStatus::NeedsAttention;
-                job.output_bytes = Some(report.output_bytes);
-                job.full_decode_verified = report.full_decode_verified;
+                job.output_bytes = Some(output_bytes);
+                job.full_decode_verified = full_decode_verified;
                 job.error_stage = Some("publishing".to_string());
                 job.error_message = Some(
                     "Destination file already exists; staged output preserved for your decision."
                         .to_string(),
                 );
-                job.diagnostics = Some(diagnostics.to_string());
+                if let Some(diag) = diagnostics {
+                    job.diagnostics = Some(diag.to_string());
+                }
                 job.updated_at = Utc::now().timestamp();
                 let _ = self.db.upsert_job(job);
+                false
             }
             PublishOutcome::Error(e) => {
                 let _ = self
                     .db
-                    .update_publish_intent_state(&intent_id, "failed", None);
+                    .update_publish_intent_state(intent_id, "failed", None);
                 job.status = JobStatus::NeedsAttention;
-                job.output_bytes = Some(report.output_bytes);
-                job.full_decode_verified = report.full_decode_verified;
+                job.output_bytes = Some(output_bytes);
+                job.full_decode_verified = full_decode_verified;
                 job.error_stage = Some("publishing".to_string());
                 job.error_message = Some(e);
-                job.diagnostics = Some(diagnostics.to_string());
+                if let Some(diag) = diagnostics {
+                    job.diagnostics = Some(diag.to_string());
+                }
                 job.updated_at = Utc::now().timestamp();
                 let _ = self.db.upsert_job(job);
+                false
             }
         }
     }
@@ -2023,248 +2079,21 @@ impl Scheduler {
 
         let reuse_summary = format!("Reused encode from {primary_source_name}");
 
-        if job.output_mode == OutputMode::ReplaceOriginal {
-            if job.replace_behavior == ReplaceBehavior::KeepForComparison {
-                if !crate::platform::paths_refer_to_same_file(&src_path, &final_dest)
-                    && !final_dest.exists()
-                    && publish_staged_file(&partial_path, &final_dest, true)
-                        == PublishOutcome::Published
-                {
-                    let _ =
-                        self.db
-                            .update_publish_intent_state(&intent_id, "published", None);
-                    let _ = std::fs::remove_dir_all(&staging_dir);
-                    job.status = JobStatus::NeedsAttention;
-                    job.output_bytes = Some(output_bytes);
-                    job.output_fingerprint =
-                        capture_file_identity_with_blake3(&final_dest).ok();
-                    job.full_decode_verified = full_decode_verified;
-                    job.status_reason = Some(reuse_summary);
-                    job.error_stage = Some("confirm_replace".to_string());
-                    job.error_message = Some(
-                        "Reused encoded output saved alongside original. Compare quality before removing original."
-                            .to_string(),
-                    );
-                    job.cleanup_outcome = CleanupOutcome::Pending;
-                    job.updated_at = Utc::now().timestamp();
-                    let _ = self.db.upsert_job(job);
-                    return true;
-                }
-                let _ = self.db.update_publish_intent_state(
-                    &intent_id,
-                    "awaiting_confirmation",
-                    None,
-                );
-                job.status = JobStatus::NeedsAttention;
-                job.staged_path = Some(partial_path.to_string_lossy().to_string());
-                job.staged_bytes = Some(output_bytes);
-                job.output_bytes = Some(output_bytes);
-                job.full_decode_verified = full_decode_verified;
-                job.status_reason = Some(reuse_summary);
-                job.error_stage = Some("confirm_replace".to_string());
-                job.error_message = Some(
-                    "Reused verified encode. Compare Original vs Encoded before replacing (staged file preserved)."
-                        .to_string(),
-                );
-                job.updated_at = Utc::now().timestamp();
-                let _ = self.db.upsert_job(job);
-                return true;
-            }
-
-            let src_fp_for_protect = job
-                .source_fingerprint
-                .clone()
-                .or_else(|| capture_file_identity(&src_path).ok());
-            match crate::cleanup::is_file_protected(
-                &self.db,
-                Some(&src_path),
-                src_fp_for_protect.as_ref(),
-            ) {
-                Ok(true) => {
-                    let _ =
-                        self.db
-                            .update_publish_intent_state(&intent_id, "needs_attention", None);
-                    job.status = JobStatus::NeedsAttention;
-                    job.staged_path = Some(partial_path.to_string_lossy().to_string());
-                    job.staged_bytes = Some(output_bytes);
-                    job.output_bytes = Some(output_bytes);
-                    job.full_decode_verified = full_decode_verified;
-                    job.error_stage = Some("publishing".to_string());
-                    job.error_message = Some(
-                        "Original source file is protected (Protect / Keep Original) and cannot be replaced automatically. Original and verified staged output were preserved."
-                            .to_string(),
-                    );
-                    job.updated_at = Utc::now().timestamp();
-                    let _ = self.db.upsert_job(job);
-                    return true;
-                }
-                Err(e) => {
-                    let _ =
-                        self.db
-                            .update_publish_intent_state(&intent_id, "needs_attention", None);
-                    job.status = JobStatus::NeedsAttention;
-                    job.staged_path = Some(partial_path.to_string_lossy().to_string());
-                    job.staged_bytes = Some(output_bytes);
-                    job.output_bytes = Some(output_bytes);
-                    job.full_decode_verified = full_decode_verified;
-                    job.error_stage = Some("publishing".to_string());
-                    job.error_message = Some(format!(
-                        "Cannot verify file protection state before automatic replacement ({e}); original and verified staged output were preserved."
-                    ));
-                    job.updated_at = Utc::now().timestamp();
-                    let _ = self.db.upsert_job(job);
-                    return true;
-                }
-                Ok(false) => {}
-            }
-
-            if !crate::platform::paths_refer_to_same_file(&src_path, &final_dest)
-                && final_dest.exists()
-            {
-                let _ =
-                    self.db
-                        .update_publish_intent_state(&intent_id, "needs_attention", None);
-                job.status = JobStatus::NeedsAttention;
-                job.staged_path = Some(partial_path.to_string_lossy().to_string());
-                job.staged_bytes = Some(output_bytes);
-                job.output_bytes = Some(output_bytes);
-                job.full_decode_verified = full_decode_verified;
-                job.error_stage = Some("publishing".to_string());
-                job.error_message = Some(format!(
-                    "Destination '{}' already exists as a different sibling file (source is '{}'); refusing to overwrite. Original and verified staged output were preserved — resolve to a fresh filename.",
-                    final_dest.display(),
-                    src_path.display()
-                ));
-                job.updated_at = Utc::now().timestamp();
-                let _ = self.db.upsert_job(job);
-                return true;
-            }
-
-            let prefer_trash =
-                matches!(destination_capabilities(&final_dest), Ok(c) if c.supports_trash);
-            match fault_tolerant_replace_file(
-                &partial_path,
-                &src_path,
-                &final_dest,
-                output_bytes,
-                job.source_fingerprint.as_ref(),
-                prefer_trash,
-                false,
-            ) {
-                Ok(_) => {
-                    let _ = self
-                        .db
-                        .update_publish_intent_state(&intent_id, "published", None);
-                    let _ = std::fs::remove_dir_all(&staging_dir);
-                    self.complete_published_job(
-                        job,
-                        ffprobe_path,
-                        ffmpeg_path,
-                        &final_dest,
-                        output_bytes,
-                        full_decode_verified,
-                        reuse_summary,
-                        "",
-                        true,
-                    );
-                }
-                Err(e) => {
-                    let _ = self
-                        .db
-                        .update_publish_intent_state(&intent_id, "failed", None);
-                    job.status = JobStatus::NeedsAttention;
-                    job.staged_path = Some(partial_path.to_string_lossy().to_string());
-                    job.staged_bytes = Some(output_bytes);
-                    job.output_bytes = Some(output_bytes);
-                    job.full_decode_verified = full_decode_verified;
-                    job.error_stage = Some("publishing".to_string());
-                    job.error_message = Some(e);
-                    job.updated_at = Utc::now().timestamp();
-                    let _ = self.db.upsert_job(job);
-                }
-            }
-            return true;
-        }
-
-        let mut publish_res = publish_staged_file(&partial_path, &final_dest, true);
-        if publish_res == PublishOutcome::DestinationExists {
-            let mut reserved: HashSet<String> = self
-                .db
-                .list_all_jobs()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|j| j.destination_path.to_ascii_lowercase())
-                .collect();
-            let dest_root = queue
-                .destination_root
-                .as_deref()
-                .map(PathBuf::from)
-                .unwrap_or_else(|| final_dest.parent().unwrap_or(Path::new(".")).to_path_buf());
-            if let Ok(resolved) = resolve_destination_path_with_config(
-                Path::new(&job.source_path),
-                Path::new(&job.source_rel_path),
-                &dest_root,
-                &job.recipe,
-                &queue.output_config,
-                &mut reserved,
-            ) {
-                final_dest = resolved;
-                job.destination_path = final_dest.to_string_lossy().to_string();
-                let _ = self.db.update_publish_intent_state(
-                    &intent_id,
-                    "pending",
-                    Some(&job.destination_path),
-                );
-                publish_res = publish_staged_file(&partial_path, &final_dest, true);
-            }
-        }
-
-        match publish_res {
-            PublishOutcome::Published => {
-                let _ = self
-                    .db
-                    .update_publish_intent_state(&intent_id, "published", None);
-                let _ = std::fs::remove_dir_all(&staging_dir);
-                self.complete_published_job(
-                    job,
-                    ffprobe_path,
-                    ffmpeg_path,
-                    &final_dest,
-                    output_bytes,
-                    full_decode_verified,
-                    reuse_summary,
-                    "",
-                    false,
-                );
-            }
-            PublishOutcome::DestinationExists => {
-                let _ = self
-                    .db
-                    .update_publish_intent_state(&intent_id, "failed", None);
-                job.status = JobStatus::NeedsAttention;
-                job.output_bytes = Some(output_bytes);
-                job.full_decode_verified = full_decode_verified;
-                job.error_stage = Some("publishing".to_string());
-                job.error_message = Some(
-                    "Destination file already exists; staged output preserved for your decision."
-                        .to_string(),
-                );
-                job.updated_at = Utc::now().timestamp();
-                let _ = self.db.upsert_job(job);
-            }
-            PublishOutcome::Error(e) => {
-                let _ = self
-                    .db
-                    .update_publish_intent_state(&intent_id, "failed", None);
-                job.status = JobStatus::NeedsAttention;
-                job.output_bytes = Some(output_bytes);
-                job.full_decode_verified = full_decode_verified;
-                job.error_stage = Some("publishing".to_string());
-                job.error_message = Some(e);
-                job.updated_at = Utc::now().timestamp();
-                let _ = self.db.upsert_job(job);
-            }
-        }
+        let _ = self.publish_staged_to_destination(
+            queue,
+            job,
+            &intent_id,
+            &staging_dir,
+            &partial_path,
+            &mut final_dest,
+            output_bytes,
+            full_decode_verified,
+            reuse_summary,
+            None,
+            true,
+            ffprobe_path,
+            ffmpeg_path,
+        );
         true
     }
 }

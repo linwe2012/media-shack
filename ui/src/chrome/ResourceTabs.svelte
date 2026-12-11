@@ -159,7 +159,7 @@
     display: flex;
     align-items: flex-end;
     min-width: 0;
-    flex: 1;
+    flex: 0 1 auto;
     height: 100%;
     gap: 2px;
   }

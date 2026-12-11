@@ -145,10 +145,26 @@ pub fn run() {
                                 }
                             }
                         }
-                        // For non-Range requests on large files, stream first 16 MiB or full small file
+                        // For non-Range requests on large files, return 206 Partial Content for the
+                        // first 16 MiB with the true total file length so clients issue Range requests
+                        // instead of receiving a silently truncated 200 OK body.
                         let cap = total_len.min(16 * 1024 * 1024);
                         let mut buf = Vec::with_capacity(cap);
                         if (&mut file).take(cap as u64).read_to_end(&mut buf).is_ok() {
+                            if total_len > cap && !buf.is_empty() {
+                                let actual_end = buf.len().saturating_sub(1);
+                                return tauri::http::Response::builder()
+                                    .status(206)
+                                    .header("Content-Type", mime)
+                                    .header("Accept-Ranges", "bytes")
+                                    .header(
+                                        "Content-Range",
+                                        format!("bytes 0-{actual_end}/{total_len}"),
+                                    )
+                                    .header("Content-Length", buf.len().to_string())
+                                    .body(buf)
+                                    .unwrap();
+                            }
                             return tauri::http::Response::builder()
                                 .status(200)
                                 .header("Content-Type", mime)
@@ -220,7 +236,9 @@ pub fn run() {
             app.manage(AppState {
                 service: service.clone(),
                 scheduler,
-                comparison_decoder: media_shack_core::mpv_decoder::MpvFramePairDecoder::new(),
+                comparison_decoder: Arc::new(
+                    media_shack_core::mpv_decoder::MpvFramePairDecoder::new(),
+                ),
                 comparison_decoder_users: Mutex::new(0),
                 task_manager,
                 active_scans: service.active_scans.clone(),
@@ -300,6 +318,7 @@ pub fn run() {
             commands::preview_listed_job,
             commands::apply_queue_settings_to_waiting,
             commands::save_named_preset,
+            commands::set_named_preset_playground_only,
             commands::delete_named_preset,
             commands::save_profile_from_queue,
             commands::delete_profile,

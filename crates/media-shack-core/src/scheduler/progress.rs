@@ -215,11 +215,7 @@ impl Scheduler {
         let parallel_encode_limit = self.get_parallel_encode_limit();
         let (auto_retry_interrupted_jobs, auto_resume_queue_on_launch) =
             self.get_queue_recovery_settings();
-        let active_speed_history = self
-            .active_speed_history
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
+        let active_speed_history = self.active_speed_history_snapshot();
         let sample_preview = self
             .previews
             .sample_state

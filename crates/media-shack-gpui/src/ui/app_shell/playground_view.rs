@@ -1,6 +1,6 @@
 use super::helpers::*;
 use super::MediaShackApp;
-use crate::models::{EncodeRecipe, TabType, VideoCodec};
+use crate::models::{ContainerFormat, DenoiseFilter, EncodeRecipe, NamedPreset, TabType, VideoCodec};
 use crate::mpv_player::{
     composite_wipe_bgra, compute_frame_delta_bgra, render_image_from_bgra, DeltaVizMode,
 };
@@ -205,6 +205,21 @@ pub(in crate::ui) struct PlaygroundUiState {
     pub(in crate::ui) picker_open: bool,
     pub(in crate::ui) picker_search_input: Entity<InputState>,
     pub(in crate::ui) picker_selected: HashSet<String>,
+    pub(in crate::ui) preset_modal_open: bool,
+    pub(in crate::ui) preset_edit_id: Option<String>,
+    pub(in crate::ui) preset_name_input: Entity<InputState>,
+    pub(in crate::ui) preset_flags_input: Entity<InputState>,
+    pub(in crate::ui) preset_codec: VideoCodec,
+    pub(in crate::ui) preset_container: ContainerFormat,
+    pub(in crate::ui) preset_crf: u32,
+    pub(in crate::ui) preset_effort: String,
+    pub(in crate::ui) preset_ten_bit: bool,
+    pub(in crate::ui) preset_max_height: Option<u32>,
+    pub(in crate::ui) preset_denoise_filter: DenoiseFilter,
+    pub(in crate::ui) preset_film_grain: u8,
+    pub(in crate::ui) preset_hevc_denoise: u16,
+    pub(in crate::ui) preset_playground_only: bool,
+    pub(in crate::ui) preset_error: Option<String>,
     pub(in crate::ui) source_info: Option<PlaygroundSourceInfo>,
     pub(in crate::ui) start_secs: f64,
     pub(in crate::ui) clip_secs: f64,
@@ -247,6 +262,8 @@ impl PlaygroundUiState {
     pub(in crate::ui) fn new(
         seek_slider: Entity<MediaSlider>,
         picker_search_input: Entity<InputState>,
+        preset_name_input: Entity<InputState>,
+        preset_flags_input: Entity<InputState>,
     ) -> Self {
         let mut selected_preset_ids = HashSet::new();
         selected_preset_ids.insert("hevc-hq".to_string());
@@ -263,6 +280,21 @@ impl PlaygroundUiState {
             picker_open: false,
             picker_search_input,
             picker_selected: HashSet::new(),
+            preset_modal_open: false,
+            preset_edit_id: None,
+            preset_name_input,
+            preset_flags_input,
+            preset_codec: VideoCodec::Hevc,
+            preset_container: ContainerFormat::Mp4,
+            preset_crf: 20,
+            preset_effort: "slow".to_string(),
+            preset_ten_bit: true,
+            preset_max_height: None,
+            preset_denoise_filter: DenoiseFilter::Off,
+            preset_film_grain: 0,
+            preset_hevc_denoise: 0,
+            preset_playground_only: false,
+            preset_error: None,
             source_info: None,
             start_secs: 0.0,
             clip_secs: 5.0,
@@ -302,14 +334,14 @@ impl PlaygroundUiState {
         }
     }
 
-    pub(in crate::ui) fn build_request(&self) -> PlaygroundRunRequest {
+    pub(in crate::ui) fn build_request(&self, named_presets: &[NamedPreset]) -> PlaygroundRunRequest {
         let mut base_recipe = EncodeRecipe::archive_balanced_default();
         base_recipe.codec = self.base_codec;
         base_recipe.crf = self.base_crf;
         base_recipe.effort = self.base_effort.clone();
         normalize_recipe_for_codec(&mut base_recipe);
 
-        let presets: Vec<PlaygroundPresetItem> = BUILTIN_PRESETS
+        let mut presets: Vec<PlaygroundPresetItem> = BUILTIN_PRESETS
             .iter()
             .filter(|p| self.selected_preset_ids.contains(p.id))
             .map(|p| {
@@ -326,6 +358,17 @@ impl PlaygroundUiState {
                 }
             })
             .collect();
+
+        for np in named_presets {
+            let key = format!("named-{}", np.id);
+            if self.selected_preset_ids.contains(&key) {
+                presets.push(PlaygroundPresetItem {
+                    id: key,
+                    label: np.name.clone(),
+                    recipe: np.recipe.clone(),
+                });
+            }
+        }
 
         let axis_a =
             if self.run_mode == PlaygroundRunMode::Matrix && !self.axis_a_values.is_empty() {
@@ -361,8 +404,8 @@ impl PlaygroundUiState {
         }
     }
 
-    pub(in crate::ui) fn planned_count(&self) -> usize {
-        expand_playground_variants(&self.build_request())
+    pub(in crate::ui) fn planned_count(&self, named_presets: &[NamedPreset]) -> usize {
+        expand_playground_variants(&self.build_request(named_presets))
             .map(|v| v.len())
             .unwrap_or(0)
     }
@@ -629,7 +672,12 @@ impl MediaShackApp {
         self.playground_ui.current_time = 0.0;
         self.playground_ui.pin_a = None;
         self.playground_ui.pin_b = None;
-        let req = self.playground_ui.build_request();
+        let named_presets = self
+            .meta
+            .as_ref()
+            .map(|m| m.named_presets.as_slice())
+            .unwrap_or(&[]);
+        let req = self.playground_ui.build_request(named_presets);
         let backend = self.backend.clone();
         match backend.playground_start_run(req, |_| {}) {
             Ok(session) => {
@@ -912,12 +960,17 @@ impl MediaShackApp {
         el: Stateful<Div>,
         _cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let named_presets = self
+            .meta
+            .as_ref()
+            .map(|m| m.named_presets.as_slice())
+            .unwrap_or(&[]);
         let variant_count = self
             .playground_ui
             .session
             .as_ref()
             .map(|s| s.variants.len())
-            .unwrap_or_else(|| self.playground_ui.planned_count());
+            .unwrap_or_else(|| self.playground_ui.planned_count(named_presets));
         el.child(
             div()
                 .flex()
@@ -936,7 +989,7 @@ impl MediaShackApp {
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(Palette::text())
-                        .child(lucide_icon(IconName::LayoutGrid, 13.0, Palette::accent_text()))
+                        .child(lucide_icon(IconName::FlaskConical, 13.0, Palette::accent_text()))
                         .child("Transcode Playground"),
                 )
                 .child(
@@ -963,7 +1016,12 @@ impl MediaShackApp {
         let pg = &self.playground_ui;
         let sess = pg.session.as_ref();
         let is_running = sess.is_some_and(|s| s.running);
-        let planned_count = pg.planned_count();
+        let named_presets: &[NamedPreset] = self
+            .meta
+            .as_ref()
+            .map(|m| m.named_presets.as_slice())
+            .unwrap_or(&[]);
+        let planned_count = pg.planned_count(named_presets);
         let can_run = !pg.source_path.is_empty() && planned_count > 0 && !is_running;
         let ready_variants = sess
             .map(|s| {
@@ -1492,29 +1550,7 @@ impl MediaShackApp {
                             )
                             // Mode-Specific Controls: Presets OR Parameterize (A x B)
                             .when(pg.run_mode == PlaygroundRunMode::Presets, |d| {
-                                d.child(
-                                    div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .gap(px(6.0))
-                                        .children(BUILTIN_PRESETS.iter().map(|p| {
-                                            let on = pg.selected_preset_ids.contains(p.id);
-                                            let pid = p.id.to_string();
-                                            choice_pill(
-                                                SharedString::from(format!("pg-pre-{}", p.id)),
-                                                p.label,
-                                                on,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    if this.playground_ui.selected_preset_ids.contains(&pid) {
-                                                        this.playground_ui.selected_preset_ids.remove(&pid);
-                                                    } else {
-                                                        this.playground_ui.selected_preset_ids.insert(pid.clone());
-                                                    }
-                                                    cx.notify();
-                                                }),
-                                            )
-                                        })),
-                                )
+                                d.child(self.render_playground_presets_panel(named_presets, cx))
                             })
                             .when(pg.run_mode == PlaygroundRunMode::Matrix, |d| {
                                 d.child(self.render_playground_sweep_controls(cx))
@@ -1545,7 +1581,7 @@ impl MediaShackApp {
                                 .bg(Palette::surface())
                                 .border_1()
                                 .border_color(Palette::border())
-                                .child(lucide_icon(IconName::LayoutGrid, 24.0, Palette::muted()))
+                                .child(lucide_icon(IconName::FlaskConical, 24.0, Palette::muted()))
                                 .child(
                                     div()
                                         .text_sm()
@@ -2627,23 +2663,54 @@ impl MediaShackApp {
                                         )
                                         .child(
                                             div()
-                                                .id(SharedString::from(format!("pg-apply-{vid}")))
-                                                .px(px(7.0))
-                                                .py(px(2.0))
-                                                .rounded(px(5.0))
-                                                .cursor_pointer()
-                                                .bg(Palette::accent_soft())
-                                                .border_1()
-                                                .border_color(Palette::accent_border())
-                                                .text_size(px(10.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(Palette::accent_text())
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.playground_apply_recipe_to_queue(
-                                                        &v_apply, cx,
-                                                    );
-                                                }))
-                                                .child("Apply to Queue"),
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .child({
+                                                    let v_save_recipe = v_apply.recipe.clone();
+                                                    let v_save_label = v_apply.label.clone();
+                                                    div()
+                                                        .id(SharedString::from(format!("pg-save-pre-{vid}")))
+                                                        .px(px(6.0))
+                                                        .py(px(2.0))
+                                                        .rounded(px(5.0))
+                                                        .cursor_pointer()
+                                                        .bg(Palette::surface_elevated())
+                                                        .border_1()
+                                                        .border_color(Palette::border())
+                                                        .hover(|s| s.bg(Palette::hover_bg()))
+                                                        .text_size(px(10.5))
+                                                        .text_color(Palette::text())
+                                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                                            this.playground_open_save_variant_preset(
+                                                                &v_save_recipe,
+                                                                &v_save_label,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        }))
+                                                        .child("Save Preset")
+                                                })
+                                                .child(
+                                                    div()
+                                                        .id(SharedString::from(format!("pg-apply-{vid}")))
+                                                        .px(px(7.0))
+                                                        .py(px(2.0))
+                                                        .rounded(px(5.0))
+                                                        .cursor_pointer()
+                                                        .bg(Palette::accent_soft())
+                                                        .border_1()
+                                                        .border_color(Palette::accent_border())
+                                                        .text_size(px(10.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(Palette::accent_text())
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.playground_apply_recipe_to_queue(
+                                                                &v_apply, cx,
+                                                            );
+                                                        }))
+                                                        .child("Apply to Queue"),
+                                                ),
                                         ),
                                 )
                             }),
@@ -3026,6 +3093,1086 @@ impl MediaShackApp {
                                                 cx.notify();
                                             }))
                                             .child(format!("Add to Playground ({selected_count})")),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+
+    fn playground_recipe_brief(r: &EncodeRecipe) -> String {
+        let codec = match r.codec {
+            VideoCodec::Hevc => "HEVC",
+            VideoCodec::Av1 => "AV1",
+        };
+        let bits = if r.ten_bit { "10b" } else { "8b" };
+        let mut parts = vec![
+            codec.to_string(),
+            format!("CRF {}", r.crf),
+            r.effort.clone(),
+            bits.to_string(),
+        ];
+        if let Some(h) = r.max_height {
+            if h > 0 {
+                parts.push(format!("{h}p"));
+            }
+        }
+        match r.denoise_filter {
+            DenoiseFilter::Off => {}
+            DenoiseFilter::Temporal => parts.push("dn:temporal".to_string()),
+            DenoiseFilter::ChromaSpeckles => parts.push("dn:chroma".to_string()),
+            DenoiseFilter::General => parts.push("dn:general".to_string()),
+        }
+        parts.join(" · ")
+    }
+
+    fn playground_populate_designer(
+        &mut self,
+        name: String,
+        recipe: &EncodeRecipe,
+        playground_only: bool,
+        edit_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.playground_ui.preset_edit_id = edit_id;
+        self.playground_ui.preset_codec = recipe.codec;
+        self.playground_ui.preset_container = recipe.container;
+        self.playground_ui.preset_crf = recipe.crf;
+        self.playground_ui.preset_effort = recipe.effort.clone();
+        self.playground_ui.preset_ten_bit = recipe.ten_bit;
+        self.playground_ui.preset_max_height = recipe.max_height;
+        self.playground_ui.preset_denoise_filter = recipe.denoise_filter;
+        self.playground_ui.preset_film_grain = recipe.film_grain.unwrap_or(0);
+        self.playground_ui.preset_hevc_denoise = recipe.hevc_denoise.unwrap_or(0);
+        self.playground_ui.preset_playground_only = playground_only;
+        self.playground_ui.preset_error = None;
+        let flags = recipe.custom_flags.clone().unwrap_or_default();
+        self.playground_ui
+            .preset_name_input
+            .update(cx, |s, cx| s.set_value(name, window, cx));
+        self.playground_ui
+            .preset_flags_input
+            .update(cx, |s, cx| s.set_value(flags, window, cx));
+        self.playground_ui.preset_modal_open = true;
+        cx.notify();
+    }
+
+    pub(in crate::ui) fn playground_open_new_preset(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let recipe = EncodeRecipe::archive_balanced_default();
+        self.playground_populate_designer(String::new(), &recipe, false, None, window, cx);
+    }
+
+    pub(in crate::ui) fn playground_open_edit_preset(
+        &mut self,
+        preset: &NamedPreset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.playground_populate_designer(
+            preset.name.clone(),
+            &preset.recipe,
+            preset.playground_only,
+            Some(preset.id.clone()),
+            window,
+            cx,
+        );
+    }
+
+    pub(in crate::ui) fn playground_open_save_variant_preset(
+        &mut self,
+        recipe: &EncodeRecipe,
+        suggested_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = self.playground_unique_preset_name(suggested_name, false);
+        self.playground_populate_designer(name, recipe, false, None, window, cx);
+    }
+
+    fn playground_unique_preset_name(&self, base: &str, append_copy: bool) -> String {
+        let clean = base.trim();
+        let clean = if clean.is_empty() { "Preset" } else { clean };
+        let existing: HashSet<String> = self
+            .meta
+            .as_ref()
+            .map(|m| m.named_presets.iter().map(|p| p.name.to_lowercase()).collect())
+            .unwrap_or_default();
+        let first = if append_copy {
+            format!("{clean} Copy")
+        } else {
+            clean.to_string()
+        };
+        if !existing.contains(&first.to_lowercase()) {
+            return first;
+        }
+        for i in 2..100 {
+            let cand = if append_copy {
+                format!("{clean} Copy {i}")
+            } else {
+                format!("{clean} ({i})")
+            };
+            if !existing.contains(&cand.to_lowercase()) {
+                return cand;
+            }
+        }
+        format!("{clean} Copy")
+    }
+
+    pub(in crate::ui) fn playground_save_preset_modal(&mut self, cx: &mut Context<Self>) {
+        let name = self
+            .playground_ui
+            .preset_name_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            self.playground_ui.preset_error = Some("Preset name cannot be empty.".to_string());
+            cx.notify();
+            return;
+        }
+        let flags_raw = self
+            .playground_ui
+            .preset_flags_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let mut recipe = EncodeRecipe::archive_balanced_default();
+        recipe.codec = self.playground_ui.preset_codec;
+        recipe.container = self.playground_ui.preset_container;
+        recipe.crf = self.playground_ui.preset_crf.min(63);
+        recipe.effort = self.playground_ui.preset_effort.clone();
+        recipe.ten_bit = self.playground_ui.preset_ten_bit;
+        recipe.max_height = self.playground_ui.preset_max_height;
+        recipe.denoise_filter = self.playground_ui.preset_denoise_filter;
+        recipe.film_grain = if recipe.codec == VideoCodec::Av1 && self.playground_ui.preset_film_grain > 0 {
+            Some(self.playground_ui.preset_film_grain)
+        } else {
+            None
+        };
+        recipe.hevc_denoise = if recipe.codec == VideoCodec::Hevc && self.playground_ui.preset_hevc_denoise > 0 {
+            Some(self.playground_ui.preset_hevc_denoise)
+        } else {
+            None
+        };
+        recipe.custom_flags = if flags_raw.is_empty() { None } else { Some(flags_raw) };
+        recipe.is_custom = true;
+        recipe.preset_name = Some(name.clone());
+        normalize_recipe_for_codec(&mut recipe);
+
+        let edit_id = self.playground_ui.preset_edit_id.clone();
+        let pg_only = self.playground_ui.preset_playground_only;
+        match self.backend.save_named_preset_with_options(
+            edit_id.as_deref(),
+            &name,
+            &recipe,
+            pg_only,
+        ) {
+            Ok(saved) => {
+                self.playground_ui.preset_modal_open = false;
+                self.playground_ui.preset_error = None;
+                self.playground_ui
+                    .selected_preset_ids
+                    .insert(format!("named-{}", saved.id));
+                self.set_status(if edit_id.is_some() {
+                    format!("Updated preset \"{}\".", saved.name)
+                } else {
+                    format!("Created preset \"{}\".", saved.name)
+                });
+                self.reload_meta_only(cx);
+            }
+            Err(err) => {
+                self.playground_ui.preset_error = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(in crate::ui) fn playground_duplicate_preset(
+        &mut self,
+        base_name: &str,
+        recipe: &EncodeRecipe,
+        playground_only: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let copy_name = self.playground_unique_preset_name(base_name, true);
+        let mut r = recipe.clone();
+        r.is_custom = true;
+        r.preset_name = Some(copy_name.clone());
+        match self
+            .backend
+            .save_named_preset_with_options(None, &copy_name, &r, playground_only)
+        {
+            Ok(saved) => {
+                self.playground_ui
+                    .selected_preset_ids
+                    .insert(format!("named-{}", saved.id));
+                self.set_status(format!("Duplicated preset as \"{}\".", saved.name));
+                self.reload_meta_only(cx);
+            }
+            Err(err) => self.set_error(err),
+        }
+        cx.notify();
+    }
+
+    pub(in crate::ui) fn playground_toggle_preset_playground_only(
+        &mut self,
+        preset: &NamedPreset,
+        cx: &mut Context<Self>,
+    ) {
+        let next = !preset.playground_only;
+        match self
+            .backend
+            .set_named_preset_playground_only(&preset.id, next)
+        {
+            Ok(_) => {
+                self.set_status(if next {
+                    format!("\"{}\" is now Playground-only (hidden from Transcode).", preset.name)
+                } else {
+                    format!("\"{}\" is now visible in Transcode and Playground.", preset.name)
+                });
+                self.reload_meta_only(cx);
+            }
+            Err(err) => self.set_error(err),
+        }
+        cx.notify();
+    }
+
+    pub(in crate::ui) fn playground_delete_preset(
+        &mut self,
+        preset: &NamedPreset,
+        cx: &mut Context<Self>,
+    ) {
+        match self.backend.delete_named_preset(&preset.id) {
+            Ok(()) => {
+                self.playground_ui
+                    .selected_preset_ids
+                    .remove(&format!("named-{}", preset.id));
+                self.set_status(format!("Deleted preset \"{}\".", preset.name));
+                self.reload_meta_only(cx);
+            }
+            Err(err) => self.set_error(err),
+        }
+        cx.notify();
+    }
+
+    fn render_playground_presets_panel(
+        &self,
+        named_presets: &[NamedPreset],
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let pg = &self.playground_ui;
+        let sel_count = pg.selected_preset_ids.len();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .pt(px(6.0))
+            .border_t_1()
+            .border_color(Palette::border())
+            // Header with + New Preset CTA
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(Palette::muted())
+                            .child(format!("Presets to Compare ({sel_count} selected)")),
+                    )
+                    .child(
+                        div()
+                            .id("pg-new-preset-btn")
+                            .px(px(9.0))
+                            .py(px(3.0))
+                            .rounded(px(6.0))
+                            .cursor_pointer()
+                            .bg(Palette::surface_elevated())
+                            .border_1()
+                            .border_color(Palette::border_strong())
+                            .hover(|s| s.bg(Palette::hover_bg()))
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(Palette::text())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.playground_open_new_preset(window, cx);
+                            }))
+                            .child("+ New Preset"),
+                    ),
+            )
+            // Saved Presets (editable, duplicatable, hideable, deletable)
+            .when(!named_presets.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(Palette::muted())
+                                .child("SAVED PRESETS"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(6.0))
+                                .children(named_presets.iter().enumerate().map(|(i, np)| {
+                                    let key = format!("named-{}", np.id);
+                                    let active = pg.selected_preset_ids.contains(&key);
+                                    let spec = Self::playground_recipe_brief(&np.recipe);
+                                    let key_toggle = key.clone();
+                                    let np_edit = np.clone();
+                                    let np_dup = np.clone();
+                                    let np_vis = np.clone();
+                                    let np_del = np.clone();
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .rounded(px(7.0))
+                                        .overflow_hidden()
+                                        .bg(if active {
+                                            Palette::accent_soft()
+                                        } else {
+                                            Palette::canvas()
+                                        })
+                                        .border_1()
+                                        .border_color(if active {
+                                            Palette::accent()
+                                        } else {
+                                            Palette::border()
+                                        })
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!("pg-np-sel-{i}")))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                .px(px(8.0))
+                                                .py(px(3.0))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if this
+                                                        .playground_ui
+                                                        .selected_preset_ids
+                                                        .contains(&key_toggle)
+                                                    {
+                                                        this.playground_ui
+                                                            .selected_preset_ids
+                                                            .remove(&key_toggle);
+                                                    } else {
+                                                        this.playground_ui
+                                                            .selected_preset_ids
+                                                            .insert(key_toggle.clone());
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(if active {
+                                                            FontWeight::SEMIBOLD
+                                                        } else {
+                                                            FontWeight::NORMAL
+                                                        })
+                                                        .text_color(Palette::text())
+                                                        .child(np.name.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.0))
+                                                        .text_color(Palette::muted())
+                                                        .child(spec),
+                                                )
+                                                .when(np.playground_only, |b| {
+                                                    b.child(
+                                                        div()
+                                                            .px(px(4.0))
+                                                            .py(px(1.0))
+                                                            .rounded(px(4.0))
+                                                            .bg(Palette::warn_soft())
+                                                            .text_size(px(9.5))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(Palette::warn())
+                                                            .child("PG Only"),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!("pg-np-edit-{i}")))
+                                                .px(px(6.0))
+                                                .py(px(3.0))
+                                                .border_l_1()
+                                                .border_color(Palette::border())
+                                                .cursor_pointer()
+                                                .text_size(px(10.5))
+                                                .text_color(Palette::muted())
+                                                .hover(|s| s.bg(Palette::hover_bg()).text_color(Palette::text()))
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.playground_open_edit_preset(&np_edit, window, cx);
+                                                }))
+                                                .child("Edit"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!("pg-np-dup-{i}")))
+                                                .px(px(6.0))
+                                                .py(px(3.0))
+                                                .border_l_1()
+                                                .border_color(Palette::border())
+                                                .cursor_pointer()
+                                                .text_size(px(10.5))
+                                                .text_color(Palette::muted())
+                                                .hover(|s| s.bg(Palette::hover_bg()).text_color(Palette::text()))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.playground_duplicate_preset(
+                                                        &np_dup.name,
+                                                        &np_dup.recipe,
+                                                        np_dup.playground_only,
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child("Dup"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!("pg-np-vis-{i}")))
+                                                .px(px(6.0))
+                                                .py(px(3.0))
+                                                .border_l_1()
+                                                .border_color(Palette::border())
+                                                .cursor_pointer()
+                                                .text_size(px(10.5))
+                                                .text_color(if np.playground_only {
+                                                    Palette::warn()
+                                                } else {
+                                                    Palette::muted()
+                                                })
+                                                .hover(|s| s.bg(Palette::hover_bg()).text_color(Palette::text()))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.playground_toggle_preset_playground_only(
+                                                        &np_vis, cx,
+                                                    );
+                                                }))
+                                                .child(if np.playground_only { "Show" } else { "Hide" }),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!("pg-np-del-{i}")))
+                                                .px(px(6.0))
+                                                .py(px(3.0))
+                                                .border_l_1()
+                                                .border_color(Palette::border())
+                                                .cursor_pointer()
+                                                .text_size(px(11.0))
+                                                .text_color(Palette::muted())
+                                                .hover(|s| s.bg(Palette::hover_bg()).text_color(Palette::danger()))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.playground_delete_preset(&np_del, cx);
+                                                }))
+                                                .child("×"),
+                                        )
+                                })),)
+                )
+            })
+            // Built-in Presets (selectable + 1-click Duplicate)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(Palette::muted())
+                            .child("BUILT-IN PRESETS"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(6.0))
+                            .children(BUILTIN_PRESETS.iter().map(|p| {
+                                let on = pg.selected_preset_ids.contains(p.id);
+                                let pid = p.id.to_string();
+                                let label = p.label.to_string();
+                                let mut r = EncodeRecipe::archive_balanced_default();
+                                r.codec = p.codec;
+                                r.crf = p.crf;
+                                r.effort = p.effort.to_string();
+                                r.ten_bit = p.ten_bit;
+                                normalize_recipe_for_codec(&mut r);
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(7.0))
+                                    .overflow_hidden()
+                                    .bg(if on { Palette::accent_soft() } else { Palette::canvas() })
+                                    .border_1()
+                                    .border_color(if on { Palette::accent() } else { Palette::border() })
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("pg-pre-{}", p.id)))
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .font_weight(if on {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(Palette::text())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if this.playground_ui.selected_preset_ids.contains(&pid) {
+                                                    this.playground_ui.selected_preset_ids.remove(&pid);
+                                                } else {
+                                                    this.playground_ui.selected_preset_ids.insert(pid.clone());
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child(p.label),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("pg-pre-dup-{}", p.id)))
+                                            .px(px(6.0))
+                                            .py(px(3.0))
+                                            .border_l_1()
+                                            .border_color(Palette::border())
+                                            .cursor_pointer()
+                                            .text_size(px(10.5))
+                                            .text_color(Palette::muted())
+                                            .hover(|s| s.bg(Palette::hover_bg()).text_color(Palette::text()))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.playground_duplicate_preset(&label, &r, false, cx);
+                                            }))
+                                            .child("Dup"),
+                                    )
+                            })),
+                    ),
+            )
+    }
+
+    pub(in crate::ui) fn render_playground_preset_modal(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let pg = &self.playground_ui;
+        let is_edit = pg.preset_edit_id.is_some();
+        let name_nonempty = !pg.preset_name_input.read(cx).value().trim().is_empty();
+        let effort_choices: &[&str] = match pg.preset_codec {
+            VideoCodec::Hevc => &["fast", "medium", "slow", "slower"],
+            VideoCodec::Av1 => &["8", "6", "5", "4"],
+        };
+
+        div()
+            .id("pg-preset-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x00000099))
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(24.0))
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.playground_ui.preset_modal_open = false;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id("pg-preset-modal")
+                    .w(px(580.0))
+                    .max_w(relative(0.92))
+                    .max_h(relative(0.88))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .p(px(16.0))
+                    .rounded(px(12.0))
+                    .bg(Palette::surface())
+                    .border_1()
+                    .border_color(Palette::border_strong())
+                    .shadow_lg()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    // Header
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Palette::text())
+                                            .child(if is_edit { "Edit Preset" } else { "New Preset" }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(Palette::muted())
+                                            .child("Design a preset directly in Playground, or mark it Playground-only to hide from Transcode."),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("pg-preset-close")
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .text_sm()
+                                    .text_color(Palette::muted())
+                                    .hover(|s| s.bg(Palette::hover_bg()).text_color(Palette::text()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.playground_ui.preset_modal_open = false;
+                                        cx.notify();
+                                    }))
+                                    .child("×"),
+                            ),
+                    )
+                    .when_some(pg.preset_error.clone(), |d, err| {
+                        d.child(
+                            div()
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .rounded(px(7.0))
+                                .bg(Palette::danger_soft())
+                                .border_1()
+                                .border_color(Palette::danger())
+                                .text_xs()
+                                .text_color(Palette::danger())
+                                .child(err),
+                        )
+                    })
+                    // Scrollable Designer Body
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            // Name
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Palette::muted())
+                                            .child("Preset Name"),
+                                    )
+                                    .child(Input::new(&pg.preset_name_input)),
+                            )
+                            // Codec + Container + Bit Depth
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(12.0))
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(div().text_color(Palette::muted()).child("Codec:"))
+                                            .children([(VideoCodec::Hevc, "HEVC"), (VideoCodec::Av1, "AV1")].into_iter().map(|(c, lbl)| {
+                                                choice_pill(
+                                                    SharedString::from(format!("pg-des-codec-{lbl}")),
+                                                    lbl,
+                                                    pg.preset_codec == c,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        if this.playground_ui.preset_codec != c {
+                                                            this.playground_ui.preset_codec = c;
+                                                            match c {
+                                                                VideoCodec::Hevc => {
+                                                                    this.playground_ui.preset_effort = "slow".to_string();
+                                                                    if this.playground_ui.preset_crf >= 25 {
+                                                                        this.playground_ui.preset_crf = 20;
+                                                                    }
+                                                                }
+                                                                VideoCodec::Av1 => {
+                                                                    this.playground_ui.preset_effort = "5".to_string();
+                                                                    if this.playground_ui.preset_crf <= 22 {
+                                                                        this.playground_ui.preset_crf = 27;
+                                                                    }
+                                                                }
+                                                            }
+                                                            cx.notify();
+                                                        }
+                                                    }),
+                                                )
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(div().text_color(Palette::muted()).child("Container:"))
+                                            .children([(ContainerFormat::Mp4, "MP4"), (ContainerFormat::Mkv, "MKV")].into_iter().map(|(cf, lbl)| {
+                                                choice_pill(
+                                                    SharedString::from(format!("pg-des-cont-{lbl}")),
+                                                    lbl,
+                                                    pg.preset_container == cf,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.playground_ui.preset_container = cf;
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(div().text_color(Palette::muted()).child("Bits:"))
+                                            .children([(true, "10-bit"), (false, "8-bit")].into_iter().map(|(tb, lbl)| {
+                                                choice_pill(
+                                                    SharedString::from(format!("pg-des-bits-{lbl}")),
+                                                    lbl,
+                                                    pg.preset_ten_bit == tb,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.playground_ui.preset_ten_bit = tb;
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                            })),
+                                    ),
+                            )
+                            // CRF
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .text_xs()
+                                    .child(div().text_color(Palette::muted()).child("CRF:"))
+                                    .child(choice_pill(
+                                        "pg-des-crf-minus",
+                                        "−",
+                                        false,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.playground_ui.preset_crf =
+                                                this.playground_ui.preset_crf.saturating_sub(1);
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(
+                                        div()
+                                            .px(px(4.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Palette::text())
+                                            .child(format!("{}", pg.preset_crf)),
+                                    )
+                                    .child(choice_pill(
+                                        "pg-des-crf-plus",
+                                        "+",
+                                        false,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.playground_ui.preset_crf =
+                                                (this.playground_ui.preset_crf + 1).min(63);
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .children([18u32, 20, 22, 24, 27, 30, 33].into_iter().map(|c| {
+                                        choice_pill(
+                                            SharedString::from(format!("pg-des-crf-{c}")),
+                                            format!("{c}"),
+                                            pg.preset_crf == c,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.playground_ui.preset_crf = c;
+                                                cx.notify();
+                                            }),
+                                        )
+                                    })),
+                            )
+                            // Effort
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .text_xs()
+                                    .child(div().text_color(Palette::muted()).child("Effort:"))
+                                    .children(effort_choices.iter().map(|&ef| {
+                                        let ef_s = ef.to_string();
+                                        choice_pill(
+                                            SharedString::from(format!("pg-des-ef-{ef}")),
+                                            ef,
+                                            pg.preset_effort.eq_ignore_ascii_case(ef),
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.playground_ui.preset_effort = ef_s.clone();
+                                                cx.notify();
+                                            }),
+                                        )
+                                    })),
+                            )
+                            // Max Height
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .text_xs()
+                                    .child(div().text_color(Palette::muted()).child("Max Height:"))
+                                    .children([
+                                        (None, "Orig"),
+                                        (Some(2160), "2160p"),
+                                        (Some(1440), "1440p"),
+                                        (Some(1080), "1080p"),
+                                        (Some(720), "720p"),
+                                        (Some(480), "480p"),
+                                    ].into_iter().map(|(mh, lbl)| {
+                                        choice_pill(
+                                            SharedString::from(format!("pg-des-mh-{lbl}")),
+                                            lbl,
+                                            pg.preset_max_height == mh,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.playground_ui.preset_max_height = mh;
+                                                cx.notify();
+                                            }),
+                                        )
+                                    })),
+                            )
+                            // Pre-Encode Denoise Filter
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .text_xs()
+                                    .child(div().text_color(Palette::muted()).child("Denoise:"))
+                                    .children([
+                                        (DenoiseFilter::Off, "Off"),
+                                        (DenoiseFilter::Temporal, "Temporal"),
+                                        (DenoiseFilter::ChromaSpeckles, "Chroma"),
+                                        (DenoiseFilter::General, "General"),
+                                    ].into_iter().map(|(df, lbl)| {
+                                        choice_pill(
+                                            SharedString::from(format!("pg-des-df-{lbl}")),
+                                            lbl,
+                                            pg.preset_denoise_filter == df,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.playground_ui.preset_denoise_filter = df;
+                                                cx.notify();
+                                            }),
+                                        )
+                                    })),
+                            )
+                            // Codec-specific Film Grain / HEVC Denoise
+                            .when(pg.preset_codec == VideoCodec::Av1, |d| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .text_xs()
+                                        .child(div().text_color(Palette::muted()).child("AV1 Film Grain:"))
+                                        .children([0u8, 4, 8, 12, 16, 24].into_iter().map(|g| {
+                                            choice_pill(
+                                                SharedString::from(format!("pg-des-fg-{g}")),
+                                                if g == 0 { "Off".to_string() } else { format!("{g}") },
+                                                pg.preset_film_grain == g,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.playground_ui.preset_film_grain = g;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                        })),
+                                )
+                            })
+                            .when(pg.preset_codec == VideoCodec::Hevc, |d| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .text_xs()
+                                        .child(div().text_color(Palette::muted()).child("HEVC NR:"))
+                                        .children([0u16, 100, 150, 250, 400, 700].into_iter().map(|nr| {
+                                            choice_pill(
+                                                SharedString::from(format!("pg-des-nr-{nr}")),
+                                                if nr == 0 { "Off".to_string() } else { format!("{nr}") },
+                                                pg.preset_hevc_denoise == nr,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.playground_ui.preset_hevc_denoise = nr;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                        })),
+                                )
+                            })
+                            // Custom Flags
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Palette::muted())
+                                            .child("Custom FFmpeg / Encoder Flags (Optional)"),
+                                    )
+                                    .child(Input::new(&pg.preset_flags_input)),
+                            )
+                            // Playground-only visibility toggle
+                            .child(
+                                div()
+                                    .id("pg-des-pgonly-toggle")
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .p(px(9.0))
+                                    .rounded(px(8.0))
+                                    .cursor_pointer()
+                                    .bg(Palette::canvas())
+                                    .border_1()
+                                    .border_color(if pg.preset_playground_only {
+                                        Palette::warn()
+                                    } else {
+                                        Palette::border()
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.playground_ui.preset_playground_only =
+                                            !this.playground_ui.preset_playground_only;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .w(px(16.0))
+                                            .h(px(16.0))
+                                            .rounded(px(4.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .bg(if pg.preset_playground_only {
+                                                Palette::warn()
+                                            } else {
+                                                Palette::surface()
+                                            })
+                                            .border_1()
+                                            .border_color(if pg.preset_playground_only {
+                                                Palette::warn()
+                                            } else {
+                                                Palette::border_strong()
+                                            })
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(0xFFFFFF))
+                                            .child(if pg.preset_playground_only { "✓" } else { "" }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(Palette::text())
+                                                    .child("Playground-only (hide from Transcode & Queue)"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(Palette::muted())
+                                                    .child("Keeps this preset visible in Playground without cluttering your Transcode preset list."),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    // Footer
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .pt(px(8.0))
+                            .border_t_1()
+                            .border_color(Palette::border())
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(Palette::muted())
+                                    .child(if is_edit {
+                                        "Edits update this saved preset in place."
+                                    } else {
+                                        "New presets are auto-selected for comparison."
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .id("pg-preset-cancel")
+                                            .px(px(10.0))
+                                            .py(px(5.0))
+                                            .rounded(px(7.0))
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .text_color(Palette::muted())
+                                            .hover(|s| s.bg(Palette::hover_bg()))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.playground_ui.preset_modal_open = false;
+                                                cx.notify();
+                                            }))
+                                            .child("Cancel"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("pg-preset-save")
+                                            .px(px(12.0))
+                                            .py(px(5.0))
+                                            .rounded(px(7.0))
+                                            .when(name_nonempty, |b| b.cursor_pointer())
+                                            .when(!name_nonempty, |b| b.opacity(0.45))
+                                            .bg(Palette::accent())
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Palette::accent_fg())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if name_nonempty {
+                                                    this.playground_save_preset_modal(cx);
+                                                }
+                                            }))
+                                            .child(if is_edit { "Save Changes" } else { "Create Preset" }),
                                     ),
                             ),
                     ),

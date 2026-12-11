@@ -95,7 +95,7 @@ pub(super) fn collect_saved_preset_retry_options(
     };
     let mut out = Vec::new();
     for p in &meta.named_presets {
-        if &p.recipe == current_recipe {
+        if p.playground_only || &p.recipe == current_recipe {
             continue;
         }
         out.push(SavedPresetChoice {

@@ -104,6 +104,7 @@ export interface PlaygroundWorkspaceHooks {
   pickVideoFile: () => Promise<string | null>;
   applyRecipeToQueue: (recipe: EncodeRecipe, label: string) => Promise<void>;
   getJobPosterUrl?: (jobId: string) => string;
+  refreshSnapshot?: () => Promise<void>;
 }
 
 export interface PlaygroundAxisOption {

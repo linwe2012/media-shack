@@ -22,8 +22,8 @@ impl MediaShackApp {
         let modes = [
             (TabType::Explore, "Explore", IconName::Search),
             (TabType::Encode, "Transcode", IconName::Zap),
-            (TabType::Playground, "Playground", IconName::LayoutGrid),
-            (TabType::Edit, "Edit", IconName::SlidersHorizontal),
+            (TabType::Playground, "Playground", IconName::FlaskConical),
+            (TabType::Edit, "Edit", IconName::Scissors),
             (TabType::Organize, "Organize", IconName::FolderOpen),
             (TabType::Repair, "Repair", IconName::Wrench),
         ];

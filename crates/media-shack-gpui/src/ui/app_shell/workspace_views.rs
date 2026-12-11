@@ -1403,6 +1403,7 @@ impl MediaShackApp {
                         .id("col-flt-backdrop")
                         .absolute()
                         .inset_0()
+                        .occlude()
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
@@ -2599,8 +2600,8 @@ impl MediaShackApp {
             let empty_modes = [
                 (TabType::Explore, "Explore", IconName::Search),
                 (TabType::Encode, "Transcode", IconName::Zap),
-                (TabType::Playground, "Playground", IconName::LayoutGrid),
-                (TabType::Edit, "Edit", IconName::SlidersHorizontal),
+                (TabType::Playground, "Playground", IconName::FlaskConical),
+                (TabType::Edit, "Edit", IconName::Scissors),
                 (TabType::Organize, "Organize", IconName::FolderOpen),
                 (TabType::Repair, "Repair", IconName::Wrench),
             ];

@@ -14,6 +14,17 @@
           </button>
         </span>
       {/if}
+      {#if banner.dismiss}
+        <button
+          type="button"
+          id="bn-dismiss-waiting"
+          class="btn btn-ghost btn-sm"
+          aria-label="Dismiss banner"
+          title="Dismiss"
+          style="margin-left:auto;"
+          onclick={() => banner.dismiss?.()}
+        >×</button>
+      {/if}
     </div>
   {/if}
 </div>

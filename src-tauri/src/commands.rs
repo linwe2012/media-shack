@@ -36,10 +36,63 @@ pub fn reload_ffprobe_data(
         .reload_ffprobe_data(queue_id.as_deref(), job_ids.as_deref())
 }
 
+static TAB_REPAIR_ITEMS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static ACTIVE_REPAIR_DIAG_QUEUES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static ACTIVE_REPAIR_EXEC_QUEUES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static ACTIVE_TAB_REPAIR_DIAG_JOBS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static ACTIVE_TAB_REPAIR_EXEC_JOBS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static ACTIVE_TAB_WATERMARK_QUEUES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn tab_repair_items_lock() -> &'static Mutex<()> {
+    TAB_REPAIR_ITEMS_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+struct ActiveKeyGuard {
+    set: &'static OnceLock<Mutex<HashSet<String>>>,
+    keys: Vec<String>,
+}
+
+impl ActiveKeyGuard {
+    fn try_acquire(set: &'static OnceLock<Mutex<HashSet<String>>>, key: String) -> Option<Self> {
+        let mut guard = set.get_or_init(|| Mutex::new(HashSet::new())).lock().ok()?;
+        if !guard.insert(key.clone()) {
+            return None;
+        }
+        Some(Self { set, keys: vec![key] })
+    }
+
+    fn try_acquire_many(
+        set: &'static OnceLock<Mutex<HashSet<String>>>,
+        keys: &[String],
+    ) -> Option<Self> {
+        let mut guard = set.get_or_init(|| Mutex::new(HashSet::new())).lock().ok()?;
+        let mut acquired = Vec::new();
+        for k in keys {
+            if guard.insert(k.clone()) {
+                acquired.push(k.clone());
+            }
+        }
+        if acquired.is_empty() {
+            return None;
+        }
+        Some(Self { set, keys: acquired })
+    }
+}
+
+impl Drop for ActiveKeyGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.set.get_or_init(|| Mutex::new(HashSet::new())).lock() {
+            for k in &self.keys {
+                guard.remove(k);
+            }
+        }
+    }
+}
+
 pub struct AppState {
     pub service: Arc<media_shack_core::AppService>,
     pub scheduler: Arc<Scheduler>,
-    pub comparison_decoder: media_shack_core::mpv_decoder::MpvFramePairDecoder,
+    pub comparison_decoder: Arc<media_shack_core::mpv_decoder::MpvFramePairDecoder>,
     pub comparison_decoder_users: Mutex<usize>,
     pub task_manager: Arc<crate::tasks::TaskManager>,
     pub active_scans: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
@@ -66,24 +119,32 @@ pub fn save_ui_filters(
 }
 
 #[tauri::command]
-pub fn locate_ffmpeg_tools(
+pub async fn locate_ffmpeg_tools(
     state: State<'_, AppState>,
     ffmpeg_path: Option<String>,
     ffprobe_path: Option<String>,
     tools_dir: Option<String>,
     reset_to_auto: Option<bool>,
 ) -> Result<ToolStatus, String> {
-    state.service.locate_ffmpeg_tools(
-        ffmpeg_path.as_deref(),
-        ffprobe_path.as_deref(),
-        tools_dir.as_deref(),
-        reset_to_auto.unwrap_or(false),
-    )
+    let svc = state.service.clone();
+    tokio::task::spawn_blocking(move || {
+        svc.locate_ffmpeg_tools(
+            ffmpeg_path.as_deref(),
+            ffprobe_path.as_deref(),
+            tools_dir.as_deref(),
+            reset_to_auto.unwrap_or(false),
+        )
+    })
+    .await
+    .map_err(|e| format!("locate_ffmpeg_tools task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn recheck_tools(state: State<'_, AppState>) -> Result<ToolStatus, String> {
-    Ok(state.service.recheck_tools())
+pub async fn recheck_tools(state: State<'_, AppState>) -> Result<ToolStatus, String> {
+    let svc = state.service.clone();
+    tokio::task::spawn_blocking(move || Ok(svc.recheck_tools()))
+        .await
+        .map_err(|e| format!("recheck_tools task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -225,6 +286,10 @@ pub fn update_repair_session(
 
 #[tauri::command]
 pub fn run_repair_diagnosis(state: State<'_, AppState>, queue_id: String) -> Result<(), String> {
+    let Some(run_guard) = ActiveKeyGuard::try_acquire(&ACTIVE_REPAIR_DIAG_QUEUES, queue_id.clone())
+    else {
+        return Ok(());
+    };
     let mut rec = state
         .scheduler
         .db
@@ -241,6 +306,7 @@ pub fn run_repair_diagnosis(state: State<'_, AppState>, queue_id: String) -> Res
 
     let sched = state.scheduler.clone();
     std::thread::spawn(move || {
+        let _run_guard = run_guard;
         let sched_ev = sched.clone();
         let qid_ev = queue_id.clone();
         let cb: crate::recovery::ProgressCallback = Arc::new(move |p| {
@@ -271,6 +337,10 @@ pub fn run_repair_diagnosis(state: State<'_, AppState>, queue_id: String) -> Res
 
 #[tauri::command]
 pub fn start_video_repair(state: State<'_, AppState>, queue_id: String) -> Result<(), String> {
+    let Some(run_guard) = ActiveKeyGuard::try_acquire(&ACTIVE_REPAIR_EXEC_QUEUES, queue_id.clone())
+    else {
+        return Ok(());
+    };
     let mut rec = state
         .scheduler
         .db
@@ -313,6 +383,7 @@ pub fn start_video_repair(state: State<'_, AppState>, queue_id: String) -> Resul
 
     let sched = state.scheduler.clone();
     std::thread::spawn(move || {
+        let _run_guard = run_guard;
         let sched_ev = sched.clone();
         let qid_ev = queue_id.clone();
         let cb: crate::recovery::ProgressCallback = Arc::new(move |p| {
@@ -372,31 +443,34 @@ pub fn start_video_repair(state: State<'_, AppState>, queue_id: String) -> Resul
 }
 
 #[tauri::command]
-pub fn export_repair_report(
+pub async fn export_repair_report(
     state: State<'_, AppState>,
     queue_id: String,
     dest_path: String,
     format: String,
 ) -> Result<(), String> {
-    let rec = state
-        .scheduler
-        .db
-        .get_repair_session(&queue_id)?
-        .ok_or_else(|| "No repair session found for tab.".to_string())?;
-    let report = rec
-        .report
-        .ok_or_else(|| "Run repair before exporting a full recovery report.".to_string())?;
-    crate::recovery::validate_report_destination(
-        Path::new(&report.input_path),
-        Path::new(&dest_path),
-    )?;
-    let content = if format == "json" {
-        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
-    } else {
-        crate::recovery::format_recovery_human(&report)
-    };
-    std::fs::write(&dest_path, content).map_err(|e| format!("Failed writing report: {e}"))?;
-    Ok(())
+    let db = state.scheduler.db.clone();
+    tokio::task::spawn_blocking(move || {
+        let rec = db
+            .get_repair_session(&queue_id)?
+            .ok_or_else(|| "No repair session found for tab.".to_string())?;
+        let report = rec
+            .report
+            .ok_or_else(|| "Run repair before exporting a full recovery report.".to_string())?;
+        crate::recovery::validate_report_destination(
+            Path::new(&report.input_path),
+            Path::new(&dest_path),
+        )?;
+        let content = if format == "json" {
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        } else {
+            crate::recovery::format_recovery_human(&report)
+        };
+        std::fs::write(&dest_path, content).map_err(|e| format!("Failed writing report: {e}"))?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("export_repair_report task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -447,8 +521,30 @@ pub fn save_named_preset(
     state: State<'_, AppState>,
     name: String,
     recipe: EncodeRecipe,
+    id: Option<String>,
+    playground_only: Option<bool>,
 ) -> Result<NamedPreset, String> {
-    state.service.save_named_preset(&name, &recipe)
+    if id.is_none() && playground_only.is_none() {
+        state.service.save_named_preset(&name, &recipe)
+    } else {
+        state.service.save_named_preset_with_options(
+            id.as_deref(),
+            &name,
+            &recipe,
+            playground_only.unwrap_or(false),
+        )
+    }
+}
+
+#[tauri::command]
+pub fn set_named_preset_playground_only(
+    state: State<'_, AppState>,
+    id: String,
+    playground_only: bool,
+) -> Result<NamedPreset, String> {
+    state
+        .service
+        .set_named_preset_playground_only(&id, playground_only)
 }
 
 #[tauri::command]
@@ -1079,122 +1175,154 @@ pub fn stop_live_preview(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn get_live_comparison_bundle(
+pub async fn get_live_comparison_bundle(
     state: State<'_, AppState>,
     include_delta: Option<bool>,
     delta_gain: Option<f64>,
 ) -> Result<LiveComparisonBundle, String> {
-    Ok(state
-        .scheduler
-        .previews
-        .get_live_comparison_bundle(include_delta.unwrap_or(false), delta_gain.unwrap_or(4.0)))
+    let previews = state.scheduler.previews.clone();
+    tokio::task::spawn_blocking(move || {
+        Ok(previews.get_live_comparison_bundle(
+            include_delta.unwrap_or(false),
+            delta_gain.unwrap_or(4.0),
+        ))
+    })
+    .await
+    .map_err(|e| format!("get_live_comparison_bundle task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn get_persistent_live_comparison_bundle(
+pub async fn get_persistent_live_comparison_bundle(
     state: State<'_, AppState>,
     job_id: String,
     timestamp_secs: Option<f64>,
     delta_gain: Option<f64>,
 ) -> Result<LiveComparisonBundle, String> {
-    let job = state
-        .scheduler
-        .db
-        .get_job(&job_id)?
-        .ok_or_else(|| format!("Job not found: {job_id}"))?;
-    let (partial, _, current_time) = state
-        .scheduler
-        .previews
-        .active_encode_preview_sources(&job_id);
-    let (partial_path, _) =
-        partial.ok_or_else(|| "Waiting for the encoder to create its output file".to_string())?;
-    let target = timestamp_secs.unwrap_or_else(|| (current_time - 0.25).max(0.0));
-    let (original, _, encoded, matched_ts) = state.comparison_decoder.decode_pair_at(
-        Path::new(&job.source_path),
-        &partial_path,
-        target,
-        target,
-        640,
-    )?;
-    let encoded_jpeg = rgba_frame_to_jpeg(encoded)?;
-    let original_jpeg = rgba_frame_to_jpeg(original)?;
-    let (delta_data_url, mae_pct, psnr_db) = if let Some(gain) = delta_gain {
-        let (delta, mae, psnr) =
-            crate::preview::compute_frame_delta_jpeg(&original_jpeg, &encoded_jpeg, gain)?;
-        (
-            Some(crate::preview::jpeg_data_url(&delta)),
-            Some(mae),
-            Some(psnr),
-        )
-    } else {
-        (None, None, None)
-    };
-    Ok(LiveComparisonBundle {
-        info: Some(LivePreviewInfo {
-            job_id,
-            active: true,
-            mode: "libmpv_direct".to_string(),
-            media_time_secs: matched_ts,
-            encoded_secs: current_time.max(matched_ts),
-            seek_target_secs: timestamp_secs,
-            waiting_first_frame: false,
-            frame_seq: 0,
-            worker_pid: None,
-            limitation: None,
-        }),
-        matched_ts_secs: Some(matched_ts),
-        enc_data_url: Some(crate::preview::jpeg_data_url(&encoded_jpeg)),
-        orig_data_url: Some(crate::preview::jpeg_data_url(&original_jpeg)),
-        delta_data_url,
-        mae_pct,
-        psnr_db,
+    let sched = state.scheduler.clone();
+    let decoder = state.comparison_decoder.clone();
+    tokio::task::spawn_blocking(move || {
+        let job = sched
+            .db
+            .get_job(&job_id)?
+            .ok_or_else(|| format!("Job not found: {job_id}"))?;
+        let (partial, _, current_time) = sched.previews.active_encode_preview_sources(&job_id);
+        let (partial_path, _) =
+            partial.ok_or_else(|| "Waiting for the encoder to create its output file".to_string())?;
+        let target = timestamp_secs.unwrap_or_else(|| (current_time - 0.25).max(0.0));
+        let (original, _, encoded, matched_ts) = decoder.decode_pair_at(
+            Path::new(&job.source_path),
+            &partial_path,
+            target,
+            target,
+            640,
+        )?;
+        let encoded_jpeg = rgba_frame_to_jpeg(encoded)?;
+        let original_jpeg = rgba_frame_to_jpeg(original)?;
+        let (delta_data_url, mae_pct, psnr_db) = if let Some(gain) = delta_gain {
+            let (delta, mae, psnr) =
+                crate::preview::compute_frame_delta_jpeg(&original_jpeg, &encoded_jpeg, gain)?;
+            (
+                Some(crate::preview::jpeg_data_url(&delta)),
+                Some(mae),
+                Some(psnr),
+            )
+        } else {
+            (None, None, None)
+        };
+        Ok(LiveComparisonBundle {
+            info: Some(LivePreviewInfo {
+                job_id,
+                active: true,
+                mode: "libmpv_direct".to_string(),
+                media_time_secs: matched_ts,
+                encoded_secs: current_time.max(matched_ts),
+                seek_target_secs: timestamp_secs,
+                waiting_first_frame: false,
+                frame_seq: 0,
+                worker_pid: None,
+                limitation: None,
+            }),
+            matched_ts_secs: Some(matched_ts),
+            enc_data_url: Some(crate::preview::jpeg_data_url(&encoded_jpeg)),
+            orig_data_url: Some(crate::preview::jpeg_data_url(&original_jpeg)),
+            delta_data_url,
+            mae_pct,
+            psnr_db,
+        })
     })
+    .await
+    .map_err(|e| format!("get_persistent_live_comparison_bundle task failed: {e}"))?
 }
 
 /// One explicit stopped-frame inspection for installations without libmpv.
 /// This is intentionally command-driven rather than polled, so it never launches
 /// recurring FFmpeg processes for live playback.
 #[tauri::command]
-pub fn get_live_comparison_snapshot(
+pub async fn get_live_comparison_snapshot(
     state: State<'_, AppState>,
     job_id: String,
     timestamp_secs: Option<f64>,
     delta_gain: Option<f64>,
 ) -> Result<LiveComparisonBundle, String> {
-    let job = state.scheduler.db.get_job(&job_id)?.ok_or_else(|| format!("Job not found: {job_id}"))?;
-    let (partial, _, current_time) = state.scheduler.previews.active_encode_preview_sources(&job_id);
-    let (partial_path, _) = partial.ok_or_else(|| "The active output file is not available yet".to_string())?;
-    let ffmpeg = state.scheduler.tool_status.lock().ok()
-        .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffmpeg_path)))
-        .ok_or_else(|| "ffmpeg is not configured".to_string())?;
-    let ts = timestamp_secs.unwrap_or_else(|| (current_time - 0.25).max(0.0));
-    let enc_jpeg = state.scheduler.previews.decode_comparison_frame(&ffmpeg, &partial_path, ts, false)?;
-    let orig_jpeg = state.scheduler.previews.decode_comparison_frame(&ffmpeg, Path::new(&job.source_path), ts, false)?;
-    let (delta_data_url, mae_pct, psnr_db) = if let Some(gain) = delta_gain {
-        let (delta, mae, psnr) = crate::preview::compute_frame_delta_jpeg(&orig_jpeg, &enc_jpeg, gain)?;
-        (Some(crate::preview::jpeg_data_url(&delta)), Some(mae), Some(psnr))
-    } else { (None, None, None) };
-    let active = job.status == JobStatus::Encoding;
-    Ok(LiveComparisonBundle {
-        info: Some(LivePreviewInfo {
-            job_id,
-            active,
-            mode: "ffmpeg_snapshot".to_string(),
-            media_time_secs: ts,
-            encoded_secs: current_time,
-            seek_target_secs: timestamp_secs,
-            waiting_first_frame: false,
-            frame_seq: 0,
-            worker_pid: None,
-            limitation: Some("Still frame inspection; live playback requires a native decoder.".to_string()),
-        }),
-        matched_ts_secs: Some(ts),
-        enc_data_url: Some(crate::preview::jpeg_data_url(&enc_jpeg)),
-        orig_data_url: Some(crate::preview::jpeg_data_url(&orig_jpeg)),
-        delta_data_url,
-        mae_pct,
-        psnr_db,
+    let sched = state.scheduler.clone();
+    tokio::task::spawn_blocking(move || {
+        let job = sched
+            .db
+            .get_job(&job_id)?
+            .ok_or_else(|| format!("Job not found: {job_id}"))?;
+        let (partial, _, current_time) = sched.previews.active_encode_preview_sources(&job_id);
+        let (partial_path, _) =
+            partial.ok_or_else(|| "The active output file is not available yet".to_string())?;
+        let ffmpeg = sched
+            .tool_status
+            .lock()
+            .ok()
+            .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffmpeg_path)))
+            .ok_or_else(|| "ffmpeg is not configured".to_string())?;
+        let ts = timestamp_secs.unwrap_or_else(|| (current_time - 0.25).max(0.0));
+        let enc_jpeg = sched
+            .previews
+            .decode_comparison_frame(&ffmpeg, &partial_path, ts, false)?;
+        let orig_jpeg = sched
+            .previews
+            .decode_comparison_frame(&ffmpeg, Path::new(&job.source_path), ts, false)?;
+        let (delta_data_url, mae_pct, psnr_db) = if let Some(gain) = delta_gain {
+            let (delta, mae, psnr) =
+                crate::preview::compute_frame_delta_jpeg(&orig_jpeg, &enc_jpeg, gain)?;
+            (
+                Some(crate::preview::jpeg_data_url(&delta)),
+                Some(mae),
+                Some(psnr),
+            )
+        } else {
+            (None, None, None)
+        };
+        let active = job.status == JobStatus::Encoding;
+        Ok(LiveComparisonBundle {
+            info: Some(LivePreviewInfo {
+                job_id,
+                active,
+                mode: "ffmpeg_snapshot".to_string(),
+                media_time_secs: ts,
+                encoded_secs: current_time,
+                seek_target_secs: timestamp_secs,
+                waiting_first_frame: false,
+                frame_seq: 0,
+                worker_pid: None,
+                limitation: Some(
+                    "Still frame inspection; live playback requires a native decoder.".to_string(),
+                ),
+            }),
+            matched_ts_secs: Some(ts),
+            enc_data_url: Some(crate::preview::jpeg_data_url(&enc_jpeg)),
+            orig_data_url: Some(crate::preview::jpeg_data_url(&orig_jpeg)),
+            delta_data_url,
+            mae_pct,
+            psnr_db,
+        })
     })
+    .await
+    .map_err(|e| format!("get_live_comparison_snapshot task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1216,31 +1344,35 @@ pub fn release_persistent_comparison_decoder(state: State<'_, AppState>) -> Resu
 }
 
 #[tauri::command]
-pub fn seek_live_preview(
+pub async fn seek_live_preview(
     state: State<'_, AppState>,
     job_id: String,
     timestamp_secs: Option<f64>,
     include_delta: Option<bool>,
     delta_gain: Option<f64>,
 ) -> Result<LiveComparisonBundle, String> {
-    let ffmpeg_path = state
-        .scheduler
-        .tool_status
-        .lock()
-        .ok()
-        .and_then(|t| {
-            t.capabilities
-                .as_ref()
-                .map(|c| PathBuf::from(&c.ffmpeg_path))
-        })
-        .ok_or_else(|| "ffmpeg is not configured".to_string())?;
-    state.scheduler.previews.seek_live_preview(
-        ffmpeg_path,
-        job_id,
-        timestamp_secs,
-        include_delta.unwrap_or(false),
-        delta_gain.unwrap_or(4.0),
-    )
+    let sched = state.scheduler.clone();
+    tokio::task::spawn_blocking(move || {
+        let ffmpeg_path = sched
+            .tool_status
+            .lock()
+            .ok()
+            .and_then(|t| {
+                t.capabilities
+                    .as_ref()
+                    .map(|c| PathBuf::from(&c.ffmpeg_path))
+            })
+            .ok_or_else(|| "ffmpeg is not configured".to_string())?;
+        sched.previews.seek_live_preview(
+            ffmpeg_path,
+            job_id,
+            timestamp_secs,
+            include_delta.unwrap_or(false),
+            delta_gain.unwrap_or(4.0),
+        )
+    })
+    .await
+    .map_err(|e| format!("seek_live_preview task failed: {e}"))?
 }
 
 fn rgba_frame_to_jpeg(frame: image::RgbaImage) -> Result<Vec<u8>, String> {
@@ -1287,7 +1419,7 @@ fn decode_pair_with_mpv(
 }
 
 #[tauri::command]
-pub fn get_sample_comparison_pair(
+pub async fn get_sample_comparison_pair(
     state: State<'_, AppState>,
     source_path: String,
     encoded_path: String,
@@ -1297,91 +1429,95 @@ pub fn get_sample_comparison_pair(
     include_delta: bool,
     delta_gain: Option<f64>,
 ) -> Result<FrameComparisonPair, String> {
-    let preview_canon = state
-        .scheduler
-        .previews
-        .preview_dir
-        .canonicalize()
-        .unwrap_or_else(|_| state.scheduler.previews.preview_dir.clone());
-    let validate_path = |raw: &str| -> Result<PathBuf, String> {
-        let target = Path::new(raw);
-        let canon = target.canonicalize().map_err(|e| e.to_string())?;
-        if canon.starts_with(&preview_canon)
-            || state.scheduler.db.is_authorized_job_media_path(raw, true)?
-        {
-            Ok(canon)
-        } else {
-            Err("Path is not an authorized preview or job media path.".to_string())
-        }
-    };
+    let sched = state.scheduler.clone();
+    let decoder = state.comparison_decoder.clone();
+    tokio::task::spawn_blocking(move || {
+        let preview_canon = sched
+            .previews
+            .preview_dir
+            .canonicalize()
+            .unwrap_or_else(|_| sched.previews.preview_dir.clone());
+        let validate_path = |raw: &str| -> Result<PathBuf, String> {
+            let target = Path::new(raw);
+            let canon = target.canonicalize().map_err(|e| e.to_string())?;
+            if canon.starts_with(&preview_canon)
+                || sched.db.is_authorized_job_media_path(raw, true)?
+            {
+                Ok(canon)
+            } else {
+                Err("Path is not an authorized preview or job media path.".to_string())
+            }
+        };
 
-    let src_canon = validate_path(&source_path)?;
-    let enc_canon = validate_path(&encoded_path)?;
+        let src_canon = validate_path(&source_path)?;
+        let enc_canon = validate_path(&encoded_path)?;
 
-    if let Ok(pair) = decode_pair_with_mpv(
-        &state.comparison_decoder,
-        &src_canon,
-        &enc_canon,
-        orig_ts,
-        enc_ts,
-        full_resolution,
-        include_delta,
-        delta_gain.unwrap_or(4.0),
-    ) {
-        return Ok(pair);
-    }
-
-    let ffmpeg_path = state
-        .scheduler
-        .tool_status
-        .lock()
-        .ok()
-        .and_then(|t| {
-            t.capabilities
-                .as_ref()
-                .map(|c| PathBuf::from(&c.ffmpeg_path))
-        })
-        .ok_or_else(|| {
-            "ffmpeg is not configured and libmpv could not decode this comparison".to_string()
-        })?;
-
-    let orig_bytes = state.scheduler.previews.decode_comparison_frame(
-        &ffmpeg_path,
-        &src_canon,
-        orig_ts,
-        full_resolution,
-    )?;
-    let enc_bytes = state.scheduler.previews.decode_comparison_frame(
-        &ffmpeg_path,
-        &enc_canon,
-        enc_ts,
-        full_resolution,
-    )?;
-
-    let (delta_data_url, mae_pct, psnr_db) = if include_delta {
-        match crate::preview::compute_frame_delta_jpeg(
-            &orig_bytes,
-            &enc_bytes,
+        if let Ok(pair) = decode_pair_with_mpv(
+            &decoder,
+            &src_canon,
+            &enc_canon,
+            orig_ts,
+            enc_ts,
+            full_resolution,
+            include_delta,
             delta_gain.unwrap_or(4.0),
         ) {
-            Ok((dj, mae, psnr)) => (
-                Some(crate::preview::jpeg_data_url(&dj)),
-                Some(mae),
-                Some(psnr),
-            ),
-            Err(_) => (None, None, None),
+            return Ok(pair);
         }
-    } else {
-        (None, None, None)
-    };
 
-    Ok(FrameComparisonPair {
-        orig_data_url: crate::preview::jpeg_data_url(&orig_bytes),
-        enc_data_url: crate::preview::jpeg_data_url(&enc_bytes),
-        delta_data_url,
-        mae_pct,
-        psnr_db,
+        let ffmpeg_path = sched
+            .tool_status
+            .lock()
+            .ok()
+            .and_then(|t| {
+                t.capabilities
+                    .as_ref()
+                    .map(|c| PathBuf::from(&c.ffmpeg_path))
+            })
+            .ok_or_else(|| {
+                "ffmpeg is not configured and libmpv could not decode this comparison".to_string()
+            })?;
+
+        let orig_bytes = sched.previews.decode_comparison_frame(
+            &ffmpeg_path,
+            &src_canon,
+            orig_ts,
+            full_resolution,
+        )?;
+        let enc_bytes = sched.previews.decode_comparison_frame(
+            &ffmpeg_path,
+            &enc_canon,
+            enc_ts,
+            full_resolution,
+        )?;
+
+        let (delta_data_url, mae_pct, psnr_db) = if include_delta {
+            match crate::preview::compute_frame_delta_jpeg(
+                &orig_bytes,
+                &enc_bytes,
+                delta_gain.unwrap_or(4.0),
+            ) {
+                Ok((dj, mae, psnr)) => (
+                    Some(crate::preview::jpeg_data_url(&dj)),
+                    Some(mae),
+                    Some(psnr),
+                ),
+                Err(_) => (None, None, None),
+            }
+        } else {
+            (None, None, None)
+        };
+
+        Ok(FrameComparisonPair {
+            orig_data_url: crate::preview::jpeg_data_url(&orig_bytes),
+            enc_data_url: crate::preview::jpeg_data_url(&enc_bytes),
+            delta_data_url,
+            mae_pct,
+            psnr_db,
+        })
     })
+    .await
+    .map_err(|e| format!("get_sample_comparison_pair task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1764,61 +1900,73 @@ pub fn run_tab_repair_diagnosis(
     queue_id: String,
     job_id: String,
 ) -> Result<(), String> {
+    let Some(run_guard) = ActiveKeyGuard::try_acquire(&ACTIVE_TAB_REPAIR_DIAG_JOBS, job_id.clone())
+    else {
+        return Ok(());
+    };
     let job = state
         .scheduler
         .db
         .get_job(&job_id)?
         .ok_or_else(|| "Resource not found".to_string())?;
-    let mut repair_map: HashMap<String, TabRepairItemState> = state
-        .scheduler
-        .db
-        .get_workspace_json("ws_tab_repair_items")?;
-    let now = Utc::now().timestamp();
-    repair_map.insert(
-        job_id.clone(),
-        TabRepairItemState {
-            job_id: job_id.clone(),
-            queue_id: queue_id.clone(),
-            status: "diagnosing".to_string(),
-            diagnosis: None,
-            output_path: None,
-            report: None,
+    {
+        let _items_lock = tab_repair_items_lock()
+            .lock()
+            .map_err(|e| e.to_string())?;
+        let mut repair_map: HashMap<String, TabRepairItemState> = state
+            .scheduler
+            .db
+            .get_workspace_json("ws_tab_repair_items")?;
+        let now = Utc::now().timestamp();
+        repair_map.insert(
+            job_id.clone(),
+            TabRepairItemState {
+                job_id: job_id.clone(),
+                queue_id: queue_id.clone(),
+                status: "diagnosing".to_string(),
+                diagnosis: None,
+                output_path: None,
+                report: None,
                 output_bytes: None,
                 preview_sheet_filename: None,
-            error: None,
-            updated_at: now,
-        },
-    );
-    state
-        .scheduler
-        .db
-        .set_workspace_json("ws_tab_repair_items", &repair_map)?;
+                error: None,
+                updated_at: now,
+            },
+        );
+        state
+            .scheduler
+            .db
+            .set_workspace_json("ws_tab_repair_items", &repair_map)?;
+    }
     state.scheduler.emit_snapshot_changed();
 
     let svc = state.service.clone();
     let sched = state.scheduler.clone();
     std::thread::spawn(move || {
+        let _run_guard = run_guard;
         if let Err(err) = svc.run_tab_repair_diagnosis(&queue_id, &job.id) {
-            let mut rmap: HashMap<String, TabRepairItemState> = sched
-                .db
-                .get_workspace_json("ws_tab_repair_items")
-                .unwrap_or_default();
-            rmap.insert(
-                job.id.clone(),
-                TabRepairItemState {
-                    job_id: job.id,
-                    queue_id,
-                    status: "failed".to_string(),
-                    diagnosis: None,
-                    output_path: None,
-                    report: None,
-                output_bytes: None,
-                preview_sheet_filename: None,
-                    error: Some(err),
-                    updated_at: Utc::now().timestamp(),
-                },
-            );
-            let _ = sched.db.set_workspace_json("ws_tab_repair_items", &rmap);
+            if let Ok(_items_lock) = tab_repair_items_lock().lock() {
+                let mut rmap: HashMap<String, TabRepairItemState> = sched
+                    .db
+                    .get_workspace_json("ws_tab_repair_items")
+                    .unwrap_or_default();
+                rmap.insert(
+                    job.id.clone(),
+                    TabRepairItemState {
+                        job_id: job.id,
+                        queue_id,
+                        status: "failed".to_string(),
+                        diagnosis: None,
+                        output_path: None,
+                        report: None,
+                        output_bytes: None,
+                        preview_sheet_filename: None,
+                        error: Some(err),
+                        updated_at: Utc::now().timestamp(),
+                    },
+                );
+                let _ = sched.db.set_workspace_json("ws_tab_repair_items", &rmap);
+            }
             sched.emit_snapshot_changed();
         }
     });
@@ -1831,56 +1979,70 @@ pub fn run_tab_repair_execute(
     queue_id: String,
     job_ids: Vec<String>,
 ) -> Result<(), String> {
+    let Some(run_guard) = ActiveKeyGuard::try_acquire_many(&ACTIVE_TAB_REPAIR_EXEC_JOBS, &job_ids)
+    else {
+        return Ok(());
+    };
+    let active_job_ids = run_guard.keys.clone();
     let ts = state.scheduler.refresh_tools(false);
     if ts.capabilities.is_none() {
         return Err("FFmpeg and ffprobe are required before running recovery.".to_string());
     }
-    let mut repair_map: HashMap<String, TabRepairItemState> = state
-        .scheduler
-        .db
-        .get_workspace_json("ws_tab_repair_items")?;
-    for jid in &job_ids {
-        let entry = repair_map
-            .entry(jid.clone())
-            .or_insert_with(|| TabRepairItemState {
-                job_id: jid.clone(),
-                queue_id: queue_id.clone(),
-                status: "repairing".to_string(),
-                diagnosis: None,
-                output_path: None,
-                report: None,
-                output_bytes: None,
-                preview_sheet_filename: None,
-                error: None,
-                updated_at: Utc::now().timestamp(),
-            });
-        entry.status = "repairing".to_string();
-        entry.error = None;
-        entry.updated_at = Utc::now().timestamp();
+    {
+        let _items_lock = tab_repair_items_lock()
+            .lock()
+            .map_err(|e| e.to_string())?;
+        let mut repair_map: HashMap<String, TabRepairItemState> = state
+            .scheduler
+            .db
+            .get_workspace_json("ws_tab_repair_items")?;
+        for jid in &active_job_ids {
+            let entry = repair_map
+                .entry(jid.clone())
+                .or_insert_with(|| TabRepairItemState {
+                    job_id: jid.clone(),
+                    queue_id: queue_id.clone(),
+                    status: "repairing".to_string(),
+                    diagnosis: None,
+                    output_path: None,
+                    report: None,
+                    output_bytes: None,
+                    preview_sheet_filename: None,
+                    error: None,
+                    updated_at: Utc::now().timestamp(),
+                });
+            entry.status = "repairing".to_string();
+            entry.error = None;
+            entry.updated_at = Utc::now().timestamp();
+        }
+        state
+            .scheduler
+            .db
+            .set_workspace_json("ws_tab_repair_items", &repair_map)?;
     }
-    state
-        .scheduler
-        .db
-        .set_workspace_json("ws_tab_repair_items", &repair_map)?;
     state.scheduler.emit_snapshot_changed();
 
     let svc = state.service.clone();
     std::thread::spawn(move || {
-        let _ = svc.run_tab_repair_execute(&queue_id, &job_ids);
+        let _run_guard = run_guard;
+        let _ = svc.run_tab_repair_execute(&queue_id, &active_job_ids);
     });
     Ok(())
 }
 
 #[tauri::command]
-pub fn export_tab_repair_report(
+pub async fn export_tab_repair_report(
     state: State<'_, AppState>,
     job_id: String,
     dest_path: String,
     format: String,
 ) -> Result<(), String> {
-    state
-        .service
-        .export_tab_repair_report(&job_id, &dest_path, &format)
+    let svc = state.service.clone();
+    tokio::task::spawn_blocking(move || {
+        svc.export_tab_repair_report(&job_id, &dest_path, &format)
+    })
+    .await
+    .map_err(|e| format!("export_tab_repair_report task failed: {e}"))?
 }
 
 // ============================================================================
@@ -1893,47 +2055,49 @@ pub fn clear_hash_cache(state: State<'_, AppState>) -> Result<usize, String> {
 }
 
 #[tauri::command]
-pub fn read_local_media_preview(
+pub async fn read_local_media_preview(
     state: State<'_, AppState>,
     media_path: String,
 ) -> Result<Response, String> {
-    let target = Path::new(&media_path);
-    let canon = target.canonicalize().map_err(|e| e.to_string())?;
-    let thumb_root = crate::analysis::analysis_cache_dir(&state.scheduler.db)
-        .canonicalize()
-        .ok();
-    let face_crops_root = state
-        .scheduler
-        .db
-        .app_data_dir
-        .join("library")
-        .join("face_crops")
-        .canonicalize()
-        .ok();
-    let in_thumb = thumb_root.map(|r| canon.starts_with(r)).unwrap_or(false);
-    let in_faces = face_crops_root
-        .map(|r| canon.starts_with(r))
-        .unwrap_or(false);
-    let allowed = in_thumb
-        || in_faces
-        || state
-            .scheduler
-            .db
-            .is_authorized_job_media_path(&media_path, false)?;
-    if !allowed {
-        return Err("Unauthorized media preview path.".to_string());
-    }
-    let bytes = crate::cache_crypto::read_cache_file_bytes(&state.scheduler.db.app_data_dir, &canon)
-        .map_err(|e| format!("Failed reading image preview: {e}"))?;
-    Ok(Response::new(bytes))
+    let db = state.scheduler.db.clone();
+    tokio::task::spawn_blocking(move || {
+        let target = Path::new(&media_path);
+        let canon = target.canonicalize().map_err(|e| e.to_string())?;
+        let thumb_root = crate::analysis::analysis_cache_dir(&db)
+            .canonicalize()
+            .ok();
+        let face_crops_root = db
+            .app_data_dir
+            .join("library")
+            .join("face_crops")
+            .canonicalize()
+            .ok();
+        let in_thumb = thumb_root.map(|r| canon.starts_with(r)).unwrap_or(false);
+        let in_faces = face_crops_root
+            .map(|r| canon.starts_with(r))
+            .unwrap_or(false);
+        let allowed =
+            in_thumb || in_faces || db.is_authorized_job_media_path(&media_path, false)?;
+        if !allowed {
+            return Err("Unauthorized media preview path.".to_string());
+        }
+        let bytes = crate::cache_crypto::read_cache_file_bytes(&db.app_data_dir, &canon)
+            .map_err(|e| format!("Failed reading image preview: {e}"))?;
+        Ok(Response::new(bytes))
+    })
+    .await
+    .map_err(|e| format!("read_local_media_preview task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn tab_get_organize_overview(
+pub async fn tab_get_organize_overview(
     state: State<'_, AppState>,
     queue_id: String,
 ) -> Result<TabOrganizeOverview, String> {
-    state.service.tab_get_organize_overview(&queue_id)
+    let svc = state.service.clone();
+    tokio::task::spawn_blocking(move || svc.tab_get_organize_overview(&queue_id))
+        .await
+        .map_err(|e| format!("tab_get_organize_overview task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1942,6 +2106,11 @@ pub async fn tab_extract_watermarks(
     app: tauri::AppHandle,
     queue_id: String,
 ) -> Result<usize, String> {
+    let Some(_run_guard) =
+        ActiveKeyGuard::try_acquire(&ACTIVE_TAB_WATERMARK_QUEUES, queue_id.clone())
+    else {
+        return Err("Watermark extraction is already running for this tab.".to_string());
+    };
     let jobs = state.scheduler.db.list_jobs_for_queue(&queue_id)?;
     let (ff, fp_opt) = {
         let ts = state
@@ -3484,6 +3653,7 @@ pub fn warm_tab_posters(
             total: count,
             emitted: false,
         };
+        let mut initial_job_files = Some(job_files);
         let mut pending: std::collections::VecDeque<JobRecord> = candidates.into_iter().collect();
         let mut done_count: usize = 0;
         let mut extracted_count: usize = 0;
@@ -3538,7 +3708,7 @@ pub fn warm_tab_posters(
                     completed_job_id: None,
                     error_job_id: None,
                     error_message: None,
-                    job_files: job_files.clone(),
+                    job_files: initial_job_files.take().unwrap_or_default(),
                 },
             );
 
@@ -3575,7 +3745,7 @@ pub fn warm_tab_posters(
                             completed_job_id: Some(job.id.clone()),
                             error_job_id: None,
                             error_message: None,
-                            job_files: job_files.clone(),
+                            job_files: Vec::new(),
                         },
                     );
                     if !res.cached {
@@ -3604,7 +3774,7 @@ pub fn warm_tab_posters(
                             completed_job_id: None,
                             error_job_id: Some(job.id.clone()),
                             error_message: Some(err),
-                            job_files: job_files.clone(),
+                            job_files: Vec::new(),
                         },
                     );
                 }
