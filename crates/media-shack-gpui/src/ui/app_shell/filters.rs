@@ -778,6 +778,24 @@ impl MediaShackApp {
                         self.palette.delete_source_modal = None;
                         changed = true;
                     }
+                    if self
+                        .palette
+                        .delete_output_modal
+                        .as_ref()
+                        .is_some_and(|m| !m.busy)
+                    {
+                        self.palette.delete_output_modal = None;
+                        changed = true;
+                    }
+                    if self
+                        .palette
+                        .dequeue_jobs_modal
+                        .as_ref()
+                        .is_some_and(|m| !m.busy)
+                    {
+                        self.palette.dequeue_jobs_modal = None;
+                        changed = true;
+                    }
                     if self.palette.save_name_kind.take().is_some() {
                         changed = true;
                     }
@@ -899,6 +917,8 @@ impl MediaShackApp {
                         && !self.library_view_active
                         && self.palette.rename_video_job_id.is_none()
                         && self.palette.delete_source_modal.is_none()
+                        && self.palette.delete_output_modal.is_none()
+                        && self.palette.dequeue_jobs_modal.is_none()
                         && self.palette.rename_tab_id.is_none()
                         && self.palette.save_name_kind.is_none() =>
                 {
@@ -914,6 +934,8 @@ impl MediaShackApp {
                         && !self.library_view_active
                         && self.palette.rename_video_job_id.is_none()
                         && self.palette.delete_source_modal.is_none()
+                        && self.palette.delete_output_modal.is_none()
+                        && self.palette.dequeue_jobs_modal.is_none()
                         && self.palette.rename_tab_id.is_none()
                         && self.palette.save_name_kind.is_none() =>
                 {

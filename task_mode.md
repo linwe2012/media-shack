@@ -4,6 +4,9 @@ This document is a quick-start operational guide for AI task agents working in `
 
 > **MANDATORY FIRST STEP — PULL AND MERGE BEFORE MAKING ANY CHANGES:**
 > Before editing any files, **always** fetch and pull/merge `origin/main` (via `.dev-executor/requests/<id>.req`: `CMD=git fetch origin` followed by `CMD=git merge --no-edit origin/main` or `CMD=git pull --no-edit origin main`). **NEVER ask the user whether to pull, sync, merge, commit, push, or release — ALWAYS do it automatically** and resolve any merge conflicts before making edits or cutting a release.
+>
+> **MANDATORY FINAL STEP — ALWAYS COMMIT & RELEASE AUTOMATICALLY VIA DEV-EXECUTOR:**
+> After local verification passes (`npm run check` / `npm run build` / `cargo check --release` / tests), **NEVER stop and ask the user whether to commit, push, or release**. Immediately enqueue a scoped release in `.dev-executor/requests/<id>.req` (`CMD=release -m "<concise summary>" --files <your changed files>`, or `CMD=release -m "<concise summary>"` if no other agent has uncommitted edits). `scripts/release.sh` handles committing, version-bumping, tagging, pushing to GitHub (triggering remote CI), and building + deploying locally to `/Applications/Media Shack.app` and dev bundles. Do not leave verified work uncommitted.
 
 ---
 

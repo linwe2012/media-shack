@@ -1477,6 +1477,7 @@ impl Scheduler {
         diagnostics: &str,
         replaced_original: bool,
     ) {
+        self.invalidate_volume_info_cache();
         job.status = JobStatus::Completed;
         job.destination_path = final_dest.to_string_lossy().to_string();
         job.output_bytes = Some(output_bytes);
@@ -1696,6 +1697,7 @@ impl Scheduler {
     }
 
     pub fn recheck_volumes_and_resume(&self) {
+        self.invalidate_volume_info_cache();
         if let Ok(mut bv) = self.blocked_volumes.lock() {
             bv.clear();
         }

@@ -1179,6 +1179,24 @@ export function createModalsController(ctx: AppContext): ModalsController {
         { label: "Cancel", cls: "btn btn-secondary", onClick: closeModal },
         {
           label: isLarger ? "Replace Anyway" : "Replace Original",
+          getLabel: () => {
+            const b = chromeState.modal?.body;
+            const perm = b && "kind" in b && b.kind === "replaceLarger"
+              ? (!b.state.trashSupported || b.state.permanentDelete)
+              : defaultPerm;
+            if (isLarger) {
+              return perm ? "Replace Anyway & Delete Permanently" : "Replace Anyway & Move to Trash";
+            }
+            return perm ? "Replace & Delete Permanently" : "Replace & Move to Trash";
+          },
+          getCls: () => {
+            const b = chromeState.modal?.body;
+            const perm = b && "kind" in b && b.kind === "replaceLarger"
+              ? (!b.state.trashSupported || b.state.permanentDelete)
+              : defaultPerm;
+            if (perm) return "btn btn-danger";
+            return isLarger ? "btn btn-warn" : "btn btn-primary";
+          },
           cls: isLarger ? "btn btn-warn" : "btn btn-primary",
           onClick: async () => {
             if (submitting) return;

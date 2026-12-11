@@ -134,9 +134,7 @@ impl MediaShackApp {
                                     } else {
                                         None
                                     };
-                                    if this.backend.update_queue_tab(&next).is_ok() {
-                                        this.reload_meta_only(cx);
-                                    }
+                                    this.update_active_tab_async(next, cx);
                                 }))
                         })
                         .child(label)
@@ -237,13 +235,7 @@ impl MediaShackApp {
                                                 } else {
                                                     None
                                                 };
-                                                if this
-                                                    .backend
-                                                    .update_queue_tab(&next)
-                                                    .is_ok()
-                                                {
-                                                    this.reload_meta_only(cx);
-                                                }
+                                                this.update_active_tab_async(next, cx);
                                             },
                                         ))
                                         .child(lbl)
@@ -265,13 +257,7 @@ impl MediaShackApp {
                                                 let mut next = tab_fgs_toggle.clone();
                                                 next.recipe.film_grain_denoise =
                                                     !next.recipe.film_grain_denoise;
-                                                if this
-                                                    .backend
-                                                    .update_queue_tab(&next)
-                                                    .is_ok()
-                                                {
-                                                    this.reload_meta_only(cx);
-                                                }
+                                                this.update_active_tab_async(next, cx);
                                             },
                                         ))
                                     })
@@ -429,13 +415,7 @@ impl MediaShackApp {
                                                 } else {
                                                     None
                                                 };
-                                                if this
-                                                    .backend
-                                                    .update_queue_tab(&next)
-                                                    .is_ok()
-                                                {
-                                                    this.reload_meta_only(cx);
-                                                }
+                                                this.update_active_tab_async(next, cx);
                                             },
                                         ))
                                         .child(lbl)
@@ -503,9 +483,7 @@ impl MediaShackApp {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let mut next = tab_btn.clone();
                                     next.recipe.denoise_filter = val;
-                                    if this.backend.update_queue_tab(&next).is_ok() {
-                                        this.reload_meta_only(cx);
-                                    }
+                                    this.update_active_tab_async(next, cx);
                                 }))
                                 .child(lbl)
                         }))
@@ -625,9 +603,7 @@ impl MediaShackApp {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let mut next = tab_btn.clone();
                                     next.recipe.video_transform = val;
-                                    if this.backend.update_queue_tab(&next).is_ok() {
-                                        this.reload_meta_only(cx);
-                                    }
+                                    this.update_active_tab_async(next, cx);
                                 }))
                                 .child(lbl)
                         }))
@@ -691,9 +667,7 @@ impl MediaShackApp {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let mut next = tab_10bit.clone();
                                 next.recipe.ten_bit = !next.recipe.ten_bit;
-                                if this.backend.update_queue_tab(&next).is_ok() {
-                                    this.reload_meta_only(cx);
-                                }
+                                this.update_active_tab_async(next, cx);
                             }))
                             .child(
                                 div()
@@ -755,9 +729,7 @@ impl MediaShackApp {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let mut next = tab_tolerant.clone();
                                 next.recipe.tolerant_decode = !next.recipe.tolerant_decode;
-                                if this.backend.update_queue_tab(&next).is_ok() {
-                                    this.reload_meta_only(cx);
-                                }
+                                this.update_active_tab_async(next, cx);
                             }))
                             .child(
                                 div()
@@ -848,13 +820,7 @@ impl MediaShackApp {
                                                     this.transcode.custom_flags_input.update(cx, |s, cx| {
                                                         s.set_value(String::new(), window, cx);
                                                     });
-                                                    if this
-                                                        .backend
-                                                        .update_queue_tab(&next)
-                                                        .is_ok()
-                                                    {
-                                                        this.reload_meta_only(cx);
-                                                    }
+                                                    this.update_active_tab_async(next, cx);
                                                 },
                                             ))
                                             .child("Clear"),
@@ -911,13 +877,7 @@ impl MediaShackApp {
                                                     s.set_value(updated.clone().unwrap_or_default(), window, cx);
                                                 });
                                                 next.recipe.custom_flags = updated;
-                                                if this
-                                                    .backend
-                                                    .update_queue_tab(&next)
-                                                    .is_ok()
-                                                {
-                                                    this.reload_meta_only(cx);
-                                                }
+                                                this.update_active_tab_async(next, cx);
                                             },
                                         ))
                                         .child(format!("{} {lbl}", if on { "✓" } else { "+" }))
@@ -1012,9 +972,7 @@ impl MediaShackApp {
                                                         s.set_value(updated.clone().unwrap_or_default(), window, cx);
                                                     });
                                                     next.recipe.custom_flags = updated;
-                                                    if this.backend.update_queue_tab(&next).is_ok() {
-                                                        this.reload_meta_only(cx);
-                                                    }
+                                                    this.update_active_tab_async(next, cx);
                                                     cx.notify();
                                                 }))
                                                 .child(
@@ -1101,9 +1059,7 @@ impl MediaShackApp {
                                 let mut next = tab_force.clone();
                                 next.recipe.compat_overrides.force_override_gates =
                                     !next.recipe.compat_overrides.force_override_gates;
-                                if this.backend.update_queue_tab(&next).is_ok() {
-                                    this.reload_meta_only(cx);
-                                }
+                                this.update_active_tab_async(next, cx);
                             }))
                             .child(
                                 div()
@@ -1137,9 +1093,7 @@ impl MediaShackApp {
                                 let mut next = tab_deint.clone();
                                 next.recipe.compat_overrides.allow_deinterlace =
                                     !next.recipe.compat_overrides.allow_deinterlace;
-                                if this.backend.update_queue_tab(&next).is_ok() {
-                                    this.reload_meta_only(cx);
-                                }
+                                this.update_active_tab_async(next, cx);
                             }))
                             .child(
                                 div()
@@ -1173,9 +1127,7 @@ impl MediaShackApp {
                                 let mut next = tab_pix.clone();
                                 next.recipe.compat_overrides.allow_pix_fmt_convert =
                                     !next.recipe.compat_overrides.allow_pix_fmt_convert;
-                                if this.backend.update_queue_tab(&next).is_ok() {
-                                    this.reload_meta_only(cx);
-                                }
+                                this.update_active_tab_async(next, cx);
                             }))
                             .child(
                                 div()
@@ -1252,9 +1204,7 @@ impl MediaShackApp {
                                                         key == "sdr";
                                                     next.recipe.compat_overrides.allow_hdr_encode =
                                                         key == "hdr";
-                                                    if this.backend.update_queue_tab(&next).is_ok() {
-                                                        this.reload_meta_only(cx);
-                                                    }
+                                                    this.update_active_tab_async(next, cx);
                                                 }))
                                                 .child(lbl)
                                         }),
@@ -1274,9 +1224,7 @@ impl MediaShackApp {
                                     let mut next = tab_aac.clone();
                                     next.recipe.compat_overrides.allow_mp4_audio_aac_fallback =
                                         !next.recipe.compat_overrides.allow_mp4_audio_aac_fallback;
-                                    if this.backend.update_queue_tab(&next).is_ok() {
-                                        this.reload_meta_only(cx);
-                                    }
+                                    this.update_active_tab_async(next, cx);
                                 }))
                                 .child(
                                     div()
@@ -1299,9 +1247,7 @@ impl MediaShackApp {
                                     let mut next = tab_sub.clone();
                                     next.recipe.compat_overrides.allow_mp4_sub_mov_text_fallback =
                                         !next.recipe.compat_overrides.allow_mp4_sub_mov_text_fallback;
-                                    if this.backend.update_queue_tab(&next).is_ok() {
-                                        this.reload_meta_only(cx);
-                                    }
+                                    this.update_active_tab_async(next, cx);
                                 }))
                                 .child(
                                     div()
@@ -1324,9 +1270,7 @@ impl MediaShackApp {
                                     let mut next = tab_omit.clone();
                                     next.recipe.compat_overrides.omit_incompatible_tracks =
                                         !next.recipe.compat_overrides.omit_incompatible_tracks;
-                                    if this.backend.update_queue_tab(&next).is_ok() {
-                                        this.reload_meta_only(cx);
-                                    }
+                                    this.update_active_tab_async(next, cx);
                                 }))
                                 .child(
                                     div()

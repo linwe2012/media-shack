@@ -462,174 +462,11 @@ impl MediaShackApp {
                     .is_some_and(|p| !p.is_empty())));
         let jid_suspend = job.id.clone();
         let jid_retry_right = job.id.clone();
-        let can_open_delta = can_delta_inline
-            || (!job.source_path.starts_with("mock://") && job.staged_path.is_some());
-        let has_source_file =
-            !job.source_path.is_empty() && !job.source_path.starts_with("mock://");
         let can_replace_orig = job.status == JobStatus::Completed
             && job.cleanup_outcome != CleanupOutcome::Trashed
             && !job.destination_path.is_empty()
             && job.destination_path != job.source_path;
-        let can_compare_staged = recoverable
-            && (job.staged_path.is_some() || job.error_stage.as_deref() == Some("confirm_replace"));
-        let can_retry_preset = job.cleanup_outcome != CleanupOutcome::Trashed
-            && !(job.status == JobStatus::Completed
-                && job.output_mode == crate::models::OutputMode::ReplaceOriginal
-                && job.destination_path == job.source_path)
-            && !job.source_path.starts_with("mock://");
-        let saved_presets = if can_retry_preset {
-            collect_saved_preset_retry_options(self.meta.as_ref(), &job.recipe)
-        } else {
-            Vec::new()
-        };
-        let noticeably_larger =
-            can_retry_preset && is_noticeably_larger_job(&job, row_prog.as_ref());
-
-        // Overflow menu entries: (id, label, is_danger)
-        let mut overflow_items: Vec<(String, String, bool)> = Vec::new();
-        if noticeably_larger {
-            for pr in &saved_presets {
-                overflow_items.push((
-                    format!("retry-preset:{}:{}", pr.kind, pr.id),
-                    format!("Retry preset (Larger): {} ({})", pr.name, pr.summary),
-                    false,
-                ));
-            }
-        }
-        if job.status == JobStatus::Completed {
-            if can_open_delta && !can_delta_inline {
-                overflow_items.push((
-                    "compare".to_string(),
-                    "Delta (Compare Output)".to_string(),
-                    false,
-                ));
-            }
-            if can_replace_orig && replaced_sibling.is_some() {
-                overflow_items.push((
-                    "replace-orig".to_string(),
-                    "Replace original with this output…".to_string(),
-                    false,
-                ));
-            }
-            if has_source_file
-                && job.cleanup_outcome != CleanupOutcome::Trashed
-                && job.destination_path != job.source_path
-            {
-                overflow_items.push((
-                    "reveal-source".to_string(),
-                    "Reveal Original".to_string(),
-                    false,
-                ));
-            }
-            if !job.destination_path.is_empty() && !job.source_path.starts_with("mock://") {
-                overflow_items.push((
-                    "reveal-output".to_string(),
-                    "Reveal Output".to_string(),
-                    false,
-                ));
-            }
-            overflow_items.push((
-                "requeue".to_string(),
-                "Re-queue with current setup".to_string(),
-                false,
-            ));
-            if !noticeably_larger {
-                for pr in &saved_presets {
-                    overflow_items.push((
-                        format!("retry-preset:{}:{}", pr.kind, pr.id),
-                        format!("Retry preset: {} ({})", pr.name, pr.summary),
-                        false,
-                    ));
-                }
-            }
-            let has_deletable_output = job.cleanup_outcome != CleanupOutcome::Trashed
-                && !job.destination_path.is_empty()
-                && job.destination_path != job.source_path;
-            if has_deletable_output {
-                overflow_items.push((
-                    "delete-output-trash".to_string(),
-                    "Delete Output (Move to Trash)".to_string(),
-                    true,
-                ));
-                overflow_items.push((
-                    "delete-output-perm".to_string(),
-                    "Delete Output Permanently".to_string(),
-                    true,
-                ));
-                overflow_items.push((
-                    "remove-trash".to_string(),
-                    "Remove & Move Output to Trash".to_string(),
-                    true,
-                ));
-            }
-            overflow_items.push(("remove".to_string(), "Remove from Queue (Keep File)".to_string(), true));
-        } else {
-            if job.status == JobStatus::Failed && !recoverable && !job.recipe.tolerant_decode {
-                overflow_items.push((
-                    "retry-tolerant".to_string(),
-                    "Retry Tolerant (skip corrupt frames)".to_string(),
-                    false,
-                ));
-            }
-            if job.status != JobStatus::BelowSavingsTarget && job.status != JobStatus::Listed {
-                overflow_items.push((
-                    "requeue".to_string(),
-                    "Re-queue with current setup".to_string(),
-                    false,
-                ));
-            }
-            if !noticeably_larger {
-                for pr in &saved_presets {
-                    overflow_items.push((
-                        format!("retry-preset:{}:{}", pr.kind, pr.id),
-                        format!("Retry preset: {} ({})", pr.name, pr.summary),
-                        false,
-                    ));
-                }
-            }
-            if job.staged_path.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
-                overflow_items.push((
-                    "delete-output-trash".to_string(),
-                    "Delete Partial Output (Trash)".to_string(),
-                    true,
-                ));
-            }
-            if can_compare_staged {
-                overflow_items.push(("compare".to_string(), "Compare Staged".to_string(), false));
-            }
-            if has_source_file {
-                overflow_items.push((
-                    "reveal-source".to_string(),
-                    "Reveal Original".to_string(),
-                    false,
-                ));
-            }
-            if job.staged_path.is_some() && !job.source_path.starts_with("mock://") {
-                overflow_items.push((
-                    "reveal-staged".to_string(),
-                    "Reveal Output".to_string(),
-                    false,
-                ));
-            }
-            if !is_busy {
-                overflow_items.push(("remove".to_string(), "Remove from Queue".to_string(), true));
-            }
-        }
-        if !job.source_path.starts_with("mock://")
-            && !is_busy
-            && job.cleanup_outcome != CleanupOutcome::Trashed
-        {
-            overflow_items.push((
-                "rename-source".to_string(),
-                "Rename Source Video…".to_string(),
-                false,
-            ));
-            overflow_items.push((
-                "delete-source".to_string(),
-                "Delete Source Video…".to_string(),
-                true,
-            ));
-        }
+        let overflow_items = self.build_queue_row_menu_entries(&job, replaced_sibling.as_ref());
 
         // Error / Status reason subrow data
         let is_missing_source = self
@@ -1718,57 +1555,19 @@ impl MediaShackApp {
                                                 .child("⋯"),
                                         )
                                         .when(menu_open, |m| {
-                                            let job_for_menu = jid_menu_job.clone();
+                                            let menu_els = self.render_queue_row_menu_items(
+                                                &format!("qp-m-{row_i}"),
+                                                &jid_menu_job,
+                                                overflow_items,
+                                                cx,
+                                            );
                                             m.child(
                                                 deferred(
-                                                    dropdown_menu_surface(245.0)
+                                                    dropdown_menu_surface(260.0)
                                                         .absolute()
                                                         .top(px(24.0))
                                                         .right_0()
-                                                        .children(overflow_items.into_iter().map(
-                                                            |(act_id, act_lbl, is_danger)| {
-                                                                let j_act = job_for_menu.clone();
-                                                                let act_id_click = act_id.clone();
-                                                                div()
-                                                                    .id(SharedString::from(
-                                                                        format!(
-                                                                            "qp-m-{row_i}-{act_id}"
-                                                                        ),
-                                                                    ))
-                                                                    .px(px(8.0))
-                                                                    .py(px(5.0))
-                                                                    .rounded(px(6.0))
-                                                                    .cursor_pointer()
-                                                                    .hover(|s| {
-                                                                        s.bg(if is_danger {
-                                                                            Palette::danger_soft()
-                                                                        } else {
-                                                                            Palette::hover_bg()
-                                                                        })
-                                                                    })
-                                                                    .text_xs()
-                                                                    .text_color(if is_danger {
-                                                                        Palette::danger()
-                                                                    } else {
-                                                                        Palette::text()
-                                                                    })
-                                                                    .on_click(cx.listener(
-                                                                        move |this, _, window, cx| {
-                                                                            cx.stop_propagation();
-                                                                            this.queue_ui
-                                                                                .open_menu_job_id =
-                                                                                None;
-                                                                            this.handle_queue_row_overflow_action(
-                                                                                &j_act,
-                                                                                &act_id_click,
-                                                                                window,
-                                                                                cx,
-                                                                            );
-                                                                        },
-                                                                    ))
-                                                                    .child(act_lbl)
-                                                            },
-                                                        )),
+                                                        .children(menu_els),
                                                 )
                                                 .with_priority(3),
                                             )

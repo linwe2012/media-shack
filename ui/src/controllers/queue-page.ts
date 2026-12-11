@@ -1071,12 +1071,12 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
       if (job.status !== "completed" && job.status !== "below_savings_target" && job.status !== "listed") {
         overflowActions.push({ id: "requeue", label: "Re-queue with current setup", title: "Add this file back to the Queue with current setup", className: "btn btn-sm btn-secondary" });
       }
+      const srcKey = (job.source_path || "").trim();
+      const replacedSibling = srcKey ? replacedBySource.get(srcKey) : undefined;
       if (job.status === "completed") {
         const canReplaceOrig = job.cleanup_outcome !== "trashed" && Boolean(job.destination_path) && job.destination_path !== job.source_path;
-        const siblingSrc = (job.source_path || "").trim();
-        const replacedSibling = siblingSrc ? replacedBySource.get(siblingSrc) : undefined;
-        const pendingSiblingCount = siblingSrc
-          ? Math.max(0, (pendingBySource.get(siblingSrc) || 0) - (isStoppable ? 1 : 0))
+        const pendingSiblingCount = srcKey
+          ? Math.max(0, (pendingBySource.get(srcKey) || 0) - (isStoppable ? 1 : 0))
           : 0;
         const replaceBlockedTitle = `Finish or stop the other ${pendingSiblingCount} queued variant${pendingSiblingCount === 1 ? "" : "s"} before replacing the original; the source is still in use.`;
         if (canReplaceOrig && replacedSibling && replacedSibling.jobId !== job.id) {
@@ -1099,8 +1099,8 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
             id: "replace-orig",
             label: pendingSiblingCount > 0 ? "Replace after variants finish" : "Replace",
             title: pendingSiblingCount > 0 ? replaceBlockedTitle : largerThanOrig
-              ? "Output is larger than the original file — click to confirm replacing original (moves original to Trash)"
-              : "Replace original file with this output (moves original to Trash)",
+              ? "Output is larger than the original file — click to confirm replacing original (choose Move to Trash or Delete Permanently)"
+              : "Replace original file with this output (choose Move to Trash or Delete Permanently)",
             className: largerThanOrig ? "btn btn-sm btn-replace-warn" : "btn btn-sm btn-replace-active",
             disabled: pendingSiblingCount > 0,
           });
@@ -1116,9 +1116,10 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
         }
         overflowActions.push({ id: "requeue", label: "Re-queue with current setup", title: "Re-queue with current setup to compare format/size/time", className: "btn btn-sm btn-secondary" });
         if (jobHasDeletableOutput(job)) {
-          overflowActions.push({ id: "delete-output", label: "Delete Output…", title: "Move this encoded output to Trash or delete it permanently (keeps original/replaced file)", className: "btn btn-sm btn-danger-outline" });
+          overflowActions.push({ id: "delete-output", label: "Delete Output…", title: "Move this encoded output to Trash or delete it permanently (keeps original/replaced file)", className: "btn btn-sm btn-danger-outline", danger: true });
+          overflowActions.push({ id: "delete-output-perm-remove", label: "Delete Output Permanently & Remove…", title: "Permanently delete this encoded output from disk and remove this job from the queue", className: "btn btn-sm btn-danger-outline", danger: true });
         }
-        overflowActions.push({ id: "remove", label: "Remove from Queue", title: "Remove from Queue (keeps file in Video List)", className: "btn btn-sm btn-ghost" });
+        overflowActions.push({ id: "remove", label: "Remove from Queue", title: "Remove from Queue (keeps file in Video List)", className: "btn btn-sm btn-ghost", danger: true });
       } else {
         if (job.status === "below_savings_target") {
           actions.push({ id: "requeue", label: "Re-queue", title: "Re-queue with current setup", className: "btn btn-sm btn-secondary" });
@@ -1130,19 +1131,36 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
           actions.push({ id: "retry", label: "Retry", title: "Re-run this job", className: "btn btn-sm btn-secondary" });
         }
         if (!isBusy && jobHasDeletableOutput(job)) {
-          overflowActions.push({ id: "delete-output", label: "Delete Partial Output…", title: "Delete preserved partial/staged output file from disk", className: "btn btn-sm btn-danger-outline" });
+          overflowActions.push({ id: "delete-output", label: "Delete Partial Output…", title: "Move preserved partial/staged output to Trash or delete it permanently", className: "btn btn-sm btn-danger-outline", danger: true });
+          overflowActions.push({ id: "delete-output-perm-remove", label: "Delete Partial Output Permanently & Remove…", title: "Permanently delete preserved partial/staged output from disk and remove this job from the queue", className: "btn btn-sm btn-danger-outline", danger: true });
         }
         if (!isBusy) {
           if (actions.length >= 2) {
-            overflowActions.push({ id: "remove", label: "Remove from Queue", title: "Remove from Queue (keeps file in Video List)", className: "btn btn-sm btn-ghost" });
+            overflowActions.push({ id: "remove", label: "Remove from Queue", title: "Remove from Queue (keeps file in Video List)", className: "btn btn-sm btn-ghost", danger: true });
           } else {
             actions.push({ id: "remove", label: "Remove", title: "Remove from Queue (keeps file in Video List)", className: "btn btn-sm btn-ghost" });
           }
         }
       }
-      if (job.source_path && !job.source_path.startsWith("mock://") && !isBusy && job.cleanup_outcome !== "trashed") {
-        overflowActions.push({ id: "rename-source", label: "Rename Source Video…", title: "Rename the source video file on disk (F2)", className: "btn btn-sm btn-ghost" });
-        overflowActions.push({ id: "delete-source", label: "Delete Source Video…", title: "Move source video to Trash or permanently delete from disk", className: "btn btn-sm btn-danger-outline" });
+      if (job.source_path && !job.source_path.startsWith("mock://") && !isBusy) {
+        const isSelfReplaced = job.cleanup_outcome === "trashed" || job.output_mode === "replace_original" || (Boolean(job.destination_path) && job.destination_path === job.source_path);
+        const isSourceReplaced = isSelfReplaced || Boolean(replacedSibling);
+        if (!isSourceReplaced) {
+          overflowActions.push({ id: "rename-source", label: "Rename Source Video…", title: "Rename the source video file on disk (F2)", className: "btn btn-sm btn-ghost" });
+        }
+        const deleteSourceTitle = replacedSibling && replacedSibling.jobId !== job.id
+          ? `Disabled: source video was already replaced by #${replacedSibling.rank}`
+          : isSourceReplaced
+            ? "Disabled: source video was already replaced"
+            : "Move source video to Trash or permanently delete from disk";
+        overflowActions.push({
+          id: "delete-source",
+          label: "Delete Source Video…",
+          title: deleteSourceTitle,
+          className: "btn btn-sm btn-danger-outline",
+          danger: true,
+          disabled: isSourceReplaced,
+        });
       }
 
       const presetOverflowItems: QueuePageRow["actions"] = [];
@@ -1167,7 +1185,6 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
       const waiting = waitIndex.get(job.id);
       const recoverable = isPublishRecoverableJob(job);
       const sameCount = recoverable ? allQueued.filter((candidate) => isPublishRecoverableJob(candidate) && errorGroupKey(candidate) === errorGroupKey(job)).length : 0;
-      const srcKey = (job.source_path || "").trim();
       const sameSourceCount = srcKey ? (sameSourceCounts.get(srcKey) || 1) : 1;
       const sameSourcePresetCount = srcKey ? (sameSourcePresets.get(srcKey)?.size || 1) : 1;
       return {
@@ -1394,7 +1411,7 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
                   ? "Output is larger than the original file — click to confirm replacing original"
                   : group.decided
                     ? "Replace with this version instead"
-                    : "Replace original file with this output (moves original to Trash)",
+                    : "Replace original file with this output (choose Move to Trash or Delete Permanently)",
               };
             }),
           };
@@ -1915,11 +1932,70 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
             return;
           }
           if (action === "delete-source") {
+            const sp = (job.source_path || "").trim();
+            const alreadyReplaced =
+              job.cleanup_outcome === "trashed" ||
+              job.output_mode === "replace_original" ||
+              (Boolean(job.destination_path) && job.destination_path === job.source_path) ||
+              (Boolean(sp) && queuePageAllJobs.some((other) =>
+                (other.source_path || "").trim() === sp &&
+                other.status === "completed" &&
+                (other.cleanup_outcome === "trashed" || other.output_mode === "replace_original" || other.destination_path === other.source_path)
+              ));
+            if (alreadyReplaced) {
+              showToast("Source video was already replaced and cannot be deleted from here.", "info");
+              return;
+            }
             ctx.confirmAndDeleteJobSources([job]);
             return;
           }
           if (action === "delete-output") {
             ctx.confirmAndDeleteJobOutputs([job], job.staged_path ? "Delete Partial Output" : "Delete Encoded Output");
+            return;
+          }
+          if (action === "delete-output-perm-remove") {
+            const bytes = deletableOutputBytes(job);
+            const sizeStr = bytes > 0 ? ` (${fmtBytes(bytes)})` : "";
+            const targetLabel = job.staged_path ? "partial output" : "encoded output";
+            ctx.openModalEl(
+              "Delete Output Permanently & Remove?",
+              {
+                kind: "message",
+                paragraphs: [
+                  {
+                    segments: [
+                      { text: `Permanently delete the ${targetLabel} for ` },
+                      { text: jobFileName(job), bold: true },
+                      { text: `${sizeStr} and remove it from the Queue?` },
+                    ],
+                  },
+                  {
+                    muted: true,
+                    segments: [
+                      { text: "This permanently deletes the output file from disk (cannot be undone) and removes the job from the queue while keeping the original video in the Video List." },
+                    ],
+                  },
+                ],
+              },
+              [
+                { label: "Cancel", cls: "btn btn-ghost", onClick: ctx.closeModal },
+                {
+                  label: "Delete Permanently & Remove",
+                  cls: "btn btn-danger",
+                  onClick: async () => {
+                    try {
+                      await ctx.invoke("dequeue_jobs", { jobIds: [job.id], deleteOutputs: false });
+                      ctx.queueCheckedIds.delete(job.id);
+                      ctx.closeModal();
+                      showToast("Permanently deleted output and removed from Queue.", "info");
+                      await ctx.refreshSnapshot();
+                    } catch (error) {
+                      showToast(String(error), "warn");
+                    }
+                  },
+                },
+              ],
+            );
             return;
           }
           if (action === "remove") {

@@ -1,5 +1,6 @@
 mod grouped_view;
 mod helpers;
+pub(in crate::ui) mod row_menu;
 mod table_rows;
 mod telemetry;
 mod toolbar;
@@ -586,6 +587,42 @@ impl MediaShackApp {
             return;
         }
         match action {
+            "inspect" => {
+                self.selected_job_id = Some(job.id.clone());
+                if let Some(rows) = self.active_rows() {
+                    self.selected_job_index = rows.iter().position(|r| r.id == job.id);
+                }
+                self.sidebar_tab = crate::ui::app_shell::SidebarTab::JobDetails;
+                self.sidebar_open = true;
+                self.ensure_detail_job_loaded(&job.id, cx);
+                self.sync_inline_preview_for_selected(cx);
+            }
+            "suspend-encode" => match self.backend.suspend_job_encode(&job.id) {
+                Ok(_) => self.reload_meta_only(cx),
+                Err(e) => self.set_error(e),
+            },
+            "resume-encode" => match self.backend.resume_job_encode(&job.id) {
+                Ok(_) => self.reload_meta_only(cx),
+                Err(e) => self.set_error(e),
+            },
+            "stop" => {
+                if let Err(e) = self.backend.cancel_job_file(&job.id) {
+                    self.set_error(e);
+                } else {
+                    self.reload_active_queue_data(cx);
+                }
+            }
+            "resolve" => {
+                self.open_batch_resolve_modal(vec![job.id.clone()], cx);
+                return;
+            }
+            "retry" => match self.backend.retry_jobs(std::slice::from_ref(&job.id)) {
+                Ok(_) => {
+                    self.transcode.queue_checked_ids.remove(&job.id);
+                    self.reload_active_queue_data(cx);
+                }
+                Err(e) => self.set_error(e),
+            },
             "retry-tolerant" => {
                 match self
                     .backend
@@ -616,6 +653,19 @@ impl MediaShackApp {
                     self.set_error(e);
                 }
             }
+            "copy-filename" => {
+                let fname = job_file_name(job).to_string();
+                cx.write_to_clipboard(ClipboardItem::new_string(fname));
+                self.set_status("Copied file name.");
+            }
+            "copy-source-path" => {
+                cx.write_to_clipboard(ClipboardItem::new_string(job.source_path.clone()));
+                self.set_status("Copied source path.");
+            }
+            "copy-output-path" => {
+                cx.write_to_clipboard(ClipboardItem::new_string(job.destination_path.clone()));
+                self.set_status("Copied output path.");
+            }
             "requeue" => {
                 let qid = self.active_queue_id();
                 if !qid.is_empty() {
@@ -643,53 +693,47 @@ impl MediaShackApp {
             "compare" => {
                 self.open_preview_compare_for_job(&job.id, cx);
             }
-            "delete-output-trash" | "delete-output-perm" => {
-                let move_to_trash = action == "delete-output-trash";
-                match self
-                    .backend
-                    .delete_job_outputs(std::slice::from_ref(&job.id), move_to_trash)
-                {
-                    Ok(outcomes) => {
-                        if let Some((_, Err(err))) = outcomes.into_iter().next() {
-                            self.set_error(err);
-                        } else {
-                            self.set_status(if move_to_trash {
-                                "Moved encoded output to Trash."
-                            } else {
-                                "Permanently deleted encoded output."
-                            });
-                        }
-                        self.reload_active_queue_data(cx);
-                    }
-                    Err(e) => self.set_error(e),
-                }
+            "delete-output" => {
+                let title = if job.status == JobStatus::Completed {
+                    "Delete Encoded Output?".to_string()
+                } else {
+                    "Delete Partial Output?".to_string()
+                };
+                self.open_delete_output_modal(vec![job.id.clone()], title, false, cx);
+                return;
             }
-            "remove-trash" => match self
-                .backend
-                .dequeue_jobs_with_cleanup(std::slice::from_ref(&job.id), Some(true))
-            {
-                Ok(_) => {
-                    self.transcode.queue_checked_ids.remove(&job.id);
-                    self.set_status("Removed from Queue and moved unused output to Trash.");
-                    self.reload_active_queue_data(cx);
-                }
-                Err(e) => self.set_error(e),
-            },
+            "delete-output-perm-remove" => {
+                let title = if job.status == JobStatus::Completed {
+                    "Delete Output Permanently & Remove?".to_string()
+                } else {
+                    "Delete Partial Output Permanently & Remove?".to_string()
+                };
+                self.open_delete_output_modal(vec![job.id.clone()], title, true, cx);
+                return;
+            }
             "rename-source" => {
                 self.open_rename_video_modal(job.id.clone(), window, cx);
                 return;
             }
             "delete-source" => {
+                let is_self_replaced = job.cleanup_outcome == CleanupOutcome::Trashed
+                    || job.output_mode == crate::models::OutputMode::ReplaceOriginal
+                    || (!job.destination_path.is_empty()
+                        && job.destination_path == job.source_path);
+                if is_self_replaced || self.find_replaced_sibling_for_job(job).is_some() {
+                    self.set_status(
+                        "Source video was already replaced and cannot be deleted from here.",
+                    );
+                    cx.notify();
+                    return;
+                }
                 self.open_delete_source_modal(vec![job.id.clone()], cx);
                 return;
             }
-            "remove" => match self.backend.dequeue_jobs(std::slice::from_ref(&job.id)) {
-                Ok(_) => {
-                    self.transcode.queue_checked_ids.remove(&job.id);
-                    self.reload_active_queue_data(cx);
-                }
-                Err(e) => self.set_error(e),
-            },
+            "remove" => {
+                self.open_dequeue_jobs_modal(vec![job.id.clone()], cx);
+                return;
+            }
             _ => {}
         }
         cx.notify();

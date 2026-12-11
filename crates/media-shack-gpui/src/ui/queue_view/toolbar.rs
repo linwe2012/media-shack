@@ -963,21 +963,9 @@ impl MediaShackApp {
                                         .text_xs()
                                         .text_color(Palette::danger())
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            match this.backend.dequeue_jobs(&remove_ids) {
-                                                Ok(n) => {
-                                                    for id in &remove_ids {
-                                                        this.transcode.queue_checked_ids.remove(id);
-                                                    }
-                                                    this.set_status(format!(
-                                                        "Removed {n} item(s) from Queue (still in Video List)."
-                                                    ));
-                                                    this.reload_active_queue_data(cx);
-                                                }
-                                                Err(e) => this.set_error(e),
-                                            }
-                                            cx.notify();
+                                            this.open_dequeue_jobs_modal(remove_ids.clone(), cx);
                                         }))
-                                        .child(format!("Remove {sel_cnt} from Queue")),
+                                        .child(format!("Remove {sel_cnt} from Queue…")),
                                 )
                                 .child(
                                     div()

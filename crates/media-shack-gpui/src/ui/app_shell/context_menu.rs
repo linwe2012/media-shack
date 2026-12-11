@@ -1,6 +1,7 @@
 use super::{MediaShackApp, SidebarTab};
-use crate::models::{CleanupOutcome, JobStatus};
+use crate::models::JobStatus;
 use crate::ui::components::{dropdown_menu_header, dropdown_menu_surface};
+use crate::ui::queue_view::row_menu::QueueRowMenuEntry;
 use crate::ui::theme::Palette;
 use gpui_kit::*;
 
@@ -38,24 +39,46 @@ type CtxActionFn = Box<dyn Fn(&mut MediaShackApp, &mut Window, &mut Context<Medi
 enum CtxEntry {
     Separator,
     Action {
-        id: &'static str,
+        id: SharedString,
         label: SharedString,
         danger: bool,
+        disabled: bool,
+        disabled_reason: Option<SharedString>,
         on_select: CtxActionFn,
     },
 }
 
 impl CtxEntry {
     fn action(
-        id: &'static str,
+        id: impl Into<SharedString>,
         label: impl Into<SharedString>,
         danger: bool,
         on_select: impl Fn(&mut MediaShackApp, &mut Window, &mut Context<MediaShackApp>) + 'static,
     ) -> Self {
         Self::Action {
-            id,
+            id: id.into(),
             label: label.into(),
             danger,
+            disabled: false,
+            disabled_reason: None,
+            on_select: Box::new(on_select),
+        }
+    }
+
+    fn action_disabled(
+        id: impl Into<SharedString>,
+        label: impl Into<SharedString>,
+        danger: bool,
+        disabled: bool,
+        disabled_reason: Option<SharedString>,
+        on_select: impl Fn(&mut MediaShackApp, &mut Window, &mut Context<MediaShackApp>) + 'static,
+    ) -> Self {
+        Self::Action {
+            id: id.into(),
+            label: label.into(),
+            danger,
+            disabled,
+            disabled_reason,
             on_select: Box::new(on_select),
         }
     }
@@ -271,37 +294,53 @@ impl MediaShackApp {
                     id,
                     label,
                     danger,
+                    disabled,
+                    disabled_reason,
                     on_select,
                 } => {
-                    surface = surface.child(
-                        div()
-                            .id(SharedString::from(format!("ctx-{idx}-{id}")))
-                            .flex()
-                            .items_center()
-                            .px(px(8.0))
-                            .py(px(5.0))
-                            .rounded(px(6.0))
-                            .cursor_pointer()
-                            .text_xs()
-                            .text_color(if danger {
-                                Palette::danger()
-                            } else {
-                                Palette::text()
-                            })
-                            .hover(move |s| {
-                                s.bg(if danger {
-                                    Palette::danger_soft()
-                                } else {
-                                    Palette::hover_bg()
+                    let mut item = div()
+                        .id(SharedString::from(format!("ctx-{idx}-{id}")))
+                        .flex()
+                        .flex_col()
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(6.0))
+                        .text_xs()
+                        .text_color(if disabled {
+                            Palette::muted()
+                        } else if danger {
+                            Palette::danger()
+                        } else {
+                            Palette::text()
+                        })
+                        .child(label);
+                    if let Some(reason) = disabled_reason.filter(|_| disabled) {
+                        item = item.child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(Palette::muted())
+                                .child(reason),
+                        );
+                    }
+                    if disabled {
+                        surface = surface.child(item.opacity(0.55).cursor_default());
+                    } else {
+                        surface = surface.child(
+                            item.cursor_pointer()
+                                .hover(move |s| {
+                                    s.bg(if danger {
+                                        Palette::danger_soft()
+                                    } else {
+                                        Palette::hover_bg()
+                                    })
                                 })
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.context_menu = None;
-                                on_select(this, window, cx);
-                            }))
-                            .child(label),
-                    );
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.context_menu = None;
+                                    on_select(this, window, cx);
+                                })),
+                        );
+                    }
                 }
             }
         }
@@ -703,19 +742,7 @@ impl MediaShackApp {
                     format!("Remove {count} from Queue"),
                     true,
                     move |this, _, cx| {
-                        match this.backend.dequeue_jobs(&ids_rem) {
-                            Ok(n) => {
-                                for id in &ids_rem {
-                                    this.transcode.queue_checked_ids.remove(id);
-                                }
-                                this.set_status(format!(
-                                    "Removed {n} item(s) from Queue (still in Video List)."
-                                ));
-                                this.reload_active_queue_data(cx);
-                            }
-                            Err(e) => this.set_error(e),
-                        }
-                        cx.notify();
+                        this.open_dequeue_jobs_modal(ids_rem.clone(), cx);
                     },
                 ),
             ];
@@ -739,286 +766,34 @@ impl MediaShackApp {
             &job.source_rel_path
         })
         .to_string();
-        let is_mock = job.source_path.starts_with("mock://");
-        let is_busy = matches!(
-            job.status,
-            JobStatus::Probing | JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing
-        );
-        let is_waiting = matches!(job.status, JobStatus::Ready | JobStatus::Queued);
-        let is_stoppable = is_busy || is_waiting;
-        let has_staged_partial = job
-            .staged_path
-            .as_deref()
-            .is_some_and(|p| !p.trim().is_empty());
-        let has_deletable_output = job.status == JobStatus::Completed
-            && job.cleanup_outcome != CleanupOutcome::Trashed
-            && !job.destination_path.is_empty()
-            && job.destination_path != job.source_path;
-        let can_manage_source =
-            !is_mock && !is_busy && job.cleanup_outcome != CleanupOutcome::Trashed;
-
-        let mut entries = Vec::new();
-        let jid_insp = job.id.clone();
-        entries.push(CtxEntry::action(
-            "qp-inspect",
-            "Inspect Details",
-            false,
-            move |this, _, cx| {
-                this.selected_job_id = Some(jid_insp.clone());
-                if let Some(rows) = this.active_rows() {
-                    this.selected_job_index = rows.iter().position(|r| r.id == jid_insp);
+        let replaced_sibling = self.find_replaced_sibling_for_job(&job);
+        let shared_entries = self.build_queue_row_menu_entries(&job, replaced_sibling.as_ref());
+        let entries = shared_entries
+            .into_iter()
+            .map(|entry| match entry {
+                QueueRowMenuEntry::Separator => CtxEntry::Separator,
+                QueueRowMenuEntry::Action {
+                    id,
+                    label,
+                    danger,
+                    disabled,
+                    disabled_reason,
+                } => {
+                    let j_act = job.clone();
+                    let act_id = id.clone();
+                    CtxEntry::action_disabled(
+                        format!("qp-{id}"),
+                        label,
+                        danger,
+                        disabled,
+                        disabled_reason.map(SharedString::from),
+                        move |this, window, cx| {
+                            this.handle_queue_row_overflow_action(&j_act, &act_id, window, cx);
+                        },
+                    )
                 }
-                this.sidebar_tab = SidebarTab::JobDetails;
-                this.sidebar_open = true;
-                this.ensure_detail_job_loaded(&jid_insp, cx);
-                this.sync_inline_preview_for_selected(cx);
-                cx.notify();
-            },
-        ));
-
-        if !is_mock && (job.status == JobStatus::Completed || has_staged_partial) {
-            let j_cmp = job.clone();
-            entries.push(CtxEntry::action(
-                "qp-compare",
-                if job.status == JobStatus::Completed {
-                    "Delta (Compare Output)"
-                } else {
-                    "Compare Staged"
-                },
-                false,
-                move |this, window, cx| {
-                    this.handle_queue_row_overflow_action(&j_cmp, "compare", window, cx);
-                },
-            ));
-        }
-
-        if is_stoppable {
-            let jid_stop = job.id.clone();
-            entries.push(CtxEntry::action(
-                "qp-stop",
-                "Stop Job",
-                false,
-                move |this, _, cx| {
-                    if let Err(e) = this.backend.cancel_job_file(&jid_stop) {
-                        this.set_error(e);
-                    } else {
-                        this.reload_active_queue_data(cx);
-                    }
-                    cx.notify();
-                },
-            ));
-        }
-
-        if matches!(
-            job.status,
-            JobStatus::Failed
-                | JobStatus::Interrupted
-                | JobStatus::Canceled
-                | JobStatus::NeedsAttention
-                | JobStatus::BelowSavingsTarget
-        ) {
-            let jid_retry = job.id.clone();
-            entries.push(CtxEntry::action(
-                "qp-retry",
-                "Retry Job",
-                false,
-                move |this, _, cx| {
-                    match this.backend.retry_jobs(std::slice::from_ref(&jid_retry)) {
-                        Ok(_) => this.reload_active_queue_data(cx),
-                        Err(e) => this.set_error(e),
-                    }
-                    cx.notify();
-                },
-            ));
-            if job.status == JobStatus::Failed && !job.recipe.tolerant_decode && !has_staged_partial
-            {
-                let j_tol = job.clone();
-                entries.push(CtxEntry::action(
-                    "qp-retry-tol",
-                    "Retry Tolerant (skip corrupt frames)",
-                    false,
-                    move |this, window, cx| {
-                        this.handle_queue_row_overflow_action(
-                            &j_tol,
-                            "retry-tolerant",
-                            window,
-                            cx,
-                        );
-                    },
-                ));
-            }
-        }
-
-        if job.status != JobStatus::Listed && job.status != JobStatus::BelowSavingsTarget {
-            let j_req = job.clone();
-            entries.push(CtxEntry::action(
-                "qp-requeue",
-                "Re-queue with current setup",
-                false,
-                move |this, window, cx| {
-                    this.handle_queue_row_overflow_action(&j_req, "requeue", window, cx);
-                },
-            ));
-        }
-
-        if !is_mock {
-            if job.cleanup_outcome != CleanupOutcome::Trashed {
-                let j_src = job.clone();
-                entries.push(CtxEntry::action(
-                    "qp-rev-src",
-                    "Reveal Original",
-                    false,
-                    move |this, window, cx| {
-                        this.handle_queue_row_overflow_action(&j_src, "reveal-source", window, cx);
-                    },
-                ));
-            }
-            if job.status == JobStatus::Completed && !job.destination_path.is_empty() {
-                let j_out = job.clone();
-                entries.push(CtxEntry::action(
-                    "qp-rev-out",
-                    "Reveal Output",
-                    false,
-                    move |this, window, cx| {
-                        this.handle_queue_row_overflow_action(&j_out, "reveal-output", window, cx);
-                    },
-                ));
-            } else if has_staged_partial {
-                let j_stg = job.clone();
-                entries.push(CtxEntry::action(
-                    "qp-rev-stg",
-                    "Reveal Staged Output",
-                    false,
-                    move |this, window, cx| {
-                        this.handle_queue_row_overflow_action(&j_stg, "reveal-staged", window, cx);
-                    },
-                ));
-            }
-
-            let fname_copy = header.clone();
-            entries.push(CtxEntry::action(
-                "qp-copy-filename",
-                "Copy File Name",
-                false,
-                move |this, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(fname_copy.clone()));
-                    this.set_status("Copied file name.");
-                    cx.notify();
-                },
-            ));
-            let src_copy = job.source_path.clone();
-            entries.push(CtxEntry::action(
-                "qp-copy-src",
-                "Copy Source Path",
-                false,
-                move |this, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(src_copy.clone()));
-                    this.set_status("Copied source path.");
-                    cx.notify();
-                },
-            ));
-            if !job.destination_path.is_empty() {
-                let dst_copy = job.destination_path.clone();
-                entries.push(CtxEntry::action(
-                    "qp-copy-dst",
-                    "Copy Output Path",
-                    false,
-                    move |this, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(dst_copy.clone()));
-                        this.set_status("Copied output path.");
-                        cx.notify();
-                    },
-                ));
-            }
-        }
-
-        if has_deletable_output || can_manage_source || !is_busy || has_staged_partial {
-            entries.push(CtxEntry::Separator);
-        }
-
-        if has_deletable_output {
-            let j_dt = job.clone();
-            entries.push(CtxEntry::action(
-                "qp-del-out-trash",
-                "Delete Output (Move to Trash)",
-                true,
-                move |this, window, cx| {
-                    this.handle_queue_row_overflow_action(
-                        &j_dt,
-                        "delete-output-trash",
-                        window,
-                        cx,
-                    );
-                },
-            ));
-            let j_dp = job.clone();
-            entries.push(CtxEntry::action(
-                "qp-del-out-perm",
-                "Delete Output Permanently",
-                true,
-                move |this, window, cx| {
-                    this.handle_queue_row_overflow_action(
-                        &j_dp,
-                        "delete-output-perm",
-                        window,
-                        cx,
-                    );
-                },
-            ));
-        } else if has_staged_partial && !is_busy {
-            let j_pt = job.clone();
-            entries.push(CtxEntry::action(
-                "qp-del-partial",
-                "Delete Partial Output (Trash)",
-                true,
-                move |this, window, cx| {
-                    this.handle_queue_row_overflow_action(
-                        &j_pt,
-                        "delete-output-trash",
-                        window,
-                        cx,
-                    );
-                },
-            ));
-        }
-
-        if can_manage_source {
-            let j_ren = job.clone();
-            entries.push(CtxEntry::action(
-                "qp-ren-src",
-                "Rename Source Video…",
-                false,
-                move |this, window, cx| {
-                    this.handle_queue_row_overflow_action(&j_ren, "rename-source", window, cx);
-                },
-            ));
-            let j_del = job.clone();
-            entries.push(CtxEntry::action(
-                "qp-del-src",
-                "Delete Source Video…",
-                true,
-                move |this, window, cx| {
-                    this.handle_queue_row_overflow_action(&j_del, "delete-source", window, cx);
-                },
-            ));
-        }
-
-        if !is_busy {
-            let j_rem = job.clone();
-            let rem_label = if job.status == JobStatus::Completed {
-                "Remove from Queue (Keep File)"
-            } else {
-                "Remove from Queue"
-            };
-            entries.push(CtxEntry::action(
-                "qp-remove",
-                rem_label,
-                true,
-                move |this, window, cx| {
-                    this.handle_queue_row_overflow_action(&j_rem, "remove", window, cx);
-                },
-            ));
-        }
+            })
+            .collect();
 
         (header, entries)
     }

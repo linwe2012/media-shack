@@ -95,9 +95,7 @@ impl MediaShackApp {
                                         let mut next = tab_out_folder.clone();
                                         next.output_config.mode =
                                             OutputMode::TemplateFolder;
-                                        if this.backend.update_queue_tab(&next).is_ok() {
-                                            this.reload_meta_only(cx);
-                                        }
+                                        this.update_active_tab_async(next, cx);
                                     }))
                                     .child("Save to Folder"),
                             )
@@ -125,9 +123,7 @@ impl MediaShackApp {
                                         let mut next = tab_out_replace.clone();
                                         next.output_config.mode =
                                             OutputMode::ReplaceOriginal;
-                                        if this.backend.update_queue_tab(&next).is_ok() {
-                                            this.reload_meta_only(cx);
-                                        }
+                                        this.update_active_tab_async(next, cx);
                                     }))
                                     .child("Replace Original"),
                             ),
@@ -183,15 +179,7 @@ impl MediaShackApp {
                                                                     tab_reset_dest.clone();
                                                                 next.destination_root =
                                                                     None;
-                                                                if this
-                                                                    .backend
-                                                                    .update_queue_tab(&next)
-                                                                    .is_ok()
-                                                                {
-                                                                    this.reload_meta_only(
-                                                                        cx,
-                                                                    );
-                                                                }
+                                                                this.update_active_tab_async(next, cx);
                                                             },
                                                         ))
                                                         .child("Reset"),
@@ -248,13 +236,7 @@ impl MediaShackApp {
                                             let _ = this.update(cx, |app, cx| {
                                                 let mut next = tab_bg.clone();
                                                 next.destination_root = Some(chosen);
-                                                if app
-                                                    .backend
-                                                    .update_queue_tab(&next)
-                                                    .is_ok()
-                                                {
-                                                    app.reload_meta_only(cx);
-                                                }
+                                                app.update_active_tab_async(next, cx);
                                             });
                                         })
                                         .detach();
@@ -323,13 +305,7 @@ impl MediaShackApp {
                                                         let mut next = tab_tm.clone();
                                                         next.output_config.path_template =
                                                             val_o.clone();
-                                                        if this
-                                                            .backend
-                                                            .update_queue_tab(&next)
-                                                            .is_ok()
-                                                        {
-                                                            this.reload_meta_only(cx);
-                                                        }
+                                                        this.update_active_tab_async(next, cx);
                                                     },
                                                 ))
                                                 .child(lbl)
@@ -396,10 +372,8 @@ impl MediaShackApp {
                                                     if rxf.is_empty() { None } else { Some(rxf) };
                                                 next.output_config.regex_replace =
                                                     if rxr.is_empty() { None } else { Some(rxr) };
-                                                if this.backend.update_queue_tab(&next).is_ok() {
-                                                    this.set_status("Saved output template & regex rule.");
-                                                    this.reload_meta_only(cx);
-                                                }
+                                                this.set_status("Saved output template & regex rule.");
+                                                this.update_active_tab_async(next, cx);
                                             }))
                                             .child("Apply Template / Regex"),
                                     )
@@ -562,9 +536,7 @@ impl MediaShackApp {
                                     let mut next = tab_rep_cmp.clone();
                                     next.output_config.replace_behavior =
                                         ReplaceBehavior::KeepForComparison;
-                                    if this.backend.update_queue_tab(&next).is_ok() {
-                                        this.reload_meta_only(cx);
-                                    }
+                                    this.update_active_tab_async(next, cx);
                                 }))
                                 .child("Compare before deleting original (safest)"),
                         )
@@ -596,9 +568,7 @@ impl MediaShackApp {
                                     let mut next = tab_rep_auto.clone();
                                     next.output_config.replace_behavior =
                                         ReplaceBehavior::AutoDeleteOriginal;
-                                    if this.backend.update_queue_tab(&next).is_ok() {
-                                        this.reload_meta_only(cx);
-                                    }
+                                    this.update_active_tab_async(next, cx);
                                 }))
                                 .child("Replace & remove original after verify"),
                         )

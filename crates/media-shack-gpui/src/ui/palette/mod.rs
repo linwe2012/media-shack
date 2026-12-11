@@ -47,6 +47,25 @@ pub struct DeleteSourceModalState {
     pub busy: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct DeleteOutputModalState {
+    pub job_ids: Vec<String>,
+    pub title: String,
+    pub display_name: String,
+    pub total_bytes: u64,
+    pub perm_and_remove: bool,
+    pub busy: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct DequeueJobsModalState {
+    pub job_ids: Vec<String>,
+    pub deletable_count: usize,
+    pub total_output_bytes: u64,
+    pub display_name: String,
+    pub busy: bool,
+}
+
 impl MediaShackApp {
     pub(in crate::ui) fn render_phase1_modals(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut overlays: Vec<AnyElement> = Vec::new();
@@ -61,6 +80,12 @@ impl MediaShackApp {
         }
         if self.palette.delete_source_modal.is_some() {
             overlays.push(self.render_delete_source_modal(cx).into_any_element());
+        }
+        if self.palette.delete_output_modal.is_some() {
+            overlays.push(self.render_delete_output_modal(cx).into_any_element());
+        }
+        if self.palette.dequeue_jobs_modal.is_some() {
+            overlays.push(self.render_dequeue_jobs_modal(cx).into_any_element());
         }
         if self.palette.save_name_kind.is_some() {
             overlays.push(self.render_save_name_modal(cx).into_any_element());

@@ -1,7 +1,8 @@
-use super::{DeleteSourceModalState, SaveNameKind};
+use super::{DeleteOutputModalState, DeleteSourceModalState, DequeueJobsModalState, SaveNameKind};
 use crate::models::JobStatus;
 use crate::ui::app_shell::MediaShackApp;
 use crate::ui::components::{lucide_icon, modal_backdrop, modal_btn};
+use crate::ui::queue_view::row_menu::job_has_deletable_output;
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
@@ -604,6 +605,520 @@ impl MediaShackApp {
                             true,
                             cx.listener(|this, _, _, cx| {
                                 this.execute_delete_source_modal(false, cx);
+                            }),
+                        )),
+                ),
+        )
+        .into_any_element()
+    }
+
+    pub(in crate::ui) fn open_delete_output_modal(
+        &mut self,
+        job_ids: Vec<String>,
+        title: String,
+        perm_and_remove: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let qid = self.active_queue_id();
+        let mut seen = std::collections::HashSet::new();
+        let mut eligible_ids = Vec::new();
+        let mut total_bytes: u64 = 0;
+        let mut first_name = String::new();
+
+        for jid in job_ids {
+            if !seen.insert(jid.clone()) {
+                continue;
+            }
+            let job_opt = self
+                .queue_ui
+                .queued_jobs_cache
+                .get(&qid)
+                .and_then(|jobs| jobs.iter().find(|j| j.id == jid).cloned())
+                .or_else(|| self.backend.get_job(&jid).ok().flatten());
+            let Some(job) = job_opt else {
+                continue;
+            };
+            if !job_has_deletable_output(&job) {
+                continue;
+            }
+            if first_name.is_empty() {
+                let p = if !job.destination_path.is_empty() && job.destination_path != job.source_path {
+                    job.destination_path.as_str()
+                } else {
+                    job.staged_path.as_deref().unwrap_or(job.source_path.as_str())
+                };
+                first_name = std::path::Path::new(p)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(p)
+                    .to_string();
+            }
+            total_bytes = total_bytes
+                .saturating_add(job.output_bytes.or(job.staged_bytes).unwrap_or(0));
+            eligible_ids.push(jid);
+        }
+
+        if eligible_ids.is_empty() {
+            self.set_error("No deletable output file found.");
+            cx.notify();
+            return;
+        }
+
+        let display_name = if eligible_ids.len() == 1 {
+            first_name
+        } else {
+            format!("{} output files", eligible_ids.len())
+        };
+        self.palette.delete_output_modal = Some(DeleteOutputModalState {
+            job_ids: eligible_ids,
+            title,
+            display_name,
+            total_bytes,
+            perm_and_remove,
+            busy: false,
+        });
+        cx.notify();
+    }
+
+    pub(in crate::ui) fn execute_delete_output_modal(
+        &mut self,
+        move_to_trash: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.palette.delete_output_modal.as_mut() else {
+            return;
+        };
+        if state.busy {
+            return;
+        }
+        state.busy = true;
+        let job_ids = state.job_ids.clone();
+        let perm_and_remove = state.perm_and_remove;
+        self.release_inline_preview_handles();
+        cx.notify();
+
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            if perm_and_remove {
+                let ids_bg = job_ids.clone();
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { backend.dequeue_jobs_with_cleanup(&ids_bg, Some(false)) })
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    app.palette.delete_output_modal = None;
+                    match res {
+                        Ok(n) => {
+                            for id in &job_ids {
+                                app.transcode.queue_checked_ids.remove(id);
+                            }
+                            app.set_status(format!(
+                                "Permanently deleted output and removed {n} job(s) from Queue."
+                            ));
+                            app.reload_active_queue_data(cx);
+                        }
+                        Err(err) => app.set_error(err),
+                    }
+                    cx.notify();
+                });
+            } else {
+                let ids_bg = job_ids.clone();
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { backend.delete_job_outputs(&ids_bg, move_to_trash) })
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    app.palette.delete_output_modal = None;
+                    match res {
+                        Ok(outcomes) => {
+                            let ok = outcomes.iter().filter(|(_, r)| r.is_ok()).count();
+                            let errs: Vec<String> = outcomes
+                                .iter()
+                                .filter_map(|(_, r)| r.as_ref().err().cloned())
+                                .collect();
+                            if errs.is_empty() {
+                                app.set_status(if move_to_trash {
+                                    format!("Moved {ok} output file(s) to Trash.")
+                                } else {
+                                    format!("Permanently deleted {ok} output file(s).")
+                                });
+                            } else if ok > 0 {
+                                app.set_error(format!(
+                                    "Deleted {ok} / {} output(s). First error: {}",
+                                    outcomes.len(),
+                                    errs[0]
+                                ));
+                            } else {
+                                app.set_error(errs[0].clone());
+                            }
+                            app.reload_active_queue_data(cx);
+                        }
+                        Err(err) => app.set_error(err),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn render_delete_output_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(state) = self.palette.delete_output_modal.clone() else {
+            return div().into_any_element();
+        };
+        let count = state.job_ids.len();
+        let size_str = crate::ui::app_shell::format_bytes_pub(state.total_bytes);
+        let busy = state.busy;
+        let perm_and_remove = state.perm_and_remove;
+        let body = if perm_and_remove {
+            format!(
+                "This will permanently delete \"{}\" ({size_str}) from disk (bypassing Trash) and remove the job from the queue. The original source video will not be modified.",
+                state.display_name
+            )
+        } else if count == 1 {
+            format!(
+                "Choose whether to move \"{}\" ({size_str}) to OS Trash (recoverable) or permanently delete it from disk. The original source video will not be modified.",
+                state.display_name
+            )
+        } else {
+            format!(
+                "Choose whether to move {} ({size_str} total) to OS Trash (recoverable) or permanently delete them from disk. Original source videos will not be modified.",
+                state.display_name
+            )
+        };
+        modal_backdrop(
+            "delete-output-backdrop",
+            cx.listener(|this, _, _, cx| {
+                if this.palette.delete_output_modal.as_ref().is_none_or(|m| !m.busy) {
+                    this.palette.delete_output_modal = None;
+                    cx.notify();
+                }
+            }),
+            div()
+                .w(px(480.0))
+                .p(px(18.0))
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .rounded(px(12.0))
+                .bg(Palette::surface())
+                .border_1()
+                .border_color(Palette::danger())
+                .shadow_lg()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(lucide_icon(IconName::Trash, 16.0, Palette::danger()))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(Palette::text())
+                                .child(state.title),
+                        ),
+                )
+                .child(div().text_xs().text_color(Palette::text()).child(body))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .child(modal_btn(
+                            "delete-output-cancel",
+                            "Cancel",
+                            false,
+                            cx.listener(|this, _, _, cx| {
+                                if this.palette.delete_output_modal.as_ref().is_none_or(|m| !m.busy) {
+                                    this.palette.delete_output_modal = None;
+                                    cx.notify();
+                                }
+                            }),
+                        ))
+                        .child(
+                            div()
+                                .id("delete-output-permanent")
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .rounded(px(7.0))
+                                .cursor_pointer()
+                                .bg(Palette::danger_soft())
+                                .border_1()
+                                .border_color(Palette::danger())
+                                .hover(|s| s.bg(Palette::danger()).text_color(gpui::rgb(0xffffff)))
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(Palette::danger())
+                                .when(busy, |el| el.opacity(0.5))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.execute_delete_output_modal(false, cx);
+                                }))
+                                .child(if busy {
+                                    "Deleting…"
+                                } else if perm_and_remove {
+                                    "Delete Permanently & Remove"
+                                } else {
+                                    "Delete Permanently"
+                                }),
+                        )
+                        .when(!perm_and_remove, |d| {
+                            d.child(modal_btn(
+                                "delete-output-trash",
+                                if busy { "Moving…" } else { "Move to Trash" },
+                                true,
+                                cx.listener(|this, _, _, cx| {
+                                    this.execute_delete_output_modal(true, cx);
+                                }),
+                            ))
+                        }),
+                ),
+        )
+        .into_any_element()
+    }
+
+    pub(in crate::ui) fn open_dequeue_jobs_modal(
+        &mut self,
+        job_ids: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if job_ids.is_empty() {
+            return;
+        }
+        let qid = self.active_queue_id();
+        let mut deletable_count = 0usize;
+        let mut total_output_bytes = 0u64;
+        let mut first_name = String::new();
+
+        for jid in &job_ids {
+            let job_opt = self
+                .queue_ui
+                .queued_jobs_cache
+                .get(&qid)
+                .and_then(|jobs| jobs.iter().find(|j| &j.id == jid).cloned())
+                .or_else(|| self.backend.get_job(jid).ok().flatten());
+            if let Some(job) = job_opt {
+                if first_name.is_empty() {
+                    first_name = std::path::Path::new(&job.source_path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&job.source_path)
+                        .to_string();
+                }
+                if job_has_deletable_output(&job) {
+                    deletable_count += 1;
+                    total_output_bytes = total_output_bytes
+                        .saturating_add(job.output_bytes.or(job.staged_bytes).unwrap_or(0));
+                }
+            }
+        }
+
+        if deletable_count == 0 {
+            match self.backend.dequeue_jobs(&job_ids) {
+                Ok(n) => {
+                    for id in &job_ids {
+                        self.transcode.queue_checked_ids.remove(id);
+                    }
+                    self.set_status(format!(
+                        "Removed {n} item(s) from Queue (still in Video List)."
+                    ));
+                    self.reload_active_queue_data(cx);
+                }
+                Err(e) => self.set_error(e),
+            }
+            cx.notify();
+            return;
+        }
+
+        let display_name = if job_ids.len() == 1 {
+            first_name
+        } else {
+            format!("{} jobs", job_ids.len())
+        };
+        self.palette.dequeue_jobs_modal = Some(DequeueJobsModalState {
+            job_ids,
+            deletable_count,
+            total_output_bytes,
+            display_name,
+            busy: false,
+        });
+        cx.notify();
+    }
+
+    pub(in crate::ui) fn execute_dequeue_jobs_modal(
+        &mut self,
+        delete_outputs: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.palette.dequeue_jobs_modal.as_mut() else {
+            return;
+        };
+        if state.busy {
+            return;
+        }
+        state.busy = true;
+        let job_ids = state.job_ids.clone();
+        self.release_inline_preview_handles();
+        cx.notify();
+
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let ids_bg = job_ids.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move { backend.dequeue_jobs_with_cleanup(&ids_bg, delete_outputs) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.palette.dequeue_jobs_modal = None;
+                match res {
+                    Ok(n) => {
+                        for id in &job_ids {
+                            app.transcode.queue_checked_ids.remove(id);
+                        }
+                        let msg = match delete_outputs {
+                            Some(true) => format!(
+                                "Removed {n} job(s) from Queue and moved output(s) to Trash."
+                            ),
+                            Some(false) => format!(
+                                "Removed {n} job(s) from Queue and permanently deleted output(s)."
+                            ),
+                            None => format!(
+                                "Removed {n} item(s) from Queue (kept output files on disk)."
+                            ),
+                        };
+                        app.set_status(msg);
+                        app.reload_active_queue_data(cx);
+                    }
+                    Err(err) => app.set_error(err),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn render_dequeue_jobs_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(state) = self.palette.dequeue_jobs_modal.clone() else {
+            return div().into_any_element();
+        };
+        let count = state.job_ids.len();
+        let size_str = crate::ui::app_shell::format_bytes_pub(state.total_output_bytes);
+        let busy = state.busy;
+        let title = if count == 1 {
+            "Remove from Queue?".to_string()
+        } else {
+            format!("Remove {count} Jobs from Queue?")
+        };
+        let body = if count == 1 {
+            format!(
+                "\"{}\" has an encoded or partial output file on disk ({size_str}). Choose what to do with the output file when removing from the queue:",
+                state.display_name
+            )
+        } else {
+            format!(
+                "{} of {} selected jobs have encoded or partial output files on disk ({size_str} total). Choose what to do with those output files:",
+                state.deletable_count, count
+            )
+        };
+        modal_backdrop(
+            "dequeue-jobs-backdrop",
+            cx.listener(|this, _, _, cx| {
+                if this.palette.dequeue_jobs_modal.as_ref().is_none_or(|m| !m.busy) {
+                    this.palette.dequeue_jobs_modal = None;
+                    cx.notify();
+                }
+            }),
+            div()
+                .w(px(520.0))
+                .p(px(18.0))
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .rounded(px(12.0))
+                .bg(Palette::surface())
+                .border_1()
+                .border_color(Palette::border_strong())
+                .shadow_lg()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(lucide_icon(IconName::Trash, 16.0, Palette::warn()))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(Palette::text())
+                                .child(title),
+                        ),
+                )
+                .child(div().text_xs().text_color(Palette::text()).child(body))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(Palette::muted())
+                        .child("Original source videos will not be modified."),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .child(modal_btn(
+                            "dequeue-jobs-cancel",
+                            "Cancel",
+                            false,
+                            cx.listener(|this, _, _, cx| {
+                                if this.palette.dequeue_jobs_modal.as_ref().is_none_or(|m| !m.busy) {
+                                    this.palette.dequeue_jobs_modal = None;
+                                    cx.notify();
+                                }
+                            }),
+                        ))
+                        .child(modal_btn(
+                            "dequeue-jobs-keep",
+                            if busy { "Removing…" } else { "Keep Files (Queue Only)" },
+                            false,
+                            cx.listener(|this, _, _, cx| {
+                                this.execute_dequeue_jobs_modal(None, cx);
+                            }),
+                        ))
+                        .child(
+                            div()
+                                .id("dequeue-jobs-permanent")
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .rounded(px(7.0))
+                                .cursor_pointer()
+                                .bg(Palette::danger_soft())
+                                .border_1()
+                                .border_color(Palette::danger())
+                                .hover(|s| s.bg(Palette::danger()).text_color(gpui::rgb(0xffffff)))
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(Palette::danger())
+                                .when(busy, |el| el.opacity(0.5))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.execute_dequeue_jobs_modal(Some(false), cx);
+                                }))
+                                .child(if busy {
+                                    "Deleting…"
+                                } else {
+                                    "Delete Permanently"
+                                }),
+                        )
+                        .child(modal_btn(
+                            "dequeue-jobs-trash",
+                            if busy { "Moving…" } else { "Move Outputs to Trash" },
+                            true,
+                            cx.listener(|this, _, _, cx| {
+                                this.execute_dequeue_jobs_modal(Some(true), cx);
                             }),
                         )),
                 ),

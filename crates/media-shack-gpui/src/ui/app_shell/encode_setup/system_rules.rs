@@ -378,13 +378,7 @@ impl MediaShackApp {
                                                     move |this, _, _, cx| {
                                                         let mut next = tab_pr.clone();
                                                         next.priority = pr;
-                                                        if this
-                                                            .backend
-                                                            .update_queue_tab(&next)
-                                                            .is_ok()
-                                                        {
-                                                            this.reload_meta_only(cx);
-                                                        }
+                                                        this.update_active_tab_async(next, cx);
                                                     },
                                                 ))
                                                 .child(lbl)
@@ -441,13 +435,7 @@ impl MediaShackApp {
                                                         move |this, _, _, cx| {
                                                             let mut next = tab_ep.clone();
                                                             next.error_policy = ep;
-                                                            if this
-                                                                .backend
-                                                                .update_queue_tab(&next)
-                                                                .is_ok()
-                                                            {
-                                                                this.reload_meta_only(cx);
-                                                            }
+                                                            this.update_active_tab_async(next, cx);
                                                         },
                                                     ))
                                                     .child(lbl)
@@ -466,9 +454,7 @@ impl MediaShackApp {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let mut next = tab_rec.clone();
                                     next.recursive_import = !next.recursive_import;
-                                    if this.backend.update_queue_tab(&next).is_ok() {
-                                        this.reload_meta_only(cx);
-                                    }
+                                    this.update_active_tab_async(next, cx);
                                 }))
                                 .child(
                                     div()
@@ -488,9 +474,7 @@ impl MediaShackApp {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let mut next = tab_awake.clone();
                                     next.keep_awake = !next.keep_awake;
-                                    if this.backend.update_queue_tab(&next).is_ok() {
-                                        this.reload_meta_only(cx);
-                                    }
+                                    this.update_active_tab_async(next, cx);
                                 }))
                                 .child(
                                     div()
@@ -510,9 +494,7 @@ impl MediaShackApp {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let mut next = tab_decode.clone();
                                     next.full_decode_verify = !next.full_decode_verify;
-                                    if this.backend.update_queue_tab(&next).is_ok() {
-                                        this.reload_meta_only(cx);
-                                    }
+                                    this.update_active_tab_async(next, cx);
                                 }))
                                 .child(
                                     div()

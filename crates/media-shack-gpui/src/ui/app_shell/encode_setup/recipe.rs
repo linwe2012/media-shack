@@ -96,14 +96,12 @@ impl MediaShackApp {
                                             let max_c =
                                                 next.recipe.codec.crf_range().1 as f32;
                                             let crf_v = next.recipe.crf as f32;
-                                            if this.backend.update_queue_tab(&next).is_ok() {
-                                                this.transcode.crf_slider.update(cx, |st, cx| {
-                                                    st.set_range_and_value(
-                                                        0.0, max_c, crf_v, cx,
-                                                    );
-                                                });
-                                                this.reload_meta_only(cx);
-                                            }
+                                            this.transcode.crf_slider.update(cx, |st, cx| {
+                                                st.set_range_and_value(
+                                                    0.0, max_c, crf_v, cx,
+                                                );
+                                            });
+                                            this.update_active_tab_async(next, cx);
                                         }))
                                         .child("Reset"),
                                 ),
@@ -168,14 +166,12 @@ impl MediaShackApp {
                                         let max_c =
                                             next.recipe.codec.crf_range().1 as f32;
                                         let crf_v = next.recipe.crf as f32;
-                                        if this.backend.update_queue_tab(&next).is_ok() {
-                                            this.transcode.crf_slider.update(cx, |st, cx| {
-                                                st.set_range_and_value(
-                                                    0.0, max_c, crf_v, cx,
-                                                );
-                                            });
-                                            this.reload_meta_only(cx);
-                                        }
+                                        this.transcode.crf_slider.update(cx, |st, cx| {
+                                            st.set_range_and_value(
+                                                0.0, max_c, crf_v, cx,
+                                            );
+                                        });
+                                        this.update_active_tab_async(next, cx);
                                     }))
                                     .child("Archive"),
                             )
@@ -218,9 +214,7 @@ impl MediaShackApp {
                                             next.recipe.codec,
                                             next.recipe.container,
                                         );
-                                        if this.backend.update_queue_tab(&next).is_ok() {
-                                            this.reload_meta_only(cx);
-                                        }
+                                        this.update_active_tab_async(next, cx);
                                     }))
                                     .child("Remux"),
                             ),
@@ -305,22 +299,16 @@ impl MediaShackApp {
                                                                 );
                                                             let crf_v =
                                                                 next.recipe.crf as f32;
-                                                            if this
-                                                                .backend
-                                                                .update_queue_tab(&next)
-                                                                .is_ok()
-                                                            {
-                                                                this.transcode.crf_slider.update(
-                                                                    cx,
-                                                                    |st, cx| {
-                                                                        st.set_range_and_value(
-                                                                            0.0, 51.0,
-                                                                            crf_v, cx,
-                                                                        );
-                                                                    },
-                                                                );
-                                                                this.reload_meta_only(cx);
-                                                            }
+                                                            this.transcode.crf_slider.update(
+                                                                cx,
+                                                                |st, cx| {
+                                                                    st.set_range_and_value(
+                                                                        0.0, 51.0,
+                                                                        crf_v, cx,
+                                                                    );
+                                                                },
+                                                            );
+                                                            this.update_active_tab_async(next, cx);
                                                         },
                                                     ))
                                                     .child("HEVC"),
@@ -363,22 +351,16 @@ impl MediaShackApp {
                                                                 );
                                                             let crf_v =
                                                                 next.recipe.crf as f32;
-                                                            if this
-                                                                .backend
-                                                                .update_queue_tab(&next)
-                                                                .is_ok()
-                                                            {
-                                                                this.transcode.crf_slider.update(
-                                                                    cx,
-                                                                    |st, cx| {
-                                                                        st.set_range_and_value(
-                                                                            0.0, 63.0,
-                                                                            crf_v, cx,
-                                                                        );
-                                                                    },
-                                                                );
-                                                                this.reload_meta_only(cx);
-                                                            }
+                                                            this.transcode.crf_slider.update(
+                                                                cx,
+                                                                |st, cx| {
+                                                                    st.set_range_and_value(
+                                                                        0.0, 63.0,
+                                                                        crf_v, cx,
+                                                                    );
+                                                                },
+                                                            );
+                                                            this.update_active_tab_async(next, cx);
                                                         },
                                                     ))
                                                     .child("AV1"),
@@ -439,13 +421,7 @@ impl MediaShackApp {
                                                             let mut next = tab_mkv.clone();
                                                             next.recipe.container =
                                                                 ContainerFormat::Mkv;
-                                                            if this
-                                                                .backend
-                                                                .update_queue_tab(&next)
-                                                                .is_ok()
-                                                            {
-                                                                this.reload_meta_only(cx);
-                                                            }
+                                                            this.update_active_tab_async(next, cx);
                                                         },
                                                     ))
                                                     .child("MKV"),
@@ -483,13 +459,7 @@ impl MediaShackApp {
                                                             let mut next = tab_mp4.clone();
                                                             next.recipe.container =
                                                                 ContainerFormat::Mp4;
-                                                            if this
-                                                                .backend
-                                                                .update_queue_tab(&next)
-                                                                .is_ok()
-                                                            {
-                                                                this.reload_meta_only(cx);
-                                                            }
+                                                            this.update_active_tab_async(next, cx);
                                                         },
                                                     ))
                                                     .child("MP4"),
@@ -555,18 +525,12 @@ impl MediaShackApp {
                                                 let max_c =
                                                     next.recipe.codec.crf_range().1 as f32;
                                                 let crf_v = next.recipe.crf as f32;
-                                                if this
-                                                    .backend
-                                                    .update_queue_tab(&next)
-                                                    .is_ok()
-                                                {
-                                                    this.transcode.crf_slider.update(cx, |st, cx| {
-                                                        st.set_range_and_value(
-                                                            0.0, max_c, crf_v, cx,
-                                                        );
-                                                    });
-                                                    this.reload_meta_only(cx);
-                                                }
+                                                this.transcode.crf_slider.update(cx, |st, cx| {
+                                                    st.set_range_and_value(
+                                                        0.0, max_c, crf_v, cx,
+                                                    );
+                                                });
+                                                this.update_active_tab_async(next, cx);
                                             }))
                                             .child("Balanced"),
                                     )
@@ -603,18 +567,12 @@ impl MediaShackApp {
                                                 let max_c =
                                                     next.recipe.codec.crf_range().1 as f32;
                                                 let crf_v = next.recipe.crf as f32;
-                                                if this
-                                                    .backend
-                                                    .update_queue_tab(&next)
-                                                    .is_ok()
-                                                {
-                                                    this.transcode.crf_slider.update(cx, |st, cx| {
-                                                        st.set_range_and_value(
-                                                            0.0, max_c, crf_v, cx,
-                                                        );
-                                                    });
-                                                    this.reload_meta_only(cx);
-                                                }
+                                                this.transcode.crf_slider.update(cx, |st, cx| {
+                                                    st.set_range_and_value(
+                                                        0.0, max_c, crf_v, cx,
+                                                    );
+                                                });
+                                                this.update_active_tab_async(next, cx);
                                             }))
                                             .child("Best"),
                                     ),
@@ -837,13 +795,7 @@ impl MediaShackApp {
                                                 move |this, _, _, cx| {
                                                     let mut next = tab_e.clone();
                                                     next.recipe.effort = val_s.clone();
-                                                    if this
-                                                        .backend
-                                                        .update_queue_tab(&next)
-                                                        .is_ok()
-                                                    {
-                                                        this.reload_meta_only(cx);
-                                                    }
+                                                    this.update_active_tab_async(next, cx);
                                                 },
                                             ))
                                             .child(lbl)
@@ -954,13 +906,7 @@ impl MediaShackApp {
                                                         move |this, _, _, cx| {
                                                             let mut next = tab_r.clone();
                                                             next.recipe.max_height = val;
-                                                            if this
-                                                                .backend
-                                                                .update_queue_tab(&next)
-                                                                .is_ok()
-                                                            {
-                                                                this.reload_meta_only(cx);
-                                                            }
+                                                            this.update_active_tab_async(next, cx);
                                                         },
                                                     ))
                                                     .child(lbl)
@@ -1034,26 +980,20 @@ impl MediaShackApp {
                                                             next.recipe.crf = 19;
                                                         }
                                                         let crf_v = next.recipe.crf as f32;
-                                                        if this
-                                                            .backend
-                                                            .update_queue_tab(&next)
-                                                            .is_ok()
-                                                        {
-                                                            this.transcode.crf_slider.update(
-                                                                cx,
-                                                                |st, cx| {
-                                                                    st.set_range_and_value(
-                                                                        0.0, 51.0, crf_v,
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            );
-                                                            this.status_message = Some(
-                                                                "Applied Anime 10-bit HEVC tuning."
-                                                                    .to_string(),
-                                                            );
-                                                            this.reload_meta_only(cx);
-                                                        }
+                                                        this.transcode.crf_slider.update(
+                                                            cx,
+                                                            |st, cx| {
+                                                                st.set_range_and_value(
+                                                                    0.0, 51.0, crf_v,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        );
+                                                        this.status_message = Some(
+                                                            "Applied Anime 10-bit HEVC tuning."
+                                                                .to_string(),
+                                                        );
+                                                        this.update_active_tab_async(next, cx);
                                                     },
                                                 ))
                                                 .child("Anime Preset"),
@@ -1174,9 +1114,7 @@ impl MediaShackApp {
                                                                             this.transcode.tune_menu_open = false;
                                                                             let mut next = tab_t.clone();
                                                                             next.recipe.tune = val_o.clone();
-                                                                            if this.backend.update_queue_tab(&next).is_ok() {
-                                                                                this.reload_meta_only(cx);
-                                                                            }
+                                                                            this.update_active_tab_async(next, cx);
                                                                             cx.notify();
                                                                         }))
                                                                         .child(format!("Tune: {lbl}"))
@@ -1286,9 +1224,7 @@ impl MediaShackApp {
                                                                             this.transcode.aq_menu_open = false;
                                                                             let mut next = tab_a.clone();
                                                                             next.recipe.aq_mode = val;
-                                                                            if this.backend.update_queue_tab(&next).is_ok() {
-                                                                                this.reload_meta_only(cx);
-                                                                            }
+                                                                            this.update_active_tab_async(next, cx);
                                                                             cx.notify();
                                                                         }))
                                                                         .child(lbl)

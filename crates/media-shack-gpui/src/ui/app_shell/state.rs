@@ -1,11 +1,12 @@
 use crate::backend::{AppUiSettings, OptionalToolsInfo};
 use crate::models::{
     CompatOverrides, EncodeRecipe, JobProgressEvent, JobRecord, JobStatus, QueuePreflightReport,
+    QueueTab,
 };
 use crate::mpv_player::{MpvPlayer, MpvStatus};
 use crate::ui::palette::{
-    CommandPaletteView, DeleteSourceModalState, PendingCleanupConsent, ReplaceLargerModalState,
-    SaveNameKind,
+    CommandPaletteView, DeleteOutputModalState, DeleteSourceModalState, DequeueJobsModalState,
+    PendingCleanupConsent, ReplaceLargerModalState, SaveNameKind,
 };
 use crate::ui::preview_modal::{InlinePreviewCompareState, PreviewCompareState};
 use crate::ui::slider::MediaSlider;
@@ -262,6 +263,8 @@ pub(in crate::ui) struct TranscodeState {
     pub(in crate::ui) crf_slider: Entity<MediaSlider>,
     pub(in crate::ui) crf_commit_seq: u64,
     pub(in crate::ui) pending_crf: Option<(String, u32)>,
+    pub(in crate::ui) tab_commit_seq: u64,
+    pub(in crate::ui) pending_tab_update: Option<(String, QueueTab)>,
     pub(in crate::ui) pending_tab_type: Option<(String, crate::models::TabType)>,
     pub(in crate::ui) tune_menu_open: bool,
     pub(in crate::ui) aq_menu_open: bool,
@@ -415,6 +418,8 @@ pub(in crate::ui) struct PaletteState {
     pub(in crate::ui) rename_video_input: Entity<InputState>,
     pub(in crate::ui) rename_video_busy: bool,
     pub(in crate::ui) delete_source_modal: Option<DeleteSourceModalState>,
+    pub(in crate::ui) delete_output_modal: Option<DeleteOutputModalState>,
+    pub(in crate::ui) dequeue_jobs_modal: Option<DequeueJobsModalState>,
     pub(in crate::ui) save_name_kind: Option<SaveNameKind>,
     pub(in crate::ui) save_name_input: Entity<InputState>,
 }

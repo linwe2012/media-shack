@@ -1,4 +1,4 @@
-export type QueuePageAction = { id: string; label: string; title: string; className: string; disabled?: boolean };
+export type QueuePageAction = { id: string; label: string; title: string; className: string; disabled?: boolean; danger?: boolean };
 
 export type QueuePageGroupSummary = {
   key: string;

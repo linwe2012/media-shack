@@ -571,17 +571,32 @@ impl MediaShackApp {
                             }),
                         ))
                         .child(if is_larger {
+                            let btn_label = if permanent_delete {
+                                "Replace Anyway & Delete Permanently"
+                            } else {
+                                "Replace Anyway & Move to Trash"
+                            };
+                            let btn_bg = if permanent_delete {
+                                Palette::danger()
+                            } else {
+                                Palette::warn()
+                            };
+                            let btn_fg = if permanent_delete {
+                                gpui::rgb(0xffffff)
+                            } else {
+                                gpui::rgb(0x141414)
+                            };
                             div()
                                 .id("replace-larger-confirm")
                                 .px(px(12.0))
                                 .py(px(6.0))
                                 .rounded(px(7.0))
                                 .cursor_pointer()
-                                .bg(Palette::warn())
+                                .bg(btn_bg)
                                 .hover(|s| s.opacity(0.9))
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(gpui::rgb(0x141414))
+                                .text_color(btn_fg)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let Some(m) = this.transcode.replace_larger_modal.take() else {
                                         return;
@@ -616,12 +631,60 @@ impl MediaShackApp {
                                         cx,
                                     );
                                 }))
-                                .child("Replace Anyway")
+                                .child(btn_label)
+                                .into_any_element()
+                        } else if permanent_delete {
+                            div()
+                                .id("replace-confirm-ok")
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .rounded(px(7.0))
+                                .cursor_pointer()
+                                .bg(Palette::danger())
+                                .hover(|s| s.opacity(0.9))
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(gpui::rgb(0xffffff))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let Some(m) = this.transcode.replace_larger_modal.take() else {
+                                        return;
+                                    };
+                                    let effective_perm = !m.trash_supported || m.permanent_delete;
+                                    let mut settings_dirty = false;
+                                    if m.trash_supported
+                                        && this.settings.ui_settings.replace_original_permanent_delete
+                                            != m.permanent_delete
+                                    {
+                                        this.settings.ui_settings.replace_original_permanent_delete =
+                                            m.permanent_delete;
+                                        settings_dirty = true;
+                                    }
+                                    if m.dont_ask_again {
+                                        if m.scope_forever {
+                                            this.settings.ui_settings.confirm_replace_original = false;
+                                            this.transcode.skip_confirm_replace_original_session = false;
+                                            settings_dirty = true;
+                                        } else {
+                                            this.transcode.skip_confirm_replace_original_session = true;
+                                        }
+                                    }
+                                    if settings_dirty {
+                                        this.persist_settings();
+                                    }
+                                    this.execute_replace_original_for_job(
+                                        &m.job_id,
+                                        &m.src_name,
+                                        effective_perm,
+                                        m.close_detail_on_confirm,
+                                        cx,
+                                    );
+                                }))
+                                .child("Replace & Delete Permanently")
                                 .into_any_element()
                         } else {
                             modal_btn(
                                 "replace-confirm-ok",
-                                "Replace Original",
+                                "Replace & Move to Trash",
                                 true,
                                 cx.listener(|this, _, _, cx| {
                                     let Some(m) = this.transcode.replace_larger_modal.take() else {

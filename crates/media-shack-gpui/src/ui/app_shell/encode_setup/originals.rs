@@ -103,9 +103,7 @@ impl MediaShackApp {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let mut next = tab_p.clone();
                                     next.cleanup_policy = pol;
-                                    if this.backend.update_queue_tab(&next).is_ok() {
-                                        this.reload_meta_only(cx);
-                                    }
+                                    this.update_active_tab_async(next, cx);
                                 }))
                                 .child(lbl)
                         }))
@@ -133,9 +131,7 @@ impl MediaShackApp {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let mut next = tab_min_sav_tog.clone();
                                 next.min_savings_enabled = !next.min_savings_enabled;
-                                if this.backend.update_queue_tab(&next).is_ok() {
-                                    this.reload_meta_only(cx);
-                                }
+                                this.update_active_tab_async(next, cx);
                             }))
                             .child(
                                 div()
@@ -189,13 +185,7 @@ impl MediaShackApp {
                                                         next.min_savings_pct =
                                                             (next.min_savings_pct - 1.0)
                                                                 .max(0.0);
-                                                        if this
-                                                            .backend
-                                                            .update_queue_tab(&next)
-                                                            .is_ok()
-                                                        {
-                                                            this.reload_meta_only(cx);
-                                                        }
+                                                        this.update_active_tab_async(next, cx);
                                                     },
                                                 ))
                                                 .child("−"),
@@ -225,13 +215,7 @@ impl MediaShackApp {
                                                         next.min_savings_pct =
                                                             (next.min_savings_pct + 1.0)
                                                                 .min(95.0);
-                                                        if this
-                                                            .backend
-                                                            .update_queue_tab(&next)
-                                                            .is_ok()
-                                                        {
-                                                            this.reload_meta_only(cx);
-                                                        }
+                                                        this.update_active_tab_async(next, cx);
                                                     },
                                                 ))
                                                 .child("+"),
@@ -259,13 +243,7 @@ impl MediaShackApp {
                                                         next.min_savings_mb =
                                                             (next.min_savings_mb - 5.0)
                                                                 .max(0.0);
-                                                        if this
-                                                            .backend
-                                                            .update_queue_tab(&next)
-                                                            .is_ok()
-                                                        {
-                                                            this.reload_meta_only(cx);
-                                                        }
+                                                        this.update_active_tab_async(next, cx);
                                                     },
                                                 ))
                                                 .child("−"),
@@ -295,13 +273,7 @@ impl MediaShackApp {
                                                         next.min_savings_mb =
                                                             (next.min_savings_mb + 5.0)
                                                                 .min(50000.0);
-                                                        if this
-                                                            .backend
-                                                            .update_queue_tab(&next)
-                                                            .is_ok()
-                                                        {
-                                                            this.reload_meta_only(cx);
-                                                        }
+                                                        this.update_active_tab_async(next, cx);
                                                     },
                                                 ))
                                                 .child("+"),
@@ -346,9 +318,7 @@ impl MediaShackApp {
                                         next.min_savings_enabled = true;
                                         next.min_savings_pct = 5.0;
                                         next.min_savings_mb = 50.0;
-                                        if this.backend.update_queue_tab(&next).is_ok() {
-                                            this.reload_meta_only(cx);
-                                        }
+                                        this.update_active_tab_async(next, cx);
                                     }))
                                     .child("Preset: 5% & 50 MB")
                             })
@@ -384,9 +354,7 @@ impl MediaShackApp {
                                         next.min_savings_enabled = true;
                                         next.min_savings_pct = 5.0;
                                         next.min_savings_mb = 5.0;
-                                        if this.backend.update_queue_tab(&next).is_ok() {
-                                            this.reload_meta_only(cx);
-                                        }
+                                        this.update_active_tab_async(next, cx);
                                     }))
                                     .child("Preset: 5% & 5 MB")
                             }),
@@ -412,9 +380,7 @@ impl MediaShackApp {
                                         let mut next = tab_ea_tog.clone();
                                         next.output_config.early_abort_enabled =
                                             !next.output_config.early_abort_enabled;
-                                        if this.backend.update_queue_tab(&next).is_ok() {
-                                            this.reload_meta_only(cx);
-                                        }
+                                        this.update_active_tab_async(next, cx);
                                     }))
                                     .child(
                                         div()
@@ -478,9 +444,7 @@ impl MediaShackApp {
                                                             .early_abort_check_pct
                                                             .saturating_sub(5)
                                                             .clamp(5, 90);
-                                                        if this.backend.update_queue_tab(&next).is_ok() {
-                                                            this.reload_meta_only(cx);
-                                                        }
+                                                        this.update_active_tab_async(next, cx);
                                                     }))
                                                     .child("−"),
                                             )
@@ -513,9 +477,7 @@ impl MediaShackApp {
                                                             .early_abort_check_pct
                                                             .saturating_add(5)
                                                             .clamp(5, 90);
-                                                        if this.backend.update_queue_tab(&next).is_ok() {
-                                                            this.reload_meta_only(cx);
-                                                        }
+                                                        this.update_active_tab_async(next, cx);
                                                     }))
                                                     .child("+"),
                                             ),
@@ -550,9 +512,7 @@ impl MediaShackApp {
                                                             .early_abort_min_savings_pct
                                                             .saturating_sub(5)
                                                             .clamp(0, 95);
-                                                        if this.backend.update_queue_tab(&next).is_ok() {
-                                                            this.reload_meta_only(cx);
-                                                        }
+                                                        this.update_active_tab_async(next, cx);
                                                     }))
                                                     .child("−"),
                                             )
@@ -585,9 +545,7 @@ impl MediaShackApp {
                                                             .early_abort_min_savings_pct
                                                             .saturating_add(5)
                                                             .clamp(0, 95);
-                                                        if this.backend.update_queue_tab(&next).is_ok() {
-                                                            this.reload_meta_only(cx);
-                                                        }
+                                                        this.update_active_tab_async(next, cx);
                                                     }))
                                                     .child("+"),
                                             ),

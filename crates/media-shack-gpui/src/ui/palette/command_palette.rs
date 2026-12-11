@@ -667,26 +667,47 @@ impl MediaShackApp {
         if qid.is_empty() {
             return;
         }
-        // Optimistically update in-memory tab_type and guard backend_poll against stale snapshots.
+        // Optimistically update in-memory tab_type and persist asynchronously off the UI thread.
         self.transcode.pending_tab_type = Some((qid.clone(), mode));
+        if let Some((ref p_qid, ref mut p_tab)) = self.transcode.pending_tab_update {
+            if p_qid == &qid {
+                p_tab.tab_type = mode;
+            }
+        }
         if let Some(meta) = self.meta.as_mut() {
             if let Some(tab) = meta.queues.iter_mut().find(|q| q.id == qid) {
                 tab.tab_type = mode;
             }
+        }
+        if mode == TabType::Explore && self.filter.sort_by == crate::ui::app_shell::state::SortBy::Order {
+            self.filter.sort_by = crate::ui::app_shell::state::SortBy::SizeDesc;
         }
         if mode == TabType::Organize {
             self.refresh_organize_overview(&qid);
         } else if mode == TabType::Playground {
             self.playground_ensure_default_source(cx);
         }
+        self.rebuild_filtered_cache();
         cx.notify();
-        if let Err(err) = self.backend.set_queue_tab_type(&qid, mode) {
-            self.transcode.pending_tab_type = None;
-            self.set_error(err);
-            self.reload_meta_only(cx);
-        } else {
-            self.reload_meta_only(cx);
-        }
+
+        let backend = self.backend.clone();
+        let qid_bg = qid.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { backend.set_queue_tab_type(&qid_bg, mode) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.transcode.pending_tab_type.as_ref() == Some(&(qid.clone(), mode)) {
+                    app.transcode.pending_tab_type = None;
+                }
+                if let Err(err) = res {
+                    app.set_error(err);
+                    app.reload_meta_only(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     pub(in crate::ui) fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {

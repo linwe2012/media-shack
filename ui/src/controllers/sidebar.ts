@@ -818,9 +818,12 @@ export function createSidebarController(ctx: AppContext): SidebarController {
         if (cur) {
           cur.inFlight = Math.max(0, cur.inFlight - 1);
           if (cur.version === myVersion && updated?.id === id) {
+            const changed = JSON.stringify(cur.queue) !== JSON.stringify(updated);
             cur.queue = updated;
             cur.minSnapshotSeq = ctx.getSnapshotSeq() + 1;
-            applyQueueToSnapshot(id, updated);
+            if (changed) {
+              applyQueueToSnapshot(id, updated);
+            }
           }
         } else if (updated?.id === id) {
           applyQueueToSnapshot(id, updated);

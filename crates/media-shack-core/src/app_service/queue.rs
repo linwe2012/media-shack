@@ -217,7 +217,7 @@ impl AppService {
                 let _ = db.set_setting("active_queue_id", &active_queue_id);
             }
         }
-        let tab_job_summaries = db.list_tab_job_summaries()?;
+        let tab_job_summaries = self.scheduler.cached_tab_job_summaries()?;
         let tab_meta: HashMap<String, TabWorkspaceMeta> = db.get_workspace_json("ws_tab_meta")?;
         let job_decisions: HashMap<String, String> = db.get_workspace_json("ws_job_decisions")?;
         let protected_sources: Vec<String> = db.get_workspace_json("ws_protected_sources")?;
@@ -450,7 +450,7 @@ impl AppService {
             .ok_or_else(|| "Queue tab not found".to_string())?;
         q.tab_type = tab_type;
         self.scheduler.db.upsert_queue(&q)?;
-        self.scheduler.emit_snapshot_changed();
+        self.scheduler.emit_queue_meta_changed(&q.id);
         Ok(q)
     }
 
@@ -568,10 +568,11 @@ impl AppService {
         recipe.is_custom = !recipe.matches_builtin_defaults();
         let next_min_pct = patch.min_savings_pct.clamp(0.0, 95.0);
         let next_min_mb = patch.min_savings_mb.clamp(0.0, 100_000.0);
+        let dest_changed = q.destination_root != patch.destination_root;
         let settings_changed = q.recipe != recipe
             || q.priority != patch.priority
             || q.recursive_import != patch.recursive_import
-            || q.destination_root != patch.destination_root
+            || dest_changed
             || q.output_config != patch.output_config
             || q.keep_awake != patch.keep_awake
             || q.error_policy != patch.error_policy
@@ -597,8 +598,11 @@ impl AppService {
             q.profile_name = None;
         }
         self.scheduler.db.upsert_queue(&q)?;
+        if dest_changed {
+            self.scheduler.invalidate_volume_info_cache();
+        }
         self.scheduler.apply_priority_for_queue(&q.id, q.priority);
-        self.scheduler.emit_snapshot_changed();
+        self.scheduler.emit_queue_meta_changed(&q.id);
         Ok(q)
     }
 

@@ -100,8 +100,11 @@ pub struct AppState {
 }
 
 #[tauri::command]
-pub fn get_snapshot(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
-    state.service.snapshot()
+pub async fn get_snapshot(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
+    let svc = state.service.clone();
+    tokio::task::spawn_blocking(move || svc.snapshot())
+        .await
+        .map_err(|e| format!("get_snapshot task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -220,12 +223,15 @@ pub fn select_queue_tab(state: State<'_, AppState>, queue_id: String) -> Result<
 }
 
 #[tauri::command]
-pub fn set_queue_tab_type(
+pub async fn set_queue_tab_type(
     state: State<'_, AppState>,
     queue_id: String,
     tab_type: TabType,
 ) -> Result<QueueTab, String> {
-    state.service.set_queue_tab_type(&queue_id, tab_type)
+    let svc = state.service.clone();
+    tokio::task::spawn_blocking(move || svc.set_queue_tab_type(&queue_id, tab_type))
+        .await
+        .map_err(|e| format!("set_queue_tab_type task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -474,23 +480,27 @@ pub async fn export_repair_report(
 }
 
 #[tauri::command]
-pub fn update_queue_settings(
+pub async fn update_queue_settings(
     state: State<'_, AppState>,
     queue_id: String,
     patch: QueueSettingsPatch,
 ) -> Result<QueueTab, String> {
-    state.service.update_queue_settings(&queue_id, patch)
+    let svc = state.service.clone();
+    tokio::task::spawn_blocking(move || svc.update_queue_settings(&queue_id, patch))
+        .await
+        .map_err(|e| format!("update_queue_settings task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn preview_ffmpeg_command(
+pub async fn preview_ffmpeg_command(
     state: State<'_, AppState>,
     queue_id: String,
     job_id: Option<String>,
 ) -> Result<String, String> {
-    state
-        .service
-        .preview_ffmpeg_command(&queue_id, job_id.as_deref())
+    let svc = state.service.clone();
+    tokio::task::spawn_blocking(move || svc.preview_ffmpeg_command(&queue_id, job_id.as_deref()))
+        .await
+        .map_err(|e| format!("preview_ffmpeg_command task failed: {e}"))?
 }
 
 #[tauri::command]

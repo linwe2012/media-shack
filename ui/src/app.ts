@@ -1990,7 +1990,7 @@ export function startApp() {
       repair: $("mode-view-repair"),
     };
     Object.values(views).forEach((el) => el?.classList.add("hidden"));
-    if (mode !== "explore" || !jobs.length) {
+    if (!jobs.length) {
       chromeState.explore = null;
       chromeState.forwardReady = null;
     }

@@ -4,6 +4,7 @@
   import { SvelteMap, SvelteSet } from 'svelte/reactivity';
   import { showToast } from './chrome/chrome.svelte';
   import ProgressBar from './components/ProgressBar.svelte';
+  import QueueRowActionMenu from './components/QueueRowActionMenu.svelte';
   import type { QueuePageGroupSummary, QueuePageRow, QueuePageViewState } from './queue-page-types';
 
   type Props = QueuePageViewState & {
@@ -575,18 +576,14 @@
                     {/each}
                   </div>
                   <div class="qp-act-menu">
-                    {#if row.overflowActions && row.overflowActions.length > 0}
-                      <div class="qp-row-menu-wrap">
-                        <button type="button" class="btn btn-sm btn-ghost qp-row-menu-trigger" aria-haspopup="menu" aria-expanded={openMenuRowId === row.id} title="More actions" onclick={(event) => { event.stopPropagation(); toggleRowMenu(row.id, event.currentTarget); }}>⋯</button>
-                        {#if openMenuRowId === row.id}
-                          <div class="qp-row-menu is-fixed" role="menu" use:positionMenu>
-                            {#each row.overflowActions as action (action.id)}
-                              <button type="button" role="menuitem" class="qp-row-menu-item" class:is-danger={action.id === 'remove' || action.id === 'delete-output' || action.id === 'delete-source'} title={action.title} onclick={(event) => { event.stopPropagation(); closeMenu(); triggerRowAction(row.id, action.id); }}>{action.label}</button>
-                            {/each}
-                          </div>
-                        {/if}
-                      </div>
-                    {/if}
+                    <div class="qp-row-menu-wrap">
+                      <button type="button" class="btn btn-sm btn-ghost qp-row-menu-trigger" aria-haspopup="menu" aria-expanded={openMenuRowId === row.id} title="More actions" onclick={(event) => { event.stopPropagation(); toggleRowMenu(row.id, event.currentTarget); }}>⋯</button>
+                      {#if openMenuRowId === row.id}
+                        <div class="qp-row-menu is-fixed" role="menu" use:positionMenu>
+                          <QueueRowActionMenu {row} showHeader={false} onAction={triggerRowAction} onClose={closeMenu} />
+                        </div>
+                      {/if}
+                    </div>
                   </div>
                 </div>
               </td>
@@ -686,18 +683,14 @@
                 {/each}
               </div>
               <div class="qp-act-menu">
-                {#if row.overflowActions && row.overflowActions.length > 0}
-                  <div class="qp-row-menu-wrap">
-                    <button type="button" class="btn btn-sm btn-ghost qp-row-menu-trigger" aria-haspopup="menu" aria-expanded={openMenuRowId === row.id} title="More actions" onclick={(event) => { event.stopPropagation(); toggleRowMenu(row.id, event.currentTarget); }}>⋯</button>
-                    {#if openMenuRowId === row.id}
-                      <div class="qp-row-menu is-fixed" role="menu" use:positionMenu>
-                        {#each row.overflowActions as action (action.id)}
-                          <button type="button" role="menuitem" class="qp-row-menu-item" class:is-danger={action.id === 'remove' || action.id === 'delete-output' || action.id === 'delete-source'} title={action.title} onclick={(event) => { event.stopPropagation(); closeMenu(); triggerRowAction(row.id, action.id); }}>{action.label}</button>
-                        {/each}
-                      </div>
-                    {/if}
-                  </div>
-                {/if}
+                <div class="qp-row-menu-wrap">
+                  <button type="button" class="btn btn-sm btn-ghost qp-row-menu-trigger" aria-haspopup="menu" aria-expanded={openMenuRowId === row.id} title="More actions" onclick={(event) => { event.stopPropagation(); toggleRowMenu(row.id, event.currentTarget); }}>⋯</button>
+                  {#if openMenuRowId === row.id}
+                    <div class="qp-row-menu is-fixed" role="menu" use:positionMenu>
+                      <QueueRowActionMenu {row} showHeader={false} onAction={triggerRowAction} onClose={closeMenu} />
+                    </div>
+                  {/if}
+                </div>
               </div>
             </div>
           </td>
@@ -747,25 +740,7 @@
       <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const ids = ctxMenu!.batchIds; closeMenu(); props.onBatchAction?.(ids, 'batch-clear-selection'); }}>Clear Selection</button>
       <button type="button" role="menuitem" class="qp-row-menu-item is-danger" onclick={() => { const ids = ctxMenu!.batchIds; closeMenu(); props.onBatchAction?.(ids, 'batch-remove'); }}>Remove {ctxMenu.batchIds.length} from Queue</button>
     {:else if ctxRow}
-      <div class="muted truncate" style="font-size:10.5px;padding:4px 10px 6px;border-bottom:1px solid var(--border);margin-bottom:3px;max-width:240px;" title={ctxRow.name}>
-        {ctxRow.name}
-      </div>
-      {#each ctxRow.actions.filter((a) => a.id !== 'remove') as action (action.id)}
-        <button type="button" role="menuitem" class="qp-row-menu-item" disabled={Boolean(action.disabled)} title={action.title} onclick={() => { const id = ctxRow.id; closeMenu(); if (!action.disabled) triggerRowAction(id, action.id); }}>{action.label}</button>
-      {/each}
-      {#each (ctxRow.overflowActions || []).filter((a) => a.id !== 'remove') as action (action.id)}
-        <button type="button" role="menuitem" class="qp-row-menu-item" title={action.title} onclick={() => { const id = ctxRow.id; closeMenu(); triggerRowAction(id, action.id); }}>{action.label}</button>
-      {/each}
-      <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const n = ctxRow.name; closeMenu(); navigator.clipboard?.writeText(n).then(() => showToast('Copied file name', 'ok'), () => showToast('Failed to copy file name', 'warn')); }}>Copy File Name</button>
-      {#if ctxRow.sourcePath && !ctxRow.sourcePath.startsWith('mock://')}
-        <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const p = ctxRow.sourcePath; closeMenu(); navigator.clipboard?.writeText(p).then(() => showToast('Copied source path', 'ok'), () => showToast('Failed to copy path', 'warn')); }}>Copy Source Path</button>
-      {/if}
-      {#if ctxRow.destinationPath}
-        <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const p = ctxRow.destinationPath; closeMenu(); navigator.clipboard?.writeText(p).then(() => showToast('Copied output path', 'ok'), () => showToast('Failed to copy path', 'warn')); }}>Copy Output Path</button>
-      {/if}
-      {#if !ctxRow.busy && (ctxRow.actions.some((a) => a.id === 'remove') || (ctxRow.overflowActions || []).some((a) => a.id === 'remove'))}
-        <button type="button" role="menuitem" class="qp-row-menu-item is-danger" onclick={() => { const id = ctxRow.id; closeMenu(); triggerRowAction(id, 'remove'); }}>Remove from Queue</button>
-      {/if}
+      <QueueRowActionMenu row={ctxRow} showHeader={true} onAction={triggerRowAction} onClose={closeMenu} />
     {/if}
   </div>
 {/if}

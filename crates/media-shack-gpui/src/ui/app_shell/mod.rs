@@ -11,7 +11,7 @@ mod playground_view;
 mod posters;
 mod settings_view;
 mod sidebar;
-mod state;
+pub(in crate::ui) mod state;
 mod tools_modal;
 mod workspace_views;
 
@@ -464,6 +464,11 @@ impl MediaShackApp {
                         .collect();
                     app.sync_encode_run_order();
                     let mut m = m;
+                    if let Some((ref p_qid, ref p_tab)) = app.transcode.pending_tab_update {
+                        if let Some(tab) = m.queues.iter_mut().find(|q| q.id == *p_qid) {
+                            *tab = p_tab.clone();
+                        }
+                    }
                     if let Some((ref p_qid, p_crf)) = app.transcode.pending_crf {
                         if let Some(tab) = m.queues.iter_mut().find(|q| q.id == *p_qid) {
                             tab.recipe.crf = p_crf;
@@ -481,6 +486,22 @@ impl MediaShackApp {
                             app.transcode.pending_tab_type = None;
                         }
                     }
+                    let filter_meta_changed = app.meta.as_ref().map_or(true, |prev| {
+                        let prev_mode = prev
+                            .queues
+                            .iter()
+                            .find(|q| q.id == prev.active_queue_id)
+                            .map(|q| q.tab_type);
+                        let next_mode = m
+                            .queues
+                            .iter()
+                            .find(|q| q.id == m.active_queue_id)
+                            .map(|q| q.tab_type);
+                        prev.active_queue_id != m.active_queue_id
+                            || prev_mode != next_mode
+                            || prev.job_decisions != m.job_decisions
+                            || prev.protected_sources != m.protected_sources
+                    });
                     app.meta = Some(m);
                     app.sync_live_speed_history_from_meta();
                     if app.transcode.queue_view_active
@@ -496,7 +517,9 @@ impl MediaShackApp {
                             app.reload_detail_job(&detail_id, cx);
                         }
                     } else if !already_loading {
-                        app.rebuild_filtered_cache();
+                        if filter_meta_changed {
+                            app.rebuild_filtered_cache();
+                        }
                         if !app.preview.poster_warmed_tabs.contains(&active_qid) {
                             app.ensure_posters_warmed_for_active_tab(cx);
                         }
@@ -695,9 +718,7 @@ impl MediaShackApp {
                         if tab.recipe.custom_flags != next_val {
                             let mut next = tab;
                             next.recipe.custom_flags = next_val;
-                            if this.backend.update_queue_tab(&next).is_ok() {
-                                this.reload_meta_only(cx);
-                            }
+                            this.update_active_tab_async(next, cx);
                         }
                     }
                 }
@@ -841,6 +862,8 @@ impl MediaShackApp {
                 crf_slider,
                 crf_commit_seq: 0,
                 pending_crf: None,
+                tab_commit_seq: 0,
+                pending_tab_update: None,
                 pending_tab_type: None,
                 tune_menu_open: false,
                 aq_menu_open: false,
@@ -972,6 +995,8 @@ impl MediaShackApp {
                 rename_video_input,
                 rename_video_busy: false,
                 delete_source_modal: None,
+                delete_output_modal: None,
+                dequeue_jobs_modal: None,
                 save_name_kind: None,
                 save_name_input,
             },
@@ -1340,7 +1365,39 @@ impl MediaShackApp {
             )
         });
         match self.backend.ui_meta_snapshot() {
-            Ok(m) => {
+            Ok(mut m) => {
+                if let Some((ref p_qid, ref p_tab)) = self.transcode.pending_tab_update {
+                    if let Some(tab) = m.queues.iter_mut().find(|q| q.id == *p_qid) {
+                        *tab = p_tab.clone();
+                    }
+                }
+                if let Some((ref p_qid, p_crf)) = self.transcode.pending_crf {
+                    if let Some(tab) = m.queues.iter_mut().find(|q| q.id == *p_qid) {
+                        tab.recipe.crf = p_crf;
+                        tab.recipe.is_custom = !tab.recipe.matches_builtin_defaults();
+                    }
+                }
+                if let Some((ref p_qid, p_mode)) = self.transcode.pending_tab_type {
+                    if let Some(tab) = m.queues.iter_mut().find(|q| q.id == *p_qid) {
+                        tab.tab_type = p_mode;
+                    }
+                }
+                let filter_meta_changed = self.meta.as_ref().map_or(true, |prev| {
+                    let prev_mode = prev
+                        .queues
+                        .iter()
+                        .find(|q| q.id == prev.active_queue_id)
+                        .map(|q| q.tab_type);
+                    let next_mode = m
+                        .queues
+                        .iter()
+                        .find(|q| q.id == m.active_queue_id)
+                        .map(|q| q.tab_type);
+                    prev.active_queue_id != m.active_queue_id
+                        || prev_mode != next_mode
+                        || prev.job_decisions != m.job_decisions
+                        || prev.protected_sources != m.protected_sources
+                });
                 self.last_jobs_revision = m.jobs_revision;
                 self.transcode.active_progress = m.active_progress.clone();
                 self.transcode.active_progresses = m
@@ -1361,7 +1418,9 @@ impl MediaShackApp {
                     self.transcode.preflight_report = None;
                 }
                 self.sync_live_speed_history_from_meta();
-                self.rebuild_filtered_cache();
+                if filter_meta_changed {
+                    self.rebuild_filtered_cache();
+                }
             }
             Err(err) => {
                 self.set_error(err);
@@ -1369,6 +1428,64 @@ impl MediaShackApp {
         }
         self.notify_settings_view(cx);
         cx.notify();
+    }
+
+    /// Optimistically updates a queue tab's settings in memory and persists to SQLite off the UI thread,
+    /// eliminating main-thread SQLite blocking and unnecessary job-list re-filtering on Queue Setup edits.
+    pub(in crate::ui) fn update_active_tab_async(
+        &mut self,
+        mut next: QueueTab,
+        cx: &mut Context<Self>,
+    ) {
+        next.recipe.is_custom = !next.recipe.matches_builtin_defaults();
+        if let Some(meta) = self.meta.as_mut() {
+            if let Some(tab) = meta.queues.iter_mut().find(|q| q.id == next.id) {
+                let setup_changed = tab.recipe != next.recipe
+                    || tab.output_config != next.output_config
+                    || tab.destination_root != next.destination_root;
+                if setup_changed
+                    || tab.priority != next.priority
+                    || tab.recursive_import != next.recursive_import
+                    || tab.keep_awake != next.keep_awake
+                    || tab.error_policy != next.error_policy
+                    || tab.min_savings_enabled != next.min_savings_enabled
+                    || (tab.min_savings_pct - next.min_savings_pct).abs() > f64::EPSILON
+                    || (tab.min_savings_mb - next.min_savings_mb).abs() > f64::EPSILON
+                    || tab.cleanup_policy != next.cleanup_policy
+                    || tab.full_decode_verify != next.full_decode_verify
+                {
+                    next.profile_id = None;
+                    next.profile_name = None;
+                }
+                if setup_changed {
+                    self.transcode.preflight_report = None;
+                }
+                *tab = next.clone();
+            }
+        }
+        self.transcode.tab_commit_seq = self.transcode.tab_commit_seq.wrapping_add(1);
+        let seq = self.transcode.tab_commit_seq;
+        self.transcode.pending_tab_update = Some((next.id.clone(), next.clone()));
+        cx.notify();
+
+        let backend = self.backend.clone();
+        let tab_to_save = next;
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { backend.update_queue_tab(&tab_to_save) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.transcode.tab_commit_seq == seq {
+                    app.transcode.pending_tab_update = None;
+                    if let Err(err) = res {
+                        app.set_error(err);
+                        app.reload_meta_only(cx);
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     /// Updates the active tab's CRF immediately in-memory for lag-free slider dragging

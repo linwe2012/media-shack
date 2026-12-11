@@ -1023,68 +1023,7 @@ impl MediaShackApp {
             let is_larger_than_original =
                 known_out > 0 && job.input_bytes > 0 && known_out > job.input_bytes;
 
-            let mut overflow_items: Vec<(String, String, bool)> = Vec::new();
-            if job.status == JobStatus::Completed {
-                if !job.destination_path.is_empty() && !job.source_path.starts_with("mock://") {
-                    overflow_items.push((
-                        "reveal-output".to_string(),
-                        "Reveal Output".to_string(),
-                        false,
-                    ));
-                }
-                overflow_items.push((
-                    "requeue".to_string(),
-                    "Re-queue with current setup".to_string(),
-                    false,
-                ));
-                if can_replace_orig {
-                    overflow_items.push((
-                        "delete-output-trash".to_string(),
-                        "Delete Output (Move to Trash)".to_string(),
-                        true,
-                    ));
-                }
-                overflow_items.push((
-                    "remove".to_string(),
-                    "Remove from Queue (Keep File)".to_string(),
-                    true,
-                ));
-            } else {
-                if job.status == JobStatus::Failed && !recoverable && !job.recipe.tolerant_decode {
-                    overflow_items.push((
-                        "retry-tolerant".to_string(),
-                        "Retry Tolerant".to_string(),
-                        false,
-                    ));
-                }
-                overflow_items.push((
-                    "requeue".to_string(),
-                    "Re-queue with current setup".to_string(),
-                    false,
-                ));
-                if !is_busy {
-                    overflow_items.push((
-                        "remove".to_string(),
-                        "Remove from Queue".to_string(),
-                        true,
-                    ));
-                }
-            }
-            if !job.source_path.starts_with("mock://")
-                && !is_busy
-                && job.cleanup_outcome != CleanupOutcome::Trashed
-            {
-                overflow_items.push((
-                    "rename-source".to_string(),
-                    "Rename Source Video…".to_string(),
-                    false,
-                ));
-                overflow_items.push((
-                    "delete-source".to_string(),
-                    "Delete Source Video…".to_string(),
-                    true,
-                ));
-            }
+            let overflow_items = self.build_queue_row_menu_entries(job, replaced_sibling.as_ref());
 
             let jid_sel_right = job.id.clone();
             let jid_rctx = job.id.clone();
@@ -1566,49 +1505,17 @@ impl MediaShackApp {
                                                 .child("⋯"),
                                         )
                                         .when(menu_open, |m| {
-                                            let job_for_menu = jid_menu_job.clone();
                                             m.child(
                                                 deferred(
-                                                    dropdown_menu_surface(216.0)
+                                                    dropdown_menu_surface(252.0)
                                                         .absolute()
                                                         .top(px(26.0))
                                                         .right_0()
-                                                        .children(overflow_items.into_iter().map(
-                                                            |(act_id, act_lbl, is_danger)| {
-                                                                let j_clone = job_for_menu.clone();
-                                                                div()
-                                                                    .id(SharedString::from(format!(
-                                                                        "qp-gm-{group_idx}-{v_idx}-{act_id}"
-                                                                    )))
-                                                                    .px(px(8.0))
-                                                                    .py(px(5.0))
-                                                                    .rounded(px(6.0))
-                                                                    .cursor_pointer()
-                                                                    .text_xs()
-                                                                    .text_color(if is_danger {
-                                                                        Palette::danger()
-                                                                    } else {
-                                                                        Palette::text()
-                                                                    })
-                                                                    .hover(|s| {
-                                                                        s.bg(Palette::hover_bg())
-                                                                    })
-                                                                    .on_click(cx.listener(
-                                                                        move |this, _, window, cx| {
-                                                                            cx.stop_propagation();
-                                                                            this.queue_ui
-                                                                                .open_menu_job_id =
-                                                                                None;
-                                                                            this.handle_queue_row_overflow_action(
-                                                                                &j_clone,
-                                                                                &act_id,
-                                                                                window,
-                                                                                cx,
-                                                                            );
-                                                                        },
-                                                                    ))
-                                                                    .child(act_lbl)
-                                                            },
+                                                        .children(self.render_queue_row_menu_items(
+                                                            &format!("qp-gm-{group_idx}-{v_idx}"),
+                                                            &jid_menu_job,
+                                                            overflow_items,
+                                                            cx,
                                                         )),
                                                 )
                                                 .with_priority(3),
@@ -2325,27 +2232,17 @@ impl MediaShackApp {
                                                     .text_color(Palette::danger())
                                                     .on_click(cx.listener(
                                                         move |this, _, _, cx| {
-                                                            match this
-                                                                .backend
-                                                                .delete_job_outputs(&clean_ids, true)
-                                                            {
-                                                                Ok(outcomes) => {
-                                                                    let ok = outcomes
-                                                                        .iter()
-                                                                        .filter(|(_, r)| r.is_ok())
-                                                                        .count();
-                                                                    this.set_status(format!(
-                                                                        "Moved {ok} unused sibling output(s) to Trash."
-                                                                    ));
-                                                                    this.reload_active_queue_data(cx);
-                                                                }
-                                                                Err(e) => this.set_error(e),
-                                                            }
-                                                            cx.notify();
+                                                            this.open_delete_output_modal(
+                                                                clean_ids.clone(),
+                                                                "Clean Up Unused Outputs?"
+                                                                    .to_string(),
+                                                                false,
+                                                                cx,
+                                                            );
                                                         },
                                                     ))
                                                     .child(format!(
-                                                        "Clean Up {unused_count} Unused (Trash)"
+                                                        "Clean Up {unused_count} Unused…"
                                                     )),
                                             )
                                         })

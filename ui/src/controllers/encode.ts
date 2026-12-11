@@ -116,37 +116,91 @@ export function createEncodeController(ctx: AppContext) {
     return { percent: pct, label: `${pct}% of largest` };
   }
 
+  let exploreDataCache: {
+    queueId: string;
+    jobsRef: JobRecord[];
+    jobsLen: number;
+    filterMode: string;
+    sortMode: string;
+    decisionsRef: unknown;
+    protectedRef: unknown;
+    counts: { all: number; unreviewed: number; compress: number; protected: number; repair: number };
+    compress: JobRecord[];
+    repair: JobRecord[];
+    sorted: { job: JobRecord; info: ReturnType<typeof jobVideoInfo> }[];
+    maxBytes: number;
+    maxBr: number;
+    maxDur: number;
+  } | null = null;
+
   function renderExploreView(q: QueueTab, rawJobs: JobRecord[]): void {
     const snapshot = ctx.getSnapshot();
     const bgBuf = snapshot?.jobs_paged && q.id === snapshot.active_queue_id ? ctx.bgBuffersByQueue.get(q.id) : null;
     const jobs = bgBuf && bgBuf.jobsLoadedCount > rawJobs.length ? ctx.getLoadedJobsFromBuffer(bgBuf) : rawJobs;
-    const counts = { all: jobs.length, unreviewed: 0, compress: 0, protected: 0, repair: 0 };
-    const compress: JobRecord[] = [];
-    const repair: JobRecord[] = [];
-    const visible: JobRecord[] = [];
-    let maxBytes = 1;
-    let maxBr = 1;
-    let maxDur = 1;
     const exploreFilterMode = ctx.getExploreFilterMode();
     const exploreViewMode = ctx.getExploreViewMode();
     const sortMode = ctx.getSortMode();
 
-    for (const job of jobs) {
-      const decision = ctx.jobDecision(job);
-      const category = decision === "compress_balanced" || decision === "compress_compact" ? "compress" : decision;
-      counts[category]++;
-      maxBytes = Math.max(maxBytes, job.input_bytes || 0);
-      const vi = jobVideoInfo(job);
-      maxBr = Math.max(maxBr, vi.br || 0);
-      maxDur = Math.max(maxDur, vi.dur || 0);
-      if (exploreFilterMode === "all" || category === exploreFilterMode) visible.push(job);
-      if (category === "compress") compress.push(job);
-      else if (category === "repair") repair.push(job);
+    let counts: { all: number; unreviewed: number; compress: number; protected: number; repair: number };
+    let compress: JobRecord[];
+    let repair: JobRecord[];
+    let sorted: { job: JobRecord; info: ReturnType<typeof jobVideoInfo> }[];
+    let maxBytes: number;
+    let maxBr: number;
+    let maxDur: number;
+
+    if (
+      exploreDataCache
+      && exploreDataCache.queueId === q.id
+      && exploreDataCache.jobsRef === jobs
+      && exploreDataCache.jobsLen === jobs.length
+      && exploreDataCache.filterMode === exploreFilterMode
+      && exploreDataCache.sortMode === sortMode
+      && exploreDataCache.decisionsRef === snapshot?.job_decisions
+      && exploreDataCache.protectedRef === snapshot?.protected_sources
+    ) {
+      ({ counts, compress, repair, sorted, maxBytes, maxBr, maxDur } = exploreDataCache);
+    } else {
+      counts = { all: jobs.length, unreviewed: 0, compress: 0, protected: 0, repair: 0 };
+      compress = [];
+      repair = [];
+      sorted = [];
+      maxBytes = 1;
+      maxBr = 1;
+      maxDur = 1;
+
+      for (const job of jobs) {
+        const decision = ctx.jobDecision(job);
+        const category = decision === "compress_balanced" || decision === "compress_compact" ? "compress" : decision;
+        counts[category]++;
+        maxBytes = Math.max(maxBytes, job.input_bytes || 0);
+        const vi = jobVideoInfo(job);
+        maxBr = Math.max(maxBr, vi.br || 0);
+        maxDur = Math.max(maxDur, vi.dur || 0);
+        if (exploreFilterMode === "all" || category === exploreFilterMode) sorted.push({ job, info: vi });
+        if (category === "compress") compress.push(job);
+        else if (category === "repair") repair.push(job);
+      }
+      sorted.sort(sortMode === "bitrate"
+        ? (a, b) => b.info.br - a.info.br
+        : (a, b) => b.job.input_bytes - a.job.input_bytes);
+      exploreDataCache = {
+        queueId: q.id,
+        jobsRef: jobs,
+        jobsLen: jobs.length,
+        filterMode: exploreFilterMode,
+        sortMode,
+        decisionsRef: snapshot?.job_decisions,
+        protectedRef: snapshot?.protected_sources,
+        counts,
+        compress,
+        repair,
+        sorted,
+        maxBytes,
+        maxBr,
+        maxDur,
+      };
     }
-    const sorted = visible.map((job) => ({ job, info: jobVideoInfo(job) }));
-    sorted.sort(sortMode === "bitrate"
-      ? (a, b) => b.info.br - a.info.br
-      : (a, b) => b.job.input_bytes - a.job.input_bytes);
 
     const buildSlice = (start: number, end: number) => {
       if (ctx.getExploreViewMode() === "stats") return [];
