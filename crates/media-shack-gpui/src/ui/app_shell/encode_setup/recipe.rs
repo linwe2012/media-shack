@@ -439,40 +439,18 @@ impl MediaShackApp {
                                     [16, 18, 20, 22, 24]
                                 };
                                 let cur_crf = recipe.crf;
-                                div()
-                                    .flex()
-                                    .gap(px(3.0))
-                                    .p(px(2.0))
-                                    .rounded(px(7.0))
-                                    .bg(Palette::canvas())
-                                    .border_1()
-                                    .border_color(Palette::border())
-                                    .children(crf_presets.into_iter().map(|val| {
-                                        let on = cur_crf == val;
-                                        div()
-                                            .id(SharedString::from(format!("crf-opt-{val}")))
-                                            .flex_1()
-                                            .py(px(3.5))
-                                            .rounded(px(5.0))
-                                            .flex()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .text_xs()
-                                            .bg(if on {
-                                                Palette::seg_active()
-                                            } else {
-                                                rgba(0x00000000)
-                                            })
-                                            .text_color(if on {
-                                                Palette::text()
-                                            } else {
-                                                Palette::muted()
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.set_active_tab_crf(val, true, false, cx);
-                                            }))
-                                            .child(val.to_string())
-                                    }))
+                                seg_track().children(crf_presets.into_iter().map(|val| {
+                                    let on = cur_crf == val;
+                                    seg_option(
+                                        SharedString::from(format!("crf-opt-{val}")),
+                                        val.to_string(),
+                                        on,
+                                        true,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.set_active_tab_crf(val, true, false, cx);
+                                        }),
+                                    )
+                                }))
                             })
                             .when(help_crf, |d| {
                                 if is_av1 {
