@@ -6,6 +6,8 @@ cd "$ROOT_DIR"
 
 APP_NAME="Media Shack.app"
 INSTALL_PATH="/Applications/$APP_NAME"
+GPUI_APP_NAME="Media Shack GPUI.app"
+GPUI_INSTALL_PATH="/Applications/$GPUI_APP_NAME"
 LOCK_DIR="$ROOT_DIR/.git/media-shack-release.lock"
 
 if [[ -z "${CARGO_TARGET_DIR:-}" ]]; then
@@ -436,14 +438,113 @@ install_app_bundle() {
   fi
 }
 
+install_gpui_app_bundle() {
+  local build_dir="$1"
+  local ver="${2:-}"
+  [[ "$(uname -s)" == "Darwin" ]] || return 0
+
+  local rel_dir="$CARGO_TARGET_DIR/release"
+  local gpui_bin="$rel_dir/media-shack-gpui"
+  if [[ ! -x "$gpui_bin" ]]; then
+    echo "ERROR: Expected GPUI release binary not found at: $gpui_bin" >&2
+    return 1
+  fi
+
+  if [[ -z "$ver" ]]; then
+    ver="$(node -p "require('$build_dir/src-tauri/tauri.conf.json').version" 2>/dev/null || echo "0.0.0")"
+  fi
+
+  local backup_sidecars=""
+  if [[ -d "$GPUI_INSTALL_PATH/Contents/MacOS" || -d "$INSTALL_PATH/Contents/MacOS" ]]; then
+    backup_sidecars="$(mktemp -d /tmp/media-shack-gpui-sidecars.XXXXXX)"
+    for tool in ffmpeg ffprobe; do
+      if [[ -x "$GPUI_INSTALL_PATH/Contents/MacOS/$tool" ]]; then
+        cp -p "$GPUI_INSTALL_PATH/Contents/MacOS/$tool" "$backup_sidecars/$tool"
+      elif [[ -x "$INSTALL_PATH/Contents/MacOS/$tool" ]]; then
+        cp -p "$INSTALL_PATH/Contents/MacOS/$tool" "$backup_sidecars/$tool"
+      fi
+    done
+  fi
+
+  local stage_root="$(mktemp -d /tmp/media-shack-gpui-bundle.XXXXXX)"
+  local stage_app="$stage_root/$GPUI_APP_NAME"
+  mkdir -p "$stage_app/Contents/MacOS" "$stage_app/Contents/Resources" "$stage_app/Contents/Resources/workers" "$stage_app/Contents/Frameworks"
+
+  cp "$gpui_bin" "$stage_app/Contents/MacOS/media-shack-gpui"
+  chmod +x "$stage_app/Contents/MacOS/media-shack-gpui"
+  if [[ -x "$rel_dir/video-recover" ]]; then
+    cp "$rel_dir/video-recover" "$stage_app/Contents/MacOS/video-recover"
+    chmod +x "$stage_app/Contents/MacOS/video-recover"
+  fi
+
+  ensure_macos_ffmpeg_sidecars "$stage_app/Contents/MacOS" "$backup_sidecars"
+  if [[ -n "$backup_sidecars" ]]; then
+    rm -rf "$backup_sidecars"
+  fi
+
+  if [[ -f "$build_dir/workers/ml_worker.py" ]]; then
+    cp "$build_dir/workers/ml_worker.py" "$stage_app/Contents/Resources/workers/ml_worker.py"
+  fi
+  if [[ -f "$build_dir/src-tauri/icons/icon.icns" ]]; then
+    cp "$build_dir/src-tauri/icons/icon.icns" "$stage_app/Contents/Resources/icon.icns"
+  fi
+
+  if [[ -f "$ROOT_DIR/src-tauri/binaries/libmpv/libmpv.2.dylib" ]]; then
+    cp -R "$ROOT_DIR/src-tauri/binaries/libmpv/." "$stage_app/Contents/Frameworks/"
+  elif [[ -f "$ROOT_DIR/crates/media-shack-gpui/vendor/libmpv/libmpv.2.dylib" ]]; then
+    cp -R "$ROOT_DIR/crates/media-shack-gpui/vendor/libmpv/." "$stage_app/Contents/Frameworks/"
+  elif [[ -x "$build_dir/scripts/bundle-libmpv-macos.sh" ]]; then
+    bash "$build_dir/scripts/bundle-libmpv-macos.sh" "$stage_app/Contents/Frameworks" || true
+  fi
+
+  cat > "$stage_app/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <key>CFBundleDisplayName</key><string>Media Shack GPUI</string>
+  <key>CFBundleExecutable</key><string>media-shack-gpui</string>
+  <key>CFBundleIconFile</key><string>icon.icns</string>
+  <key>CFBundleIdentifier</key><string>com.mediashack.gpui</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleName</key><string>Media Shack GPUI</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>${ver}</string>
+  <key>CFBundleVersion</key><string>${ver}</string>
+  <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+EOF
+
+  if [[ -d "$GPUI_INSTALL_PATH" ]]; then
+    rm -rf "$GPUI_INSTALL_PATH"
+  fi
+  cp -R "$stage_app" "$GPUI_INSTALL_PATH"
+  rm -rf "$stage_root"
+
+  xattr -cr "$GPUI_INSTALL_PATH"
+  codesign --force --deep --sign - "$GPUI_INSTALL_PATH" >/dev/null 2>&1 || true
+  echo "Installed to $GPUI_INSTALL_PATH"
+
+  if [[ "$RELAUNCH" == true ]]; then
+    pkill -x "media-shack-gpui" 2>/dev/null || true
+    sleep 0.5
+    open "$GPUI_INSTALL_PATH"
+    echo "Relaunched $GPUI_APP_NAME"
+  elif pgrep -x "media-shack-gpui" >/dev/null 2>&1; then
+    echo "Note: Media Shack GPUI is currently running — quit and reopen it to use the newly installed build."
+  fi
+}
+
 install_dev_app_bundles() {
   local build_dir="$1"
   if [[ "$INSTALL_DEV_APPS" != true || "$(uname -s)" != "Darwin" ]]; then
     return 0
   fi
   echo "Updating macOS Dev app bundles (~/Applications/Media Shack Dev.app & Media Shack GPUI Dev.app)..."
-  bash "$build_dir/scripts/dev-app.sh" --tauri --release --no-launch
-  bash "$build_dir/scripts/dev-app.sh" --gpui --release --build --no-launch
+  bash "$build_dir/scripts/dev-app.sh" --all --release --no-launch
 }
 
 cancel_ci_runs_for_commit() {
@@ -507,7 +608,7 @@ run_local_build_with_ci_watch() {
     cd "$work_dir" \
       && npm run check \
       && npm run build \
-      && cargo tauri build --bundles app
+      && cargo tauri build --bundles app -- -p media-shack -p media-shack-gpui
   ) &
   local build_pid=$!
   local ci_failed=0
@@ -693,14 +794,15 @@ else
 fi
 
 if [[ "$LOCAL_ONLY" == true ]]; then
-  echo "Building and installing Media Shack v${CURRENT_VERSION} locally..."
+  echo "Building and installing Media Shack + Media Shack GPUI v${CURRENT_VERSION} locally..."
   prune_cargo_artifacts ""
   npm run check
   npm run build
-  cargo tauri build --bundles app
+  cargo tauri build --bundles app -- -p media-shack -p media-shack-gpui
   install_app_bundle "$CARGO_TARGET_DIR/release/bundle/macos/$APP_NAME"
+  install_gpui_app_bundle "$ROOT_DIR" "$CURRENT_VERSION"
   install_dev_app_bundles "$ROOT_DIR"
-  echo "Done! Installed v${CURRENT_VERSION} locally."
+  echo "Done! Installed Media Shack + Media Shack GPUI v${CURRENT_VERSION} locally."
   exit 0
 fi
 
@@ -790,6 +892,11 @@ if (( ${#SCOPED_FILES[@]} > 0 )); then
     exit 1
   fi
 
+  if ! install_gpui_app_bundle "$WT_DIR" "$NEW_VERSION"; then
+    cancel_ci_runs_for_commit "$NEW_COMMIT" "$TAG"
+    exit 1
+  fi
+
   if ! install_dev_app_bundles "$WT_DIR"; then
     cancel_ci_runs_for_commit "$NEW_COMMIT" "$TAG"
     exit 1
@@ -826,6 +933,11 @@ if ! run_local_build_with_ci_watch "$ROOT_DIR" "$NEW_COMMIT" "$TAG"; then
 fi
 
 if ! install_app_bundle "$CARGO_TARGET_DIR/release/bundle/macos/$APP_NAME"; then
+  cancel_ci_runs_for_commit "$NEW_COMMIT" "$TAG"
+  exit 1
+fi
+
+if ! install_gpui_app_bundle "$ROOT_DIR" "$NEW_VERSION"; then
   cancel_ci_runs_for_commit "$NEW_COMMIT" "$TAG"
   exit 1
 fi

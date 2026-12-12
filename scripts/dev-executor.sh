@@ -1097,14 +1097,10 @@ echo "  Legacy request   : $REQUEST_FILE"
 echo "  Poll interval    : ${POLL_INTERVAL}s"
 if [[ "$START_APPS" -eq 1 ]]; then
   if [[ "$(uname -s)" == "Darwin" ]]; then
-    echo "  Auto-start apps  : enabled (Media Shack Dev.app + Media Shack GPUI Dev.app via dev-app --release --build)"
-    cat > "$REQUESTS_DIR/00-startup-tauri-devapp.req" <<'EOF'
-ID=startup-tauri-devapp
-CMD=dev-app --tauri --release --build
-EOF
-    cat > "$REQUESTS_DIR/01-startup-gpui-devapp.req" <<'EOF'
-ID=startup-gpui-devapp
-CMD=dev-app --gpui --release --build
+    echo "  Auto-start apps  : enabled (Media Shack Dev.app + Media Shack GPUI Dev.app via dev-app --all --release --build)"
+    cat > "$REQUESTS_DIR/00-startup-all-devapps.req" <<'EOF'
+ID=startup-all-devapps
+CMD=dev-app --all --release --build
 EOF
   else
     echo "  Auto-start apps  : enabled (gpui-release + tauri-release, --release, AUTO_RESTART=1)"

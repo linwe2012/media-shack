@@ -22,19 +22,21 @@ usage() {
   cat <<'EOF'
 Usage: ./scripts/dev-app.sh [options]
 
-Wraps the compiled local `media-shack` (Tauri) or `media-shack-gpui` (GPUI) binary
-into an isolated dev `.app` bundle under `~/Applications/` so macOS LaunchServices
-and Computer Use can target it without touching `/Applications/Media Shack.app`:
+Wraps the compiled local `media-shack` (Tauri) and/or `media-shack-gpui` (GPUI) binaries
+into isolated dev `.app` bundles under `~/Applications/` so macOS LaunchServices
+and Computer Use can target them without touching `/Applications/Media Shack*.app`:
   - Tauri (default): ~/Applications/Media Shack Dev.app       (com.mediashack.desktop.dev)
   - GPUI (--gpui):   ~/Applications/Media Shack GPUI Dev.app  (com.mediashack.gpui.dev)
+  - Both (--all):    Builds both in a single parallel Cargo invocation and updates both bundles
 
 Options:
   --tauri        Wrap the Tauri UI binary (media-shack, default)
   --gpui         Wrap the GPUI binary (media-shack-gpui)
+  --all          Build (when needed) and wrap both Tauri and GPUI in parallel
   --release      Use target/release/<bin> (default; self-contained with built ui/dist)
   --debug        Use target/debug/<bin> (explicit opt-in; Tauri debug expects Vite on :5173)
-  -b, --build    Rebuild before updating the .app bundle
-  --no-launch    Create/update the .app bundle without launching it
+  -b, --build    Rebuild before updating the .app bundle(s)
+  --no-launch    Create/update the .app bundle(s) without launching
   -h, --help     Show this help message
 EOF
 }
@@ -47,6 +49,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --gpui)
       TARGET_APP="gpui"
+      shift
+      ;;
+    --all|--both)
+      TARGET_APP="all"
       shift
       ;;
     --debug)
@@ -77,66 +83,93 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ "$TARGET_APP" == "gpui" ]]; then
-  PKG_NAME="media-shack-gpui"
-  BIN_NAME="media-shack-gpui"
-  BUNDLE_DISPLAY_NAME="Media Shack GPUI Dev"
-  BUNDLE_ID="com.mediashack.gpui.dev"
-  EXEC_NAME="media-shack-gpui-dev"
-else
-  PKG_NAME="media-shack"
-  BIN_NAME="media-shack"
-  BUNDLE_DISPLAY_NAME="Media Shack Dev"
-  BUNDLE_ID="com.mediashack.desktop.dev"
-  EXEC_NAME="media-shack-dev"
-fi
+TAURI_BIN="$CARGO_TARGET_DIR/$PROFILE/media-shack"
+GPUI_BIN="$CARGO_TARGET_DIR/$PROFILE/media-shack-gpui"
 
-BIN_PATH="$CARGO_TARGET_DIR/$PROFILE/$BIN_NAME"
-
-if [[ "$FORCE_BUILD" -eq 1 || ! -x "$BIN_PATH" ]]; then
-  if [[ "$TARGET_APP" == "tauri" && "$PROFILE" == "release" ]]; then
-    echo "Building Tauri release binary with embedded UI (cargo tauri build --no-bundle)..."
-    cargo tauri build --no-bundle
-  elif [[ "$PROFILE" == "release" ]]; then
-    echo "Building release binary (cargo build --release -p $PKG_NAME)..."
-    cargo build --release -p "$PKG_NAME"
-  else
-    echo "Building debug binary (cargo build -p $PKG_NAME)..."
-    cargo build -p "$PKG_NAME"
+if [[ "$TARGET_APP" == "all" ]]; then
+  if [[ "$FORCE_BUILD" -eq 1 || ! -x "$TAURI_BIN" || ! -x "$GPUI_BIN" ]]; then
+    if [[ "$PROFILE" == "release" ]]; then
+      echo "Building Tauri + GPUI release binaries in parallel (cargo tauri build --no-bundle -- -p media-shack -p media-shack-gpui)..."
+      cargo tauri build --no-bundle -- -p media-shack -p media-shack-gpui
+    else
+      echo "Building Tauri + GPUI debug binaries in parallel (cargo build -p media-shack -p media-shack-gpui)..."
+      cargo build -p media-shack -p media-shack-gpui
+    fi
   fi
-fi
-
-if [[ ! -x "$BIN_PATH" ]]; then
-  echo "Expected binary not found at: $BIN_PATH" >&2
-  exit 1
-fi
-
-APP_DIR="$HOME/Applications/${BUNDLE_DISPLAY_NAME}.app"
-CONTENTS_DIR="$APP_DIR/Contents"
-MACOS_DIR="$CONTENTS_DIR/MacOS"
-RESOURCES_DIR="$CONTENTS_DIR/Resources"
-FRAMEWORKS_DIR="$CONTENTS_DIR/Frameworks"
-EXECUTABLE_PATH="$MACOS_DIR/$EXEC_NAME"
-
-rm -f "$EXECUTABLE_PATH"
-mkdir -p "$MACOS_DIR" "$MACOS_DIR/data" "$RESOURCES_DIR"
-: > "$MACOS_DIR/portable.flag"
-
-cp "$BIN_PATH" "$EXECUTABLE_PATH"
-chmod +x "$EXECUTABLE_PATH"
-
-if [[ -f "$ROOT_DIR/src-tauri/icons/icon.icns" ]]; then
-  cp -f "$ROOT_DIR/src-tauri/icons/icon.icns" "$RESOURCES_DIR/icon.icns"
-fi
-
-if [[ "$TARGET_APP" == "gpui" && -d "$ROOT_DIR/crates/media-shack-gpui/vendor/libmpv" ]]; then
-  mkdir -p "$FRAMEWORKS_DIR"
-  cp -Rf "$ROOT_DIR/crates/media-shack-gpui/vendor/libmpv/"*.dylib "$FRAMEWORKS_DIR/" 2>/dev/null || true
+elif [[ "$TARGET_APP" == "tauri" ]]; then
+  if [[ "$FORCE_BUILD" -eq 1 || ! -x "$TAURI_BIN" ]]; then
+    if [[ "$PROFILE" == "release" ]]; then
+      echo "Building Tauri release binary with embedded UI (cargo tauri build --no-bundle)..."
+      cargo tauri build --no-bundle
+    else
+      echo "Building debug binary (cargo build -p media-shack)..."
+      cargo build -p media-shack
+    fi
+  fi
+else
+  if [[ "$FORCE_BUILD" -eq 1 || ! -x "$GPUI_BIN" ]]; then
+    if [[ "$PROFILE" == "release" ]]; then
+      echo "Building release binary (cargo build --release -p media-shack-gpui)..."
+      cargo build --release -p media-shack-gpui
+    else
+      echo "Building debug binary (cargo build -p media-shack-gpui)..."
+      cargo build -p media-shack-gpui
+    fi
+  fi
 fi
 
 VERSION="$(node -p "require('./src-tauri/tauri.conf.json').version" 2>/dev/null || echo "0.0.0-dev")"
 
-cat > "$CONTENTS_DIR/Info.plist" <<EOF
+package_dev_app() {
+  local app_kind="$1"
+  local bin_name bundle_display_name bundle_id exec_name
+  if [[ "$app_kind" == "gpui" ]]; then
+    bin_name="media-shack-gpui"
+    bundle_display_name="Media Shack GPUI Dev"
+    bundle_id="com.mediashack.gpui.dev"
+    exec_name="media-shack-gpui-dev"
+  else
+    bin_name="media-shack"
+    bundle_display_name="Media Shack Dev"
+    bundle_id="com.mediashack.desktop.dev"
+    exec_name="media-shack-dev"
+  fi
+
+  local bin_path="$CARGO_TARGET_DIR/$PROFILE/$bin_name"
+  if [[ ! -x "$bin_path" ]]; then
+    echo "Expected binary not found at: $bin_path" >&2
+    exit 1
+  fi
+
+  local app_dir="$HOME/Applications/${bundle_display_name}.app"
+  local contents_dir="$app_dir/Contents"
+  local macos_dir="$contents_dir/MacOS"
+  local resources_dir="$contents_dir/Resources"
+  local frameworks_dir="$contents_dir/Frameworks"
+  local executable_path="$macos_dir/$exec_name"
+
+  rm -f "$executable_path"
+  mkdir -p "$macos_dir" "$macos_dir/data" "$resources_dir"
+  : > "$macos_dir/portable.flag"
+
+  cp "$bin_path" "$executable_path"
+  chmod +x "$executable_path"
+
+  if [[ -f "$ROOT_DIR/src-tauri/icons/icon.icns" ]]; then
+    cp -f "$ROOT_DIR/src-tauri/icons/icon.icns" "$resources_dir/icon.icns"
+  fi
+
+  if [[ "$app_kind" == "gpui" ]]; then
+    if [[ -d "$ROOT_DIR/crates/media-shack-gpui/vendor/libmpv" ]]; then
+      mkdir -p "$frameworks_dir"
+      cp -Rf "$ROOT_DIR/crates/media-shack-gpui/vendor/libmpv/"*.dylib "$frameworks_dir/" 2>/dev/null || true
+    elif [[ -d "$ROOT_DIR/src-tauri/binaries/libmpv" ]]; then
+      mkdir -p "$frameworks_dir"
+      cp -Rf "$ROOT_DIR/src-tauri/binaries/libmpv/"*.dylib "$frameworks_dir/" 2>/dev/null || true
+    fi
+  fi
+
+  cat > "$contents_dir/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -144,17 +177,17 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
   <key>CFBundleDevelopmentRegion</key>
   <string>en</string>
   <key>CFBundleDisplayName</key>
-  <string>${BUNDLE_DISPLAY_NAME}</string>
+  <string>${bundle_display_name}</string>
   <key>CFBundleExecutable</key>
-  <string>${EXEC_NAME}</string>
+  <string>${exec_name}</string>
   <key>CFBundleIconFile</key>
   <string>icon.icns</string>
   <key>CFBundleIdentifier</key>
-  <string>${BUNDLE_ID}</string>
+  <string>${bundle_id}</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
-  <string>${BUNDLE_DISPLAY_NAME}</string>
+  <string>${bundle_display_name}</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
@@ -169,11 +202,18 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
 </plist>
 EOF
 
-xattr -cr "$APP_DIR" 2>/dev/null || true
+  xattr -cr "$app_dir" 2>/dev/null || true
+  echo "Updated $app_dir ($PROFILE binary: $bin_path)"
 
-echo "Updated $APP_DIR ($PROFILE binary: $BIN_PATH)"
+  if [[ "$NO_LAUNCH" -eq 0 ]]; then
+    open -a "$app_dir"
+    echo "Launched ${bundle_display_name}."
+  fi
+}
 
-if [[ "$NO_LAUNCH" -eq 0 ]]; then
-  open -a "$APP_DIR"
-  echo "Launched ${BUNDLE_DISPLAY_NAME}."
+if [[ "$TARGET_APP" == "all" ]]; then
+  package_dev_app "tauri"
+  package_dev_app "gpui"
+else
+  package_dev_app "$TARGET_APP"
 fi
