@@ -243,6 +243,7 @@ export function startPlatform() {
     dupScanProgress: null as { state?: string; phase?: string; done?: number; total?: number; pct?: number; current_file?: string; label?: string } | null,
     autoUpdateCheck: localStorage.getItem("ms_auto_update_check") !== "false",
     showStatusBar: localStorage.getItem("ms_show_status_bar") !== "false",
+    showCpuUsage: localStorage.getItem("ms_show_cpu_usage") === "true",
     showInlinePreview: localStorage.getItem("ms_show_inline_preview") !== "false",
     previewMuted: localStorage.getItem("ms_preview_muted") === "true",
     confirmReplaceOriginal: localStorage.getItem("ms_confirm_replace_original") === "true",
@@ -383,6 +384,44 @@ export function startPlatform() {
     updateSettingsView({ tableFontSize: size });
   }
 
+  let cpuPollTimer: ReturnType<typeof setInterval> | null = null;
+  let prevCpuSample: { busy: number; total: number } | null = null;
+
+  function syncCpuUsagePolling() {
+    const active = Boolean(state.showCpuUsage && state.showStatusBar);
+    updateSettingsView({ showCpuUsage: state.showCpuUsage });
+    if (!active) {
+      if (cpuPollTimer !== null) {
+        clearInterval(cpuPollTimer);
+        cpuPollTimer = null;
+      }
+      prevCpuSample = null;
+      chromeState.footer = { ...chromeState.footer, cpuUsagePct: null };
+      return;
+    }
+    if (cpuPollTimer !== null) return;
+    const poll = async () => {
+      try {
+        const cur = await invoke<{ busy: number; total: number } | null>("get_system_cpu_times");
+        if (cur && prevCpuSample) {
+          const dt = cur.total - prevCpuSample.total;
+          if (dt > 0) {
+            const db = Math.min(dt, Math.max(0, cur.busy - prevCpuSample.busy));
+            chromeState.footer = {
+              ...chromeState.footer,
+              cpuUsagePct: Math.max(0, Math.min(100, (db / dt) * 100)),
+            };
+          }
+        }
+        if (cur) prevCpuSample = cur;
+      } catch {}
+    };
+    void poll();
+    cpuPollTimer = setInterval(() => {
+      void poll();
+    }, 2000);
+  }
+
   function applyStatusBarVisibility() {
     if (state.showStatusBar) {
       document.documentElement.removeAttribute("data-status-bar");
@@ -390,6 +429,7 @@ export function startPlatform() {
       document.documentElement.setAttribute("data-status-bar", "hidden");
     }
     updateSettingsView({ showStatusBar: state.showStatusBar });
+    syncCpuUsagePolling();
   }
 
   function applyTheme() {
@@ -2188,6 +2228,7 @@ export function startPlatform() {
       updateDownloadedPath: state.updateDownloadedPath,
       autoUpdateCheck: state.autoUpdateCheck,
       showStatusBar: state.showStatusBar,
+      showCpuUsage: state.showCpuUsage,
       showInlinePreview: state.showInlinePreview,
       previewMuted: state.previewMuted,
       confirmReplaceOriginal: state.confirmReplaceOriginal,
@@ -2214,7 +2255,7 @@ export function startPlatform() {
 
   async function refreshSettingsView() {
     updateSettingsView({ cacheLoading: true });
-    const [tools, ocrEngine, visionEngine, faceEngine, faceEnabled, llm, ocr, aliases, cacheOverview, recovery, resourceCatalog] = await Promise.all([
+    const [tools, ocrEngine, visionEngine, faceEngine, faceEnabled, llm, ocr, aliases, cacheOverview, recovery, resourceCatalog, ffmpegSourceMode] = await Promise.all([
       invoke<{ exiftool_path: string | null; par2_path: string | null }>("metadata_check_tools"),
       invoke<SettingsOcrEngineStatus>("ocr_get_engine_status").catch(() => null),
       invoke<SettingsVisionEngineStatus>("vision_get_engine_status").catch(() => null),
@@ -2226,9 +2267,11 @@ export function startPlatform() {
       invoke<SettingsCacheOverview>("cache_get_overview").catch(() => null),
       invoke<[boolean, boolean]>("get_queue_recovery_settings").catch((): [boolean, boolean] => [false, false]),
       invoke<ResourceCatalogStatus>("get_resource_catalog").catch(() => null),
+      invoke<"auto" | "managed" | "custom">("get_ffmpeg_source_mode").catch((): "auto" => "auto"),
     ]);
     updateSettingsView({
       tools,
+      ffmpegSourceMode,
       ocrEngine,
       visionEngine,
       faceEngine,
@@ -2283,6 +2326,36 @@ export function startPlatform() {
     state.showStatusBar = enabled;
     localStorage.setItem("ms_show_status_bar", state.showStatusBar ? "true" : "false");
     applyStatusBarVisibility();
+  });
+  onAppEvent("ms-settings-show-cpu-usage", ({ enabled }) => {
+    state.showCpuUsage = enabled;
+    localStorage.setItem("ms_show_cpu_usage", state.showCpuUsage ? "true" : "false");
+    syncCpuUsagePolling();
+  });
+  onAppEvent("ms-settings-ffmpeg-source", async ({ mode }) => {
+    if (mode === "auto") {
+      try {
+        await invoke("locate_ffmpeg_tools", { resetToAuto: true });
+        await refreshSettingsView();
+        emitAppEvent("ms-tools-refreshed");
+      } catch (err) {
+        updateSettingsView({ resourceDownloadError: String(err) });
+      }
+    } else if (mode === "managed") {
+      try {
+        const ts = await invoke<{ discovered?: boolean }>("use_managed_ffmpeg_tools");
+        await refreshSettingsView();
+        emitAppEvent("ms-tools-refreshed");
+        if (!ts?.discovered) {
+          emitAppEvent("ms-settings-resource-download", { id: "ffmpeg", force: false });
+        }
+      } catch {
+        emitAppEvent("ms-settings-resource-download", { id: "ffmpeg", force: false });
+      }
+    } else {
+      updateSettingsView({ ffmpegSourceMode: "custom" });
+      emitAppEvent("ms-settings-open-tools");
+    }
   });
   onAppEvent("ms-settings-show-inline-preview", ({ enabled }) => {
     state.showInlinePreview = enabled;

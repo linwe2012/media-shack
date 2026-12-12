@@ -151,6 +151,24 @@ pub async fn recheck_tools(state: State<'_, AppState>) -> Result<ToolStatus, Str
 }
 
 #[tauri::command]
+pub fn get_ffmpeg_source_mode(state: State<'_, AppState>) -> String {
+    state.service.ffmpeg_source_mode().to_string()
+}
+
+#[tauri::command]
+pub async fn use_managed_ffmpeg_tools(state: State<'_, AppState>) -> Result<ToolStatus, String> {
+    let svc = state.service.clone();
+    tokio::task::spawn_blocking(move || svc.use_managed_ffmpeg_tools())
+        .await
+        .map_err(|e| format!("use_managed_ffmpeg_tools task failed: {e}"))?
+}
+
+#[tauri::command]
+pub fn get_system_cpu_times() -> Option<media_shack_core::platform::SystemCpuTimes> {
+    media_shack_core::platform::sample_system_cpu_times()
+}
+
+#[tauri::command]
 pub async fn get_resource_catalog(
     state: State<'_, AppState>,
 ) -> Result<media_shack_core::resources::ResourceCatalogStatus, String> {

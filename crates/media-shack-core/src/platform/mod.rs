@@ -48,6 +48,38 @@ pub use linux::{
     InstanceLock, PowerAssertion, SupervisedChild,
 };
 
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+pub struct SystemCpuTimes {
+    pub busy: u64,
+    pub total: u64,
+}
+
+/// Samples cumulative OS-wide CPU busy/total ticks across all logical cores.
+pub fn sample_system_cpu_times() -> Option<SystemCpuTimes> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::sample_system_cpu_times()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::sample_system_cpu_times()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::sample_system_cpu_times()
+    }
+}
+
+/// Computes whole-system CPU utilization percentage (0.0..=100.0) between two snapshots.
+pub fn compute_cpu_usage_percent(prev: SystemCpuTimes, cur: SystemCpuTimes) -> Option<f32> {
+    let dt = cur.total.saturating_sub(prev.total);
+    if dt == 0 {
+        return None;
+    }
+    let db = cur.busy.saturating_sub(prev.busy).min(dt);
+    Some(((db as f64 / dt as f64) * 100.0).clamp(0.0, 100.0) as f32)
+}
+
 /// Reports a fatal startup error visibly (native dialog on Windows; stderr elsewhere).
 pub fn show_fatal_error(title: &str, message: &str) {
     #[cfg(target_os = "windows")]

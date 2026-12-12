@@ -9,6 +9,7 @@
 
   const swatches = ['#3B82F6', '#8B5CF6', '#EC4899', '#14B8A6'];
   let updateMenuOpen = $state(false);
+  let toolsAdvancedOpen = $state(false);
   let update = $derived(settingsView.updateCheck);
   let progress = $derived(settingsView.updateProgress);
   let percent = $derived(progress?.percent == null ? null : Math.max(0, Math.min(100, progress.percent)));
@@ -222,12 +223,6 @@
   <div class="hairline-h settings-divider"></div>
   <div class="settings-toggles-grid">
     <SwitchRow
-      title="Show bottom status bar"
-      subtitle="Power, background progress, scheduler, and FFmpeg status"
-      checked={settingsView.showStatusBar}
-      onchange={(enabled) => emit('ms-settings-show-status-bar', { enabled })}
-    />
-    <SwitchRow
       title="Show inline preview"
       subtitle="Embedded side-panel preview and background thumbnail warming"
       checked={settingsView.showInlinePreview}
@@ -286,6 +281,27 @@
       options={[10, 11, 12, 13, 14].map((sz) => ({ value: String(sz), label: `${sz}px` }))}
       value={String(settingsView.tableFontSize)}
       onchange={(v) => emit('ms-settings-table-font-size', { size: Number(v) })}
+    />
+  </div>
+</div>
+
+<div class="card-panel settings-card">
+  <div class="settings-card-intro">
+    <h2 class="settings-card-title">Bottom Status Bar</h2>
+    <div class="muted settings-card-sub">Configure footer visibility and live telemetry readouts.</div>
+  </div>
+  <div class="settings-toggles-grid">
+    <SwitchRow
+      title="Show bottom status bar"
+      subtitle="Power, background progress, scheduler, and FFmpeg status"
+      checked={settingsView.showStatusBar}
+      onchange={(enabled) => emit('ms-settings-show-status-bar', { enabled })}
+    />
+    <SwitchRow
+      title="Show live CPU usage"
+      subtitle="Display whole-system CPU utilization (%) in the bottom status bar"
+      checked={settingsView.showCpuUsage}
+      onchange={(enabled) => emit('ms-settings-show-cpu-usage', { enabled })}
     />
   </div>
 </div>
@@ -412,27 +428,6 @@
       <div class="muted settings-card-sub">Download required FFmpeg/ffprobe binaries, optional CLI helpers (ExifTool, PAR2), and local AI ONNX models.</div>
     </div>
     <div class="inline-row" style="gap:6px;flex-wrap:wrap;">
-      {#if settingsView.resourceCatalog}
-        {@const missingTotal = settingsView.resourceCatalog.missing_required_count + settingsView.resourceCatalog.missing_optional_count}
-        {#if missingTotal > 0}
-          {#if settingsView.resourceDownloadingId === 'all_missing'}
-            {@const dl = settingsView.resourceDownloadProgress}
-            <button class="btn btn-sm btn-dl-progress" type="button" disabled>
-              <span class="btn-dl-progress-fill" style={`width:${Math.max(3, Math.min(100, dl?.percent ?? 12)).toFixed(1)}%;`}></span>
-              <span class="btn-dl-progress-label">Downloading Missing…</span>
-              <span class="btn-dl-progress-pct mono">{dl?.percent != null ? `${dl.percent.toFixed(0)}%` : '…'}</span>
-            </button>
-          {:else}
-            <button
-              class="btn btn-primary btn-sm"
-              type="button"
-              disabled={settingsView.resourceDownloadingId !== null}
-              title={settingsView.resourceDownloadingId !== null ? 'Wait for the current download to finish' : 'Download all missing required and optional resources'}
-              onclick={() => emit('ms-settings-resource-download', { id: 'all_missing' })}
-            >Download Missing ({missingTotal})</button>
-          {/if}
-        {/if}
-      {/if}
       <button class="btn btn-secondary btn-sm" type="button" onclick={() => emit('ms-settings-open-tools')}>
         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z" />
@@ -466,74 +461,100 @@
   {/if}
 
   {#if settingsView.resourceCatalog}
-    <div class="settings-section-kicker" style="margin-top:0;">
-      Managed Resources
-      <span class="muted mono" style="font-weight:400;margin-left:6px;">{settingsView.resourceCatalog.platform_label} → {settingsView.resourceCatalog.tools_bin_dir}</span>
-    </div>
-    <div class="settings-status-list" style="margin-bottom:14px;">
-      {#each settingsView.resourceCatalog.items as item (item.id)}
-        {@const itemBusy = settingsView.resourceDownloadingId === item.id || (settingsView.resourceDownloadingId === 'all_missing' && !item.installed)}
-        {@const itemProg = itemBusy && settingsView.resourceDownloadProgress?.kind === item.id ? settingsView.resourceDownloadProgress : (itemBusy && settingsView.resourceDownloadingId === 'all_missing' && settingsView.resourceDownloadProgress?.active ? settingsView.resourceDownloadProgress : null)}
-        <div class="settings-status-row" style="align-items:flex-start;">
-          <div class="min-w-0">
-            <div class="inline-row" style="gap:6px;flex-wrap:wrap;align-items:center;">
-              <span class="check-title">{item.name}</span>
-              {#if item.required}
-                <span class="badge" class:badge-ok={item.installed} style={!item.installed ? 'color:var(--err);border-color:var(--err);' : ''}>
-                  {item.installed ? 'Required · Ready' : 'Required · Missing'}
-                </span>
-              {:else}
-                <span class="badge" class:badge-ok={item.installed}>
-                  {item.installed ? 'Available' : 'Optional'}
-                </span>
-              {/if}
-              <span class="muted mono" style="font-size:11px;">{item.size_hint} · {item.source_label}</span>
-            </div>
-            <div class="check-sub">{item.description}</div>
-            {#if item.version_or_detail || item.install_path}
-              <div class="muted mono" style="font-size:11px;margin-top:3px;word-break:break-all;">
-                {#if item.version_or_detail}{item.version_or_detail}{/if}
-                {#if item.version_or_detail && item.install_path} · {/if}
-                {#if item.install_path}{item.install_path}{/if}
-              </div>
-            {/if}
-            {#if itemProg}
-              <div class="btn-dl-progress-meta" style="margin-top:4px;">
-                {itemProg.file_label}{#if itemProg.file_count > 1} ({itemProg.file_index}/{itemProg.file_count}){/if} · {formatBytes(itemProg.downloaded_bytes)}{#if itemProg.total_bytes} / {formatBytes(itemProg.total_bytes)}{/if}
-              </div>
-            {/if}
-          </div>
-          <div class="settings-status-right">
-            {#if !item.supported_on_platform}
-              <span class="badge">Manual</span>
-            {:else if itemBusy}
-              <button class="btn btn-sm btn-dl-progress" type="button" disabled>
-                <span class="btn-dl-progress-fill" style={`width:${Math.max(3, Math.min(100, itemProg?.percent ?? 12)).toFixed(1)}%;`}></span>
-                <span class="btn-dl-progress-label">Downloading…</span>
-                <span class="btn-dl-progress-pct mono">{itemProg?.percent != null ? `${itemProg.percent.toFixed(0)}%` : '…'}</span>
-              </button>
-            {:else if !item.installed}
-              <button
-                class="btn btn-sm"
-                class:btn-primary={item.required}
-                class:btn-secondary={!item.required}
-                type="button"
-                disabled={settingsView.resourceDownloadingId !== null}
-                title={settingsView.resourceDownloadingId !== null ? 'Wait for the current download to finish' : `Download ${item.name}`}
-                onclick={() => emit('ms-settings-resource-download', { id: item.id, force: false })}
-              >Download</button>
-            {:else}
-              <button
-                class="btn btn-secondary btn-sm"
-                type="button"
-                disabled={settingsView.resourceDownloadingId !== null}
-                title={settingsView.resourceDownloadingId !== null ? 'Wait for the current download to finish' : 'Re-download and verify latest version'}
-                onclick={() => emit('ms-settings-resource-download', { id: item.id, force: true })}
-              >Reinstall</button>
-            {/if}
-          </div>
+    {@const ffmpegItem = settingsView.resourceCatalog.items.find((it) => it.required)}
+    {@const otherItems = settingsView.resourceCatalog.items.filter((it) => !it.required)}
+    <div class="inline-row" style="justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+      <div class="min-w-0">
+        <div class="inline-row" style="gap:6px;flex-wrap:wrap;align-items:center;">
+          <span class="check-title">FFmpeg &amp; ffprobe Source</span>
+          {#if ffmpegItem}
+            <span class="badge" class:badge-ok={ffmpegItem.installed} style={!ffmpegItem.installed ? 'color:var(--err);border-color:var(--err);' : ''}>
+              {ffmpegItem.installed ? 'Available' : 'Missing'}
+            </span>
+          {/if}
         </div>
-      {/each}
+        {#if ffmpegItem?.install_path}
+          <div class="muted mono" style="font-size:11px;margin-top:2px;word-break:break-all;">{ffmpegItem.install_path}</div>
+        {/if}
+      </div>
+      <div class="inline-row" style="gap:8px;flex-wrap:wrap;align-items:center;">
+        <SegmentedControl
+          className="settings-seg"
+          ariaLabel="FFmpeg Source Mode"
+          options={[
+            { value: 'auto', label: 'System / Auto' },
+            { value: 'managed', label: 'App-Managed' },
+            { value: 'custom', label: 'Custom Path' },
+          ]}
+          value={settingsView.ffmpegSourceMode}
+          onchange={(mode) => emit('ms-settings-ffmpeg-source', { mode: mode as 'auto' | 'managed' | 'custom' })}
+        />
+        {#if ffmpegItem && !ffmpegItem.installed && ffmpegItem.supported_on_platform}
+          <button
+            class="btn btn-primary btn-sm"
+            type="button"
+            disabled={settingsView.resourceDownloadingId !== null}
+            onclick={() => emit('ms-settings-resource-download', { id: ffmpegItem.id, force: false })}
+          >{settingsView.resourceDownloadingId === 'ffmpeg' ? 'Downloading…' : 'Download FFmpeg'}</button>
+        {/if}
+      </div>
+    </div>
+
+    <div style="margin-bottom:14px;">
+      <button
+        type="button"
+        class="btn btn-secondary btn-sm"
+        style="width:100%;justify-content:space-between;"
+        aria-expanded={toolsAdvancedOpen}
+        onclick={() => { toolsAdvancedOpen = !toolsAdvancedOpen; }}
+      >
+        <span>Advanced Tools, Reinstall &amp; Optional CLI ({otherItems.filter((i) => i.installed).length}/{otherItems.length} optional ready)</span>
+        <span>{toolsAdvancedOpen ? '▴' : '▾'}</span>
+      </button>
+
+      {#if toolsAdvancedOpen}
+        <div class="settings-status-list" style="margin-top:8px;">
+          {#each settingsView.resourceCatalog.items as item (item.id)}
+            {@const itemBusy = settingsView.resourceDownloadingId === item.id || (settingsView.resourceDownloadingId === 'all_missing' && !item.installed)}
+            {@const itemProg = itemBusy && settingsView.resourceDownloadProgress?.kind === item.id ? settingsView.resourceDownloadProgress : (itemBusy && settingsView.resourceDownloadingId === 'all_missing' && settingsView.resourceDownloadProgress?.active ? settingsView.resourceDownloadProgress : null)}
+            <div class="settings-status-row" style="align-items:flex-start;">
+              <div class="min-w-0">
+                <div class="inline-row" style="gap:6px;flex-wrap:wrap;align-items:center;">
+                  <span class="check-title">{item.name}</span>
+                  <span class="badge" class:badge-ok={item.installed}>
+                    {item.installed ? 'Available' : item.required ? 'Missing' : 'Optional'}
+                  </span>
+                  <span class="muted mono" style="font-size:11px;">{item.size_hint} · {item.source_label}</span>
+                </div>
+                <div class="check-sub">{item.description}</div>
+                {#if itemProg}
+                  <div class="btn-dl-progress-meta" style="margin-top:4px;">
+                    {itemProg.file_label}{#if itemProg.file_count > 1} ({itemProg.file_index}/{itemProg.file_count}){/if} · {formatBytes(itemProg.downloaded_bytes)}{#if itemProg.total_bytes} / {formatBytes(itemProg.total_bytes)}{/if}
+                  </div>
+                {/if}
+              </div>
+              <div class="settings-status-right">
+                {#if !item.supported_on_platform}
+                  <span class="badge">Manual</span>
+                {:else if itemBusy}
+                  <button class="btn btn-sm btn-dl-progress" type="button" disabled>
+                    <span class="btn-dl-progress-fill" style={`width:${Math.max(3, Math.min(100, itemProg?.percent ?? 12)).toFixed(1)}%;`}></span>
+                    <span class="btn-dl-progress-label">Downloading…</span>
+                    <span class="btn-dl-progress-pct mono">{itemProg?.percent != null ? `${itemProg.percent.toFixed(0)}%` : '…'}</span>
+                  </button>
+                {:else}
+                  <button
+                    class="btn btn-secondary btn-sm"
+                    type="button"
+                    disabled={settingsView.resourceDownloadingId !== null}
+                    onclick={() => emit('ms-settings-resource-download', { id: item.id, force: item.installed })}
+                  >{item.installed ? 'Reinstall' : 'Download'}</button>
+                {/if}
+              </div>
+            </div>
+          {/each}
+        </div>
+      {/if}
     </div>
   {:else}
     <div class="settings-tools-grid">
@@ -897,14 +918,25 @@
     {#if settingsView.llm.enabled}
       <div class="settings-subpanel">
         <div class="settings-llm-grid">
-          <label class="field-block">
+          <div class="field-block">
             <span class="field-label">Provider</span>
-            <select class="full-input" bind:value={settingsView.llm.provider} aria-label="LLM provider">
-              <option value="ollama">Ollama</option>
-              <option value="lm_studio">LM Studio</option>
-              <option value="openai_compat">OpenAI-Compat</option>
-            </select>
-          </label>
+            <SegmentedControl
+              className="settings-seg"
+              ariaLabel="LLM provider"
+              options={[
+                { value: 'ollama', label: 'Ollama' },
+                { value: 'lm_studio', label: 'LM Studio' },
+                { value: 'openai_compat', label: 'OpenAI-Compat' },
+              ]}
+              value={settingsView.llm.provider}
+              onchange={(provider) => {
+                settingsView.llm.provider = provider;
+                if (provider === 'ollama') settingsView.llm.endpoint_url = 'http://localhost:11434';
+                else if (provider === 'lm_studio') settingsView.llm.endpoint_url = 'http://localhost:1234/v1';
+                else if (provider === 'openai_compat') settingsView.llm.endpoint_url = 'https://api.openai.com/v1';
+              }}
+            />
+          </div>
           <label class="field-block">
             <span class="field-label">Endpoint URL</span>
             <input class="full-input mono" type="text" bind:value={settingsView.llm.endpoint_url} placeholder="Local server URL" aria-label="LLM endpoint URL" />

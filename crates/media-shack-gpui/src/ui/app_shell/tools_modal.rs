@@ -481,6 +481,7 @@ impl MediaShackApp {
                                 "btn-tools-download-ffmpeg",
                                 "ffmpeg",
                                 busy,
+                                !tools_ok,
                                 idle,
                                 "Downloading FFmpeg…",
                                 cx.listener(move |this, _, _, cx| {
@@ -560,7 +561,7 @@ impl MediaShackApp {
                         .child(modal_btn(
                             "btn-tools-done",
                             "Done",
-                            true,
+                            tools_ok,
                             cx.listener(|this, _, _, cx| {
                                 this.settings.tools_modal_open = false;
                                 cx.notify();

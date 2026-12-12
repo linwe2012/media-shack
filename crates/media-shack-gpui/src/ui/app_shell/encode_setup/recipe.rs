@@ -115,110 +115,38 @@ impl MediaShackApp {
                     .flex_col()
                     .gap(px(4.0))
                     .child(div().text_xs().text_color(Palette::muted()).child("Mode"))
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(3.0))
-                            .p(px(2.0))
-                            .rounded(px(7.0))
-                            .bg(Palette::seg_track())
-                            .border_1()
-                            .border_color(Palette::border())
-                            .child(
-                                div()
-                                    .id("seg-mode-archive")
-                                    .flex_1()
-                                    .py(px(4.0))
-                                    .rounded(px(5.0))
-                                    .flex()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .font_weight(if !is_remux {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .bg(if !is_remux {
-                                        Palette::seg_active()
-                                    } else {
-                                        rgba(0x00000000)
-                                    })
-                                    .text_color(if !is_remux {
-                                        Palette::text()
-                                    } else {
-                                        Palette::muted()
-                                    })
-                                    .when(is_remux, |d| {
-                                        d.hover(|s| {
-                                            s.bg(Palette::hover_bg())
-                                                .text_color(Palette::text())
-                                        })
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let mut next = tab_arch.clone();
-                                        next.recipe = EncodeRecipe::default_for(
-                                            PresetFamily::Archive,
-                                            next.recipe.variant,
-                                            next.recipe.codec,
-                                            next.recipe.container,
-                                        );
-                                        let max_c =
-                                            next.recipe.codec.crf_range().1 as f32;
-                                        let crf_v = next.recipe.crf as f32;
-                                        this.transcode.crf_slider.update(cx, |st, cx| {
-                                            st.set_range_and_value(
-                                                0.0, max_c, crf_v, cx,
-                                            );
-                                        });
-                                        this.update_active_tab_async(next, cx);
-                                    }))
-                                    .child("Archive"),
-                            )
-                            .child(
-                                div()
-                                    .id("seg-mode-remux")
-                                    .flex_1()
-                                    .py(px(4.0))
-                                    .rounded(px(5.0))
-                                    .flex()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .font_weight(if is_remux {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .bg(if is_remux {
-                                        Palette::seg_active()
-                                    } else {
-                                        rgba(0x00000000)
-                                    })
-                                    .text_color(if is_remux {
-                                        Palette::text()
-                                    } else {
-                                        Palette::muted()
-                                    })
-                                    .when(!is_remux, |d| {
-                                        d.hover(|s| {
-                                            s.bg(Palette::hover_bg())
-                                                .text_color(Palette::text())
-                                        })
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let mut next = tab_remux.clone();
-                                        next.recipe = EncodeRecipe::default_for(
-                                            PresetFamily::Remux,
-                                            next.recipe.variant,
-                                            next.recipe.codec,
-                                            next.recipe.container,
-                                        );
-                                        this.update_active_tab_async(next, cx);
-                                    }))
-                                    .child("Remux"),
-                            ),
-                    ),
+                    .child(sidebar_seg_pair(
+                        "seg-mode-archive",
+                        "Archive",
+                        "seg-mode-remux",
+                        "Remux",
+                        !is_remux,
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = tab_arch.clone();
+                            next.recipe = EncodeRecipe::default_for(
+                                PresetFamily::Archive,
+                                next.recipe.variant,
+                                next.recipe.codec,
+                                next.recipe.container,
+                            );
+                            let max_c = next.recipe.codec.crf_range().1 as f32;
+                            let crf_v = next.recipe.crf as f32;
+                            this.transcode.crf_slider.update(cx, |st, cx| {
+                                st.set_range_and_value(0.0, max_c, crf_v, cx);
+                            });
+                            this.update_active_tab_async(next, cx);
+                        }),
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = tab_remux.clone();
+                            next.recipe = EncodeRecipe::default_for(
+                                PresetFamily::Remux,
+                                next.recipe.variant,
+                                next.recipe.codec,
+                                next.recipe.container,
+                            );
+                            this.update_active_tab_async(next, cx);
+                        }),
+                    ))
             )
             // Encode-only controls (hidden when Mode == Remux, matching Tauri QueueSetup)
             .when(!is_remux, |card| {
@@ -252,120 +180,41 @@ impl MediaShackApp {
                                             .text_color(Palette::muted())
                                             .child("Codec"),
                                     )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .gap(px(2.0))
-                                            .p(px(2.0))
-                                            .rounded(px(7.0))
-                                            .bg(Palette::seg_track())
-                                            .border_1()
-                                            .border_color(Palette::border())
-                                            .child(
-                                                div()
-                                                    .id("seg-hevc")
-                                                    .flex_1()
-                                                    .py(px(4.0))
-                                                    .rounded(px(5.0))
-                                                    .flex()
-                                                    .justify_center()
-                                                    .cursor_pointer()
-                                                    .text_xs()
-                                                    .bg(if !is_av1 {
-                                                        Palette::seg_active()
-                                                    } else {
-                                                        rgba(0x00000000)
-                                                    })
-                                                    .text_color(if !is_av1 {
-                                                        Palette::text()
-                                                    } else {
-                                                        Palette::muted()
-                                                    })
-                                                    .when(is_av1, |d| {
-                                                        d.hover(|s| {
-                                                            s.bg(Palette::hover_bg())
-                                                                .text_color(Palette::text())
-                                                        })
-                                                    })
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            let mut next = tab_hevc.clone();
-                                                            next.recipe =
-                                                                EncodeRecipe::default_for(
-                                                                    next.recipe.family,
-                                                                    next.recipe.variant,
-                                                                    VideoCodec::Hevc,
-                                                                    next.recipe.container,
-                                                                );
-                                                            let crf_v =
-                                                                next.recipe.crf as f32;
-                                                            this.transcode.crf_slider.update(
-                                                                cx,
-                                                                |st, cx| {
-                                                                    st.set_range_and_value(
-                                                                        0.0, 51.0,
-                                                                        crf_v, cx,
-                                                                    );
-                                                                },
-                                                            );
-                                                            this.update_active_tab_async(next, cx);
-                                                        },
-                                                    ))
-                                                    .child("HEVC"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("seg-av1")
-                                                    .flex_1()
-                                                    .py(px(4.0))
-                                                    .rounded(px(5.0))
-                                                    .flex()
-                                                    .justify_center()
-                                                    .cursor_pointer()
-                                                    .text_xs()
-                                                    .bg(if is_av1 {
-                                                        Palette::seg_active()
-                                                    } else {
-                                                        rgba(0x00000000)
-                                                    })
-                                                    .text_color(if is_av1 {
-                                                        Palette::text()
-                                                    } else {
-                                                        Palette::muted()
-                                                    })
-                                                    .when(!is_av1, |d| {
-                                                        d.hover(|s| {
-                                                            s.bg(Palette::hover_bg())
-                                                                .text_color(Palette::text())
-                                                        })
-                                                    })
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            let mut next = tab_av1.clone();
-                                                            next.recipe =
-                                                                EncodeRecipe::default_for(
-                                                                    next.recipe.family,
-                                                                    next.recipe.variant,
-                                                                    VideoCodec::Av1,
-                                                                    next.recipe.container,
-                                                                );
-                                                            let crf_v =
-                                                                next.recipe.crf as f32;
-                                                            this.transcode.crf_slider.update(
-                                                                cx,
-                                                                |st, cx| {
-                                                                    st.set_range_and_value(
-                                                                        0.0, 63.0,
-                                                                        crf_v, cx,
-                                                                    );
-                                                                },
-                                                            );
-                                                            this.update_active_tab_async(next, cx);
-                                                        },
-                                                    ))
-                                                    .child("AV1"),
-                                            ),
-                                    ),
+                                    .child(sidebar_seg_pair(
+                                        "seg-hevc",
+                                        "HEVC",
+                                        "seg-av1",
+                                        "AV1",
+                                        !is_av1,
+                                        cx.listener(move |this, _, _, cx| {
+                                            let mut next = tab_hevc.clone();
+                                            next.recipe = EncodeRecipe::default_for(
+                                                next.recipe.family,
+                                                next.recipe.variant,
+                                                VideoCodec::Hevc,
+                                                next.recipe.container,
+                                            );
+                                            let crf_v = next.recipe.crf as f32;
+                                            this.transcode.crf_slider.update(cx, |st, cx| {
+                                                st.set_range_and_value(0.0, 51.0, crf_v, cx);
+                                            });
+                                            this.update_active_tab_async(next, cx);
+                                        }),
+                                        cx.listener(move |this, _, _, cx| {
+                                            let mut next = tab_av1.clone();
+                                            next.recipe = EncodeRecipe::default_for(
+                                                next.recipe.family,
+                                                next.recipe.variant,
+                                                VideoCodec::Av1,
+                                                next.recipe.container,
+                                            );
+                                            let crf_v = next.recipe.crf as f32;
+                                            this.transcode.crf_slider.update(cx, |st, cx| {
+                                                st.set_range_and_value(0.0, 63.0, crf_v, cx);
+                                            });
+                                            this.update_active_tab_async(next, cx);
+                                        }),
+                                    )),
                             )
                             .child(
                                 div()
@@ -379,92 +228,23 @@ impl MediaShackApp {
                                             .text_color(Palette::muted())
                                             .child("Container"),
                                     )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .gap(px(2.0))
-                                            .p(px(2.0))
-                                            .rounded(px(7.0))
-                                            .bg(Palette::seg_track())
-                                            .border_1()
-                                            .border_color(Palette::border())
-                                            .child(
-                                                div()
-                                                    .id("seg-mkv")
-                                                    .flex_1()
-                                                    .py(px(4.0))
-                                                    .rounded(px(5.0))
-                                                    .flex()
-                                                    .justify_center()
-                                                    .cursor_pointer()
-                                                    .text_xs()
-                                                    .bg(
-                                                        if recipe.container
-                                                            == ContainerFormat::Mkv
-                                                        {
-                                                            Palette::seg_active()
-                                                        } else {
-                                                            rgba(0x00000000)
-                                                        },
-                                                    )
-                                                    .text_color(
-                                                        if recipe.container
-                                                            == ContainerFormat::Mkv
-                                                        {
-                                                            Palette::text()
-                                                        } else {
-                                                            Palette::muted()
-                                                        },
-                                                    )
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            let mut next = tab_mkv.clone();
-                                                            next.recipe.container =
-                                                                ContainerFormat::Mkv;
-                                                            this.update_active_tab_async(next, cx);
-                                                        },
-                                                    ))
-                                                    .child("MKV"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("seg-mp4")
-                                                    .flex_1()
-                                                    .py(px(4.0))
-                                                    .rounded(px(5.0))
-                                                    .flex()
-                                                    .justify_center()
-                                                    .cursor_pointer()
-                                                    .text_xs()
-                                                    .bg(
-                                                        if recipe.container
-                                                            == ContainerFormat::Mp4
-                                                        {
-                                                            Palette::seg_active()
-                                                        } else {
-                                                            rgba(0x00000000)
-                                                        },
-                                                    )
-                                                    .text_color(
-                                                        if recipe.container
-                                                            == ContainerFormat::Mp4
-                                                        {
-                                                            Palette::text()
-                                                        } else {
-                                                            Palette::muted()
-                                                        },
-                                                    )
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            let mut next = tab_mp4.clone();
-                                                            next.recipe.container =
-                                                                ContainerFormat::Mp4;
-                                                            this.update_active_tab_async(next, cx);
-                                                        },
-                                                    ))
-                                                    .child("MP4"),
-                                            ),
-                                    ),
+                                    .child(sidebar_seg_pair(
+                                        "seg-mkv",
+                                        "MKV",
+                                        "seg-mp4",
+                                        "MP4",
+                                        recipe.container == ContainerFormat::Mkv,
+                                        cx.listener(move |this, _, _, cx| {
+                                            let mut next = tab_mkv.clone();
+                                            next.recipe.container = ContainerFormat::Mkv;
+                                            this.update_active_tab_async(next, cx);
+                                        }),
+                                        cx.listener(move |this, _, _, cx| {
+                                            let mut next = tab_mp4.clone();
+                                            next.recipe.container = ContainerFormat::Mp4;
+                                            this.update_active_tab_async(next, cx);
+                                        }),
+                                    )),
                             ),
                     )
                     // Preset Tier: Balanced | Best
@@ -479,104 +259,43 @@ impl MediaShackApp {
                                     .text_color(Palette::muted())
                                     .child("Preset Tier"),
                             )
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap(px(3.0))
-                                    .p(px(2.0))
-                                    .rounded(px(7.0))
-                                    .bg(Palette::seg_track())
-                                    .border_1()
-                                    .border_color(Palette::border())
-                                    .child(
-                                        div()
-                                            .id("seg-tier-balanced")
-                                            .flex_1()
-                                            .py(px(4.0))
-                                            .rounded(px(5.0))
-                                            .flex()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .text_xs()
-                                            .bg(
-                                                if recipe.variant == PresetVariant::Balanced
-                                                {
-                                                    Palette::seg_active()
-                                                } else {
-                                                    rgba(0x00000000)
-                                                },
-                                            )
-                                            .text_color(
-                                                if recipe.variant == PresetVariant::Balanced
-                                                {
-                                                    Palette::text()
-                                                } else {
-                                                    Palette::muted()
-                                                },
-                                            )
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                let mut next = tab_bal.clone();
-                                                next.recipe = EncodeRecipe::default_for(
-                                                    next.recipe.family,
-                                                    PresetVariant::Balanced,
-                                                    next.recipe.codec,
-                                                    next.recipe.container,
-                                                );
-                                                let max_c =
-                                                    next.recipe.codec.crf_range().1 as f32;
-                                                let crf_v = next.recipe.crf as f32;
-                                                this.transcode.crf_slider.update(cx, |st, cx| {
-                                                    st.set_range_and_value(
-                                                        0.0, max_c, crf_v, cx,
-                                                    );
-                                                });
-                                                this.update_active_tab_async(next, cx);
-                                            }))
-                                            .child("Balanced"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("seg-tier-best")
-                                            .flex_1()
-                                            .py(px(4.0))
-                                            .rounded(px(5.0))
-                                            .flex()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .text_xs()
-                                            .bg(if recipe.variant == PresetVariant::Best {
-                                                Palette::seg_active()
-                                            } else {
-                                                rgba(0x00000000)
-                                            })
-                                            .text_color(
-                                                if recipe.variant == PresetVariant::Best {
-                                                    Palette::text()
-                                                } else {
-                                                    Palette::muted()
-                                                },
-                                            )
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                let mut next = tab_best.clone();
-                                                next.recipe = EncodeRecipe::default_for(
-                                                    next.recipe.family,
-                                                    PresetVariant::Best,
-                                                    next.recipe.codec,
-                                                    next.recipe.container,
-                                                );
-                                                let max_c =
-                                                    next.recipe.codec.crf_range().1 as f32;
-                                                let crf_v = next.recipe.crf as f32;
-                                                this.transcode.crf_slider.update(cx, |st, cx| {
-                                                    st.set_range_and_value(
-                                                        0.0, max_c, crf_v, cx,
-                                                    );
-                                                });
-                                                this.update_active_tab_async(next, cx);
-                                            }))
-                                            .child("Best"),
-                                    ),
-                            ),
+                            .child(sidebar_seg_pair(
+                                "seg-tier-balanced",
+                                "Balanced",
+                                "seg-tier-best",
+                                "Best",
+                                recipe.variant == PresetVariant::Balanced,
+                                cx.listener(move |this, _, _, cx| {
+                                    let mut next = tab_bal.clone();
+                                    next.recipe = EncodeRecipe::default_for(
+                                        next.recipe.family,
+                                        PresetVariant::Balanced,
+                                        next.recipe.codec,
+                                        next.recipe.container,
+                                    );
+                                    let max_c = next.recipe.codec.crf_range().1 as f32;
+                                    let crf_v = next.recipe.crf as f32;
+                                    this.transcode.crf_slider.update(cx, |st, cx| {
+                                        st.set_range_and_value(0.0, max_c, crf_v, cx);
+                                    });
+                                    this.update_active_tab_async(next, cx);
+                                }),
+                                cx.listener(move |this, _, _, cx| {
+                                    let mut next = tab_best.clone();
+                                    next.recipe = EncodeRecipe::default_for(
+                                        next.recipe.family,
+                                        PresetVariant::Best,
+                                        next.recipe.codec,
+                                        next.recipe.container,
+                                    );
+                                    let max_c = next.recipe.codec.crf_range().1 as f32;
+                                    let crf_v = next.recipe.crf as f32;
+                                    this.transcode.crf_slider.update(cx, |st, cx| {
+                                        st.set_range_and_value(0.0, max_c, crf_v, cx);
+                                    });
+                                    this.update_active_tab_async(next, cx);
+                                }),
+                            )),
                     )
                     // Constant Quality (CRF 0–51 / 0–63)
                     .child(
@@ -826,55 +545,22 @@ impl MediaShackApp {
                                         cx,
                                     )),
                             )
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap(px(2.0))
-                                    .p(px(2.0))
-                                    .rounded(px(7.0))
-                                    .bg(Palette::seg_track())
-                                    .border_1()
-                                    .border_color(Palette::border())
-                                    .children(efforts.into_iter().map(|(val, lbl)| {
-                                        let active =
-                                            recipe.effort.eq_ignore_ascii_case(val);
-                                        let tab_e = tab.clone();
-                                        let val_s = val.to_string();
-                                        div()
-                                            .id(SharedString::from(format!("eff-{val}")))
-                                            .flex_1()
-                                            .py(px(4.0))
-                                            .rounded(px(5.0))
-                                            .flex()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .text_xs()
-                                            .bg(if active {
-                                                Palette::seg_active()
-                                            } else {
-                                                rgba(0x00000000)
-                                            })
-                                            .text_color(if active {
-                                                Palette::text()
-                                            } else {
-                                                Palette::muted()
-                                            })
-                                            .when(!active, |d| {
-                                                d.hover(|s| {
-                                                    s.bg(Palette::hover_bg())
-                                                        .text_color(Palette::text())
-                                                })
-                                            })
-                                            .on_click(cx.listener(
-                                                move |this, _, _, cx| {
-                                                    let mut next = tab_e.clone();
-                                                    next.recipe.effort = val_s.clone();
-                                                    this.update_active_tab_async(next, cx);
-                                                },
-                                            ))
-                                            .child(lbl)
-                                    })),
-                            )
+                    .child(seg_track().children(efforts.into_iter().map(|(val, lbl)| {
+                        let active = recipe.effort.eq_ignore_ascii_case(val);
+                        let tab_e = tab.clone();
+                        let val_s = val.to_string();
+                        seg_option(
+                            SharedString::from(format!("eff-{val}")),
+                            lbl,
+                            active,
+                            true,
+                            cx.listener(move |this, _, _, cx| {
+                                let mut next = tab_e.clone();
+                                next.recipe.effort = val_s.clone();
+                                this.update_active_tab_async(next, cx);
+                            }),
+                        )
+                    })))
                             .child(
                                 div()
                                     .flex()
@@ -945,57 +631,23 @@ impl MediaShackApp {
                                     )),
                             )
                             .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .p(px(2.0))
-                                    .rounded(px(7.0))
-                                    .bg(Palette::seg_track())
-                                    .border_1()
-                                    .border_color(Palette::border())
-                                    .children([row1, row2].into_iter().map(|opts| {
-                                        div()
-                                            .flex()
-                                            .gap(px(2.0))
-                                            .children(opts.into_iter().map(|(val, lbl)| {
-                                                let active = cur_max == val;
-                                                let tab_r = tab.clone();
-                                                div()
-                                                    .id(SharedString::from(format!("max-res-{lbl}")))
-                                                    .flex_1()
-                                                    .py(px(4.0))
-                                                    .rounded(px(5.0))
-                                                    .flex()
-                                                    .justify_center()
-                                                    .cursor_pointer()
-                                                    .text_xs()
-                                                    .bg(if active {
-                                                        Palette::seg_active()
-                                                    } else {
-                                                        rgba(0x00000000)
-                                                    })
-                                                    .text_color(if active {
-                                                        Palette::text()
-                                                    } else {
-                                                        Palette::muted()
-                                                    })
-                                                    .when(!active, |d| {
-                                                        d.hover(|s| {
-                                                            s.bg(Palette::hover_bg())
-                                                                .text_color(Palette::text())
-                                                        })
-                                                    })
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            let mut next = tab_r.clone();
-                                                            next.recipe.max_height = val;
-                                                            this.update_active_tab_async(next, cx);
-                                                        },
-                                                    ))
-                                                    .child(lbl)
-                                            }))
-                                    })),
+                                seg_track_grid().children([row1, row2].into_iter().map(|opts| {
+                                    seg_grid_row().children(opts.into_iter().map(|(val, lbl)| {
+                                        let active = cur_max == val;
+                                        let tab_r = tab.clone();
+                                        seg_option(
+                                            SharedString::from(format!("max-res-{lbl}")),
+                                            lbl,
+                                            active,
+                                            true,
+                                            cx.listener(move |this, _, _, cx| {
+                                                let mut next = tab_r.clone();
+                                                next.recipe.max_height = val;
+                                                this.update_active_tab_async(next, cx);
+                                            }),
+                                        )
+                                    }))
+                                })),
                             )
                             .when(help_max_res, |d| {
                                 let rows: [(&str, &str, &str); 3] = [

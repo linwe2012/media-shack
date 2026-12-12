@@ -37,6 +37,7 @@ interface FooterView {
   keepAwake: boolean;
   schedulerStatus: string;
   bgLoadingText: string;
+  cpuUsagePct: number | null;
 }
 
 export interface ToastAction {
@@ -484,6 +485,7 @@ export const chromeState: ChromeState = $state({
     keepAwake: false,
     schedulerStatus: "",
     bgLoadingText: "",
+    cpuUsagePct: null,
   },
   toasts: [],
   messages: [],

@@ -684,6 +684,7 @@ impl MediaShackApp {
                                     "sb-ocr-download",
                                     "ocr",
                                     self.settings.ocr_downloading,
+                                    true,
                                     "Download Text Recognition AI",
                                     "Downloading Text AI…",
                                     cx.listener(|this, _, _, cx| {
@@ -778,6 +779,7 @@ impl MediaShackApp {
                                         "sb-vis-download",
                                         "vision",
                                         org.vision_downloading,
+                                        true,
                                         if needs_text_only {
                                             "Download Keyword Tag Matcher"
                                         } else {
@@ -1040,6 +1042,7 @@ impl MediaShackApp {
                                     "sb-face-download",
                                     "face",
                                     org.face_downloading,
+                                    true,
                                     if face_is_quality {
                                         "Download ArcFace Models"
                                     } else {

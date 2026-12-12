@@ -537,6 +537,18 @@ impl Backend {
         self.service.reset_ffmpeg_tools_to_auto()
     }
 
+    pub fn ffmpeg_source_mode(&self) -> &'static str {
+        self.service.ffmpeg_source_mode()
+    }
+
+    pub fn use_managed_ffmpeg_tools(&self) -> Result<ToolStatus, String> {
+        self.service.use_managed_ffmpeg_tools()
+    }
+
+    pub fn sample_system_cpu_times(&self) -> Option<media_shack_core::platform::SystemCpuTimes> {
+        media_shack_core::platform::sample_system_cpu_times()
+    }
+
     pub fn set_volume_reserve(
         &self,
         volume_id: &str,

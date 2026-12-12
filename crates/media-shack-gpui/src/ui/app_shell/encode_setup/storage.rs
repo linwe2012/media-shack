@@ -2,6 +2,7 @@ use super::setup_help_btn as help_btn;
 use super::super::helpers::*;
 use super::super::MediaShackApp;
 use crate::models::{OutputMode, QueueTab, ReplaceBehavior};
+use crate::ui::components::sidebar_seg_pair;
 use crate::ui::theme::Palette;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement;
@@ -62,72 +63,23 @@ impl MediaShackApp {
                             .text_color(Palette::muted())
                             .child("Where to Put Encoded Files"),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(3.0))
-                            .p(px(2.0))
-                            .rounded(px(7.0))
-                            .bg(Palette::seg_track())
-                            .border_1()
-                            .border_color(Palette::border())
-                            .child(
-                                div()
-                                    .id("seg-out-folder")
-                                    .flex_1()
-                                    .py(px(4.0))
-                                    .rounded(px(5.0))
-                                    .flex()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .bg(if !replacing {
-                                        Palette::seg_active()
-                                    } else {
-                                        rgba(0x00000000)
-                                    })
-                                    .text_color(if !replacing {
-                                        Palette::text()
-                                    } else {
-                                        Palette::muted()
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let mut next = tab_out_folder.clone();
-                                        next.output_config.mode =
-                                            OutputMode::TemplateFolder;
-                                        this.update_active_tab_async(next, cx);
-                                    }))
-                                    .child("Save to Folder"),
-                            )
-                            .child(
-                                div()
-                                    .id("seg-out-replace")
-                                    .flex_1()
-                                    .py(px(4.0))
-                                    .rounded(px(5.0))
-                                    .flex()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .bg(if replacing {
-                                        Palette::seg_active()
-                                    } else {
-                                        rgba(0x00000000)
-                                    })
-                                    .text_color(if replacing {
-                                        Palette::text()
-                                    } else {
-                                        Palette::muted()
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let mut next = tab_out_replace.clone();
-                                        next.output_config.mode =
-                                            OutputMode::ReplaceOriginal;
-                                        this.update_active_tab_async(next, cx);
-                                    }))
-                                    .child("Replace Original"),
-                            ),
-                    ),
+                    .child(sidebar_seg_pair(
+                        "seg-out-folder",
+                        "Save to Folder",
+                        "seg-out-replace",
+                        "Replace Original",
+                        !replacing,
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = tab_out_folder.clone();
+                            next.output_config.mode = OutputMode::TemplateFolder;
+                            this.update_active_tab_async(next, cx);
+                        }),
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = tab_out_replace.clone();
+                            next.output_config.mode = OutputMode::ReplaceOriginal;
+                            this.update_active_tab_async(next, cx);
+                        }),
+                    ))
             )
             .when(!replacing, |card| {
                 let tmpl_presets: [(Option<&str>, &str); 3] = [

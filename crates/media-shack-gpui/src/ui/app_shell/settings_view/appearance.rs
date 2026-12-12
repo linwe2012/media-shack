@@ -2,7 +2,7 @@ use super::SettingsView;
 use crate::backend::AppUiSettings;
 use crate::mpv_player::MpvPlayer;
 use crate::ui::app_shell::MediaShackApp;
-use crate::ui::components::render_toggle_pill;
+use crate::ui::components::{render_toggle_pill, seg_option, seg_track_bar};
 use crate::ui::theme::Palette;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -204,46 +204,23 @@ impl SettingsView {
                                                     .child("Theme Mode"),
                                             )
                                             .child(
-                                                div()
-                                                    .flex()
-                                                    .gap(px(2.0))
-                                                    .p(px(2.0))
-                                                    .rounded(px(8.0))
-                                                    .bg(Palette::seg_track())
-                                                    .border_1()
-                                                    .border_color(Palette::border())
-                                                    .children(themes.into_iter().map(|(key, lbl)| {
-                                                        let on = s.theme == key;
-                                                        div()
-                                                            .id(SharedString::from(format!("st-th-{key}")))
-                                                            .px(px(9.0))
-                                                            .py(px(4.0))
-                                                            .rounded(px(6.0))
-                                                            .cursor_pointer()
-                                                            .text_xs()
-                                                            .bg(if on {
-                                                                Palette::seg_active()
-                                                            } else {
-                                                                rgba(0x00000000)
-                                                            })
-                                                            .text_color(if on {
-                                                                Palette::text()
-                                                            } else {
-                                                                Palette::muted()
-                                                            })
-                                                            .when(!on, |el| {
-                                                                el.hover(|s| s.bg(Palette::hover_bg()).text_color(Palette::text()))
-                                                            })
-                                                            .on_click(self.app_listener_shell(cx, move |this, _, window, cx| {
-                                                                this.settings.ui_settings.theme = key.to_string();
-                                                                Palette::set_theme_mode(key, Some(cx));
-                                                                Palette::apply_window_appearance(window, cx);
-                                                                crate::set_app_icon_theme(key);
-                                                                this.persist_settings();
-                                                                cx.notify();
-                                                            }))
-                                                            .child(lbl)
-                                                    })),
+                                                seg_track_bar().children(themes.into_iter().map(|(key, lbl)| {
+                                                    let on = s.theme == key;
+                                                    seg_option(
+                                                        SharedString::from(format!("st-th-{key}")),
+                                                        lbl,
+                                                        on,
+                                                        false,
+                                                        self.app_listener_shell(cx, move |this, _, window, cx| {
+                                                            this.settings.ui_settings.theme = key.to_string();
+                                                            Palette::set_theme_mode(key, Some(cx));
+                                                            Palette::apply_window_appearance(window, cx);
+                                                            crate::set_app_icon_theme(key);
+                                                            this.persist_settings();
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                })),
                                             ),
                                     )
                                     .child(
@@ -380,49 +357,26 @@ impl SettingsView {
                                                     }),
                                             )
                                             .child(
-                                                div()
-                                                    .flex()
-                                                    .gap(px(2.0))
-                                                    .p(px(2.0))
-                                                    .rounded(px(8.0))
-                                                    .bg(Palette::seg_track())
-                                                    .border_1()
-                                                    .border_color(Palette::border())
-                                                    .children(materials.into_iter().map(|(key, lbl)| {
-                                                        let on = s.window_material == key;
-                                                        div()
-                                                            .id(SharedString::from(format!("st-mat-{key}")))
-                                                            .px(px(9.0))
-                                                            .py(px(4.0))
-                                                            .rounded(px(6.0))
-                                                            .cursor_pointer()
-                                                            .text_xs()
-                                                            .bg(if on {
-                                                                Palette::seg_active()
-                                                            } else {
-                                                                rgba(0x00000000)
-                                                            })
-                                                            .text_color(if on {
-                                                                Palette::text()
-                                                            } else {
-                                                                Palette::muted()
-                                                            })
-                                                            .when(!on, |el| {
-                                                                el.hover(|s| s.bg(Palette::hover_bg()).text_color(Palette::text()))
-                                                            })
-                                                            .on_click(self.app_listener_shell(cx, move |this, _, window, cx| {
-                                                                this.settings.ui_settings.window_material = key.to_string();
-                                                                Palette::set_window_material(
-                                                                    &this.settings.ui_settings.window_material,
-                                                                    this.settings.ui_settings.titlebar_alpha,
-                                                                    this.settings.ui_settings.bg_alpha,
-                                                                );
-                                                                Palette::apply_window_appearance(window, cx);
-                                                                this.persist_settings();
-                                                                cx.notify();
-                                                            }))
-                                                            .child(lbl)
-                                                    })),
+                                                seg_track_bar().children(materials.into_iter().map(|(key, lbl)| {
+                                                    let on = s.window_material == key;
+                                                    seg_option(
+                                                        SharedString::from(format!("st-mat-{key}")),
+                                                        lbl,
+                                                        on,
+                                                        false,
+                                                        self.app_listener_shell(cx, move |this, _, window, cx| {
+                                                            this.settings.ui_settings.window_material = key.to_string();
+                                                            Palette::set_window_material(
+                                                                &this.settings.ui_settings.window_material,
+                                                                this.settings.ui_settings.titlebar_alpha,
+                                                                this.settings.ui_settings.bg_alpha,
+                                                            );
+                                                            Palette::apply_window_appearance(window, cx);
+                                                            this.persist_settings();
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                })),
                                             ),
                                     )
                                     .when(s.window_material == "liquid_glass", |el| {
@@ -438,45 +392,22 @@ impl SettingsView {
                                                         .child("Glass Style"),
                                                 )
                                                 .child(
-                                                    div()
-                                                        .flex()
-                                                        .gap(px(2.0))
-                                                        .p(px(2.0))
-                                                        .rounded(px(8.0))
-                                                        .bg(Palette::seg_track())
-                                                        .border_1()
-                                                        .border_color(Palette::border())
-                                                        .children(glass_styles.into_iter().map(|(key, lbl)| {
-                                                            let on = s.glass_style == key;
-                                                            div()
-                                                                .id(SharedString::from(format!("st-gl-{key}")))
-                                                                .px(px(9.0))
-                                                                .py(px(4.0))
-                                                                .rounded(px(6.0))
-                                                                .cursor_pointer()
-                                                                .text_xs()
-                                                                .bg(if on {
-                                                                    Palette::seg_active()
-                                                                } else {
-                                                                    rgba(0x00000000)
-                                                                })
-                                                                .text_color(if on {
-                                                                    Palette::text()
-                                                                } else {
-                                                                    Palette::muted()
-                                                                })
-                                                                .when(!on, |el| {
-                                                                    el.hover(|s| s.bg(Palette::hover_bg()).text_color(Palette::text()))
-                                                                })
-                                                                .on_click(self.app_listener_shell(cx, move |this, _, window, cx| {
-                                                                    this.settings.ui_settings.glass_style = key.to_string();
-                                                                    Palette::set_glass_style(&this.settings.ui_settings.glass_style);
-                                                                    Palette::apply_window_appearance(window, cx);
-                                                                    this.persist_settings();
-                                                                    cx.notify();
-                                                                }))
-                                                                .child(lbl)
-                                                        })),
+                                                    seg_track_bar().children(glass_styles.into_iter().map(|(key, lbl)| {
+                                                        let on = s.glass_style == key;
+                                                        seg_option(
+                                                            SharedString::from(format!("st-gl-{key}")),
+                                                            lbl,
+                                                            on,
+                                                            false,
+                                                            self.app_listener_shell(cx, move |this, _, window, cx| {
+                                                                this.settings.ui_settings.glass_style = key.to_string();
+                                                                Palette::set_glass_style(&this.settings.ui_settings.glass_style);
+                                                                Palette::apply_window_appearance(window, cx);
+                                                                this.persist_settings();
+                                                                cx.notify();
+                                                            }),
+                                                        )
+                                                    })),
                                                 ),
                                         )
                                     }),
@@ -555,41 +486,6 @@ impl SettingsView {
                                 )
                             })
                             .child(div().h(px(1.0)).w_full().bg(Palette::border()))
-                            .child(
-                                div()
-                                    .id("st-show-status-bar")
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(12.0))
-                                    .cursor_pointer()
-                                    .on_click(self.app_listener_shell(cx, |this, _, _, cx| {
-                                        this.settings.ui_settings.show_status_bar =
-                                            !this.settings.ui_settings.show_status_bar;
-                                        this.persist_settings();
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(1.0))
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(Palette::text())
-                                                    .child("Show bottom status bar"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(Palette::muted())
-                                                    .child("Display power status, background progress, FFmpeg status, and Settings icon at the bottom"),
-                                            ),
-                                    )
-                                    .child(render_toggle_pill(s.show_status_bar)),
-                            )
                             .child(
                                 div()
                                     .id("st-show-inline-preview")
@@ -738,57 +634,31 @@ impl SettingsView {
                                             .items_center()
                                             .gap(px(6.0))
                                             .child(
-                                                div()
-                                                    .flex()
-                                                    .gap(px(2.0))
-                                                    .p(px(2.0))
-                                                    .rounded(px(8.0))
-                                                    .bg(Palette::seg_track())
-                                                    .border_1()
-                                                    .border_color(Palette::border())
-                                                    .children(
-                                                        [
-                                                            ("internal_mpv", "Internal (MPV)"),
-                                                            ("external", "External Player"),
-                                                        ]
-                                                        .into_iter()
-                                                        .map(|(key, lbl)| {
-                                                            let on = s.preview_player == key;
-                                                            div()
-                                                                .id(SharedString::from(format!("st-prev-player-{key}")))
-                                                                .px(px(9.0))
-                                                                .py(px(4.0))
-                                                                .rounded(px(6.0))
-                                                                .cursor_pointer()
-                                                                .text_xs()
-                                                                .bg(if on {
-                                                                    Palette::seg_active()
-                                                                } else {
-                                                                    rgba(0x00000000)
-                                                                })
-                                                                .text_color(if on {
-                                                                    Palette::text()
-                                                                } else {
-                                                                    Palette::muted()
-                                                                })
-                                                                .when(!on, |el| {
-                                                                    el.hover(|st| {
-                                                                        st.bg(Palette::hover_bg())
-                                                                            .text_color(Palette::text())
-                                                                    })
-                                                                })
-                                                                .on_click(self.app_listener_shell(cx, move |this, _, _, cx| {
-                                                                    this.settings.ui_settings.preview_player = key.to_string();
-                                                                    if key == "external" {
-                                                                        this.stop_inline_preview();
-                                                                    }
-                                                                    this.persist_settings();
-                                                                    this.sync_inline_preview_for_selected(cx);
-                                                                    cx.notify();
-                                                                }))
-                                                                .child(lbl)
-                                                        }),
-                                                    ),
+                                                seg_track_bar().children(
+                                                    [
+                                                        ("internal_mpv", "Internal (MPV)"),
+                                                        ("external", "External Player"),
+                                                    ]
+                                                    .into_iter()
+                                                    .map(|(key, lbl)| {
+                                                        let on = s.preview_player == key;
+                                                        seg_option(
+                                                            SharedString::from(format!("st-prev-player-{key}")),
+                                                            lbl,
+                                                            on,
+                                                            false,
+                                                            self.app_listener_shell(cx, move |this, _, _, cx| {
+                                                                this.settings.ui_settings.preview_player = key.to_string();
+                                                                if key == "external" {
+                                                                    this.stop_inline_preview();
+                                                                }
+                                                                this.persist_settings();
+                                                                this.sync_inline_preview_for_selected(cx);
+                                                                cx.notify();
+                                                            }),
+                                                        )
+                                                    }),
+                                                ),
                                             )
                                             .child(
                                                 div()
@@ -861,47 +731,132 @@ impl SettingsView {
                                             ),
                                     )
                                     .child(
-                                        div()
-                                            .flex()
-                                            .gap(px(2.0))
-                                            .p(px(2.0))
-                                            .rounded(px(8.0))
-                                            .bg(Palette::seg_track())
-                                            .border_1()
-                                            .border_color(Palette::border())
-                                            .children([10u8, 11, 12, 13, 14].into_iter().map(|sz| {
-                                                let on = s.table_font_size == sz;
-                                                div()
-                                                    .id(SharedString::from(format!("st-tbl-fs-{sz}")))
-                                                    .px(px(8.0))
-                                                    .py(px(4.0))
-                                                    .rounded(px(6.0))
-                                                    .cursor_pointer()
-                                                    .text_xs()
-                                                    .bg(if on {
-                                                        Palette::seg_active()
-                                                    } else {
-                                                        rgba(0x00000000)
-                                                    })
-                                                    .text_color(if on {
-                                                        Palette::text()
-                                                    } else {
-                                                        Palette::muted()
-                                                    })
-                                                    .when(!on, |el| {
-                                                        el.hover(|st| {
-                                                            st.bg(Palette::hover_bg())
-                                                                .text_color(Palette::text())
-                                                        })
-                                                    })
-                                                    .on_click(self.app_listener_shell(cx, move |this, _, _, cx| {
-                                                        this.settings.ui_settings.table_font_size = sz;
-                                                        this.persist_settings();
-                                                        cx.notify();
-                                                    }))
-                                                    .child(format!("{sz}px"))
-                                            })),
+                                        seg_track_bar().children([10u8, 11, 12, 13, 14].into_iter().map(|sz| {
+                                            let on = s.table_font_size == sz;
+                                            seg_option(
+                                                SharedString::from(format!("st-tbl-fs-{sz}")),
+                                                format!("{sz}px"),
+                                                on,
+                                                false,
+                                                self.app_listener_shell(cx, move |this, _, _, cx| {
+                                                    this.settings.ui_settings.table_font_size = sz;
+                                                    this.persist_settings();
+                                                    cx.notify();
+                                                }),
+                                            )
+                                        })),
                                     ),
                             )
+    }
+
+    pub(super) fn render_status_bar_card(
+        &self,
+        app_entity: &Entity<MediaShackApp>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let s = app_entity.read(cx).settings.ui_settings.clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .p(px(16.0))
+            .rounded(px(12.0))
+            .bg(Palette::surface())
+            .border_1()
+            .border_color(Palette::border())
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(Palette::text())
+                            .child("Bottom Status Bar"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(Palette::muted())
+                            .child("Configure footer visibility and live telemetry readouts."),
+                    ),
+            )
+            .child(
+                div()
+                    .id("st-show-status-bar")
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .cursor_pointer()
+                    .on_click(self.app_listener_shell(cx, |this, _, _, cx| {
+                        this.settings.ui_settings.show_status_bar =
+                            !this.settings.ui_settings.show_status_bar;
+                        this.persist_settings();
+                        this.ensure_cpu_usage_poll_timer(cx);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(Palette::text())
+                                    .child("Show bottom status bar"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(Palette::muted())
+                                    .child("Display power status, background progress, FFmpeg status, and Settings icon at the bottom"),
+                            ),
+                    )
+                    .child(render_toggle_pill(s.show_status_bar)),
+            )
+            .child(div().h(px(1.0)).w_full().bg(Palette::border()))
+            .child(
+                div()
+                    .id("st-show-cpu-usage")
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .when(!s.show_status_bar, |d| d.opacity(0.55))
+                    .when(s.show_status_bar, |d| {
+                        d.cursor_pointer().on_click(self.app_listener_shell(cx, |this, _, _, cx| {
+                            this.settings.ui_settings.show_cpu_usage =
+                                !this.settings.ui_settings.show_cpu_usage;
+                            this.persist_settings();
+                            this.ensure_cpu_usage_poll_timer(cx);
+                            cx.notify();
+                        }))
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(Palette::text())
+                                    .child("Show live CPU usage"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(Palette::muted())
+                                    .child("Display whole-system CPU utilization (%) in the bottom status bar"),
+                            ),
+                    )
+                    .child(render_toggle_pill(s.show_cpu_usage)),
+            )
     }
 }

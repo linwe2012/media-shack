@@ -969,7 +969,11 @@ impl MediaShackApp {
                 ui_settings,
                 optional_tools,
                 tools_modal_open: false,
+                tools_advanced_open: false,
                 ffmpeg_banner_dismissed: false,
+                prev_cpu_times: None,
+                cpu_usage_pct: None,
+                cpu_poll_running: false,
                 update_checking: false,
                 update_badge_text: "Up to date".to_string(),
                 settings_banner: None,
@@ -1042,6 +1046,9 @@ impl MediaShackApp {
             app.rebuild_filtered_cache();
         }
         app.spawn_deferred_startup_tasks(cx);
+        if app.settings.ui_settings.show_cpu_usage && app.settings.ui_settings.show_status_bar {
+            app.ensure_cpu_usage_poll_timer(cx);
+        }
         if app.settings.ui_settings.auto_update_check {
             let backend_upd = app.backend.clone();
             cx.spawn(async move |this, cx| {
@@ -1068,6 +1075,58 @@ impl MediaShackApp {
         app
     }
 
+
+    pub(in crate::ui) fn ensure_cpu_usage_poll_timer(&mut self, cx: &mut Context<Self>) {
+        if !(self.settings.ui_settings.show_cpu_usage && self.settings.ui_settings.show_status_bar) {
+            self.settings.prev_cpu_times = None;
+            self.settings.cpu_usage_pct = None;
+            return;
+        }
+        if self.settings.cpu_poll_running {
+            return;
+        }
+        self.settings.cpu_poll_running = true;
+        if self.settings.prev_cpu_times.is_none() {
+            self.settings.prev_cpu_times = self.backend.sample_system_cpu_times();
+        }
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(2))
+                .await;
+            let sample = cx
+                .background_executor()
+                .spawn(async move { media_shack_core::platform::sample_system_cpu_times() })
+                .await;
+            let mut keep_going = false;
+            let _ = this.update(cx, |app, cx| {
+                let want =
+                    app.settings.ui_settings.show_cpu_usage && app.settings.ui_settings.show_status_bar;
+                if !want {
+                    app.settings.cpu_poll_running = false;
+                    app.settings.prev_cpu_times = None;
+                    app.settings.cpu_usage_pct = None;
+                    cx.notify();
+                    return;
+                }
+                if let Some(cur) = sample {
+                    if let Some(prev) = app.settings.prev_cpu_times {
+                        if let Some(pct) =
+                            media_shack_core::platform::compute_cpu_usage_percent(prev, cur)
+                        {
+                            app.settings.cpu_usage_pct = Some(pct);
+                        }
+                    }
+                    app.settings.prev_cpu_times = Some(cur);
+                }
+                keep_going = true;
+                cx.notify();
+            });
+            if !keep_going {
+                break;
+            }
+        })
+        .detach();
+    }
 
     pub(in crate::ui) fn spawn_deferred_startup_tasks(&mut self, cx: &mut Context<Self>) {
         // 1. Initialize libmpv asynchronously (avoids blocking window open on 123 MB DLL load).

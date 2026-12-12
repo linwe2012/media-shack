@@ -30,6 +30,7 @@ pub struct AppUiSettings {
     pub titlebar_alpha: u8,
     pub bg_alpha: u8,
     pub show_status_bar: bool,
+    pub show_cpu_usage: bool,
     pub show_inline_preview: bool,
     pub preview_muted: bool,
     pub confirm_replace_original: bool,
@@ -63,6 +64,7 @@ impl Default for AppUiSettings {
             titlebar_alpha: 65,
             bg_alpha: if cfg!(target_os = "macos") { 0 } else { 25 },
             show_status_bar: true,
+            show_cpu_usage: false,
             show_inline_preview: true,
             preview_muted: false,
             confirm_replace_original: true,
@@ -184,6 +186,33 @@ impl AppService {
 
     pub fn reset_ffmpeg_tools_to_auto(&self) -> Result<ToolStatus, String> {
         self.locate_ffmpeg_tools(None, None, None, true)
+    }
+
+    pub fn ffmpeg_source_mode(&self) -> &'static str {
+        let managed_dir = crate::tools::managed_tools_bin_dir(&self.scheduler.db.app_data_dir);
+        let tools_dir: Option<String> = self.scheduler.db.get_setting("tools_dir").ok().flatten();
+        let ff: Option<String> = self.scheduler.db.get_setting("ffmpeg_path").ok().flatten();
+        let fp: Option<String> = self.scheduler.db.get_setting("ffprobe_path").ok().flatten();
+        if let Some(ref dir) = tools_dir {
+            if !dir.trim().is_empty() {
+                if std::path::Path::new(dir.trim()) == managed_dir {
+                    return "managed";
+                }
+                return "custom";
+            }
+        }
+        if ff.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || fp.as_deref().is_some_and(|s| !s.trim().is_empty())
+        {
+            return "custom";
+        }
+        "auto"
+    }
+
+    pub fn use_managed_ffmpeg_tools(&self) -> Result<ToolStatus, String> {
+        let managed_dir = crate::tools::managed_tools_bin_dir(&self.scheduler.db.app_data_dir);
+        let dir_str = managed_dir.to_string_lossy().to_string();
+        self.locate_ffmpeg_tools(None, None, Some(&dir_str), false)
     }
 
     pub fn set_volume_reserve(

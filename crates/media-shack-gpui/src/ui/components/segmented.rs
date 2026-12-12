@@ -17,17 +17,96 @@ pub fn toolbar_seg_group() -> Div {
         .border_color(Palette::border())
 }
 
-/// Compact segmented track container for inline/sidebar segmented controls.
+/// Compact single-row segmented track container for inline/sidebar segmented controls.
 pub fn seg_track() -> Div {
     div()
         .flex()
         .items_center()
-        .gap(px(3.0))
+        .gap(px(2.0))
         .p(px(2.0))
         .rounded(px(7.0))
         .bg(Palette::seg_track())
         .border_1()
         .border_color(Palette::border())
+}
+
+/// Horizontal Settings-style wrapping segmented track matching Theme Mode / Accent controls.
+pub fn seg_track_bar() -> Div {
+    div()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap(px(2.0))
+        .p(px(2.0))
+        .rounded(px(8.0))
+        .bg(Palette::seg_track())
+        .border_1()
+        .border_color(Palette::border())
+}
+
+/// Unified multi-row segmented grid track matching the Max Resolution selector:
+/// ONE outer `seg_track` bordered container holding multiple compact rows.
+pub fn seg_track_grid() -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .p(px(2.0))
+        .rounded(px(7.0))
+        .bg(Palette::seg_track())
+        .border_1()
+        .border_color(Palette::border())
+}
+
+/// Row inside [`seg_track_grid`].
+pub fn seg_grid_row() -> Div {
+    div().flex().gap(px(2.0))
+}
+
+/// Canonical segmented option button used inside [`seg_track`], [`seg_track_bar`], and [`seg_track_grid`].
+/// `flex_fill = true` stretches options evenly (`flex_1`); `flex_fill = false` sizes each tab to its label.
+pub fn seg_option(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    flex_fill: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let mut d = div()
+        .id(id)
+        .py(px(4.0))
+        .rounded(px(5.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .text_xs()
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::NORMAL
+        })
+        .bg(if active {
+            Palette::seg_active()
+        } else {
+            rgba(0x00000000)
+        })
+        .text_color(if active {
+            Palette::text()
+        } else {
+            Palette::muted()
+        })
+        .when(!active, |el| {
+            el.hover(|s| s.bg(Palette::hover_bg()).text_color(Palette::text()))
+        })
+        .on_click(on_click)
+        .child(label.into());
+    if flex_fill {
+        d = d.flex_1().min_w_0().px(px(6.0));
+    } else {
+        d = d.px(px(9.0)).whitespace_nowrap();
+    }
+    d
 }
 
 /// Shared 2-option sidebar segmented control matching Transcode's `Mode` / `Codec` / `Preset Tier` switches.
@@ -42,72 +121,18 @@ pub fn sidebar_seg_pair(
 ) -> Div {
     seg_track()
         .w_full()
-        .child(
-            div()
-                .id(left_id)
-                .flex_1()
-                .min_w_0()
-                .px(px(6.0))
-                .py(px(4.0))
-                .rounded(px(5.0))
-                .flex()
-                .justify_center()
-                .cursor_pointer()
-                .text_xs()
-                .font_weight(if left_active {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::NORMAL
-                })
-                .truncate()
-                .bg(if left_active {
-                    Palette::seg_active()
-                } else {
-                    rgba(0x00000000)
-                })
-                .text_color(if left_active {
-                    Palette::text()
-                } else {
-                    Palette::muted()
-                })
-                .when(!left_active, |d| {
-                    d.hover(|s| s.bg(Palette::hover_bg()).text_color(Palette::text()))
-                })
-                .on_click(on_left)
-                .child(left_label.to_string()),
-        )
-        .child(
-            div()
-                .id(right_id)
-                .flex_1()
-                .min_w_0()
-                .px(px(6.0))
-                .py(px(4.0))
-                .rounded(px(5.0))
-                .flex()
-                .justify_center()
-                .cursor_pointer()
-                .text_xs()
-                .font_weight(if !left_active {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::NORMAL
-                })
-                .truncate()
-                .bg(if !left_active {
-                    Palette::seg_active()
-                } else {
-                    rgba(0x00000000)
-                })
-                .text_color(if !left_active {
-                    Palette::text()
-                } else {
-                    Palette::muted()
-                })
-                .when(left_active, |d| {
-                    d.hover(|s| s.bg(Palette::hover_bg()).text_color(Palette::text()))
-                })
-                .on_click(on_right)
-                .child(right_label.to_string()),
-        )
+        .child(seg_option(
+            left_id,
+            left_label.to_string(),
+            left_active,
+            true,
+            on_left,
+        ))
+        .child(seg_option(
+            right_id,
+            right_label.to_string(),
+            !left_active,
+            true,
+            on_right,
+        ))
 }

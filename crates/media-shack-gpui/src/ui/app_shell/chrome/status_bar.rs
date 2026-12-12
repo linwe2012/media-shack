@@ -619,6 +619,32 @@ impl MediaShackApp {
                         )
                         .child(div().w(px(1.0)).h(px(12.0)).bg(Palette::border()))
                     })
+                    .when(self.settings.ui_settings.show_cpu_usage && vw >= 640.0, |el| {
+                        let cpu_pct = self.settings.cpu_usage_pct;
+                        let lbl = match cpu_pct {
+                            Some(p) => format!("CPU {:.0}%", p.round()),
+                            None => "CPU …".to_string(),
+                        };
+                        let tone = match cpu_pct {
+                            Some(p) if p >= 85.0 => Palette::warn(),
+                            Some(p) if p >= 40.0 => Palette::accent(),
+                            _ => Palette::muted(),
+                        };
+                        el.child(
+                            div()
+                                .id("status-cpu-usage")
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .px(px(10.0))
+                                .h_full()
+                                .text_color(Palette::muted())
+                                .tooltip(shell_tooltip("System CPU utilization (all logical cores)"))
+                                .child(status_dot(6.0, tone))
+                                .child(div().text_color(Palette::text()).child(lbl)),
+                        )
+                        .child(div().w(px(1.0)).h(px(12.0)).bg(Palette::border()))
+                    })
                     .when(show_tools, |el| {
                         el.child(
                             div()

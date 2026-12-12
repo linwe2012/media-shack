@@ -292,43 +292,22 @@ impl MediaShackApp {
                                         .child("Parallel queue items"),
                                 )
                                 .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(2.0))
-                                        .p(px(2.0))
-                                        .rounded(px(7.0))
-                                        .bg(Palette::seg_track())
-                                        .border_1()
-                                        .border_color(Palette::border())
-                                        .children([1usize, 2, 3, 4, 6, 8].into_iter().map(|n| {
-                                            let on = cur_par == n;
-                                            div()
-                                                .id(SharedString::from(format!("par-enc-{n}")))
-                                                .px(px(7.0))
-                                                .py(px(3.0))
-                                                .rounded(px(5.0))
-                                                .cursor_pointer()
-                                                .text_xs()
-                                                .bg(if on {
-                                                    Palette::seg_active()
-                                                } else {
-                                                    rgba(0x00000000)
-                                                })
-                                                .text_color(if on {
-                                                    Palette::text()
-                                                } else {
-                                                    Palette::muted()
-                                                })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    match this.backend.set_parallel_encode_limit(n) {
-                                                        Ok(_) => this.reload_meta_only(cx),
-                                                        Err(err) => this.set_error(err),
-                                                    }
-                                                    cx.notify();
-                                                }))
-                                                .child(format!("{n}"))
-                                        })),
+                                    seg_track().children([1usize, 2, 3, 4, 6, 8].into_iter().map(|n| {
+                                        let on = cur_par == n;
+                                        seg_option(
+                                            SharedString::from(format!("par-enc-{n}")),
+                                            format!("{n}"),
+                                            on,
+                                            false,
+                                            cx.listener(move |this, _, _, cx| {
+                                                match this.backend.set_parallel_encode_limit(n) {
+                                                    Ok(_) => this.reload_meta_only(cx),
+                                                    Err(err) => this.set_error(err),
+                                                }
+                                                cx.notify();
+                                            }),
+                                        )
+                                    })),
                                 )
                         })
                         // CPU Priority
@@ -343,49 +322,21 @@ impl MediaShackApp {
                                         .text_color(Palette::muted())
                                         .child("CPU Priority (applies live & next files)"),
                                 )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .gap(px(2.0))
-                                        .p(px(2.0))
-                                        .rounded(px(7.0))
-                                        .bg(Palette::seg_track())
-                                        .border_1()
-                                        .border_color(Palette::border())
-                                        .children(prios.into_iter().map(|(pr, lbl)| {
-                                            let on = tab.priority == pr;
-                                            let tab_pr = tab.clone();
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "prio-{pr:?}"
-                                                )))
-                                                .flex_1()
-                                                .py(px(4.0))
-                                                .rounded(px(5.0))
-                                                .flex()
-                                                .justify_center()
-                                                .cursor_pointer()
-                                                .text_xs()
-                                                .bg(if on {
-                                                    Palette::seg_active()
-                                                } else {
-                                                    rgba(0x00000000)
-                                                })
-                                                .text_color(if on {
-                                                    Palette::text()
-                                                } else {
-                                                    Palette::muted()
-                                                })
-                                                .on_click(cx.listener(
-                                                    move |this, _, _, cx| {
-                                                        let mut next = tab_pr.clone();
-                                                        next.priority = pr;
-                                                        this.update_active_tab_async(next, cx);
-                                                    },
-                                                ))
-                                                .child(lbl)
-                                        })),
-                                ),
+                                .child(seg_track().children(prios.into_iter().map(|(pr, lbl)| {
+                                    let on = tab.priority == pr;
+                                    let tab_pr = tab.clone();
+                                    seg_option(
+                                        SharedString::from(format!("prio-{pr:?}")),
+                                        lbl,
+                                        on,
+                                        true,
+                                        cx.listener(move |this, _, _, cx| {
+                                            let mut next = tab_pr.clone();
+                                            next.priority = pr;
+                                            this.update_active_tab_async(next, cx);
+                                        }),
+                                    )
+                                })))
                         )
                         // Error Policy
                         .child(
@@ -399,51 +350,21 @@ impl MediaShackApp {
                                         .text_color(Palette::muted())
                                         .child("Error Policy"),
                                 )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .gap(px(2.0))
-                                        .p(px(2.0))
-                                        .rounded(px(7.0))
-                                        .bg(Palette::seg_track())
-                                        .border_1()
-                                        .border_color(Palette::border())
-                                        .children(err_policies.into_iter().map(
-                                            |(ep, lbl)| {
-                                                let on = tab.error_policy == ep;
-                                                let tab_ep = tab.clone();
-                                                div()
-                                                    .id(SharedString::from(format!(
-                                                        "errpol-{ep:?}"
-                                                    )))
-                                                    .flex_1()
-                                                    .py(px(4.0))
-                                                    .rounded(px(5.0))
-                                                    .flex()
-                                                    .justify_center()
-                                                    .cursor_pointer()
-                                                    .text_xs()
-                                                    .bg(if on {
-                                                        Palette::seg_active()
-                                                    } else {
-                                                        rgba(0x00000000)
-                                                    })
-                                                    .text_color(if on {
-                                                        Palette::text()
-                                                    } else {
-                                                        Palette::muted()
-                                                    })
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            let mut next = tab_ep.clone();
-                                                            next.error_policy = ep;
-                                                            this.update_active_tab_async(next, cx);
-                                                        },
-                                                    ))
-                                                    .child(lbl)
-                                            },
-                                        )),
-                                ),
+                                .child(seg_track().children(err_policies.into_iter().map(|(ep, lbl)| {
+                                    let on = tab.error_policy == ep;
+                                    let tab_ep = tab.clone();
+                                    seg_option(
+                                        SharedString::from(format!("errpol-{ep:?}")),
+                                        lbl,
+                                        on,
+                                        true,
+                                        cx.listener(move |this, _, _, cx| {
+                                            let mut next = tab_ep.clone();
+                                            next.error_policy = ep;
+                                            this.update_active_tab_async(next, cx);
+                                        }),
+                                    )
+                                })))
                         )
                         // Toggles: Include nested subfolders, Keep computer awake, Full A/V decode verify
                         .child(

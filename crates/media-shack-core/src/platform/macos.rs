@@ -877,3 +877,37 @@ fn ns_file_manager_trash(path: &Path, expected_file_id: &str) -> Result<(), Stri
         Ok(())
     }
 }
+
+pub fn sample_system_cpu_times() -> Option<crate::platform::SystemCpuTimes> {
+    extern "C" {
+        fn mach_host_self() -> u32;
+        fn host_statistics(
+            host_priv: u32,
+            flavor: i32,
+            host_info_out: *mut i32,
+            host_info_out_cnt: *mut u32,
+        ) -> i32;
+    }
+    const HOST_CPU_LOAD_INFO: i32 = 3;
+    const HOST_CPU_LOAD_INFO_COUNT: u32 = 4;
+    let mut counts = [0i32; 4];
+    let mut len = HOST_CPU_LOAD_INFO_COUNT;
+    let kr = unsafe {
+        host_statistics(
+            mach_host_self(),
+            HOST_CPU_LOAD_INFO,
+            counts.as_mut_ptr(),
+            &mut len,
+        )
+    };
+    if kr != 0 || len < 4 {
+        return None;
+    }
+    let user = counts[0].max(0) as u64;
+    let sys = counts[1].max(0) as u64;
+    let idle = counts[2].max(0) as u64;
+    let nice = counts[3].max(0) as u64;
+    let busy = user + sys + nice;
+    let total = busy + idle;
+    Some(crate::platform::SystemCpuTimes { busy, total })
+}

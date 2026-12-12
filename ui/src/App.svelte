@@ -1540,6 +1540,16 @@
           </button>
           <span class="status-bar-sep status-bar-hidable-sandbox" aria-hidden="true"></span>
         {/if}
+        {#if settingsView.showCpuUsage && settingsView.showStatusBar}
+          <span
+            id="status-cpu-usage"
+            class="status-bar-secondary tabular-nums"
+            title="System CPU utilization (all logical cores)"
+          >
+            CPU {chromeState.footer.cpuUsagePct != null ? `${Math.round(chromeState.footer.cpuUsagePct)}%` : '…'}
+          </span>
+          <span class="status-bar-sep" aria-hidden="true"></span>
+        {/if}
         <button id="btn-tools-status" class="status-bar-btn status-bar-hidable-tools" type="button" title="Inspect or locate FFmpeg and ffprobe">
           <span
             class="status-bar-dot"

@@ -226,6 +226,7 @@ impl Render for SettingsView {
                                 page.child(self.render_sandbox_card(&app_entity, cx))
                             })
                             .child(self.render_appearance_card(&app_entity, cx))
+                            .child(self.render_status_bar_card(&app_entity, cx))
                             .child(self.render_updates_card(&app_entity, cx))
                             .child(self.render_tools_card(&app_entity, cx))
                             .child(self.render_cache_card(&app_entity, cx))

@@ -9,7 +9,7 @@ use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, HANDLE};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, FILETIME, HANDLE};
 use windows_sys::Win32::Storage::FileSystem::{
     GetDiskFreeSpaceExW, GetVolumeInformationW, GetVolumePathNameW, MoveFileExW,
 };
@@ -22,8 +22,8 @@ use windows_sys::Win32::System::Power::{
     SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateMutexW, OpenProcess, SetPriorityClass, BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW,
-    IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, PROCESS_SET_INFORMATION,
+    CreateMutexW, GetSystemTimes, OpenProcess, SetPriorityClass, BELOW_NORMAL_PRIORITY_CLASS,
+    CREATE_NO_WINDOW, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, PROCESS_SET_INFORMATION,
 };
 
 use windows_sys::Win32::System::Diagnostics::Debug::{
@@ -526,6 +526,33 @@ pub fn destination_capabilities(path: &Path) -> Result<DestinationCapabilities, 
         supports_trash: false,
         trash_note,
     })
+}
+
+pub fn sample_system_cpu_times() -> Option<crate::platform::SystemCpuTimes> {
+    let mut idle = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut kernel = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut user = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let ok = unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) };
+    if ok == 0 {
+        return None;
+    }
+    let ft_u64 = |ft: FILETIME| ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
+    let idle_t = ft_u64(idle);
+    let kernel_t = ft_u64(kernel);
+    let user_t = ft_u64(user);
+    // On Windows, `kernel` includes `idle`.
+    let total = kernel_t.saturating_add(user_t);
+    let busy = kernel_t.saturating_sub(idle_t).saturating_add(user_t);
+    Some(crate::platform::SystemCpuTimes { busy, total })
 }
 
 #[cfg(test)]

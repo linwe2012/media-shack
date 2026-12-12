@@ -22,7 +22,10 @@ pub use menus::{
     dropdown_menu_header, dropdown_menu_item, dropdown_menu_surface, dropdown_menu_surface_base,
 };
 pub use progress::{progress_bar, progress_track};
-pub use segmented::{seg_track, sidebar_seg_pair, toolbar_seg_group};
+pub use segmented::{
+    seg_grid_row, seg_option, seg_track, seg_track_bar, seg_track_grid, sidebar_seg_pair,
+    toolbar_seg_group,
+};
 pub use surfaces::{
     dismissible_pill, metric_pill, modal_backdrop, pill_badge, popover_backdrop, sidebar_card,
     status_badge, status_dot, status_row,

@@ -184,6 +184,7 @@ export interface SettingsViewState {
   autoRetryInterrupted: boolean;
   autoResumeQueue: boolean;
   showStatusBar: boolean;
+  showCpuUsage: boolean;
   showInlinePreview: boolean;
   previewMuted: boolean;
   confirmReplaceOriginal: boolean;
@@ -194,6 +195,7 @@ export interface SettingsViewState {
   isDevBuild: boolean;
   devSandboxEnabled: boolean;
   tableFontSize: number;
+  ffmpegSourceMode: 'auto' | 'managed' | 'custom';
   tools: { exiftool_path: string | null; par2_path: string | null };
   resourceCatalog: ResourceCatalogStatus | null;
   resourceDownloadingId: string | null;
@@ -249,6 +251,7 @@ export const settingsView = $state<SettingsViewState>({
   autoRetryInterrupted: false,
   autoResumeQueue: false,
   showStatusBar: true,
+  showCpuUsage: false,
   showInlinePreview: true,
   previewMuted: false,
   confirmReplaceOriginal: false,
@@ -259,6 +262,7 @@ export const settingsView = $state<SettingsViewState>({
   isDevBuild: false,
   devSandboxEnabled: false,
   tableFontSize: 11,
+  ffmpegSourceMode: 'auto',
   tools: { exiftool_path: null, par2_path: null },
   resourceCatalog: null,
   resourceDownloadingId: null,

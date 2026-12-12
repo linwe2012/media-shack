@@ -51,6 +51,8 @@ export interface AppEventMap {
   "ms-settings-transparency": { titlebarTransparency?: number; bgTransparency?: number };
   "ms-settings-auto-update": { enabled: boolean };
   "ms-settings-show-status-bar": { enabled: boolean };
+  "ms-settings-show-cpu-usage": { enabled: boolean };
+  "ms-settings-ffmpeg-source": { mode: "auto" | "managed" | "custom" };
   "ms-settings-show-inline-preview": { enabled: boolean };
   "ms-settings-preview-muted": { enabled: boolean };
   "ms-settings-queue-recovery": { autoRetryInterrupted: boolean; autoResumeQueue: boolean };

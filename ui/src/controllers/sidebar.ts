@@ -1071,6 +1071,7 @@ export function createSidebarController(ctx: AppContext): SidebarController {
       workspaceSummary,
       schedulerStatus: snapshot.scheduler_busy_reason || "",
       bgLoadingText: ctx.currentBgLoadingText(),
+      cpuUsagePct: chromeState.footer.cpuUsagePct,
     };
     syncFooterTasks();
   }

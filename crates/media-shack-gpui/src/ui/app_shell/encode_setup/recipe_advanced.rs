@@ -196,51 +196,25 @@ impl MediaShackApp {
                                         .child(fgs_step_btn("fgs-inc-5", 5, "+5", tab_fgs.clone(), cx)),
                                 ),
                         )
-                        .child(
-                            div()
-                                .flex()
-                                .gap(px(3.0))
-                                .p(px(2.0))
-                                .rounded(px(7.0))
-                                .bg(Palette::canvas())
-                                .border_1()
-                                .border_color(Palette::border())
-                                .children(fgs_presets.into_iter().map(|(val, lbl)| {
-                                    let on = fg_val == val;
-                                    let tab_fg = tab_fgs.clone();
-                                    div()
-                                        .id(SharedString::from(format!("fgs-opt-{val}")))
-                                        .flex_1()
-                                        .py(px(4.0))
-                                        .rounded(px(5.0))
-                                        .flex()
-                                        .justify_center()
-                                        .cursor_pointer()
-                                        .text_xs()
-                                        .bg(if on {
-                                            Palette::seg_active()
-                                        } else {
-                                            rgba(0x00000000)
-                                        })
-                                        .text_color(if on {
-                                            Palette::text()
-                                        } else {
-                                            Palette::muted()
-                                        })
-                                        .on_click(cx.listener(
-                                            move |this, _, _, cx| {
-                                                let mut next = tab_fg.clone();
-                                                next.recipe.film_grain = if val > 0 {
-                                                    Some(val)
-                                                } else {
-                                                    None
-                                                };
-                                                this.update_active_tab_async(next, cx);
-                                            },
-                                        ))
-                                        .child(lbl)
-                                })),
-                        )
+                        .child(seg_track().children(fgs_presets.into_iter().map(|(val, lbl)| {
+                            let on = fg_val == val;
+                            let tab_fg = tab_fgs.clone();
+                            seg_option(
+                                SharedString::from(format!("fgs-opt-{val}")),
+                                lbl,
+                                on,
+                                true,
+                                cx.listener(move |this, _, _, cx| {
+                                    let mut next = tab_fg.clone();
+                                    next.recipe.film_grain = if val > 0 {
+                                        Some(val)
+                                    } else {
+                                        None
+                                    };
+                                    this.update_active_tab_async(next, cx);
+                                }),
+                            )
+                        })))
                         .when(fg_val > 0, |d| {
                             let pre_denoise_active = recipe.denoise_filter.is_active();
                             d.child(
@@ -380,51 +354,25 @@ impl MediaShackApp {
                                         }),
                                 ),
                         )
-                        .child(
-                            div()
-                                .flex()
-                                .gap(px(3.0))
-                                .p(px(2.0))
-                                .rounded(px(7.0))
-                                .bg(Palette::canvas())
-                                .border_1()
-                                .border_color(Palette::border())
-                                .children(nr_presets.into_iter().map(|(val, lbl)| {
-                                    let on = nr_val == val;
-                                    let tab_nr = tab_hevc_nr.clone();
-                                    div()
-                                        .id(SharedString::from(format!("hevc-nr-opt-{val}")))
-                                        .flex_1()
-                                        .py(px(4.0))
-                                        .rounded(px(5.0))
-                                        .flex()
-                                        .justify_center()
-                                        .cursor_pointer()
-                                        .text_xs()
-                                        .bg(if on {
-                                            Palette::seg_active()
-                                        } else {
-                                            rgba(0x00000000)
-                                        })
-                                        .text_color(if on {
-                                            Palette::text()
-                                        } else {
-                                            Palette::muted()
-                                        })
-                                        .on_click(cx.listener(
-                                            move |this, _, _, cx| {
-                                                let mut next = tab_nr.clone();
-                                                next.recipe.hevc_denoise = if val > 0 {
-                                                    Some(val)
-                                                } else {
-                                                    None
-                                                };
-                                                this.update_active_tab_async(next, cx);
-                                            },
-                                        ))
-                                        .child(lbl)
-                                })),
-                        )
+                        .child(seg_track().children(nr_presets.into_iter().map(|(val, lbl)| {
+                            let on = nr_val == val;
+                            let tab_nr = tab_hevc_nr.clone();
+                            seg_option(
+                                SharedString::from(format!("hevc-nr-opt-{val}")),
+                                lbl,
+                                on,
+                                true,
+                                cx.listener(move |this, _, _, cx| {
+                                    let mut next = tab_nr.clone();
+                                    next.recipe.hevc_denoise = if val > 0 {
+                                        Some(val)
+                                    } else {
+                                        None
+                                    };
+                                    this.update_active_tab_async(next, cx);
+                                }),
+                            )
+                        })))
                         .when(help_hevc_nr, |d| {
                             let rows: [(&str, &str, &str); 4] = [
                                 ("Off", "0", "Clean digital footage, anime, or film grain you want to keep untouched."),
@@ -453,45 +401,6 @@ impl MediaShackApp {
                     (DenoiseFilter::ChromaSpeckles, "chroma_speckles", "Chroma Speckles"),
                     (DenoiseFilter::General, "general", "General"),
                 ];
-                let render_row = |opts: [(DenoiseFilter, &'static str, &'static str); 2], cx: &mut Context<Self>| {
-                    div()
-                        .flex()
-                        .gap(px(3.0))
-                        .p(px(2.0))
-                        .rounded(px(7.0))
-                        .bg(Palette::canvas())
-                        .border_1()
-                        .border_color(Palette::border())
-                        .children(opts.into_iter().map(|(val, key, lbl)| {
-                            let on = cur_vf == val;
-                            let tab_btn = tab_vf.clone();
-                            div()
-                                .id(SharedString::from(format!("vf-denoise-opt-{key}")))
-                                .flex_1()
-                                .py(px(4.0))
-                                .rounded(px(5.0))
-                                .flex()
-                                .justify_center()
-                                .cursor_pointer()
-                                .text_xs()
-                                .bg(if on {
-                                    Palette::seg_active()
-                                } else {
-                                    rgba(0x00000000)
-                                })
-                                .text_color(if on {
-                                    Palette::text()
-                                } else {
-                                    Palette::muted()
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let mut next = tab_btn.clone();
-                                    next.recipe.denoise_filter = val;
-                                    this.update_active_tab_async(next, cx);
-                                }))
-                                .child(lbl)
-                        }))
-                };
                 div()
                     .flex()
                     .flex_col()
@@ -518,8 +427,25 @@ impl MediaShackApp {
                                     )),
                             ),
                     )
-                    .child(render_row(row1, cx))
-                    .child(render_row(row2, cx))
+                    .child(
+                        seg_track_grid().children([row1, row2].into_iter().map(|opts| {
+                            seg_grid_row().children(opts.into_iter().map(|(val, key, lbl)| {
+                                let on = cur_vf == val;
+                                let tab_btn = tab_vf.clone();
+                                seg_option(
+                                    SharedString::from(format!("vf-denoise-opt-{key}")),
+                                    lbl,
+                                    on,
+                                    true,
+                                    cx.listener(move |this, _, _, cx| {
+                                        let mut next = tab_btn.clone();
+                                        next.recipe.denoise_filter = val;
+                                        this.update_active_tab_async(next, cx);
+                                    }),
+                                )
+                            }))
+                        })),
+                    )
                     .when(help_vf_denoise, |d| {
                         let rows: [(&str, &str, &str, &str, &str, &str); 4] = [
                             (
@@ -577,45 +503,6 @@ impl MediaShackApp {
                     (VideoTransform::FlipHorizontal, "flip_h", "Flip H"),
                     (VideoTransform::FlipVertical, "flip_v", "Flip V"),
                 ];
-                let render_row = |opts: [(VideoTransform, &'static str, &'static str); 3], cx: &mut Context<Self>| {
-                    div()
-                        .flex()
-                        .gap(px(3.0))
-                        .p(px(2.0))
-                        .rounded(px(7.0))
-                        .bg(Palette::canvas())
-                        .border_1()
-                        .border_color(Palette::border())
-                        .children(opts.into_iter().map(|(val, key, lbl)| {
-                            let on = cur_tr == val;
-                            let tab_btn = tab_tr.clone();
-                            div()
-                                .id(SharedString::from(format!("vf-transform-opt-{key}")))
-                                .flex_1()
-                                .py(px(4.0))
-                                .rounded(px(5.0))
-                                .flex()
-                                .justify_center()
-                                .cursor_pointer()
-                                .text_xs()
-                                .bg(if on {
-                                    Palette::seg_active()
-                                } else {
-                                    rgba(0x00000000)
-                                })
-                                .text_color(if on {
-                                    Palette::text()
-                                } else {
-                                    Palette::muted()
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let mut next = tab_btn.clone();
-                                    next.recipe.video_transform = val;
-                                    this.update_active_tab_async(next, cx);
-                                }))
-                                .child(lbl)
-                        }))
-                };
                 div()
                     .flex()
                     .flex_col()
@@ -642,8 +529,25 @@ impl MediaShackApp {
                                     )),
                             ),
                     )
-                    .child(render_row(row1, cx))
-                    .child(render_row(row2, cx))
+                    .child(
+                        seg_track_grid().children([row1, row2].into_iter().map(|opts| {
+                            seg_grid_row().children(opts.into_iter().map(|(val, key, lbl)| {
+                                let on = cur_tr == val;
+                                let tab_btn = tab_tr.clone();
+                                seg_option(
+                                    SharedString::from(format!("vf-transform-opt-{key}")),
+                                    lbl,
+                                    on,
+                                    true,
+                                    cx.listener(move |this, _, _, cx| {
+                                        let mut next = tab_btn.clone();
+                                        next.recipe.video_transform = val;
+                                        this.update_active_tab_async(next, cx);
+                                    }),
+                                )
+                            }))
+                        })),
+                    )
                     .when(help_transform, |d| {
                         d.child(
                             div()

@@ -1,6 +1,6 @@
 use super::SettingsView;
 use crate::ui::app_shell::MediaShackApp;
-use crate::ui::components::{lucide_icon, modal_btn, render_toggle_pill};
+use crate::ui::components::{lucide_icon, modal_btn, render_toggle_pill, seg_option, seg_track_bar};
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
@@ -164,40 +164,20 @@ impl SettingsView {
                                                     .gap(px(4.0))
                                                     .child(div().text_xs().text_color(Palette::muted()).child("Provider"))
                                                     .child(
-                                                        div()
-                                                            .flex()
-                                                            .gap(px(2.0))
-                                                            .p(px(2.0))
-                                                            .rounded(px(7.0))
-                                                            .bg(Palette::seg_track())
-                                                            .border_1()
-                                                            .border_color(Palette::border())
-                                                            .children(llm_providers.into_iter().map(|(k, lbl, ep)| {
-                                                                let on = s.llm_provider == k;
-                                                                div()
-                                                                    .id(SharedString::from(format!("st-llm-{k}")))
-                                                                    .px(px(8.0))
-                                                                    .py(px(3.0))
-                                                                    .rounded(px(5.0))
-                                                                    .cursor_pointer()
-                                                                    .text_xs()
-                                                                    .bg(if on {
-                                                                        Palette::seg_active()
-                                                                    } else {
-                                                                        rgba(0x00000000)
-                                                                    })
-                                                                    .text_color(if on {
-                                                                        Palette::text()
-                                                                    } else {
-                                                                        Palette::muted()
-                                                                    })
-                                                                    .on_click(self.app_listener_local(cx, move |this, _, _, _cx| {
-                                                                        this.settings.ui_settings.llm_provider = k.to_string();
-                                                                        this.settings.ui_settings.llm_endpoint = ep.to_string();
-                                                                        this.persist_settings();
-                                                                                                    }))
-                                                                    .child(lbl)
-                                                            })),
+                                                        seg_track_bar().children(llm_providers.into_iter().map(|(k, lbl, ep)| {
+                                                            let on = s.llm_provider == k;
+                                                            seg_option(
+                                                                SharedString::from(format!("st-llm-{k}")),
+                                                                lbl,
+                                                                on,
+                                                                false,
+                                                                self.app_listener_local(cx, move |this, _, _, _cx| {
+                                                                    this.settings.ui_settings.llm_provider = k.to_string();
+                                                                    this.settings.ui_settings.llm_endpoint = ep.to_string();
+                                                                    this.persist_settings();
+                                                                }),
+                                                            )
+                                                        })),
                                                     ),
                                             )
                                             .child(
@@ -342,37 +322,35 @@ impl SettingsView {
                                             .flex()
                                             .flex_wrap()
                                             .items_center()
-                                            .gap(px(4.0))
-                                            .children(vision_modes.into_iter().map(|(m, lbl)| {
-                                                let on = v_mode == m;
-                                                div()
-                                                    .id(SharedString::from(format!("st-vis-mode-{m}")))
-                                                    .px(px(8.0))
-                                                    .py(px(3.0))
-                                                    .rounded(px(6.0))
-                                                    .cursor_pointer()
-                                                    .bg(if on { Palette::accent_soft() } else { Palette::surface_elevated() })
-                                                    .border_1()
-                                                    .border_color(if on { Palette::accent_border() } else { Palette::border() })
-                                                    .text_color(if on { Palette::accent_text() } else { Palette::muted() })
-                                                    .on_click(self.app_listener_local(cx, move |this, _, _, _cx| {
-                                                        match this.backend.vision_set_engine_mode(m) {
-                                                            Ok(st) => {
-                                                                this.settings.vision_engine = Some(st);
-                                                                this.settings.set_banner(format!("Vision engine set to {lbl}."));
+                                            .gap(px(8.0))
+                                            .child(
+                                                seg_track_bar().children(vision_modes.into_iter().map(|(m, lbl)| {
+                                                    let on = v_mode == m;
+                                                    seg_option(
+                                                        SharedString::from(format!("st-vis-mode-{m}")),
+                                                        lbl,
+                                                        on,
+                                                        false,
+                                                        self.app_listener_local(cx, move |this, _, _, _cx| {
+                                                            match this.backend.vision_set_engine_mode(m) {
+                                                                Ok(st) => {
+                                                                    this.settings.vision_engine = Some(st);
+                                                                    this.settings.set_banner(format!("Vision engine set to {lbl}."));
+                                                                }
+                                                                Err(e) => {
+                                                                    this.settings.set_error_banner(e);
+                                                                }
                                                             }
-                                                            Err(e) => {
-                                                                this.settings.set_error_banner(e);
-                                                            }
-                                                        }
-                                                    }))
-                                                    .child(lbl)
-                                            }))
+                                                        }),
+                                                    )
+                                                })),
+                                            )
                                             .when(!v_ready && v_mode != "fast_rust", |row| {
                                                 row.child(MediaShackApp::render_model_download_btn(
                                                     "st-vis-dl-models",
                                                     "vision",
                                                     v_dl,
+                                                    true,
                                                     "Download Vision Model",
                                                     "Downloading SigLIP 2…",
                                                     self.app_listener_local(cx, |this, _, _, cx| {
@@ -436,32 +414,29 @@ impl SettingsView {
                                             .flex()
                                             .flex_wrap()
                                             .items_center()
-                                            .gap(px(4.0))
-                                            .children(face_modes.into_iter().map(|(m, lbl)| {
-                                                let on = f_mode == m;
-                                                div()
-                                                    .id(SharedString::from(format!("st-face-mode-{m}")))
-                                                    .px(px(8.0))
-                                                    .py(px(3.0))
-                                                    .rounded(px(6.0))
-                                                    .cursor_pointer()
-                                                    .bg(if on { Palette::accent_soft() } else { Palette::surface_elevated() })
-                                                    .border_1()
-                                                    .border_color(if on { Palette::accent_border() } else { Palette::border() })
-                                                    .text_color(if on { Palette::accent_text() } else { Palette::muted() })
-                                                    .on_click(self.app_listener_local(cx, move |this, _, _, _cx| {
-                                                        match this.backend.faces_set_engine_mode(m) {
-                                                            Ok(st) => {
-                                                                this.settings.face_engine = Some(st);
-                                                                this.settings.set_banner(format!("Face engine set to {lbl}."));
+                                            .gap(px(8.0))
+                                            .child(
+                                                seg_track_bar().children(face_modes.into_iter().map(|(m, lbl)| {
+                                                    let on = f_mode == m;
+                                                    seg_option(
+                                                        SharedString::from(format!("st-face-mode-{m}")),
+                                                        lbl,
+                                                        on,
+                                                        false,
+                                                        self.app_listener_local(cx, move |this, _, _, _cx| {
+                                                            match this.backend.faces_set_engine_mode(m) {
+                                                                Ok(st) => {
+                                                                    this.settings.face_engine = Some(st);
+                                                                    this.settings.set_banner(format!("Face engine set to {lbl}."));
+                                                                }
+                                                                Err(e) => {
+                                                                    this.settings.set_error_banner(e);
+                                                                }
                                                             }
-                                                            Err(e) => {
-                                                                this.settings.set_error_banner(e);
-                                                            }
-                                                        }
-                                                    }))
-                                                    .child(lbl)
-                                            }))
+                                                        }),
+                                                    )
+                                                })),
+                                            )
                                             .when(!f_selected_ready && f_mode != "classical", |row| {
                                                 let idle_lbl = if f_quality { "Download ArcFace Models" } else { "Download Fast Face Models" };
                                                 let busy_lbl = if f_quality { "Downloading ArcFace…" } else { "Downloading MobileFaceNet…" };
@@ -469,6 +444,7 @@ impl SettingsView {
                                                     "st-face-dl-models",
                                                     "face",
                                                     f_dl,
+                                                    true,
                                                     idle_lbl,
                                                     busy_lbl,
                                                     self.app_listener_local(cx, |this, _, _, cx| {
@@ -763,7 +739,7 @@ impl SettingsView {
                                                                 .child(modal_btn(
                                                                     SharedString::from(format!("st-ocr-app-{di}")),
                                                                     "Approve",
-                                                                    true,
+                                                                    false,
                                                                     self.app_listener_local(cx, move |this, _, _, _cx| {
                                                                         if let Ok(n) = this.backend.ocr_review_batch(std::slice::from_ref(&did_app), true, Some("creator")) {
                                                                             this.settings.set_banner(format!("Approved {n} OCR detection."));

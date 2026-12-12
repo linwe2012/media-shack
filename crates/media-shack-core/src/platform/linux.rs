@@ -729,3 +729,23 @@ pub fn move_to_recoverable_trash_verified(
         }
     }
 }
+
+pub fn sample_system_cpu_times() -> Option<crate::platform::SystemCpuTimes> {
+    let raw = std::fs::read_to_string("/proc/stat").ok()?;
+    let line = raw.lines().find(|l| l.starts_with("cpu "))?;
+    let mut nums = line.split_whitespace().skip(1).filter_map(|s| s.parse::<u64>().ok());
+    let user = nums.next()?;
+    let nice = nums.next()?;
+    let system = nums.next()?;
+    let idle = nums.next()?;
+    let iowait = nums.next().unwrap_or(0);
+    let rest: u64 = nums.sum();
+    let total_idle = idle.saturating_add(iowait);
+    let total = user
+        .saturating_add(nice)
+        .saturating_add(system)
+        .saturating_add(total_idle)
+        .saturating_add(rest);
+    let busy = total.saturating_sub(total_idle);
+    Some(crate::platform::SystemCpuTimes { busy, total })
+}

@@ -1337,12 +1337,13 @@ impl MediaShackApp {
         id: impl Into<ElementId>,
         kind: &str,
         downloading: bool,
+        primary: bool,
         idle_label: &'static str,
         active_label: &'static str,
         on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Div {
         if !downloading {
-            return div().child(modal_btn(id, idle_label, true, on_click));
+            return div().child(modal_btn(id, idle_label, primary, on_click));
         }
         fn fmt_dl_bytes(b: u64) -> String {
             const MB: f64 = 1024.0 * 1024.0;
