@@ -22,7 +22,7 @@ NEW_VERSION=""
 RELEASE_NOTES=""
 LOCAL_ONLY=false
 RELAUNCH=false
-INSTALL_DEV_APPS=true
+INSTALL_DEV_APPS=false
 COMPACT_QUEUE=true
 SCOPED_FILES=()
 COMPACTED_REQ_IDS=()
@@ -40,6 +40,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --relaunch)
       RELAUNCH=true
+      shift
+      ;;
+    --install-dev-apps)
+      INSTALL_DEV_APPS=true
       shift
       ;;
     --skip-dev-apps)
@@ -217,7 +221,7 @@ if [[ "$LOCAL_ONLY" == false && "$COMPACT_QUEUE" == true && -z "$NEW_VERSION" &&
       let localOnly = false;
       let noCompact = false;
       let relaunch = false;
-      let installDev = true;
+      let installDev = false;
       const files = [];
       for (let i = 1; i < tokens.length; i++) {
         const t = tokens[i];
@@ -225,6 +229,7 @@ if [[ "$LOCAL_ONLY" == false && "$COMPACT_QUEUE" == true && -z "$NEW_VERSION" &&
         else if (t === "--local" || t === "--install-only") { localOnly = true; }
         else if (t === "--no-compact") { noCompact = true; }
         else if (t === "--relaunch") { relaunch = true; }
+        else if (t === "--install-dev-apps") { installDev = true; }
         else if (t === "--skip-dev-apps") { installDev = false; }
         else if (t === "--file") { if (tokens[i + 1]) files.push(tokens[++i]); }
         else if (t === "--files") {

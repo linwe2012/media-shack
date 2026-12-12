@@ -17,27 +17,28 @@ TARGET_APP="tauri"
 PROFILE="release"
 FORCE_BUILD=0
 NO_LAUNCH=0
+REMOVE_APPS=0
 
 usage() {
   cat <<'EOF'
 Usage: ./scripts/dev-app.sh [options]
 
-Wraps the compiled local `media-shack` (Tauri) and/or `media-shack-gpui` (GPUI) binaries
-into isolated dev `.app` bundles under `~/Applications/` so macOS LaunchServices
+Manages isolated dev `.app` bundles under `~/Applications/` so macOS LaunchServices
 and Computer Use can target them without touching `/Applications/Media Shack*.app`:
   - Tauri (default): ~/Applications/Media Shack Dev.app       (com.mediashack.desktop.dev)
   - GPUI (--gpui):   ~/Applications/Media Shack GPUI Dev.app  (com.mediashack.gpui.dev)
-  - Both (--all):    Builds both in a single parallel Cargo invocation and updates both bundles
+  - Both (--all):    Builds/updates or removes both bundles together
 
 Options:
-  --tauri        Wrap the Tauri UI binary (media-shack, default)
-  --gpui         Wrap the GPUI binary (media-shack-gpui)
-  --all          Build (when needed) and wrap both Tauri and GPUI in parallel
-  --release      Use target/release/<bin> (default; self-contained with built ui/dist)
-  --debug        Use target/debug/<bin> (explicit opt-in; Tauri debug expects Vite on :5173)
-  -b, --build    Rebuild before updating the .app bundle(s)
-  --no-launch    Create/update the .app bundle(s) without launching
-  -h, --help     Show this help message
+  --tauri              Target the Tauri dev bundle (Media Shack Dev.app, default)
+  --gpui               Target the GPUI dev bundle (Media Shack GPUI Dev.app)
+  --all, --both        Target both Tauri and GPUI dev bundles
+  --remove, --delete   Delete the targeted dev `.app` bundle(s) from ~/Applications/
+  --release            Use target/release/<bin> (default; self-contained with built ui/dist)
+  --debug              Use target/debug/<bin> (explicit opt-in; Tauri debug expects Vite on :5173)
+  -b, --build          Rebuild before updating the .app bundle(s)
+  --no-launch          Create/update the .app bundle(s) without launching
+  -h, --help           Show this help message
 EOF
 }
 
@@ -53,6 +54,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --all|--both)
       TARGET_APP="all"
+      shift
+      ;;
+    --remove|--delete|--uninstall)
+      REMOVE_APPS=1
       shift
       ;;
     --debug)
@@ -82,6 +87,42 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+remove_dev_app() {
+  local app_kind="$1"
+  local bundle_display_name exec_name
+  if [[ "$app_kind" == "gpui" ]]; then
+    bundle_display_name="Media Shack GPUI Dev"
+    exec_name="media-shack-gpui-dev"
+  else
+    bundle_display_name="Media Shack Dev"
+    exec_name="media-shack-dev"
+  fi
+
+  local app_dir="$HOME/Applications/${bundle_display_name}.app"
+  pkill -x "$exec_name" 2>/dev/null || true
+
+  if [[ -d "$app_dir" ]]; then
+    local lsregister="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+    if [[ -x "$lsregister" ]]; then
+      "$lsregister" -u "$app_dir" >/dev/null 2>&1 || true
+    fi
+    rm -rf "$app_dir"
+    echo "Removed $app_dir"
+  else
+    echo "Not found (already removed): $app_dir"
+  fi
+}
+
+if [[ "$REMOVE_APPS" -eq 1 ]]; then
+  if [[ "$TARGET_APP" == "all" ]]; then
+    remove_dev_app "tauri"
+    remove_dev_app "gpui"
+  else
+    remove_dev_app "$TARGET_APP"
+  fi
+  exit 0
+fi
 
 TAURI_BIN="$CARGO_TARGET_DIR/$PROFILE/media-shack"
 GPUI_BIN="$CARGO_TARGET_DIR/$PROFILE/media-shack-gpui"

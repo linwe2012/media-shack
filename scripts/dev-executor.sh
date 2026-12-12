@@ -67,7 +67,7 @@ Allowed executables (sequential queue):
   - read-only diagnostics: df, du, ls, stat, file, wc, head, tail (non-follow),
     grep, rg, ps, pgrep, lsof, uptime, uname, sw_vers, mount (no args),
     smbutil (statshares|status), ffprobe
-  - dev-app    (runs ./scripts/dev-app.sh; wraps/launches ~/Applications/Media Shack Dev.app)
+  - dev-app    (runs ./scripts/dev-app.sh; manages/removes ~/Applications/Media Shack{, GPUI} Dev.app)
   - release    (runs ./scripts/release.sh; requires -a / --allow-release)
 
 Allowed executables (concurrent read-only queue):
