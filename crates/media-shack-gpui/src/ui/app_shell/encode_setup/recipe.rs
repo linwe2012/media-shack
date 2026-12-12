@@ -1,4 +1,4 @@
-use super::setup_help_btn as help_btn;
+use super::{render_choice_rows_guide, setup_help_btn as help_btn};
 use super::super::MediaShackApp;
 use crate::models::{ContainerFormat, EncodeRecipe, PresetFamily, PresetVariant, QueueTab, VideoCodec};
 use crate::ui::components::*;
@@ -713,22 +713,96 @@ impl MediaShackApp {
                                     .child("Higher quality")
                                     .child("Smaller file"),
                             )
+                            .child({
+                                let crf_presets: [u32; 5] = if is_av1 {
+                                    [20, 24, 27, 30, 34]
+                                } else {
+                                    [16, 18, 20, 22, 24]
+                                };
+                                let cur_crf = recipe.crf;
+                                div()
+                                    .flex()
+                                    .gap(px(3.0))
+                                    .p(px(2.0))
+                                    .rounded(px(7.0))
+                                    .bg(Palette::canvas())
+                                    .border_1()
+                                    .border_color(Palette::border())
+                                    .children(crf_presets.into_iter().map(|val| {
+                                        let on = cur_crf == val;
+                                        div()
+                                            .id(SharedString::from(format!("crf-opt-{val}")))
+                                            .flex_1()
+                                            .py(px(3.5))
+                                            .rounded(px(5.0))
+                                            .flex()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .bg(if on {
+                                                Palette::seg_active()
+                                            } else {
+                                                rgba(0x00000000)
+                                            })
+                                            .text_color(if on {
+                                                Palette::text()
+                                            } else {
+                                                Palette::muted()
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.set_active_tab_crf(val, true, false, cx);
+                                            }))
+                                            .child(val.to_string())
+                                    }))
+                            })
                             .when(help_crf, |d| {
-                                d.child(
-                                    div()
-                                        .p(px(8.0))
-                                        .rounded(px(7.0))
-                                        .bg(Palette::canvas())
-                                        .border_1()
-                                        .border_color(Palette::border())
-                                        .text_xs()
-                                        .text_color(Palette::muted())
-                                        .child(if is_av1 {
-                                            "AV1 (SVT-AV1) CRF guide: 20–24 Archival · 25–29 Balanced · 30–34 Compact"
-                                        } else {
-                                            "HEVC (x265) CRF guide: 16–18 Archival · 19–21 Balanced · 22–24 Compact"
-                                        }),
-                                )
+                                if is_av1 {
+                                    let rows: [(&str, &str, &str); 3] = [
+                                        (
+                                            "Archival",
+                                            "20 – 24",
+                                            "Visually transparent detail for master copies and high-detail cinema (start at 22).",
+                                        ),
+                                        (
+                                            "Balanced (Recommended)",
+                                            "25 – 29",
+                                            "Best everyday trade-off: sharp detail with 40–65% smaller files (start at 27).",
+                                        ),
+                                        (
+                                            "Compact",
+                                            "30 – 34",
+                                            "Maximum space savings for casual viewing, web clips, or talks (start at 32).",
+                                        ),
+                                    ];
+                                    d.child(render_choice_rows_guide(
+                                        "AV1 (SVT-AV1) CRF Guide: Lower = higher quality & larger file. Start at 27 for most libraries.",
+                                        &rows,
+                                        Some("Tip: Test a 10-second dark or detailed scene in Playground if unsure between two numbers."),
+                                    ))
+                                } else {
+                                    let rows: [(&str, &str, &str); 3] = [
+                                        (
+                                            "Archival",
+                                            "16 – 18",
+                                            "Near-lossless detail for master archives and fine texture (start at 18).",
+                                        ),
+                                        (
+                                            "Balanced (Recommended)",
+                                            "19 – 21",
+                                            "Sharp everyday quality with strong compression (start at 20).",
+                                        ),
+                                        (
+                                            "Compact",
+                                            "22 – 24",
+                                            "Smaller files for mobile, talks, or tight storage (start at 23).",
+                                        ),
+                                    ];
+                                    d.child(render_choice_rows_guide(
+                                        "HEVC (x265) CRF Guide: Lower = higher quality & larger file. Start at 20 for most libraries.",
+                                        &rows,
+                                        Some("Tip: Test a 10-second dark or detailed scene in Playground if unsure between two numbers."),
+                                    ))
+                                }
                             }),
                     )
                     // Encoding Effort 4-segment bar (exact Tauri HEVC & AV1 keys)
@@ -811,21 +885,31 @@ impl MediaShackApp {
                                     .child("Smaller file (more CPU time)"),
                             )
                             .when(help_effort, |d| {
-                                d.child(
-                                    div()
-                                        .p(px(8.0))
-                                        .rounded(px(7.0))
-                                        .bg(Palette::canvas())
-                                        .border_1()
-                                        .border_color(Palette::border())
-                                        .text_xs()
-                                        .text_color(Palette::muted())
-                                        .child(if is_av1 {
-                                            "At the same CRF, lower P-presets spend more CPU time for smaller files (P6 fastest → P3 maximum savings)."
-                                        } else {
-                                            "At the same CRF, slower presets spend more CPU time for smaller files (Medium fastest → Veryslow maximum savings)."
-                                        }),
-                                )
+                                if is_av1 {
+                                    let rows: [(&str, &str, &str); 4] = [
+                                        ("Fast", "P6", "Quick previews and huge backlogs; slightly larger files."),
+                                        ("Balanced (Recommended)", "P5", "Best speed-to-size ratio for everyday libraries."),
+                                        ("High", "P4", "Noticeably smaller files (~2× slower than P5); great for overnight queues."),
+                                        ("Max", "P3", "Maximum archival compression; diminishing returns vs. P4 (very slow)."),
+                                    ];
+                                    d.child(render_choice_rows_guide(
+                                        "Encoding Effort: At the same CRF, higher effort spends more CPU time for a smaller file. Start at P5 (Balanced).",
+                                        &rows,
+                                        None,
+                                    ))
+                                } else {
+                                    let rows: [(&str, &str, &str); 4] = [
+                                        ("Fast", "Medium", "Quick encodes and testing; baseline file size."),
+                                        ("Balanced (Recommended)", "Slow", "Best everyday trade-off of sharpness and file size."),
+                                        ("High", "Slower", "Better dark-scene detail and smaller files (~2× slower than Slow)."),
+                                        ("Max", "Veryslow", "Marginal extra savings for long overnight archival runs."),
+                                    ];
+                                    d.child(render_choice_rows_guide(
+                                        "Encoding Effort: At the same CRF, higher effort spends more CPU time for a smaller file. Start at Slow (Balanced).",
+                                        &rows,
+                                        None,
+                                    ))
+                                }
                             }),
                     )
                     // Max Resolution (Downsampling)
@@ -914,17 +998,16 @@ impl MediaShackApp {
                                     })),
                             )
                             .when(help_max_res, |d| {
-                                d.child(
-                                    div()
-                                        .p(px(8.0))
-                                        .rounded(px(7.0))
-                                        .bg(Palette::canvas())
-                                        .border_1()
-                                        .border_color(Palette::border())
-                                        .text_xs()
-                                        .text_color(Palette::muted())
-                                        .child("Caps the video's short edge (e.g. 4K 3840×2160 → 1920×1080, or portrait 2160×3840 → 1080×1920) using Lanczos scaling. Smaller videos are never upscaled."),
-                                )
+                                let rows: [(&str, &str, &str); 3] = [
+                                    ("Original", "Native", "Keeps full source sharpness for archival libraries and 4K displays."),
+                                    ("Full HD", "1080p", "Sweet spot for 4K phone/camera clips — cuts file size 50–70% while staying crisp."),
+                                    ("Compact", "720p / 480p", "Maximum space savings for talking-head videos, lectures, or mobile viewing."),
+                                ];
+                                d.child(render_choice_rows_guide(
+                                    "Max Resolution (Downsample only): Caps the short edge (handles portrait & landscape) via Lanczos. Never upscales.",
+                                    &rows,
+                                    None,
+                                ))
                             })
                     })
                     // Fine-Tuning (HEVC only: Anime Preset + Content Tune + AQ Mode)
@@ -1243,17 +1326,18 @@ impl MediaShackApp {
                                 )
                             })
                             .when(help_tune, |d| {
-                                d.child(
-                                    div()
-                                        .p(px(8.0))
-                                        .rounded(px(7.0))
-                                        .bg(Palette::canvas())
-                                        .border_1()
-                                        .border_color(Palette::border())
-                                        .text_xs()
-                                        .text_color(Palette::muted())
-                                        .child("HEVC Fine-Tuning: Animation (-tune animation) preserves flat cel art & crisp lines; AQ 3 (aq-mode=3) allocates extra bits to dark shadows to prevent banding; Film/Grain keeps organic grain."),
-                                )
+                                let rows: [(&str, &str, &str); 5] = [
+                                    ("Anime", "-tune animation", "Preserves flat cel colors, clean gradients, and crisp line art on 2D animation."),
+                                    ("Film / Grain", "-tune grain", "Keeps organic 35mm film grain intact instead of smoothing it away."),
+                                    ("Fast Decode", "-tune fastdecode", "Easier playback on older phones, TVs, or low-power devices (slightly larger file)."),
+                                    ("AQ 3: Dark / Flat", "aq-mode=3", "Gives extra bits to dark shadows and skies to prevent banding (great for anime & night scenes)."),
+                                    ("AQ 1: Uniform", "aq-mode=1", "Even bit allocation across bright and dark areas; lower bitrate bias than AQ 3."),
+                                ];
+                                d.child(render_choice_rows_guide(
+                                    "HEVC Fine-Tuning (libx265): Leave both on Default for normal live-action video.",
+                                    &rows,
+                                    None,
+                                ))
                             }),
                         )
                     })

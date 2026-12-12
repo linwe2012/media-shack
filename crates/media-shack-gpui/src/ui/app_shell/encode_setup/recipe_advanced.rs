@@ -1,4 +1,4 @@
-use super::setup_help_btn as help_btn;
+use super::{render_choice_rows_guide, render_visual_choice_guide, setup_help_btn as help_btn};
 use super::super::MediaShackApp;
 use crate::models::{ContainerFormat, EncodeRecipe, NamedPreset, QueueTab, VideoCodec};
 use crate::ui::components::*;
@@ -287,15 +287,17 @@ impl MediaShackApp {
                             )
                         })
                         .when(help_fgs, |d| {
-                            let rows: [(&str, &str, &str, &str, &str); 4] = [
+                            let rows: [(&str, &str, &str, &str, &str, &str); 4] = [
                                 (
-                                    "Off (0)",
+                                    "Off",
+                                    "0",
                                     "Clean digital image, flat anime cel colors, or crisp text",
                                     "Smooth, stable surfaces with no film texture",
                                     "Modern digital shoots, anime/animation, screen recordings, CGI",
                                     "None (keeps original image as-is)",
                                 ),
                                 (
+                                    "Subtle",
                                     "4 – 8",
                                     "Very fine, subtle texture in shadows and skies",
                                     "Light, organic shimmer without looking noisy",
@@ -303,6 +305,7 @@ impl MediaShackApp {
                                     "Slight smoothing of ultra-fine micro-texture if Denoise is ON",
                                 ),
                                 (
+                                    "Standard Film",
                                     "12 – 18",
                                     "Noticeable fine film grain across faces, walls, and shadows",
                                     "Classic movie/TV grain that eats bitrate if encoded raw",
@@ -310,6 +313,7 @@ impl MediaShackApp {
                                     "Higher CPU time; can look slightly synthetic on very clean scenes",
                                 ),
                                 (
+                                    "Heavy Vintage",
                                     "25 – 40",
                                     "Coarse, prominent vintage grain or heavy analog speckle",
                                     "Thick, constantly dancing grain across the whole frame",
@@ -318,7 +322,7 @@ impl MediaShackApp {
                                 ),
                             ];
                             d.child(render_visual_choice_guide(
-                                "AV1 Film Grain Synthesis (-svtav1-params): Removes random grain before encoding for smaller files, then re-applies matching synthetic grain on playback.",
+                                "How to pick a level: Pause on a dark shadow or flat wall, then play for 3 seconds. Match what you see below (start at 8 for modern movies or 15 for classic film; leave Off for anime & clean digital).",
                                 &rows,
                                 Some("Denoise before encoding: Leave ON (film-grain-denoise=1) for max bitrate savings when Pre-Encode Video Denoise is Off. Auto-forces film-grain-denoise=0 when Pre-Encode Video Denoise is active."),
                             ))
@@ -422,17 +426,17 @@ impl MediaShackApp {
                                 })),
                         )
                         .when(help_hevc_nr, |d| {
-                            d.child(
-                                div()
-                                    .p(px(8.0))
-                                    .rounded(px(7.0))
-                                    .bg(Palette::canvas())
-                                    .border_1()
-                                    .border_color(Palette::border())
-                                    .text_xs()
-                                    .text_color(Palette::muted())
-                                    .child("H.265 Noise Reduction (-x265-params nr-inter/nr-intra): built-in libx265 DCT denoiser for noisy or older footage (Light=150, Medium=300, Strong=600)."),
-                            )
+                            let rows: [(&str, &str, &str); 4] = [
+                                ("Off", "0", "Clean digital footage, anime, or film grain you want to keep untouched."),
+                                ("Light (Recommended start)", "150", "Fine sensor noise or light grain; trims wasted bitrate without softening edges."),
+                                ("Medium", "300", "Noticeable low-light noise or older TV/DVD captures; calms background shimmer."),
+                                ("Strong", "600", "Heavy high-ISO snow or gritty analog footage; watch for softened skin/hair detail."),
+                            ];
+                            d.child(render_choice_rows_guide(
+                                "H.265 Noise Reduction (nr-inter / nr-intra): Fast built-in libx265 DCT denoiser. Start at 150 (Light) for mildly noisy clips.",
+                                &rows,
+                                Some("Tip: Faster than Pre-Encode Denoise; use Pre-Encode Denoise instead for colored RGB speckles or crawling shimmer."),
+                            ))
                         }),
                 )
             })
@@ -517,9 +521,10 @@ impl MediaShackApp {
                     .child(render_row(row1, cx))
                     .child(render_row(row2, cx))
                     .when(help_vf_denoise, |d| {
-                        let rows: [(&str, &str, &str, &str, &str); 4] = [
+                        let rows: [(&str, &str, &str, &str, &str, &str); 4] = [
                             (
                                 "Off",
+                                "None",
                                 "Clean, sharp",
                                 "Stable textures",
                                 "Modern crisp footage, VR videos, or movies whose film grain you want to keep",
@@ -527,6 +532,7 @@ impl MediaShackApp {
                             ),
                             (
                                 "Temporal",
+                                "atadenoise",
                                 "Clean and sharp (no obvious snow or color dots)",
                                 "Surfaces crawl, shimmer, boil, or pulse frame-to-frame",
                                 "Older digital videos, early H.264/WMV/DivX rips, and \"jumping\" textures",
@@ -534,6 +540,7 @@ impl MediaShackApp {
                             ),
                             (
                                 "Chroma Speckles",
+                                "hqdn3d chroma",
                                 "Red, green, or blue color blotches in shadows and flat walls",
                                 "Moving colored confetti/static in dark scenes",
                                 "High-ISO night/indoor clips, older phone or camera sensors",
@@ -541,6 +548,7 @@ impl MediaShackApp {
                             ),
                             (
                                 "General",
+                                "hqdn3d light",
                                 "Visibly snowy, fuzzy, or messy across both brightness and color",
                                 "Heavy all-over static and flicker",
                                 "Old camcorders, VHS transfers, very rough low-light archives",
@@ -548,7 +556,7 @@ impl MediaShackApp {
                             ),
                         ];
                         d.child(render_visual_choice_guide(
-                            "Pre-Encode Video Denoise (-vf): Runs before encoding (works with HEVC & AV1, and automatically forces AV1 film-grain-denoise=0 to prevent double denoising).",
+                            "How to pick a mode: Pause on a dark or textured area, then play for 3 seconds. Runs before encoding and auto-forces AV1 film-grain-denoise=0.",
                             &rows,
                             None,
                         ))
@@ -699,17 +707,15 @@ impl MediaShackApp {
                             .child(render_toggle_pill(recipe.ten_bit)),
                     )
                     .when(help_tenbit, |d| {
-                        d.child(
-                            div()
-                                .p(px(8.0))
-                                .rounded(px(7.0))
-                                .bg(Palette::canvas())
-                                .border_1()
-                                .border_color(Palette::border())
-                                .text_xs()
-                                .text_color(Palette::muted())
-                                .child("On: 10-bit (yuv420p10le) gives smoother gradients and less banding (~15-25% slower). Off: 8-bit (yuv420p) for faster encodes and legacy players."),
-                        )
+                        let rows: [(&str, &str, &str); 2] = [
+                            ("On (Recommended)", "10-bit", "Smoother skies, shadows, and gradients with less banding (yuv420p10le; ~15–25% slower)."),
+                            ("Off", "8-bit", "Faster encodes (yuv420p) for very old TVs, consoles, or legacy players that can't decode 10-bit."),
+                        ];
+                        d.child(render_choice_rows_guide(
+                            "10-bit Color Depth: Leave On unless targeting legacy hardware.",
+                            &rows,
+                            None,
+                        ))
                     }),
             )
             // Tolerant Decode toggle
@@ -761,17 +767,15 @@ impl MediaShackApp {
                             .child(render_toggle_pill(recipe.tolerant_decode)),
                     )
                     .when(help_tolerant, |d| {
-                        d.child(
-                            div()
-                                .p(px(8.0))
-                                .rounded(px(7.0))
-                                .bg(Palette::canvas())
-                                .border_1()
-                                .border_color(Palette::border())
-                                .text_xs()
-                                .text_color(Palette::muted())
-                                .child("Off (default): Strict mode (-xerror) aborts on corrupt packets. On: Omits -xerror and adds -err_detect ignore_err -fflags +discardcorrupt+genpts to conceal/skip damaged frames and finish encoding."),
-                        )
+                        let rows: [(&str, &str, &str); 2] = [
+                            ("Off (Default)", "Strict", "Stops immediately on corrupt packets (-xerror) so broken sources are flagged instead of silently dropping frames."),
+                            ("On", "Skip Corrupt", "Conceals/skips damaged frames (-err_detect ignore_err) to rescue partial downloads or scratched rips."),
+                        ];
+                        d.child(render_choice_rows_guide(
+                            "Tolerant Decode: Leave Off for normal files; turn On only when a damaged file fails mid-encode.",
+                            &rows,
+                            None,
+                        ))
                     }),
             )
             // Custom FFmpeg Flags
@@ -1472,79 +1476,4 @@ impl MediaShackApp {
                     })
             })
     }
-}
-
-fn render_visual_choice_guide(
-    intro: &str,
-    rows: &[(&str, &str, &str, &str, &str)],
-    footer_note: Option<&str>,
-) -> Div {
-    let field_row = |label: &'static str, value: &str| {
-        div()
-            .flex()
-            .gap(px(4.0))
-            .text_size(px(10.5))
-            .child(
-                div()
-                    .w(px(58.0))
-                    .flex_shrink_0()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(Palette::text())
-                    .child(label),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_color(Palette::muted())
-                    .child(value.to_string()),
-            )
-    };
-
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(6.0))
-        .p(px(8.0))
-        .rounded(px(7.0))
-        .bg(Palette::canvas())
-        .border_1()
-        .border_color(Palette::border())
-        .child(
-            div()
-                .text_xs()
-                .text_color(Palette::muted())
-                .child(intro.to_string()),
-        )
-        .children(rows.iter().map(|(mode, paused, playing, best_for, tradeoff)| {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(2.5))
-                .p(px(6.0))
-                .rounded(px(6.0))
-                .bg(Palette::surface())
-                .border_1()
-                .border_color(Palette::border())
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(Palette::accent_text())
-                        .child((*mode).to_string()),
-                )
-                .child(field_row("Paused:", paused))
-                .child(field_row("Playing:", playing))
-                .child(field_row("Best for:", best_for))
-                .child(field_row("Watch for:", tradeoff))
-        }))
-        .when_some(footer_note, |d, note| {
-            d.child(
-                div()
-                    .pt(px(2.0))
-                    .text_size(px(10.5))
-                    .text_color(Palette::muted())
-                    .child(note.to_string()),
-            )
-        })
 }

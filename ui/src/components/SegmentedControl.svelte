@@ -15,7 +15,7 @@
     onchange: (value: T) => void;
     size?: 'md' | 'sm';
     variant?: 'switcher' | 'grid';
-    columns?: 2 | 3 | 4 | 6;
+    columns?: 2 | 3 | 4 | 5 | 6;
     id?: string;
     dataSeg?: string;
     ariaLabel?: string;
@@ -37,13 +37,13 @@
 
   let containerClass = $derived(
     variant === 'grid'
-      ? `${columns && columns !== 6 ? `seg-grid-${columns}` : ''} ${className}`.trim()
+      ? `${columns && columns !== 5 && columns !== 6 ? `seg-grid-${columns}` : ''} ${className}`.trim()
       : `mode-switcher ${size === 'sm' ? 'mode-switcher-sm' : ''} ${className}`.trim()
   );
 
   let containerStyle = $derived(
-    variant === 'grid' && columns === 6
-      ? 'display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:3px;'
+    variant === 'grid' && (columns === 5 || columns === 6)
+      ? `display:grid;grid-template-columns:repeat(${columns},minmax(0,1fr));gap:3px;`
       : undefined
   );
 </script>

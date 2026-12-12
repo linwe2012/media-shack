@@ -268,12 +268,63 @@
     </div>
     <input id={id('rng-crf')} type="range" aria-label="Constant Quality CRF slider" min="0" max={crfMax} step="1" bind:value={crfDraft} onpointerdown={() => { crfEditing = true; }} onpointerup={() => { crfEditing = false; }} onpointercancel={() => { crfEditing = false; }} onblur={() => { crfEditing = false; }} onchange={(event) => commitCrf(event.currentTarget.value)} class="crf-range-full" style={`--range-pct:${Math.round(((crfDraft ?? 20) / crfMax) * 100)}%`} />
     <div class="crf-hints"><span>Higher quality</span><span>Smaller file</span></div>
+    <SegmentedControl
+      variant="grid"
+      columns={5}
+      ariaLabel="CRF quick presets"
+      options={av1
+        ? [
+            { value: '20', label: '20', title: 'Archival — near-lossless master quality' },
+            { value: '24', label: '24', title: 'High — crisp archival with good savings' },
+            { value: '27', label: '27', title: 'Balanced (Recommended) — best quality-to-size sweet spot' },
+            { value: '30', label: '30', title: 'Compact — strong space savings' },
+            { value: '34', label: '34', title: 'Small — maximum compression for casual viewing' },
+          ]
+        : [
+            { value: '16', label: '16', title: 'Archival — near-lossless master quality' },
+            { value: '18', label: '18', title: 'High — crisp archival with good savings' },
+            { value: '20', label: '20', title: 'Balanced (Recommended) — best quality-to-size sweet spot' },
+            { value: '22', label: '22', title: 'Compact — strong space savings' },
+            { value: '24', label: '24', title: 'Small — maximum compression for casual viewing' },
+          ]}
+      value={String(crfDraft ?? (av1 ? 27 : 20))}
+      onchange={(v) => commitCrf(v)}
+    />
     <div id={id('help-crf-box')} class="help-tip-box" class:hidden={!help['crf']}>
       {#if av1}
-        <strong>AV1 (SVT-AV1) CRF guide:</strong><br>20–24: Archival · 25–29: Balanced · 30–34: Compact
+        <div class="help-guide-intro"><strong>AV1 (SVT-AV1) CRF Guide:</strong> Lower = higher quality &amp; larger file. Start at <strong>27</strong> for most libraries.</div>
+        <div class="help-guide-list">
+          <div class="help-guide-card">
+            <div class="help-guide-head"><span class="help-guide-title">Archival</span><span class="help-guide-value">20 – 24</span></div>
+            <div class="help-guide-desc">Visually transparent detail for master copies and high-detail cinema (start at <strong>22</strong>).</div>
+          </div>
+          <div class="help-guide-card">
+            <div class="help-guide-head"><span class="help-guide-title">Balanced (Recommended)</span><span class="help-guide-value">25 – 29</span></div>
+            <div class="help-guide-desc">Best everyday trade-off: sharp detail with 40–65% smaller files (start at <strong>27</strong>).</div>
+          </div>
+          <div class="help-guide-card">
+            <div class="help-guide-head"><span class="help-guide-title">Compact</span><span class="help-guide-value">30 – 34</span></div>
+            <div class="help-guide-desc">Maximum space savings for casual viewing, web clips, or talks (start at <strong>32</strong>).</div>
+          </div>
+        </div>
       {:else}
-        <strong>HEVC (x265) CRF guide:</strong><br>16–18: Archival · 19–21: Balanced · 22–24: Compact
+        <div class="help-guide-intro"><strong>HEVC (x265) CRF Guide:</strong> Lower = higher quality &amp; larger file. Start at <strong>20</strong> for most libraries.</div>
+        <div class="help-guide-list">
+          <div class="help-guide-card">
+            <div class="help-guide-head"><span class="help-guide-title">Archival</span><span class="help-guide-value">16 – 18</span></div>
+            <div class="help-guide-desc">Near-lossless detail for master archives and fine texture (start at <strong>18</strong>).</div>
+          </div>
+          <div class="help-guide-card">
+            <div class="help-guide-head"><span class="help-guide-title">Balanced (Recommended)</span><span class="help-guide-value">19 – 21</span></div>
+            <div class="help-guide-desc">Sharp everyday quality with strong compression (start at <strong>20</strong>).</div>
+          </div>
+          <div class="help-guide-card">
+            <div class="help-guide-head"><span class="help-guide-title">Compact</span><span class="help-guide-value">22 – 24</span></div>
+            <div class="help-guide-desc">Smaller files for mobile, talks, or tight storage (start at <strong>23</strong>).</div>
+          </div>
+        </div>
       {/if}
+      <div class="help-guide-note">Tip: Test a 10-second dark or detailed scene in Playground if unsure between two numbers.</div>
     </div>
   </div>
 
@@ -298,8 +349,44 @@
       </select>
     {/if}
     <div id={id('help-effort-box')} class="help-tip-box" class:hidden={!help['effort']}>
-      <strong>Encoding Effort</strong><br>At the same CRF, more effort spends more CPU time to produce a smaller file.
-      {#each efforts as effort (effort.key)}<br>• <strong>{effort.label}:</strong> {effort.title}{/each}
+      <div class="help-guide-intro"><strong>Encoding Effort:</strong> At the same CRF, higher effort spends more CPU time for a smaller file. Start at <strong>{av1 ? 'P5 (Balanced)' : 'Slow (Balanced)'}</strong>.</div>
+      <div class="help-guide-list">
+        {#if av1}
+          <div class="help-guide-card">
+            <div class="help-guide-head"><span class="help-guide-title">Fast</span><span class="help-guide-value">P6</span></div>
+            <div class="help-guide-desc">Quick previews and huge backlogs; slightly larger files.</div>
+          </div>
+          <div class="help-guide-card">
+            <div class="help-guide-head"><span class="help-guide-title">Balanced (Recommended)</span><span class="help-guide-value">P5</span></div>
+            <div class="help-guide-desc">Best speed-to-size ratio for everyday libraries.</div>
+          </div>
+          <div class="help-guide-card">
+            <div class="help-guide-head"><span class="help-guide-title">High</span><span class="help-guide-value">P4</span></div>
+            <div class="help-guide-desc">Noticeably smaller files (~2× slower than P5); great for overnight queues.</div>
+          </div>
+          <div class="help-guide-card">
+            <div class="help-guide-head"><span class="help-guide-title">Max</span><span class="help-guide-value">P3</span></div>
+            <div class="help-guide-desc">Maximum archival compression; diminishing returns vs. P4 (very slow).</div>
+          </div>
+        {:else}
+          <div class="help-guide-card">
+            <div class="help-guide-head"><span class="help-guide-title">Fast</span><span class="help-guide-value">Medium</span></div>
+            <div class="help-guide-desc">Quick encodes and testing; baseline file size.</div>
+          </div>
+          <div class="help-guide-card">
+            <div class="help-guide-head"><span class="help-guide-title">Balanced (Recommended)</span><span class="help-guide-value">Slow</span></div>
+            <div class="help-guide-desc">Best everyday trade-off of sharpness and file size.</div>
+          </div>
+          <div class="help-guide-card">
+            <div class="help-guide-head"><span class="help-guide-title">High</span><span class="help-guide-value">Slower</span></div>
+            <div class="help-guide-desc">Better dark-scene detail and smaller files (~2× slower than Slow).</div>
+          </div>
+          <div class="help-guide-card">
+            <div class="help-guide-head"><span class="help-guide-title">Max</span><span class="help-guide-value">Veryslow</span></div>
+            <div class="help-guide-desc">Marginal extra savings for long overnight archival runs.</div>
+          </div>
+        {/if}
+      </div>
     </div>
   </div>
 
@@ -324,7 +411,21 @@
       onchange={(v) => setRecipe('max_height', v === 'original' ? null : Number(v))}
     />
     <div id={id('help-max-res-box')} class="help-tip-box" class:hidden={!help['maxres']}>
-      <strong>Max Resolution (Downsample only):</strong><br>Caps the video's short edge (e.g. 4K 3840×2160 → 1920×1080) using Lanczos scaling. Never upscales.
+      <div class="help-guide-intro"><strong>Max Resolution (Downsample only):</strong> Caps the short edge (handles portrait &amp; landscape) via Lanczos. Never upscales.</div>
+      <div class="help-guide-list">
+        <div class="help-guide-card">
+          <div class="help-guide-head"><span class="help-guide-title">Original</span><span class="help-guide-value">Native</span></div>
+          <div class="help-guide-desc">Keeps full source sharpness for archival libraries and 4K displays.</div>
+        </div>
+        <div class="help-guide-card">
+          <div class="help-guide-head"><span class="help-guide-title">Full HD</span><span class="help-guide-value">1080p</span></div>
+          <div class="help-guide-desc">Sweet spot for 4K phone/camera clips — cuts file size 50–70% while staying crisp.</div>
+        </div>
+        <div class="help-guide-card">
+          <div class="help-guide-head"><span class="help-guide-title">Compact</span><span class="help-guide-value">720p / 480p</span></div>
+          <div class="help-guide-desc">Maximum space savings for talking-head videos, lectures, or mobile viewing.</div>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -375,7 +476,29 @@
       </select>
     </div>
     <div id={id('help-tune-box')} class="help-tip-box" class:hidden={!help['tune']}>
-      <strong>HEVC Fine-Tuning (libx265):</strong><br>• <strong>Animation</strong> (`-tune animation`): flat cel colors &amp; crisp line art.<br>• <strong>AQ 3</strong> (`aq-mode=3`): shifts extra bits into dark shadows &amp; smooth areas.
+      <div class="help-guide-intro"><strong>HEVC Fine-Tuning (libx265):</strong> Leave both on <strong>Default</strong> for normal live-action video.</div>
+      <div class="help-guide-list">
+        <div class="help-guide-card">
+          <div class="help-guide-head"><span class="help-guide-title">Anime</span><span class="help-guide-value">-tune animation</span></div>
+          <div class="help-guide-desc">Preserves flat cel colors, clean gradients, and crisp line art on 2D animation.</div>
+        </div>
+        <div class="help-guide-card">
+          <div class="help-guide-head"><span class="help-guide-title">Film / Grain</span><span class="help-guide-value">-tune grain</span></div>
+          <div class="help-guide-desc">Keeps organic 35mm film grain intact instead of smoothing it away.</div>
+        </div>
+        <div class="help-guide-card">
+          <div class="help-guide-head"><span class="help-guide-title">Fast Decode</span><span class="help-guide-value">-tune fastdecode</span></div>
+          <div class="help-guide-desc">Easier playback on older phones, TVs, or low-power devices (slightly larger file).</div>
+        </div>
+        <div class="help-guide-card">
+          <div class="help-guide-head"><span class="help-guide-title">AQ 3: Dark / Flat</span><span class="help-guide-value">aq-mode=3</span></div>
+          <div class="help-guide-desc">Gives extra bits to dark shadows and skies to prevent banding (great for anime &amp; night scenes).</div>
+        </div>
+        <div class="help-guide-card">
+          <div class="help-guide-head"><span class="help-guide-title">AQ 1: Uniform</span><span class="help-guide-value">aq-mode=1</span></div>
+          <div class="help-guide-desc">Even bit allocation across bright and dark areas; lower bitrate bias than AQ 3.</div>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -417,7 +540,38 @@
       />
     {/if}
     <div id={id('help-fgs-box')} class="help-tip-box" class:hidden={!help['fgs']}>
-      <strong>AV1 Film Grain Synthesis (<code>-svtav1-params</code>):</strong> Removes random grain before encoding for smaller files, then re-applies synthetic grain on playback. Automatically sets <code>film-grain-denoise=0</code> when Pre-Encode Denoise is active.
+      <div class="help-guide-intro"><strong>How to pick a level:</strong> Pause on a dark shadow or flat wall, then play for 3 seconds. Match what you see below (start at <strong>8</strong> for modern movies or <strong>15</strong> for classic film; leave <strong>Off</strong> for anime &amp; clean digital).</div>
+      <div class="help-guide-list">
+        <div class="help-guide-card">
+          <div class="help-guide-head"><span class="help-guide-title">Off</span><span class="help-guide-value">0</span></div>
+          <div class="help-guide-row"><span class="help-guide-key">Paused:</span><span class="help-guide-val">Clean digital image, flat anime cel colors, or crisp text</span></div>
+          <div class="help-guide-row"><span class="help-guide-key">Playing:</span><span class="help-guide-val">Smooth, stable surfaces with no film texture</span></div>
+          <div class="help-guide-row"><span class="help-guide-key">Best for:</span><span class="help-guide-val">Modern digital shoots, anime/animation, screen recordings, CGI</span></div>
+          <div class="help-guide-row"><span class="help-guide-key">Watch for:</span><span class="help-guide-val">None (keeps original image as-is)</span></div>
+        </div>
+        <div class="help-guide-card">
+          <div class="help-guide-head"><span class="help-guide-title">Subtle</span><span class="help-guide-value">4 – 8</span></div>
+          <div class="help-guide-row"><span class="help-guide-key">Paused:</span><span class="help-guide-val">Very fine, subtle texture in shadows and skies</span></div>
+          <div class="help-guide-row"><span class="help-guide-key">Playing:</span><span class="help-guide-val">Light, organic shimmer without looking noisy</span></div>
+          <div class="help-guide-row"><span class="help-guide-key">Best for:</span><span class="help-guide-val">Modern cinema, DSLR/mirrorless clips, light digital ISO grain</span></div>
+          <div class="help-guide-row"><span class="help-guide-key">Watch for:</span><span class="help-guide-val">Slight smoothing of ultra-fine micro-texture if Denoise is ON</span></div>
+        </div>
+        <div class="help-guide-card">
+          <div class="help-guide-head"><span class="help-guide-title">Standard Film</span><span class="help-guide-value">12 – 18</span></div>
+          <div class="help-guide-row"><span class="help-guide-key">Paused:</span><span class="help-guide-val">Noticeable fine film grain across faces, walls, and shadows</span></div>
+          <div class="help-guide-row"><span class="help-guide-key">Playing:</span><span class="help-guide-val">Classic movie/TV grain that eats bitrate if encoded raw</span></div>
+          <div class="help-guide-row"><span class="help-guide-key">Best for:</span><span class="help-guide-val">35mm film, Blu-ray movies, older DVD/TV captures</span></div>
+          <div class="help-guide-row"><span class="help-guide-key">Watch for:</span><span class="help-guide-val">Higher CPU time; can look slightly synthetic on very clean scenes</span></div>
+        </div>
+        <div class="help-guide-card">
+          <div class="help-guide-head"><span class="help-guide-title">Heavy Vintage</span><span class="help-guide-value">25 – 40</span></div>
+          <div class="help-guide-row"><span class="help-guide-key">Paused:</span><span class="help-guide-val">Coarse, prominent vintage grain or heavy analog speckle</span></div>
+          <div class="help-guide-row"><span class="help-guide-key">Playing:</span><span class="help-guide-val">Thick, constantly dancing grain across the whole frame</span></div>
+          <div class="help-guide-row"><span class="help-guide-key">Best for:</span><span class="help-guide-val">16mm/vintage film, gritty 80s–90s movies, very grainy archives</span></div>
+          <div class="help-guide-row"><span class="help-guide-key">Watch for:</span><span class="help-guide-val">Looks overly gritty or washes out detail if set higher than source</span></div>
+        </div>
+      </div>
+      <div class="help-guide-note"><strong>Denoise before encoding:</strong> Leave ON (<code>film-grain-denoise=1</code>) for max bitrate savings when Pre-Encode Denoise is Off. Auto-forces <code>film-grain-denoise=0</code> when Pre-Encode Denoise is active.</div>
     </div>
   </div>
 
@@ -443,7 +597,26 @@
       onchange={(v) => setHevcDenoise(Number(v))}
     />
     <div id={id('help-hevc-nr-box')} class="help-tip-box" class:hidden={!help['hevc_nr']}>
-      <strong>H.265 Noise Reduction (<code>nr-inter / nr-intra</code>):</strong> libx265 built-in DCT denoiser (0–2000).
+      <div class="help-guide-intro"><strong>H.265 Noise Reduction (<code>nr-inter / nr-intra</code>):</strong> Fast built-in libx265 DCT denoiser. Start at <strong>150 (Light)</strong> for mildly noisy clips.</div>
+      <div class="help-guide-list">
+        <div class="help-guide-card">
+          <div class="help-guide-head"><span class="help-guide-title">Off</span><span class="help-guide-value">0</span></div>
+          <div class="help-guide-desc">Clean digital footage, anime, or film grain you want to keep untouched.</div>
+        </div>
+        <div class="help-guide-card">
+          <div class="help-guide-head"><span class="help-guide-title">Light (Recommended start)</span><span class="help-guide-value">150</span></div>
+          <div class="help-guide-desc">Fine sensor noise or light grain; trims wasted bitrate without softening edges.</div>
+        </div>
+        <div class="help-guide-card">
+          <div class="help-guide-head"><span class="help-guide-title">Medium</span><span class="help-guide-value">300</span></div>
+          <div class="help-guide-desc">Noticeable low-light noise or older TV/DVD captures; calms background shimmer.</div>
+        </div>
+        <div class="help-guide-card">
+          <div class="help-guide-head"><span class="help-guide-title">Strong</span><span class="help-guide-value">600</span></div>
+          <div class="help-guide-desc">Heavy high-ISO snow or gritty analog footage; watch for softened skin/hair detail.</div>
+        </div>
+      </div>
+      <div class="help-guide-note">Tip: Faster than Pre-Encode Denoise; use Pre-Encode Denoise instead for colored RGB speckles or crawling shimmer.</div>
     </div>
   </div>
 
@@ -468,7 +641,37 @@
       onchange={(v) => setRecipe('denoise_filter', v as EncodeRecipe['denoise_filter'])}
     />
     <div id={id('help-vf-denoise-box')} class="help-tip-box" class:hidden={!help['vf_denoise']}>
-      <strong>Pre-Encode Video Denoise (<code>-vf</code>):</strong> Runs after deinterlace/scale/tonemap and before encoding. Automatically sets AV1 <code>film-grain-denoise=0</code> to avoid double denoising.
+      <div class="help-guide-intro"><strong>How to pick a mode:</strong> Pause on a dark or textured area, then play for 3 seconds. Runs before encoding and auto-forces AV1 <code>film-grain-denoise=0</code>.</div>
+      <div class="help-guide-list">
+        <div class="help-guide-card">
+          <div class="help-guide-head"><span class="help-guide-title">Off</span><span class="help-guide-value">None</span></div>
+          <div class="help-guide-row"><span class="help-guide-key">Paused:</span><span class="help-guide-val">Clean, sharp</span></div>
+          <div class="help-guide-row"><span class="help-guide-key">Playing:</span><span class="help-guide-val">Stable textures</span></div>
+          <div class="help-guide-row"><span class="help-guide-key">Best for:</span><span class="help-guide-val">Modern crisp footage, VR videos, or film grain you want to keep</span></div>
+          <div class="help-guide-row"><span class="help-guide-key">Watch for:</span><span class="help-guide-val">None</span></div>
+        </div>
+        <div class="help-guide-card">
+          <div class="help-guide-head"><span class="help-guide-title">Temporal</span><span class="help-guide-value">atadenoise</span></div>
+          <div class="help-guide-row"><span class="help-guide-key">Paused:</span><span class="help-guide-val">Clean and sharp (no obvious snow or color dots)</span></div>
+          <div class="help-guide-row"><span class="help-guide-key">Playing:</span><span class="help-guide-val">Surfaces crawl, shimmer, boil, or pulse frame-to-frame</span></div>
+          <div class="help-guide-row"><span class="help-guide-key">Best for:</span><span class="help-guide-val">Older digital videos, early H.264/WMV/DivX rips, jumping textures</span></div>
+          <div class="help-guide-row"><span class="help-guide-key">Watch for:</span><span class="help-guide-val">Slight ghosting on very fast motion if pushed too hard</span></div>
+        </div>
+        <div class="help-guide-card">
+          <div class="help-guide-head"><span class="help-guide-title">Chroma Speckles</span><span class="help-guide-value">hqdn3d chroma</span></div>
+          <div class="help-guide-row"><span class="help-guide-key">Paused:</span><span class="help-guide-val">Red, green, or blue color blotches in shadows and flat walls</span></div>
+          <div class="help-guide-row"><span class="help-guide-key">Playing:</span><span class="help-guide-val">Moving colored confetti/static in dark scenes</span></div>
+          <div class="help-guide-row"><span class="help-guide-key">Best for:</span><span class="help-guide-val">High-ISO night/indoor clips, older phone or camera sensors</span></div>
+          <div class="help-guide-row"><span class="help-guide-key">Watch for:</span><span class="help-guide-val">Very slight color softening across tiny colored details</span></div>
+        </div>
+        <div class="help-guide-card">
+          <div class="help-guide-head"><span class="help-guide-title">General</span><span class="help-guide-value">hqdn3d light</span></div>
+          <div class="help-guide-row"><span class="help-guide-key">Paused:</span><span class="help-guide-val">Visibly snowy, fuzzy, or messy across both brightness and color</span></div>
+          <div class="help-guide-row"><span class="help-guide-key">Playing:</span><span class="help-guide-val">Heavy all-over static and flicker</span></div>
+          <div class="help-guide-row"><span class="help-guide-key">Best for:</span><span class="help-guide-val">Old camcorders, VHS transfers, very rough low-light archives</span></div>
+          <div class="help-guide-row"><span class="help-guide-key">Watch for:</span><span class="help-guide-val">Softens fine skin, hair, and fabric detail the most</span></div>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -489,7 +692,17 @@
       {/snippet}
     </SwitchRow>
     <div id={id('help-tenbit-box')} class="help-tip-box" class:hidden={!help['tenbit']}>
-      <strong>10-bit Color Depth:</strong> Encodes in <code>yuv420p10le</code> for smoother gradients vs 8-bit <code>yuv420p</code>.
+      <div class="help-guide-intro"><strong>10-bit Color Depth:</strong> Leave <strong>On</strong> unless targeting legacy hardware.</div>
+      <div class="help-guide-list">
+        <div class="help-guide-card">
+          <div class="help-guide-head"><span class="help-guide-title">On (Recommended)</span><span class="help-guide-value">10-bit</span></div>
+          <div class="help-guide-desc">Smoother skies, shadows, and gradients with less banding (<code>yuv420p10le</code>; ~15–25% slower).</div>
+        </div>
+        <div class="help-guide-card">
+          <div class="help-guide-head"><span class="help-guide-title">Off</span><span class="help-guide-value">8-bit</span></div>
+          <div class="help-guide-desc">Faster encodes (<code>yuv420p</code>) for very old TVs, consoles, or legacy players that can't decode 10-bit.</div>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -510,7 +723,17 @@
       {/snippet}
     </SwitchRow>
     <div id={id('help-tolerant-box')} class="help-tip-box" class:hidden={!help['tolerant']}>
-      <strong>Tolerant Decode:</strong> Omits <code>-xerror</code> and adds <code>-err_detect ignore_err -fflags +discardcorrupt+genpts</code> to skip corrupt frames.
+      <div class="help-guide-intro"><strong>Tolerant Decode:</strong> Leave <strong>Off</strong> for normal files; turn <strong>On</strong> only when a damaged file fails mid-encode.</div>
+      <div class="help-guide-list">
+        <div class="help-guide-card">
+          <div class="help-guide-head"><span class="help-guide-title">Off (Default)</span><span class="help-guide-value">Strict</span></div>
+          <div class="help-guide-desc">Stops immediately on corrupt packets (<code>-xerror</code>) so broken sources are flagged instead of silently dropping frames.</div>
+        </div>
+        <div class="help-guide-card">
+          <div class="help-guide-head"><span class="help-guide-title">On</span><span class="help-guide-value">Skip Corrupt</span></div>
+          <div class="help-guide-desc">Conceals/skips damaged frames (<code>-err_detect ignore_err</code>) to rescue partial downloads or scratched rips.</div>
+        </div>
+      </div>
     </div>
   </div>
 
