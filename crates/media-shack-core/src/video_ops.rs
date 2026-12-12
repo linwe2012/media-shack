@@ -5,10 +5,10 @@
 use crate::models::{ContainerFormat, ProbeResult, ProcessPriority, VideoTransform};
 use crate::planner::{is_blocked_input_path, probe_file, sanitize_path_segment};
 use crate::platform::spawn_supervised_ffmpeg;
-use crate::runner::summarize_ffmpeg_error;
+use crate::runner::{drain_lossy_lines, summarize_ffmpeg_error};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -840,15 +840,14 @@ fn execute_ffmpeg_video_op(
     let stderr_clone = stderr_lines.clone();
     let stderr_handle = std::thread::spawn(move || {
         if let Some(se) = stderr {
-            let reader = BufReader::new(se);
-            for line in reader.lines().map_while(Result::ok) {
+            drain_lossy_lines(se, |line| {
                 if let Ok(mut q) = stderr_clone.lock() {
                     if q.len() >= 120 {
                         q.pop_front();
                     }
                     q.push_back(line);
                 }
-            }
+            });
         }
     });
 
@@ -865,10 +864,9 @@ fn execute_ffmpeg_video_op(
         let mut last_emit = Instant::now() - Duration::from_secs(1);
 
         if let Some(so) = stdout {
-            let reader = BufReader::new(so);
-            for line in reader.lines().map_while(Result::ok) {
+            drain_lossy_lines(so, |line| {
                 let Some((k, v)) = line.split_once('=') else {
-                    continue;
+                    return;
                 };
                 match k.trim() {
                     "out_time_us" | "out_time_ms" => {
@@ -918,7 +916,7 @@ fn execute_ffmpeg_video_op(
                     }
                     _ => {}
                 }
-            }
+            });
         }
     });
 

@@ -143,6 +143,10 @@ pub fn probe_file(ffprobe_path: &Path, input_path: &Path) -> Result<ProbeResult,
     }
 
     let root: Value = serde_json::from_slice(&out.stdout)
+        .or_else(|_| {
+            let lossy = String::from_utf8_lossy(&out.stdout);
+            serde_json::from_str(&lossy)
+        })
         .map_err(|e| format!("Invalid ffprobe JSON output: {e}"))?;
     parse_ffprobe_json(&root, meta.len())
 }
@@ -737,7 +741,7 @@ pub fn build_track_plan(
             mapped_streams.push((s.index, TrackAction::Copy, None));
         } else if s.codec_type == "audio" {
             let compatible = match recipe.container {
-                ContainerFormat::Mkv => true,
+                ContainerFormat::Mkv => is_mkv_compatible_audio(&s.codec_name),
                 ContainerFormat::Mp4 => is_mp4_compatible_audio(&s.codec_name),
             };
             if compatible {
@@ -756,6 +760,30 @@ pub fn build_track_plan(
                 mapped_streams.push((
                     s.index,
                     TrackAction::Copy,
+                    Some(format!("a:{out_audio_idx}")),
+                ));
+                out_audio_idx += 1;
+            } else if recipe.container == ContainerFormat::Mkv {
+                // FFmpeg's Matroska muxer cannot stream-copy legacy RealAudio codecs (cook, sipr,
+                // ra_288, atrac3, etc.). Automatically transcode to AAC so MKV archives succeed.
+                tracks.push(TrackDecision {
+                    stream_index: s.index,
+                    codec_type: s.codec_type.clone(),
+                    codec_name: s.codec_name.clone(),
+                    language: s.language.clone(),
+                    title: s.title.clone(),
+                    action: TrackAction::TranscodeAudioAac,
+                    reason: Some(format!(
+                        "Transcode {} → AAC (MKV muxer cannot copy)",
+                        s.codec_name
+                    )),
+                    is_attached_pic: false,
+                    causes_lossy_conversion: true,
+                    causes_omission: false,
+                });
+                mapped_streams.push((
+                    s.index,
+                    TrackAction::TranscodeAudioAac,
                     Some(format!("a:{out_audio_idx}")),
                 ));
                 out_audio_idx += 1;
@@ -1218,7 +1246,9 @@ fn assemble_ffmpeg_argv(
         args.push("-err_detect".to_string());
         args.push("ignore_err".to_string());
         args.push("-fflags".to_string());
-        args.push("+discardcorrupt+genpts".to_string());
+        // Avoid +discardcorrupt here: dropping flagged keyframes/reference packets in legacy
+        // codecs like indeo5 or rv40 can stall the decoder on a frozen frame for the rest of the GOP.
+        args.push("+genpts".to_string());
         args.push("-max_error_rate".to_string());
         args.push("1.0".to_string());
     } else {
@@ -1331,7 +1361,7 @@ fn assemble_ffmpeg_argv(
             args.push(pf.to_string());
         }
         args.push(format!("-fps_mode:{v_spec}"));
-        args.push("passthrough".to_string());
+        args.push(if tolerant_decode { "vfr" } else { "passthrough" }.to_string());
 
         if apply_hdr_to_sdr {
             args.push(format!("-color_primaries:{v_spec}"));
@@ -1419,6 +1449,13 @@ pub fn materialize_argv(template: &[String], partial_path: &Path) -> Vec<String>
             }
         })
         .collect()
+}
+
+fn is_mkv_compatible_audio(codec: &str) -> bool {
+    !matches!(
+        codec.to_ascii_lowercase().as_str(),
+        "cook" | "sipr" | "ra_144" | "ra_288" | "atrac3" | "atrc" | "ralf"
+    )
 }
 
 fn is_mp4_compatible_audio(codec: &str) -> bool {
@@ -2081,15 +2118,22 @@ mod fgs_denoise_tests {
             .expect("expected -err_detect");
         assert_eq!(tolerant.argv[ed_idx + 1], "ignore_err");
         let ff_idx2 = tolerant.argv.iter().position(|a| a == "-fflags").unwrap();
-        assert_eq!(tolerant.argv[ff_idx2 + 1], "+discardcorrupt+genpts");
+        assert_eq!(tolerant.argv[ff_idx2 + 1], "+genpts");
+        let fps_idx = tolerant.argv.iter().position(|a| a == "-fps_mode:v:0").unwrap();
+        assert_eq!(tolerant.argv[fps_idx + 1], "vfr");
         let in_idx = tolerant.argv.iter().position(|a| a == "-i").unwrap();
         assert!(ed_idx < in_idx && ff_idx2 < in_idx);
     }
 
     #[test]
-    fn rmvb_and_rm_demuxer_inputs_auto_enable_tolerant_decode() {
+    fn rmvb_and_rm_demuxer_inputs_auto_enable_tolerant_decode_and_cook_aac_fallback() {
         let mut probe = sample_probe();
         probe.format.format_name = "rm".to_string();
+        let mut cook_audio = probe.streams[0].clone();
+        cook_audio.index = 1;
+        cook_audio.codec_type = "audio".to_string();
+        cook_audio.codec_name = "cook".to_string();
+        probe.streams.push(cook_audio);
         let recipe = EncodeRecipe::default_for(
             PresetFamily::Archive,
             PresetVariant::Balanced,
@@ -2104,6 +2148,7 @@ mod fgs_denoise_tests {
             &recipe,
             &CompatOverrides::default(),
         );
+        assert!(plan.is_ready);
         assert!(!plan.argv.iter().any(|a| a == "-xerror"));
         let ed_idx = plan
             .argv
@@ -2112,7 +2157,16 @@ mod fgs_denoise_tests {
             .expect("expected -err_detect for rmvb");
         assert_eq!(plan.argv[ed_idx + 1], "ignore_err");
         let ff_idx = plan.argv.iter().position(|a| a == "-fflags").unwrap();
-        assert_eq!(plan.argv[ff_idx + 1], "+discardcorrupt+genpts");
+        assert_eq!(plan.argv[ff_idx + 1], "+genpts");
+        let fps_idx = plan.argv.iter().position(|a| a == "-fps_mode:v:0").unwrap();
+        assert_eq!(plan.argv[fps_idx + 1], "vfr");
+        // RealAudio cook cannot be stream-copied by FFmpeg's Matroska muxer; must auto-transcode to AAC
+        assert!(plan
+            .tracks
+            .iter()
+            .any(|t| t.stream_index == 1 && t.action == TrackAction::TranscodeAudioAac));
+        let ca_idx = plan.argv.iter().position(|a| a == "-c:a:0").unwrap();
+        assert_eq!(plan.argv[ca_idx + 1], "aac");
 
         // Extension alone also enables tolerant decode even if format_name differs
         let mp4_probe = sample_probe();
@@ -2120,7 +2174,7 @@ mod fgs_denoise_tests {
         assert!(requires_tolerant_decode(Path::new("/tmp/clip.rm"), &mp4_probe));
         assert!(!requires_tolerant_decode(Path::new("/tmp/clip.mp4"), &mp4_probe));
 
-        // Legacy fragile codecs like indeo5 also auto-enable tolerant decode and -max_error_rate 1.0
+        // Legacy fragile codecs like indeo5 also auto-enable tolerant decode, -max_error_rate 1.0, and vfr
         let mut indeo_probe = sample_probe();
         indeo_probe.format.format_name = "avi".to_string();
         indeo_probe.streams[0].codec_name = "indeo5".to_string();
@@ -2138,6 +2192,8 @@ mod fgs_denoise_tests {
             .position(|a| a == "-max_error_rate")
             .expect("expected -max_error_rate for indeo5");
         assert_eq!(indeo_plan.argv[mer_idx + 1], "1.0");
+        let fps_idx2 = indeo_plan.argv.iter().position(|a| a == "-fps_mode:v:0").unwrap();
+        assert_eq!(indeo_plan.argv[fps_idx2 + 1], "vfr");
     }
 
     #[test]

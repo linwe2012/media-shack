@@ -380,20 +380,21 @@ pub fn run_ffmpeg_attempt_with_pid(
     let stdout = supervised.stdout.take();
     let stderr = supervised.stderr.take();
 
-    // Drain stderr concurrently into a bounded ring buffer (last 200 lines)
+    // Drain stderr concurrently into a bounded ring buffer (last 200 lines).
+    // Use lossy byte-level line reading so non-UTF-8 metadata tags (e.g. GBK/Shift-JIS in .rmvb)
+    // never terminate stderr draining early or trigger SIGPIPE in FFmpeg.
     let stderr_lines = Arc::new(Mutex::new(VecDeque::<String>::with_capacity(200)));
     let stderr_clone = stderr_lines.clone();
     let stderr_handle = std::thread::spawn(move || {
         if let Some(se) = stderr {
-            let reader = BufReader::new(se);
-            for line in reader.lines().map_while(Result::ok) {
+            drain_lossy_lines(se, |line| {
                 if let Ok(mut q) = stderr_clone.lock() {
                     if q.len() >= 200 {
                         q.pop_front();
                     }
                     q.push_back(line);
                 }
-            }
+            });
         }
     });
 
@@ -441,10 +442,9 @@ pub fn run_ffmpeg_attempt_with_pid(
         let mut last_est_ratio: Option<f64> = None;
 
         if let Some(so) = stdout {
-            let reader = BufReader::new(so);
-            for line in reader.lines().map_while(Result::ok) {
+            drain_lossy_lines(so, |line| {
                 let Some((k, v)) = line.split_once('=') else {
-                    continue;
+                    return;
                 };
                 let key = k.trim();
                 let val = v.trim();
@@ -551,7 +551,7 @@ pub fn run_ffmpeg_attempt_with_pid(
                     }
                     _ => {}
                 }
-            }
+            });
         }
         saw_progress_end
     });
@@ -739,6 +739,28 @@ pub fn run_ffmpeg_attempt_with_pid(
     }
 }
 
+/// Reads newline-delimited lines from `reader` using UTF-8 lossy decoding so invalid byte
+/// sequences (such as legacy GBK/Shift-JIS metadata emitted by FFmpeg on stderr) never abort
+/// pipe draining or close the pipe early.
+pub(crate) fn drain_lossy_lines<R: std::io::Read, F: FnMut(String)>(reader: R, mut on_line: F) {
+    let mut buf_reader = BufReader::new(reader);
+    let mut raw = Vec::with_capacity(256);
+    loop {
+        raw.clear();
+        match buf_reader.read_until(b'\n', &mut raw) {
+            Ok(0) => break,
+            Ok(_) => {
+                while matches!(raw.last(), Some(b'\n' | b'\r')) {
+                    raw.pop();
+                }
+                on_line(String::from_utf8_lossy(&raw).into_owned());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+}
+
 fn is_encoder_info_noise(trimmed: &str) -> bool {
     if trimmed.is_empty() {
         return true;
@@ -802,7 +824,28 @@ pub fn summarize_ffmpeg_error(diagnostics: &str, exit_code: Option<i32>) -> Stri
 
 #[cfg(test)]
 mod tests {
-    use super::{evaluate_early_abort, summarize_ffmpeg_error, EarlyAbortPolicy};
+    use super::{drain_lossy_lines, evaluate_early_abort, summarize_ffmpeg_error, EarlyAbortPolicy};
+
+    #[test]
+    fn drain_lossy_lines_survives_non_utf8_metadata_without_stopping() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"[in#0] Invalid stream index 2\n");
+        raw.extend_from_slice(b"  Metadata:\n");
+        // GBK/Shift-JIS non-UTF-8 bytes followed by valid trailing lines
+        raw.extend_from_slice(b"    title : ");
+        raw.extend_from_slice(&[0xBB, 0xB5, 0xBA, 0xA2, 0xD7, 0xD3, b'\r', b'\n']);
+        raw.extend_from_slice(b"Stream #0:0: Video: rv40\n");
+        raw.extend_from_slice(b"video:1024KiB audio:256KiB\n");
+
+        let mut lines = Vec::new();
+        drain_lossy_lines(raw.as_slice(), |line| lines.push(line));
+        assert_eq!(lines.len(), 5);
+        assert_eq!(lines[0], "[in#0] Invalid stream index 2");
+        assert_eq!(lines[1], "  Metadata:");
+        assert!(lines[2].starts_with("    title : "));
+        assert_eq!(lines[3], "Stream #0:0: Video: rv40");
+        assert_eq!(lines[4], "video:1024KiB audio:256KiB");
+    }
 
     #[test]
     fn filters_x265_info_and_summary_lines() {

@@ -1,6 +1,6 @@
 [package]
 name = "media-shack-core"
-version = "0.4.64"
+version = "0.4.65"
 description = "Shared Rust core engine for Media Shack (SQLite catalog, FFmpeg runner, scanner, scheduler, recovery)"
 authors = ["Media Shack Contributors"]
 edition = "2021"
