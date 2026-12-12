@@ -65,6 +65,7 @@ export type TableColumnsConfig = {
 
 export type EncodeQueueSurfaceState = {
   rows: EncodeQueueRow[];
+  emptyMessage?: string | null;
   compact: boolean;
   viewMode: EncodeViewMode;
   showPreviewCol: boolean;

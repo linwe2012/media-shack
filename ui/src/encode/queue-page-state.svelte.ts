@@ -95,6 +95,8 @@ export interface QueuePageRowsMount {
 export interface QueuePageViewModel {
   queueId: string;
   filter: "all" | "active" | "completed" | "actionable" | "failed";
+  isLoadingRows: boolean;
+  loadingRowsLabel: string | null;
   counts: {
     all: number;
     active: number;
@@ -129,6 +131,14 @@ export interface QueuePageViewModel {
   multiCodecGroups: MultiCodecGroupView[];
   allQueuedCount: number;
   visibleCount: number;
+  allRowsLoaded: boolean;
+  displayedRows: number;
+  totalDisplayedRows: number;
+  pageNumber: number;
+  pageCount: number;
+  onPreviousPage: () => void;
+  onNextPage: () => void;
+  onLastPage: () => void;
   onSelectFilter: (flt: "all" | "active" | "completed" | "actionable" | "failed") => void;
   onClearSameVideo: () => void;
   onToggleGroupBySource: () => void;

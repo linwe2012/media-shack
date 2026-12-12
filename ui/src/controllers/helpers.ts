@@ -291,6 +291,21 @@ export function isJobOutputLargerThanOriginal(job: JobRecord | null | undefined)
   return outBytes > 0 && job.input_bytes > 0 && outBytes > job.input_bytes;
 }
 
+export function getReplaceInFlightState(
+  job: Pick<JobRecord, "id" | "source_path">,
+  replacingJobIds: readonly string[],
+  replacingSourcePaths: readonly string[],
+): { selfReplacing: boolean; siblingReplacing: boolean; anyReplacing: boolean } {
+  const srcKey = (job.source_path || "").trim();
+  const selfReplacing = replacingJobIds.includes(job.id);
+  const siblingReplacing = Boolean(srcKey && replacingSourcePaths.includes(srcKey) && !selfReplacing);
+  return {
+    selfReplacing,
+    siblingReplacing,
+    anyReplacing: selfReplacing || siblingReplacing,
+  };
+}
+
 export function jobHasDeletableOutput(job: JobRecord | null | undefined): boolean {
   if (!job) return false;
   const hasSeparateCompleted = job.status === "completed"

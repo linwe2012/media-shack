@@ -141,6 +141,26 @@ pub fn reconcile_queue_rescan_identities_with_status(
     let all_jobs = db.list_all_jobs()?;
     let mut report = QueueRescanIdentityReport::default();
 
+    // Index the stored source/output fingerprints once. The previous path loop
+    // scanned every queue row for every discovered file (50k x 50k in a large
+    // library), despite only needing references keyed by normalized path.
+    let mut stored_fingerprints_by_path: HashMap<String, Vec<&SourceFingerprint>> =
+        HashMap::with_capacity(jobs.len().saturating_mul(2));
+    for job in &jobs {
+        if let Some(fp) = job.source_fingerprint.as_ref() {
+            stored_fingerprints_by_path
+                .entry(crate::catalog::normalize_display_path(Path::new(&job.source_path)))
+                .or_default()
+                .push(fp);
+        }
+        if let Some(fp) = job.output_fingerprint.as_ref() {
+            stored_fingerprints_by_path
+                .entry(crate::catalog::normalize_display_path(Path::new(&job.destination_path)))
+                .or_default()
+                .push(fp);
+        }
+    }
+
     let unique_paths: HashSet<String> = discovered_paths
         .iter()
         .map(|p| crate::catalog::normalize_display_path(p))
@@ -176,20 +196,11 @@ pub fn reconcile_queue_rescan_identities_with_status(
             }
         };
         let before_size = stat.size_bytes;
-        let matching_stored: Vec<&SourceFingerprint> = jobs
-            .iter()
-            .flat_map(|job| {
-                let mut expected = Vec::with_capacity(2);
-                if crate::catalog::normalize_display_path(Path::new(&job.source_path)) == path_key {
-                    expected.extend(job.source_fingerprint.as_ref());
-                }
-                if crate::catalog::normalize_display_path(Path::new(&job.destination_path))
-                    == path_key
-                {
-                    expected.extend(job.output_fingerprint.as_ref());
-                }
-                expected
-            })
+        let matching_stored: Vec<&SourceFingerprint> = stored_fingerprints_by_path
+            .get(&path_key)
+            .into_iter()
+            .flatten()
+            .copied()
             .filter(|fp| {
                 (fp.sampled_blake3.is_some() || fp.full_blake3.is_some())
                     && fp.volume_id == stat.volume_id
@@ -390,6 +401,9 @@ pub fn reconcile_queue_rescan_identities_with_status(
                         });
                     }
                 }
+                if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                    return Err("Canceled while reconciling rescan identities.".to_string());
+                }
                 if !updates.is_empty() && db.relink_rescan_reference_group(&updates, current)? {
                     for update in updates {
                         report.relinked_job_ids.insert(update.job_id);
@@ -440,6 +454,9 @@ pub fn reconcile_queue_rescan_identities_with_status(
                         }
                     })
                     .collect();
+                if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                    return Err("Canceled while reconciling rescan identities.".to_string());
+                }
                 if db.relink_rescan_reference_group(&updates, current)? {
                     for update in updates {
                         report.relinked_job_ids.insert(update.job_id);
@@ -548,6 +565,9 @@ pub fn reconcile_queue_rescan_identities_with_status(
                                       claimed_paths: &mut HashSet<String>,
                                       report: &mut QueueRescanIdentityReport|
      -> Result<(), String> {
+        if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err("Canceled while reconciling rescan identities.".to_string());
+        }
         let current = report
             .fingerprints_by_path
             .get(&new_path)
@@ -643,6 +663,9 @@ pub fn reconcile_queue_rescan_identities_with_status(
 
     // First preserve any active in-flight displaced groups (never relink or prune active jobs).
     for (idx, (_old_path, source_group, _was_same_path)) in displaced_groups.iter().enumerate() {
+        if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err("Canceled while reconciling rescan identities.".to_string());
+        }
         if source_group.jobs.iter().any(|job| is_active(&job.status)) {
             resolved_displaced[idx] = true;
             for job in &source_group.jobs {
@@ -670,6 +693,9 @@ pub fn reconcile_queue_rescan_identities_with_status(
 
     // Ensure legacy full_blake3 hashes are computed before move matching.
     for (idx, (_old_path, source_group, _was_same_path)) in displaced_groups.iter().enumerate() {
+        if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err("Canceled while reconciling rescan identities.".to_string());
+        }
         if resolved_displaced[idx] {
             continue;
         }
@@ -694,6 +720,9 @@ pub fn reconcile_queue_rescan_identities_with_status(
     // when duplicate copies exist on disk, as well as A <-> B file swaps.
     let mut displaced_native_counts: HashMap<(&str, &str), usize> = HashMap::new();
     for (idx, (_old_path, source_group, _was_same_path)) in displaced_groups.iter().enumerate() {
+        if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err("Canceled while reconciling rescan identities.".to_string());
+        }
         if resolved_displaced[idx] {
             continue;
         }
@@ -756,6 +785,9 @@ pub fn reconcile_queue_rescan_identities_with_status(
     // displaced groups and unclaimed, non-active candidate paths.
     let mut b2_candidates: Vec<(usize, String)> = Vec::new();
     for (idx, (_old_path, source_group, _was_same_path)) in displaced_groups.iter().enumerate() {
+        if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err("Canceled while reconciling rescan identities.".to_string());
+        }
         if resolved_displaced[idx] {
             continue;
         }
@@ -999,6 +1031,9 @@ pub fn reconcile_queue_rescan_identities_with_status(
                 }
             })
             .collect();
+        if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err("Canceled while reconciling rescan identities.".to_string());
+        }
         if db.relink_rescan_reference_group(&updates, current)? {
             for update in updates {
                 report.relinked_job_ids.insert(update.job_id);
@@ -1033,6 +1068,9 @@ pub fn reconcile_queue_rescan_identities_with_status(
         }
     }
     if !ids_to_delete.is_empty() {
+        if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err("Canceled while reconciling rescan identities.".to_string());
+        }
         db.delete_jobs_batch(&ids_to_delete)?;
         for jid in ids_to_delete {
             report.pruned_missing_job_ids.insert(jid);
@@ -1482,6 +1520,27 @@ mod tests {
             updated_at: 1,
             completed_at: Some(2),
         }
+    }
+
+    #[test]
+    fn canceled_rescan_stops_before_fingerprinting_or_mutating_queue_rows() {
+        let (temp, db, queue_id) = db();
+        let root = temp.path().join("source");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("candidate.mp4");
+        std::fs::write(&path, vec![0x27u8; 2048]).unwrap();
+        let cancel = AtomicBool::new(true);
+        let result = reconcile_queue_rescan_identities_with_status(
+            &db,
+            &queue_id,
+            std::slice::from_ref(&root),
+            std::slice::from_ref(&path),
+            Some(&cancel),
+            None,
+            None,
+        );
+        assert!(result.unwrap_err().contains("Canceled"));
+        assert!(db.list_jobs_for_queue(&queue_id).unwrap().is_empty());
     }
 
     #[test]

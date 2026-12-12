@@ -268,7 +268,7 @@
     <SwitchRow
       id="st-replace-permanent-delete"
       title="Permanently delete original on replace"
-      subtitle="Default on. When off, moves originals to OS Trash on supported volumes (volumes without Trash always delete permanently)."
+      subtitle="When off, moves originals to OS Trash on supported volumes. Volumes without Trash require confirmation before permanent deletion."
       checked={settingsView.replaceOriginalPermanentDelete}
       onchange={(enabled) => emit('ms-settings-replace-permanent-delete', { enabled })}
     />

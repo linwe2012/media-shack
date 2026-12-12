@@ -848,9 +848,9 @@ pub async fn integrity_verify_files(
     app: tauri::AppHandle,
     file_keys: Vec<String>,
     full_decode: bool,
-) -> Result<Vec<IntegrityCheckRecord>, String> {
+) -> Result<TaskRecord, String> {
     let (ffmpeg_opt, ffprobe_opt) = state.service.tool_paths();
-    let task = state.task_manager.enqueue_task(
+    let (task, created) = state.task_manager.enqueue_task_or_get(
         "integrity_verification",
         "integrity",
         file_keys.clone(),
@@ -858,15 +858,25 @@ pub async fn integrity_verify_files(
         "disk_io",
         serde_json::json!({ "full_decode": full_decode }),
     )?;
+    if !created {
+        let _ = app.emit("tasks_changed", ());
+        return Ok(task);
+    }
     let (cancel, pause) = state.task_manager.register_control_flags(&task.id);
     let db = state.scheduler.db.clone();
     let tm = state.task_manager.clone();
     let sched = state.scheduler.clone();
     let tid = task.id.clone();
 
+    let _ = app.emit("tasks_changed", ());
+    let worker_app = app.clone();
     tokio::task::spawn_blocking(move || {
         let total = file_keys.len().max(1);
         let mut out = Vec::new();
+        let mut failures = Vec::new();
+        let mut last_emit = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        let _ = tm.update_task_progress(&tid, "running", 0.0, Some("Starting integrity check"), None);
+        let _ = worker_app.emit("tasks_changed", ());
         for (i, fk) in file_keys.iter().enumerate() {
             tm.wait_for_budget_or_pause(&sched, Some(&pause), Some(&cancel));
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -877,17 +887,24 @@ pub async fn integrity_verify_files(
                     None,
                     None,
                 );
-                let _ = app.emit("tasks_changed", ());
-                return Ok(out);
+                let _ = worker_app.emit("tasks_changed", ());
+                let _ = worker_app.emit("background_task_finished", serde_json::json!({
+                    "task_id": tid,
+                    "task_type": "integrity_verification",
+                    "state": "canceled",
+                    "message": "Integrity verification canceled"
+                }));
+                return;
             }
-            if let Ok(rec) = verify_file_integrity(
+            match verify_file_integrity(
                 &db,
                 ffmpeg_opt.as_deref(),
                 ffprobe_opt.as_deref(),
                 fk,
                 full_decode,
             ) {
-                out.push(rec);
+                Ok(rec) => out.push(rec),
+                Err(err) => failures.push(format!("{fk}: {err}")),
             }
             let _ = tm.update_task_progress(
                 &tid,
@@ -896,19 +913,30 @@ pub async fn integrity_verify_files(
                 Some(&format!("{}/{} verified", i + 1, total)),
                 None,
             );
+            if last_emit.elapsed() >= std::time::Duration::from_millis(500) || i + 1 == total {
+                last_emit = std::time::Instant::now();
+                let _ = worker_app.emit("tasks_changed", ());
+            }
         }
+        let terminal_state = if !failures.is_empty() && out.is_empty() { "failed" } else { "completed" };
+        let error_message = failures.first().map(String::as_str);
         let _ = tm.update_task_progress(
             &tid,
-            "completed",
+            terminal_state,
             100.0,
             Some(&format!("{} verified", out.len())),
-            None,
+            error_message,
         );
-        let _ = app.emit("tasks_changed", ());
-        Ok(out)
-    })
-    .await
-    .map_err(|e| e.to_string())?
+        let _ = worker_app.emit("tasks_changed", ());
+        let _ = worker_app.emit("background_task_finished", serde_json::json!({
+            "task_id": tid,
+            "task_type": "integrity_verification",
+            "state": terminal_state,
+            "message": error_message.map(str::to_string).unwrap_or_else(|| format!("{} files verified", out.len()))
+        }));
+        let _ = out;
+    });
+    Ok(task)
 }
 
 #[tauri::command]
@@ -1197,10 +1225,10 @@ pub async fn ocr_analyze_files(
     state: State<'_, AppState>,
     app: tauri::AppHandle,
     file_keys: Vec<String>,
-) -> Result<Vec<OcrDetectionRecord>, String> {
+) -> Result<TaskRecord, String> {
     let (ffmpeg_opt, _) = state.service.tool_paths();
     let ff = ffmpeg_opt.ok_or_else(|| "FFmpeg not configured.".to_string())?;
-    let task = state.task_manager.enqueue_task(
+    let (task, created) = state.task_manager.enqueue_task_or_get(
         "ocr_watermark_analysis",
         "ocr",
         file_keys.clone(),
@@ -1208,15 +1236,25 @@ pub async fn ocr_analyze_files(
         "cpu",
         serde_json::json!({ "count": file_keys.len() }),
     )?;
+    if !created {
+        let _ = app.emit("tasks_changed", ());
+        return Ok(task);
+    }
     let (cancel, pause) = state.task_manager.register_control_flags(&task.id);
     let db = state.scheduler.db.clone();
     let tm = state.task_manager.clone();
     let sched = state.scheduler.clone();
     let tid = task.id.clone();
 
+    let _ = app.emit("tasks_changed", ());
+    let worker_app = app.clone();
     tokio::task::spawn_blocking(move || {
         let total = file_keys.len().max(1);
         let mut all = Vec::new();
+        let mut failures = Vec::new();
+        let mut last_emit = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        let _ = tm.update_task_progress(&tid, "running", 0.0, Some("Starting OCR"), None);
+        let _ = worker_app.emit("tasks_changed", ());
         for (i, fk) in file_keys.iter().enumerate() {
             tm.wait_for_budget_or_pause(&sched, Some(&pause), Some(&cancel));
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1227,11 +1265,18 @@ pub async fn ocr_analyze_files(
                     None,
                     None,
                 );
-                let _ = app.emit("tasks_changed", ());
-                return Ok(all);
+                let _ = worker_app.emit("tasks_changed", ());
+                let _ = worker_app.emit("background_task_finished", serde_json::json!({
+                    "task_id": tid,
+                    "task_type": "ocr_watermark_analysis",
+                    "state": "canceled",
+                    "message": "OCR & watermark analysis canceled"
+                }));
+                return;
             }
-            if let Ok(mut dets) = run_ocr_and_watermark_analysis(&db, &ff, fk) {
-                all.append(&mut dets);
+            match run_ocr_and_watermark_analysis(&db, &ff, fk) {
+                Ok(mut dets) => all.append(&mut dets),
+                Err(err) => failures.push(format!("{fk}: {err}")),
             }
             let _ = tm.update_task_progress(
                 &tid,
@@ -1240,19 +1285,30 @@ pub async fn ocr_analyze_files(
                 Some(&format!("{}/{} OCR", i + 1, total)),
                 None,
             );
+            if last_emit.elapsed() >= std::time::Duration::from_millis(500) || i + 1 == total {
+                last_emit = std::time::Instant::now();
+                let _ = worker_app.emit("tasks_changed", ());
+            }
         }
+        let terminal_state = if !failures.is_empty() && failures.len() >= file_keys.len() { "failed" } else { "completed" };
+        let error_message = failures.first().map(String::as_str);
         let _ = tm.update_task_progress(
             &tid,
-            "completed",
+            terminal_state,
             100.0,
             Some(&format!("{} detections", all.len())),
-            None,
+            error_message,
         );
-        let _ = app.emit("tasks_changed", ());
-        Ok(all)
-    })
-    .await
-    .map_err(|e| e.to_string())?
+        let _ = worker_app.emit("tasks_changed", ());
+        let _ = worker_app.emit("background_task_finished", serde_json::json!({
+            "task_id": tid,
+            "task_type": "ocr_watermark_analysis",
+            "state": terminal_state,
+            "message": error_message.map(str::to_string).unwrap_or_else(|| format!("{} detections", all.len()))
+        }));
+        let _ = all;
+    });
+    Ok(task)
 }
 
 #[tauri::command]
@@ -1395,10 +1451,10 @@ pub async fn semantic_index_files(
     state: State<'_, AppState>,
     app: tauri::AppHandle,
     file_keys: Vec<String>,
-) -> Result<usize, String> {
+) -> Result<TaskRecord, String> {
     let (ffmpeg_opt, _) = state.service.tool_paths();
     let ff = ffmpeg_opt.ok_or_else(|| "FFmpeg not configured.".to_string())?;
-    let task = state.task_manager.enqueue_task(
+    let (task, created) = state.task_manager.enqueue_task_or_get(
         "semantic_embedding_index",
         "semantic",
         file_keys.clone(),
@@ -1406,15 +1462,25 @@ pub async fn semantic_index_files(
         "cpu",
         serde_json::json!({ "count": file_keys.len() }),
     )?;
+    if !created {
+        let _ = app.emit("tasks_changed", ());
+        return Ok(task);
+    }
     let (cancel, pause) = state.task_manager.register_control_flags(&task.id);
     let db = state.scheduler.db.clone();
     let tm = state.task_manager.clone();
     let sched = state.scheduler.clone();
     let tid = task.id.clone();
 
+    let _ = app.emit("tasks_changed", ());
+    let worker_app = app.clone();
     tokio::task::spawn_blocking(move || {
         let total = file_keys.len().max(1);
         let mut count = 0usize;
+        let mut failures = Vec::new();
+        let mut last_emit = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        let _ = tm.update_task_progress(&tid, "running", 0.0, Some("Starting semantic indexing"), None);
+        let _ = worker_app.emit("tasks_changed", ());
         for (i, fk) in file_keys.iter().enumerate() {
             tm.wait_for_budget_or_pause(&sched, Some(&pause), Some(&cancel));
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1425,11 +1491,18 @@ pub async fn semantic_index_files(
                     None,
                     None,
                 );
-                let _ = app.emit("tasks_changed", ());
-                return Ok(count);
+                let _ = worker_app.emit("tasks_changed", ());
+                let _ = worker_app.emit("background_task_finished", serde_json::json!({
+                    "task_id": tid,
+                    "task_type": "semantic_embedding_index",
+                    "state": "canceled",
+                    "message": "Semantic indexing canceled"
+                }));
+                return;
             }
-            if let Ok(n) = index_semantic_embeddings(&db, &ff, fk) {
-                count += n;
+            match index_semantic_embeddings(&db, &ff, fk) {
+                Ok(n) => count += n,
+                Err(err) => failures.push(format!("{fk}: {err}")),
             }
             let _ = tm.update_task_progress(
                 &tid,
@@ -1438,19 +1511,30 @@ pub async fn semantic_index_files(
                 Some(&format!("{}/{} indexed", i + 1, total)),
                 None,
             );
+            if last_emit.elapsed() >= std::time::Duration::from_millis(500) || i + 1 == total {
+                last_emit = std::time::Instant::now();
+                let _ = worker_app.emit("tasks_changed", ());
+            }
         }
+        let terminal_state = if !failures.is_empty() && failures.len() >= file_keys.len() { "failed" } else { "completed" };
+        let error_message = failures.first().map(String::as_str);
         let _ = tm.update_task_progress(
             &tid,
-            "completed",
+            terminal_state,
             100.0,
             Some(&format!("{count} vectors")),
-            None,
+            error_message,
         );
-        let _ = app.emit("tasks_changed", ());
-        Ok(count)
-    })
-    .await
-    .map_err(|e| e.to_string())?
+        let _ = worker_app.emit("tasks_changed", ());
+        let _ = worker_app.emit("background_task_finished", serde_json::json!({
+            "task_id": tid,
+            "task_type": "semantic_embedding_index",
+            "state": terminal_state,
+            "message": error_message.map(str::to_string).unwrap_or_else(|| format!("{count} frame vectors indexed"))
+        }));
+        let _ = count;
+    });
+    Ok(task)
 }
 
 #[tauri::command]

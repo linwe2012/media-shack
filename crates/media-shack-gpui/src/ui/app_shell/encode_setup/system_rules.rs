@@ -321,9 +321,11 @@ impl MediaShackApp {
                                                     Palette::muted()
                                                 })
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if this.backend.set_parallel_encode_limit(n).is_ok() {
-                                                        this.reload_meta_only(cx);
+                                                    match this.backend.set_parallel_encode_limit(n) {
+                                                        Ok(_) => this.reload_meta_only(cx),
+                                                        Err(err) => this.set_error(err),
                                                     }
+                                                    cx.notify();
                                                 }))
                                                 .child(format!("{n}"))
                                         })),

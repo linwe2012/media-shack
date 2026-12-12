@@ -12,6 +12,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::ui) enum CompatQuickFix {
@@ -210,6 +211,63 @@ fn storyboard_revision_key(job: &JobRecord) -> String {
 }
 
 impl MediaShackApp {
+    pub(in crate::ui) fn reload_probe_for_job(
+        &mut self,
+        job_id: String,
+        queue_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .transcode
+            .probe_reload_in_flight_job_ids
+            .insert(job_id.clone())
+        {
+            return;
+        }
+        let generation = {
+            let current = self.tab_rows_load_gen.entry(queue_id.clone()).or_default();
+            *current = current.wrapping_add(1);
+            *current
+        };
+        self.set_status("Reloading ffprobe metadata…");
+        cx.notify();
+        let backend = self.backend.clone();
+        let jid = job_id.clone();
+        let qid = queue_id.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    backend.reload_ffprobe_for_job(&jid)?;
+                    backend.load_tab_rows(&qid)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.transcode.probe_reload_in_flight_job_ids.remove(&job_id);
+                if app.tab_rows_load_gen.get(&queue_id).copied() != Some(generation) {
+                    return;
+                }
+                match res {
+                    Ok(rows) => {
+                        app.tab_rows_cache.insert(queue_id.clone(), Arc::new(rows));
+                        app.last_from_cache = false;
+                        if app.active_queue_id() == queue_id {
+                            app.rebuild_filtered_cache();
+                        }
+                        if app.transcode.detail_job_id.as_deref() == Some(job_id.as_str()) {
+                            app.transcode.detail_job_id = None;
+                            app.ensure_detail_job_loaded(&job_id, cx);
+                        }
+                        app.set_status("Reloaded ffprobe metadata.");
+                    }
+                    Err(err) => app.set_error(err),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(in crate::ui) fn apply_compat_quick_fix(
         &mut self,
         job: &JobRecord,
@@ -529,6 +587,11 @@ impl MediaShackApp {
                     | JobStatus::Interrupted
             ));
         let has_staged = full_job.and_then(|j| j.staged_path.as_ref()).is_some();
+        // A confirm_replace job has already published its output. The staged path is
+        // retained as recovery metadata, so only the two meaningful resolutions are
+        // offered here; publish/discard/fault-tolerant actions target a nonexistent stage.
+        let staged_confirm_replace =
+            full_job.and_then(|j| j.error_stage.as_deref()) == Some("confirm_replace");
         let is_completed = effective_status == JobStatus::Completed;
         let can_replace = is_completed
             && full_job
@@ -712,6 +775,7 @@ impl MediaShackApp {
             let jid_s = job_id.clone();
             let jid_c = job_id.clone();
             let jid_pr = job_id.clone();
+            let qid_pr = row.queue_id.clone();
             inspect_btns.push(
                 detail_pill_btn(
                     "jd-sample",
@@ -751,15 +815,7 @@ impl MediaShackApp {
                     "Reload Probe",
                     false,
                     cx.listener(move |this, _, _, cx| {
-                        match this.backend.reload_ffprobe_for_job(&jid_pr) {
-                            Ok(()) => {
-                                this.transcode.detail_job_id = None;
-                                this.ensure_detail_job_loaded(&jid_pr, cx);
-                                this.set_status("Reloaded ffprobe metadata.");
-                            }
-                            Err(err) => this.set_error(err),
-                        }
-                        cx.notify();
+                        this.reload_probe_for_job(jid_pr.clone(), qid_pr.clone(), cx);
                     }),
                 )
                 .into_any_element(),
@@ -840,6 +896,66 @@ impl MediaShackApp {
 
         let mut output_staging_btns: Vec<AnyElement> = Vec::new();
         if has_staged {
+            if staged_confirm_replace {
+                let jid_replace = job_id.clone();
+                let jid_keep = job_id.clone();
+                output_staging_btns.push(
+                    div()
+                        .w_full()
+                        .text_xs()
+                        .text_color(Palette::muted())
+                        .child("Encoded output is already published at its destination. Remove the original source file, or keep both files." )
+                        .into_any_element(),
+                );
+                output_staging_btns.push(
+                    detail_pill_btn(
+                        "jd-confirm-replace-original",
+                        IconName::Trash,
+                        "Remove Original · Keep Encoded Copy",
+                        true,
+                        cx.listener(move |this, _, _, cx| {
+                            match this.backend.resolve_staged_publish(
+                                &jid_replace,
+                                "confirm_delete_original",
+                                None,
+                                false,
+                            ) {
+                                Ok(_) => {
+                                    this.set_status("Removed original; encoded copy remains at its destination.");
+                                    this.reload_meta_only(cx);
+                                }
+                                Err(e) => this.set_error(e),
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element(),
+                );
+                output_staging_btns.push(
+                    detail_pill_btn(
+                        "jd-confirm-keep-both",
+                        IconName::Layers,
+                        "Keep Both",
+                        false,
+                        cx.listener(move |this, _, _, cx| {
+                            match this.backend.resolve_staged_publish(
+                                &jid_keep,
+                                "keep_both",
+                                None,
+                                false,
+                            ) {
+                                Ok(_) => {
+                                    this.set_status("Kept original and encoded output.");
+                                    this.reload_meta_only(cx);
+                                }
+                                Err(e) => this.set_error(e),
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element(),
+                );
+            } else {
             let jid_pub = job_id.clone();
             let jid_rep = job_id.clone();
             let jid_kb = job_id.clone();
@@ -945,6 +1061,7 @@ impl MediaShackApp {
                 )
                 .into_any_element(),
             );
+            }
         }
         if is_completed {
             if can_replace {

@@ -588,22 +588,13 @@ impl MediaShackApp {
             ));
 
             let id_probe = row.id.clone();
+            let qid_probe = row.queue_id.clone();
             entries.push(CtxEntry::action(
                 "reload-probe",
                 "Reload ffprobe Metadata",
                 false,
                 move |this, _, cx| {
-                    match this.backend.reload_ffprobe_for_job(&id_probe) {
-                        Ok(()) => {
-                            this.transcode.detail_job_id = None;
-                            this.ensure_detail_job_loaded(&id_probe, cx);
-                            let qid = this.active_queue_id();
-                            this.ensure_tab_rows_loaded(&qid, true, cx);
-                            this.set_status("Reloaded ffprobe metadata.");
-                        }
-                        Err(e) => this.set_error(e),
-                    }
-                    cx.notify();
+                    this.reload_probe_for_job(id_probe.clone(), qid_probe.clone(), cx);
                 },
             ));
         }

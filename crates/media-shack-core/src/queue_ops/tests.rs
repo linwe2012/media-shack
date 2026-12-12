@@ -571,6 +571,17 @@ fn replace_original_succeeds_with_listed_sibling_and_syncs_it() {
         .to_string();
     db.upsert_job(&completed_sibling).unwrap();
 
+    // All three rows intentionally point at one source. Restore the fixture after
+    // `seed_job` rewrites that path while constructing the sibling rows.
+    std::fs::write(&src, b"original-mp4-bytes").unwrap();
+    let src_fp = capture_file_identity(&src).unwrap();
+    completed.source_fingerprint = Some(src_fp.clone());
+    listed_sibling.source_fingerprint = Some(src_fp.clone());
+    completed_sibling.source_fingerprint = Some(src_fp);
+    db.upsert_job(&completed).unwrap();
+    db.upsert_job(&listed_sibling).unwrap();
+    db.upsert_job(&completed_sibling).unwrap();
+
     let updated = replace_original_with_completed_output_in_db(&db, &completed.id)
         .expect("passive and completed sibling variants must not block replace");
     let expected_dest = dir.join("sample.mkv");
@@ -612,6 +623,159 @@ fn replace_original_succeeds_with_listed_sibling_and_syncs_it() {
         "replacement must preserve savings metrics"
     );
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn replace_original_rejects_legacy_missing_identity_without_mutating_files() {
+    let dir = temp_test_dir("replace_legacy_identity");
+    let db = Database::open(&dir).unwrap();
+    let queue = seed_queue(&db, &dir);
+    let mut job = seed_job(&db, &dir, &queue.id, "legacy.mkv", JobStatus::Completed);
+    let source = PathBuf::from(&job.source_path);
+    let output = dir.join("legacy_output.mp4");
+    std::fs::write(&output, b"verified-looking output").unwrap();
+    job.destination_path = output.to_string_lossy().to_string();
+    job.output_bytes = Some(std::fs::metadata(&output).unwrap().len());
+    db.upsert_job(&job).unwrap();
+
+    let error = replace_original_with_completed_output_in_db(&db, &job.id)
+        .expect_err("legacy rows without recorded identities must require re-verification");
+    assert!(error.contains("rescan the library"));
+    assert_eq!(std::fs::read(source).unwrap(), b"dummy video bytes for queue ops test");
+    assert_eq!(std::fs::read(output).unwrap(), b"verified-looking output");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn replace_original_rejects_same_size_output_content_change() {
+    let dir = temp_test_dir("replace_output_identity");
+    let db = Database::open(&dir).unwrap();
+    let queue = seed_queue(&db, &dir);
+    let mut job = seed_job(&db, &dir, &queue.id, "changed.mkv", JobStatus::Completed);
+    let source = PathBuf::from(&job.source_path);
+    let output = dir.join("changed_output.mp4");
+    std::fs::write(&output, b"approved output bytes").unwrap();
+    job.destination_path = output.to_string_lossy().to_string();
+    job.output_bytes = Some(std::fs::metadata(&output).unwrap().len());
+    job.source_fingerprint = Some(capture_file_identity(&source).unwrap());
+    job.output_fingerprint = Some(capture_file_identity_with_blake3(&output).unwrap());
+    db.upsert_job(&job).unwrap();
+    std::fs::write(&output, b"modified output bytes").unwrap();
+
+    let error = replace_original_with_completed_output_in_db(&db, &job.id)
+        .expect_err("same-size post-verification output changes must be rejected");
+    assert!(error.contains("Completed output changed"));
+    assert_eq!(std::fs::read(&source).unwrap(), b"dummy video bytes for queue ops test");
+    assert_eq!(std::fs::read(&output).unwrap(), b"modified output bytes");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn replace_original_can_keep_original_backup() {
+    let dir = temp_test_dir("replace_keep_backup");
+    let db = Database::open(&dir).unwrap();
+    let queue = seed_queue(&db, &dir);
+    let mut job = seed_job(&db, &dir, &queue.id, "kept.mkv", JobStatus::Completed);
+    let source = PathBuf::from(&job.source_path);
+    let output = dir.join("kept_output.mp4");
+    std::fs::write(&output, b"verified replacement bytes").unwrap();
+    job.destination_path = output.to_string_lossy().to_string();
+    job.output_bytes = Some(std::fs::metadata(&output).unwrap().len());
+    job.source_fingerprint = Some(capture_file_identity(&source).unwrap());
+    job.output_fingerprint = Some(capture_file_identity_with_blake3(&output).unwrap());
+    db.upsert_job(&job).unwrap();
+
+    let updated = replace_original_with_completed_output_in_db_with_backup_options(
+        &db,
+        &job.id,
+        None,
+        true,
+        true,
+    )
+    .expect("requested original backup should be retained");
+    let backup = dir.join("kept.orig.mkv");
+    assert!(backup.is_file());
+    assert_eq!(std::fs::read(&backup).unwrap(), b"dummy video bytes for queue ops test");
+    assert!(Path::new(&updated.destination_path).is_file());
+    assert_eq!(updated.cleanup_outcome, CleanupOutcome::Kept);
+    assert!(updated.status_reason.as_deref().unwrap_or_default().contains("original kept"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn staged_delete_confirmation_fixture(tag: &str) -> (std::path::PathBuf, Database, Scheduler, JobRecord) {
+    let dir = temp_test_dir(tag);
+    let db = Database::open(&dir).unwrap();
+    let queue = seed_queue(&db, &dir);
+    let mut job = seed_job(&db, &dir, &queue.id, "confirm.mkv", JobStatus::Publishing);
+    let output = dir.join("confirm_encoded.mp4");
+    std::fs::write(&output, b"published verified output").unwrap();
+    job.destination_path = output.to_string_lossy().to_string();
+    job.output_bytes = Some(std::fs::metadata(&output).unwrap().len());
+    job.source_fingerprint = Some(capture_file_identity_with_blake3(Path::new(&job.source_path)).unwrap());
+    job.output_fingerprint = Some(capture_file_identity_with_blake3(&output).unwrap());
+    db.upsert_job(&job).unwrap();
+    let scheduler = Scheduler::new(db.clone());
+    (dir, db, scheduler, job)
+}
+
+#[test]
+fn confirm_delete_original_fails_closed_on_substituted_source_or_output() {
+    for substitute_source in [true, false] {
+        let (dir, _db, scheduler, job) = staged_delete_confirmation_fixture(if substitute_source {
+            "confirm_changed_source"
+        } else {
+            "confirm_changed_output"
+        });
+        let source = PathBuf::from(&job.source_path);
+        let output = PathBuf::from(&job.destination_path);
+        if substitute_source {
+            std::fs::write(&source, b"replacement source bytes same size?").unwrap();
+        } else {
+            std::fs::write(&output, b"replacement output bytes!!").unwrap();
+        }
+        let error = execute_single_job_resolution(
+            &scheduler,
+            &job.id,
+            "confirm_delete_original",
+            None,
+            false,
+        )
+        .expect_err("a replaced input or output must stop cleanup");
+        assert!(error.contains("changed since verification"));
+        assert!(source.is_file(), "failed identity check must preserve source");
+        assert!(output.is_file(), "failed identity check must preserve published output");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn confirm_delete_original_honors_keep_and_allows_verified_delete() {
+    let (dir, _db, scheduler, job) = staged_delete_confirmation_fixture("confirm_keep_source");
+    let source = PathBuf::from(&job.source_path);
+    let kept = execute_single_job_resolution(
+        &scheduler,
+        &job.id,
+        "confirm_delete_original",
+        None,
+        true,
+    )
+    .expect("Keep original should complete without touching it");
+    assert!(source.is_file());
+    assert_eq!(kept.cleanup_outcome, CleanupOutcome::Kept);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let (dir, _db, scheduler, job) = staged_delete_confirmation_fixture("confirm_valid_delete");
+    let source = PathBuf::from(&job.source_path);
+    execute_single_job_resolution(
+        &scheduler,
+        &job.id,
+        "confirm_delete_original",
+        None,
+        false,
+    )
+    .expect("Verified source should be eligible for explicitly confirmed cleanup");
+    assert!(!source.exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -879,13 +1043,17 @@ fn replace_original_marks_replaced_on_job_and_listed_sibling_rows() {
     let out_bytes = std::fs::metadata(&out_path).unwrap().len();
     completed.destination_path = out_path.to_string_lossy().to_string();
     completed.output_bytes = Some(out_bytes);
+    completed.output_fingerprint = Some(capture_file_identity_with_blake3(&out_path).unwrap());
     completed.recipe.container = ContainerFormat::Mp4;
     let src_fp = capture_file_identity(Path::new(&completed.source_path)).unwrap();
     completed.source_fingerprint = Some(src_fp.clone());
     db.upsert_job(&completed).unwrap();
 
     let mut sibling = seed_job(&db, &dir, &q2.id, "clip.mkv", JobStatus::Listed);
+    let src_fp = capture_file_identity(Path::new(&completed.source_path)).unwrap();
+    completed.source_fingerprint = Some(src_fp.clone());
     sibling.source_fingerprint = Some(src_fp);
+    db.upsert_job(&completed).unwrap();
     db.upsert_job(&sibling).unwrap();
 
     let updated =
@@ -915,5 +1083,332 @@ fn replace_original_marks_replaced_on_job_and_listed_sibling_rows() {
     assert_eq!(page_q2.len(), 1);
     assert_eq!(page_q2[0].cleanup_outcome, CleanupOutcome::Trashed);
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn replace_original_allows_existing_verified_output_at_replace_dest_and_protects_unrelated_file() {
+    let dir = temp_test_dir("replace_same_dir_ext");
+    let db = Database::open(&dir).unwrap();
+    let q = seed_queue(&db, &dir);
+
+    // 1. Different-extension verified output already living at src_dir/{stem}.{ext} succeeds
+    let mut job = seed_job(&db, &dir, &q.id, "movie.mov", JobStatus::Completed);
+    let src = PathBuf::from(&job.source_path);
+    let verified_out = dir.join("movie.mp4");
+    std::fs::write(&verified_out, b"verified-mp4-output-bytes").unwrap();
+    job.destination_path = verified_out.to_string_lossy().to_string();
+    job.recipe.container = ContainerFormat::Mp4;
+    job.output_bytes = Some(std::fs::metadata(&verified_out).unwrap().len());
+    job.source_fingerprint = Some(capture_file_identity(&src).unwrap());
+    job.output_fingerprint = Some(capture_file_identity_with_blake3(&verified_out).unwrap());
+    db.upsert_job(&job).unwrap();
+
+    let updated = replace_original_with_completed_output_in_db_with_backup_options(
+        &db,
+        &job.id,
+        None,
+        true,
+        false,
+    )
+    .expect("verified output already at target replace path should succeed");
+    assert_eq!(
+        updated.destination_path,
+        verified_out.to_string_lossy().as_ref()
+    );
+    assert!(verified_out.is_file());
+    assert_eq!(std::fs::read(&verified_out).unwrap(), b"verified-mp4-output-bytes");
+    assert!(!src.exists());
+
+    // 2. Unrelated file at target replace path is preserved and replace is rejected
+    let mut blocked = seed_job(&db, &dir, &q.id, "other.mov", JobStatus::Completed);
+    let blocked_src = PathBuf::from(&blocked.source_path);
+    let other_out = dir.join("encoded").join("other.encoded.mp4");
+    std::fs::create_dir_all(other_out.parent().unwrap()).unwrap();
+    std::fs::write(&other_out, b"other-encoded-mp4").unwrap();
+    let unrelated = dir.join("other.mp4");
+    std::fs::write(&unrelated, b"UNRELATED-USER-FILE").unwrap();
+    blocked.destination_path = other_out.to_string_lossy().to_string();
+    blocked.recipe.container = ContainerFormat::Mp4;
+    blocked.output_bytes = Some(std::fs::metadata(&other_out).unwrap().len());
+    blocked.source_fingerprint = Some(capture_file_identity(&blocked_src).unwrap());
+    blocked.output_fingerprint = Some(capture_file_identity_with_blake3(&other_out).unwrap());
+    db.upsert_job(&blocked).unwrap();
+
+    let err = replace_original_with_completed_output_in_db_with_backup_options(
+        &db,
+        &blocked.id,
+        None,
+        true,
+        false,
+    )
+    .expect_err("unrelated existing sibling file at replace_dest must block replace");
+    assert!(err.contains("already exists"));
+    assert!(blocked_src.is_file());
+    assert!(other_out.is_file());
+    assert_eq!(std::fs::read(&unrelated).unwrap(), b"UNRELATED-USER-FILE");
+
+    // 3. Same extension differing only in ASCII case retains the source filename
+    let mut cased = seed_job(&db, &dir, &q.id, "CaseClip.MP4", JobStatus::Completed);
+    let cased_src = PathBuf::from(&cased.source_path);
+    let cased_out = dir.join("encoded").join("CaseClip.new.mp4");
+    std::fs::write(&cased_out, b"new-cased-mp4").unwrap();
+    cased.destination_path = cased_out.to_string_lossy().to_string();
+    cased.recipe.container = ContainerFormat::Mp4;
+    cased.output_bytes = Some(std::fs::metadata(&cased_out).unwrap().len());
+    cased.source_fingerprint = Some(capture_file_identity(&cased_src).unwrap());
+    cased.output_fingerprint = Some(capture_file_identity_with_blake3(&cased_out).unwrap());
+    db.upsert_job(&cased).unwrap();
+
+    let cased_updated = replace_original_with_completed_output_in_db_with_backup_options(
+        &db,
+        &cased.id,
+        None,
+        true,
+        false,
+    )
+    .expect("case-only extension difference should replace source path in place");
+    assert_eq!(
+        cased_updated.destination_path,
+        cased_src.to_string_lossy().as_ref()
+    );
+    assert_eq!(std::fs::read(&cased_src).unwrap(), b"new-cased-mp4");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn replace_original_keep_backup_mirrors_kept_outcome_and_updates_stale_sibling_destination() {
+    let dir = temp_test_dir("replace_backup_sibling");
+    let db = Database::open(&dir).unwrap();
+    let q1 = seed_queue(&db, &dir);
+    let q2 = seed_queue(&db, &dir);
+    let q3 = seed_queue(&db, &dir);
+
+    let src = dir.join("clip.mkv");
+    let out = dir.join("encoded").join("clip.encoded.mp4");
+    std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+
+    let mut completed = seed_job(&db, &dir, &q1.id, "clip.mkv", JobStatus::Completed);
+    std::fs::write(&src, b"orig-mkv-bytes-12345").unwrap();
+    std::fs::write(&out, b"new-mp4-bytes").unwrap();
+    let src_fp = capture_file_identity(&src).unwrap();
+    let out_fp = capture_file_identity_with_blake3(&out).unwrap();
+    completed.destination_path = out.to_string_lossy().to_string();
+    completed.recipe.container = ContainerFormat::Mp4;
+    completed.output_bytes = Some(std::fs::metadata(&out).unwrap().len());
+    completed.source_fingerprint = Some(src_fp.clone());
+    completed.output_fingerprint = Some(out_fp);
+    db.upsert_job(&completed).unwrap();
+
+    // Sibling whose destination_path was stale == old source path
+    let mut stale_sib = seed_job(&db, &dir, &q2.id, "clip.mkv", JobStatus::Listed);
+    stale_sib.destination_path = src.to_string_lossy().to_string();
+    stale_sib.output_mode = OutputMode::ReplaceOriginal;
+    stale_sib.source_fingerprint = Some(src_fp.clone());
+    db.upsert_job(&stale_sib).unwrap();
+
+    // Sibling with its own distinct destination_path must keep it untouched
+    let distinct_dest = dir.join("other_out").join("clip.av1.mkv");
+    let mut distinct_sib = seed_job(&db, &dir, &q3.id, "clip.mkv", JobStatus::Listed);
+    distinct_sib.destination_path = distinct_dest.to_string_lossy().to_string();
+    distinct_sib.source_fingerprint = Some(src_fp.clone());
+    db.upsert_job(&distinct_sib).unwrap();
+
+    // Restore fixture source bytes after seed_job rewrote the file
+    std::fs::write(&src, b"orig-mkv-bytes-12345").unwrap();
+    let final_fp = capture_file_identity(&src).unwrap();
+    completed.source_fingerprint = Some(final_fp.clone());
+    stale_sib.source_fingerprint = Some(final_fp.clone());
+    distinct_sib.source_fingerprint = Some(final_fp);
+    db.upsert_job(&completed).unwrap();
+    db.upsert_job(&stale_sib).unwrap();
+    db.upsert_job(&distinct_sib).unwrap();
+
+    let updated = replace_original_with_completed_output_in_db_with_backup_options(
+        &db,
+        &completed.id,
+        None,
+        true,
+        true,
+    )
+    .expect("keep_backup replace should succeed");
+    assert_eq!(updated.cleanup_outcome, CleanupOutcome::Kept);
+    let expected_dest = dir.join("clip.mp4");
+    assert_eq!(
+        updated.destination_path,
+        expected_dest.to_string_lossy().as_ref()
+    );
+
+    let stale_after = db.get_job(&stale_sib.id).unwrap().unwrap();
+    assert_eq!(stale_after.cleanup_outcome, CleanupOutcome::Kept);
+    assert_eq!(
+        stale_after.source_path,
+        expected_dest.to_string_lossy().as_ref()
+    );
+    assert_eq!(
+        stale_after.destination_path,
+        expected_dest.to_string_lossy().as_ref()
+    );
+
+    let distinct_after = db.get_job(&distinct_sib.id).unwrap().unwrap();
+    assert_eq!(distinct_after.cleanup_outcome, CleanupOutcome::Kept);
+    assert_eq!(
+        distinct_after.destination_path,
+        distinct_dest.to_string_lossy().as_ref()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "opt-in fixture test; set MEDIA_SHACK_50K_FIXTURE to run"]
+fn batch_50_replacements_from_fixture_keep_backup_and_reject_replay_and_stale_source() {
+    let fixture_root = match std::env::var_os("MEDIA_SHACK_50K_FIXTURE") {
+        Some(v) if !v.is_empty() => PathBuf::from(v),
+        _ => panic!("MEDIA_SHACK_50K_FIXTURE must be set to run this ignored test"),
+    };
+    let originals_dir = fixture_root.join("originals");
+    assert!(
+        originals_dir.is_dir(),
+        "Fixture originals directory missing: {}",
+        originals_dir.display()
+    );
+
+    let dir = temp_test_dir("batch_50_fixture_replace");
+    let work_dir = dir.join("work");
+    let enc_dir = dir.join("encoded");
+    std::fs::create_dir_all(&work_dir).unwrap();
+    std::fs::create_dir_all(&enc_dir).unwrap();
+
+    let db = Database::open(&dir).unwrap();
+    let q1 = seed_queue(&db, &work_dir);
+    let q2 = seed_queue(&db, &work_dir);
+
+    let timer = std::time::Instant::now();
+    let mut first_replaced_id = String::new();
+
+    for i in 0usize..50 {
+        let same_ext = i % 2 == 0;
+        let src_name = format!("clip-{i:05}.{}", if same_ext { "mp4" } else { "mov" });
+        let src = work_dir.join(&src_name);
+        let out = if same_ext {
+            enc_dir.join(format!("clip-{i:05}.encoded.mp4"))
+        } else {
+            work_dir.join(format!("clip-{i:05}.mp4"))
+        };
+
+        // Seed rows first so copying real fixture bytes only happens once per item.
+        let mut job = seed_job(&db, &work_dir, &q1.id, &src_name, JobStatus::Completed);
+        let mut sib = same_ext.then(|| seed_job(&db, &work_dir, &q2.id, &src_name, JobStatus::Listed));
+
+        std::fs::copy(originals_dir.join(format!("clip-{i:05}.mp4")), &src).unwrap();
+        std::fs::copy(originals_dir.join(format!("clip-{:05}.mp4", i + 50)), &out).unwrap();
+        let orig_bytes = std::fs::read(&src).unwrap();
+        let rep_bytes = std::fs::read(&out).unwrap();
+        let src_fp = capture_file_identity(&src).unwrap();
+        let out_fp = capture_file_identity_with_blake3(&out).unwrap();
+
+        job.source_path = src.to_string_lossy().to_string();
+        job.destination_path = out.to_string_lossy().to_string();
+        job.recipe.container = ContainerFormat::Mp4;
+        job.input_bytes = orig_bytes.len() as u64;
+        job.output_bytes = Some(rep_bytes.len() as u64);
+        job.source_fingerprint = Some(src_fp.clone());
+        job.output_fingerprint = Some(out_fp);
+        db.upsert_job(&job).unwrap();
+
+        if let Some(s) = sib.as_mut() {
+            s.source_path = job.source_path.clone();
+            s.destination_path = job.source_path.clone();
+            s.output_mode = OutputMode::ReplaceOriginal;
+            s.source_fingerprint = Some(src_fp);
+            db.upsert_job(s).unwrap();
+        }
+
+        let updated = replace_original_with_completed_output_in_db_with_backup_options(
+            &db,
+            &job.id,
+            None,
+            true,
+            true,
+        )
+        .unwrap_or_else(|e| panic!("replace #{i} failed: {e}"));
+        if i == 0 {
+            first_replaced_id = updated.id.clone();
+        }
+
+        let expected_dest = if same_ext { &src } else { &out };
+        let expected_dest_str = expected_dest.to_string_lossy();
+        assert_eq!(updated.cleanup_outcome, CleanupOutcome::Kept);
+        assert_eq!(updated.source_path, expected_dest_str.as_ref());
+        assert_eq!(updated.destination_path, expected_dest_str.as_ref());
+        assert_eq!(std::fs::read(expected_dest).unwrap(), rep_bytes);
+
+        let stored = db.get_job(&job.id).unwrap().unwrap();
+        assert_eq!(stored.cleanup_outcome, CleanupOutcome::Kept);
+        assert_eq!(stored.destination_path, expected_dest_str.as_ref());
+
+        if let Some(s) = sib {
+            let backup = work_dir.join(format!("clip-{i:05}.orig.mp4"));
+            assert!(backup.is_file(), "expected backup at {}", backup.display());
+            assert_eq!(std::fs::read(&backup).unwrap(), orig_bytes);
+            let sib_after = db.get_job(&s.id).unwrap().unwrap();
+            assert_eq!(sib_after.cleanup_outcome, CleanupOutcome::Kept);
+            assert_eq!(sib_after.source_path, updated.destination_path);
+            assert_eq!(sib_after.destination_path, updated.destination_path);
+        } else {
+            // `move_source_aside` is false for `!same_path && keep_backup == true`: original stays at `src`.
+            assert!(src.is_file(), "cross-ext original should remain kept");
+            assert_eq!(std::fs::read(&src).unwrap(), orig_bytes);
+        }
+    }
+
+    // Replay on an already-replaced job must be rejected safely.
+    let replay_err = replace_original_with_completed_output_in_db_with_backup_options(
+        &db,
+        &first_replaced_id,
+        None,
+        true,
+        true,
+    )
+    .expect_err("replaying replace on an already-replaced job must fail");
+    assert!(replay_err.contains("already replaced"));
+
+    // Stale source after fingerprint capture must be rejected without touching files.
+    let stale_src = work_dir.join("clip-00100.mp4");
+    let stale_out = enc_dir.join("clip-00100.encoded.mp4");
+    let mut stale_job = seed_job(&db, &work_dir, &q1.id, "clip-00100.mp4", JobStatus::Completed);
+    std::fs::copy(originals_dir.join("clip-00100.mp4"), &stale_src).unwrap();
+    std::fs::copy(originals_dir.join("clip-00101.mp4"), &stale_out).unwrap();
+    let stale_out_bytes = std::fs::read(&stale_out).unwrap();
+    stale_job.source_path = stale_src.to_string_lossy().to_string();
+    stale_job.destination_path = stale_out.to_string_lossy().to_string();
+    stale_job.recipe.container = ContainerFormat::Mp4;
+    stale_job.output_bytes = Some(stale_out_bytes.len() as u64);
+    stale_job.source_fingerprint = Some(capture_file_identity(&stale_src).unwrap());
+    stale_job.output_fingerprint = Some(capture_file_identity_with_blake3(&stale_out).unwrap());
+    db.upsert_job(&stale_job).unwrap();
+
+    let mut mutated_src = std::fs::read(&stale_src).unwrap();
+    mutated_src.extend_from_slice(b"STALE");
+    std::fs::write(&stale_src, &mutated_src).unwrap();
+
+    let stale_err = replace_original_with_completed_output_in_db_with_backup_options(
+        &db,
+        &stale_job.id,
+        None,
+        true,
+        true,
+    )
+    .expect_err("mutated stale source must fail replace verification");
+    assert!(stale_err.contains("changed since this job was verified"));
+    assert_eq!(std::fs::read(&stale_src).unwrap(), mutated_src);
+    assert_eq!(std::fs::read(&stale_out).unwrap(), stale_out_bytes);
+
+    eprintln!(
+        "[batch_50_fixture_replace] 50 replacements + replay + stale-source checks completed in {:.3}s",
+        timer.elapsed().as_secs_f64()
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

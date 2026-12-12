@@ -175,18 +175,18 @@
                     type="button"
                     class="lineage-rescan-btn"
                     class:is-rescanning={src.rescanning}
-                    disabled={src.rescanning || src.removing}
+                    disabled={src.removing}
                     title={src.rescanning && (src.rescanStage || src.rescanDetail)
                       ? [src.rescanStage, src.rescanDetail].filter(Boolean).join(" — ")
                       : `Rescan ${src.path}`}
-                    onclick={src.rescan}
+                    onclick={src.rescanning ? src.cancelRescan : src.rescan}
                   >
                     {#if src.rescanning && src.rescanPercent !== null}
                       <span class="lineage-rescan-fill" style:width={`${Math.max(4, Math.min(100, src.rescanPercent))}%`}></span>
                     {/if}
                     {#if src.rescanning}
                       <svg class="ms-spinner" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.219-8.56" stroke-linecap="round" /></svg>
-                      <span class="lineage-rescan-label">{src.rescanPercent !== null ? `${src.rescanPercent}%` : "Rescanning…"}</span>
+                      <span class="lineage-rescan-label">Stop · {src.rescanPercent !== null ? `${src.rescanPercent}%` : "Rescanning…"}</span>
                     {:else}
                       <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36" /><polyline points="21 3 21 9 15 9" /></svg>
                       <span class="lineage-rescan-label">Rescan</span>

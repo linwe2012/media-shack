@@ -319,6 +319,7 @@ export interface LineageSourceItem {
   rescanStage: string | null;
   rescanDetail: string | null;
   rescan: () => void;
+  cancelRescan: () => void;
   removing: boolean;
   remove: () => void;
 }
@@ -335,6 +336,7 @@ export interface LineageView {
   rescanStage: string | null;
   rescanDetail: string | null;
   rescan: () => void;
+  cancelRescan: () => void;
   addFolder: () => void;
   addFiles: () => void;
   sources: LineageSourceItem[];
@@ -418,6 +420,8 @@ interface ChromeState {
   encodeStrip: EncodeStripView | null;
   probeProgress: ProbeProgressView | null;
   runningEncodes: RunningEncodeItem[];
+  replacingOriginalJobIds: string[];
+  replacingOriginalSourcePaths: string[];
   footerTasks: FooterTaskItem[];
   posterWarm: { queue_id: string; done: number; total: number; current_file: string; active: boolean; job_files: [string, string][]; completed_job_id?: string | null; error_job_id?: string | null; error_message?: string | null; error_jobs?: [string, string][]; done_job_ids?: string[] } | null;
   bgLastRunAt: Record<string, number>;
@@ -459,6 +463,8 @@ export const chromeState: ChromeState = $state({
   encodeStrip: null,
   probeProgress: null,
   runningEncodes: [],
+  replacingOriginalJobIds: [],
+  replacingOriginalSourcePaths: [],
   footerTasks: [],
   posterWarm: null,
   bgLastRunAt: {},

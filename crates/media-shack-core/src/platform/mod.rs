@@ -447,7 +447,8 @@ pub fn fault_tolerant_replace_file(
         .map_err(|e| format!("Failed creating destination folder: {e}"))?;
 
     let same_path = paths_refer_to_same_file(source_path, final_path);
-    if !same_path && path_exists_no_follow(final_path).unwrap_or(false) {
+    let staged_is_final = !same_path && staged_path == final_path;
+    if !same_path && !staged_is_final && path_exists_no_follow(final_path).unwrap_or(false) {
         return Err(format!(
             "Refusing to overwrite existing unrelated sibling file '{}' (source is '{}'). Choose a distinct output name.",
             final_path.display(),
@@ -473,9 +474,24 @@ pub fn fault_tolerant_replace_file(
         })?;
     }
 
+    if path_exists_no_follow(source_path).unwrap_or(false) {
+        if let Some(expected) = expected_source_fp {
+            let actual = capture_file_identity(source_path)
+                .map_err(|e| format!("Cannot verify original before replacement: {e}"))?;
+            if !replacement_identity_matches(expected, &actual) {
+                return Err("Original identity changed before replacement; no files were removed.".into());
+            }
+        }
+    }
+
     let tmp_new = dest_parent.join(format!(".ffq-new-{}.tmp", uuid::Uuid::new_v4()));
     let moved_from_staged = if rename_with_sharing_retry(staged_path, &tmp_new).is_ok() {
         true
+    } else if staged_is_final {
+        return Err(format!(
+            "Cannot move verified output '{}' into private staging path before replacing; source and output were preserved.",
+            staged_path.display()
+        ));
     } else {
         copy_and_sync_file(staged_path, &tmp_new, staged_len)?;
         false
@@ -483,11 +499,22 @@ pub fn fault_tolerant_replace_file(
 
     let restore_staged = |moved: bool| {
         if moved {
+            if staged_is_final && path_exists_no_follow(staged_path).unwrap_or(true) {
+                return;
+            }
             let _ = rename_with_sharing_retry(&tmp_new, staged_path);
         } else {
             let _ = remove_file_with_sharing_retry(&tmp_new);
         }
     };
+
+    if staged_is_final && path_exists_no_follow(final_path).unwrap_or(true) {
+        restore_staged(moved_from_staged);
+        return Err(format!(
+            "Verified output path '{}' was not vacated before replacement; source and output were preserved.",
+            final_path.display()
+        ));
+    }
 
     let use_trash_for_source = prefer_trash && !keep_backup;
     let move_source_aside = (!use_trash_for_source && same_path) || (!keep_backup && !prefer_trash);
@@ -526,6 +553,17 @@ pub fn fault_tolerant_replace_file(
             return Err(format!(
                 "Cannot move original aside before replacing: {e}. Staged output preserved."
             ));
+        }
+        if let Some(expected) = expected_source_fp {
+            let matches = capture_file_identity(&bak)
+                .is_ok_and(|actual| replacement_identity_matches(expected, &actual));
+            if !matches {
+                if !path_exists_no_follow(source_path).unwrap_or(true) {
+                    let _ = rename_with_sharing_retry(&bak, source_path);
+                }
+                restore_staged(moved_from_staged);
+                return Err("Original identity changed while being moved aside; backup was preserved.".into());
+            }
         }
         orig_backup = Some(bak);
     }
@@ -567,14 +605,14 @@ pub fn fault_tolerant_replace_file(
         if let Some(ref pb) = prev_backup {
             let _ = std::fs::rename(pb, final_path);
         }
-        if moved_from_staged {
+        if moved_from_staged && !path_exists_no_follow(staged_path).unwrap_or(true) {
             let _ = std::fs::rename(&failed_tmp, staged_path);
         }
         return Err("Replaced output failed verification check; original restored.".to_string());
     }
 
     // Replacement verified on disk! Clean up staged source (if copied) and previous target backup.
-    if !moved_from_staged {
+    if !moved_from_staged && !staged_is_final {
         let _ = std::fs::remove_file(staged_path);
     }
     if let Some(pb) = prev_backup {
@@ -609,6 +647,16 @@ pub fn fault_tolerant_replace_file(
 
     // Delete or Trash original after verified replacement
     if let Some(bak) = orig_backup {
+        if let Some(expected) = expected_source_fp {
+            let matches = capture_file_identity(&bak)
+                .is_ok_and(|actual| replacement_identity_matches(expected, &actual));
+            if !matches {
+                return Err(format!(
+                    "Replacement published at {}, but original identity changed; preserved backup at {}.",
+                    final_path.display(), bak.display()
+                ));
+            }
+        }
         let _ = remove_file_with_sharing_retry(&bak);
     } else if !same_path && path_exists_no_follow(source_path).unwrap_or(false) {
         if use_trash_for_source {
@@ -633,6 +681,14 @@ pub fn fault_tolerant_replace_file(
     }
 
     Ok(None)
+}
+
+fn replacement_identity_matches(expected: &SourceFingerprint, actual: &SourceFingerprint) -> bool {
+    expected.size_bytes == actual.size_bytes
+        && expected.mtime_ns == actual.mtime_ns
+        && expected.head_hash == actual.head_hash
+        && (expected.volume_id.is_empty() || expected.volume_id == actual.volume_id)
+        && (expected.file_id.is_empty() || expected.file_id == actual.file_id)
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]

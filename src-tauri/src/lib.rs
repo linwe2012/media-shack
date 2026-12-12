@@ -325,6 +325,7 @@ pub fn run() {
             commands::select_profile_for_queue,
             commands::start_import_scan,
             commands::cancel_import_scan,
+            commands::cancel_tab_rescan,
             commands::commit_staged_import,
             commands::resume_pending_probes,
             commands::reload_ffprobe_data,

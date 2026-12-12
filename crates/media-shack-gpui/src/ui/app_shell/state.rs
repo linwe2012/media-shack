@@ -302,6 +302,8 @@ pub(in crate::ui) struct TranscodeState {
     pub(in crate::ui) skip_confirm_replace_original_session: bool,
     pub(in crate::ui) skip_confirm_replace_larger_session: bool,
     pub(in crate::ui) replace_larger_modal: Option<ReplaceLargerModalState>,
+    pub(in crate::ui) replace_in_flight_sources: HashSet<String>,
+    pub(in crate::ui) probe_reload_in_flight_job_ids: HashSet<String>,
     pub(in crate::ui) batch_resolve_open: bool,
     pub(in crate::ui) batch_resolve_confirm_perm_delete: bool,
     pub(in crate::ui) batch_resolve_job_ids: Vec<String>,

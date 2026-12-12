@@ -2,6 +2,7 @@ use crate::analysis::{apply_no_window, extract_sampled_frames, SamplingMode};
 use crate::catalog::{query_catalog, to_long_fs_path, CatalogEntry, CatalogFilter};
 use crate::db::Database;
 use crate::organize::assign_tags_bulk;
+use crate::platform::{capture_file_identity, capture_file_stat_identity};
 use chrono::Utc;
 use rayon::prelude::*;
 use rusqlite::{params, OptionalExtension};
@@ -157,7 +158,9 @@ pub fn detect_exact_duplicates_with_progress(
     cancel_flag: &Arc<AtomicBool>,
     progress_cb: Option<&DuplicateProgressCb>,
 ) -> Result<(usize, u64), String> {
-    let entries = load_all_online_entries_paged(db, None)?;
+    let mut entries = load_all_online_entries_paged(db, None)?;
+    refresh_changed_duplicate_signatures(db, &mut entries, cancel_flag)?;
+    entries.retain(|entry| entry.is_online);
 
     // Step 1 & 3: group by (size_bytes, head_hash)
     let mut buckets: HashMap<(u64, String), Vec<CatalogEntry>> = HashMap::new();
@@ -307,6 +310,116 @@ pub fn detect_exact_duplicates_with_progress(
     Ok((exact_groups, bytes_hashed.load(Ordering::Relaxed)))
 }
 
+/// Re-stat online catalog entries before reusing cached exact hashes. If a file's
+/// native identity or metadata changed since the last catalog scan, refresh its
+/// cheap head/tail signature and invalidate byte-derived duplicate caches/edges.
+fn refresh_changed_duplicate_signatures(
+    db: &Database,
+    entries: &mut [CatalogEntry],
+    cancel_flag: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    let mut changed = Vec::new();
+    let mut missing = Vec::new();
+    for entry in entries.iter_mut() {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err("Duplicate scan canceled while refreshing file identities.".into());
+        }
+        match capture_file_stat_identity(Path::new(&entry.path)) {
+            Ok(stat)
+                if stat.volume_id == entry.volume_id
+                    && stat.file_id == entry.os_file_id
+                    && stat.size_bytes == entry.size_bytes
+                    && stat.mtime_ns == entry.mtime_ns => {}
+            Ok(stat) => {
+                let fingerprint = capture_file_identity(Path::new(&entry.path))?;
+                // A changed native ID or mtime with matching size/head-tail cannot prove
+                // the interior bytes stayed the same. Treat it as changed for cache
+                // invalidation rather than reusing visual/analysis results on assumption.
+                let content_changed = entry.volume_id != stat.volume_id
+                    || entry.os_file_id != stat.file_id
+                    || entry.size_bytes != stat.size_bytes
+                    || entry.mtime_ns != stat.mtime_ns
+                    || entry.size_bytes != fingerprint.size_bytes
+                    || entry.head_hash != fingerprint.head_hash;
+                entry.volume_id = fingerprint.volume_id.clone();
+                entry.os_file_id = fingerprint.file_id.clone();
+                entry.size_bytes = fingerprint.size_bytes;
+                entry.mtime_ns = fingerprint.mtime_ns;
+                entry.head_hash = fingerprint.head_hash.clone();
+                entry.link_count = fingerprint.link_count;
+                entry.blake3_hash = None;
+                entry.sha256_hash = None;
+                changed.push((entry.file_key.clone(), fingerprint, content_changed));
+            }
+            Err(_) => {
+                entry.is_online = false;
+                missing.push((entry.file_key.clone(), entry.path.clone()));
+            }
+        }
+    }
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Err("Duplicate scan canceled while refreshing file identities.".into());
+    }
+    if changed.is_empty() && missing.is_empty() {
+        return Ok(());
+    }
+
+    let now = Utc::now().timestamp();
+    let mut conn = db.lock_conn()?;
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    for (file_key, fp, content_changed) in changed {
+        tx.execute(
+            "UPDATE media_files SET volume_id = ?1, os_file_id = ?2, size_bytes = ?3,
+                mtime_ns = ?4, head_hash = ?5, link_count = ?6, blake3_hash = NULL,
+                sha256_hash = NULL, analysis_level = CASE WHEN ?7 THEN 0 ELSE analysis_level END,
+                analysis_unverified = CASE WHEN ?7 THEN 0 ELSE 1 END,
+                integrity_status = CASE WHEN ?7 THEN 'unverified' ELSE integrity_status END,
+                content_revision = CASE WHEN ?7 THEN COALESCE(content_revision, 1) + 1 ELSE content_revision END,
+                updated_at = ?8
+             WHERE file_key = ?9",
+            params![fp.volume_id, fp.file_id, fp.size_bytes as i64, fp.mtime_ns,
+                fp.head_hash, fp.link_count as i64, content_changed, now, file_key],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM similarity_edges WHERE file_key_a = ?1 OR file_key_b = ?1",
+            params![file_key],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM fingerprints WHERE file_key = ?1",
+            params![file_key],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO fingerprints (id, file_key, fp_type, algo_version, value_text, created_at)
+             VALUES (?1, ?2, 'head_tail', 'fnv64_v1', ?3, ?4)
+             ON CONFLICT(file_key, fp_type, algo_version) DO UPDATE SET value_text = excluded.value_text",
+            params![Uuid::new_v4().to_string(), file_key, fp.head_hash, now],
+        )
+        .map_err(|e| e.to_string())?;
+        if content_changed {
+            for table in ["analysis_results", "media_embeddings", "ocr_detections", "face_observations"] {
+                tx.execute(&format!("DELETE FROM {table} WHERE file_key = ?1"), params![file_key])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    for (file_key, path) in missing {
+        tx.execute(
+            "UPDATE media_files SET is_online = 0, updated_at = ?1 WHERE file_key = ?2",
+            params![now, file_key],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "UPDATE file_locations SET is_online = 0 WHERE file_key = ?1 AND path = ?2",
+            params![file_key, path],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())
+}
+
 fn ordered_pair<'a>(x: &'a str, y: &'a str) -> (&'a str, &'a str) {
     if x <= y {
         (x, y)
@@ -404,8 +517,24 @@ pub fn detect_equivalent_encoded_media_with_progress(
     progress_cb: Option<&DuplicateProgressCb>,
 ) -> Result<usize, String> {
     let entries = load_all_online_entries_paged(db, Some("video"))?;
+    let stream_cache: HashMap<String, String> = {
+        let conn = db.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT file_key, value_text FROM fingerprints
+                 WHERE fp_type = 'stream_hash' AND algo_version = ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt.query_map(params![STREAM_HASH_ALGO_VERSION], |row| {
+            Ok((row.get(0)?, row.get::<_, Option<String>>(1)?.unwrap_or_default()))
+        })
+        .map_err(|e| e.to_string())?;
+        rows.collect::<Result<HashMap<_, _>, _>>()
+            .map_err(|e| e.to_string())?
+    };
 
     let mut stream_sigs: Vec<(CatalogEntry, String, Option<String>, Option<String>)> = Vec::new();
+    let mut new_stream_cache: Vec<(String, String)> = Vec::new();
     let now = Utc::now().timestamp();
     let total_entries = entries.len();
 
@@ -427,19 +556,7 @@ pub fn detect_equivalent_encoded_media_with_progress(
                 &e.filename,
             );
         }
-        let cached: Option<String> = {
-            let conn = db.lock_conn()?;
-            conn.query_row(
-                "SELECT value_text FROM fingerprints WHERE file_key = ?1 AND fp_type = 'stream_hash' AND algo_version = ?2",
-                params![e.file_key, STREAM_HASH_ALGO_VERSION],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|err| err.to_string())?
-            .flatten()
-        };
-
-        let (vh, ah, sh) = if let Some(json) = cached {
+        let (vh, ah, sh) = if let Some(json) = stream_cache.get(&e.file_key) {
             let v: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
             (
                 v.get("v")
@@ -455,14 +572,7 @@ pub fn detect_equivalent_encoded_media_with_progress(
             e.video_codec.as_deref(),
         ) {
             let payload = serde_json::json!({ "v": vh, "a": ah, "s": sh }).to_string();
-            let conn = db.lock_conn()?;
-            conn.execute(
-                "INSERT INTO fingerprints (id, file_key, fp_type, algo_version, value_text, created_at)
-                 VALUES (?1, ?2, 'stream_hash', ?3, ?4, ?5)
-                 ON CONFLICT(file_key, fp_type, algo_version) DO UPDATE SET value_text = excluded.value_text",
-                params![Uuid::new_v4().to_string(), e.file_key, STREAM_HASH_ALGO_VERSION, payload, now],
-            )
-            .map_err(|err| err.to_string())?;
+            new_stream_cache.push((e.file_key.clone(), payload));
             (vh, ah, sh)
         } else {
             continue;
@@ -471,6 +581,23 @@ pub fn detect_equivalent_encoded_media_with_progress(
         if !vh.is_empty() {
             stream_sigs.push((e, vh, ah, sh));
         }
+    }
+
+    if !new_stream_cache.is_empty() {
+        let mut conn = db.lock_conn()?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO fingerprints (id, file_key, fp_type, algo_version, value_text, created_at)
+                 VALUES (?1, ?2, 'stream_hash', ?3, ?4, ?5)
+                 ON CONFLICT(file_key, fp_type, algo_version) DO UPDATE SET value_text = excluded.value_text",
+            ).map_err(|e| e.to_string())?;
+            for (file_key, payload) in new_stream_cache {
+                stmt.execute(params![Uuid::new_v4().to_string(), file_key, STREAM_HASH_ALGO_VERSION, payload, now])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
     }
 
     type VideoGroupEntries = Vec<(CatalogEntry, Option<String>, Option<String>)>;
@@ -486,8 +613,12 @@ pub fn detect_equivalent_encoded_media_with_progress(
         if grp.len() < 2 {
             continue;
         }
-        for i in 0..grp.len() {
-            for j in (i + 1)..grp.len() {
+        let hashes: Vec<Option<String>> = grp
+            .iter()
+            .map(|(entry, _, _)| entry.blake3_hash.clone())
+            .collect();
+        let comparisons = bounded_equivalent_comparisons(&hashes);
+        for (i, j) in comparisons {
                 let (ref e1, ref a1, ref s1) = grp[i];
                 let (ref e2, ref a2, ref s2) = grp[j];
                 // Do not classify byte-identical files as merely equivalent_stream
@@ -517,9 +648,59 @@ pub fn detect_equivalent_encoded_media_with_progress(
                 pairs += 1;
             }
         }
-    }
     tx.commit().map_err(|e| e.to_string())?;
     Ok(pairs)
+}
+
+/// Build a connected, linear-size comparison set for a large stream-hash group while
+/// keeping byte-identical files out of equivalent-stream edges. Duplicate full hashes
+/// share a representative, and each duplicate is attached to a different hash class
+/// when one exists.
+fn bounded_equivalent_comparisons(hashes: &[Option<String>]) -> Vec<(usize, usize)> {
+    const MAX_PAIRWISE_GROUP: usize = 128;
+    if hashes.len() <= MAX_PAIRWISE_GROUP {
+        return (0..hashes.len())
+            .flat_map(|i| ((i + 1)..hashes.len()).map(move |j| (i, j)))
+            .collect();
+    }
+
+    let mut classes: Vec<Vec<usize>> = Vec::new();
+    let mut by_hash: HashMap<&str, usize> = HashMap::new();
+    for (index, hash) in hashes.iter().enumerate() {
+        if let Some(hash) = hash.as_deref() {
+            let class_index = *by_hash.entry(hash).or_insert_with(|| {
+                classes.push(Vec::new());
+                classes.len() - 1
+            });
+            classes[class_index].push(index);
+        } else {
+            // Missing full hashes cannot safely be treated as byte-identical.
+            classes.push(vec![index]);
+        }
+    }
+
+    if classes.len() < 2 {
+        return Vec::new();
+    }
+    let mut comparisons = Vec::with_capacity(hashes.len() - 1);
+    let anchor = classes[0][0];
+    for class in classes.iter().skip(1) {
+        comparisons.push((anchor, class[0]));
+    }
+    for (class_index, class) in classes.iter().enumerate() {
+        if class.len() < 2 {
+            continue;
+        }
+        let other_representative = if class_index == 0 {
+            classes[1][0]
+        } else {
+            anchor
+        };
+        for duplicate in class.iter().skip(1) {
+            comparisons.push((other_representative, *duplicate));
+        }
+    }
+    comparisons
 }
 
 /// Compute 64-bit 2D-DCT pHash and 64-bit gradient dHash for an image.
@@ -2231,6 +2412,89 @@ mod tests {
     }
 
     #[test]
+    fn large_equivalent_group_keeps_members_connected_without_exact_hash_edges() {
+        let mut hashes = vec![Some("same-bytes".to_string()); 127];
+        hashes.push(Some("variant-b".to_string()));
+        hashes.push(Some("variant-c".to_string()));
+        let pairs = bounded_equivalent_comparisons(&hashes);
+        assert_eq!(pairs.len(), hashes.len() - 1);
+
+        let mut reached = HashSet::from([pairs[0].0]);
+        loop {
+            let before = reached.len();
+            for (a, b) in &pairs {
+                if reached.contains(a) {
+                    reached.insert(*b);
+                }
+                if reached.contains(b) {
+                    reached.insert(*a);
+                }
+            }
+            if reached.len() == before {
+                break;
+            }
+        }
+        assert_eq!(reached.len(), hashes.len(), "every member must connect to the representative graph");
+        assert!(pairs.iter().all(|(a, b)| hashes[*a].is_none() || hashes[*a] != hashes[*b]));
+        assert!(bounded_equivalent_comparisons(&vec![Some("one-hash".to_string()); 200]).is_empty());
+    }
+
+    #[test]
+    fn metadata_change_invalidates_duplicate_and_visual_caches() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let path = dir.path().join("visual-cache.mp4");
+        std::fs::write(&path, vec![0x41u8; 4096]).unwrap();
+        let (file_key, _) = crate::catalog::ensure_path_in_catalog(&db, &path, None).unwrap();
+        let mut entries = crate::catalog::query_catalog(
+            &db,
+            &crate::catalog::CatalogFilter { online_only: Some(true), ..Default::default() },
+        ).unwrap().items;
+        assert_eq!(entries.len(), 1);
+
+        {
+            let conn = db.lock_conn().unwrap();
+            for fp_type in ["stream_hash", "similario_sig", "perceptual_hash"] {
+                conn.execute(
+                    "INSERT INTO fingerprints (id, file_key, fp_type, algo_version, value_text, created_at) VALUES (?1, ?2, ?3, 'test', 'cached', 1)",
+                    params![Uuid::new_v4().to_string(), file_key, fp_type],
+                ).unwrap();
+            }
+            conn.execute(
+                "INSERT INTO analysis_results (id, file_key, analysis_type, algo_version, result_json, created_at) VALUES (?1, ?2, 'visual', 'test', '{}', 1)",
+                params![Uuid::new_v4().to_string(), file_key],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO media_embeddings (id, file_key, model_version, dimensions, vector_blob, created_at) VALUES (?1, ?2, 'test', 1, X'00', 1)",
+                params![Uuid::new_v4().to_string(), file_key],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO similarity_edges (id, file_key_a, file_key_b, match_kind, confidence, review_status, created_at) VALUES (?1, ?2, ?2, 'equivalent_stream', 0.99, 'pending', 1)",
+                params![Uuid::new_v4().to_string(), file_key],
+            ).unwrap();
+        }
+
+        let touched = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        std::fs::File::open(&path).unwrap().set_times(std::fs::FileTimes::new().set_modified(touched)).unwrap();
+        refresh_changed_duplicate_signatures(&db, &mut entries, &Arc::new(AtomicBool::new(false))).unwrap();
+        let conn = db.lock_conn().unwrap();
+        let stale_fingerprints: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM fingerprints WHERE file_key = ?1 AND fp_type != 'head_tail'",
+            params![file_key], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(stale_fingerprints, 0, "visual/stream fingerprints must be invalidated");
+        for table in ["analysis_results", "media_embeddings"] {
+            let count: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM {table} WHERE file_key = ?1"), params![file_key], |row| row.get(0)).unwrap();
+            assert_eq!(count, 0, "stale {table} rows must be invalidated after metadata changes");
+        }
+        let edges: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM similarity_edges WHERE file_key_a = ?1 OR file_key_b = ?1",
+            params![file_key], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(edges, 0, "stale similarity edges must be invalidated after metadata changes");
+    }
+
+    #[test]
     fn similario_compare_config_maps_threshold_monotonically() {
         let strict = similario_compare_config(99.0);
         let default_cfg = similario_compare_config(DEFAULT_PERCEPTUAL_MATCH_PCT);
@@ -2326,5 +2590,151 @@ mod tests {
         );
         assert!((score_same - 1.0).abs() < 1e-6);
         assert!(score_diff < 0.01);
+    }
+
+    #[test]
+    #[ignore = "opt-in real ffmpeg/ffprobe smoke test; set MEDIA_SHACK_PROBE_FIXTURE, MEDIA_SHACK_FFMPEG, MEDIA_SHACK_FFPROBE"]
+    fn real_probe_and_perceptual_smoke() {
+        let env_path = |key: &str| -> PathBuf {
+            match std::env::var_os(key) {
+                Some(v) if !v.is_empty() => PathBuf::from(v),
+                _ => panic!("{key} must be set to run real_probe_and_perceptual_smoke"),
+            }
+        };
+        let fixture_dir = env_path("MEDIA_SHACK_PROBE_FIXTURE");
+        let ffmpeg = env_path("MEDIA_SHACK_FFMPEG");
+        let ffprobe = env_path("MEDIA_SHACK_FFPROBE");
+        assert!(
+            fixture_dir.is_dir(),
+            "Fixture dir missing: {}",
+            fixture_dir.display()
+        );
+        assert!(ffmpeg.is_file(), "ffmpeg missing: {}", ffmpeg.display());
+        assert!(ffprobe.is_file(), "ffprobe missing: {}", ffprobe.display());
+
+        // Temporary DB lives outside the read-only fixture directory.
+        let db_dir = tempfile::tempdir().unwrap();
+        let db = Database::open(db_dir.path()).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let root = crate::catalog::add_library_root(
+            &db,
+            &fixture_dir,
+            Some("probe-smoke"),
+            true,
+            Vec::new(),
+            false,
+            1,
+        )
+        .expect("register fixture library root");
+
+        let probe_started = std::time::Instant::now();
+        let _scan_report = crate::catalog::scan_library_root(
+            &db,
+            &root.id,
+            Some(&ffprobe),
+            Some(1),
+            &cancel,
+            None,
+        )
+        .expect("scan_library_root with ffprobe");
+        let probe_ms = probe_started.elapsed().as_millis();
+
+        let catalog_page = query_catalog(
+            &db,
+            &CatalogFilter {
+                media_type: Some("video".to_string()),
+                online_only: Some(true),
+                limit: Some(100),
+                ..Default::default()
+            },
+        )
+        .expect("query catalog videos");
+        assert_eq!(catalog_page.items.len(), 12, "expected 12 probed video clips");
+        for e in &catalog_page.items {
+            assert_eq!(
+                e.video_codec.as_deref(),
+                Some("h264"),
+                "expected h264 codec for {}",
+                e.filename
+            );
+            assert!(
+                e.duration_secs.is_some_and(|d| d > 0.0),
+                "expected positive duration for {}",
+                e.filename
+            );
+            assert_eq!(e.width, Some(320), "expected width 320 for {}", e.filename);
+            assert_eq!(e.height, Some(180), "expected height 180 for {}", e.filename);
+        }
+
+        let cold = run_full_duplicate_scan(&db, Some(&ffmpeg), false, true, &cancel)
+            .expect("cold full duplicate scan");
+        assert!(!cold.canceled, "cold scan must not be canceled");
+        assert_eq!(cold.exact_groups_found, 2, "expected 2 exact duplicate groups");
+
+        let exact_groups = list_duplicate_groups(&db, Some("exact")).unwrap();
+        assert_eq!(exact_groups.len(), 2);
+        for g in &exact_groups {
+            assert_eq!(
+                g.members.iter().filter(|m| m.suggested_keep).count(),
+                1,
+                "each exact group must suggest exactly one keeper"
+            );
+        }
+
+        let perceptual_groups = list_duplicate_groups(&db, Some("perceptual")).unwrap();
+        for g in &perceptual_groups {
+            assert!(
+                g.members.iter().all(|m| !m.suggested_keep),
+                "perceptual groups must require manual review"
+            );
+        }
+
+        let sig_jsons: Vec<String> = {
+            let conn = db.lock_conn().unwrap();
+            let mut stmt = conn
+                .prepare("SELECT value_text FROM fingerprints WHERE fp_type = 'similario_sig'")
+                .unwrap();
+            stmt.query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert_eq!(
+            sig_jsons.len(),
+            12,
+            "expected 12 cached similario_sig perceptual signatures"
+        );
+        for json in &sig_jsons {
+            let sig: similario_core::VideoSignature =
+                serde_json::from_str(json).expect("valid similario_core::VideoSignature JSON");
+            assert!(
+                !sig.visual_hashes.is_empty(),
+                "perceptual signature must contain nonzero visual hashes"
+            );
+        }
+
+        let warm = run_full_duplicate_scan(&db, Some(&ffmpeg), false, true, &cancel)
+            .expect("warm full duplicate scan");
+        assert!(!warm.canceled, "warm scan must not be canceled");
+        assert_eq!(warm.exact_groups_found, 2);
+
+        eprintln!(
+            "[real_probe_and_perceptual_smoke] probe={}ms cold={}ms (exact={}, equiv={}, perc={}, partial={}, bytes={}) warm={}ms (exact={}, equiv={}, perc={}, partial={}, bytes={}) sigs={}",
+            probe_ms,
+            cold.elapsed_ms,
+            cold.exact_groups_found,
+            cold.equivalent_pairs_found,
+            cold.perceptual_pairs_found,
+            cold.partial_overlaps_found,
+            cold.bytes_hashed,
+            warm.elapsed_ms,
+            warm.exact_groups_found,
+            warm.equivalent_pairs_found,
+            warm.perceptual_pairs_found,
+            warm.partial_overlaps_found,
+            warm.bytes_hashed,
+            sig_jsons.len()
+        );
     }
 }

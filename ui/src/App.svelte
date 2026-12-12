@@ -91,14 +91,18 @@
   const bgManagedTasks = $derived(
     tasksView.tasks.filter((t) => ['queued', 'running', 'paused'].includes(t.state)),
   );
-  const bgActiveCount = $derived(
+  const bgRunningCount = $derived(
     (chromeState.probeProgress ? 1 : 0)
     + (chromeState.posterWarm?.active ? 1 : 0)
     + (chromeState.previewTask ? 1 : 0)
     + chromeState.footerTasks.length
     + (chromeState.footer.bgLoadingText ? 1 : 0)
-    + bgManagedTasks.filter((t) => t.state === 'running' || t.state === 'queued').length,
+    + bgManagedTasks.filter((t) => t.state === 'running').length,
   );
+  const bgQueuedCount = $derived(
+    bgManagedTasks.filter((t) => t.state === 'queued').length,
+  );
+  const bgActiveCount = $derived(bgRunningCount + bgQueuedCount);
   const bgPausedCount = $derived(
     bgManagedTasks.filter((t) => t.state === 'paused').length
     + (tasksView.policy.previews_enabled && tasksView.policy.previews_paused ? 1 : 0)
@@ -123,15 +127,18 @@
     && bgDisabledCount < 5,
   );
   const bgSummaryLabel = $derived.by(() => {
-    if (bgActiveCount > 0) {
-      if (bgActiveCount === 1 && chromeState.posterWarm?.active) {
+    if (bgRunningCount > 0) {
+      if (bgRunningCount === 1 && bgQueuedCount === 0 && chromeState.posterWarm?.active) {
         return `Previews ${chromeState.posterWarm.done}/${chromeState.posterWarm.total}`;
       }
-      if (bgActiveCount === 1 && chromeState.probeProgress) {
+      if (bgRunningCount === 1 && bgQueuedCount === 0 && chromeState.probeProgress) {
         return `${chromeState.probeProgress.label} ${chromeState.probeProgress.percent}%`;
       }
-      return `${bgActiveCount} running`;
+      return bgQueuedCount > 0
+        ? `${bgRunningCount} running · ${bgQueuedCount} queued`
+        : `${bgRunningCount} running`;
     }
+    if (bgQueuedCount > 0) return `${bgQueuedCount} queued`;
     if (bgPausedCount > 0) return 'Paused';
     if (bgDisabledCount > 0) return `Idle · ${bgDisabledCount} off`;
     return 'Idle';
@@ -160,6 +167,7 @@
     const tt = taskType.toLowerCase();
     const cat = category.toLowerCase();
     if (tt.includes('ocr') || cat.includes('ocr')) return 'ocr';
+    if (tt.includes('dedup') || tt.includes('similar') || tt.includes('visual') || cat.includes('duplicates') || cat.includes('analysis')) return 'analysis';
     if (tt.includes('poster') || tt.includes('preview') || cat.includes('preview')) return 'previews';
     if (tt.includes('probe') || cat.includes('probe')) return 'probing';
     if (tt.includes('scan') || cat.includes('catalog') || cat.includes('scan')) return 'scan';
@@ -398,18 +406,17 @@
                     class="lineage-rescan-btn"
                     class:is-folded={!chromeState.lineage.expanded}
                     class:is-rescanning={chromeState.lineage.rescanning}
-                    disabled={chromeState.lineage.rescanning}
                     title={chromeState.lineage.rescanning && (chromeState.lineage.rescanStage || chromeState.lineage.rescanDetail)
                       ? [chromeState.lineage.rescanStage, chromeState.lineage.rescanDetail].filter(Boolean).join(" — ")
                       : "Delta-rescan all attached folders for new, changed, or removed files"}
-                    onclick={chromeState.lineage.rescan}
+                    onclick={chromeState.lineage.rescanning ? chromeState.lineage.cancelRescan : chromeState.lineage.rescan}
                   >
                     {#if chromeState.lineage.rescanning && chromeState.lineage.rescanPercent !== null}
                       <span class="lineage-rescan-fill" style:width={`${Math.max(4, Math.min(100, chromeState.lineage.rescanPercent))}%`}></span>
                     {/if}
                     {#if chromeState.lineage.rescanning}
                       <svg class="ms-spinner" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.219-8.56" stroke-linecap="round" /></svg>
-                      <span class="lineage-rescan-label">{chromeState.lineage.rescanPercent !== null ? `${chromeState.lineage.rescanStage || "Rescanning"} ${chromeState.lineage.rescanPercent}%` : `${chromeState.lineage.rescanStage || "Rescanning"}…`}</span>
+                      <span class="lineage-rescan-label">Stop · {chromeState.lineage.rescanPercent !== null ? `${chromeState.lineage.rescanStage || "Rescanning"} ${chromeState.lineage.rescanPercent}%` : `${chromeState.lineage.rescanStage || "Rescanning"}…`}</span>
                     {:else}
                       <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36" /><polyline points="21 3 21 9 15 9" /></svg>
                       <span class="lineage-rescan-label">{chromeState.lineage.sources.length > 1 ? "Rescan All" : "Rescan"}</span>
@@ -1414,12 +1421,13 @@
                     {#each BG_POLICY_ITEMS as item (item.key)}
                       {@const enabled = Boolean(tasksView.policy[item.enabledKey])}
                       {@const paused = Boolean(tasksView.policy[item.pausedKey])}
-                      {@const isRunningNow = (item.key === 'previews' && Boolean(chromeState.posterWarm || chromeState.previewTask)) || (item.key === 'probing' && Boolean(chromeState.probeProgress)) || bgManagedTasks.some((t) => t.state === 'running' && (item.key === 'ocr' ? t.category.includes('ocr') || t.task_type.includes('ocr') : item.key === 'scan' ? t.category.includes('catalog') || t.task_type.includes('scan') : item.key === 'analysis'))}
+                      {@const isRunningNow = (item.key === 'previews' && Boolean(chromeState.posterWarm?.active || chromeState.previewTask)) || (item.key === 'probing' && Boolean(chromeState.probeProgress)) || bgManagedTasks.some((t) => t.state === 'running' && taskGroupForManagedTask(t.task_type, t.category) === item.key)}
+                      {@const isQueuedNow = !isRunningNow && bgManagedTasks.some((t) => t.state === 'queued' && taskGroupForManagedTask(t.task_type, t.category) === item.key)}
                       <div class="bg-policy-row">
                         <div class="bg-policy-info min-w-0">
                           <div class="bg-policy-title-row">
                             <span class="bg-policy-title">{item.label}</span>
-                            <span class="bg-state-pill" class:is-running={enabled && !paused && isRunningNow} class:is-paused={enabled && paused} class:is-disabled={!enabled}>{!enabled ? 'Disabled' : paused ? 'Paused' : isRunningNow ? 'Running' : 'Idle'}</span>
+                            <span class="bg-state-pill" class:is-running={enabled && !paused && isRunningNow} class:is-paused={enabled && paused} class:is-disabled={!enabled}>{!enabled ? 'Disabled' : paused ? 'Paused' : isRunningNow ? 'Running' : isQueuedNow ? 'Queued' : 'Idle'}</span>
                           </div>
                           <div class="bg-policy-desc truncate">{item.desc}</div>
                           <div class="bg-policy-desc truncate" style="font-size:10px;opacity:0.8;">{formatBgLastRun(item.key, isRunningNow)}</div>

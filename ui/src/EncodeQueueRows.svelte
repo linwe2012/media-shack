@@ -75,6 +75,7 @@
   let activeFilters = $state(untrack(() => props.activeFilters));
   let allChecked = $state(untrack(() => props.allChecked));
   let someChecked = $state(untrack(() => props.someChecked));
+  let emptyMessage = $state(untrack(() => props.emptyMessage ?? null));
   let virtualTotalPx = $state(untrack(() => props.virtualTotalPx ?? 0));
   let virtualTopPx = $state(untrack(() => props.virtualTopPx ?? 0));
   let virtualBottomPx = $state(untrack(() => props.virtualBottomPx ?? 0));
@@ -144,6 +145,7 @@
     activeFilters = next.activeFilters;
     allChecked = next.allChecked;
     someChecked = next.someChecked;
+    emptyMessage = next.emptyMessage ?? null;
     virtualTotalPx = next.virtualTotalPx ?? 0;
     virtualTopPx = next.virtualTopPx ?? 0;
     virtualBottomPx = next.virtualBottomPx ?? 0;
@@ -391,7 +393,9 @@
         <span class="muted">Select all visible</span>
       </label>
     </div>
-    {#if rows.length > 0 && !hasVisibleRows}
+    {#if rows.length === 0 && emptyMessage}
+      <div class="tc-filter-empty"><strong>{emptyMessage}</strong></div>
+    {:else if rows.length > 0 && !hasVisibleRows}
       <div class="tc-filter-empty">
         <strong>No videos match the current filters</strong>
         <p class="muted">Adjust or clear active search and filter rules to see all {rows.length.toLocaleString()} videos in this tab.</p>
@@ -746,6 +750,9 @@
   {/if}
   {#if virtualBottomPx > 0}
     <tbody aria-hidden="true" class="tc-virtual-spacer"><tr style:height={`${virtualBottomPx}px`}><td colspan={colSpan}></td></tr></tbody>
+  {/if}
+  {#if rows.length === 0 && emptyMessage}
+    <tbody><tr><td colspan={colSpan}><div class="tc-filter-empty"><strong>{emptyMessage}</strong></div></td></tr></tbody>
   {/if}
 </table>
 {/if}

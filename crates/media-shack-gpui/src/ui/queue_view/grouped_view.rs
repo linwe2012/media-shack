@@ -21,7 +21,7 @@ impl MediaShackApp {
         tab_is_paused: bool,
         cols: QueuePageColWidths,
         vis: QueuePageVisibleCols,
-        scheduler_rank_by_id: &HashMap<&str, usize>,
+        scheduler_rank_by_id: &HashMap<String, usize>,
         replaced_by_source: &HashMap<String, (String, usize)>,
         sel_vis_arc: &Arc<Vec<String>>,
         waiting_ids_arc: &Arc<Vec<String>>,
@@ -1011,10 +1011,8 @@ impl MediaShackApp {
                         .staged_path
                         .as_deref()
                         .is_some_and(|p| !p.is_empty())));
-            let can_replace_orig = job.status == JobStatus::Completed
-                && job.cleanup_outcome != CleanupOutcome::Trashed
-                && !job.destination_path.is_empty()
-                && job.destination_path != job.source_path;
+            let can_replace_orig = self.can_replace_original_now(job);
+            let replacing_original = self.is_replace_in_flight_for_source(&job.source_path);
             let src_trimmed = job.source_path.trim();
             let replaced_sibling = replaced_by_source
                 .get(src_trimmed)
@@ -1400,7 +1398,7 @@ impl MediaShackApp {
                                     )
                                 },
                             )
-                            .when(job.status == JobStatus::Completed && can_replace_orig, |d| {
+                            .when(job.status == JobStatus::Completed && (can_replace_orig || replacing_original), |d| {
                                 if let Some((target_id, target_rank)) = replaced_sibling {
                                     d.child(
                                         div()
@@ -1896,10 +1894,12 @@ impl MediaShackApp {
                     && (job.cleanup_outcome == CleanupOutcome::Trashed
                         || job.output_mode == crate::models::OutputMode::ReplaceOriginal
                         || job.destination_path == job.source_path);
-                let can_replace = job.status == JobStatus::Completed
+                let replace_shape_valid = job.status == JobStatus::Completed
                     && !is_this_replaced
                     && !job.destination_path.is_empty()
                     && job.destination_path != job.source_path;
+                let can_replace = replace_shape_valid && self.can_replace_original_now(job);
+                let replacing_original = self.is_replace_in_flight_for_source(&job.source_path);
                 let is_selected = selected_id.as_deref() == Some(job.id.as_str());
                 let jid_sel = job.id.clone();
                 let jid_show = job.destination_path.clone();
@@ -2045,7 +2045,7 @@ impl MediaShackApp {
                                         )
                                     },
                                 )
-                                .when(job.status == JobStatus::Completed, |d| {
+                                .when(job.status == JobStatus::Completed && (is_this_replaced || replace_shape_valid || replacing_original), |d| {
                                     if is_this_replaced {
                                         d.child(
                                             div()
@@ -2063,7 +2063,7 @@ impl MediaShackApp {
                                                 .text_color(Palette::muted())
                                                 .child("Replaced"),
                                         )
-                                    } else if can_replace && has_pending_sibling {
+                                    } else if has_pending_sibling || replacing_original {
                                         d.child(
                                             div()
                                                 .w(px(150.0))
@@ -2078,7 +2078,7 @@ impl MediaShackApp {
                                                 .opacity(0.58)
                                                 .text_size(px(11.0))
                                                 .text_color(Palette::muted())
-                                                .child("Finish variants first"),
+                                                .child(if replacing_original { "Replacing…" } else { "Finish variants first" }),
                                         )
                                     } else if can_replace {
                                         d.child(

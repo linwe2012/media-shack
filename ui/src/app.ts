@@ -630,10 +630,14 @@ export function startApp() {
     if (!q || !snapshot?.jobs_paged || q.id !== snapshot.active_queue_id) return "";
     const buf = bgBuffersByQueue.get(q.id);
     if (!buf || buf.cancelled) return "";
-    if (!buf.jobsDone && buf.jobsLoadedCount < buf.totalCount) {
+    const isEncodeList = activeMode(q) === "encode" && activeEncodeSubView(q) === "list";
+    const jobsLoading = !buf.jobsDone
+      && buf.jobsLoadedCount < buf.totalCount
+      && (buf.jobsInFlightOffsets.size > 0 || (buf.running && !isEncodeList));
+    if (jobsLoading) {
       return `Loading ${buf.jobsLoadedCount.toLocaleString()} / ${buf.totalCount.toLocaleString()} items…`;
     }
-    if (!buf.dedupeDone && buf.dedupeGroups.length < buf.totalDedupeGroups) {
+    if (activeMode(q) === "organize" && buf.running && !buf.dedupeDone && buf.dedupeGroups.length < buf.totalDedupeGroups) {
       return `Loading ${buf.dedupeGroups.length.toLocaleString()} / ${buf.totalDedupeGroups.toLocaleString()} duplicate groups…`;
     }
     return "";
@@ -651,7 +655,9 @@ export function startApp() {
     if (encodeState.loadMore) {
       encodeState.loadMore.bgMetaText = buf.jobsDone
         ? `All ${buf.jobsLoadedCount.toLocaleString()} cached in memory`
-        : `Loading in background: ${buf.jobsLoadedCount.toLocaleString()} / ${buf.totalCount.toLocaleString()}`;
+        : buf.running || buf.jobsInFlightOffsets.size > 0
+          ? `Loading in background: ${buf.jobsLoadedCount.toLocaleString()} / ${buf.totalCount.toLocaleString()}`
+          : `Loads as you scroll · ${buf.jobsLoadedCount.toLocaleString()} of ${buf.totalCount.toLocaleString()} cached`;
     }
     if (organizeState.activeSubtab === "duplicates") {
       organizeState.bgMetaText = buf.dedupeDone
@@ -678,6 +684,7 @@ export function startApp() {
       }
       if (!hasMissing) continue;
       buf.jobsInFlightOffsets.add(pageStart);
+      updateBgLoadingIndicator();
       void (async () => {
         try {
           const page = await invoke<TabJobRowsPage>("get_tab_job_rows_page", {
@@ -696,6 +703,7 @@ export function startApp() {
           // Ignore transient IPC error; user can scroll again or background prefetch will retry.
         } finally {
           buf.jobsInFlightOffsets.delete(pageStart);
+          updateBgLoadingIndicator();
         }
       })();
     }
@@ -742,10 +750,14 @@ export function startApp() {
     buf.running = true;
     updateBgLoadingIndicator();
     try {
+      const queueTab = snapshot?.queues.find((q) => q.id === buf.queueId) ?? null;
+      const deferEncodeRows = Boolean(
+        queueTab && activeMode(queueTab) === "encode" && activeEncodeSubView(queueTab) === "list",
+      );
       const batchSize = 5000;
       const visiblePageSize = 500;
       let cursor = 0;
-      while (!buf.cancelled && !buf.jobsDone && cursor < buf.totalCount) {
+      while (!deferEncodeRows && !buf.cancelled && !buf.jobsDone && cursor < buf.totalCount) {
         const batchEnd = Math.min(buf.totalCount, cursor + batchSize);
         let hasMissing = false;
         let overlapsVisibleInFlight = false;
@@ -800,6 +812,9 @@ export function startApp() {
       }
       if (!buf.cancelled && buf.jobsDone) {
         const aq = activeQueue();
+        if (aq && aq.id === buf.queueId && activeMode(aq) === "encode" && activeEncodeSubView(aq) === "queue") {
+          renderTabQueueView(aq, getLoadedJobsFromBuffer(buf));
+        }
         if (aq && aq.id === buf.queueId && activeMode(aq) === "explore") {
           renderExploreView(aq, activeQueueJobs());
         }
@@ -813,7 +828,6 @@ export function startApp() {
           scheduleVirtualWindowRender(true);
         }
       }
-      const queueTab = snapshot?.queues.find((q) => q.id === buf.queueId) ?? null;
       const shouldPrefetchDedupe = queueTab ? activeMode(queueTab) === "organize" : false;
       while (shouldPrefetchDedupe && !buf.cancelled && !buf.dedupeDone) {
         if (buf.dedupeGroups.length >= buf.totalDedupeGroups) {
@@ -864,6 +878,8 @@ export function startApp() {
       updateBgLoadingIndicator();
       return;
     }
+    const encodePageCache = pagedJobsByKey.get(`encode:${qId}`);
+    if (encodePageCache?.search) pagedJobsByKey.delete(`encode:${qId}`);
     for (const b of bgBuffersByQueue.values()) {
       if (b.queueId !== qId) b.cancelled = true;
     }
@@ -938,7 +954,12 @@ export function startApp() {
       lastOrgLargestVirtualRange = null;
     }
     updateBgLoadingIndicator();
-    if (!buf.running && (!buf.jobsDone || !buf.dedupeDone)) {
+    const activeQ = activeQueue();
+    const deferEncodeRows = Boolean(
+      activeQ?.id === buf.queueId && activeMode(activeQ) === "encode" && activeEncodeSubView(activeQ) === "list",
+    );
+    const shouldPrefetchDedupe = activeQ?.id === buf.queueId && activeMode(activeQ) === "organize";
+    if (!buf.running && ((!deferEncodeRows && !buf.jobsDone) || (shouldPrefetchDedupe && !buf.dedupeDone))) {
       void startBackgroundPrefetch(buf);
     }
   }
@@ -1976,7 +1997,10 @@ export function startApp() {
     if (!q) return;
     applySavedTabFilters(q.id);
     const mode = activeMode(q);
-    const jobs = activeQueueJobs();
+    const queueSubView = mode === "encode" && activeEncodeSubView(q) === "queue";
+    const queueBuf = queueSubView ? bgBuffersByQueue.get(q.id) : null;
+    const jobs = queueBuf ? getLoadedJobsFromBuffer(queueBuf) : activeQueueJobs();
+    if (queueSubView && queueBuf && !queueBuf.running && !queueBuf.jobsDone) void startBackgroundPrefetch(queueBuf);
     triggerBackgroundPosterWarm(q, jobs);
     renderDriveOfflineBanner(q.id);
     void refreshTabDriveStatus(q.id);
@@ -2799,9 +2823,37 @@ export function startApp() {
   $<HTMLButtonElement>("btn-empty-folder").onclick = pickFolder;
 
   $<HTMLButtonElement>("btn-forward-tab").onclick = () => openForwardModal();
-  $<HTMLButtonElement>("btn-delete-selected").onclick = () => {
-    const jobs = activeQueueJobs().filter((j) => checkedJobIds.has(j.id));
-    confirmAndDeleteJobSources(jobs);
+  let loadingDeleteSelection = false;
+  $<HTMLButtonElement>("btn-delete-selected").onclick = async (event) => {
+    if (loadingDeleteSelection) return;
+    const q = activeQueue();
+    if (!q) return;
+    loadingDeleteSelection = true;
+    const button = event.currentTarget as HTMLButtonElement;
+    const label = button.textContent;
+    button.disabled = true;
+    try {
+      const byId = new Map<string, JobRecord>();
+      for (const job of activeQueueJobs()) if (checkedJobIds.has(job.id)) byId.set(job.id, job);
+      for (const job of bgBuffersByQueue.get(q.id)?.jobsById.values() ?? []) {
+        if (checkedJobIds.has(job.id)) byId.set(job.id, job);
+      }
+      const missing = Array.from(checkedJobIds).filter((id) => !byId.has(id));
+      for (let offset = 0; offset < missing.length; offset += 20) {
+        const batch = await Promise.all(missing.slice(offset, offset + 20).map((jobId) =>
+          invoke<JobRecord | null>("get_job_detail", { jobId }).catch(() => null)
+        ));
+        for (const job of batch) if (job?.queue_id === q.id) byId.set(job.id, job);
+        button.textContent = `Loading ${Math.min(missing.length, offset + batch.length).toLocaleString()} / ${missing.length.toLocaleString()}…`;
+      }
+      confirmAndDeleteJobSources(Array.from(checkedJobIds, (id) => byId.get(id)).filter((job): job is JobRecord => Boolean(job)));
+    } catch (err) {
+      showToast(`Could not load the selected videos: ${String(err)}`, "warn");
+    } finally {
+      loadingDeleteSelection = false;
+      button.disabled = false;
+      if (label) button.textContent = label;
+    }
   };
 
   let startingQueueAction = false;
@@ -2979,22 +3031,63 @@ export function startApp() {
       }
     }
   });
-  $<HTMLButtonElement>("btn-sel-non-modern").onclick = () => {
-    const jobs = encodeCtrl.filterEncodeJobs(activeQueueJobs());
-    checkedJobIds.clear();
-    lastEncodeCheckedId = null;
-    let count = 0;
-    for (const j of jobs) {
-      const info = jobVideoInfo(j);
-      if (isEncodeSelectableJob(j) && ["listed", "canceled"].includes(j.status) && j.probe && !isModernCodec(info.codec)) {
-        checkedJobIds.add(j.id);
-        count++;
+  let selectingNonModern = false;
+  $<HTMLButtonElement>("btn-sel-non-modern").onclick = async (event) => {
+    if (selectingNonModern) return;
+    const q = activeQueue();
+    if (!q) return;
+    selectingNonModern = true;
+    const button = event.currentTarget as HTMLButtonElement;
+    const originalLabel = button.textContent || "Select Non-HEVC/AV1";
+    button.disabled = true;
+    try {
+      button.textContent = "Checking files…";
+      const candidates: string[] = [];
+      const summary = snapshot?.tab_job_summaries?.[q.id];
+      if (snapshot?.jobs_paged && q.id === snapshot.active_queue_id && summary) {
+        const total = summary.total_count;
+        for (let offset = 0; offset < total; offset += 5000) {
+          const page = await invoke<TabJobRowsPage>("get_tab_job_rows_page", {
+            queueId: q.id,
+            sortBy: "position",
+            sortDesc: false,
+            search: null,
+            offset,
+            limit: 5000,
+          });
+          for (const row of page.items) {
+            const codec = row.video_codec || "";
+            if (["listed", "canceled"].includes(row.status) && codec && !isModernCodec(codec)) {
+              candidates.push(row.id);
+            }
+          }
+          button.textContent = `Checking ${Math.min(total, offset + page.items.length).toLocaleString()} / ${total.toLocaleString()}…`;
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          if (page.items.length === 0) break;
+        }
+      } else {
+        for (const j of encodeCtrl.filterEncodeJobs(activeQueueJobs())) {
+          const info = jobVideoInfo(j);
+          if (isEncodeSelectableJob(j) && ["listed", "canceled"].includes(j.status) && j.probe && !isModernCodec(info.codec)) {
+            candidates.push(j.id);
+          }
+        }
       }
+      checkedJobIds.clear();
+      candidates.forEach((id) => checkedJobIds.add(id));
+      lastEncodeCheckedId = candidates.at(-1) ?? null;
+      persistCheckedJobsForQueue(q.id);
+      syncEncodeSelectionUi();
+      renderActionBar();
+      renderSidebar();
+      showToast(`Selected ${candidates.length.toLocaleString()} non-HEVC/AV1 file${candidates.length === 1 ? "" : "s"}.`, "info");
+    } catch (err) {
+      showToast(String(err), "warn");
+    } finally {
+      selectingNonModern = false;
+      button.disabled = false;
+      button.textContent = originalLabel;
     }
-    syncEncodeSelectionUi();
-    renderActionBar();
-    renderSidebar();
-    showToast(`Selected ${count} non-HEVC/AV1 file${count === 1 ? "" : "s"}.`, "info");
   };
   $<HTMLButtonElement>("btn-desel-all").onclick = () => {
     checkedJobIds.clear();

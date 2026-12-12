@@ -69,6 +69,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub struct MediaShackApp {
+    #[cfg(all(test, feature = "queue-benchmark"))]
+    pub(in crate::ui) force_queue_render_for_benchmark: bool,
     pub(in crate::ui) backend: Arc<Backend>,
     /// Lightweight metadata snapshot (<1 ms, zero `jobs` rows).
     pub(in crate::ui) meta: Option<UiMetaSnapshot>,
@@ -77,6 +79,7 @@ pub struct MediaShackApp {
     /// Switching back to an already-opened tab hits RAM directly with zero SQLite queries.
     pub(in crate::ui) tab_rows_cache: HashMap<String, Arc<Vec<JobRowSummary>>>,
     pub(in crate::ui) loading_tab_id: Option<String>,
+    pub(in crate::ui) tab_rows_load_gen: HashMap<String, u64>,
     pub(super) last_load_ms: f64,
     pub(super) last_from_cache: bool,
     pub(in crate::ui) selected_job_id: Option<String>,
@@ -86,6 +89,7 @@ pub struct MediaShackApp {
     pub(super) last_taskbar_progress: crate::ui::taskbar_progress::TaskbarProgressState,
     pub(super) is_generating_stress: bool,
     pub(super) is_rescanning: bool,
+    pub(super) delta_rescan_cancel: Option<Arc<AtomicBool>>,
     pub(super) lineage_expanded_tabs: HashSet<String>,
     pub(super) lineage_popover_open: bool,
     pub(super) armed_remove_source: Option<(String, std::time::Instant)>,
@@ -725,11 +729,14 @@ impl MediaShackApp {
             });
 
         let mut app = Self {
+            #[cfg(all(test, feature = "queue-benchmark"))]
+            force_queue_render_for_benchmark: false,
             backend: backend.clone(),
             meta: initial_meta,
             last_jobs_revision: initial_jobs_revision,
             tab_rows_cache,
             loading_tab_id: None,
+            tab_rows_load_gen: HashMap::new(),
             last_load_ms,
             last_from_cache: false,
             selected_job_id: None,
@@ -739,6 +746,7 @@ impl MediaShackApp {
             last_taskbar_progress: crate::ui::taskbar_progress::TaskbarProgressState::None,
             is_generating_stress: false,
             is_rescanning: false,
+            delta_rescan_cancel: None,
             lineage_expanded_tabs: HashSet::new(),
             lineage_popover_open: false,
             armed_remove_source: None,
@@ -901,6 +909,8 @@ impl MediaShackApp {
                 skip_confirm_replace_original_session: false,
                 skip_confirm_replace_larger_session: false,
                 replace_larger_modal: None,
+                replace_in_flight_sources: HashSet::new(),
+                probe_reload_in_flight_job_ids: HashSet::new(),
                 batch_resolve_open: false,
                 batch_resolve_confirm_perm_delete: false,
                 batch_resolve_job_ids: Vec::new(),
@@ -1697,11 +1707,14 @@ impl MediaShackApp {
         force: bool,
         cx: &mut Context<Self>,
     ) {
+        let qid = queue_id.to_string();
         if force {
             self.preview.poster_warmed_tabs.remove(queue_id);
         }
         if !force && self.tab_rows_cache.contains_key(queue_id) {
-            self.loading_tab_id = None;
+            if self.loading_tab_id.as_deref() == Some(queue_id) {
+                self.loading_tab_id = None;
+            }
             self.last_from_cache = true;
             self.last_load_ms = 0.0;
             self.rebuild_filtered_cache();
@@ -1711,7 +1724,11 @@ impl MediaShackApp {
             cx.notify();
             return;
         }
-        let qid = queue_id.to_string();
+        let generation = {
+            let generation = self.tab_rows_load_gen.entry(qid.clone()).or_default();
+            *generation = generation.wrapping_add(1);
+            *generation
+        };
         self.loading_tab_id = Some(qid.clone());
         self.last_from_cache = false;
         let backend = self.backend.clone();
@@ -1724,6 +1741,9 @@ impl MediaShackApp {
                 .await;
             let load_ms = started.elapsed().as_secs_f64() * 1000.0;
             let _ = this.update(cx, |app, cx| {
+                if app.tab_rows_load_gen.get(&qid).copied() != Some(generation) {
+                    return;
+                }
                 if app.loading_tab_id.as_deref() == Some(qid.as_str()) {
                     app.loading_tab_id = None;
                 }
@@ -1972,6 +1992,10 @@ impl MediaShackApp {
 
 impl Render for MediaShackApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(all(test, feature = "queue-benchmark"))]
+        if self.force_queue_render_for_benchmark {
+            return self.render_queue_view(cx).into_any_element();
+        }
         self.sync_taskbar_progress(window);
         div()
             .relative()
@@ -2093,6 +2117,7 @@ impl Render for MediaShackApp {
                 el.child(self.render_message_center_popover(cx))
             })
             .children(self.render_context_menu(window, cx))
+            .into_any_element()
     }
 }
 

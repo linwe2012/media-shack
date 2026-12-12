@@ -1,6 +1,9 @@
 (() => {
   const params = new URLSearchParams(location.search);
   const size = params.get("size") || "smoke";
+  const replaceFixture = params.get("replace") === "1";
+  const allQueuedFixture = params.get("allQueued") === "1";
+  const variantFixture = params.get("variants") === "1";
   const paged = params.get("paged") === "1" || params.get("paged") === "true";
   const N = { smoke: 1000, "10k": 10000, "50k": 50000 }[size] || 1000;
   const TOTAL_BYTES = 1_000_000_000_000;
@@ -65,7 +68,7 @@
       dest_volume_id: "mock-volume",
       recipe: { ...recipe },
       compat_overrides: {},
-      status: i < 128 ? "queued" : "listed",
+      status: allQueuedFixture || i < 128 ? "queued" : "listed",
       status_reason: null,
       probe: {
         streams: [
@@ -119,6 +122,17 @@
       updated_at: 1_700_000_000 + i,
       completed_at: null,
     });
+  }
+  if (variantFixture && N > 500) {
+    for (const job of [jobs[499], jobs[500]]) {
+      job.source_path = jobs[498].source_path;
+      job.source_rel_path = jobs[498].source_rel_path;
+    }
+  }
+  if (replaceFixture && N > 0) {
+    jobs[N - 1].status = "completed";
+    jobs[N - 1].output_bytes = Math.max(1, Math.floor(jobs[N - 1].input_bytes * 0.62));
+    jobs[N - 1].completed_at = 1_700_001_000;
   }
   // A second queue references the same first 25 source records; it adds no physical bytes.
   for (let i = 0; i < Math.min(25, N); i++)
@@ -236,6 +250,12 @@
     scheduler_busy_reason: null,
   };
   const listeners = new Map();
+  let taskFixtures = [];
+  const taskListResponses = [];
+  const commandCalls = [];
+  const loadedMainIndexes = new Set(mainJobs.slice(0, 200).map((job) => job.position));
+  const pageRequests = [];
+  const searchQueries = [];
   const fire = (name, payload) =>
     (listeners.get(name) || []).forEach((fn) => {
       try {
@@ -274,7 +294,31 @@
     };
   }
   async function invoke(command, args = {}) {
+    commandCalls.push({ command, args });
     if (command === "get_snapshot") return snapshot;
+    if (command === "tasks_list") {
+      const response = taskListResponses.shift();
+      if (response) {
+        await new Promise((resolve) => setTimeout(resolve, response.delayMs));
+        return response.tasks;
+      }
+      return taskFixtures;
+    }
+    if (command === "get_replace_original_capabilities") return { supports_trash: true, trash_note: null };
+    if (command === "check_tab_drive_status") return { offline_mounts: [], offline_count: 0, total_checked: 1 };
+    if (command === "tasks_get_budgets") return {
+      cpu_workers: 2, gpu_concurrency: 1, disk_io_concurrency: 2,
+      max_ffmpeg_processes: 2, memory_limit_mb: 2048, cache_max_mb: 512,
+      throttle_analysis_while_transcoding: true,
+    };
+    if (command === "tasks_get_policy") return {
+      previews_enabled: true, previews_paused: false,
+      probing_enabled: true, probing_paused: false,
+      analysis_enabled: true, analysis_paused: false,
+      ocr_enabled: true, ocr_paused: false,
+      scan_enabled: true, scan_paused: false,
+    };
+    if (command === "cache_get_stats") return { total_bytes: 0, budget_bytes: 0, file_count: 0 };
     if (command === "catalog_get_stats")
       return {
         total_assets: N,
@@ -345,15 +389,46 @@
       const limit = Number(args.limit || 200);
       const slice = list.slice(offset, offset + limit).map((j) => ({
         ...j,
+        video_codec: j.probe?.streams?.find((s) => s.codec_type === "video")?.codec_name ?? null,
+        video_width: j.probe?.streams?.find((s) => s.codec_type === "video")?.width ?? null,
+        video_height: j.probe?.streams?.find((s) => s.codec_type === "video")?.height ?? null,
+        duration_secs: j.probe?.format?.duration_secs ?? null,
+        bitrate_bps: j.probe?.streams?.find((s) => s.codec_type === "video")?.bit_rate ?? null,
         // Simulate lightweight paged row payload where full plan is omitted
         plan: null,
       }));
+      pageRequests.push({ command, queueId: args.queueId, offset, limit, returned: slice.length });
+      if (args.queueId === "queue-main" && args.sortBy === "position") {
+        for (const job of slice) loadedMainIndexes.add(job.position);
+      }
       return {
         queue_id: args.queueId,
         offset,
         limit,
         total_count: list.length,
+        total_bytes: list.reduce((sum, job) => sum + job.input_bytes, 0),
         rows: slice,
+        items: slice,
+      };
+    }
+    if (command === "get_tab_jobs_page") {
+      const list = jobs.filter((j) => j.queue_id === args.queueId);
+      const offset = Number(args.offset || 0);
+      const limit = Number(args.limit || 200);
+      const search = String(args.search || "").trim().toLowerCase();
+      const matches = search
+        ? list.filter((job) => `${job.source_rel_path} ${job.source_path}`.toLowerCase().includes(search))
+        : list;
+      const items = matches.slice(offset, offset + limit);
+      if (search) searchQueries.push({ queueId: args.queueId, search, offset, limit, returned: items.length, total: matches.length });
+      pageRequests.push({ command, queueId: args.queueId, offset, limit, returned: items.length });
+      return {
+        queue_id: args.queueId,
+        total_count: matches.length,
+        total_bytes: matches.reduce((sum, job) => sum + job.input_bytes, 0),
+        offset,
+        limit,
+        items,
       };
     }
     if (command === "enqueue_jobs") {
@@ -461,6 +536,11 @@
       .length,
     renderedRows: document.querySelectorAll("#queue-rows tbody tr.tc-row")
       .length,
+    loadedRows: loadedMainIndexes.size,
+    loadedTailPositions: [...loadedMainIndexes].sort((a, b) => a - b).slice(-8),
+    totalQueueRows: mainJobs.length,
+    paged,
+    pageRequests: pageRequests.length,
     totalJobs: jobs.length,
     sharedRecords: Math.min(25, N),
     uniquePhysicalBytes: logicalBytes,
@@ -471,22 +551,23 @@
     lastSearchMs: timing.lastSearchMs,
     searchCount: timing.searchCount,
   });
-  const find = (needle) => {
+  const find = async (needle) => {
     const input = document.getElementById("enc-search-input");
     if (!input) return { found: false, reason: "search input unavailable" };
     const started = performance.now();
     input.value = needle;
     input.dispatchEvent(new Event("input", { bubbles: true }));
-    const rows = [...document.querySelectorAll("#queue-rows tbody tr.tc-row:not([hidden])")];
-    const row = rows.find(
-      (r) =>
-        r.textContent.includes(needle) ||
-        r.getAttribute("data-job-id")?.includes(needle),
-    );
-    if (row) {
-      row.scrollIntoView({ block: "center" });
-      row.click();
+    const deadline = performance.now() + 15000;
+    let row = null;
+    while (needle && performance.now() < deadline) {
+      row = [...document.querySelectorAll("#queue-rows tbody tr.tc-row:not([hidden])")].find(
+        (r) => r.textContent.includes(needle) || r.getAttribute("data-job-id")?.includes(needle),
+      ) || null;
+      if (row) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
     }
+    const rows = [...document.querySelectorAll("#queue-rows tbody tr.tc-row:not([hidden])")];
+    if (row) { row.scrollIntoView({ block: "center" }); row.click(); }
     const result = {
       found: !!row,
       visibleRows: rows.length,
@@ -539,14 +620,36 @@
     ready,
     metrics: metric,
     setScenario,
+    waitForAllRowsLoaded: async (timeoutMs = 180000) => {
+      const started = Date.now();
+      while (loadedMainIndexes.size < mainJobs.length && Date.now() - started < timeoutMs) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      return {
+        complete: loadedMainIndexes.size >= mainJobs.length,
+        loadedRows: loadedMainIndexes.size,
+        totalRows: mainJobs.length,
+        pageRequests: pageRequests.slice(),
+        elapsedMs: Date.now() - started,
+      };
+    },
+    pageRequests,
     find,
     search: (s) => find(s),
+    emit: (name, payload = null) => fire(name, payload),
+    setRepairFixture: (jobId, status) => {
+      snapshot.tab_repair_items[jobId] = { status, output_path: null, output_bytes: null, diagnosis: null, error: null };
+    },
+    queueTaskListResponse: (tasks, delayMs) => taskListResponses.push({ tasks, delayMs }),
+    setTaskFixtures: (tasks) => { taskFixtures = tasks; },
+    commandCalls,
     stop: () => {
       if (churnTimer) clearInterval(churnTimer);
       churnTimer = null;
     },
     paged,
     enqueuedCalls,
+    searchQueries,
     data: { queues, jobs, snapshot },
   };
 })();

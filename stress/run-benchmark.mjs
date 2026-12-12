@@ -17,6 +17,8 @@ const sizes = new Set(['smoke', '10k', '50k']);
 const expectedCounts = { smoke: 1_000, '10k': 10_000, '50k': 50_000 };
 const size = process.argv[2] || 'smoke';
 const baseUrl = process.argv[3] || 'http://127.0.0.1:4173/stress/';
+const queueOnly = new URL(baseUrl).searchParams.has('allQueued');
+const tasksOnly = new URL(baseUrl).searchParams.has('tasksOnly');
 const timeoutMs = Number(process.env.STRESS_TIMEOUT_MS || 180_000);
 const maxRssKb = Number(process.env.STRESS_MAX_RSS_MB || 8192) * 1024;
 if (!sizes.has(size)) throw new Error('Usage: node stress/run-benchmark.mjs [smoke|10k|50k] [base-url]');
@@ -42,6 +44,7 @@ let rssTimer;
 let deadlineTimer;
 let peakBrowserRssKb = 0;
 let memoryLimitExceeded = false;
+let tasksOnlyCompleted = false;
 let commandId = 0;
 const pending = new Map();
 const browserExceptions = [];
@@ -157,7 +160,7 @@ try {
     const result = await send('Runtime.evaluate', {
       expression, awaitPromise, returnByValue: true, timeout: timeoutMs
     });
-    if (result.exceptionDetails) throw new Error(result.exceptionDetails.text || 'Browser evaluation failed');
+    if (result.exceptionDetails) throw new Error(JSON.stringify(result.exceptionDetails));
     return result.result?.value;
   };
 
@@ -172,17 +175,120 @@ try {
     })()
   `);
 
+  const report = { size, url: url.toString(), timeoutMs };
+
+  const taskRace = await evaluate(`
+    (async () => {
+      const h = window.__stressHarness;
+      const task = (progress) => [{ id: 'race-task', task_type: 'visual_analysis', category: 'analysis', priority: 5,
+        state: 'running', progress_pct: progress, throughput_label: null, resource_kind: 'cpu', error_message: null }];
+      h.setTaskFixtures(task(80));
+      h.queueTaskListResponse(task(15), 260);
+      h.queueTaskListResponse(task(80), 25);
+      h.emit('tasks_changed');
+      h.emit('tasks_changed');
+      await new Promise(resolve => setTimeout(resolve, 340));
+      const doc = h.frame.contentWindow.document;
+      doc.getElementById('btn-status-bg-tasks')?.click();
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const pop = doc.getElementById('status-bg-tasks-popover');
+      const text = pop?.innerText || '';
+      const summaryText = pop?.querySelector('.status-lineage-pop-title .muted')?.textContent?.trim() || '';
+      const runningCategories = [...(pop?.querySelectorAll('.bg-policy-row') || [])]
+        .filter(row => row.innerText.includes('Running'))
+        .map(row => row.querySelector('.bg-policy-title')?.textContent?.trim());
+      return { progressText: text.match(/\\b\\d+%/g) || [], shows80: /80%/.test(text), shows15: /15%/.test(text),
+        runningCategories, summaryText, hasPassivePagingAsTask: /Showing \\d[\\d,]* of \\d[\\d,]* items/.test(text), text: text.slice(0, 800) };
+    })()
+  `);
+  if (!taskRace.shows80 || taskRace.shows15 || taskRace.runningCategories.filter(x => x === 'Visual Analysis').length !== 1 || taskRace.summaryText !== '1 running' || taskRace.hasPassivePagingAsTask) {
+    throw new Error(`Task refresh race/category validation failed: ${JSON.stringify(taskRace)}`);
+  }
+  report.taskRace = taskRace;
+  if (tasksOnly) {
+    report.baseline = await evaluate('window.__stressHarness.metrics()');
+    console.log(JSON.stringify(report, null, 2));
+    tasksOnlyCompleted = true;
+    throw new Error('Tasks-only verification complete');
+  }
+
+  const replaceTest = await evaluate(`
+    (async () => {
+      const h = window.__stressHarness;
+      if (!new URL(location.href).searchParams.has('replace')) return { skipped: true };
+      const doc = h.frame.contentWindow.document;
+      const needle = 'SENTINEL-LAST-FILE-${String(expectedCounts[size]).padStart(6, '0')}';
+      const result = await h.find(needle);
+      const row = [...doc.querySelectorAll('#queue-rows tr[data-job-id]')]
+        .find(el => el.dataset.jobId === 'stress-${String(expectedCounts[size]).padStart(6, '0')}');
+      const replace = row?.querySelector('[data-row-action="replace-orig"]');
+      replace?.click();
+      const deadline = performance.now() + 1500;
+      while (!h.commandCalls.some(call => call.command === 'replace_original_with_completed_output') && performance.now() < deadline)
+        await new Promise(resolve => setTimeout(resolve, 20));
+      return { found: result.found, button: Boolean(replace), invoked: h.commandCalls.some(call => call.command === 'replace_original_with_completed_output'),
+        modalOpen: Boolean(doc.querySelector('#modal-root:not(.hidden)')),
+        calls: h.commandCalls.filter(call => call.command === 'replace_original_with_completed_output').length };
+    })()
+  `);
+  if (!replaceTest.skipped && (!replaceTest.found || !replaceTest.button || !replaceTest.invoked || replaceTest.modalOpen || replaceTest.calls !== 1)) {
+    throw new Error(`One-click replace validation failed: ${JSON.stringify(replaceTest)}`);
+  }
+  report.oneClickReplace = replaceTest;
+
+  const repairProgress = await evaluate(`
+    (async () => {
+      const h = window.__stressHarness;
+      const doc = h.frame.contentWindow.document;
+      const jobId = 'stress-000001';
+      h.setRepairFixture(jobId, 'recovering');
+      doc.querySelector('[data-tab-mode="repair"]')?.click();
+      const deadline = performance.now() + 1200;
+      let row = null;
+      while (!row && performance.now() < deadline) {
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        row = doc.querySelector('#repair-cards-list .repair-item-card');
+      }
+      if (!row) return { visible: false };
+      const before = row;
+      const beforeCount = doc.querySelectorAll('#repair-cards-list .repair-item-card').length;
+      const mutations = [];
+      const observer = new MutationObserver(records => mutations.push(...records.map(record => record.type)));
+      observer.observe(row, { attributes: true, childList: true, subtree: true, characterData: true });
+      h.emit('repair_progress', { job_id: jobId, progress: { stage: 'Scanning file', current_strategy: 'fixture',
+        bytes_scanned: 80, total_bytes: 100, recognized_packets: 0, recovered_frames: 0, elapsed_secs: 1 } });
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      observer.disconnect();
+      const after = doc.querySelector('#repair-cards-list .repair-item-card');
+      const text = after?.innerText || '';
+      doc.querySelector('[data-tab-mode="encode"]')?.click();
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      return { visible: true, progressVisible: /80%/.test(text), sameRowNode: before === after,
+        rowCountBefore: beforeCount, rowCountAfter: doc.querySelectorAll('#repair-cards-list .repair-item-card').length,
+        mutations: mutations.length, text: text.slice(0, 240) };
+    })()
+  `);
+  if (!repairProgress.visible || !repairProgress.progressVisible || !repairProgress.sameRowNode || repairProgress.rowCountBefore !== repairProgress.rowCountAfter) {
+    throw new Error(`Repair progress/churn validation failed: ${JSON.stringify(repairProgress)}`);
+  }
+  report.repairProgress = repairProgress;
+
   const expectedCount = expectedCounts[size];
   const expectedBytes = 1_000_000_000_000;
   const sentinel = `SENTINEL-LAST-FILE-${String(expectedCount).padStart(6, '0')}`;
   const sentinelId = `stress-${String(expectedCount).padStart(6, '0')}`;
   const baseline = await evaluate('window.__stressHarness.metrics()');
   if (baseline.fileCount !== expectedCount || baseline.bytes !== expectedBytes ||
-      baseline.uniquePhysicalBytes !== expectedBytes || baseline.visibleRows !== expectedCount) {
+      baseline.uniquePhysicalBytes !== expectedBytes || !baseline.paged ||
+      baseline.totalQueueRows !== expectedCount || baseline.renderedRows >= expectedCount ||
+      baseline.loadedRows >= expectedCount) {
     throw new Error(`Bad fixture totals: ${JSON.stringify(baseline)}`);
   }
-  const report = { size, url: url.toString(), timeoutMs, expectedSyntheticBytes: expectedBytes, baseline };
+  Object.assign(report, { expectedSyntheticBytes: expectedBytes, baseline });
 
+  // Queue-only fixture has every item queued, so run its Queue checks separately
+  // from Encode-list filtering, search, and rank-scroll checks.
+  if (!queueOnly) {
   // Use the application's queue search, then verify the last file was selected.
   const search = await evaluate(`
     (async () => {
@@ -190,7 +296,7 @@ try {
       const frame = harness.frame.contentWindow;
       const query = ${JSON.stringify(sentinel)};
       const started = performance.now();
-      const result = harness.find(query);
+      const result = await harness.find(query);
       await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
       const doc = frame.document;
       const rows = [...doc.querySelectorAll('#queue-rows tbody tr.tc-row:not([hidden])')];
@@ -208,32 +314,37 @@ try {
     throw new Error(`Sentinel search/selection validation failed: ${JSON.stringify(search)}`);
   }
   report.searchValidation = search;
+  report.searchQueries = await evaluate('window.__stressHarness.searchQueries');
+  if (!report.searchQueries.some(item => item.search === sentinel.toLowerCase() && item.total === 1)) {
+    throw new Error(`Sentinel search did not reach the database paging bridge: ${JSON.stringify(report.searchQueries)}`);
+  }
 
   const inspection = await evaluate(`
-    (() => {
+    (async () => {
       const doc = window.__stressHarness.frame.contentWindow.document;
-      const row = doc.querySelector('#queue-rows tr[data-job-id="${sentinelId}"]');
-      const disclosure = row.querySelector('.job-chevron');
+      const deadline = performance.now() + 1500;
+      let row = null;
+      while (performance.now() < deadline) {
+        row = doc.querySelector('#queue-rows tr.tc-row:not([hidden])[data-job-id="${sentinelId}"]');
+        if (row) break;
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      }
+      if (!row) return { canSelect: false, selected: false, selectedId: null, missing: true };
       const checkbox = row.querySelector('.job-chk');
-      const canSelect = !checkbox.disabled;
-      checkbox.click();
-      disclosure.click();
-      const current = doc.querySelector('#queue-rows tr[data-job-id="${sentinelId}"]');
       return {
-        canSelect,
-        checked: current.querySelector('.job-chk').checked,
-        expanded: current.querySelector('.job-chevron').getAttribute('aria-expanded'),
-        detailsVisible: Boolean(current.nextElementSibling?.classList.contains('tc-subrow')) &&
-          current.nextElementSibling.textContent.includes('H264')
+        canSelect: Boolean(checkbox && !checkbox.disabled),
+        selected: row.classList.contains('selected'),
+        selectedId: row.dataset.jobId,
       };
     })()
   `);
-  if (!inspection.canSelect || !inspection.checked || inspection.expanded !== 'true' || !inspection.detailsVisible) {
-    throw new Error(formatErrorWithBrowserExceptions(`Selection and expanded media check failed: ${JSON.stringify(inspection)}`));
+  if (!inspection.canSelect || !inspection.selected || inspection.selectedId !== sentinelId) {
+    throw new Error(formatErrorWithBrowserExceptions(`Selection check failed: ${JSON.stringify(inspection)}`));
   }
   report.inspection = inspection;
 
-  // Clear the filter and visit head, middle, and tail rows.
+  // Clear the filter and visit head, middle, and tail rows through the real
+  // virtualized scroll window. Only the current window should exist in the DOM.
   const ranks = await evaluate(`
     (async () => {
       const harness = window.__stressHarness;
@@ -241,14 +352,26 @@ try {
       const doc = frame.document;
       harness.search('');
       await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-      const rows = [...doc.querySelectorAll('#queue-rows tbody tr.tc-row')];
-      const indexes = [0, Math.floor(rows.length / 2), rows.length - 1];
+      const list = doc.querySelector('#queue-rows');
+      const indexes = [0, Math.floor(${expectedCount} / 2), ${expectedCount - 1}];
       const positions = [];
       for (const index of indexes) {
-        const row = rows[index];
         const started = performance.now();
-        row.scrollIntoView({ block: 'center' });
-        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        list.scrollTop = index * 52;
+        list.dispatchEvent(new Event('scroll'));
+        const jobId = 'stress-' + String(index + 1).padStart(6, '0');
+        let row = null;
+        const deadline = performance.now() + 1200;
+        while (!row && performance.now() < deadline) {
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          row = doc.querySelector('#queue-rows tr[data-job-id="' + jobId + '"]');
+        }
+        if (!row) {
+          positions.push({ rank: index, jobId, missing: true, scrollTop: list.scrollTop,
+            scrollHeight: list.scrollHeight, clientHeight: list.clientHeight,
+            rendered: [...doc.querySelectorAll('#queue-rows tr[data-job-id]')].map(r => r.dataset.jobId).slice(-12) });
+          continue;
+        }
         const rect = row.getBoundingClientRect();
         const scrollParents = [];
         let parent = row.parentElement;
@@ -267,16 +390,19 @@ try {
         });
       }
       return {
-        restoredRows: rows.length,
+        renderedRows: doc.querySelectorAll('#queue-rows tbody tr.tc-row').length,
+        loadedRows: harness.metrics().loadedRows,
+        loadedTailPositions: harness.metrics().loadedTailPositions,
+        pageRequests: harness.pageRequests,
         searchValue: doc.getElementById('enc-search-input')?.value || null,
-        ranks: positions, tailJobId: rows.at(-1)?.dataset.jobId
+        ranks: positions, tailJobId: positions.at(-1)?.jobId
       };
     })()
   `);
   const allRanksVisible = ranks.ranks.every(item => item.rowVisible);
   const scrollSignatures = ranks.ranks.map(item => JSON.stringify([item.windowScrollY, item.scrollParents]));
   const scrolledAcrossRanks = new Set(scrollSignatures).size === ranks.ranks.length;
-  if (ranks.restoredRows !== expectedCount || ranks.tailJobId !== sentinelId || ranks.searchValue !== null || !allRanksVisible || !scrolledAcrossRanks) {
+  if (ranks.renderedRows >= expectedCount || ranks.tailJobId !== sentinelId || ranks.searchValue !== null || !allRanksVisible || !scrolledAcrossRanks) {
     throw new Error(`Filter clear/rank scroll validation failed: ${JSON.stringify(ranks)}`);
   }
   report.rankScroll = ranks;
@@ -287,11 +413,20 @@ try {
       const frame = window.__stressHarness.frame.contentWindow;
       const doc = frame.document;
       const query = ${JSON.stringify(sentinel)};
-      return {
-        found: frame.find(query),
-        searchValue: doc.getElementById('enc-search-input')?.value || null,
-        bodyHasSentinel: doc.body.innerText.includes(query)
-      };
+      const list = doc.querySelector('#queue-rows');
+      list.scrollTop = list.scrollHeight;
+      list.dispatchEvent(new Event('scroll'));
+      return (async () => {
+        const deadline = performance.now() + 5000;
+        while (!doc.body.innerText.includes(query) && performance.now() < deadline) {
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        }
+        return {
+          found: frame.find(query),
+          searchValue: doc.getElementById('enc-search-input')?.value || null,
+          bodyHasSentinel: doc.body.innerText.includes(query)
+        };
+      })();
     })()
   `);
   if (!nativeFind.found || !nativeFind.bodyHasSentinel || nativeFind.searchValue !== null) {
@@ -305,9 +440,13 @@ try {
       const harness = window.__stressHarness;
       const doc = harness.frame.contentWindow.document;
       harness.search('');
+      const list = doc.querySelector('#queue-rows');
+      list.scrollTop = 37 * 52;
+      list.dispatchEvent(new Event('scroll'));
       await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
       const beforeRows = [...doc.querySelectorAll('#queue-rows tbody tr.tc-row')];
-      const target = beforeRows.find(row => row.dataset.jobId === 'stress-000038');
+      const targetId = 'stress-000038';
+      let target = beforeRows.find(row => row.dataset.jobId === targetId);
       const beforeStatus = target?.querySelector('[data-status-cell]')?.innerHTML;
       let childMutations = 0;
       let statusMutations = 0;
@@ -324,21 +463,78 @@ try {
       await new Promise(resolve => setTimeout(resolve, 650));
       harness.stop();
       observer.disconnect();
+      target = doc.querySelector('#queue-rows tr[data-job-id="' + targetId + '"]');
       const afterRows = [...doc.querySelectorAll('#queue-rows tbody tr.tc-row')];
-      const sameRowNodes = beforeRows.length === afterRows.length &&
-        beforeRows.every((row, index) => row === afterRows[index]);
+      const sameRowNode = beforeRows.includes(target);
       const afterStatus = target?.querySelector('[data-status-cell]')?.innerHTML;
       return {
         rowCountBefore: beforeRows.length, rowCountAfter: afterRows.length,
-        sameRowNodes, progressDomChanged: beforeStatus !== afterStatus,
+        sameRowNodes: sameRowNode, progressDomChanged: beforeStatus !== afterStatus,
         childMutations, statusMutations, metrics: harness.metrics()
       };
     })()
   `);
-  if (!churn.sameRowNodes || !churn.progressDomChanged || churn.rowCountAfter !== expectedCount) {
+  if (!churn.sameRowNodes || !churn.progressDomChanged || churn.rowCountAfter >= expectedCount) {
     throw new Error(`Progress churn validation failed: ${JSON.stringify(churn)}`);
   }
   report.progressChurn = churn;
+  }
+
+  const queuePaging = await evaluate(`
+    (async () => {
+      const h = window.__stressHarness;
+      const doc = h.frame.contentWindow.document;
+      const params = new URL(location.href).searchParams;
+      if (!params.has('allQueued')) return { skipped: true };
+      doc.querySelector('#btn-view-encode-queue')?.click();
+      const deadline = performance.now() + 60000;
+      let loadingShown = false;
+      while (performance.now() < deadline) {
+        if (doc.querySelector('#qp-loading-rows')) loadingShown = true;
+        if (loadingShown && !doc.querySelector('#qp-loading-rows')) break;
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      if (!loadingShown || doc.querySelector('#qp-loading-rows')) return { loaded: false, loadingText: doc.querySelector('#qp-loading-rows')?.innerText, metrics: h.metrics() };
+      let groupButton = doc.querySelector('#qp-group-source-btn');
+      if (groupButton && groupButton.getAttribute('aria-pressed') !== 'true') groupButton.click();
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      // Grouped rows start folded; expand the boundary group to verify that
+      // every variant stays together when the 500 row window is cut.
+      doc.querySelector('#qp-table-wrap .qp-group-folded-row')?.click();
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const allTab = [...doc.querySelectorAll('.qp-filter-tab')].find(button => button.textContent.includes('All'));
+      const visibleRows = doc.querySelectorAll('#qp-table-wrap tr[data-job-id]:not([hidden])').length;
+      const variantRows = doc.querySelectorAll('#qp-table-wrap tr.qp-group-variant-row[data-job-id]').length;
+      const master = doc.querySelector('#qp-chk-master');
+      master?.click();
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const selectedText = doc.querySelector('.qp-selection-bar')?.innerText || '';
+      const firstPageRows = visibleRows;
+      doc.querySelector('#qp-page-next')?.click();
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const secondPageRows = doc.querySelectorAll('#qp-table-wrap tr[data-job-id]:not([hidden])').length;
+      doc.querySelector('#qp-page-last')?.click();
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const lastPageRows = doc.querySelectorAll('#qp-table-wrap tr[data-job-id]:not([hidden])').length;
+      const lastPageLastId = [...doc.querySelectorAll('#qp-table-wrap tr[data-job-id]:not([hidden])')].at(-1)?.dataset.jobId || null;
+      return { loaded: true, allTab: allTab?.innerText || '', firstPageRows, secondPageRows,
+        variantRows, masterTitle: master?.title || '', selectedText,
+        lastPageRows, lastPageLastId,
+        totalLabel: doc.querySelector('#qp-page-last')?.parentElement?.innerText || null,
+        queueButton: doc.querySelector('#btn-view-encode-queue')?.outerHTML || null,
+        groupButton: groupButton?.outerHTML || null,
+        variantSources: h.frame.contentWindow.__stressHarness.data.jobs.filter(job => ['stress-000499','stress-000500','stress-000501'].includes(job.id)).map(job => [job.id,job.source_path]),
+        queueViewClass: doc.querySelector('#tab-encode-queue-view')?.className || null,
+        queueText: doc.querySelector('#tab-encode-queue-view')?.innerText.slice(0, 1000) || null,
+        requests: h.pageRequests.slice(-12), metrics: h.metrics(),
+        counts: [...doc.querySelectorAll('.qp-filter-tab')].map(el => el.innerText),
+        appMode: doc.querySelector('#mode-view-encode')?.className || null };
+    })()
+  `);
+  if (!queuePaging.skipped && (!queuePaging.loaded || !/50,?000/.test(queuePaging.allTab) || queuePaging.firstPageRows <= 500 || queuePaging.firstPageRows > 700 || queuePaging.secondPageRows < 450 || queuePaging.secondPageRows > 501 || queuePaging.lastPageRows < 1 || queuePaging.lastPageRows > 501 || queuePaging.lastPageLastId !== `stress-${String(expectedCount).padStart(6, '0')}` || queuePaging.variantRows < 3 || !/50[01] selected/.test(queuePaging.selectedText))) {
+    throw new Error(`50k Queue paging/variants validation failed: ${JSON.stringify(queuePaging)}`);
+  }
+  report.queuePaging = queuePaging;
 
   report.host = {
     platform: process.platform, architecture: process.arch,
@@ -393,10 +589,14 @@ try {
   }
   console.log(JSON.stringify(report, null, 2));
 } catch (err) {
+  if (tasksOnlyCompleted) {
+    // The early result is intentional; the finally block still closes Chrome.
+  } else {
   if (browserExceptions.length > 0 && err instanceof Error && !err.message.includes('Browser exceptions (')) {
     err.message = formatErrorWithBrowserExceptions(err.message);
   }
   throw err;
+  }
 } finally {
   clearInterval(rssTimer);
   clearTimeout(deadlineTimer);

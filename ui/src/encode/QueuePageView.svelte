@@ -37,13 +37,13 @@
     <div class="queue-page-header-left">
       <div class="qp-filter-tabs" role="tablist" aria-label="Filter queued jobs">
         <button type="button" class="qp-filter-tab" class:active={v.filter === "all"} onclick={() => v.onSelectFilter("all")}>
-          All <span class="qp-filter-cnt tabular-nums">{v.counts.all}</span>
+          All <span class="qp-filter-cnt tabular-nums">{v.isLoadingRows ? '…' : v.counts.all}</span>
         </button>
         <button type="button" class="qp-filter-tab" class:active={v.filter === "active"} onclick={() => v.onSelectFilter("active")}>
-          Active <span class="qp-filter-cnt tabular-nums">{v.counts.active}</span>
+          Active <span class="qp-filter-cnt tabular-nums">{v.isLoadingRows ? '…' : v.counts.active}</span>
         </button>
         <button type="button" class="qp-filter-tab" class:active={v.filter === "completed"} onclick={() => v.onSelectFilter("completed")}>
-          Done <span class="qp-filter-cnt tabular-nums">{v.counts.completed}</span>
+          Done <span class="qp-filter-cnt tabular-nums">{v.isLoadingRows ? '…' : v.counts.completed}</span>
         </button>
         <button
           type="button"
@@ -52,10 +52,10 @@
           title="Items awaiting your keep/replace decision or multi-codec comparison"
           onclick={() => v.onSelectFilter("actionable")}
         >
-          Actionable <span class="qp-filter-cnt tabular-nums">{v.counts.actionable}</span>
+          Actionable <span class="qp-filter-cnt tabular-nums">{v.isLoadingRows ? '…' : v.counts.actionable}</span>
         </button>
         <button type="button" class="qp-filter-tab" class:active={v.filter === "failed"} onclick={() => v.onSelectFilter("failed")}>
-          Stopped <span class="qp-filter-cnt tabular-nums" class:is-warn={v.counts.failed > 0}>{v.counts.failed}</span>
+          Stopped <span class="qp-filter-cnt tabular-nums" class:is-warn={v.counts.failed > 0}>{v.isLoadingRows ? '…' : v.counts.failed}</span>
         </button>
       </div>
       {#if v.sameVideoPath}
@@ -167,7 +167,7 @@
       </div>
 
       {#if v.checkedRecoverableCount === 0 && v.allRecoverableCount > 1}
-        <button type="button" id="qp-resolve-all" class="btn btn-sm btn-primary" onclick={() => v.onResolveAll()}>
+        <button type="button" id="qp-resolve-all" class="btn btn-sm btn-primary" disabled={!v.allRowsLoaded} onclick={() => v.onResolveAll()}>
           Resolve All ({v.allRecoverableCount})…
         </button>
       {/if}
@@ -175,6 +175,7 @@
         <button
           type="button"
           id="qp-retry-all"
+          disabled={!v.allRowsLoaded}
           class="btn btn-sm"
           class:btn-secondary={v.checkedRecoverableCount === 0 && v.allRecoverableCount > 1}
           class:btn-primary={!(v.checkedRecoverableCount === 0 && v.allRecoverableCount > 1)}
@@ -206,7 +207,7 @@
               id="qp-clear-finished"
               class="qp-row-menu-item"
               role="menuitem"
-              disabled={v.finishedCount === 0}
+              disabled={!v.allRowsLoaded || v.finishedCount === 0}
               title={v.finishedCount === 0 ? "No finished jobs to clear" : "Remove finished jobs from Queue"}
               onclick={() => { closeMenus(); v.onClearFinished(); }}
             >
@@ -218,7 +219,11 @@
     </div>
   </div>
 
-  {#if v.isActionableView}
+  {#if v.isLoadingRows}
+    <div id="qp-loading-rows" class="queue-empty-box muted" role="status">{v.loadingRowsLabel || 'Loading queue details…'}</div>
+  {/if}
+
+  {#if v.allRowsLoaded && v.isActionableView}
     <div class="qp-actionable-subbar" role="group" aria-label="Actionable filter">
       <div class="qp-actionable-seg" role="tablist" aria-label="Actionable view">
         <button
@@ -244,13 +249,14 @@
           Multiple Codec <span class="qp-filter-cnt tabular-nums">{v.visibleMultiCodecCount}</span>
         </button>
       </div>
-      {#if v.isMultiCodecView}
+  {#if v.allRowsLoaded && v.isMultiCodecView}
         <div class="inline-row" style="gap:10px;align-items:center;">
           {#if v.decidedUnusedCount > 0}
             <button
               type="button"
               id="qp-mc-clean-all-unused"
               class="btn btn-sm btn-danger-outline"
+              disabled={!v.allRowsLoaded}
               title="Delete all unused sibling outputs for videos that already have a decided replacement"
               onclick={() => v.onCleanAllUnused()}
             >
@@ -274,7 +280,7 @@
 
   <QueueTelemetryCard />
 
-  {#if v.checkedRemovableCount > 0}
+  {#if v.allRowsLoaded && v.checkedRemovableCount > 0}
     <div class="qp-selection-bar">
       <span class="tabular-nums" style="font-size:12px;font-weight:600;">{v.checkedRemovableCount} selected</span>
       <div class="inline-row" style="gap:6px;flex-wrap:wrap;">
@@ -320,7 +326,7 @@
     </div>
   {/if}
 
-  {#if v.isMultiCodecView}
+  {#if v.allRowsLoaded && v.isMultiCodecView}
     {#if v.multiCodecGroups.length === 0}
       <div class="queue-empty-box">
         <strong>{v.allMultiCodecCount === 0 ? "No files with multiple codecs yet" : "All multiple-codec files are decided"}</strong>
@@ -396,7 +402,7 @@
                   {#if row.replaceBtnKind === "done"}
                     <button type="button" class="btn btn-sm btn-replace-done" disabled title="This version replaced the original">Replaced</button>
                   {:else if row.replaceBtnKind === "pending_sibling"}
-                    <button type="button" class="btn btn-sm btn-secondary" disabled title="Finish or stop queued variants before replacing the source">Replace after variants finish</button>
+                    <button type="button" class="btn btn-sm btn-secondary" disabled title={row.replaceBtnTitle}>{row.replaceBtnLabel}</button>
                   {:else if row.replaceBtnKind === "active"}
                     <button
                       type="button"
@@ -414,6 +420,8 @@
         {/each}
       </div>
     {/if}
+  {:else if v.isLoadingRows}
+    <div class="queue-empty-box" role="status">{v.loadingRowsLabel || 'Loading queue details…'}</div>
   {:else if v.visibleCount === 0}
     <div class="queue-empty-box">
       <strong>{v.allQueuedCount === 0 ? "This tab's Queue is empty" : "No queued items match this filter"}</strong>
@@ -442,5 +450,19 @@
         />
       {/key}
     </div>
+    {#if v.pageCount > 1}
+      <div class="inline-row" style="justify-content:center;padding:10px;">
+        <button type="button" id="qp-page-previous" class="btn btn-sm btn-secondary" disabled={v.pageNumber <= 1} onclick={() => v.onPreviousPage()}>
+          Previous
+        </button>
+        <span class="muted tabular-nums">Page {v.pageNumber.toLocaleString()} of {v.pageCount.toLocaleString()} · {v.totalDisplayedRows.toLocaleString()} rows</span>
+        <button type="button" id="qp-page-next" class="btn btn-sm btn-secondary" disabled={v.pageNumber >= v.pageCount} onclick={() => v.onNextPage()}>
+          Next
+        </button>
+        <button type="button" id="qp-page-last" class="btn btn-sm btn-secondary" disabled={v.pageNumber >= v.pageCount} onclick={() => v.onLastPage()}>
+          Last
+        </button>
+      </div>
+    {/if}
   {/if}
 {/if}

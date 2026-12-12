@@ -49,7 +49,7 @@ impl MediaShackApp {
         &self,
         cols: QueuePageColWidths,
         vis: QueuePageVisibleCols,
-        selectable_visible_ids: Vec<String>,
+        selectable_visible_ids: Arc<Vec<String>>,
         all_vis_checked: bool,
         some_vis_checked: bool,
         cx: &mut Context<Self>,
@@ -97,11 +97,11 @@ impl MediaShackApp {
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if all_vis_checked || some_vis_checked {
-                                    for id in &selectable_visible_ids {
+                                    for id in selectable_visible_ids.iter() {
                                         this.transcode.queue_checked_ids.remove(id);
                                     }
                                 } else {
-                                    for id in &selectable_visible_ids {
+                                    for id in selectable_visible_ids.iter() {
                                         this.transcode.queue_checked_ids.insert(id.clone());
                                     }
                                 }
@@ -462,10 +462,8 @@ impl MediaShackApp {
                     .is_some_and(|p| !p.is_empty())));
         let jid_suspend = job.id.clone();
         let jid_retry_right = job.id.clone();
-        let can_replace_orig = job.status == JobStatus::Completed
-            && job.cleanup_outcome != CleanupOutcome::Trashed
-            && !job.destination_path.is_empty()
-            && job.destination_path != job.source_path;
+        let can_replace_orig = self.can_replace_original_now(&job);
+        let replacing_original = self.is_replace_in_flight_for_source(&job.source_path);
         let overflow_items = self.build_queue_row_menu_entries(&job, replaced_sibling.as_ref());
 
         // Error / Status reason subrow data
@@ -1416,8 +1414,16 @@ impl MediaShackApp {
                                                             this.queue_ui.highlighted_job_id = Some(target_id_click.clone());
                                                             this.queue_ui.highlight_gen = this.queue_ui.highlight_gen.wrapping_add(1);
                                                             let hl_gen = this.queue_ui.highlight_gen;
-                                                            let approx_y = ((target_rank.saturating_sub(1)) as f32 * 48.0).max(0.0);
-                                                            this.queue_ui.scroll_handle.set_offset(point(px(0.0), px(-approx_y)));
+                                                            if this.reveal_queue_job(&target_id_click).is_none() {
+                                                                let fallback_ix = target_rank.saturating_sub(1);
+                                                                let item_count = this.queue_ui.virtual_list_state.item_count();
+                                                                if fallback_ix < item_count {
+                                                                    this.queue_ui.virtual_list_state.scroll_to(ListOffset {
+                                                                        item_ix: fallback_ix,
+                                                                        offset_in_item: px(0.0),
+                                                                    });
+                                                                }
+                                                            }
                                                             cx.spawn(async move |weak, cx| {
                                                                 cx.background_executor()
                                                                     .timer(std::time::Duration::from_millis(2400))
@@ -1502,7 +1508,7 @@ impl MediaShackApp {
                                                         .opacity(0.58)
                                                         .text_size(px(10.5))
                                                         .text_color(Palette::muted())
-                                                        .child("Replaced")
+                                                        .child(if replacing_original { "Replacing…" } else { "Replaced" })
                                                         .into_any_element()
                                                 })
                                             })

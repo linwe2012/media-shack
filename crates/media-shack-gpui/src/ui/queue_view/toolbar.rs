@@ -9,7 +9,243 @@ use gpui_kit::component::scroll::{Scrollbar, ScrollbarAxis};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+
+#[derive(Clone)]
+enum VirtualQueueRow {
+    Group { group_idx: usize, source_key: String, job_indices: Vec<usize> },
+    Job(usize),
+}
+
+#[cfg(all(test, feature = "queue-benchmark"))]
+mod large_queue_render_benchmark {
+    use super::{CleanupOutcome, JobRecord, JobStatus, MediaShackApp};
+    use std::collections::HashSet;
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::Instant;
+
+    pub(super) static RENDERED_QUEUE_IDS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+    pub(super) fn clear_rendered_queue_ids() {
+        RENDERED_QUEUE_IDS.get_or_init(Default::default).lock().unwrap().clear();
+    }
+
+    pub(super) fn rendered_queue_ids() -> HashSet<String> {
+        RENDERED_QUEUE_IDS.get_or_init(Default::default).lock().unwrap().clone()
+    }
+
+    fn fixture_job(id: String, queue_id: &str, source: String, dest: String, position: i64) -> JobRecord {
+        JobRecord {
+            id,
+            queue_id: queue_id.to_string(),
+            batch_id: "50k-render-fixture".to_string(),
+            position,
+            source_path: source.clone(),
+            source_rel_path: std::path::Path::new(&source).file_name().unwrap().to_string_lossy().to_string(),
+            source_root: None,
+            source_fingerprint: None,
+            destination_path: dest,
+            dest_volume_id: None,
+            output_mode: crate::models::OutputMode::TemplateFolder,
+            replace_behavior: crate::models::ReplaceBehavior::AutoDeleteOriginal,
+            staged_path: None,
+            staged_bytes: None,
+            recipe: crate::models::EncodeRecipe::archive_balanced_default(),
+            compat_overrides: crate::models::CompatOverrides::default(),
+            status: JobStatus::Queued,
+            status_reason: None,
+            probe: None,
+            plan: None,
+            input_bytes: 1_000_000,
+            output_bytes: None,
+            output_fingerprint: None,
+            error_stage: None,
+            error_message: None,
+            diagnostics: None,
+            cleanup_policy: crate::models::CleanupPolicy::KeepOriginals,
+            cleanup_outcome: CleanupOutcome::None,
+            cleanup_error: None,
+            consent_id: None,
+            full_decode_verified: false,
+            min_savings_enabled: false,
+            min_savings_pct: 10.0,
+            min_savings_mb: 0.0,
+            tool_versions: None,
+            current_attempt_id: None,
+            encode_elapsed_secs: None,
+            created_at: position,
+            updated_at: position,
+            completed_at: None,
+        }
+    }
+
+    /// Exercises the real queue page renderer against the checked-in-style 50k fixture
+    /// shape. It only constructs UI records and labels; it never opens/probes media files.
+    fn run_queue_page_50k_fixture(cx: &mut gpui_kit::TestAppContext) {
+        let fixture = std::env::var_os("MEDIA_SHACK_50K_FIXTURE").map(std::path::PathBuf::from);
+        let originals = fixture.as_ref().map(|root| root.join("originals"));
+        let copies = fixture.as_ref().map(|root| root.join("copies"));
+        let has_fixture = originals.as_ref().is_some_and(|p| p.is_dir())
+            && copies.as_ref().is_some_and(|p| p.is_dir());
+        let originals = originals.unwrap_or_else(|| std::path::PathBuf::from("/fixture/originals"));
+        let copies = copies.unwrap_or_else(|| std::path::PathBuf::from("/fixture/copies"));
+        let unique = format!(
+            "media-shack-gpui-50k-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        );
+        let db_dir = std::env::temp_dir().join(unique);
+        let _ = std::fs::remove_dir_all(&db_dir);
+        std::fs::create_dir_all(&db_dir).unwrap();
+        let backend = Arc::new(crate::backend::Backend::new_for_test(db_dir.clone()).unwrap());
+        backend
+            .create_queue_tab(Some("50k render fixture".to_string()), Some(crate::models::TabType::Encode))
+            .unwrap();
+
+        let (view, cx) = cx.add_window_view(move |window, cx| MediaShackApp::new(backend, window, cx));
+        let mut qid_cell = String::new();
+        view.update(cx, |app, cx| {
+            let qid = app.active_queue_id();
+            qid_cell = qid.clone();
+            if let Some(meta) = app.meta.as_mut() {
+                if let Some(tab) = meta.queues.iter_mut().find(|tab| tab.id == qid) {
+                    tab.tab_type = crate::models::TabType::Encode;
+                }
+            }
+            app.library_view_active = false;
+            app.settings.settings_open = false;
+            app.transcode.stats_view_active = false;
+            app.force_queue_render_for_benchmark = true;
+            app.loading_tab_id = None;
+            let mut jobs = Vec::with_capacity(50_000);
+            for n in 0..25_000 {
+                let name = originals.join(format!("clip-{n:05}.mp4"));
+                let output = copies.join(format!("clip-{n:05}.mp4"));
+                let src = name.to_string_lossy().to_string();
+                let dest = output.to_string_lossy().to_string();
+                jobs.push(fixture_job(format!("fixture-{n:05}-a"), &qid, src.clone(), dest.clone(), (n * 2) as i64));
+                jobs.push(fixture_job(format!("fixture-{n:05}-b"), &qid, src, format!("{dest}.variant"), (n * 2 + 1) as i64));
+            }
+            app.transcode.queue_view_active = true;
+            app.queue_ui.filter_by_tab.insert(qid.clone(), "all");
+            app.queue_ui.group_by_filename_by_tab.insert(qid.clone(), true);
+            app.queue_ui.queued_jobs_cache.insert(qid, Arc::new(jobs));
+            cx.notify();
+        });
+        let started = Instant::now();
+        cx.run_until_parked();
+        let root_state = view.update(cx, |app, _| (
+            app.active_queue_id(),
+            app.active_tab().map(|tab| tab.tab_type),
+            app.settings.settings_open,
+            app.library_view_active,
+            app.transcode.queue_view_active,
+            app.transcode.stats_view_active,
+            app.loading_tab_id.clone(),
+            app.filter.cached_active_count,
+            app.queue_ui.queued_jobs_cache.get(&qid_cell).map(|jobs| jobs.len()),
+        ));
+        assert_eq!(root_state.0, qid_cell);
+        assert_eq!(root_state.1, Some(crate::models::TabType::Encode));
+        assert!(!root_state.2 && !root_state.3 && root_state.4 && !root_state.5);
+        assert_eq!(root_state.6, None);
+        assert_eq!(root_state.8, Some(50_000));
+        cx.update(|window, app| window.draw(app).clear(app));
+        let grouped_initial_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let grouped_count = view.update(cx, |app, _| app.queue_ui.virtual_list_state.item_count());
+        assert_eq!(grouped_count, 25_000);
+        let initial_rendered = rendered_queue_ids();
+        assert!(!initial_rendered.is_empty(), "GPUI list constructed no visible grouped rows");
+        assert!(initial_rendered.len() < 250, "GPUI built too many grouped rows: {}", initial_rendered.len());
+
+        let lookup_started = Instant::now();
+        let target_id = view.update(cx, |app, _| {
+            app.queue_ui.queued_jobs_cache[&qid_cell]
+                .iter()
+                .rfind(|job| job.source_rel_path == "clip-24999.mp4")
+                .unwrap()
+                .id
+                .clone()
+        });
+        assert_eq!(target_id, "fixture-24999-b", "expected final -b variant as target job");
+        let fixture_lookup_ms = lookup_started.elapsed().as_secs_f64() * 1000.0;
+        let grouped_target_ix = view.update(cx, |app, cx| {
+            app.selected_job_id = Some(target_id.clone());
+            let target = app.reveal_queue_job(&target_id).expect("target job missing from grouped virtual_list_indices");
+            cx.notify();
+            target
+        });
+        clear_rendered_queue_ids();
+        let scroll_started = Instant::now();
+        cx.run_until_parked();
+        cx.update(|window, app| window.draw(app).clear(app));
+        let grouped_scroll_ms = scroll_started.elapsed().as_secs_f64() * 1000.0;
+        let grouped_rendered = rendered_queue_ids();
+        if !grouped_rendered.contains(&target_id) {
+            let mut sorted_ids: Vec<String> = grouped_rendered.iter().cloned().collect();
+            sorted_ids.sort();
+            let tail_start = sorted_ids.len().saturating_sub(6);
+            let top = view.update(cx, |app, _| app.queue_ui.virtual_list_state.logical_scroll_top());
+            panic!(
+                "target job {target_id} was not constructed in visible grouped rows (target_ix={grouped_target_ix}, item_count={grouped_count}, scroll_top={}@{:?}, rendered_count={}, tail_ids={:?})",
+                top.item_ix,
+                top.offset_in_item,
+                grouped_rendered.len(),
+                &sorted_ids[tail_start..],
+            );
+        }
+        assert_eq!(view.update(cx, |app, _| app.selected_job_id.clone()), Some(target_id.clone()));
+
+        view.update(cx, |app, cx| {
+            app.queue_ui.group_by_filename_by_tab.insert(qid_cell.clone(), false);
+            cx.notify();
+        });
+        let flat_started = Instant::now();
+        cx.run_until_parked();
+        cx.update(|window, app| window.draw(app).clear(app));
+        let flat_render_ms = flat_started.elapsed().as_secs_f64() * 1000.0;
+        let flat_count = view.update(cx, |app, _| app.queue_ui.virtual_list_state.item_count());
+        assert_eq!(flat_count, 50_000);
+        let flat_target_ix = view.update(cx, |app, cx| {
+            let target = app.reveal_queue_job(&target_id).expect("target job missing from flat virtual_list_indices");
+            cx.notify();
+            target
+        });
+        clear_rendered_queue_ids();
+        let flat_scroll_started = Instant::now();
+        cx.run_until_parked();
+        cx.update(|window, app| window.draw(app).clear(app));
+        let flat_scroll_ms = flat_scroll_started.elapsed().as_secs_f64() * 1000.0;
+        let flat_rendered = rendered_queue_ids();
+        assert_eq!(view.update(cx, |app, _| app.selected_job_id.clone()), Some(target_id.clone()));
+        if !flat_rendered.contains(&target_id) {
+            let mut sorted_ids: Vec<String> = flat_rendered.iter().cloned().collect();
+            sorted_ids.sort();
+            let tail_start = sorted_ids.len().saturating_sub(6);
+            let top = view.update(cx, |app, _| app.queue_ui.virtual_list_state.logical_scroll_top());
+            panic!(
+                "selected target {target_id} was not constructed in visible flat rows (target_ix={flat_target_ix}, item_count={flat_count}, scroll_top={}@{:?}, rendered_count={}, tail_ids={:?})",
+                top.item_ix,
+                top.offset_in_item,
+                flat_rendered.len(),
+                &sorted_ids[tail_start..],
+            );
+        }
+        eprintln!("GPUI 50k queue fixture: files_present={has_fixture}, target={target_id}, grouped 25k virtual items initial={grouped_initial_ms:.1}ms ({} row IDs constructed), cached filename lookup (not UI search)={fixture_lookup_ms:.2}ms, grouped scroll-to-last-group={grouped_scroll_ms:.1}ms, flat 50k virtual items render={flat_render_ms:.1}ms, flat scroll-to-last-row={flat_scroll_ms:.1}ms; selected target constructed in viewport in grouped+flat", initial_rendered.len());
+        let _ = std::fs::remove_dir_all(db_dir);
+    }
+
+    #[test]
+    fn queue_page_renders_and_scrolls_50k_fixture_without_building_all_rows() {
+        let mut cx = gpui_kit::TestAppContext::build(gpui_kit::TestDispatcher::new(0), None);
+        cx.update(|app| {
+            gpui_kit::init(app);
+            crate::ui::theme::apply_warm_charcoal_theme(app);
+        });
+        run_queue_page_50k_fixture(&mut cx);
+    }
+}
 
 impl MediaShackApp {
     pub(in crate::ui) fn render_queue_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -35,20 +271,21 @@ impl MediaShackApp {
             .map(|m| m.parallel_encode_limit.clamp(1, 8))
             .unwrap_or(1);
 
-        let all_queued: Vec<JobRecord> = self
-            .queue_ui
-            .queued_jobs_cache
-            .get(&qid)
-            .map(|jobs| {
-                let mut v: Vec<JobRecord> = jobs
-                    .iter()
-                    .filter(|j| is_queued_job_record(j))
-                    .cloned()
-                    .collect();
-                sort_queue_for_execution(&mut v);
-                v
-            })
-            .unwrap_or_default();
+        let all_queued: Arc<Vec<JobRecord>> = Arc::new(
+            self.queue_ui
+                .queued_jobs_cache
+                .get(&qid)
+                .map(|jobs| {
+                    let mut v: Vec<JobRecord> = jobs
+                        .iter()
+                        .filter(|j| is_queued_job_record(j))
+                        .cloned()
+                        .collect();
+                    sort_queue_for_execution(&mut v);
+                    v
+                })
+                .unwrap_or_default(),
+        );
 
         let mut same_source_counts: HashMap<String, usize> = HashMap::new();
         let mut replaced_by_source: HashMap<String, (String, usize)> = HashMap::new();
@@ -74,14 +311,16 @@ impl MediaShackApp {
             .get(&qid)
             .filter(|sp| same_source_counts.contains_key(sp.as_str()))
             .cloned();
-        let scoped_queued: Vec<JobRecord> = if let Some(ref sp) = active_same_video {
-            all_queued
-                .iter()
-                .filter(|j| j.source_path.trim() == sp.as_str())
-                .cloned()
-                .collect()
+        let scoped_queued: Arc<Vec<JobRecord>> = if let Some(ref sp) = active_same_video {
+            Arc::new(
+                all_queued
+                    .iter()
+                    .filter(|j| j.source_path.trim() == sp.as_str())
+                    .cloned()
+                    .collect(),
+            )
         } else {
-            all_queued.clone()
+            Arc::clone(&all_queued)
         };
         let same_video_chip: Option<(String, usize)> = active_same_video.as_ref().and_then(|_| {
             scoped_queued
@@ -147,59 +386,64 @@ impl MediaShackApp {
             })
             .collect();
 
-        let mut multi_codec_order: Vec<String> = Vec::new();
-        let mut multi_codec_map: HashMap<String, Vec<JobRecord>> = HashMap::new();
-        for j in &scoped_queued {
-            let sp = j.source_path.trim();
-            if sp.is_empty() {
-                continue;
-            }
-            let key = sp.to_string();
-            if !multi_codec_map.contains_key(&key) {
-                multi_codec_order.push(key.clone());
-            }
-            multi_codec_map.entry(key).or_default().push(j.clone());
-        }
-        let all_multi_codec_groups: Vec<(String, Vec<JobRecord>, bool)> = multi_codec_order
-            .into_iter()
-            .filter_map(|sp| {
-                let jobs = multi_codec_map.remove(&sp)?;
-                if jobs.len() >= 2 {
-                    let decided = replaced_source_paths.contains(sp.as_str());
-                    Some((sp, jobs, decided))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let all_multi_codec_count = all_multi_codec_groups.len();
-        let include_decided = self.queue_ui.multi_codec_include_decided;
-        let visible_multi_codec_groups: Vec<(String, Vec<JobRecord>, bool)> = if include_decided {
-            all_multi_codec_groups
-        } else {
-            all_multi_codec_groups
-                .into_iter()
-                .filter(|(_, _, decided)| !*decided)
-                .collect()
-        };
-        let multi_codec_cnt = visible_multi_codec_groups.len();
-
         let active_filter = self.active_queue_page_filter();
         let actionable_subfilter = self.active_actionable_subfilter();
         let is_actionable_view = active_filter == "actionable";
         let is_multi_codec_view = is_actionable_view && actionable_subfilter == "multi_codec";
-        let visible_jobs: Vec<JobRecord> = match active_filter {
-            "active" => active_list.iter().map(|j| (*j).clone()).collect(),
-            "completed" => completed_list.iter().map(|j| (*j).clone()).collect(),
+        let include_decided = self.queue_ui.multi_codec_include_decided;
+        let (all_multi_codec_count, visible_multi_codec_groups) = if is_actionable_view {
+            let mut multi_codec_order: Vec<String> = Vec::new();
+            let mut multi_codec_map: HashMap<String, Vec<JobRecord>> = HashMap::new();
+            for j in scoped_queued.iter() {
+                let sp = j.source_path.trim();
+                if sp.is_empty() {
+                    continue;
+                }
+                let key = sp.to_string();
+                if !multi_codec_map.contains_key(&key) {
+                    multi_codec_order.push(key.clone());
+                }
+                multi_codec_map.entry(key).or_default().push(j.clone());
+            }
+            let all_multi_codec_groups: Vec<(String, Vec<JobRecord>, bool)> = multi_codec_order
+                .into_iter()
+                .filter_map(|sp| {
+                    let jobs = multi_codec_map.remove(&sp)?;
+                    if jobs.len() >= 2 {
+                        let decided = replaced_source_paths.contains(sp.as_str());
+                        Some((sp, jobs, decided))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let total_mc = all_multi_codec_groups.len();
+            let visible_mc: Vec<(String, Vec<JobRecord>, bool)> = if include_decided {
+                all_multi_codec_groups
+            } else {
+                all_multi_codec_groups
+                    .into_iter()
+                    .filter(|(_, _, decided)| !*decided)
+                    .collect()
+            };
+            (total_mc, visible_mc)
+        } else {
+            (0, Vec::new())
+        };
+        let multi_codec_cnt = visible_multi_codec_groups.len();
+
+        let visible_jobs: Arc<Vec<JobRecord>> = match active_filter {
+            "active" => Arc::new(active_list.iter().map(|j| (*j).clone()).collect()),
+            "completed" => Arc::new(completed_list.iter().map(|j| (*j).clone()).collect()),
             "actionable" => {
                 if is_multi_codec_view {
-                    Vec::new()
+                    Arc::new(Vec::new())
                 } else {
-                    undecided_list.iter().map(|j| (*j).clone()).collect()
+                    Arc::new(undecided_list.iter().map(|j| (*j).clone()).collect())
                 }
             }
-            "failed" => failed_list.iter().map(|j| (*j).clone()).collect(),
-            _ => scoped_queued.clone(),
+            "failed" => Arc::new(failed_list.iter().map(|j| (*j).clone()).collect()),
+            _ => Arc::clone(&scoped_queued),
         };
 
         let is_busy_status = |s: JobStatus| {
@@ -356,7 +600,7 @@ impl MediaShackApp {
             .collect();
 
         let mut error_group_counts: HashMap<String, usize> = HashMap::new();
-        for j in &all_queued {
+        for j in all_queued.iter() {
             if is_publish_recoverable(j) {
                 *error_group_counts.entry(error_group_key(j)).or_insert(0) += 1;
             }
@@ -1072,128 +1316,177 @@ impl MediaShackApp {
                     })
                     .into_any_element()
             } else {
-                let sel_vis_arc = Arc::new(selectable_visible_ids.clone());
-                let all_queued_arc = Arc::new(all_queued.clone());
+                let sel_vis_arc = Arc::new(selectable_visible_ids);
+                let all_queued_arc = Arc::clone(&all_queued);
                 let waiting_ids_arc = Arc::new(waiting_ids);
                 let table_min_w = cols.min_table_width(vis);
-                let scheduler_rank_by_id: HashMap<&str, usize> = all_queued
+                let scheduler_rank_by_id: HashMap<String, usize> = all_queued
                     .iter()
                     .enumerate()
-                    .map(|(index, job)| (job.id.as_str(), index + 1))
+                    .map(|(index, job)| (job.id.clone(), index + 1))
                     .collect();
-                let mut table_rows: Vec<AnyElement> = Vec::new();
+                let mut virtual_rows = Vec::new();
                 if group_by_filename {
-                    for (group_idx, (source_key, jobs)) in
-                        group_queue_jobs_by_source(visible_jobs).into_iter().enumerate()
+                    for (group_idx, (source_key, job_indices)) in
+                        group_queue_job_indices_by_source(&visible_jobs)
+                            .into_iter()
+                            .enumerate()
                     {
-                        if jobs.len() >= 2 {
-                            table_rows.push(
-                                self.render_grouped_source_block(
-                                    group_idx,
-                                    &qid,
-                                    source_key,
-                                    jobs,
-                                    tab_is_paused,
-                                    cols,
-                                    vis,
-                                    &scheduler_rank_by_id,
-                                    &replaced_by_source,
-                                    &sel_vis_arc,
-                                    &waiting_ids_arc,
-                                    &waiting_pos_map,
-                                    cx,
-                                )
-                                .into_any_element(),
-                            );
-                        } else if let Some(job) = jobs.into_iter().next() {
-                            let row_i = scheduler_rank_by_id
-                                .get(job.id.as_str())
-                                .copied()
-                                .unwrap_or(1)
-                                .saturating_sub(1);
-                            let src_key = job.source_path.trim();
-                            let same_src_cnt = same_source_counts
-                                .get(src_key)
-                                .copied()
-                                .unwrap_or(1);
-                            let same_src_active = active_same_video
-                                .as_deref()
-                                .is_some_and(|sp| !src_key.is_empty() && sp == src_key);
-                            let replaced_sibling = replaced_by_source
-                                .get(src_key)
-                                .filter(|(rid, _)| rid != &job.id)
-                                .cloned();
-                            let dup_cnt = duplicate_content_counts
-                                .get(&job.id)
-                                .copied()
-                                .unwrap_or(1);
-                            table_rows.push(
-                                self.render_queue_row(
-                                    row_i,
-                                    job,
-                                    tab_is_paused,
-                                    cols,
-                                    vis,
-                                    same_src_cnt,
-                                    same_src_active,
-                                    dup_cnt,
-                                    replaced_sibling,
-                                    &sel_vis_arc,
-                                    &all_queued_arc,
-                                    &waiting_ids_arc,
-                                    &waiting_pos_map,
-                                    &error_group_counts,
-                                    cx,
-                                )
-                                .into_any_element(),
-                            );
+                        if job_indices.len() >= 2 {
+                            virtual_rows.push(VirtualQueueRow::Group { group_idx, source_key, job_indices });
+                        } else if let Some(job_index) = job_indices.first().copied() {
+                            virtual_rows.push(VirtualQueueRow::Job(job_index));
                         }
                     }
                 } else {
-                    for job in visible_jobs {
-                        let row_i = scheduler_rank_by_id
-                            .get(job.id.as_str())
-                            .copied()
-                            .unwrap_or(1)
-                            .saturating_sub(1);
-                        let src_key = job.source_path.trim();
-                        let same_src_cnt = same_source_counts
-                            .get(src_key)
-                            .copied()
-                            .unwrap_or(1);
-                        let same_src_active = active_same_video
-                            .as_deref()
-                            .is_some_and(|sp| !src_key.is_empty() && sp == src_key);
-                        let replaced_sibling = replaced_by_source
-                            .get(src_key)
-                            .filter(|(rid, _)| rid != &job.id)
-                            .cloned();
-                        let dup_cnt = duplicate_content_counts
-                            .get(&job.id)
-                            .copied()
-                            .unwrap_or(1);
-                        table_rows.push(
-                            self.render_queue_row(
-                                row_i,
-                                job,
-                                tab_is_paused,
-                                cols,
-                                vis,
-                                same_src_cnt,
-                                same_src_active,
-                                dup_cnt,
-                                replaced_sibling,
-                                &sel_vis_arc,
-                                &all_queued_arc,
-                                &waiting_ids_arc,
-                                &waiting_pos_map,
-                                &error_group_counts,
-                                cx,
-                            )
-                            .into_any_element(),
-                        );
-                    }
+                    virtual_rows.extend((0..visible_jobs.len()).map(VirtualQueueRow::Job));
                 }
+                let mut virtual_keys = Vec::with_capacity(virtual_rows.len());
+                let mut virtual_indices = HashMap::new();
+                let mut virtual_row_job_ids = Vec::with_capacity(virtual_rows.len());
+                let mut total_est_height = 0.0f32;
+                let collapsed_groups = self.queue_ui.collapsed_source_groups_by_tab.get(&qid);
+                for (index, item) in virtual_rows.iter().enumerate() {
+                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                    match item {
+                        VirtualQueueRow::Group { source_key, job_indices, .. } => {
+                            source_key.hash(&mut hasher);
+                            if let Some(first_job_ix) = job_indices.first().copied() {
+                                virtual_row_job_ids.push(visible_jobs[first_job_ix].id.clone());
+                            } else {
+                                virtual_row_job_ids.push(String::new());
+                            }
+                            for job_index in job_indices {
+                                let job = &visible_jobs[*job_index];
+                                job.id.hash(&mut hasher);
+                                virtual_indices.insert(job.id.clone(), index);
+                            }
+                            let is_collapsed = collapsed_groups
+                                .is_some_and(|collapsed| collapsed.contains(source_key));
+                            is_collapsed.hash(&mut hasher);
+                            total_est_height += if is_collapsed {
+                                52.0
+                            } else {
+                                job_indices.len() as f32 * 54.0 + 1.0
+                            };
+                        }
+                        VirtualQueueRow::Job(job_index) => {
+                            let job = &visible_jobs[*job_index];
+                            job.id.hash(&mut hasher);
+                            virtual_indices.insert(job.id.clone(), index);
+                            virtual_row_job_ids.push(job.id.clone());
+                            total_est_height += 54.0;
+                        }
+                    }
+                    virtual_keys.push(hasher.finish());
+                }
+                let list_state = self.queue_ui.virtual_list_state.clone();
+                if *self.queue_ui.virtual_list_keys.borrow() != virtual_keys {
+                    let prev_top = list_state.logical_scroll_top();
+                    let prev_count = self.queue_ui.virtual_list_keys.borrow().len();
+                    let anchor_job_id = self
+                        .queue_ui
+                        .virtual_list_row_job_ids
+                        .borrow()
+                        .get(prev_top.item_ix)
+                        .cloned();
+                    let est_row_h = if virtual_rows.is_empty() {
+                        54.0
+                    } else {
+                        (total_est_height / virtual_rows.len() as f32).max(52.0)
+                    };
+                    let restore_offset = if prev_count > 0
+                        && (prev_top.item_ix > 0 || prev_top.offset_in_item > px(0.0))
+                    {
+                        anchor_job_id
+                            .as_deref()
+                            .and_then(|id| virtual_indices.get(id).copied())
+                            .map(|new_ix| ListOffset {
+                                item_ix: new_ix,
+                                offset_in_item: if prev_count == virtual_rows.len()
+                                    && new_ix == prev_top.item_ix
+                                {
+                                    prev_top.offset_in_item
+                                } else {
+                                    px(0.0)
+                                },
+                            })
+                            .or_else(|| {
+                                (!virtual_rows.is_empty()).then(|| ListOffset {
+                                    item_ix: prev_top.item_ix.min(virtual_rows.len() - 1),
+                                    offset_in_item: px(0.0),
+                                })
+                            })
+                    } else {
+                        None
+                    };
+                    list_state.reset_with_uniform_height(virtual_rows.len(), px(est_row_h));
+                    if let Some(offset) = restore_offset {
+                        list_state.scroll_to(offset);
+                    }
+                    *self.queue_ui.virtual_list_keys.borrow_mut() = virtual_keys;
+                    *self.queue_ui.virtual_list_indices.borrow_mut() = virtual_indices;
+                    *self.queue_ui.virtual_list_row_job_ids.borrow_mut() = virtual_row_job_ids;
+                }
+                let qid_for_rows = qid.clone();
+                let ranks = Arc::new(scheduler_rank_by_id);
+                let same_counts = Arc::new(same_source_counts.clone());
+                let active_source = active_same_video.clone();
+                let replaced = Arc::new(replaced_by_source.clone());
+                let duplicate_counts = Arc::new(duplicate_content_counts.clone());
+                let waiting_positions = Arc::new(waiting_pos_map.clone());
+                let error_counts = Arc::new(error_group_counts.clone());
+                let rows = Arc::new(virtual_rows);
+                let sel_vis_header = Arc::clone(&sel_vis_arc);
+                let virtual_rows_list = list(
+                    list_state.clone(),
+                    cx.processor(move |this, item_ix: usize, _window, cx| {
+                        let Some(item) = rows.get(item_ix).cloned() else { return div().into_any_element(); };
+                        #[cfg(all(test, feature = "queue-benchmark"))]
+                        if let Ok(mut rendered) = large_queue_render_benchmark::RENDERED_QUEUE_IDS
+                            .get_or_init(Default::default)
+                            .lock()
+                        {
+                            match &item {
+                                VirtualQueueRow::Group { job_indices, .. } => {
+                                    rendered.extend(job_indices.iter().filter_map(|index| visible_jobs.get(*index).map(|job| job.id.clone())));
+                                }
+                                VirtualQueueRow::Job(job_index) => {
+                                    if let Some(job) = visible_jobs.get(*job_index) {
+                                        rendered.insert(job.id.clone());
+                                    }
+                                }
+                            }
+                        }
+                        match item {
+                            VirtualQueueRow::Group { group_idx, source_key, job_indices } => {
+                                let jobs: Vec<JobRecord> = job_indices.iter()
+                                    .filter_map(|index| visible_jobs.get(*index).cloned())
+                                    .collect();
+                                this.render_grouped_source_block(group_idx, &qid_for_rows, source_key, jobs,
+                                    tab_is_paused, cols, vis, &ranks, &replaced, &sel_vis_arc,
+                                    &waiting_ids_arc, &waiting_positions, cx)
+                                    .into_any_element()
+                            }
+                            VirtualQueueRow::Job(job_index) => {
+                                let Some(job) = visible_jobs.get(job_index).cloned() else { return div().into_any_element(); };
+                                let row_i = ranks.get(&job.id).copied().unwrap_or(1).saturating_sub(1);
+                                let src_key = job.source_path.trim();
+                                let same_src_cnt = same_counts.get(src_key).copied().unwrap_or(1);
+                                let same_src_active = active_source.as_deref().is_some_and(|sp| !src_key.is_empty() && sp == src_key);
+                                let replaced_sibling = replaced.get(src_key).filter(|(rid, _)| rid != &job.id).cloned();
+                                let dup_cnt = duplicate_counts.get(&job.id).copied().unwrap_or(1);
+                                this.render_queue_row(row_i, job, tab_is_paused, cols, vis, same_src_cnt,
+                                    same_src_active, dup_cnt, replaced_sibling, &sel_vis_arc, &all_queued_arc,
+                                    &waiting_ids_arc, &waiting_positions, &error_counts, cx)
+                                    .into_any_element()
+                            }
+                        }
+                    }),
+                )
+                .w_full()
+                .flex_1()
+                .min_h_0();
                 div()
                     .relative()
                     .flex()
@@ -1232,25 +1525,13 @@ impl MediaShackApp {
                                     .child(self.render_queue_table_header(
                                         cols,
                                         vis,
-                                        selectable_visible_ids,
+                                        sel_vis_header,
                                         all_vis_checked,
                                         some_vis_checked,
                                         cx,
                                     ))
                                     // Vertically Scrollable Rows (header stays fixed above)
-                                    .child(
-                                        div()
-                                            .id("qp-page-vscroll")
-                                            .flex()
-                                            .flex_col()
-                                            .flex_1()
-                                            .min_h_0()
-                                            .w_full()
-                                            .overflow_y_scroll()
-                                            .track_scroll(&self.queue_ui.scroll_handle)
-                                            .pb(px(10.0))
-                                            .children(table_rows),
-                                    ),
+                                    .child(virtual_rows_list),
                             ),
                     )
                     .child(
@@ -1258,7 +1539,7 @@ impl MediaShackApp {
                             .axis(ScrollbarAxis::Horizontal),
                     )
                     .child(
-                        Scrollbar::new(&self.queue_ui.scroll_handle)
+                        Scrollbar::new(&self.queue_ui.virtual_list_state)
                             .axis(ScrollbarAxis::Vertical),
                     )
                     .into_any_element()
@@ -1593,10 +1874,13 @@ impl MediaShackApp {
                                             cx.notify();
                                             return;
                                         }
-                                        if this.backend.set_parallel_encode_limit(count).is_ok() {
-                                            let msg = format!("Parallel encodes set to {count}.");
-                                            this.set_status(msg);
-                                            this.reload_meta_only(cx);
+                                        match this.backend.set_parallel_encode_limit(count) {
+                                            Ok(_) => {
+                                                let msg = format!("Parallel encodes set to {count}.");
+                                                this.set_status(msg);
+                                                this.reload_meta_only(cx);
+                                            }
+                                            Err(err) => this.set_error(err),
                                         }
                                         cx.notify();
                                     }))

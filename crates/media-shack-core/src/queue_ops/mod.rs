@@ -14,6 +14,7 @@ pub use file_ops::{
     delete_single_job_output_in_db, execute_single_job_resolution, rename_job_source_in_scheduler,
     replace_original_with_completed_output_in_db,
     replace_original_with_completed_output_in_db_with_options,
+    replace_original_with_completed_output_in_db_with_backup_options,
     replace_original_with_completed_output_in_db_with_probe,
     revert_jobs_to_original_in_scheduler, revert_single_job_in_db,
     trash_selected_originals_in_scheduler, BatchJobOutcomes,

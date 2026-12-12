@@ -335,6 +335,34 @@ impl TaskManager {
         resource_kind: &str,
         payload: serde_json::Value,
     ) -> Result<TaskRecord, String> {
+        self.enqueue_task_internal(task_type, category, target_file_keys, priority, resource_kind, payload, false)
+            .map(|(task, _created)| task)
+    }
+
+    /// Reuse an identical active task instead of scheduling duplicate work.
+    /// The lookup and insert share the database lock so concurrent callers cannot race.
+    pub fn enqueue_task_or_get(
+        &self,
+        task_type: &str,
+        category: &str,
+        target_file_keys: Vec<String>,
+        priority: i32,
+        resource_kind: &str,
+        payload: serde_json::Value,
+    ) -> Result<(TaskRecord, bool), String> {
+        self.enqueue_task_internal(task_type, category, target_file_keys, priority, resource_kind, payload, true)
+    }
+
+    fn enqueue_task_internal(
+        &self,
+        task_type: &str,
+        category: &str,
+        target_file_keys: Vec<String>,
+        priority: i32,
+        resource_kind: &str,
+        payload: serde_json::Value,
+        reuse_identical_active: bool,
+    ) -> Result<(TaskRecord, bool), String> {
         let group = policy_group_for_task(task_type, category);
         if let Ok(policy) = self.get_background_policy() {
             if !policy.is_group_enabled(group) {
@@ -348,6 +376,27 @@ impl TaskManager {
         let targets_json = serde_json::to_string(&target_file_keys).map_err(|e| e.to_string())?;
         let payload_json = payload.to_string();
         let conn = self.db.lock_conn()?;
+        use rusqlite::OptionalExtension;
+        if reuse_identical_active {
+          if let Some(task) = conn
+            .query_row(
+                "SELECT id, task_type, category, target_file_keys_json, priority, state,
+                        progress_pct, throughput_label, retry_count, max_retries, resource_kind,
+                        payload_json, error_message, created_at, updated_at, completed_at,
+                        COALESCE(attempt_generation, 1)
+                 FROM analysis_jobs
+                 WHERE task_type = ?1 AND category = ?2 AND target_file_keys_json = ?3
+                   AND payload_json = ?4 AND state IN ('queued', 'running', 'paused')
+                 ORDER BY created_at DESC LIMIT 1",
+                params![task_type, category, targets_json, payload_json],
+                Self::row_to_task,
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+        {
+            return Ok((task, false));
+          }
+        }
         conn.execute(
             "INSERT INTO analysis_jobs (
                 id, task_type, category, target_file_keys_json, priority, state,
@@ -357,7 +406,7 @@ impl TaskManager {
         )
         .map_err(|e| e.to_string())?;
         drop(conn);
-        Ok(TaskRecord {
+        Ok((TaskRecord {
             id,
             task_type: task_type.to_string(),
             category: category.to_string(),
@@ -375,7 +424,7 @@ impl TaskManager {
             created_at: now,
             updated_at: now,
             completed_at: None,
-        })
+        }, true))
     }
 
     /// Start a new attempt generation for a failed, canceled, or interrupted task.

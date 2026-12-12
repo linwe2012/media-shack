@@ -440,6 +440,34 @@ impl Backend {
             .replace_original_with_completed_output(job_id, permanent_delete)
     }
 
+    pub fn replace_original_with_completed_output_options(
+        &self,
+        job_id: &str,
+        permanent_delete: bool,
+        keep_backup: bool,
+    ) -> Result<JobRecord, String> {
+        self.service.replace_original_with_completed_output_options(
+            job_id,
+            permanent_delete,
+            keep_backup,
+        )
+    }
+
+    pub fn delta_rescan_tab_source_with_control(
+        &self,
+        queue_id: &str,
+        target_source: Option<&str>,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_progress: impl Fn(&media_shack_core::app_service::import_probe::RescanProgressEvent) + Send + Sync,
+    ) -> Result<media_shack_core::app_service::DeltaScanReport, String> {
+        self.service.delta_rescan_tab_source_with_control(
+            queue_id,
+            target_source,
+            cancel,
+            on_progress,
+        )
+    }
+
     pub fn trash_selected_originals(
         &self,
         job_ids: &[String],

@@ -1551,16 +1551,18 @@ fn execute_batch_file_operations_bound(
                         continue;
                     }
 
-                    let _ = update_catalog_location_after_move(db, &it.file_key, &it.old_path, dst);
-                    let _ = sync_jobs_after_file_move(db, &it.old_path, dst, dst_fp.as_ref());
+                    let sync_error = sync_jobs_after_file_move(db, &it.old_path, dst, dst_fp.as_ref()).err();
+                    let catalog_error = update_catalog_location_after_move(db, &it.file_key, &it.old_path, dst).err();
+                    let metadata_error = sync_error.or(catalog_error).map(|e| format!("File moved, but library references need repair: {e}"));
+                    if let Some(ref e) = metadata_error { errors.push(format!("{}: {e}", it.new_path)); }
                     let _ = db.update_file_op_journal_phase(
                         &op_id,
                         idx,
-                        "committed",
+                        if metadata_error.is_some() { "metadata_sync_failed" } else { "committed" },
                         None,
                         dst_fid.as_deref(),
                         Some(&hash),
-                        None,
+                        metadata_error.as_deref(),
                     );
                     journal.push(JournalEntry {
                         file_key: it.file_key.clone(),
@@ -1572,7 +1574,7 @@ fn execute_batch_file_operations_bound(
                         src_volume_id: Some(src_fp.volume_id.clone()),
                         src_file_id: Some(src_fp.file_id.clone()),
                         dst_file_id: dst_fid,
-                        status_note: None,
+                        status_note: metadata_error,
                     });
                     succeeded += 1;
                 }
@@ -1649,16 +1651,18 @@ fn execute_batch_file_operations_bound(
             PublishOutcome::Published => {
                 let dst_fp = capture_file_identity(dst).ok();
                 let dst_fid = dst_fp.as_ref().map(|f| f.file_id.clone());
-                let _ = update_catalog_location_after_move(db, &it.file_key, &it.old_path, dst);
-                let _ = sync_jobs_after_file_move(db, &it.old_path, dst, dst_fp.as_ref());
+                let sync_error = sync_jobs_after_file_move(db, &it.old_path, dst, dst_fp.as_ref()).err();
+                let catalog_error = update_catalog_location_after_move(db, &it.file_key, &it.old_path, dst).err();
+                let metadata_error = sync_error.or(catalog_error).map(|e| format!("File moved, but library references need repair: {e}"));
+                if let Some(ref e) = metadata_error { errors.push(format!("{}: {e}", it.new_path)); }
                 let _ = db.update_file_op_journal_phase(
                     &op_id,
                     idx,
-                    "committed",
+                    if metadata_error.is_some() { "metadata_sync_failed" } else { "committed" },
                     None,
                     dst_fid.as_deref(),
                     None,
-                    None,
+                    metadata_error.as_deref(),
                 );
                 journal.push(JournalEntry {
                     file_key: it.file_key.clone(),
@@ -1670,7 +1674,7 @@ fn execute_batch_file_operations_bound(
                     src_volume_id: Some(b.src_volume_id.clone()).filter(|s| !s.is_empty()),
                     src_file_id: Some(b.src_file_id.clone()).filter(|s| !s.is_empty()),
                     dst_file_id: dst_fid,
-                    status_note: None,
+                    status_note: metadata_error,
                 });
                 succeeded += 1;
             }
@@ -2014,13 +2018,17 @@ pub fn undo_operation(db: &Database, operation_id: &str) -> Result<BatchOpExecRe
                 Ok(_) => {
                     let from_fp = capture_file_identity(from_p).ok();
                     let _ = std::fs::remove_file(to_long_fs_path(to_p));
-                    let _ = update_catalog_location_after_move(
+                    if let Err(e) = sync_jobs_after_file_move(db, &entry.to_path, from_p, from_fp.as_ref()) {
+                        errors.push(format!("Undo moved file to {}, but job references need repair: {e}", from_p.display()));
+                    }
+                    if let Err(e) = update_catalog_location_after_move(
                         db,
                         &entry.file_key,
                         &entry.to_path,
                         from_p,
-                    );
-                    let _ = sync_jobs_after_file_move(db, &entry.to_path, from_p, from_fp.as_ref());
+                    ) {
+                        errors.push(format!("Undo moved file to {}, but catalog reference needs repair: {e}", from_p.display()));
+                    }
                     succeeded += 1;
                 }
                 Err(e) => errors.push(format!("Undo cross-volume move failed: {e}")),
@@ -2041,9 +2049,12 @@ pub fn undo_operation(db: &Database, operation_id: &str) -> Result<BatchOpExecRe
         match atomic_publish_no_replace(&tmp, from_p) {
             PublishOutcome::Published => {
                 let from_fp = capture_file_identity(from_p).ok();
-                let _ =
-                    update_catalog_location_after_move(db, &entry.file_key, &entry.to_path, from_p);
-                let _ = sync_jobs_after_file_move(db, &entry.to_path, from_p, from_fp.as_ref());
+                if let Err(e) = sync_jobs_after_file_move(db, &entry.to_path, from_p, from_fp.as_ref()) {
+                    errors.push(format!("Undo moved file to {}, but job references need repair: {e}", from_p.display()));
+                }
+                if let Err(e) = update_catalog_location_after_move(db, &entry.file_key, &entry.to_path, from_p) {
+                    errors.push(format!("Undo moved file to {}, but catalog reference needs repair: {e}", from_p.display()));
+                }
                 succeeded += 1;
             }
             PublishOutcome::DestinationExists => {
@@ -2083,6 +2094,7 @@ pub fn undo_operation(db: &Database, operation_id: &str) -> Result<BatchOpExecRe
 /// Reconcile any interrupted `file_op_journal` records on launch without overwriting newly arrived files.
 pub fn reconcile_organizer_on_launch(db: &Database) -> Result<(), String> {
     let pending = db.list_pending_file_op_journal()?;
+    let mut recovered_by_op: HashMap<String, Vec<JournalEntry>> = HashMap::new();
     for row in pending {
         let from_p = Path::new(&row.from_path);
         let to_p = Path::new(&row.to_path);
@@ -2110,6 +2122,60 @@ pub fn reconcile_organizer_on_launch(db: &Database) -> Result<(), String> {
                 row.phase, row.from_path, row.to_path
             )
         };
+        // If the destination is the operation's verified result, preserve an Undo record.
+        // A cross-volume copy interrupted before source removal is recovered as a copy so
+        // Undo removes only the extra destination and leaves the original intact.
+        let dest_identity = capture_file_identity(to_p).ok();
+        let matches_recorded_dest = row.dst_file_id.as_ref().is_some_and(|expected| {
+            dest_identity
+                .as_ref()
+                .is_some_and(|actual| expected == &actual.file_id)
+        });
+        let matches_same_volume_source = !row.cross_volume
+            && row.src_file_id.as_ref().is_some_and(|expected| {
+                dest_identity
+                    .as_ref()
+                    .is_some_and(|actual| expected == &actual.file_id)
+            });
+        let matches_recorded_content = row.blake3_hash.as_deref().is_some_and(|expected| {
+            capture_file_identity_with_blake3(to_p)
+                .ok()
+                .and_then(|fp| fp.full_blake3)
+                .as_deref()
+                == Some(expected)
+        });
+        let interrupted_copy = row.phase == "copied_verified"
+            && to_exists
+            && from_exists
+            && matches_recorded_content;
+        let destination_is_result = to_exists
+            && (interrupted_copy
+                || (!from_exists
+                    && (matches_recorded_dest
+                        || matches_same_volume_source
+                        || (row.cross_volume && matches_recorded_content))));
+        if destination_is_result {
+            let dst_file_id = dest_identity.map(|fp| fp.file_id);
+            recovered_by_op
+                .entry(row.op_id.clone())
+                .or_default()
+                .push(JournalEntry {
+                    file_key: row.item_id.clone(),
+                    op_kind: if interrupted_copy {
+                        "copy".to_string()
+                    } else {
+                        row.op_kind.clone()
+                    },
+                    from_path: row.from_path.clone(),
+                    to_path: row.to_path.clone(),
+                    blake3_hash: row.blake3_hash.clone(),
+                    cross_volume: row.cross_volume,
+                    src_volume_id: row.src_volume_id.clone(),
+                    src_file_id: row.src_file_id.clone(),
+                    dst_file_id,
+                    status_note: Some("Recovered after interruption; review before undo.".to_string()),
+                });
+        }
         let _ = db.update_file_op_journal_phase(
             &row.op_id,
             row.item_idx,
@@ -2119,6 +2185,18 @@ pub fn reconcile_organizer_on_launch(db: &Database) -> Result<(), String> {
             None,
             Some(&msg),
         );
+    }
+    if !recovered_by_op.is_empty() {
+        let conn = db.lock_conn()?;
+        for (op_id, entries) in recovered_by_op {
+            let entries_json = serde_json::to_string(&entries).map_err(|e| e.to_string())?;
+            conn.execute(
+                "INSERT OR IGNORE INTO operation_history (id, op_type, summary, entries_json, state, created_at, undone_at)
+                 VALUES (?1, 'batch_file_op', 'Recovered interrupted file operation', ?2, 'partial', ?3, NULL)",
+                params![op_id, entries_json, Utc::now().timestamp()],
+            )
+            .map_err(|e| e.to_string())?;
+        }
     }
     Ok(())
 }
@@ -2712,4 +2790,54 @@ pub fn tab_untag_resource_in_db(db: &Database, job_id: &str, tag_name: &str) -> 
         let _ = remove_tags_bulk(db, &[aid], &[tid], false)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod interruption_tests {
+    use super::*;
+
+    #[test]
+    fn interrupted_move_is_recovered_as_partial_history_and_can_be_undone() {
+        let scratch = std::env::temp_dir().join(format!("ms_org_recover_{}", Uuid::new_v4()));
+        let files = scratch.join("files");
+        std::fs::create_dir_all(&files).unwrap();
+        let db = Database::open(&scratch).unwrap();
+        let from = files.join("before.mp4");
+        let to = files.join("after.mp4");
+        std::fs::write(&from, b"interrupted-but-intact").unwrap();
+        let source_identity = capture_file_identity(&from).unwrap();
+        std::fs::rename(&from, &to).unwrap();
+        db.insert_file_op_journal_batch(&[FileOpJournalRecord {
+            op_id: "recovered-interrupted-op".into(),
+            item_idx: 0,
+            item_id: "test-file-key".into(),
+            op_kind: "move".into(),
+            phase: "staged".into(),
+            from_path: from.to_string_lossy().to_string(),
+            staging_path: None,
+            to_path: to.to_string_lossy().to_string(),
+            src_volume_id: Some(source_identity.volume_id),
+            src_file_id: Some(source_identity.file_id),
+            src_size: Some(source_identity.size_bytes),
+            src_head_hash: Some(source_identity.head_hash),
+            dst_file_id: None,
+            blake3_hash: None,
+            cross_volume: false,
+            error_message: None,
+        }])
+        .unwrap();
+
+        reconcile_organizer_on_launch(&db).unwrap();
+        let recovered = list_operation_history(&db)
+            .unwrap()
+            .into_iter()
+            .find(|record| record.id == "recovered-interrupted-op")
+            .expect("startup recovery should make the moved file undoable");
+        assert_eq!(recovered.state, "partial");
+        let undone = undo_operation(&db, &recovered.id).unwrap();
+        assert_eq!(undone.succeeded, 1);
+        assert!(from.is_file());
+        assert!(!to.exists());
+        let _ = std::fs::remove_dir_all(scratch);
+    }
 }

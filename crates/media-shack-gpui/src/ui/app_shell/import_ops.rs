@@ -772,15 +772,28 @@ impl MediaShackApp {
             Some(p) => format!("Rescanning {p}…"),
             None => "Running incremental delta rescan…".to_string(),
         });
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.delta_rescan_cancel = Some(cancel.clone());
+        let rows_generation = {
+            let generation = self.tab_rows_load_gen.entry(qid.clone()).or_default();
+            *generation = generation.wrapping_add(1);
+            *generation
+        };
         cx.notify();
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
             let qid_bg = qid.clone();
             let src_bg = target_source.clone();
+            let cancel_bg = cancel.clone();
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    let report = backend.delta_rescan_tab_source(&qid_bg, src_bg.as_deref())?;
+                    let report = backend.delta_rescan_tab_source_with_control(
+                        &qid_bg,
+                        src_bg.as_deref(),
+                        &cancel_bg,
+                        |_| {},
+                    )?;
                     let meta = backend.ui_meta_snapshot()?;
                     let rows = backend.load_tab_rows(&qid_bg)?;
                     Ok::<_, String>((report, meta, rows))
@@ -788,6 +801,7 @@ impl MediaShackApp {
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.is_rescanning = false;
+                app.delta_rescan_cancel = None;
                 app.record_bg_task_run("scan");
                 match res {
                     Ok((report, meta, rows)) => {
@@ -796,7 +810,9 @@ impl MediaShackApp {
                             .insert(qid.clone(), report.preserved_missing_job_ids.clone());
                         app.transcode.active_progress = meta.active_progress.clone();
                         app.meta = Some(meta);
-                        app.tab_rows_cache.insert(qid.clone(), Arc::new(rows));
+                        if app.tab_rows_load_gen.get(&qid).copied() == Some(rows_generation) {
+                            app.tab_rows_cache.insert(qid.clone(), Arc::new(rows));
+                        }
                         app.transcode.dismissed_pending_probes_banner_tabs.remove(&qid);
                         app.last_from_cache = false;
                         app.rebuild_filtered_cache();
@@ -818,6 +834,9 @@ impl MediaShackApp {
                             report.scanned_dirs
                         ));
                     }
+                    Err(_err) if cancel.load(Ordering::Relaxed) => {
+                        app.set_status("Rescan stopped.");
+                    }
                     Err(err) => {
                         app.set_error(err);
                     }
@@ -826,6 +845,14 @@ impl MediaShackApp {
             });
         })
         .detach();
+    }
+
+    pub(in crate::ui) fn cancel_delta_rescan(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = &self.delta_rescan_cancel {
+            cancel.store(true, Ordering::Relaxed);
+            self.set_status("Stopping rescan…");
+            cx.notify();
+        }
     }
 
     pub(in crate::ui) fn review_before_import() -> bool {

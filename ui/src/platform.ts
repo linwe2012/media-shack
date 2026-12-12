@@ -245,11 +245,11 @@ export function startPlatform() {
     showStatusBar: localStorage.getItem("ms_show_status_bar") !== "false",
     showInlinePreview: localStorage.getItem("ms_show_inline_preview") !== "false",
     previewMuted: localStorage.getItem("ms_preview_muted") === "true",
-    confirmReplaceOriginal: localStorage.getItem("ms_confirm_replace_original") !== "false",
+    confirmReplaceOriginal: localStorage.getItem("ms_confirm_replace_original") === "true",
     confirmReplaceOriginalSessionMuted: false,
-    confirmReplaceLarger: localStorage.getItem("ms_confirm_replace_larger") !== "false",
+    confirmReplaceLarger: localStorage.getItem("ms_confirm_replace_larger") === "true",
     confirmReplaceLargerSessionMuted: false,
-    replaceOriginalPermanentDelete: localStorage.getItem("ms_replace_original_permanent_delete") !== "false",
+    replaceOriginalPermanentDelete: localStorage.getItem("ms_replace_original_permanent_delete") === "true",
     tableFontSize: Math.min(16, Math.max(9, Number(localStorage.getItem("ms_table_font_size")) || 11)),
   };
 
@@ -770,8 +770,9 @@ export function startPlatform() {
         onReveal: (path) => { void invoke("reveal_output", { path }); },
         onPlay: (path) => { void invoke("open_output_player", { path }); },
         onVerify: async (fk) => {
-          const res = await invoke<IntegrityCheck[]>("integrity_verify_files", { fileKeys: [fk], fullDecode: false });
-          showToast(res[0] ? `${res[0].status}: ${res[0].details}` : "Integrity check complete.", res[0]?.status === "ok" ? "success" : "info");
+          const task = await invoke<TaskRecord>("integrity_verify_files", { fileKeys: [fk], fullDecode: false });
+          showToast(`${task.state === "running" ? "Already running" : "Started"} integrity verification.`, "info");
+          await refreshTasksView();
           refreshLibrary();
           loadInspector(fk);
         },
@@ -883,9 +884,9 @@ export function startPlatform() {
       y: Math.min(y, window.innerHeight - 280),
       items: [
         { label: `Assign Tags (${keys.length})…`, onSelect: () => { void promptBulkTag(); } },
-        { label: "Verify Integrity (BLAKE3 + Probe)", onSelect: () => { void invoke<IntegrityCheck[]>("integrity_verify_files", { fileKeys: keys, fullDecode: false }).then(() => refreshLibrary()); } },
-        { label: "Analyze OCR & Watermarks", onSelect: () => { void invoke("ocr_analyze_files", { fileKeys: keys }).then(() => refreshLibrary()); } },
-        { label: "Index Semantic Search", onSelect: () => { void invoke("semantic_index_files", { fileKeys: keys }).then((n) => showToast(`Indexed ${n} frame vectors.`, "success")); } },
+        { label: "Verify Integrity (BLAKE3 + Probe)", onSelect: () => { void invoke<TaskRecord>("integrity_verify_files", { fileKeys: keys, fullDecode: false }).then(async (task) => { showToast(`${task.state === "running" ? "Already running" : "Started"} integrity verification for ${keys.length} file(s).`, "info"); await refreshTasksView(); refreshLibrary(); }).catch((err) => showToast(String(err), "warn")); } },
+        { label: "Analyze OCR & Watermarks", onSelect: () => { void invoke<TaskRecord>("ocr_analyze_files", { fileKeys: keys }).then(async (task) => { showToast(`${task.state === "running" ? "Already running" : "Started"} OCR & watermark analysis for ${keys.length} file(s).`, "info"); await refreshTasksView(); refreshLibrary(); }).catch((err) => showToast(String(err), "warn")); } },
+        { label: "Index Semantic Search", onSelect: () => { void invoke<TaskRecord>("semantic_index_files", { fileKeys: keys }).then(async (task) => { showToast(`${task.state === "running" ? "Already running" : "Started"} semantic indexing for ${keys.length} file(s).`, "info"); await refreshTasksView(); }).catch((err) => showToast(String(err), "warn")); } },
         { label: "Detect Black / Frozen Frames", onSelect: () => { void invoke<BlackFrozenReport>("analyze_black_frozen", { fileKey: item.file_key }).then((r) => showToast(`Sampled ${r.sampled_frames} frames · Black ratio ${(r.black_ratio * 100).toFixed(0)}% · Frozen segments: ${r.frozen_intervals.length}`, "info")); } },
         { label: "Send to Organize", onSelect: () => openOrganizeSubtab("batch") },
         { label: "Send to Transcode Queue", onSelect: () => { void sendSelectionToTranscode(); } },
@@ -1090,19 +1091,39 @@ export function startPlatform() {
   $("btn-lib-bulk-tag").onclick = promptBulkTag;
   $("btn-lib-send-organize").onclick = () => openOrganizeSubtab("batch");
   $("btn-lib-send-transcode").onclick = sendSelectionToTranscode;
-  $("btn-lib-analyze-menu").onclick = async () => {
+  let analyzeSelectedBusy = false;
+  const analyzeSelectedButton = button("btn-lib-analyze-menu");
+  const analyzeSelectedLabel = analyzeSelectedButton.innerHTML;
+  analyzeSelectedButton.onclick = async () => {
+    if (analyzeSelectedBusy) return;
     const keys = Array.from(state.selectedFileKeys);
     if (!keys.length) return showToast("Select files in Library first.", "warn");
-    const choice = await chooseInAppModal("Analyze Selected Files", `Choose an analysis action for ${keys.length} selected file(s):`, [
-      { value: "ocr", label: "OCR & Watermarks", cls: "btn btn-primary" },
-      { value: "semantic", label: "Semantic Embeddings" },
-      { value: "integrity", label: "Integrity Verify" },
-    ]);
-    if (!choice) return;
-    if (choice === "ocr") await invoke("ocr_analyze_files", { fileKeys: keys });
-    if (choice === "semantic") await invoke("semantic_index_files", { fileKeys: keys });
-    if (choice === "integrity") await invoke<IntegrityCheck[]>("integrity_verify_files", { fileKeys: keys, fullDecode: false });
-    refreshLibrary();
+    analyzeSelectedBusy = true;
+    analyzeSelectedButton.disabled = true;
+    analyzeSelectedButton.textContent = "Choose Analysis…";
+    try {
+      const choice = await chooseInAppModal("Analyze Selected Files", `Choose an analysis action for ${keys.length} selected file(s):`, [
+        { value: "ocr", label: "OCR & Watermarks", cls: "btn btn-primary" },
+        { value: "semantic", label: "Semantic Embeddings" },
+        { value: "integrity", label: "Integrity Verify" },
+      ]);
+      if (!choice) return;
+      analyzeSelectedButton.textContent = "Starting…";
+      const command = choice === "ocr" ? "ocr_analyze_files" : choice === "semantic" ? "semantic_index_files" : "integrity_verify_files";
+      const task = await invoke<TaskRecord>(command, choice === "integrity"
+        ? { fileKeys: keys, fullDecode: false }
+        : { fileKeys: keys });
+      const label = choice === "ocr" ? "OCR & watermark analysis" : choice === "semantic" ? "Semantic indexing" : "Integrity verification";
+      showToast(`${task.state === "running" ? "Already running" : "Started"} ${label} for ${keys.length} file(s).`, "info");
+      await refreshTasksView();
+      refreshLibrary();
+    } catch (err) {
+      showToast(`Could not start analysis: ${String(err)}`, "warn");
+    } finally {
+      analyzeSelectedBusy = false;
+      analyzeSelectedButton.disabled = false;
+      analyzeSelectedButton.innerHTML = analyzeSelectedLabel;
+    }
   };
   $("btn-lib-select-all").onclick = () => {
     state.catalogPage.items.forEach((it) => state.selectedFileKeys.add(it.file_key));
@@ -1688,13 +1709,16 @@ export function startPlatform() {
     }
   };
 
+  let tasksRefreshSequence = 0;
   async function refreshTasksView() {
+    const requestSequence = ++tasksRefreshSequence;
     const [tasks, budgets, cache, policy] = await Promise.all([
       invoke<TaskRecord[]>("tasks_list"),
       invoke<ResourceBudgets>("tasks_get_budgets"),
       invoke<CacheStats>("cache_get_stats"),
       invoke<import("./tasks-view.svelte").BackgroundTaskPolicy>("tasks_get_policy").catch(() => undefined),
     ]);
+    if (requestSequence !== tasksRefreshSequence) return;
     state.tasks = tasks;
     state.budgets = budgets;
     setTasksView(tasks, budgets, cache, policy);
@@ -2586,7 +2610,16 @@ export function startPlatform() {
   event.listen("catalog_changed", () => { if (state.currentView === "transcode" && state.activeOrgTool === "library") refreshLibrary(); });
   event.listen("duplicates_changed", () => { if (state.currentView === "transcode" && state.activeOrgTool === "catalog_dups") refreshDuplicates(); });
   event.listen<{ state: string; pct: number; phase?: string; done?: number; total?: number; current_file?: string; label?: string }>("catalog_dup_progress", (e) => renderDupScanProgress(e.payload));
-  event.listen("tasks_changed", () => { refreshTasksView(); });
+  event.listen("tasks_changed", () => { void refreshTasksView().catch((err) => showToast(String(err), "warn")); });
+  event.listen<{ task_type?: string; state?: string; message?: string }>("background_task_finished", (e) => {
+    const label = e.payload.task_type === "ocr_watermark_analysis"
+      ? "OCR & watermark analysis"
+      : e.payload.task_type === "semantic_embedding_index"
+        ? "Semantic indexing"
+        : "Integrity verification";
+    const message = e.payload.message ? `${label}: ${e.payload.message}` : `${label} finished.`;
+    showToast(message, e.payload.state === "failed" ? "warn" : e.payload.state === "canceled" ? "info" : "success");
+  });
   event.listen<SettingsUpdateProgress>("update_download_progress", (e) => {
     state.updateProgress = e.payload;
     syncUpdatePill();

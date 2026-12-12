@@ -192,6 +192,13 @@ impl MediaShackApp {
         if self.loading_tab_id.is_some() {
             active_tasks.push(("Loading tab…".to_string(), None, false));
         }
+        for source in &self.transcode.replace_in_flight_sources {
+            let name = std::path::Path::new(source)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| source.clone());
+            active_tasks.push((format!("Replacing original · {name}"), None, true));
+        }
 
         let running_encodes = self.ordered_running_encodes();
 
@@ -461,7 +468,14 @@ impl MediaShackApp {
                         let active_cnt = managed_active
                             + usize::from(self.preview.poster_bg_loading_active)
                             + usize::from(self.is_rescanning)
-                            + usize::from(self.loading_tab_id.is_some());
+                            + usize::from(self.loading_tab_id.is_some())
+                            + usize::from(self.import_progress.is_some())
+                            + self.organize_ui.active_ops.len()
+                            + usize::from(self.preview.preview_frame_loading)
+                            + usize::from(self.settings.ocr_downloading)
+                            + usize::from(self.organize_ui.vision_downloading)
+                            + usize::from(self.organize_ui.face_downloading)
+                            + self.transcode.replace_in_flight_sources.len();
                         let paused_cnt = self
                             .tasks_ui.tasks
                             .iter()
@@ -813,12 +827,54 @@ impl MediaShackApp {
             .filter(|t| matches!(t.state.as_str(), "queued" | "running" | "paused"))
             .cloned()
             .collect();
+        let mut other_active: Vec<String> = Vec::new();
+        if let Some(progress) = &self.import_progress {
+            other_active.push(match progress.phase {
+                ImportPhase::ScanningFiles => format!("Scanning · {} file(s) found", progress.files_found),
+                ImportPhase::ProbingMetadata => format!("Probing {}/{} · {}", progress.probed_done, progress.probed_total, progress.current_item),
+                ImportPhase::SavingCatalog => "Saving imported files".to_string(),
+            });
+        }
+        other_active.extend(self.organize_ui.active_ops.values().map(|op| {
+            if op.phase.is_empty() { op.label.clone() } else { format!("{} · {}", op.label, op.phase) }
+        }));
+        if self.is_rescanning {
+            other_active.push("Rescanning folder".to_string());
+        }
+        if self.preview.preview_frame_loading {
+            other_active.push("Loading selected preview".to_string());
+        }
+        if self.settings.ocr_downloading {
+            other_active.push("Downloading OCR model".to_string());
+        }
+        if self.organize_ui.vision_downloading {
+            other_active.push("Downloading vision model".to_string());
+        }
+        if self.organize_ui.face_downloading {
+            other_active.push("Downloading face models".to_string());
+        }
+        if self.loading_tab_id.is_some() {
+            other_active.push("Loading tab".to_string());
+        }
+        for source in &self.transcode.replace_in_flight_sources {
+            let name = std::path::Path::new(source)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| source.clone());
+            other_active.push(format!("Replacing original · {name}"));
+        }
         let active_cnt = managed
             .iter()
             .filter(|t| matches!(t.state.as_str(), "running" | "queued"))
             .count()
             + usize::from(self.preview.poster_bg_loading_active)
-            + usize::from(self.is_rescanning);
+            + other_active.len();
+        let has_cancellable_work = !managed.is_empty()
+            || self.preview.poster_bg_loading_active
+            || self.import_cancel.is_some()
+            || !self.organize_ui.active_op_controls.is_empty()
+            || self.is_rescanning
+            || self.has_staged_import_review();
         let disabled_cnt = usize::from(!policy.previews_enabled)
             + usize::from(!policy.probing_enabled)
             + usize::from(!policy.analysis_enabled)
@@ -923,7 +979,7 @@ impl MediaShackApp {
                                             }))
                                             .child(if all_paused { "Resume All" } else { "Pause All" }),
                                     )
-                                    .when(active_cnt > 0 || !managed.is_empty(), |el| {
+                                    .when(has_cancellable_work, |el| {
                                         el.child(
                                             div()
                                                 .id("bg-pop-stop-all")
@@ -938,13 +994,25 @@ impl MediaShackApp {
                                                 .text_color(Palette::danger())
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.cancel_background_poster_warming();
+                                                    if let Some(cancel) = &this.import_cancel {
+                                                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                                                    }
+                                                    this.backend.cancel_import_scan();
+                                                    this.cancel_delta_rescan(cx);
+                                                    for (cancel, pause) in this.organize_ui.active_op_controls.values() {
+                                                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                                                        pause.store(false, std::sync::atomic::Ordering::Relaxed);
+                                                    }
                                                     if let Err(err) = this.backend.tasks_cancel_all() {
                                                         this.set_error(err);
+                                                    }
+                                                    if this.has_staged_import_review() {
+                                                        this.cancel_staged_import_review(cx);
                                                     }
                                                     this.refresh_tasks_and_cache(cx);
                                                     cx.notify();
                                                 }))
-                                                .child("Stop All"),
+                                                .child("Stop cancellable tasks"),
                                         )
                                     }),
                             ),
@@ -1113,6 +1181,17 @@ impl MediaShackApp {
                                                         ),
                                                 )
                                             })
+                                            .children(other_active.iter().enumerate().map(|(idx, label)| {
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .px(px(10.0))
+                                                    .py(px(7.0))
+                                                    .text_xs()
+                                                    .text_color(Palette::text())
+                                                    .when(idx > 0, |d| d.border_t_1().border_color(Palette::border()))
+                                                    .child(label.clone())
+                                            }))
                                             .children(managed.into_iter().enumerate().map(|(idx, t)| {
                                                 let tid_p = t.id.clone();
                                                 let tid_c = t.id.clone();

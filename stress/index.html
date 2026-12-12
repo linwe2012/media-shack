@@ -128,6 +128,10 @@
         const selectedSize = document.querySelector("#size").value;
         target.searchParams.set("stress", "1");
         target.searchParams.set("size", selectedSize);
+        target.searchParams.set("paged", "1");
+        if (params.has("replace")) target.searchParams.set("replace", params.get("replace"));
+        if (params.has("allQueued")) target.searchParams.set("allQueued", params.get("allQueued"));
+        if (params.has("variants")) target.searchParams.set("variants", params.get("variants"));
         finder.value = "";
         finder.placeholder = "Filename or folder";
         simulating = false;
@@ -172,10 +176,18 @@
           return ready;
         },
         metrics: () => harness()?.metrics(),
+        waitForAllRowsLoaded: (timeoutMs) => harness()?.waitForAllRowsLoaded(timeoutMs),
+        get pageRequests() { return harness()?.pageRequests ?? []; },
+        get searchQueries() { return harness()?.searchQueries ?? []; },
         setScenario: (name) => harness()?.setScenario(name),
         find: (text) => harness()?.find(text),
         search: (text) => harness()?.search(text),
         stop: () => harness()?.stop(),
+        emit: (name, payload) => harness()?.emit(name, payload),
+        setRepairFixture: (jobId, status) => harness()?.setRepairFixture(jobId, status),
+        queueTaskListResponse: (tasks, delayMs) => harness()?.queueTaskListResponse(tasks, delayMs),
+        setTaskFixtures: (tasks) => harness()?.setTaskFixtures(tasks),
+        get commandCalls() { return harness()?.commandCalls ?? []; },
       };
       load();
     </script>

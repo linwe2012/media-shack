@@ -622,6 +622,10 @@ impl Database {
             "size" => "input_bytes",
             "name" | "file" => "source_rel_path",
             "status" => "status",
+            "codec" => "video_codec",
+            "res" => "(COALESCE(video_width, 0) * COALESCE(video_height, 0))",
+            "duration" => "duration_secs",
+            "bitrate" => "bitrate_bps",
             _ => "position",
         };
         let order_dir = if sort_desc { "DESC" } else { "ASC" };

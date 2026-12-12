@@ -866,10 +866,12 @@ pub async fn replace_original_with_completed_output(
     state: State<'_, AppState>,
     job_id: String,
     permanent_delete: Option<bool>,
+    keep_backup: Option<bool>,
 ) -> Result<JobRecord, String> {
     let svc = state.service.clone();
-    let perm = permanent_delete.unwrap_or(true);
-    tokio::task::spawn_blocking(move || svc.replace_original_with_completed_output(&job_id, perm))
+    let perm = permanent_delete.unwrap_or(false);
+    let backup = keep_backup.unwrap_or(false);
+    tokio::task::spawn_blocking(move || svc.replace_original_with_completed_output_options(&job_id, perm, backup))
         .await
         .map_err(|e| format!("replace_original_with_completed_output task failed: {e}"))?
 }
@@ -2931,13 +2933,59 @@ pub async fn rescan_tab_folders(
 ) -> Result<RescanDeltaReport, String> {
     let svc = state.service.clone();
     let app_for_emit = app.clone();
-    tokio::task::spawn_blocking(move || {
-        svc.rescan_tab_folders_with_progress(&queue_id, root_path.as_deref(), move |ev| {
+    let scan_key = format!("tab-rescan::{queue_id}::{}", root_path.as_deref().unwrap_or("*"));
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut scans = state.active_scans.lock().map_err(|_| "Rescan lock poisoned".to_string())?;
+        if scans.contains_key(&scan_key) {
+            return Err("A rescan is already running for this source.".to_string());
+        }
+        scans.insert(scan_key.clone(), cancel.clone());
+    }
+    let scan_queue_id = queue_id.clone();
+    let scan_root_path = root_path.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        svc.delta_rescan_tab_source_with_control(&scan_queue_id, scan_root_path.as_deref(), &cancel, move |ev| {
             let _ = app_for_emit.emit("rescan_progress", ev);
         })
     })
-    .await
-    .map_err(|e| format!("rescan_tab_folders task failed: {e}"))?
+    .await;
+    if let Ok(mut scans) = state.active_scans.lock() {
+        scans.remove(&scan_key);
+    }
+    let _ = app.emit("rescan_progress", serde_json::json!({
+        "queue_id": &queue_id,
+        "root_path": &root_path,
+        "active": false,
+    }));
+    let report = result.map_err(|e| format!("rescan_tab_folders task failed: {e}"))??;
+    Ok(RescanDeltaReport {
+        queue_id,
+        roots_scanned: usize::from(report.scanned_dirs > 0),
+        dirs_checked: report.scanned_dirs,
+        dirs_skipped_unchanged: report.unchanged_dirs,
+        added_count: report.added,
+        updated_count: report.modified,
+        removed_count: report.removed,
+        unchanged_count: report.unchanged_files,
+        elapsed_ms: report.elapsed_ms.round() as u64,
+    })
+}
+
+#[tauri::command]
+pub fn cancel_tab_rescan(
+    state: State<'_, AppState>,
+    queue_id: String,
+    root_path: Option<String>,
+) -> Result<(), String> {
+    let scan_key = format!("tab-rescan::{queue_id}::{}", root_path.as_deref().unwrap_or("*"));
+    let scans = state.active_scans.lock().map_err(|_| "Rescan lock poisoned".to_string())?;
+    if let Some(cancel) = scans.get(&scan_key) {
+        cancel.store(true, Ordering::Relaxed);
+        Ok(())
+    } else {
+        Err("No matching folder rescan is running.".to_string())
+    }
 }
 
 #[tauri::command]

@@ -6,7 +6,7 @@ import type {
   QueueTab,
   SpeedSample,
 } from "../app-domain";
-import { showToast, type JobRecipeModalState } from "../chrome/chrome.svelte";
+import { chromeState, showToast, type JobRecipeModalState } from "../chrome/chrome.svelte";
 import type { StagedOutputInfo, StartQueueResponse } from "../file-commands";
 import { encodingProgressPct, formatBytes as fmtBytes, formatDuration as fmtDuration } from "../format-media";
 import { queuePageState } from "../encode/queue-page-state.svelte";
@@ -25,6 +25,7 @@ import {
   escapeHtml,
   fmtEncodeTime,
   fmtRatio,
+  getReplaceInFlightState,
   isJobOutputLargerThanOriginal,
   isPublishRecoverableJob,
   isQueuedJob,
@@ -96,9 +97,21 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
   let queuePageRowsColsSig: string | null = null;
   let queuePageRowsMountSeq = 0;
   let queuePageVisibleIds = new Set<string>();
+  let queuePagePageIds = new Set<string>();
+  let queuePageIndex = 0;
+  let queuePageNavigationQueueId: string | null = null;
+  const queuePageSize = 500;
   let queuePageAllJobs: JobRecord[] = [];
   let queueJobsById = new Map<string, JobRecord>();
   let qpBatchBusy = false;
+
+  function renderActiveQueuePage(): void {
+    const q = ctx.activeQueue();
+    if (!q) return;
+    const buf = ctx.bgBuffersByQueue.get(q.id);
+    const jobs = buf ? buf.jobsSlots.filter((job): job is JobRecord => Boolean(job)) : ctx.activeQueueJobs();
+    renderTabQueueView(q, jobs);
+  }
 
   function buildQueueCompressionView(job: JobRecord, prog: JobProgressEvent | null): QueuePageRow["compression"] {
     const knownOut = knownJobOutputBytes(job);
@@ -980,8 +993,13 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
     const duplicateContentCounts = computeDuplicateContentCounts(allQueued);
     const replacedBySource = new Map<string, { jobId: string; rank: number }>();
     const pendingBySource = new Map<string, number>();
+    const recoverableErrorCounts = new Map<string, number>();
     for (let i = 0; i < allQueued.length; i++) {
       const job = allQueued[i];
+      if (isPublishRecoverableJob(job)) {
+        const errKey = errorGroupKey(job);
+        recoverableErrorCounts.set(errKey, (recoverableErrorCounts.get(errKey) || 0) + 1);
+      }
       const sp = (job.source_path || "").trim();
       if (sp) {
         if (["queued", "ready", "probing", "encoding", "verifying", "publishing"].includes(job.status)) {
@@ -1079,6 +1097,11 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
           ? Math.max(0, (pendingBySource.get(srcKey) || 0) - (isStoppable ? 1 : 0))
           : 0;
         const replaceBlockedTitle = `Finish or stop the other ${pendingSiblingCount} queued variant${pendingSiblingCount === 1 ? "" : "s"} before replacing the original; the source is still in use.`;
+        const { selfReplacing, siblingReplacing, anyReplacing } = getReplaceInFlightState(
+          job,
+          chromeState.replacingOriginalJobIds,
+          chromeState.replacingOriginalSourcePaths,
+        );
         if (canReplaceOrig && replacedSibling && replacedSibling.jobId !== job.id) {
           actions.push({
             id: `jump-replaced:${replacedSibling.jobId}`,
@@ -1088,21 +1111,47 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
           });
           overflowActions.push({
             id: "replace-orig",
-            label: "Replace original with this output…",
-            title: pendingSiblingCount > 0 ? replaceBlockedTitle : "Replace the original file with this output even though another encode already replaced it",
+            label: selfReplacing
+              ? "Replacing…"
+              : siblingReplacing
+                ? "Replacing variant…"
+                : "Replace original with this output…",
+            title: selfReplacing
+              ? "Replacing original with this output…"
+              : siblingReplacing
+                ? "Another variant of this source video is currently replacing the original."
+                : pendingSiblingCount > 0
+                  ? replaceBlockedTitle
+                  : "Replace the original file with this output even though another encode already replaced it",
             className: "btn btn-sm btn-secondary",
-            disabled: pendingSiblingCount > 0,
+            disabled: pendingSiblingCount > 0 || anyReplacing,
           });
         } else if (canReplaceOrig) {
           const largerThanOrig = isJobOutputLargerThanOriginal(job);
           actions.push({
             id: "replace-orig",
-            label: pendingSiblingCount > 0 ? "Replace after variants finish" : "Replace",
-            title: pendingSiblingCount > 0 ? replaceBlockedTitle : largerThanOrig
-              ? "Output is larger than the original file — click to confirm replacing original (choose Move to Trash or Delete Permanently)"
-              : "Replace original file with this output (choose Move to Trash or Delete Permanently)",
-            className: largerThanOrig ? "btn btn-sm btn-replace-warn" : "btn btn-sm btn-replace-active",
-            disabled: pendingSiblingCount > 0,
+            label: selfReplacing
+              ? "Replacing…"
+              : siblingReplacing
+                ? "Replacing variant…"
+                : pendingSiblingCount > 0
+                  ? "Replace after variants finish"
+                  : "Replace",
+            title: selfReplacing
+              ? "Replacing original with the completed output…"
+              : siblingReplacing
+                ? "Another variant of this source video is currently replacing the original."
+                : pendingSiblingCount > 0
+                  ? replaceBlockedTitle
+                  : largerThanOrig
+                    ? "Output is larger than the original file — replace original with this output (moves original to Trash)"
+                    : "Replace original file with this output (moves original to Trash)",
+            className: anyReplacing
+              ? "btn btn-sm btn-secondary"
+              : largerThanOrig
+                ? "btn btn-sm btn-replace-warn"
+                : "btn btn-sm btn-replace-active",
+            disabled: pendingSiblingCount > 0 || anyReplacing,
           });
         } else {
           const isReplacedOrig = job.output_mode === "replace_original" || job.destination_path === job.source_path;
@@ -1184,7 +1233,7 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
       else overflowActions.push(...presetOverflowItems);
       const waiting = waitIndex.get(job.id);
       const recoverable = isPublishRecoverableJob(job);
-      const sameCount = recoverable ? allQueued.filter((candidate) => isPublishRecoverableJob(candidate) && errorGroupKey(candidate) === errorGroupKey(job)).length : 0;
+      const sameCount = recoverable ? (recoverableErrorCounts.get(errorGroupKey(job)) || 0) : 0;
       const sameSourceCount = srcKey ? (sameSourceCounts.get(srcKey) || 1) : 1;
       const sameSourcePresetCount = srcKey ? (sameSourcePresets.get(srcKey)?.size || 1) : 1;
       return {
@@ -1233,6 +1282,12 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
   function renderTabQueueView(q: QueueTab | null, tabJobs: JobRecord[]) {
     const snapshot = ctx.getSnapshot();
     if (!q || !snapshot) return;
+    if (queuePageNavigationQueueId !== q.id) {
+      queuePageNavigationQueueId = q.id;
+      queuePageIndex = 0;
+    }
+    const pageBuffer = ctx.bgBuffersByQueue.get(q.id);
+    const allRowsLoaded = !snapshot.jobs_paged || q.id !== snapshot.active_queue_id || Boolean(pageBuffer?.jobsDone);
     ctx.persistActiveTabFiltersIfChanged(q);
 
     const allQueued = (tabJobs || [])
@@ -1254,6 +1309,13 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
       ["ready", "queued", "probing", "encoding", "verifying", "publishing"].includes(j.status)
     );
     const completedList = scopedQueued.filter((j) => j.status === "completed");
+    const pendingVariantsBySource = new Map<string, number>();
+    for (const job of allQueued) {
+      if (["queued", "ready", "probing", "encoding", "verifying", "publishing"].includes(job.status)) {
+        const source = (job.source_path || "").trim();
+        if (source) pendingVariantsBySource.set(source, (pendingVariantsBySource.get(source) || 0) + 1);
+      }
+    }
     const replacedSourcePaths = new Set<string>();
     for (const j of allQueued) {
       const sp = (j.source_path || "").trim();
@@ -1373,7 +1435,8 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
             unusedCount: unusedInGroup.length,
             unusedBytesLabel: fmtBytes(unusedBytes),
             rows: group.jobs.map((job) => {
-              const hasPendingSibling = group.jobs.some((candidate) => candidate.id !== job.id && ["queued", "ready", "probing", "encoding", "verifying", "publishing"].includes(candidate.status));
+              const srcKey = (job.source_path || "").trim();
+              const hasPendingSibling = (pendingVariantsBySource.get(srcKey) || 0) > 0;
               const rec = job.recipe || q.recipe;
               const recipeBase = rec.family === "remux"
                 ? `Remux · ${(rec.container || "mp4").toUpperCase()}`
@@ -1386,9 +1449,14 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
               const isThisReplaced = job.status === "completed" && (job.cleanup_outcome === "trashed" || job.output_mode === "replace_original" || job.destination_path === job.source_path);
               const canReplace = job.status === "completed" && !isThisReplaced && Boolean(job.destination_path) && job.destination_path !== job.source_path;
               let replaceBtnKind: "none" | "done" | "pending_sibling" | "active" = "none";
+              const { selfReplacing, siblingReplacing, anyReplacing } = getReplaceInFlightState(
+                job,
+                chromeState.replacingOriginalJobIds,
+                chromeState.replacingOriginalSourcePaths,
+              );
               if (job.status === "completed") {
                 if (isThisReplaced) replaceBtnKind = "done";
-                else if (canReplace && hasPendingSibling) replaceBtnKind = "pending_sibling";
+                else if (canReplace && (hasPendingSibling || anyReplacing)) replaceBtnKind = "pending_sibling";
                 else if (canReplace) replaceBtnKind = "active";
               }
               return {
@@ -1405,13 +1473,27 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
                 statusBadgeClass: statusBadgeClass(job.status),
                 showOutputBtn: job.status === "completed" && Boolean(job.destination_path),
                 replaceBtnKind,
-                replaceBtnClass: isLarger ? "btn-replace-warn" : group.decided ? "btn-secondary" : "btn-replace-active",
-                replaceBtnLabel: group.decided ? "Use This" : "Replace",
-                replaceBtnTitle: isLarger
-                  ? "Output is larger than the original file — click to confirm replacing original"
-                  : group.decided
-                    ? "Replace with this version instead"
-                    : "Replace original file with this output (choose Move to Trash or Delete Permanently)",
+                replaceBtnClass: anyReplacing ? "btn-secondary" : isLarger ? "btn-replace-warn" : group.decided ? "btn-secondary" : "btn-replace-active",
+                replaceBtnLabel: selfReplacing
+                  ? "Replacing…"
+                  : siblingReplacing
+                    ? "Replacing variant…"
+                    : hasPendingSibling
+                      ? "Replace after variants finish"
+                      : group.decided
+                        ? "Use This"
+                        : "Replace",
+                replaceBtnTitle: selfReplacing
+                  ? "Replacing original with the completed output…"
+                  : siblingReplacing
+                    ? "Another variant of this source video is currently replacing the original."
+                    : hasPendingSibling
+                      ? "Finish or stop the other queued variants before replacing the original; the source is still in use."
+                      : isLarger
+                        ? "Output is larger than the original file — replace original with this output (moves original to Trash)"
+                        : group.decided
+                          ? "Replace with this version instead"
+                          : "Replace original file with this output (moves original to Trash)",
               };
             }),
           };
@@ -1457,16 +1539,40 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
       multiCodecGroups: multiCodecGroupsView,
       allQueuedCount: allQueued.length,
       visibleCount: visible.length,
+      allRowsLoaded,
+      isLoadingRows: !allRowsLoaded,
+      loadingRowsLabel: allRowsLoaded || !pageBuffer
+        ? null
+        : `Loading queue details ${pageBuffer.jobsLoadedCount.toLocaleString()} / ${pageBuffer.totalCount.toLocaleString()}. Actions unlock when loading finishes.`,
+      displayedRows: 0,
+      totalDisplayedRows: visible.length,
+      pageNumber: 1,
+      pageCount: 1,
+      onPreviousPage: () => {
+        queuePageIndex = Math.max(0, queuePageIndex - 1);
+        renderTabQueueView(q, tabJobs);
+      },
+      onNextPage: () => {
+        queuePageIndex += 1;
+        renderTabQueueView(q, tabJobs);
+      },
+      onLastPage: () => {
+        queuePageIndex = Number.MAX_SAFE_INTEGER;
+        renderTabQueueView(q, tabJobs);
+      },
       onSelectFilter: (nextFilter) => {
+        queuePageIndex = 0;
         ctx.setQueuePageFilter(nextFilter);
         ctx.persistActiveTabFiltersIfChanged(q);
         renderTabQueueView(q, tabJobs);
       },
       onClearSameVideo: () => {
+        queuePageIndex = 0;
         ctx.setQueuePageSameVideoPath(null);
         renderTabQueueView(q, tabJobs);
       },
       onToggleGroupBySource: () => {
+        queuePageIndex = 0;
         ctx.setQueuePageGroupBySource(!ctx.getQueuePageGroupBySource());
         ctx.persistActiveTabFiltersIfChanged(q);
         renderTabQueueView(q, tabJobs);
@@ -1500,8 +1606,9 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
         queuePageRowsColsSig = null;
         renderTabQueueView(q, tabJobs);
       },
-      onResolveAll: () => ctx.openBatchResolveModal(allRecoverable.map((x) => x.id)),
+      onResolveAll: () => { if (allRowsLoaded) ctx.openBatchResolveModal(allRecoverable.map((x) => x.id)); },
       onRetryAll: () => {
+        if (!allRowsLoaded) return;
         if (qpBatchBusy || retryableIds.length === 0) return;
         qpBatchBusy = true;
         void ctx.invoke("retry_jobs", { jobIds: retryableIds })
@@ -1510,6 +1617,7 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
           .finally(() => { qpBatchBusy = false; });
       },
       onClearFinished: () => {
+        if (!allRowsLoaded) return;
         const finishedJobs = allQueued.filter((j) => finishedIds.includes(j.id));
         if (qpBatchBusy || !finishedJobs.length) return;
         qpBatchBusy = true;
@@ -1521,6 +1629,7 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
         renderTabQueueView(q, tabJobs);
       },
       onCleanAllUnused: () => {
+        if (!allRowsLoaded) return;
         ctx.confirmAndDeleteJobOutputs(decidedUnusedJobs, "Clean Up All Unused Outputs");
       },
       onToggleIncludeDecided: (checked) => {
@@ -1557,6 +1666,7 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
       },
       onBatchResolve: () => ctx.openBatchResolveModal(checkedRecoverable.map((x) => x.id)),
       onRetryChecked: () => {
+        if (!allRowsLoaded) return;
         const ids = checkedRetryable.map((j) => j.id);
         if (qpBatchBusy || !ids.length) return;
         qpBatchBusy = true;
@@ -1569,6 +1679,7 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
           .finally(() => { qpBatchBusy = false; });
       },
       onRequeueChecked: () => {
+        if (!allRowsLoaded) return;
         const ids = checkedRequeueable.map((j) => j.id);
         if (qpBatchBusy || !ids.length) return;
         qpBatchBusy = true;
@@ -1577,6 +1688,7 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
           .finally(() => { qpBatchBusy = false; });
       },
       onRemoveChecked: () => {
+        if (!allRowsLoaded) return;
         if (qpBatchBusy || !checkedRemovable.length) return;
         qpBatchBusy = true;
         void ctx.confirmAndDequeueJobs(checkedRemovable).finally(() => { qpBatchBusy = false; });
@@ -1592,6 +1704,13 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
         ctx.renderActionBar();
       },
     };
+
+    if (!allRowsLoaded) {
+      queuePageState.rowsMount = null;
+      queuePageRowsQueueId = null;
+      queuePageRowsColsSig = null;
+      return;
+    }
 
     if (isMultiCodecView || visible.length === 0) {
       queuePageState.rowsMount = null;
@@ -1615,7 +1734,10 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
         groups.set(key, group);
       }
       const orderedGroups = Array.from(groups.entries())
-        .map(([key, group]) => ({ key, rows: group.sort((a, b) => a.rank - b.rank), firstRank: Math.min(...group.map((row) => row.rank)) }))
+        .map(([key, group]) => {
+          group.sort((a, b) => a.rank - b.rank);
+          return { key, rows: group, firstRank: group[0]?.rank ?? Number.POSITIVE_INFINITY };
+        })
         .sort((a, b) => a.firstRank - b.firstRank || a.key.localeCompare(b.key));
       const visibleGroupedRows: QueuePageRow[] = [];
       for (const group of orderedGroups) {
@@ -1698,10 +1820,50 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
       }
       queueRows.splice(0, queueRows.length, ...visibleGroupedRows, ...queueRows.filter((row) => !row.visible));
     }
+    const pages: QueuePageRow[][] = [];
+    let currentPage: QueuePageRow[] = [];
+    const finishPage = () => {
+      if (!currentPage.length) return;
+      pages.push(currentPage);
+      currentPage = [];
+    };
+    for (let i = 0; i < queueRows.length;) {
+      const row = queueRows[i];
+      if (!row.visible) { i++; continue; }
+      if (row.groupKey && (row.groupSize ?? 1) >= 2) {
+        const group: QueuePageRow[] = [row];
+        let j = i + 1;
+        while (j < queueRows.length && queueRows[j].visible && queueRows[j].groupKey === row.groupKey) group.push(queueRows[j++]);
+        if (currentPage.length >= queuePageSize) finishPage();
+        // Keep variant groups intact even when the page crosses its 500 row
+        // target. The next page starts after the full group.
+        currentPage.push(...group);
+        i = j;
+        if (currentPage.length >= queuePageSize) finishPage();
+      } else {
+        if (currentPage.length >= queuePageSize) finishPage();
+        currentPage.push(row);
+        i++;
+        if (currentPage.length >= queuePageSize) finishPage();
+      }
+    }
+    finishPage();
+    const pageCount = Math.max(1, pages.length);
+    queuePageIndex = Math.min(queuePageIndex, pageCount - 1);
+    const pageRows = pages[queuePageIndex] || [];
+    if (queuePageState.view) {
+      queuePageState.view.displayedRows = pageRows.length;
+      queuePageState.view.pageNumber = queuePageIndex + 1;
+      queuePageState.view.pageCount = pageCount;
+    }
+    queuePagePageIds = new Set(pageRows.map((row) => row.id));
+    const pageRemovable = pageRows.filter((row) => !row.busy);
+    const pageChecked = pageRemovable.filter((row) => ctx.queueCheckedIds.has(row.id)).length;
+    const pageAllChecked = pageRemovable.length > 0 && pageChecked === pageRemovable.length;
     const tableState: QueuePageViewState = {
-      rows: queueRows,
-      allChecked,
-      someChecked,
+      rows: pageRows,
+      allChecked: pageAllChecked,
+      someChecked: pageChecked > 0 && !pageAllChecked,
       visibleCols: { ...queueTableCols },
     };
     const qpCols = ctx.getVisibleQueueColKeys();
@@ -1716,16 +1878,17 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
         onToggle: (id: string, checked: boolean) => {
           if (checked) ctx.queueCheckedIds.add(id);
           else ctx.queueCheckedIds.delete(id);
-          renderTabQueueView(ctx.activeQueue(), ctx.activeQueueJobs());
+          renderActiveQueuePage();
           ctx.renderSidebar();
         },
         onToggleAll: (checked: boolean) => {
-          for (const job of queuePageAllJobs) {
-            if (!queuePageVisibleIds.has(job.id) || ["probing", "encoding", "verifying", "publishing"].includes(job.status)) continue;
-            if (checked) ctx.queueCheckedIds.add(job.id);
-            else ctx.queueCheckedIds.delete(job.id);
+          for (const id of queuePagePageIds) {
+            const job = queueJobsById.get(id);
+            if (!job || ["probing", "encoding", "verifying", "publishing"].includes(job.status)) continue;
+            if (checked) ctx.queueCheckedIds.add(id);
+            else ctx.queueCheckedIds.delete(id);
           }
-          renderTabQueueView(ctx.activeQueue(), ctx.activeQueueJobs());
+          renderActiveQueuePage();
           ctx.renderSidebar();
         },
         onSelect: (id: string) => {
@@ -1740,13 +1903,13 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
           if (!ids.length) return;
           if (action === "batch-select") {
             for (const id of ids) ctx.queueCheckedIds.add(id);
-            renderTabQueueView(ctx.activeQueue(), ctx.activeQueueJobs());
+            renderActiveQueuePage();
             ctx.renderSidebar();
             return;
           }
           if (action === "batch-deselect" || action === "batch-clear-selection") {
             for (const id of ids) ctx.queueCheckedIds.delete(id);
-            renderTabQueueView(ctx.activeQueue(), ctx.activeQueueJobs());
+            renderActiveQueuePage();
             ctx.renderSidebar();
             return;
           }

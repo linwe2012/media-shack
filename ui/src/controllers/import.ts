@@ -123,7 +123,8 @@ export function createImportController(ctx: AppContext): ImportController {
         }
       }
     } catch (err) {
-      showToast(String(err), "warn");
+      const message = String(err);
+      showToast(/cancel(?:ed|led)/i.test(message) ? "Folder rescan canceled." : message, /cancel(?:ed|led)/i.test(message) ? "info" : "warn");
     } finally {
       if (targetKey) {
         ctx.rescanningTargets.delete(targetKey);
@@ -214,6 +215,11 @@ export function createImportController(ctx: AppContext): ImportController {
         rescanStage: effProg?.stage || null,
         rescanDetail: effProg?.detail || effProg?.current_dir || null,
         rescan: () => { void rescanTabFolders(q, item.path); },
+        cancelRescan: () => {
+          const target = ctx.rescanningTargets.has(itemKey) ? item.path : undefined;
+          void ctx.invoke("cancel_tab_rescan", { queueId: q.id, rootPath: target ?? null })
+            .catch((err) => showToast(String(err), "warn"));
+        },
         removing: ctx.removingSourceTargets.has(itemKey),
         remove: () => { void removeTabSource(q, item.path, item.kind); },
       };
@@ -234,6 +240,10 @@ export function createImportController(ctx: AppContext): ImportController {
       rescanStage: tabRescanProg?.stage || activeSourceRescan?.rescanStage || null,
       rescanDetail: tabRescanProg?.detail || tabRescanProg?.current_dir || activeSourceRescan?.rescanDetail || null,
       rescan: () => { void rescanTabFolders(q); },
+      cancelRescan: () => {
+        void ctx.invoke("cancel_tab_rescan", { queueId: q.id, rootPath: null })
+          .catch((err) => showToast(String(err), "warn"));
+      },
       addFolder: () => { void ctx.pickFolder(); },
       addFiles: () => { void ctx.pickFiles(); },
       sources,

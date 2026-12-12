@@ -1648,6 +1648,17 @@ impl AppService {
         queue_id: &str,
         target_source: Option<&str>,
     ) -> Result<DeltaScanReport, String> {
+        let cancel = AtomicBool::new(false);
+        self.delta_rescan_tab_source_with_control(queue_id, target_source, &cancel, |_| {})
+    }
+
+    pub fn delta_rescan_tab_source_with_control(
+        &self,
+        queue_id: &str,
+        target_source: Option<&str>,
+        cancel_flag: &AtomicBool,
+        on_progress: impl Fn(&RescanProgressEvent) + Send + Sync,
+    ) -> Result<DeltaScanReport, String> {
         let started = std::time::Instant::now();
         let queue = self
             .scheduler
@@ -1698,11 +1709,26 @@ impl AppService {
             for root_dir in &dedup_roots {
                 let mut stack = vec![root_dir.clone()];
                 while let Some(dir) = stack.pop() {
+                    if cancel_flag.load(Ordering::Relaxed) {
+                        return Err("Rescan canceled.".to_string());
+                    }
                     let dir_key = dir.to_string_lossy().to_string();
                     if !visited_dirs.insert(dir_key.clone()) {
                         continue;
                     }
                     scanned_dirs += 1;
+                    if scanned_dirs == 1 || scanned_dirs % 64 == 0 {
+                        on_progress(&RescanProgressEvent {
+                            queue_id: queue_id.to_string(),
+                            root_path: Some(root_dir.to_string_lossy().to_string()),
+                            dirs_checked: scanned_dirs,
+                            percent: 10,
+                            current_dir: dir.to_string_lossy().to_string(),
+                            stage: "Scanning folders".to_string(),
+                            detail: format!("{scanned_dirs} folders scanned"),
+                            active: true,
+                        });
+                    }
                     let dir_mtime = std::fs::metadata(&dir)
                         .ok()
                         .and_then(|m| m.modified().ok())
@@ -1744,14 +1770,36 @@ impl AppService {
                 .iter()
                 .map(|(path, _)| path.clone())
                 .collect();
-            let identity = crate::reconcile_queue_rescan_identities(
+            let identity_progress = |progress: &crate::queue_rescan::RescanIdentityProgress| {
+                let percent = if progress.bytes_total == 0 {
+                    20
+                } else {
+                    (15 + progress.bytes_done.saturating_mul(50) / progress.bytes_total)
+                        .min(65) as u8
+                };
+                on_progress(&RescanProgressEvent {
+                    queue_id: queue_id.to_string(),
+                    root_path: dedup_roots.first().map(|p| p.to_string_lossy().to_string()),
+                    dirs_checked: scanned_dirs,
+                    percent,
+                    current_dir: String::new(),
+                    stage: progress.stage.to_string(),
+                    detail: progress.detail.clone(),
+                    active: true,
+                });
+            };
+            let identity = crate::reconcile_queue_rescan_identities_with_status(
                 &self.scheduler.db,
                 queue_id,
                 &dedup_roots,
                 &discovered_paths,
+                Some(cancel_flag),
                 None,
-                None,
+                Some(&identity_progress),
             )?;
+            if cancel_flag.load(Ordering::Relaxed) {
+                return Err("Rescan canceled.".to_string());
+            }
             let modified_count = identity.content_changed_paths.len();
             let unchanged_files = identity.suppress_new_import_paths.len();
             new_or_mod_files.retain(|(path, _)| {
@@ -1761,12 +1809,25 @@ impl AppService {
             });
 
             let (_, ffprobe_path) = self.tool_paths();
+            on_progress(&RescanProgressEvent {
+                queue_id: queue_id.to_string(),
+                root_path: dedup_roots.first().map(|p| p.to_string_lossy().to_string()),
+                dirs_checked: scanned_dirs,
+                percent: 70,
+                current_dir: String::new(),
+                stage: "Probing changed videos".to_string(),
+                detail: format!("{} changed videos", new_or_mod_files.len()),
+                active: true,
+            });
             let probed_counter = AtomicUsize::new(0);
             let probed_entries: Vec<(&PathBuf, u64, Option<ProbeResult>, Option<TrackPlan>)> = {
                 use rayon::prelude::*;
                 new_or_mod_files
                     .par_iter()
                     .map(|(path, size_bytes)| {
+                        if cancel_flag.load(Ordering::Relaxed) {
+                            return (path, *size_bytes, None, None);
+                        }
                         let probe = ffprobe_path.as_deref().and_then(|fp| {
                             probed_counter.fetch_add(1, Ordering::Relaxed);
                             probe_file(fp, path).ok()
@@ -1778,6 +1839,9 @@ impl AppService {
                     })
                     .collect()
             };
+            if cancel_flag.load(Ordering::Relaxed) {
+                return Err("Rescan canceled.".to_string());
+            }
             let probed_files = probed_counter.load(Ordering::Relaxed);
             let start_pos = self.scheduler.db.next_job_position(queue_id)?;
             let now = Utc::now().timestamp();
@@ -1887,10 +1951,26 @@ impl AppService {
                 });
             }
             if !new_jobs.is_empty() {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    return Err("Rescan canceled.".to_string());
+                }
                 self.scheduler.db.upsert_jobs_batch(&new_jobs)?;
             }
             let mut reprobed_stale = 0usize;
             if !identity.stale_probe_job_ids.is_empty() {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    return Err("Rescan canceled.".to_string());
+                }
+                on_progress(&RescanProgressEvent {
+                    queue_id: queue_id.to_string(),
+                    root_path: dedup_roots.first().map(|p| p.to_string_lossy().to_string()),
+                    dirs_checked: scanned_dirs,
+                    percent: 85,
+                    current_dir: String::new(),
+                    stage: "Refreshing stale video details".to_string(),
+                    detail: format!("{} existing jobs", identity.stale_probe_job_ids.len()),
+                    active: true,
+                });
                 if let Some(fp) = ffprobe_path.as_deref() {
                     let stale_jobs: Vec<JobRecord> = identity
                         .stale_probe_job_ids
@@ -1933,6 +2013,16 @@ impl AppService {
 
             let added_count = new_or_mod_files.len().saturating_sub(modified_count);
             let removed_count = identity.pruned_missing_job_ids.len();
+            on_progress(&RescanProgressEvent {
+                queue_id: queue_id.to_string(),
+                root_path: dedup_roots.first().map(|p| p.to_string_lossy().to_string()),
+                dirs_checked: scanned_dirs,
+                percent: 100,
+                current_dir: String::new(),
+                stage: "Rescan complete".to_string(),
+                detail: format!("{added_count} added, {modified_count} changed, {removed_count} removed"),
+                active: false,
+            });
             return Ok(DeltaScanReport {
                 scanned_dirs,
                 unchanged_dirs,

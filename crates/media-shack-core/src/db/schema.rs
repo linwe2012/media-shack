@@ -288,6 +288,8 @@ impl Database {
                 CREATE INDEX IF NOT EXISTS idx_media_files_size ON media_files(size_bytes);
                 CREATE INDEX IF NOT EXISTS idx_media_files_blake3 ON media_files(blake3_hash);
                 CREATE INDEX IF NOT EXISTS idx_media_files_online ON media_files(is_online);
+                CREATE INDEX IF NOT EXISTS idx_media_files_size_head_online
+                    ON media_files(size_bytes, head_hash, is_online);
 
                 CREATE TABLE IF NOT EXISTS file_locations (
                     location_id TEXT PRIMARY KEY,
@@ -305,6 +307,10 @@ impl Database {
                 CREATE INDEX IF NOT EXISTS idx_file_locations_file ON file_locations(file_key);
                 CREATE INDEX IF NOT EXISTS idx_file_locations_path ON file_locations(path);
                 CREATE INDEX IF NOT EXISTS idx_file_locations_current ON file_locations(is_current, is_online);
+                CREATE INDEX IF NOT EXISTS idx_file_locations_path_current
+                    ON file_locations(path, is_current);
+                CREATE INDEX IF NOT EXISTS idx_file_locations_root_current
+                    ON file_locations(root_id, is_current);
 
                 CREATE TABLE IF NOT EXISTS media_relationships (
                     id TEXT PRIMARY KEY,
@@ -538,6 +544,35 @@ impl Database {
             .map_err(|e| format!("Schema reconcile named_presets.playground_only failed: {e}"))?;
         }
 
+        let has_fts_lookup_v5: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM schema_migrations WHERE version = 5",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if has_fts_lookup_v5 == 0 {
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS media_fts_lookup (
+                    fts_rowid INTEGER PRIMARY KEY,
+                    asset_id TEXT NOT NULL UNIQUE
+                 );
+                 INSERT OR IGNORE INTO media_fts_lookup (fts_rowid, asset_id)
+                    SELECT MIN(rowid), asset_id FROM media_fts
+                    WHERE asset_id IS NOT NULL GROUP BY asset_id;
+                 DELETE FROM media_fts
+                    WHERE rowid NOT IN (SELECT fts_rowid FROM media_fts_lookup);",
+            )
+            .map_err(|e| format!("Schema migration v5 FTS row lookup failed: {e}"))?;
+            tx.execute(
+                "INSERT INTO schema_migrations(version, applied_at) VALUES (5, ?1)",
+                params![Utc::now().timestamp()],
+            )
+            .map_err(|e| format!("Schema migration v5 version insert failed: {e}"))?;
+            tx.commit().map_err(|e| e.to_string())?;
+        }
+
         // Reconcile pre-merge v3 schemas that lacked upstream typed-tab columns/table
         let has_tab_type: i64 = conn
             .query_row(
@@ -639,7 +674,13 @@ impl Database {
         }
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_jobs_queue_size ON jobs(queue_id, input_bytes DESC, position ASC);
-             CREATE INDEX IF NOT EXISTS idx_jobs_queue_codec ON jobs(queue_id, video_codec);",
+             CREATE INDEX IF NOT EXISTS idx_jobs_queue_codec ON jobs(queue_id, video_codec);
+             CREATE INDEX IF NOT EXISTS idx_media_files_size_head_online
+                 ON media_files(size_bytes, head_hash, is_online);
+             CREATE INDEX IF NOT EXISTS idx_file_locations_path_current
+                 ON file_locations(path, is_current);
+             CREATE INDEX IF NOT EXISTS idx_file_locations_root_current
+                 ON file_locations(root_id, is_current);",
         )
         .map_err(|e| format!("Schema reconcile jobs indexes failed: {e}"))?;
 

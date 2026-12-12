@@ -163,10 +163,14 @@ impl MediaShackApp {
                                 Palette::text()
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.start_delta_rescan(qid_for_rescan.clone(), None, cx);
+                                if this.is_rescanning {
+                                    this.cancel_delta_rescan(cx);
+                                } else {
+                                    this.start_delta_rescan(qid_for_rescan.clone(), None, cx);
+                                }
                             }))
                             .child(lucide_icon(
-                                IconName::RotateCcw,
+                                if self.is_rescanning { IconName::X } else { IconName::RotateCcw },
                                 12.0,
                                 if self.is_rescanning {
                                     Palette::accent_text()
@@ -175,7 +179,7 @@ impl MediaShackApp {
                                 },
                             ))
                             .child(if self.is_rescanning {
-                                "Rescanning…"
+                                "Stop rescan"
                             } else if source_count > 1 {
                                 "Rescan All"
                             } else {
@@ -268,14 +272,18 @@ impl MediaShackApp {
                                                     .cursor_pointer()
                                                     .hover(|s| s.bg(Palette::surface_elevated()))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.start_delta_rescan(
-                                                            qid_row.clone(),
-                                                            Some(src_path.clone()),
-                                                            cx,
-                                                        );
+                                                        if this.is_rescanning {
+                                                            this.cancel_delta_rescan(cx);
+                                                        } else {
+                                                            this.start_delta_rescan(
+                                                                qid_row.clone(),
+                                                                Some(src_path.clone()),
+                                                                cx,
+                                                            );
+                                                        }
                                                     }))
                                                     .child(lucide_icon(
-                                                        IconName::RotateCcw,
+                                                        if is_rescanning { IconName::X } else { IconName::RotateCcw },
                                                         11.5,
                                                         if is_rescanning {
                                                             Palette::accent_text()
@@ -571,19 +579,20 @@ impl MediaShackApp {
                                             .h(px(26.0))
                                             .px(px(9.0))
                                             .rounded(px(6.0))
-                                            .when(!is_rescanning, |el| el.cursor_pointer())
-                                            .when(is_rescanning, |el| el.opacity(0.55))
+                                            .cursor_pointer()
                                             .bg(Palette::accent())
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(Palette::accent_fg())
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                if !this.is_rescanning {
+                                                if this.is_rescanning {
+                                                    this.cancel_delta_rescan(cx);
+                                                } else {
                                                     this.start_delta_rescan(qid_rescan_all.clone(), None, cx);
                                                 }
                                             }))
                                             .child(if is_rescanning {
-                                                "Rescanning…"
+                                                "Stop rescan"
                                             } else {
                                                 "Rescan All"
                                             }),
@@ -679,17 +688,16 @@ impl MediaShackApp {
                                                         .h(px(22.0))
                                                         .px(px(7.0))
                                                         .rounded(px(5.0))
-                                                        .when(!is_rescanning, |el| {
-                                                            el.cursor_pointer()
-                                                                .hover(|s| s.bg(Palette::hover_bg()))
-                                                        })
-                                                        .when(is_rescanning, |el| el.opacity(0.55))
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.bg(Palette::hover_bg()))
                                                         .bg(Palette::surface_elevated())
                                                         .border_1()
                                                         .border_color(Palette::border())
                                                         .text_color(Palette::text())
                                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                                            if !this.is_rescanning {
+                                                            if this.is_rescanning {
+                                                                this.cancel_delta_rescan(cx);
+                                                            } else {
                                                                 this.start_delta_rescan(
                                                                     qid_row.clone(),
                                                                     Some(src_path.clone()),
@@ -698,7 +706,7 @@ impl MediaShackApp {
                                                             }
                                                         }))
                                                         .child(lucide_icon(
-                                                            IconName::RotateCcw,
+                                                            if is_rescanning { IconName::X } else { IconName::RotateCcw },
                                                             11.0,
                                                             if is_rescanning {
                                                                 Palette::accent_text()
@@ -706,7 +714,7 @@ impl MediaShackApp {
                                                                 Palette::muted()
                                                             },
                                                         ))
-                                                        .child("Rescan"),
+                                                        .child(if is_rescanning { "Stop" } else { "Rescan" }),
                                                 )
                                             })
                                             .child({

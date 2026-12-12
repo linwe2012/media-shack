@@ -13,6 +13,7 @@ use crate::ui::app_shell::filters::prune_selection_to_visible;
 use crate::ui::app_shell::MediaShackApp;
 use gpui_kit::*;
 use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,6 +141,10 @@ pub(super) struct QueuePageState {
     pub resizing_col: Option<(&'static str, f32, f32)>,
     pub scroll_handle: ScrollHandle,
     pub h_scroll_handle: ScrollHandle,
+    pub virtual_list_state: ListState,
+    pub virtual_list_keys: RefCell<Vec<u64>>,
+    pub virtual_list_indices: RefCell<HashMap<String, usize>>,
+    pub virtual_list_row_job_ids: RefCell<Vec<String>>,
 }
 
 impl Default for QueuePageState {
@@ -172,12 +177,31 @@ impl Default for QueuePageState {
             resizing_col: None,
             scroll_handle: ScrollHandle::new(),
             h_scroll_handle: ScrollHandle::new(),
+            virtual_list_state: ListState::new(0, ListAlignment::Top, px(480.0)),
+            virtual_list_keys: RefCell::new(Vec::new()),
+            virtual_list_indices: RefCell::new(HashMap::new()),
+            virtual_list_row_job_ids: RefCell::new(Vec::new()),
         }
     }
 }
 
 
 impl MediaShackApp {
+    /// Scrolls the virtualized queue list directly to `job_id`'s row item so
+    /// variable-height expanded groups and flat rows are both reliably revealed
+    /// in a single draw pass.
+    pub(in crate::ui) fn reveal_queue_job(&self, job_id: &str) -> Option<usize> {
+        let target_ix = self.queue_ui.virtual_list_indices.borrow().get(job_id).copied()?;
+        if target_ix >= self.queue_ui.virtual_list_state.item_count() {
+            return None;
+        }
+        self.queue_ui.virtual_list_state.scroll_to(ListOffset {
+            item_ix: target_ix,
+            offset_in_item: px(0.0),
+        });
+        Some(target_ix)
+    }
+
     pub(in crate::ui) fn active_queue_page_filter(&self) -> &'static str {
         let qid = self.active_queue_id();
         self.queue_ui

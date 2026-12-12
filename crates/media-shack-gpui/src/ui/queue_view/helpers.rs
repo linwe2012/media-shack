@@ -283,10 +283,10 @@ pub(super) fn sort_queue_for_execution(jobs: &mut [JobRecord]) {
     });
 }
 
-pub(super) fn group_queue_jobs_by_source(jobs: Vec<JobRecord>) -> Vec<(String, Vec<JobRecord>)> {
-    let mut groups: Vec<(String, Vec<JobRecord>)> = Vec::new();
+pub(super) fn group_queue_job_indices_by_source(jobs: &[JobRecord]) -> Vec<(String, Vec<usize>)> {
+    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
     let mut group_positions: HashMap<String, usize> = HashMap::new();
-    for job in jobs {
+    for (job_index, job) in jobs.iter().enumerate() {
         let source = job.source_path.trim();
         let key = if source.is_empty() {
             format!("__job:{}", job.id)
@@ -301,9 +301,20 @@ pub(super) fn group_queue_jobs_by_source(jobs: Vec<JobRecord>) -> Vec<(String, V
             group_positions.insert(key, index);
             index
         };
-        groups[index].1.push(job);
+        groups[index].1.push(job_index);
     }
     groups
+}
+
+#[cfg(test)]
+pub(super) fn group_queue_jobs_by_source(jobs: Vec<JobRecord>) -> Vec<(String, Vec<JobRecord>)> {
+    group_queue_job_indices_by_source(&jobs)
+        .into_iter()
+        .map(|(key, indices)| {
+            let grouped = indices.into_iter().map(|idx| jobs[idx].clone()).collect();
+            (key, grouped)
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone)]

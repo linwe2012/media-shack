@@ -22,6 +22,7 @@ import {
   formatDurFilterLabel,
   formatMinSizeLabel,
   formatResFilterLabel,
+  getReplaceInFlightState,
   isEncodeSelectableJob,
   isJobOutputLargerThanOriginal,
   isModernCodec,
@@ -75,6 +76,8 @@ export function createEncodeController(ctx: AppContext) {
   const dismissedWaitingBannerByTab = new Map<string, string>();
   let saveTabFiltersTimer: ReturnType<typeof setTimeout> | null = null;
   const lastSavedFilterSigByTab = new Map<string, string>();
+  const encodeSearchRequestSeq = new Map<string, number>();
+  const encodeSearchTimers = new Map<string, ReturnType<typeof setTimeout>>();
   let nextTextRuleSeq = 1;
   const frRuleDraft: { action: "include" | "exclude"; target: "any" | "name" | "path"; mode: "text" | "regex"; value: string } = {
     action: "include",
@@ -1708,9 +1711,9 @@ export function createEncodeController(ctx: AppContext) {
       try {
         const page = await ctx.invoke<TabJobsPage>("get_tab_jobs_page", {
           queueId: q.id,
-          sortBy: "position",
-          sortDesc: false,
-          search: null,
+          sortBy: cache.sortBy,
+          sortDesc: cache.sortDesc,
+          search: cache.search || null,
           offset: cache.items.length,
           limit: 200,
         });
@@ -1763,6 +1766,77 @@ export function createEncodeController(ctx: AppContext) {
       || ef.target !== "all"
       || ef.status !== "all"
     );
+  }
+
+  function canUsePagedLiteralSearch(): boolean {
+    const ef = ctx.encodeFilters;
+    return Boolean(
+      ef.search.trim()
+      && ef.searchMode !== "regex"
+      && !ef.searchInvert
+      && ef.textRules.length === 0,
+    );
+  }
+
+  function needsPagedBackendQuery(): boolean {
+    return canUsePagedLiteralSearch() || Boolean(ctx.getEncodeSort().col);
+  }
+
+  function ensurePagedQuery(q: QueueTab, search: string): PagedJobsCache {
+    const key = `encode:${q.id}`;
+    const sort = ctx.getEncodeSort();
+    const sortBy = sort.col || "position";
+    const sortDesc = sort.dir === "desc";
+    const current = ctx.pagedJobsByKey.get(key);
+    if (current && current.search === search && current.sortBy === sortBy && current.sortDesc === sortDesc) return current;
+    const cache: PagedJobsCache = {
+      queueId: q.id,
+      sortBy,
+      sortDesc,
+      search,
+      items: [],
+      totalCount: 0,
+      totalBytes: 0,
+      loading: true,
+      exhausted: false,
+    };
+    ctx.pagedJobsByKey.set(key, cache);
+    const seq = (encodeSearchRequestSeq.get(q.id) || 0) + 1;
+    encodeSearchRequestSeq.set(q.id, seq);
+    const oldTimer = encodeSearchTimers.get(q.id);
+    if (oldTimer) clearTimeout(oldTimer);
+    const timer = setTimeout(() => {
+      encodeSearchTimers.delete(q.id);
+      void ctx.invoke<TabJobsPage>("get_tab_jobs_page", {
+        queueId: q.id,
+        sortBy,
+        sortDesc,
+        search: search || null,
+        offset: 0,
+        limit: 200,
+      }).then((page) => {
+        if (encodeSearchRequestSeq.get(q.id) !== seq || ctx.pagedJobsByKey.get(key) !== cache) return;
+        cache.items = page.items;
+        cache.totalCount = page.total_count;
+        cache.totalBytes = page.total_bytes;
+        cache.exhausted = page.items.length === 0 || page.items.length >= page.total_count;
+        cache.loading = false;
+        ctx.setEncodeRowsCache(null);
+      }).catch((err) => {
+        if (encodeSearchRequestSeq.get(q.id) !== seq || ctx.pagedJobsByKey.get(key) !== cache) return;
+        cache.loading = false;
+        cache.exhausted = true;
+        showToast(String(err), "warn");
+      }).finally(() => {
+        if (encodeSearchRequestSeq.get(q.id) !== seq || ctx.pagedJobsByKey.get(key) !== cache) return;
+        const active = ctx.activeQueue();
+        if (active?.id === q.id && activeMode(active) === "encode" && ctx.activeEncodeSubView(active) === "list") {
+          renderQueueList(active, ctx.activeQueueJobs());
+        }
+      });
+    }, 70);
+    encodeSearchTimers.set(q.id, timer);
+    return cache;
   }
 
   function makeEncodePlaceholderRow(idx: number): EncodeQueueRow {
@@ -1966,6 +2040,9 @@ export function createEncodeController(ctx: AppContext) {
       };
       ctx.bgBuffersByQueue.set(q.id, bgBuf);
     }
+    const pagedQuery = isPaged && needsPagedBackendQuery()
+      ? ensurePagedQuery(q, canUsePagedLiteralSearch() ? ctx.encodeFilters.search.trim() : "")
+      : null;
     const useVirtualEncode = Boolean(isPaged && bgBuf && bgBuf.totalCount > 0 && !hasActiveEncodeFilterOrSort());
 
     if (useVirtualEncode && bgBuf) {
@@ -1973,16 +2050,19 @@ export function createEncodeController(ctx: AppContext) {
       const searchMatcher = compileEncodeSearchMatcher();
       const checkedJobs = loadedJobs.filter((j) => ctx.checkedJobIds.has(j.id) && isEncodeSelectableJob(j));
       const checkedBytes = checkedJobs.reduce((a, b) => a + (b.input_bytes || 0), 0);
+      const checkedCount = ctx.checkedJobIds.size;
       const filterLbl = ctx.$("lbl-queue-filter-bar");
       if (filterLbl) filterLbl.classList.add("hidden");
       const selPill = ctx.$("lbl-encode-sel-pill");
       if (selPill) {
-        selPill.textContent = `${checkedJobs.length} selected (${fmtBytes(checkedBytes)})`;
-        selPill.classList.toggle("hidden", checkedJobs.length === 0);
+        selPill.textContent = checkedCount > checkedJobs.length
+          ? `${checkedCount.toLocaleString()} selected`
+          : `${checkedCount} selected (${fmtBytes(checkedBytes)})`;
+        selPill.classList.toggle("hidden", checkedCount === 0);
       }
       const deselBtn = ctx.$("btn-desel-all");
       if (deselBtn) {
-        deselBtn.classList.toggle("hidden", checkedJobs.length === 0);
+        deselBtn.classList.toggle("hidden", checkedCount === 0);
       }
       syncEncodeFilterControls(searchMatcher);
       renderFilterRulesDrawer(loadedJobs, loadedJobs);
@@ -2008,27 +2088,30 @@ export function createEncodeController(ctx: AppContext) {
     let encodeCache: PagedJobsCache | null = null;
     const encodeBgInfo: { buf: BgTabBuffer; limitKey: string; shown: number } | null = null;
     if (isPaged) {
-      if (bgBuf && bgBuf.jobsLoadedCount > 0) {
-        allJobs = ctx.getLoadedJobsFromBuffer(bgBuf);
+      const key = `encode:${q.id}`;
+      if (pagedQuery) {
+        encodeCache = pagedQuery;
       } else {
-        const key = `encode:${q.id}`;
         encodeCache = ctx.pagedJobsByKey.get(key) || null;
-        if (!encodeCache) {
+        if (!encodeCache || encodeCache.search !== "") {
+          const loaded = bgBuf && bgBuf.jobsLoadedCount > 0
+            ? ctx.getLoadedJobsFromBuffer(bgBuf)
+            : allJobs.slice();
           encodeCache = {
             queueId: q.id,
             sortBy: "position",
             sortDesc: false,
             search: "",
-            items: [...allJobs],
-            totalCount: summary ? summary.total_count : allJobs.length,
-            totalBytes: summary ? summary.total_bytes : allJobs.reduce((a, b) => a + (b.input_bytes || 0), 0),
+            items: loaded,
+            totalCount: summary ? summary.total_count : loaded.length,
+            totalBytes: summary ? summary.total_bytes : loaded.reduce((a, b) => a + (b.input_bytes || 0), 0),
             loading: false,
-            exhausted: summary ? allJobs.length >= summary.total_count : true,
+            exhausted: summary ? loaded.length >= summary.total_count : true,
           };
           ctx.pagedJobsByKey.set(key, encodeCache);
         }
-        allJobs = encodeCache.items;
       }
+      allJobs = encodeCache.items;
     }
     const searchMatcher = compileEncodeSearchMatcher();
     const useCompactList = allJobs.length >= 2500;
@@ -2039,6 +2122,7 @@ export function createEncodeController(ctx: AppContext) {
     const visibleBytes = jobs.reduce((a, b) => a + (b.input_bytes || 0), 0);
     const checkedJobs = jobs.filter((j) => ctx.checkedJobIds.has(j.id) && isEncodeSelectableJob(j));
     const checkedBytes = checkedJobs.reduce((a, b) => a + (b.input_bytes || 0), 0);
+    const checkedCount = ctx.checkedJobIds.size;
     const filterLbl = ctx.$("lbl-queue-filter-bar");
     if (filterLbl) {
       const isFiltered = jobs.length !== allJobs.length;
@@ -2049,12 +2133,14 @@ export function createEncodeController(ctx: AppContext) {
     }
     const selPill = ctx.$("lbl-encode-sel-pill");
     if (selPill) {
-      selPill.textContent = `${checkedJobs.length} selected (${fmtBytes(checkedBytes)})`;
-      selPill.classList.toggle("hidden", checkedJobs.length === 0);
+      selPill.textContent = checkedCount > checkedJobs.length
+        ? `${checkedCount.toLocaleString()} selected`
+        : `${checkedCount} selected (${fmtBytes(checkedBytes)})`;
+      selPill.classList.toggle("hidden", checkedCount === 0);
     }
     const deselBtn = ctx.$("btn-desel-all");
     if (deselBtn) {
-      deselBtn.classList.toggle("hidden", checkedJobs.length === 0);
+      deselBtn.classList.toggle("hidden", checkedCount === 0);
     }
     syncEncodeFilterControls(searchMatcher);
     renderFilterRulesDrawer(allJobs, jobs);
@@ -2078,7 +2164,12 @@ export function createEncodeController(ctx: AppContext) {
       return;
     }
 
-    renderEncodeRowsSurface(q, allJobs, jobs, false);
+    const searchMessage = pagedQuery && allJobs.length === 0
+      ? (pagedQuery.loading
+          ? (pagedQuery.search ? "Searching files…" : "Loading sorted files…")
+          : (pagedQuery.search ? `No files match “${ctx.encodeFilters.search.trim()}”.` : "No files match the current filters."))
+      : null;
+    renderEncodeRowsSurface(q, allJobs, jobs, false, searchMessage);
     renderEncodeLoadMoreBar(q, encodeCache, encodeBgInfo);
     if (prunedSelection) ctx.renderActionBar();
   }
@@ -2105,6 +2196,7 @@ export function createEncodeController(ctx: AppContext) {
     let maxBr = 1;
     let maxDur = 1;
     const variantsBySource = new Map<string, JobRecord[]>();
+    const pendingBySource = new Map<string, number>();
     const globalQueueOrder = allJobs
       .filter(isQueuedJob)
       .slice()
@@ -2119,6 +2211,9 @@ export function createEncodeController(ctx: AppContext) {
         const variants = variantsBySource.get(j.source_path) || [];
         variants.push(j);
         variantsBySource.set(j.source_path, variants);
+      }
+      if (j.source_path && ["queued", "ready", "probing", "encoding", "verifying", "publishing"].includes(j.status)) {
+        pendingBySource.set(j.source_path, (pendingBySource.get(j.source_path) || 0) + 1);
       }
     }
     for (const variants of variantsBySource.values()) {
@@ -2188,13 +2283,36 @@ export function createEncodeController(ctx: AppContext) {
         const canReplaceOrig = job.cleanup_outcome !== "trashed" && Boolean(job.destination_path) && job.destination_path !== job.source_path;
         if (canReplaceOrig) {
           const largerThanOrig = isJobOutputLargerThanOriginal(job);
+          const pendingSiblingCount = pendingBySource.get(job.source_path) || 0;
+          const { selfReplacing, siblingReplacing, anyReplacing } = getReplaceInFlightState(
+            job,
+            chromeState.replacingOriginalJobIds,
+            chromeState.replacingOriginalSourcePaths,
+          );
           actions.push({
             id: "replace-orig",
-            label: "Replace",
-            title: largerThanOrig
-              ? "Output is larger than the original file — click to confirm replacing original (moves original to Trash)"
-              : "Replace original file with this output (moves original to Trash)",
-            className: largerThanOrig ? "btn btn-sm btn-replace-warn" : "btn btn-sm btn-replace-active",
+            label: selfReplacing
+              ? "Replacing…"
+              : siblingReplacing
+                ? "Replacing variant…"
+                : pendingSiblingCount > 0
+                  ? "Replace after variants finish"
+                  : "Replace",
+            title: selfReplacing
+              ? "Replacing original with the completed output…"
+              : siblingReplacing
+                ? "Another variant of this source video is currently replacing the original."
+                : pendingSiblingCount > 0
+                  ? `Finish or stop the other ${pendingSiblingCount} queued variant${pendingSiblingCount === 1 ? "" : "s"} before replacing the original; the source is still in use.`
+                  : largerThanOrig
+                    ? "Output is larger than the original file — replace original with this output (moves original to Trash)"
+                    : "Replace original file with this output (moves original to Trash)",
+            className: anyReplacing
+              ? "btn btn-sm btn-secondary"
+              : largerThanOrig
+                ? "btn btn-sm btn-replace-warn"
+                : "btn btn-sm btn-replace-active",
+            disabled: pendingSiblingCount > 0 || anyReplacing,
           });
         } else {
           const isReplacedOrig = job.output_mode === "replace_original" || job.destination_path === job.source_path;
@@ -2311,7 +2429,7 @@ export function createEncodeController(ctx: AppContext) {
     });
   }
 
-  function renderEncodeRowsSurface(q: QueueTab, allJobs: JobRecord[], visibleJobs: JobRecord[], compact: boolean): void {
+  function renderEncodeRowsSurface(q: QueueTab, allJobs: JobRecord[], visibleJobs: JobRecord[], compact: boolean, emptyMessage: string | null = null): void {
     const rowsEl = ctx.$("queue-rows");
     if (!rowsEl) return;
     const ef = ctx.encodeFilters;
@@ -2357,6 +2475,7 @@ export function createEncodeController(ctx: AppContext) {
     }
     const surfaceState: EncodeQueueSurfaceState = {
       rows,
+      emptyMessage,
       compact,
       viewMode: encodeViewMode,
       showPreviewCol: showEncodePreviewCol,
@@ -2632,6 +2751,7 @@ export function createEncodeController(ctx: AppContext) {
     const encodeSort = ctx.getEncodeSort();
     const surfaceState: EncodeQueueSurfaceState = {
       rows: windowRows,
+      emptyMessage: null,
       compact: false,
       viewMode: encodeViewMode,
       showPreviewCol: showEncodePreviewCol,
@@ -2664,7 +2784,7 @@ export function createEncodeController(ctx: AppContext) {
   }
 
   function syncEncodeSelectionUi(changedId?: string): void {
-    let checkedCount = 0;
+    let checkedVisibleCount = 0;
     let checkedBytes = 0;
     let selectableVisible = 0;
     let checkedVisible = 0;
@@ -2674,14 +2794,17 @@ export function createEncodeController(ctx: AppContext) {
       const checked = ctx.checkedJobIds.has(job.id);
       if (checked) {
         checkedVisible++;
-        checkedCount++;
+        checkedVisibleCount++;
         checkedBytes += job.input_bytes || 0;
       }
       if (!changedId || job.id === changedId) encodeState.rowsController?.updateSelection(job.id, checked);
     }
+    const checkedCount = ctx.checkedJobIds.size;
     const pill = ctx.$("lbl-encode-sel-pill");
     if (pill) {
-      pill.textContent = `${checkedCount} selected (${fmtBytes(checkedBytes)})`;
+      pill.textContent = checkedCount > checkedVisibleCount
+        ? `${checkedCount.toLocaleString()} selected`
+        : `${checkedCount} selected (${fmtBytes(checkedBytes)})`;
       pill.classList.toggle("hidden", checkedCount === 0);
     }
     ctx.$("btn-desel-all")?.classList.toggle("hidden", checkedCount === 0);

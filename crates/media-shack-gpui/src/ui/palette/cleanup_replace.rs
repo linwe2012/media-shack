@@ -1,4 +1,3 @@
-use super::ReplaceLargerModalState;
 use crate::ui::app_shell::MediaShackApp;
 use crate::ui::components::{lucide_icon, modal_backdrop, modal_btn};
 use crate::ui::theme::Palette;
@@ -7,6 +6,55 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 impl MediaShackApp {
+    pub(in crate::ui) fn is_replace_in_flight_for_source(&self, source_path: &str) -> bool {
+        self.transcode
+            .replace_in_flight_sources
+            .contains(source_path)
+    }
+
+    pub(in crate::ui) fn can_replace_original_now(&self, job: &crate::models::JobRecord) -> bool {
+        let basic = job.status == crate::models::JobStatus::Completed
+            && job.cleanup_outcome != crate::models::CleanupOutcome::Trashed
+            && !job.destination_path.is_empty()
+            && job.destination_path != job.source_path;
+        if !basic || self.is_replace_in_flight_for_source(&job.source_path) {
+            return false;
+        }
+        !self
+            .queue_ui
+            .queued_jobs_cache
+            .values()
+            .flat_map(|jobs| jobs.iter())
+            .any(|sibling| {
+                sibling.id != job.id
+                    && sibling.source_path == job.source_path
+                    && matches!(
+                        sibling.status,
+                        crate::models::JobStatus::Queued
+                            | crate::models::JobStatus::Probing
+                            | crate::models::JobStatus::Ready
+                            | crate::models::JobStatus::Encoding
+                            | crate::models::JobStatus::Verifying
+                            | crate::models::JobStatus::Publishing
+                    )
+            })
+    }
+
+    fn replace_source_key(&self, job_id: &str) -> String {
+        self.transcode
+            .detail_job_record
+            .as_ref()
+            .filter(|job| job.id == job_id)
+            .map(|job| job.source_path.clone())
+            .or_else(|| {
+                self.active_rows()
+                    .and_then(|rows| rows.iter().find(|row| row.id == job_id))
+                    .map(|row| row.source_path.clone())
+            })
+            .filter(|path| !path.is_empty())
+            .unwrap_or_else(|| format!("job:{job_id}"))
+    }
+
     pub(super) fn render_cleanup_consent_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(pending) = self.transcode.pending_cleanup_consent.clone() else {
             return div().into_any_element();
@@ -98,29 +146,58 @@ impl MediaShackApp {
         close_detail: bool,
         cx: &mut Context<Self>,
     ) {
-        self.release_inline_preview_handles();
-        match self
-            .backend
-            .replace_original_with_completed_output(job_id, permanent_delete)
+        let lock_key = self.replace_source_key(job_id);
+        if !self
+            .transcode
+            .replace_in_flight_sources
+            .insert(lock_key.clone())
         {
-            Ok(updated_job) => {
-                self.preview.poster_cache_paths.remove(&updated_job.source_path);
-                if close_detail {
-                    self.transcode.detail_job_id = None;
-                }
-                let action = if permanent_delete {
-                    "permanently deleted"
-                } else {
-                    "moved to Trash"
-                };
-                self.set_status(format!(
-                    "Replaced original \"{src_name}\" with encoded output (original {action})."
-                ));
-                self.reload_active_queue_data(cx);
-            }
-            Err(e) => self.set_error(e),
+            return;
         }
+        self.release_inline_preview_handles();
+        self.set_status(format!("Replacing original \"{src_name}\"…"));
         cx.notify();
+        let backend = self.backend.clone();
+        let jid = job_id.to_string();
+        let name = src_name.to_string();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    backend.replace_original_with_completed_output_options(
+                        &jid,
+                        permanent_delete,
+                        false,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.transcode.replace_in_flight_sources.remove(&lock_key);
+                match res {
+                    Ok(updated_job) => {
+                        app.preview
+                            .poster_cache_paths
+                            .remove(&updated_job.source_path);
+                        if close_detail {
+                            app.transcode.detail_job_id = None;
+                        }
+                        let action = if permanent_delete {
+                            "permanently deleted"
+                        } else {
+                            "moved to Trash"
+                        };
+                        app.set_status(format!(
+                            "Replaced original \"{name}\" with encoded output (original {action})."
+                        ));
+                        app.reload_meta_only(cx);
+                        app.ensure_tab_rows_loaded(&updated_job.queue_id, true, cx);
+                    }
+                    Err(e) => app.set_error(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -134,69 +211,83 @@ impl MediaShackApp {
         close_detail_on_confirm: bool,
         cx: &mut Context<Self>,
     ) {
-        let caps = self
-            .backend
-            .get_replace_original_capabilities(&job_id)
-            .ok();
-        let trash_supported = caps.as_ref().map(|c| c.supports_trash).unwrap_or(true);
-        let trash_note = if trash_supported {
-            None
-        } else {
-            caps.and_then(|c| c.trash_note)
-                .filter(|n| !n.trim().is_empty())
-                .or_else(|| {
-                    Some(
-                        "This volume does not support OS Trash; original files are always permanently deleted."
-                            .to_string(),
-                    )
-                })
-        };
-        let permanent_delete = if trash_supported {
-            self.settings.ui_settings.replace_original_permanent_delete
-        } else {
-            true
-        };
-
-        let is_larger = output_bytes > 0 && input_bytes > 0 && output_bytes > input_bytes;
-        let should_confirm = if is_larger {
-            self.settings.ui_settings.confirm_replace_larger
-                && !self.transcode.skip_confirm_replace_larger_session
-        } else {
-            self.settings.ui_settings.confirm_replace_original
-                && !self.transcode.skip_confirm_replace_original_session
-        };
-        if !should_confirm {
-            self.execute_replace_original_for_job(
-                &job_id,
-                &src_name,
-                permanent_delete,
-                close_detail_on_confirm,
-                cx,
-            );
+        let lock_key = self.replace_source_key(&job_id);
+        if !self
+            .transcode
+            .replace_in_flight_sources
+            .insert(lock_key.clone())
+        {
             return;
         }
-        self.transcode.replace_larger_modal = Some(ReplaceLargerModalState {
-            job_id,
-            src_name,
-            dest_name,
-            input_bytes,
-            output_bytes,
-            permanent_delete,
-            trash_supported,
-            trash_note,
-            dont_ask_again: false,
-            scope_forever: false,
-            close_detail_on_confirm,
-        });
+        self.set_status(format!("Checking replacement for \"{src_name}\"…"));
         cx.notify();
+        let backend = self.backend.clone();
+        let permanent_delete_setting = self.settings.ui_settings.replace_original_permanent_delete;
+        let jid = job_id.clone();
+        let src = src_name.clone();
+        cx.spawn(async move |this, cx| {
+            let caps_res = cx
+                .background_executor()
+                .spawn(async move { backend.get_replace_original_capabilities(&jid) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.transcode.replace_in_flight_sources.remove(&lock_key);
+                let caps = match caps_res {
+                    Ok(caps) => Some(caps),
+                    Err(err) => {
+                        app.set_error(format!("Failed checking replacement options: {err}"));
+                        cx.notify();
+                        return;
+                    }
+                };
+                let trash_supported = caps.as_ref().map(|c| c.supports_trash).unwrap_or(true);
+                let trash_note = if trash_supported {
+                    None
+                } else {
+                    caps.and_then(|c| c.trash_note)
+                        .filter(|n| !n.trim().is_empty())
+                        .or_else(|| Some("This volume does not support OS Trash; original files are always permanently deleted.".to_string()))
+                };
+                if !trash_supported && !permanent_delete_setting {
+                    app.transcode.replace_larger_modal = Some(
+                        super::ReplaceLargerModalState {
+                            job_id,
+                            src_name: src,
+                            dest_name,
+                            input_bytes,
+                            output_bytes,
+                            permanent_delete: false,
+                            trash_supported: false,
+                            trash_note,
+                            dont_ask_again: false,
+                            scope_forever: false,
+                            close_detail_on_confirm,
+                        },
+                    );
+                    cx.notify();
+                    return;
+                }
+                let permanent_delete = permanent_delete_setting;
+                app.execute_replace_original_for_job(
+                    &job_id,
+                    &src,
+                    permanent_delete,
+                    close_detail_on_confirm,
+                    cx,
+                );
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn render_replace_larger_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(state) = self.transcode.replace_larger_modal.clone() else {
             return div().into_any_element();
         };
-        let is_larger =
-            state.output_bytes > 0 && state.input_bytes > 0 && state.output_bytes > state.input_bytes;
+        let is_larger = state.output_bytes > 0
+            && state.input_bytes > 0
+            && state.output_bytes > state.input_bytes;
         let has_sizes = state.input_bytes > 0 && state.output_bytes > 0;
         let inp_str = crate::ui::app_shell::format_bytes_pub(state.input_bytes);
         let out_str = crate::ui::app_shell::format_bytes_pub(state.output_bytes);
@@ -290,12 +381,7 @@ impl MediaShackApp {
                                 .child(title),
                         ),
                 )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(Palette::text())
-                        .child(subtitle),
-                )
+                .child(div().text_xs().text_color(Palette::text()).child(subtitle))
                 .when(has_sizes, |d| {
                     d.child(
                         div()
@@ -366,7 +452,8 @@ impl MediaShackApp {
                                 .gap(px(8.0))
                                 .when(trash_supported, |d| {
                                     d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(m) = this.transcode.replace_larger_modal.as_mut()
+                                        if let Some(m) =
+                                            this.transcode.replace_larger_modal.as_mut()
                                         {
                                             if m.trash_supported {
                                                 m.permanent_delete = !m.permanent_delete;
@@ -507,7 +594,11 @@ impl MediaShackApp {
                                                         Palette::muted()
                                                     })
                                                     .on_click(cx.listener(|this, _, _, cx| {
-                                                        if let Some(m) = this.transcode.replace_larger_modal.as_mut() {
+                                                        if let Some(m) = this
+                                                            .transcode
+                                                            .replace_larger_modal
+                                                            .as_mut()
+                                                        {
                                                             m.scope_forever = false;
                                                         }
                                                         cx.notify();
@@ -538,7 +629,11 @@ impl MediaShackApp {
                                                         Palette::muted()
                                                     })
                                                     .on_click(cx.listener(|this, _, _, cx| {
-                                                        if let Some(m) = this.transcode.replace_larger_modal.as_mut() {
+                                                        if let Some(m) = this
+                                                            .transcode
+                                                            .replace_larger_modal
+                                                            .as_mut()
+                                                        {
                                                             m.scope_forever = true;
                                                         }
                                                         cx.notify();
@@ -604,20 +699,27 @@ impl MediaShackApp {
                                     let effective_perm = !m.trash_supported || m.permanent_delete;
                                     let mut settings_dirty = false;
                                     if m.trash_supported
-                                        && this.settings.ui_settings.replace_original_permanent_delete
+                                        && this
+                                            .settings
+                                            .ui_settings
+                                            .replace_original_permanent_delete
                                             != m.permanent_delete
                                     {
-                                        this.settings.ui_settings.replace_original_permanent_delete =
-                                            m.permanent_delete;
+                                        this.settings
+                                            .ui_settings
+                                            .replace_original_permanent_delete = m.permanent_delete;
                                         settings_dirty = true;
                                     }
                                     if m.dont_ask_again {
                                         if m.scope_forever {
-                                            this.settings.ui_settings.confirm_replace_larger = false;
-                                            this.transcode.skip_confirm_replace_larger_session = false;
+                                            this.settings.ui_settings.confirm_replace_larger =
+                                                false;
+                                            this.transcode.skip_confirm_replace_larger_session =
+                                                false;
                                             settings_dirty = true;
                                         } else {
-                                            this.transcode.skip_confirm_replace_larger_session = true;
+                                            this.transcode.skip_confirm_replace_larger_session =
+                                                true;
                                         }
                                     }
                                     if settings_dirty {
@@ -652,20 +754,27 @@ impl MediaShackApp {
                                     let effective_perm = !m.trash_supported || m.permanent_delete;
                                     let mut settings_dirty = false;
                                     if m.trash_supported
-                                        && this.settings.ui_settings.replace_original_permanent_delete
+                                        && this
+                                            .settings
+                                            .ui_settings
+                                            .replace_original_permanent_delete
                                             != m.permanent_delete
                                     {
-                                        this.settings.ui_settings.replace_original_permanent_delete =
-                                            m.permanent_delete;
+                                        this.settings
+                                            .ui_settings
+                                            .replace_original_permanent_delete = m.permanent_delete;
                                         settings_dirty = true;
                                     }
                                     if m.dont_ask_again {
                                         if m.scope_forever {
-                                            this.settings.ui_settings.confirm_replace_original = false;
-                                            this.transcode.skip_confirm_replace_original_session = false;
+                                            this.settings.ui_settings.confirm_replace_original =
+                                                false;
+                                            this.transcode.skip_confirm_replace_original_session =
+                                                false;
                                             settings_dirty = true;
                                         } else {
-                                            this.transcode.skip_confirm_replace_original_session = true;
+                                            this.transcode.skip_confirm_replace_original_session =
+                                                true;
                                         }
                                     }
                                     if settings_dirty {
@@ -693,20 +802,27 @@ impl MediaShackApp {
                                     let effective_perm = !m.trash_supported || m.permanent_delete;
                                     let mut settings_dirty = false;
                                     if m.trash_supported
-                                        && this.settings.ui_settings.replace_original_permanent_delete
+                                        && this
+                                            .settings
+                                            .ui_settings
+                                            .replace_original_permanent_delete
                                             != m.permanent_delete
                                     {
-                                        this.settings.ui_settings.replace_original_permanent_delete =
-                                            m.permanent_delete;
+                                        this.settings
+                                            .ui_settings
+                                            .replace_original_permanent_delete = m.permanent_delete;
                                         settings_dirty = true;
                                     }
                                     if m.dont_ask_again {
                                         if m.scope_forever {
-                                            this.settings.ui_settings.confirm_replace_original = false;
-                                            this.transcode.skip_confirm_replace_original_session = false;
+                                            this.settings.ui_settings.confirm_replace_original =
+                                                false;
+                                            this.transcode.skip_confirm_replace_original_session =
+                                                false;
                                             settings_dirty = true;
                                         } else {
-                                            this.transcode.skip_confirm_replace_original_session = true;
+                                            this.transcode.skip_confirm_replace_original_session =
+                                                true;
                                         }
                                     }
                                     if settings_dirty {
@@ -727,5 +843,4 @@ impl MediaShackApp {
         )
         .into_any_element()
     }
-
 }

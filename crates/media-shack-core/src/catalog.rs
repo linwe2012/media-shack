@@ -238,6 +238,16 @@ struct RootEntryCache {
     analysis_level: i32,
 }
 
+struct PendingScannedFile {
+    norm_path: String,
+    filename: String,
+    parent_dir: String,
+    extension: String,
+    media_type: String,
+    path: PathBuf,
+    fingerprint: crate::models::SourceFingerprint,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CatalogStats {
     pub total_assets: usize,
@@ -698,6 +708,19 @@ pub fn remove_library_root(
             }
         }
         tx.execute(
+            "DELETE FROM media_fts WHERE rowid IN (
+                SELECT fts_rowid FROM media_fts_lookup
+                WHERE asset_id NOT IN (SELECT DISTINCT asset_id FROM media_files)
+             )",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM media_fts_lookup WHERE asset_id NOT IN (SELECT DISTINCT asset_id FROM media_files)",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
             "DELETE FROM media_assets WHERE asset_id NOT IN (SELECT DISTINCT asset_id FROM media_files)",
             [],
         )
@@ -947,6 +970,7 @@ pub fn scan_library_root(
     let mut newly_needing_probe: Vec<(String, PathBuf)> = Vec::new();
     let mut needs_higher_analysis: Vec<(String, PathBuf)> = Vec::new();
     let mut warm_observations: Vec<(String, String, String, u64)> = Vec::new();
+    let mut pending_scanned_files = Vec::with_capacity(256);
     let known_root_entries: HashMap<String, RootEntryCache> = {
         let conn = db.lock_conn()?;
         let mut stmt = conn.prepare(
@@ -1048,26 +1072,46 @@ pub fn scan_library_root(
             .unwrap_or_default();
         let media_type = classify_media_type(abs_path).to_string();
 
-        let (file_key, needs_probe) = upsert_scanned_file(
+        pending_scanned_files.push(PendingScannedFile {
+            norm_path,
+            filename,
+            parent_dir,
+            extension: ext,
+            media_type,
+            path: abs_path.clone(),
+            fingerprint: fp,
+        });
+        if pending_scanned_files.len() >= 256 {
+            upsert_scanned_file_batch(
+                db,
+                Some(root_id),
+                &pending_scanned_files,
+                now,
+                &mut added_files,
+                &mut unchanged_files,
+                &mut moved_or_renamed_files,
+                &mut metadata_only_updated,
+                &mut content_changed_files,
+                analysis_goal,
+                &mut newly_needing_probe,
+            )?;
+            pending_scanned_files.clear();
+        }
+    }
+    if !pending_scanned_files.is_empty() {
+        upsert_scanned_file_batch(
             db,
             Some(root_id),
-            &norm_path,
-            &filename,
-            &parent_dir,
-            &ext,
-            &media_type,
-            &fp,
+            &pending_scanned_files,
             now,
             &mut added_files,
             &mut unchanged_files,
             &mut moved_or_renamed_files,
             &mut metadata_only_updated,
             &mut content_changed_files,
+            analysis_goal,
+            &mut newly_needing_probe,
         )?;
-
-        if needs_probe && analysis_goal >= 1 {
-            newly_needing_probe.push((file_key, abs_path.clone()));
-        }
     }
 
     if !warm_observations.is_empty() {
@@ -1407,12 +1451,99 @@ fn upsert_scanned_file(
 ) -> Result<(String, bool), String> {
     let mut conn = db.lock_conn()?;
     let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let result = upsert_scanned_file_tx(
+        &tx,
+        root_id,
+        norm_path,
+        filename,
+        parent_dir,
+        ext,
+        media_type,
+        fp,
+        now,
+        added,
+        unchanged,
+        moved_or_renamed,
+        metadata_only,
+        content_changed,
+    )?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(result)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upsert_scanned_file_batch(
+    db: &Database,
+    root_id: Option<&str>,
+    files: &[PendingScannedFile],
+    now: i64,
+    added: &mut usize,
+    unchanged: &mut usize,
+    moved_or_renamed: &mut usize,
+    metadata_only: &mut usize,
+    content_changed: &mut usize,
+    analysis_goal: i32,
+    newly_needing_probe: &mut Vec<(String, PathBuf)>,
+) -> Result<(), String> {
+    let mut conn = db.lock_conn()?;
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let (mut batch_added, mut batch_unchanged, mut batch_moved, mut batch_metadata, mut batch_changed) =
+        (0, 0, 0, 0, 0);
+    let mut batch_probes = Vec::new();
+    for file in files {
+        let (file_key, needs_probe) = upsert_scanned_file_tx(
+            &tx,
+            root_id,
+            &file.norm_path,
+            &file.filename,
+            &file.parent_dir,
+            &file.extension,
+            &file.media_type,
+            &file.fingerprint,
+            now,
+            &mut batch_added,
+            &mut batch_unchanged,
+            &mut batch_moved,
+            &mut batch_metadata,
+            &mut batch_changed,
+        )?;
+        if needs_probe && analysis_goal >= 1 {
+            batch_probes.push((file_key, file.path.clone()));
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    *added += batch_added;
+    *unchanged += batch_unchanged;
+    *moved_or_renamed += batch_moved;
+    *metadata_only += batch_metadata;
+    *content_changed += batch_changed;
+    newly_needing_probe.extend(batch_probes);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upsert_scanned_file_tx(
+    tx: &rusqlite::Transaction<'_>,
+    root_id: Option<&str>,
+    norm_path: &str,
+    filename: &str,
+    parent_dir: &str,
+    ext: &str,
+    media_type: &str,
+    fp: &crate::models::SourceFingerprint,
+    now: i64,
+    added: &mut usize,
+    unchanged: &mut usize,
+    moved_or_renamed: &mut usize,
+    metadata_only: &mut usize,
+    content_changed: &mut usize,
+) -> Result<(String, bool), String> {
 
     // 1. Check if this exact path is already known
-    type ExistingPathRow = (String, String, String, String, i64, i64, String, i32);
+    type ExistingPathRow = (String, String, String, String, i64, i64, String, i32, Option<String>);
     let existing_by_path: Option<ExistingPathRow> = tx
         .query_row(
-            "SELECT fl.location_id, mf.file_key, mf.asset_id, mf.os_file_id, mf.size_bytes, mf.mtime_ns, mf.head_hash, mf.analysis_level
+            "SELECT fl.location_id, mf.file_key, mf.asset_id, mf.os_file_id, mf.size_bytes, mf.mtime_ns, mf.head_hash, mf.analysis_level, mf.blake3_hash
              FROM file_locations fl
              JOIN media_files mf ON mf.file_key = fl.file_key
              WHERE fl.path = ?1 AND fl.is_current = 1",
@@ -1427,13 +1558,14 @@ fn upsert_scanned_file(
                     r.get(5)?,
                     r.get(6)?,
                     r.get(7)?,
+                    r.get(8)?,
                 ))
             },
         )
         .optional()
         .map_err(|e| e.to_string())?;
 
-    if let Some((loc_id, fkey, asset_id, old_fid, old_size, old_mtime, old_head, level)) =
+    if let Some((loc_id, fkey, asset_id, old_fid, old_size, old_mtime, old_head, level, old_blake3)) =
         existing_by_path
     {
         if old_fid == fp.file_id && old_size as u64 == fp.size_bytes && old_mtime == fp.mtime_ns {
@@ -1448,16 +1580,65 @@ fn upsert_scanned_file(
                 params![fp.link_count as i64, now, fkey],
             )
             .map_err(|e| e.to_string())?;
-            tx.commit().map_err(|e| e.to_string())?;
             *unchanged += 1;
             return Ok((fkey, level < 1));
         }
 
         if old_fid == fp.file_id && old_size as u64 == fp.size_bytes && old_head == fp.head_hash {
-            // Unchanged size + changed mtime + matching head/tail 64 KiB: could be a metadata touch OR interior edit.
-            // Mark derived analysis unverified until a fresh full digest confirms byte identity.
+            // Same size/head-tail with changed mtime could be a metadata-only touch or an
+            // interior edit. Verify a cached full digest before invalidating analysis.
+            let full_hash_matches = old_blake3.as_ref().is_some_and(|expected| {
+                crate::platform::capture_file_identity_with_blake3(Path::new(norm_path))
+                    .ok()
+                    .and_then(|actual| actual.full_blake3)
+                    .is_some_and(|actual| actual == *expected)
+            });
+            if full_hash_matches {
+                tx.execute(
+                    "UPDATE media_files SET mtime_ns = ?1, link_count = ?2, analysis_unverified = 0,
+                            is_online = 1, last_seen_at = ?3, updated_at = ?3 WHERE file_key = ?4",
+                    params![fp.mtime_ns, fp.link_count as i64, now, fkey],
+                )
+                .map_err(|e| e.to_string())?;
+                tx.execute(
+                    "UPDATE file_locations SET is_online = 1, last_seen_at = ?1 WHERE location_id = ?2",
+                    params![now, loc_id],
+                )
+                .map_err(|e| e.to_string())?;
+                *metadata_only += 1;
+                return Ok((fkey, level < 1));
+            }
+
+            // Without a matching full hash, invalidate byte-derived caches and advance the
+            // revision. Preserve user curation: tags, grouped/excluded faces, reviewed OCR,
+            // and already-reviewed similarity decisions.
+            tx.execute("DELETE FROM fingerprints WHERE file_key = ?1", params![fkey])
+                .map_err(|e| e.to_string())?;
+            tx.execute("DELETE FROM analysis_results WHERE file_key = ?1", params![fkey])
+                .map_err(|e| e.to_string())?;
+            tx.execute("DELETE FROM media_embeddings WHERE file_key = ?1", params![fkey])
+                .map_err(|e| e.to_string())?;
             tx.execute(
-                "UPDATE media_files SET mtime_ns = ?1, link_count = ?2, analysis_unverified = 1, is_online = 1, last_seen_at = ?3, updated_at = ?3 WHERE file_key = ?4",
+                "DELETE FROM ocr_detections WHERE file_key = ?1 AND review_status = 'pending'",
+                params![fkey],
+            )
+                .map_err(|e| e.to_string())?;
+            tx.execute(
+                "DELETE FROM similarity_edges WHERE (file_key_a = ?1 OR file_key_b = ?1) AND review_status = 'pending'",
+                params![fkey],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute(
+                "DELETE FROM face_observations WHERE file_key = ?1 AND group_id IS NULL AND is_excluded = 0",
+                params![fkey],
+            )
+                .map_err(|e| e.to_string())?;
+            tx.execute(
+                "UPDATE media_files SET mtime_ns = ?1, link_count = ?2, blake3_hash = NULL,
+                        sha256_hash = NULL, analysis_level = 0,
+                        content_revision = COALESCE(content_revision, 1) + 1,
+                        integrity_status = 'unverified', analysis_unverified = 1, is_online = 1,
+                        last_seen_at = ?3, updated_at = ?3 WHERE file_key = ?4",
                 params![fp.mtime_ns, fp.link_count as i64, now, fkey],
             )
             .map_err(|e| e.to_string())?;
@@ -1466,9 +1647,8 @@ fn upsert_scanned_file(
                 params![now, loc_id],
             )
             .map_err(|e| e.to_string())?;
-            tx.commit().map_err(|e| e.to_string())?;
             *metadata_only += 1;
-            return Ok((fkey, level < 1));
+            return Ok((fkey, true));
         }
 
         if old_fid == fp.file_id {
@@ -1519,7 +1699,6 @@ fn upsert_scanned_file(
                 params![now, loc_id],
             )
             .map_err(|e| e.to_string())?;
-            tx.commit().map_err(|e| e.to_string())?;
             *content_changed += 1;
             return Ok((fkey, true));
         }
@@ -1589,8 +1768,7 @@ fn upsert_scanned_file(
                 params![fp.link_count as i64, fp.mtime_ns, now, fkey],
             )
             .map_err(|e| e.to_string())?;
-            refresh_fts_row_tx(&tx, &asset_id)?;
-            tx.commit().map_err(|e| e.to_string())?;
+            refresh_fts_row_tx(tx, &asset_id)?;
             if is_hard_link_extra {
                 *unchanged += 1;
             } else {
@@ -1657,8 +1835,7 @@ fn upsert_scanned_file(
                 ],
             )
             .map_err(|e| e.to_string())?;
-            refresh_fts_row_tx(&tx, &asset_id)?;
-            tx.commit().map_err(|e| e.to_string())?;
+            refresh_fts_row_tx(tx, &asset_id)?;
             *moved_or_renamed += 1;
             return Ok((fkey, level < 1));
         }
@@ -1712,8 +1889,7 @@ fn upsert_scanned_file(
     )
     .map_err(|e| e.to_string())?;
 
-    refresh_fts_row_tx(&tx, &asset_id)?;
-    tx.commit().map_err(|e| e.to_string())?;
+    refresh_fts_row_tx(tx, &asset_id)?;
     *added += 1;
     Ok((file_key, true))
 }
@@ -1878,8 +2054,20 @@ pub fn detect_vr_projection(probe: &ProbeResult, path: &Path) -> Option<String> 
 
 pub fn refresh_fts_row_tx(tx: &rusqlite::Transaction<'_>, asset_id: &str) -> Result<(), String> {
     tx.execute(
-        "DELETE FROM media_fts WHERE asset_id = ?1",
+        "INSERT INTO media_fts_lookup (asset_id) VALUES (?1) ON CONFLICT(asset_id) DO NOTHING",
         params![asset_id],
+    )
+    .map_err(|e| e.to_string())?;
+    let fts_rowid: i64 = tx
+        .query_row(
+            "SELECT fts_rowid FROM media_fts_lookup WHERE asset_id = ?1",
+            params![asset_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    tx.execute(
+        "DELETE FROM media_fts WHERE rowid = ?1",
+        params![fts_rowid],
     )
     .map_err(|e| e.to_string())?;
     let row: Option<(String, String, String, String, String)> = tx
@@ -1936,9 +2124,9 @@ pub fn refresh_fts_row_tx(tx: &rusqlite::Transaction<'_>, asset_id: &str) -> Res
     let ocr_text = ocr_vec.join(" ");
 
     tx.execute(
-        "INSERT INTO media_fts (asset_id, filename, path, title, creator, tags_text, ocr_text, codec)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![asset_id, filename, path, title, creator, tags_text, ocr_text, codec],
+        "INSERT INTO media_fts (rowid, asset_id, filename, path, title, creator, tags_text, ocr_text, codec)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![fts_rowid, asset_id, filename, path, title, creator, tags_text, ocr_text, codec],
     )
     .map_err(|e| e.to_string())?;
     Ok(())
@@ -2787,10 +2975,198 @@ pub fn write_analysis_result_if_revision_matches(
 mod tests {
     use super::*;
 
+    /// Real-file catalog and exact-hash stress benchmark. Set
+    /// `MEDIA_SHACK_50K_FIXTURE` to a read-only tree containing 50,000 valid video files.
+    #[test]
+    #[ignore = "manual 50k real-file performance benchmark"]
+    fn benchmark_real_50k_catalog_scan_and_exact_duplicates() {
+        let fixture = std::env::var_os("MEDIA_SHACK_50K_FIXTURE")
+            .expect("set MEDIA_SHACK_50K_FIXTURE to the prepared real-video corpus");
+        let fixture = PathBuf::from(fixture);
+        assert!(fixture.is_dir(), "benchmark fixture must be a directory");
+        let expected_files = std::env::var("MEDIA_SHACK_BENCH_EXPECT_FILES")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(50_000);
+        let scratch = temp_catalog_dir("real_50k_benchmark_db");
+        assert!(!scratch.starts_with(&fixture), "database must be outside fixture");
+        let db = Database::open(&scratch).unwrap();
+        let root = add_library_root(&db, &fixture, Some("50k benchmark"), true, vec![], false, 0)
+            .unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let started = std::time::Instant::now();
+        let first = scan_library_root(&db, &root.id, None, Some(0), &cancel, None).unwrap();
+        let initial_scan_ms = started.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(first.discovered_files, expected_files);
+        assert_eq!(first.probed_files, 0, "level 0 must not invoke ffprobe");
+
+        let started = std::time::Instant::now();
+        let unchanged = scan_library_root(&db, &root.id, None, Some(0), &cancel, None).unwrap();
+        let unchanged_scan_ms = started.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(unchanged.discovered_files, expected_files);
+        assert_eq!(unchanged.unchanged_files, expected_files);
+        assert_eq!(unchanged.probed_files, 0);
+
+        let started = std::time::Instant::now();
+        let (cold_groups, cold_bytes) =
+            crate::duplicates::detect_exact_duplicates(&db, false, 8, &cancel).unwrap();
+        let cold_exact_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let started = std::time::Instant::now();
+        let (warm_groups, warm_bytes) =
+            crate::duplicates::detect_exact_duplicates(&db, false, 8, &cancel).unwrap();
+        let warm_exact_ms = started.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(cold_groups, warm_groups);
+        assert_eq!(cold_groups, expected_files / 2, "fixture is expected to contain identical file pairs");
+        assert!(cold_bytes > 0, "cold exact analysis should hash candidate file contents");
+        assert_eq!(warm_bytes, 0, "repeat exact analysis should reuse persisted hashes");
+
+        eprintln!(
+            "REAL_CATALOG_BENCH files={} initial_scan_ms={initial_scan_ms:.1} unchanged_scan_ms={unchanged_scan_ms:.1} exact_cold_ms={cold_exact_ms:.1} exact_cold_groups={cold_groups} exact_cold_bytes={cold_bytes} exact_repeat_ms={warm_exact_ms:.1} exact_repeat_groups={warm_groups} exact_repeat_bytes={warm_bytes}",
+            first.discovered_files
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
     fn temp_catalog_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("ms_catalog_{tag}_{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn fts_row_lookup_stays_stable_across_refresh_and_root_removal() {
+        let dir = temp_catalog_dir("fts_lookup");
+        let media_dir = dir.join("media");
+        std::fs::create_dir_all(&media_dir).unwrap();
+        std::fs::write(media_dir.join("LookupProbe.mp4"), vec![0x31u8; 4096]).unwrap();
+        let db = Database::open(&dir).unwrap();
+        let root = add_library_root(&db, &media_dir, Some("FTS"), true, vec![], false, 0).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        scan_library_root(&db, &root.id, None, Some(0), &cancel, None).unwrap();
+        let asset_id: String = db.lock_conn().unwrap().query_row(
+            "SELECT asset_id FROM media_files LIMIT 1", [], |row| row.get(0)
+        ).unwrap();
+        let rowid: i64 = db.lock_conn().unwrap().query_row(
+            "SELECT fts_rowid FROM media_fts_lookup WHERE asset_id = ?1", params![asset_id], |row| row.get(0)
+        ).unwrap();
+        let plan: String = db.lock_conn().unwrap().query_row(
+            "EXPLAIN QUERY PLAN SELECT fts_rowid FROM media_fts_lookup WHERE asset_id = ?1",
+            params![asset_id], |row| row.get::<_, String>(3)
+        ).unwrap();
+        assert!(plan.contains("INDEX"), "asset lookup should use its unique index: {plan}");
+        refresh_fts_for_asset(&db, &asset_id).unwrap();
+        let refreshed_rowid: i64 = db.lock_conn().unwrap().query_row(
+            "SELECT rowid FROM media_fts WHERE asset_id = ?1", params![asset_id], |row| row.get(0)
+        ).unwrap();
+        assert_eq!(refreshed_rowid, rowid);
+        remove_library_root(&db, &root.id, true).unwrap();
+        let remaining: i64 = db.lock_conn().unwrap().query_row(
+            "SELECT COUNT(*) FROM media_fts_lookup WHERE asset_id = ?1", params![asset_id], |row| row.get(0)
+        ).unwrap();
+        assert_eq!(remaining, 0, "orphan FTS lookup rows should be removed with the last location");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_scanned_file_batch_rolls_back_and_can_be_retried() {
+        let dir = temp_catalog_dir("batch_rollback");
+        let media_dir = dir.join("media");
+        std::fs::create_dir_all(&media_dir).unwrap();
+        let path = media_dir.join("retry.mp4");
+        std::fs::write(&path, vec![0x73u8; 4096]).unwrap();
+        let db = Database::open(&dir).unwrap();
+        let fp = capture_file_identity(&path).unwrap();
+        let pending = PendingScannedFile {
+            norm_path: normalize_display_path(&path),
+            filename: "retry.mp4".to_string(),
+            parent_dir: normalize_display_path(&media_dir),
+            extension: "mp4".to_string(),
+            media_type: "video".to_string(),
+            path: path.clone(),
+            fingerprint: fp,
+        };
+        db.lock_conn().unwrap().execute_batch(
+            "CREATE TRIGGER fail_catalog_insert BEFORE INSERT ON media_assets
+             BEGIN SELECT RAISE(ABORT, 'injected batch failure'); END;",
+        ).unwrap();
+        let mut added = 0;
+        let mut unchanged = 0;
+        let mut moved = 0;
+        let mut metadata = 0;
+        let mut changed = 0;
+        let mut probes = Vec::new();
+        let failed = upsert_scanned_file_batch(
+            &db, None, std::slice::from_ref(&pending), Utc::now().timestamp(),
+            &mut added, &mut unchanged, &mut moved, &mut metadata, &mut changed, 0, &mut probes,
+        );
+        assert!(failed.is_err());
+        let conn = db.lock_conn().unwrap();
+        for table in ["media_assets", "media_files", "file_locations"] {
+            let count: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0)).unwrap();
+            assert_eq!(count, 0, "failed batch must not leave partial {table} rows");
+        }
+        drop(conn);
+        db.lock_conn().unwrap().execute_batch("DROP TRIGGER fail_catalog_insert;").unwrap();
+        upsert_scanned_file_batch(
+            &db, None, std::slice::from_ref(&pending), Utc::now().timestamp(),
+            &mut added, &mut unchanged, &mut moved, &mut metadata, &mut changed, 0, &mut probes,
+        ).unwrap();
+        assert_eq!(added, 1, "retry should insert the pending media row");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_full_hash_confirms_metadata_touch_without_dropping_analysis() {
+        let dir = temp_catalog_dir("full_hash_touch");
+        let media_dir = dir.join("media");
+        std::fs::create_dir_all(&media_dir).unwrap();
+        let path = media_dir.join("verified.mp4");
+        std::fs::write(&path, vec![0x28u8; 4096]).unwrap();
+        let db = Database::open(&dir).unwrap();
+        let root = add_library_root(&db, &media_dir, Some("verified"), true, vec![], false, 0).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        scan_library_root(&db, &root.id, None, Some(0), &cancel, None).unwrap();
+        let file_key: String = db.lock_conn().unwrap().query_row(
+            "SELECT file_key FROM media_files LIMIT 1", [], |row| row.get(0)
+        ).unwrap();
+        let full_hash = crate::platform::capture_file_identity_with_blake3(&path)
+            .unwrap().full_blake3.unwrap();
+        {
+            let conn = db.lock_conn().unwrap();
+            conn.execute("UPDATE media_files SET blake3_hash = ?1 WHERE file_key = ?2", params![full_hash, file_key]).unwrap();
+            conn.execute(
+                "INSERT INTO fingerprints (id, file_key, fp_type, algo_version, value_text, created_at) VALUES ('verified-stream', ?1, 'stream_hash', 'test', 'keep', 1)",
+                params![file_key],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO analysis_results (id, file_key, analysis_type, algo_version, result_json, created_at) VALUES ('verified-analysis', ?1, 'visual', 'test', '{}', 1)",
+                params![file_key],
+            ).unwrap();
+        }
+        let before = get_file_content_revision(&db, &file_key).unwrap().unwrap();
+        let touched = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        std::fs::File::open(&path).unwrap().set_times(std::fs::FileTimes::new().set_modified(touched)).unwrap();
+        let report = scan_library_root(&db, &root.id, None, Some(0), &cancel, None).unwrap();
+        assert_eq!(report.metadata_only_updated, 1);
+        assert_eq!(get_file_content_revision(&db, &file_key).unwrap().unwrap(), before);
+        let conn = db.lock_conn().unwrap();
+        let stream_cache: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM fingerprints WHERE file_key = ?1 AND fp_type = 'stream_hash'",
+            params![file_key], |row| row.get(0),
+        ).unwrap();
+        let analysis: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM analysis_results WHERE file_key = ?1",
+            params![file_key], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(stream_cache, 1, "matching full hash preserves stream cache");
+        assert_eq!(analysis, 1, "matching full hash preserves derived analysis");
+        drop(conn);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2824,6 +3200,50 @@ mod tests {
         let fkey = entry.file_key.clone();
         let asset_id = entry.asset_id.clone();
 
+        {
+            let conn = db.lock_conn().unwrap();
+            conn.execute(
+                "INSERT INTO fingerprints (id, file_key, fp_type, algo_version, value_text, created_at) VALUES (?1, ?2, 'stream_hash', 'test', 'stale', 1)",
+                params![Uuid::new_v4().to_string(), fkey],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO analysis_results (id, file_key, analysis_type, algo_version, result_json, created_at) VALUES (?1, ?2, 'visual', 'test', '{}', 1)",
+                params![Uuid::new_v4().to_string(), fkey],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO media_embeddings (id, file_key, model_version, dimensions, vector_blob, created_at) VALUES (?1, ?2, 'test', 1, X'00', 1)",
+                params![Uuid::new_v4().to_string(), fkey],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO similarity_edges (id, file_key_a, file_key_b, match_kind, confidence, review_status, created_at) VALUES (?1, ?2, ?2, 'equivalent_stream', 0.99, 'pending', 1)",
+                params![Uuid::new_v4().to_string(), fkey],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO similarity_edges (id, file_key_a, file_key_b, match_kind, confidence, review_status, created_at) VALUES (?1, ?2, ?2, 'perceptual', 0.8, 'dismissed', 1)",
+                params![Uuid::new_v4().to_string(), fkey],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO face_groups (id, label, is_unassigned, is_excluded, created_at, updated_at) VALUES ('curated-face', 'Family', 0, 0, 1, 1)",
+                [],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO face_observations (id, file_key, group_id, timestamp_secs, bbox_json, embedding_blob, confidence, created_at) VALUES ('curated-observation', ?1, 'curated-face', 0.0, '{}', X'00', 1.0, 1)",
+                params![fkey],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO face_observations (id, file_key, timestamp_secs, bbox_json, embedding_blob, confidence, created_at) VALUES ('machine-observation', ?1, 1.0, '{}', X'00', 0.5, 1)",
+                params![fkey],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO ocr_detections (id, file_key, raw_text, normalized_text, confidence, timestamp_secs, review_status, created_at) VALUES ('accepted-ocr', ?1, 'label', 'label', 1.0, 0.0, 'accepted', 1)",
+                params![fkey],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO ocr_detections (id, file_key, raw_text, normalized_text, confidence, timestamp_secs, review_status, created_at) VALUES ('pending-ocr', ?1, 'watermark', 'watermark', 1.0, 0.0, 'pending', 1)",
+                params![fkey],
+            ).unwrap();
+        }
+
         // Assign a user tag and seed a similarity edge
         crate::organize::assign_tags_bulk(
             &db,
@@ -2850,11 +3270,46 @@ mod tests {
         assert_eq!(r2.metadata_only_updated, 1);
         let (rev_after_touch, unv_after_touch) =
             get_file_content_revision(&db, &fkey).unwrap().unwrap();
-        assert_eq!(rev_after_touch, 1);
+        assert_eq!(rev_after_touch, 2, "metadata uncertainty must invalidate old worker revisions");
         assert!(
             unv_after_touch,
             "same-size mtime touch must mark derived analysis unverified"
         );
+        {
+            let conn = db.lock_conn().unwrap();
+            for table in ["fingerprints", "analysis_results", "media_embeddings"] {
+                let count: i64 = conn.query_row(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE file_key = ?1"),
+                    params![fkey], |row| row.get(0),
+                ).unwrap();
+                assert_eq!(count, 0, "metadata touch must invalidate stale {table}");
+            }
+            let edge_count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM similarity_edges WHERE file_key_a = ?1 OR file_key_b = ?1",
+                params![fkey], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(edge_count, 1, "pending similarity must clear while reviewed decisions remain");
+            let curated_faces: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM face_observations WHERE file_key = ?1 AND group_id = 'curated-face'",
+                params![fkey], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(curated_faces, 1, "user-assigned face labels must survive metadata touches");
+            let machine_faces: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM face_observations WHERE file_key = ?1 AND group_id IS NULL",
+                params![fkey], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(machine_faces, 0, "unreviewed machine face observations should be invalidated");
+            let reviewed_ocr: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM ocr_detections WHERE file_key = ?1 AND review_status = 'accepted'",
+                params![fkey], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(reviewed_ocr, 1, "reviewed OCR annotations must survive metadata touches");
+            let pending_ocr: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM ocr_detections WHERE file_key = ?1 AND review_status = 'pending'",
+                params![fkey], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(pending_ocr, 0, "unreviewed OCR results should be invalidated");
+        }
 
         // 2. Confirmed in-place content change (different head bytes) -> bumps content_revision, preserves tags
         std::fs::write(&clip, vec![0x99u8; 4096]).unwrap();
@@ -2862,7 +3317,7 @@ mod tests {
         assert_eq!(r3.content_changed_files, 1);
         let (rev_after_edit, unv_after_edit) =
             get_file_content_revision(&db, &fkey).unwrap().unwrap();
-        assert_eq!(rev_after_edit, 2);
+        assert_eq!(rev_after_edit, 3);
         assert!(!unv_after_edit);
 
         // 3. Stale background worker holding old revision 1 MUST be rejected
@@ -2873,7 +3328,7 @@ mod tests {
             "stale worker write for superseded revision must be rejected"
         );
         let fresh_ok =
-            write_analysis_result_if_revision_matches(&db, &fkey, 2, "ocr", "v1", "{}").unwrap();
+            write_analysis_result_if_revision_matches(&db, &fkey, 3, "ocr", "v1", "{}").unwrap();
         assert!(
             fresh_ok,
             "fresh worker write for current revision must succeed"

@@ -22,6 +22,7 @@ import {
   defaultOutputConfig,
   deletableOutputBytes,
   fmtRatio,
+  getReplaceInFlightState,
   isJobOutputLargerThanOriginal,
   jobFileName,
   jobHasDeletableOutput,
@@ -53,11 +54,38 @@ export interface ModalsController {
 
 export function createModalsController(ctx: AppContext): ModalsController {
   let preflightSeq = 0;
+  const replacingJobIds = new Set<string>();
+  const replacingSourcePaths = new Set<string>();
+  const setReplaceJobInFlight = (job: JobRecord, active: boolean) => {
+    const jobId = job.id;
+    const srcKey = (job.source_path || "").trim();
+    if (active) {
+      replacingJobIds.add(jobId);
+      if (!chromeState.replacingOriginalJobIds.includes(jobId)) {
+        chromeState.replacingOriginalJobIds = [...chromeState.replacingOriginalJobIds, jobId];
+      }
+      if (srcKey) {
+        replacingSourcePaths.add(srcKey);
+        if (!chromeState.replacingOriginalSourcePaths.includes(srcKey)) {
+          chromeState.replacingOriginalSourcePaths = [...chromeState.replacingOriginalSourcePaths, srcKey];
+        }
+      }
+    } else {
+      replacingJobIds.delete(jobId);
+      chromeState.replacingOriginalJobIds = chromeState.replacingOriginalJobIds.filter((id) => id !== jobId);
+      if (srcKey) {
+        replacingSourcePaths.delete(srcKey);
+        chromeState.replacingOriginalSourcePaths = chromeState.replacingOriginalSourcePaths.filter((p) => p !== srcKey);
+      }
+    }
+    ctx.setEncodeRowsCache(null);
+    ctx.renderAll();
+  };
 
-  function openModalEl(title: string, bodyEl: ModalBody, buttons: readonly ModalButton[], opts: { wide?: boolean } = {}) {
+  function openModalEl(title: string, bodyEl: ModalBody, buttons: readonly ModalButton[], opts: { wide?: boolean; onClose?: () => void } = {}) {
     const wide = Boolean(opts.wide);
     chromeState.modalExpanded = Boolean(wide && chromeState.modal?.wide && chromeState.modalExpanded);
-    chromeState.modal = { title, body: bodyEl, buttons, wide, close: closeModal };
+    chromeState.modal = { title, body: bodyEl, buttons, wide, close: () => { opts.onClose?.(); closeModal(); } };
   }
 
   function closeModal() {
@@ -1095,6 +1123,7 @@ export function createModalsController(ctx: AppContext): ModalsController {
       await ctx.invoke("replace_original_with_completed_output", {
         jobId: job.id,
         permanentDelete,
+        keepBackup: false,
       });
       ctx.bumpJobPoster(job.id);
       ctx.setEncodeRowsCache(null);
@@ -1112,11 +1141,16 @@ export function createModalsController(ctx: AppContext): ModalsController {
   }
 
   async function replaceOriginalWithCompletedJob(job: JobRecord) {
+    if (getReplaceInFlightState(job, Array.from(replacingJobIds), Array.from(replacingSourcePaths)).anyReplacing) return;
+    setReplaceJobInFlight(job, true);
+    let waitingForConfirmation = false;
+    try {
     const srcName = job.source_path.split(/[\\/]/).pop() || jobFileName(job);
     const destName = job.destination_path.split(/[\\/]/).pop() || job.destination_path;
     const isLarger = isJobOutputLargerThanOriginal(job);
 
     let trashSupported = true;
+    let capabilitiesKnown = false;
     let trashNote: string | null = null;
     try {
       const caps = await ctx.invoke<{ supports_trash: boolean; trash_note?: string | null }>(
@@ -1124,18 +1158,21 @@ export function createModalsController(ctx: AppContext): ModalsController {
         { jobId: job.id },
       );
       trashSupported = Boolean(caps?.supports_trash);
+      capabilitiesKnown = true;
       if (!trashSupported) {
         const note = caps?.trash_note?.trim();
         trashNote = note || "OS Trash is unavailable on this volume — permanent delete is always on.";
       }
     } catch {
-      trashSupported = true;
+      trashSupported = false;
+      trashNote = "Could not verify OS Trash support — confirm before replacing the original.";
     }
 
     const defaultPerm = !trashSupported || settingsView.replaceOriginalPermanentDelete;
-    const skipConfirm = isLarger
+    const skipConfirmByPreference = isLarger
       ? (!settingsView.confirmReplaceLarger || settingsView.confirmReplaceLargerSessionMuted)
       : (!settingsView.confirmReplaceOriginal || settingsView.confirmReplaceOriginalSessionMuted);
+    const skipConfirm = capabilitiesKnown && trashSupported && !defaultPerm && skipConfirmByPreference;
 
     if (skipConfirm) {
       await executeReplaceOriginalWithCompletedJob(job, srcName, destName, defaultPerm);
@@ -1176,7 +1213,7 @@ export function createModalsController(ctx: AppContext): ModalsController {
       isLarger ? "Replace with larger output?" : "Replace Original File?",
       { kind: "replaceLarger", state: rlState },
       [
-        { label: "Cancel", cls: "btn btn-secondary", onClick: closeModal },
+        { label: "Cancel", cls: "btn btn-secondary", onClick: () => { setReplaceJobInFlight(job, false); closeModal(); } },
         {
           label: isLarger ? "Replace Anyway" : "Replace Original",
           getLabel: () => {
@@ -1201,26 +1238,37 @@ export function createModalsController(ctx: AppContext): ModalsController {
           onClick: async () => {
             if (submitting) return;
             submitting = true;
-            const effectivePerm = !rlState.trashSupported || rlState.permanentDelete;
-            if (rlState.trashSupported && rlState.permanentDelete !== settingsView.replaceOriginalPermanentDelete) {
-              emitAppEvent("ms-settings-replace-permanent-delete", { enabled: rlState.permanentDelete });
-            }
-            if (rlState.dontAskAgain) {
-              const evName = isLarger
-                ? "ms-settings-confirm-replace-larger"
-                : "ms-settings-confirm-replace-original";
-              if (rlState.scope === "forever") {
-                emitAppEvent(evName, { enabled: false, sessionMuted: false });
-              } else {
-                emitAppEvent(evName, { sessionMuted: true });
+            try {
+              const effectivePerm = !rlState.trashSupported || rlState.permanentDelete;
+              if (rlState.trashSupported && rlState.permanentDelete !== settingsView.replaceOriginalPermanentDelete) {
+                emitAppEvent("ms-settings-replace-permanent-delete", { enabled: rlState.permanentDelete });
               }
+              if (rlState.dontAskAgain) {
+                const evName = isLarger
+                  ? "ms-settings-confirm-replace-larger"
+                  : "ms-settings-confirm-replace-original";
+                if (rlState.scope === "forever") {
+                  emitAppEvent(evName, { enabled: false, sessionMuted: false });
+                } else {
+                  emitAppEvent(evName, { sessionMuted: true });
+                }
+              }
+              closeModal();
+              await executeReplaceOriginalWithCompletedJob(job, srcName, destName, effectivePerm);
+            } finally {
+              setReplaceJobInFlight(job, false);
             }
-            closeModal();
-            await executeReplaceOriginalWithCompletedJob(job, srcName, destName, effectivePerm);
           },
         },
       ],
+      { onClose: () => setReplaceJobInFlight(job, false) },
     );
+    waitingForConfirmation = true;
+    } catch (err) {
+      showToast(String(err), "warn");
+    } finally {
+      if (!waitingForConfirmation) setReplaceJobInFlight(job, false);
+    }
   }
 
   return {
