@@ -6,7 +6,7 @@ use gpui_kit::*;
 
 /// Standard 36×20 pill toggle switch.
 pub fn render_toggle_pill(on: bool) -> impl IntoElement {
-    let thumb_color = if on && Palette::is_high_contrast() {
+    let thumb_color = if on {
         Palette::accent_fg()
     } else {
         rgb(0xFFFFFF)

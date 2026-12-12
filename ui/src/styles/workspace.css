@@ -671,16 +671,16 @@
   display: grid;
   grid-auto-flow: column;
   grid-auto-columns: minmax(0, 1fr);
-  padding: 3px;
-  border-radius: 10px;
+  padding: 2px;
+  border-radius: 8px;
   background: var(--surface-2);
-  border: 1px solid var(--border);
-  gap: 3px;
+  border: 1px solid var(--seg-track-border, var(--border));
+  gap: 2px;
 }
 
 .sidebar-tab-btn {
-  padding: 6px 6px;
-  border-radius: 7px;
+  padding: 7px 8px;
+  border-radius: 6px;
   border: none;
   background: transparent;
   color: var(--muted);
@@ -827,11 +827,11 @@
 .seg-grid-3,
 .seg-grid-4 {
   display: grid;
-  gap: 3px;
-  padding: 3px;
+  gap: 2px;
+  padding: 2px;
   border-radius: 8px;
   background: var(--surface-2);
-  border: 1px solid var(--border);
+  border: 1px solid var(--seg-track-border, var(--border));
 }
 
 .seg-grid-2 { grid-template-columns: 1fr 1fr; }
@@ -839,7 +839,7 @@
 .seg-grid-4 { grid-template-columns: repeat(4, 1fr); }
 
 .seg-btn {
-  padding: 5px 6px;
+  padding: 6px 8px;
   border-radius: 6px;
   border: none;
   background: transparent;

@@ -48,10 +48,112 @@
   });
   let advanced = $state(false);
   let commandOpen = $state(false);
+  let regexOpen = $state(false);
   let previewCommand = $state('');
   let previewCommandLoading = $state(false);
   let previewCmdReqVersion = 0;
   let help = $state<Record<string, boolean>>({});
+
+  const TMPL_SUBFOLDER = '$sourceFolder/encoded/$sourceFileName';
+  const TMPL_SIBLING = '$sourceFilePath/../${sourceFileNameStem}.encoded.${ext}';
+  const TOKEN_CHIPS = [
+    { token: '${stem}', label: 'stem' },
+    { token: '${tag}', label: 'tag' },
+    { token: '${codec}', label: 'codec' },
+    { token: '${crf}', label: 'crf' },
+    { token: '${ext}', label: 'ext' },
+  ] as const;
+
+  const layoutPresetValue = $derived(
+    !output?.path_template
+      ? 'alongside'
+      : output.path_template === TMPL_SUBFOLDER
+        ? 'subfolder'
+        : output.path_template === TMPL_SIBLING
+          ? 'sibling'
+          : 'custom',
+  );
+  const layoutPresetHint = $derived(
+    layoutPresetValue === 'alongside'
+      ? 'Same folder as source'
+      : layoutPresetValue === 'subfolder'
+        ? 'Subfolder inside source'
+        : layoutPresetValue === 'sibling'
+          ? 'Mirror folder next to source'
+          : 'Custom template',
+  );
+  const previewSourceName = $derived(setup?.selectedJobName || 'video.mp4');
+  const liveOutPreview = $derived.by(() => {
+    const rawName = previewSourceName;
+    const dotIdx = rawName.lastIndexOf('.');
+    const rawStem = dotIdx > 0 ? rawName.slice(0, dotIdx) : rawName;
+    const sourceExt = dotIdx > 0 ? rawName.slice(dotIdx + 1) : 'mp4';
+    let stem = rawStem;
+    let regexError: string | null = null;
+    const findStr = output?.regex_find?.trim() ?? '';
+    if (findStr) {
+      try {
+        stem = rawStem.replace(new RegExp(findStr, 'g'), output?.regex_replace ?? '');
+      } catch {
+        regexError = 'Invalid regex pattern';
+      }
+    }
+    const tag = recipe?.family === 'remux' ? 'remux' : (recipe?.codec === 'av1' ? 'av1' : 'hevc');
+    const codec = recipe?.codec === 'av1' ? 'av1' : 'hevc';
+    const crf = `crf${recipe?.crf ?? 24}`;
+    const ext = recipe?.container === 'mp4' ? 'mp4' : 'mkv';
+    const cleanRoot = queue?.destination_root ? queue.destination_root.replace(/[\\/]+$/, '') : '';
+    const baseDir = cleanRoot ? `${cleanRoot}/` : '$sourceFolder/';
+    if (replacing) {
+      return { dir: baseDir, file: `${stem}.${ext}`, regexError };
+    }
+    const tmpl = output?.path_template?.trim() ?? '';
+    if (!tmpl) {
+      return { dir: baseDir, file: `${stem}.${tag}.${ext}`, regexError };
+    }
+    const resolved = tmpl
+      .replaceAll('${sourceFolder}', cleanRoot || '$sourceFolder')
+      .replaceAll('$sourceFolder', cleanRoot || '$sourceFolder')
+      .replaceAll('${destRoot}', cleanRoot || '$destRoot')
+      .replaceAll('$destRoot', cleanRoot || '$destRoot')
+      .replaceAll('${sourceFilePath}', `${baseDir}${rawName}`)
+      .replaceAll('$sourceFilePath', `${baseDir}${rawName}`)
+      .replaceAll('${sourceFileNameStem}', stem)
+      .replaceAll('$sourceFileNameStem', stem)
+      .replaceAll('${sourceFileName}', `${stem}.${ext}`)
+      .replaceAll('$sourceFileName', `${stem}.${ext}`)
+      .replaceAll('${sourceExt}', sourceExt)
+      .replaceAll('$sourceExt', sourceExt)
+      .replaceAll('${stem}', stem)
+      .replaceAll('$stem', stem)
+      .replaceAll('${tag}', tag)
+      .replaceAll('$tag', tag)
+      .replaceAll('${codec}', codec)
+      .replaceAll('$codec', codec)
+      .replaceAll('${crf}', crf)
+      .replaceAll('$crf', crf)
+      .replaceAll('${ext}', ext)
+      .replaceAll('$ext', ext);
+    const normalized = resolved.replace(/\/[^/]+\/\.\.\//g, '/');
+    const slashIdx = Math.max(normalized.lastIndexOf('/'), normalized.lastIndexOf('\\'));
+    if (slashIdx >= 0) {
+      return { dir: normalized.slice(0, slashIdx + 1), file: normalized.slice(slashIdx + 1), regexError };
+    }
+    return { dir: baseDir, file: normalized, regexError };
+  });
+
+  function setSubfolderLayout(preset: string) {
+    if (preset === 'alongside') void setOutput('path_template', null);
+    else if (preset === 'subfolder') void setOutput('path_template', TMPL_SUBFOLDER);
+    else if (preset === 'sibling') void setOutput('path_template', TMPL_SIBLING);
+  }
+
+  function insertTemplateToken(token: string) {
+    const current = output?.path_template?.trim() ?? '';
+    const base = current || '${stem}.${tag}.${ext}';
+    const next = base.endsWith('.') || base.endsWith('/') ? `${base}${token}` : `${base}.${token}`;
+    void setOutput('path_template', next);
+  }
   const advancedSummary = $derived(queue
     ? `${queue.priority} · ${queue.keep_awake ? 'Keep awake' : 'Allow sleep'} · ${queue.error_policy === 'continue' ? 'Continue on error' : 'Pause on error'}`
     : 'Background · Keep awake · Continue on error');
@@ -233,58 +335,110 @@
     </div>
   </div>
 
-  <div class="setup-card">
-    <span class="setup-kicker">Encoded File Location &amp; Storage</span>
-
-    <div class="field-block">
-      <span class="field-label">Where to Put Encoded Files</span>
-      <SegmentedControl
-        id="seg-output-mode"
-        variant="grid"
-        columns={2}
-        ariaLabel="Output Mode"
-        options={[
-          { value: 'template_folder', label: 'Save to Folder' },
-          { value: 'replace_original', label: 'Replace Original' },
-        ]}
-        value={replacing ? 'replace_original' : 'template_folder'}
-        onchange={(v) => setOutput('mode', v)}
-      />
+  <div class="setup-card out-storage-card">
+    <div class="setup-card-head">
+      <span class="out-card-title">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/></svg>
+        <span class="setup-kicker">Output &amp; Storage</span>
+      </span>
+      <span class="out-mode-pill" class:is-warn={replacing}>
+        {replacing ? 'In-place swap' : 'Non-destructive'}
+      </span>
     </div>
 
-    <div id="wrap-out-folder" class="sidebar-panel-stack" class:hidden={replacing}>
-      <div class="setup-row-between">
-        <div class="min-w-0" style="flex:1;">
-          <div class="inline-row" style="gap:6px;">
-            <span class="field-label">Base Folder</span>
-            <button id="btn-reset-dest-root" onclick={() => update((patch) => { patch.destination_root = null; })} class="btn-link" class:hidden={!queue?.destination_root} type="button" style="font-size:10.5px;">Reset</button>
-          </div>
-          <div id="lbl-dest-root" class="truncate" style="font-size:12px;font-weight:500;">{queue?.destination_root || "Same folder as source"}</div>
-        </div>
-        <button id="btn-choose-dest" onclick={() => run(() => setup?.chooseDestination())} class="btn btn-secondary btn-sm" type="button">Change</button>
-      </div>
+    <SegmentedControl
+      id="seg-output-mode"
+      variant="grid"
+      columns={2}
+      ariaLabel="Output Mode"
+      options={[
+        { value: 'template_folder', label: 'Save to Folder' },
+        { value: 'replace_original', label: 'Replace Original' },
+      ]}
+      value={replacing ? 'replace_original' : 'template_folder'}
+      onchange={(v) => setOutput('mode', v)}
+    />
 
+    <div id="wrap-out-folder" class="sidebar-panel-stack" class:hidden={replacing}>
+      <div class="out-location-card">
+        <div class="out-location-row">
+          <div class="min-w-0" style="flex:1;">
+            <div class="out-micro-label">Base Folder</div>
+            <div id="lbl-dest-root" class="out-dest-path truncate" title={queue?.destination_root || 'Same folder as source'}>{queue?.destination_root || 'Same folder as source'}</div>
+          </div>
+          <div class="inline-row" style="gap:5px;flex-shrink:0;">
+            <button id="btn-reset-dest-root" onclick={() => update((patch) => { patch.destination_root = null; })} class="btn-link" class:hidden={!queue?.destination_root} type="button" style="font-size:11px;">Reset</button>
+            <button id="btn-choose-dest" onclick={() => run(() => setup?.chooseDestination())} class="btn btn-secondary btn-sm out-change-btn" type="button">Change</button>
+          </div>
+        </div>
+
+        <div class="out-location-row is-stack">
+          <div class="setup-row-between">
+            <span class="field-label">Subfolder Layout</span>
+            <span class="muted" style="font-size:10.5px;">{layoutPresetHint}</span>
+          </div>
+          <SegmentedControl
+            id="seg-subfolder-layout"
+            variant="grid"
+            columns={3}
+            ariaLabel="Subfolder Layout"
+            options={[
+              { value: 'alongside', label: 'Alongside', title: 'Same folder as source' },
+              { value: 'subfolder', label: '/encoded', title: 'Put outputs in $sourceFolder/encoded' },
+              { value: 'sibling', label: 'Sibling', title: 'Adjacent .encoded file' },
+            ]}
+            value={layoutPresetValue}
+            onchange={(v) => setSubfolderLayout(v)}
+          />
+        </div>
+      </div>
+    </div>
+
+    <div id="wrap-out-replace" class="sidebar-panel-stack" class:hidden={!replacing}>
+      <div class="out-replace-callout">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>
+        <span>Encodes to a temporary file first, verifies streams, then safely swaps the original file.</span>
+      </div>
+      <div class="field-block">
+        <label class="field-label" for="sel-replace-behavior">Original File Handling</label>
+        <select id="sel-replace-behavior" onchange={(event) => { const value = event.currentTarget.value; if (value === "auto_delete_original" || value === "keep_for_comparison") void setOutput("replace_behavior", value); }} class="full-input" value={output?.replace_behavior ?? "auto_delete_original"}>
+          <option value="keep_for_comparison">Compare before deleting original (safest)</option>
+          <option value="auto_delete_original">Replace &amp; remove original after verify</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="out-live-preview">
+      <div class="setup-row-between" style="gap:6px;">
+        <span class="out-live-kicker">Live Output Preview</span>
+        <span class="muted truncate" style="font-size:10.5px;max-width:160px;" title={previewSourceName}>for <strong style="color:var(--text);font-weight:500;">{previewSourceName}</strong></span>
+      </div>
+      <div id="lbl-out-preview-sample" class="out-live-path mono" title={preflight?.sampleTitle || `${liveOutPreview.dir}${liveOutPreview.file}`}>
+        <span class="out-live-dir">{liveOutPreview.dir}</span><span class="out-live-file">{liveOutPreview.file}</span>
+      </div>
+      {#if liveOutPreview.regexError}
+        <div class="out-live-err">{liveOutPreview.regexError}</div>
+      {/if}
+    </div>
+
+    {#if !replacing}
       <div class="field-block">
         <div class="setup-row-between">
           <span class="field-label" style="display:inline-flex;align-items:center;">
-            <label for="inp-out-template" style="cursor:pointer;">Path &amp; Name Template</label>
+            <label for="inp-out-template" style="cursor:pointer;">Filename Pattern</label>
             <button type="button" class="help-q-btn" data-help-toggle="help-tmpl-box" aria-expanded={Boolean(help["help-tmpl-box"])} class:active={help["help-tmpl-box"]} onclick={() => help["help-tmpl-box"] = !help["help-tmpl-box"]} title="Available template variables">?</button>
           </span>
+          {#if output?.path_template}
+            <button type="button" class="btn-link" style="font-size:10.5px;" onclick={() => void setOutput('path_template', null)}>Reset default</button>
+          {/if}
         </div>
-        <input id="inp-out-template" oninput={(event) => { const val = event.currentTarget.value.trim() || null; debouncedCommit('path_template', () => void setOutput('path_template', val)); }} onchange={(event) => { const val = event.currentTarget.value.trim() || null; flushCommit('path_template', () => void setOutput('path_template', val)); }} type="text" value={output?.path_template ?? ""} class="full-input mono" style="font-size:11px;" placeholder="Default: &#36;&#123;stem&#125;.&#36;&#123;tag&#125;.&#36;&#123;ext&#125;" />
-        <div class="out-preset-chips">
-          <button type="button" class="out-chip-btn" onclick={(event) => setOutput("path_template", event.currentTarget.dataset.outTmpl || null)} data-out-tmpl="" class:active={!output?.path_template} title={'Default: $sourceFolder/${stem}.${tag}.${ext} (or $destRoot/$relDir/…)'}>Default</button>
-          <button type="button" class="out-chip-btn" onclick={(event) => setOutput("path_template", event.currentTarget.dataset.outTmpl || null)} data-out-tmpl="$sourceFolder/encoded/$sourceFileName" class:active={output?.path_template === "$sourceFolder/encoded/$sourceFileName"} title="Put in encoded subfolder">$sourceFolder/encoded</button>
-          <button type="button" class="out-chip-btn" onclick={(event) => setOutput("path_template", event.currentTarget.dataset.outTmpl || null)} data-out-tmpl="$sourceFilePath/..&#47;&#36;&#123;sourceFileNameStem&#125;.encoded.&#36;&#123;ext&#125;" class:active={output?.path_template === '$sourceFilePath/../${sourceFileNameStem}.encoded.${ext}'} title="Adjacent .encoded file">../*.encoded</button>
+        <input id="inp-out-template" oninput={(event) => { const val = event.currentTarget.value.trim() || null; debouncedCommit('path_template', () => void setOutput('path_template', val)); }} onchange={(event) => { const val = event.currentTarget.value.trim() || null; flushCommit('path_template', () => void setOutput('path_template', val)); }} type="text" value={output?.path_template ?? ""} class="full-input mono" style="font-size:11px;" placeholder="&#36;&#123;stem&#125;.&#36;&#123;tag&#125;.&#36;&#123;ext&#125;" />
+        <div class="out-token-row">
+          <span class="muted" style="font-size:10.5px;">Insert:</span>
+          {#each TOKEN_CHIPS as item (item.token)}
+            <button type="button" class="out-token-chip mono" onclick={() => insertTemplateToken(item.token)} title={`Insert ${item.token}`}>+{item.label}</button>
+          {/each}
         </div>
-        {#if !output?.path_template}
-          {@const defaultTag = recipe?.family === "remux" ? "remux" : (recipe?.codec === "av1" ? "av1" : "hevc")}
-          {@const defaultExt = recipe?.container === "mp4" ? "mp4" : "mkv"}
-          {@const defaultDir = queue?.destination_root ? "$destRoot/$relDir" : "$sourceFolder"}
-          <div class="muted mono truncate" style="font-size:10.5px;line-height:1.35;" title={`Default output: ${defaultDir}/video.${defaultTag}.${defaultExt}`}>
-            Default → {defaultDir}/video.{defaultTag}.{defaultExt}
-          </div>
-        {/if}
         <div id="help-tmpl-box" class="help-tip-box" class:hidden={!help["help-tmpl-box"]}>
           <strong>Default:</strong> <code>$sourceFolder/&#36;&#123;stem&#125;.&#36;&#123;tag&#125;.&#36;&#123;ext&#125;</code> (or <code>$destRoot/$relDir/…</code> when Base Folder is set).<br>
           <strong>Variables (<code>$var</code> or <code>&#36;&#123;var&#125;</code>):</strong><br>
@@ -293,44 +447,60 @@
         </div>
       </div>
 
-      <div class="field-block">
-        <span class="field-label">Regex Rename on Filename Stem (Optional)</span>
-        <div class="out-regex-row">
-          <input id="inp-out-regex-find" oninput={(event) => { const value = event.currentTarget.value; debouncedCommit('regex_find', () => void setOutput('regex_find', value.trim() ? value : null)); }} onchange={(event) => { const value = event.currentTarget.value; flushCommit('regex_find', () => void setOutput('regex_find', value.trim() ? value : null)); }} type="text" value={output?.regex_find ?? ""} class="full-input mono" style="font-size:11px;" placeholder="Find regex (e.g. _RAW$)" />
-          <input id="inp-out-regex-replace" oninput={(event) => { const val = event.currentTarget.value || null; debouncedCommit('regex_replace', () => void setOutput('regex_replace', val)); }} onchange={(event) => { const val = event.currentTarget.value || null; flushCommit('regex_replace', () => void setOutput('regex_replace', val)); }} type="text" value={output?.regex_replace ?? ""} class="full-input mono" style="font-size:11px;" placeholder="Replace ($1)" />
-        </div>
+      <div class="out-regex-accordion">
+        <button type="button" class="out-regex-toggle" aria-expanded={regexOpen || Boolean(output?.regex_find)} onclick={() => regexOpen = !regexOpen}>
+          <span class="inline-row" style="gap:5px;">
+            <svg class="out-regex-chev" class:open={regexOpen || Boolean(output?.regex_find)} width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
+            <span>Regex Rename</span>
+            <span class="muted" style="font-weight:400;">(optional)</span>
+          </span>
+          {#if output?.regex_find}
+            <span class="out-regex-active-badge">Active</span>
+          {/if}
+        </button>
+        {#if regexOpen || Boolean(output?.regex_find)}
+          <div class="out-regex-fields">
+            <div class="field-block" style="gap:4px;">
+              <label class="field-label" for="inp-out-regex-find">Find on filename stem (regex)</label>
+              <input id="inp-out-regex-find" oninput={(event) => { const value = event.currentTarget.value; debouncedCommit('regex_find', () => void setOutput('regex_find', value.trim() ? value : null)); }} onchange={(event) => { const value = event.currentTarget.value; flushCommit('regex_find', () => void setOutput('regex_find', value.trim() ? value : null)); }} type="text" value={output?.regex_find ?? ""} class="full-input mono" style="font-size:11px;" placeholder="e.g. _RAW$ or \s+" />
+            </div>
+            <div class="field-block" style="gap:4px;">
+              <label class="field-label" for="inp-out-regex-replace">Replace with</label>
+              <input id="inp-out-regex-replace" oninput={(event) => { const val = event.currentTarget.value || null; debouncedCommit('regex_replace', () => void setOutput('regex_replace', val)); }} onchange={(event) => { const val = event.currentTarget.value || null; flushCommit('regex_replace', () => void setOutput('regex_replace', val)); }} type="text" value={output?.regex_replace ?? ""} class="full-input mono" style="font-size:11px;" placeholder="Leave blank to remove match" />
+            </div>
+          </div>
+        {/if}
       </div>
-    </div>
-
-    <div id="wrap-out-replace" class="sidebar-panel-stack" class:hidden={!replacing}>
-      <div class="field-block">
-        <label class="field-label" for="sel-replace-behavior">Original File Handling</label>
-        <select id="sel-replace-behavior" onchange={(event) => { const value = event.currentTarget.value; if (value === "auto_delete_original" || value === "keep_for_comparison") void setOutput("replace_behavior", value); }} class="full-input" value={output?.replace_behavior ?? "auto_delete_original"}>
-          <option value="keep_for_comparison">Compare before deleting original (safest)</option>
-          <option value="auto_delete_original">Replace &amp; remove original after verify</option>
-        </select>
-      </div>
-      <div class="muted" style="font-size:11px;line-height:1.4;">
-        Uses fault-tolerant staged replacement: verifies new output first, backs up original before swap, and preserves staged output if anything fails.
-      </div>
-    </div>
+    {/if}
 
     <div id="out-preflight-box" class="out-preflight-box" class:has-err={preflight?.tone === 'err'} class:has-warn={preflight?.tone === 'warn'}>
       <div class="setup-row-between" style="gap:6px;">
         <span id="lbl-preflight-status" class="badge" class:badge-err={preflight?.tone === 'err'} class:badge-warn={preflight?.tone === 'warn'} class:badge-ok={preflight?.tone === 'ok'} style="font-size:10px;">{preflight?.badgeText ?? 'Preflight ready'}</span>
-        <div class="inline-row" style="gap:6px;">
-          <button id="btn-preflight-preview" onclick={() => run(() => setup?.previewPaths())} class="btn-link" type="button" style="font-size:11px;">Preview paths…</button>
-        </div>
+        <button id="btn-preflight-preview" onclick={() => run(() => setup?.previewPaths())} class="btn btn-secondary btn-sm out-preflight-btn" type="button">Preview Paths…</button>
       </div>
-      <div id="lbl-out-preview-sample" class="mono muted truncate" style="font-size:10.5px;margin-top:4px;" title={preflight?.sampleTitle}>{preflight?.sampleText ?? '—'}</div>
+      {#if preflight?.sampleText && preflight.sampleText !== '—' && (preflight.tone === 'err' || preflight.tone === 'warn')}
+        <div class="mono muted truncate" style="font-size:10.5px;margin-top:5px;" title={preflight.sampleTitle}>{preflight.sampleText}</div>
+      {/if}
     </div>
 
-    <div class="field-block">
+    <div class="out-drive-section">
       <div class="setup-row-between" style="font-size:11px;">
-        <span class="muted">Free Space</span>
-        <button id="btn-volume-reserve" onclick={() => setup?.configureReserve()} class="btn-link" type="button"><span id="lbl-dest-space">{space ? `${formatBytes(space.free_bytes)} free (${space.mount_point})` : "Auto"}</span></button>
+        <span class="out-drive-label">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="22" x2="2" y1="12" y2="12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" x2="6.01" y1="16" y2="16"/><line x1="10" x2="10.01" y1="16" y2="16"/></svg>
+          <span>Drive Space</span>
+          {#if space?.mount_point}
+            <span class="muted" style="font-weight:400;">({space.mount_point})</span>
+          {/if}
+        </span>
+        <button id="btn-volume-reserve" onclick={() => setup?.configureReserve()} class="btn-link out-drive-free" type="button"><span id="lbl-dest-space">{space ? `${formatBytes(space.free_bytes)} free` : 'Auto'}</span></button>
       </div>
-      <ProgressBar pct={diskPercent} height={5} ariaLabel="Destination volume usage" className="disk-bar-track" />
+      <ProgressBar pct={diskPercent} height={6} ariaLabel="Destination volume usage" className="disk-bar-track" />
+      {#if space?.total_bytes}
+        <div class="setup-row-between muted" style="font-size:10.5px;font-variant-numeric:tabular-nums;">
+          <span>{formatBytes(Math.max(0, space.total_bytes - space.free_bytes))} used</span>
+          <span>{formatBytes(space.total_bytes)} volume</span>
+        </div>
+      {/if}
     </div>
   </div>
 

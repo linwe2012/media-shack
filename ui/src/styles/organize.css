@@ -716,7 +716,7 @@ input[type="checkbox"]:not(.switch-chk):indeterminate {
   background-size: 11px 11px;
 }
 
-/* Dark checkmark ink only when accent solid fill is light/bright */
+/* Dark checkmark / toggle knob ink when accent solid fill is light/bright */
 :root[data-theme="dark"][data-accent="neutral"] input[type="checkbox"]:not(.switch-chk):checked,
 :root[data-theme="dark"][data-accent="amber"] input[type="checkbox"]:not(.switch-chk):checked,
 :root[data-theme="dark"][data-accent="sage"] input[type="checkbox"]:not(.switch-chk):checked,
@@ -731,6 +731,13 @@ input[type="checkbox"]:not(.switch-chk):indeterminate {
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23141414' stroke-width='2.3' stroke-linecap='round'%3E%3Cpath d='M4 8h8'/%3E%3C/svg%3E");
 }
 
+:root[data-theme="dark"][data-accent="neutral"] input[type="checkbox"].switch-chk:checked,
+:root[data-theme="dark"][data-accent="amber"] input[type="checkbox"].switch-chk:checked,
+:root[data-theme="dark"][data-accent="sage"] input[type="checkbox"].switch-chk:checked,
+:root[data-accent="custom"][data-accent-bright="true"] input[type="checkbox"].switch-chk:checked {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='7.5' fill='%23141414'/%3E%3C/svg%3E");
+}
+
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"])[data-accent="neutral"] input[type="checkbox"]:not(.switch-chk):checked,
   :root:not([data-theme="light"])[data-accent="amber"] input[type="checkbox"]:not(.switch-chk):checked,
@@ -741,6 +748,11 @@ input[type="checkbox"]:not(.switch-chk):indeterminate {
   :root:not([data-theme="light"])[data-accent="amber"] input[type="checkbox"]:not(.switch-chk):indeterminate,
   :root:not([data-theme="light"])[data-accent="sage"] input[type="checkbox"]:not(.switch-chk):indeterminate {
     background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23141414' stroke-width='2.3' stroke-linecap='round'%3E%3Cpath d='M4 8h8'/%3E%3C/svg%3E");
+  }
+  :root:not([data-theme="light"])[data-accent="neutral"] input[type="checkbox"].switch-chk:checked,
+  :root:not([data-theme="light"])[data-accent="amber"] input[type="checkbox"].switch-chk:checked,
+  :root:not([data-theme="light"])[data-accent="sage"] input[type="checkbox"].switch-chk:checked {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='7.5' fill='%23141414'/%3E%3C/svg%3E");
   }
 }
 

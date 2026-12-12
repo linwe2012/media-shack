@@ -159,6 +159,7 @@
     tabindex="-1"
     class="modal-box"
     class:modal-preview={modal?.wide}
+    class:modal-recipe={modal?.body.kind === "jobRecipe"}
     class:modal-expanded={chromeState.modalExpanded}
   >
     {#if modal}
