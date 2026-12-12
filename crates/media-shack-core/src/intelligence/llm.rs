@@ -26,13 +26,17 @@ pub fn generate_llm_organization_proposal(
     if !cfg.enabled {
         return Err("Local LLM integration is disabled. Enable it in Settings first.".to_string());
     }
-    let selected: Vec<_> = crate::catalog::load_entries_by_file_keys(db, file_keys)?
-        .into_iter()
-        .take(40)
-        .collect();
+    let all_selected = crate::catalog::load_entries_by_file_keys(db, file_keys)?;
+    let total_selected = all_selected.len();
+    let selected: Vec<_> = all_selected.into_iter().take(40).collect();
     if selected.is_empty() {
         return Err("No catalog items selected for organization proposal.".to_string());
     }
+    let analyzed_count = selected.len();
+    let omitted_count = total_selected.saturating_sub(analyzed_count);
+    let analyzed_keys: Vec<String> = selected.iter().map(|e| e.file_key.clone()).collect();
+    let analyzed_key_set: std::collections::HashSet<&str> =
+        analyzed_keys.iter().map(String::as_str).collect();
 
     let context_items: Vec<serde_json::Value> = selected
         .iter()
@@ -61,14 +65,29 @@ pub fn generate_llm_organization_proposal(
     );
 
     let raw_text = call_local_llm_endpoint(&cfg, &prompt)?;
-    let parsed: serde_json::Value =
-        extract_json_object(&raw_text).unwrap_or_else(|| serde_json::json!({}));
+    let parsed: serde_json::Value = extract_json_object(&raw_text).ok_or_else(|| {
+        "Local LLM returned malformed JSON instead of a valid organization proposal object."
+            .to_string()
+    })?;
+    if !parsed.is_object() {
+        return Err(
+            "Local LLM response was not a JSON object; unable to build organization proposal."
+                .to_string(),
+        );
+    }
 
-    let summary = parsed
+    let mut summary = parsed
         .get("summary")
         .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .unwrap_or("Proposed organization rules from local LLM")
         .to_string();
+    if omitted_count > 0 {
+        summary.push_str(&format!(
+            " (Analyzed first {analyzed_count} of {total_selected} selected items; {omitted_count} omitted.)"
+        ));
+    }
 
     let mut suggested_tags = Vec::new();
     if let Some(arr) = parsed.get("suggested_tags").and_then(|v| v.as_array()) {
@@ -77,6 +96,9 @@ pub fn generate_llm_organization_proposal(
                 item.get("file_key").and_then(|v| v.as_str()),
                 item.get("tags").and_then(|v| v.as_array()),
             ) {
+                if !analyzed_key_set.contains(fk) {
+                    continue;
+                }
                 let tags: Vec<String> = tarr
                     .iter()
                     .filter_map(|t| t.as_str().map(str::to_string))
@@ -88,31 +110,55 @@ pub fn generate_llm_organization_proposal(
         }
     }
 
+    let mut preview_errors = Vec::new();
+
     // Validate all proposed filesystem rules through the existing preview engine (NEVER execute directly!)
-    let rename_preview = parsed
+    let rename_preview = match parsed
         .get("rename_template")
         .and_then(|v| v.as_str())
         .filter(|s| !s.trim().is_empty())
-        .and_then(|tmpl| {
-            preview_batch_rename(
-                db,
-                file_keys,
-                &RenameOptions {
-                    template: tmpl.to_string(),
-                    ..Default::default()
-                },
-            )
-            .ok()
-        });
+    {
+        Some(tmpl) => match preview_batch_rename(
+            db,
+            &analyzed_keys,
+            &RenameOptions {
+                template: tmpl.to_string(),
+                ..Default::default()
+            },
+        ) {
+            Ok(prev) => Some(prev),
+            Err(e) => {
+                preview_errors.push(format!("Rename preview failed: {e}"));
+                None
+            }
+        },
+        None => None,
+    };
 
-    let move_preview = parsed
+    let move_preview = match parsed
         .get("folder_template")
         .and_then(|v| v.as_str())
         .filter(|s| !s.trim().is_empty())
-        .and_then(|tmpl| {
+    {
+        Some(tmpl) => {
             let base = Path::new(&selected[0].parent_dir);
-            preview_batch_move_or_copy(db, file_keys, base, Some(tmpl), false, Some("first")).ok()
-        });
+            match preview_batch_move_or_copy(
+                db,
+                &analyzed_keys,
+                base,
+                Some(tmpl),
+                false,
+                Some("first"),
+            ) {
+                Ok(prev) => Some(prev),
+                Err(e) => {
+                    preview_errors.push(format!("Move preview failed: {e}"));
+                    None
+                }
+            }
+        }
+        None => None,
+    };
 
     Ok(LlmOrganizationProposal {
         summary,
@@ -120,6 +166,9 @@ pub fn generate_llm_organization_proposal(
         rename_preview,
         move_preview,
         raw_model_output: raw_text,
+        preview_errors,
+        analyzed_count,
+        omitted_count,
     })
 }
 

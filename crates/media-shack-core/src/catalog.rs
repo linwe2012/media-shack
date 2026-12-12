@@ -920,13 +920,18 @@ pub fn scan_library_root(
         .ok_or_else(|| format!("Library root not found: {root_id}"))?;
     let root_path = to_long_fs_path(Path::new(&root.path));
     if !root_path.exists() {
-        if let Some(ref vid) = root.volume_id {
-            let _ = mark_volume_offline_state(db, vid, false);
-        }
         return Err(format!(
             "Library root is currently offline or missing: {}",
             root.path
         ));
+    }
+    if let Some((mount_root, _)) = crate::platform::extract_external_mount_root(&root.path) {
+        if !crate::platform::is_mount_root_online(&mount_root) {
+            return Err(format!(
+                "Library root volume is unmounted (stub directory only): {}",
+                root.path
+            ));
+        }
     }
 
     if let Ok(vs) = disk_space_for_path(&root_path) {
@@ -1140,7 +1145,9 @@ pub fn scan_library_root(
 
     // Reconcile vanished locations under this root (only if scan was not canceled)
     let mut marked_offline = 0usize;
-    if !cancel_flag.load(Ordering::Relaxed) {
+    // A partial walk cannot prove that unseen locations disappeared. Keep the
+    // existing history online until a complete scan can reconcile it.
+    if !cancel_flag.load(Ordering::Relaxed) && skipped_files == 0 {
         let conn = db.lock_conn()?;
         let mut stmt = conn
             .prepare(
@@ -1395,7 +1402,13 @@ fn walk_catalog_dir(
         *skipped += 1;
         return;
     };
-    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        match entry {
+            Ok(e) => paths.push(e.path()),
+            Err(_) => *skipped += 1,
+        }
+    }
     paths.sort();
 
     for p in paths {
@@ -1721,6 +1734,21 @@ fn upsert_scanned_file_tx(
             .map_err(|e| e.to_string())?;
             *content_changed += 1;
             return Ok((fkey, true));
+        }
+
+        if old_size as u64 == fp.size_bytes && old_mtime == fp.mtime_ns && old_head == fp.head_hash {
+            tx.execute(
+                "UPDATE file_locations SET is_online = 1, root_id = COALESCE(?1, root_id), last_seen_at = ?2 WHERE location_id = ?3",
+                params![root_id, now, loc_id],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute(
+                "UPDATE media_files SET volume_id = ?1, os_file_id = ?2, link_count = ?3, is_online = 1, last_seen_at = ?4, updated_at = ?4 WHERE file_key = ?5",
+                params![fp.volume_id, fp.file_id, fp.link_count as i64, now, fkey],
+            )
+            .map_err(|e| e.to_string())?;
+            *unchanged += 1;
+            return Ok((fkey, level < 1));
         }
 
         // Different os_file_id at same path: replaced by an entirely different file!

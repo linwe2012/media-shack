@@ -1,10 +1,11 @@
 use super::enqueue::{
-    keep_pending_variants_for_comparison, repair_aliased_template_destinations,
-    validate_preflight_before_run,
+    keep_pending_variants_for_comparison, refresh_cloned_source_metadata,
+    repair_aliased_template_destinations, resolve_requeue_source_for_job,
+    safe_queue_for_only_good_copy, validate_preflight_before_run,
 };
 use super::{
-    apply_config_and_recipe_to_job, apply_queue_config_to_job, clear_stale_job_attempt_state,
-    ffprobe_from_scheduler, PendingJobPatch, StartQueueResponse,
+    apply_config_and_recipe_to_job, clear_stale_job_attempt_state, ffprobe_from_scheduler,
+    PendingJobPatch, StartQueueResponse,
 };
 use crate::cleanup::record_batch_cleanup_consent;
 use crate::db::Database;
@@ -13,7 +14,7 @@ use crate::planner::{
     build_track_plan, derive_destination_root_from_job, probe_file,
     resolve_destination_path_with_config,
 };
-use crate::platform::{capture_file_identity, disk_space_for_path};
+use crate::platform::disk_space_for_path;
 use crate::scheduler::Scheduler;
 use chrono::Utc;
 use std::collections::HashSet;
@@ -49,8 +50,9 @@ pub fn start_queue_in_scheduler(
                         | JobStatus::Interrupted
                 )
             {
-                let _ = apply_queue_config_to_job(
+                let _ = apply_config_and_recipe_to_job(
                     &q,
+                    &q.recipe,
                     j,
                     &mut reserved,
                     ffprobe_opt.as_ref(),
@@ -117,6 +119,7 @@ pub fn start_queue_in_scheduler(
                 consent_jobs: unconsented,
                 consent_total_bytes: total_bytes,
                 destination_root: q.destination_root.clone(),
+                skipped_errors: Vec::new(),
             });
         }
         if !unconsented.is_empty() && consent_confirmed == Some(true) {
@@ -141,6 +144,7 @@ pub fn start_queue_in_scheduler(
         consent_jobs: Vec::new(),
         consent_total_bytes: 0,
         destination_root: q.destination_root,
+        skipped_errors: Vec::new(),
     })
 }
 
@@ -459,6 +463,7 @@ pub fn start_all_ready_queues_in_scheduler(
             destination_root: candidate_queues
                 .first()
                 .and_then(|(q, _)| q.destination_root.clone()),
+            skipped_errors: Vec::new(),
         });
     }
 
@@ -491,6 +496,7 @@ pub fn start_all_ready_queues_in_scheduler(
         consent_jobs: Vec::new(),
         consent_total_bytes: 0,
         destination_root: None,
+        skipped_errors: Vec::new(),
     })
 }
 
@@ -646,24 +652,8 @@ fn clone_and_enqueue_job_with_recipe_in_scheduler(
         .get_queue(&job.queue_id)?
         .ok_or_else(|| "Queue not found".to_string())?;
 
-    if job.cleanup_outcome == CleanupOutcome::Trashed
-        || (job.status == JobStatus::Completed
-            && job.output_mode == OutputMode::ReplaceOriginal
-            && job.destination_path == job.source_path)
-    {
-        return Err(
-            "Original source was already replaced/trashed; cannot re-queue with another recipe."
-                .to_string(),
-        );
-    }
-
-    let src_path = Path::new(&job.source_path);
-    if !src_path.is_file() {
-        return Err(format!(
-            "Source file is missing ({}); cannot re-queue with another recipe.",
-            job.source_path
-        ));
-    }
+    let resolved = resolve_requeue_source_for_job(&job)?;
+    let src_path = resolved.path.as_path();
 
     if recipe.family == PresetFamily::Archive {
         let (min_crf, max_crf) = recipe.codec.crf_range();
@@ -697,13 +687,21 @@ fn clone_and_enqueue_job_with_recipe_in_scheduler(
     updated.created_at = now;
     updated.updated_at = now;
     updated.completed_at = None;
+    refresh_cloned_source_metadata(&mut updated, &resolved);
     let normalized_position = sched
         .db
         .normalize_and_shift_positions_after_job(&job.queue_id, &job.id)?;
     updated.position = normalized_position + 1;
 
+    let safe_q = if resolved.protect_only_good_copy {
+        Some(safe_queue_for_only_good_copy(&q))
+    } else {
+        None
+    };
+    let target_q = safe_q.as_ref().unwrap_or(&q);
+
     apply_config_and_recipe_to_job(
-        &q,
+        target_q,
         &recipe,
         &mut updated,
         &mut reserved,
@@ -711,6 +709,11 @@ fn clone_and_enqueue_job_with_recipe_in_scheduler(
         true,
         true,
     )?;
+    if resolved.protect_only_good_copy {
+        updated.output_mode = OutputMode::TemplateFolder;
+        updated.cleanup_policy = CleanupPolicy::KeepOriginals;
+        updated.consent_id = None;
+    }
 
     if let Some(dp) = destination_path
         .map(|s| s.trim().to_string())
@@ -733,11 +736,12 @@ fn clone_and_enqueue_job_with_recipe_in_scheduler(
         }
     }
 
-    if let Ok(fp) = capture_file_identity(src_path) {
-        updated.source_fingerprint = Some(fp);
-    }
     if updated.status == JobStatus::Ready {
-        updated.status_reason = Some(status_reason_label);
+        updated.status_reason = Some(if resolved.used_output_fallback {
+            format!("Encoding current output · {status_reason_label}")
+        } else {
+            status_reason_label
+        });
     }
 
     sched.db.upsert_job(&updated)?;
@@ -882,36 +886,46 @@ pub fn update_pending_job_in_scheduler(
         }
     }
 
-    if let Some(fp_bin) = ffprobe_from_scheduler(sched) {
-        match probe_file(&fp_bin, Path::new(&job.source_path)) {
-            Ok(probe) => {
-                let plan = build_track_plan(
-                    Path::new(&job.source_path),
-                    &probe,
-                    &job.recipe,
-                    &job.compat_overrides,
-                );
-                let was_listed = job.status == JobStatus::Listed
-                    || (job.status == JobStatus::NeedsAttention
-                        && matches!(
-                            job.error_stage.as_deref(),
-                            Some("probe" | "planning" | "preflight") | None
-                        ));
-                job.status = if plan.is_ready {
-                    if was_listed {
-                        JobStatus::Listed
-                    } else {
-                        JobStatus::Ready
-                    }
+    let probe_res = if let Some(cached) = job.probe.clone() {
+        Ok(cached)
+    } else if let Some(fp_bin) = ffprobe_from_scheduler(sched) {
+        probe_file(&fp_bin, Path::new(&job.source_path))
+    } else {
+        Err("ffprobe not available".to_string())
+    };
+    match probe_res {
+        Ok(probe) => {
+            let plan = build_track_plan(
+                Path::new(&job.source_path),
+                &probe,
+                &job.recipe,
+                &job.compat_overrides,
+            );
+            let was_listed = job.status == JobStatus::Listed
+                || (job.status == JobStatus::NeedsAttention
+                    && matches!(
+                        job.error_stage.as_deref(),
+                        Some("probe" | "planning" | "preflight") | None
+                    ));
+            if plan.is_ready {
+                job.status = if was_listed {
+                    JobStatus::Listed
                 } else {
-                    JobStatus::NeedsAttention
+                    JobStatus::Ready
                 };
                 job.error_stage = None;
+                job.error_message = None;
+                job.status_reason = None;
+            } else {
+                job.status = JobStatus::NeedsAttention;
+                job.error_stage = Some("planning".to_string());
                 job.error_message = plan.issues.first().map(|i| i.summary.clone());
-                job.probe = Some(probe);
-                job.plan = Some(plan);
             }
-            Err(e) => {
+            job.probe = Some(probe);
+            job.plan = Some(plan);
+        }
+        Err(e) => {
+            if job.probe.is_none() && ffprobe_from_scheduler(sched).is_some() {
                 job.status = JobStatus::NeedsAttention;
                 job.error_stage = Some("preflight".to_string());
                 job.error_message = Some(e);

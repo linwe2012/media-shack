@@ -1,8 +1,8 @@
 use super::app_shell::{format_bytes_pub, format_duration_pub, MediaShackApp};
 use crate::db::JobRowSummary;
 use crate::models::{
-    CleanupOutcome, CompatIssue, CompatIssueKind, ContainerFormat, JobRecord, JobStatus,
-    OutputMode, PresetFamily, TrackAction,
+    CleanupOutcome, CompatIssue, CompatIssueKind, CompatOverrides, ContainerFormat, EncodeRecipe,
+    JobRecord, JobStatus, PresetFamily, TrackAction,
 };
 use crate::queue_ops::PendingJobPatch;
 use crate::ui::components::{detail_pill_btn, lucide_icon};
@@ -82,8 +82,17 @@ impl CompatQuickFix {
         }
     }
 
+    #[cfg(test)]
     pub(in crate::ui) fn into_patch(self, job: &JobRecord) -> PendingJobPatch {
-        let mut ov = job.compat_overrides.clone();
+        self.into_patch_with_recipe(&job.recipe, &job.compat_overrides)
+    }
+
+    pub(in crate::ui) fn into_patch_with_recipe(
+        self,
+        recipe: &EncodeRecipe,
+        job_overrides: &CompatOverrides,
+    ) -> PendingJobPatch {
+        let mut ov = job_overrides.clone();
         let mut recipe_patch = None;
         match self {
             Self::AllowPixFmtConvert => ov.allow_pix_fmt_convert = true,
@@ -101,12 +110,12 @@ impl CompatQuickFix {
             Self::OmitIncompatibleTracks => ov.omit_incompatible_tracks = true,
             Self::ForceOverrideGates => ov.force_override_gates = true,
             Self::SwitchToRemux => {
-                let mut r = job.recipe.clone();
+                let mut r = recipe.clone();
                 r.family = PresetFamily::Remux;
                 recipe_patch = Some(r);
             }
             Self::SwitchToMkv => {
-                let mut r = job.recipe.clone();
+                let mut r = recipe.clone();
                 r.container = ContainerFormat::Mkv;
                 recipe_patch = Some(r);
             }
@@ -127,7 +136,15 @@ pub(in crate::ui) fn compat_quick_fixes_for_issue(
     iss: &CompatIssue,
     job: &JobRecord,
 ) -> Vec<CompatQuickFix> {
-    let eff = job.recipe.compat_overrides.merge_with(&job.compat_overrides);
+    compat_quick_fixes_for_issue_with_recipe(iss, &job.recipe, &job.compat_overrides)
+}
+
+pub(in crate::ui) fn compat_quick_fixes_for_issue_with_recipe(
+    iss: &CompatIssue,
+    recipe: &EncodeRecipe,
+    job_overrides: &CompatOverrides,
+) -> Vec<CompatQuickFix> {
+    let eff = recipe.compat_overrides.merge_with(job_overrides);
     let mut out = Vec::new();
     match iss.kind {
         CompatIssueKind::UnsupportedVideoFeature => {
@@ -144,12 +161,12 @@ pub(in crate::ui) fn compat_quick_fixes_for_issue(
                 out.push(CompatQuickFix::TonemapHdrToSdr);
                 out.push(CompatQuickFix::AllowHdrEncode);
             }
-            if iss.can_remux && job.recipe.family != PresetFamily::Remux {
+            if iss.can_remux && recipe.family != PresetFamily::Remux {
                 out.push(CompatQuickFix::SwitchToRemux);
             }
         }
         CompatIssueKind::Mp4IncompatibleAudio => {
-            if iss.can_use_mkv && job.recipe.container != ContainerFormat::Mkv {
+            if iss.can_use_mkv && recipe.container != ContainerFormat::Mkv {
                 out.push(CompatQuickFix::SwitchToMkv);
             }
             if iss.can_opt_in_fallback && !eff.allow_mp4_audio_aac_fallback {
@@ -160,7 +177,7 @@ pub(in crate::ui) fn compat_quick_fixes_for_issue(
             }
         }
         CompatIssueKind::Mp4IncompatibleSubtitle => {
-            if iss.can_use_mkv && job.recipe.container != ContainerFormat::Mkv {
+            if iss.can_use_mkv && recipe.container != ContainerFormat::Mkv {
                 out.push(CompatQuickFix::SwitchToMkv);
             }
             if iss.can_opt_in_fallback && !eff.allow_mp4_sub_mov_text_fallback {
@@ -171,7 +188,7 @@ pub(in crate::ui) fn compat_quick_fixes_for_issue(
             }
         }
         CompatIssueKind::Mp4IncompatibleAttachment => {
-            if iss.can_use_mkv && job.recipe.container != ContainerFormat::Mkv {
+            if iss.can_use_mkv && recipe.container != ContainerFormat::Mkv {
                 out.push(CompatQuickFix::SwitchToMkv);
             }
             if !eff.omit_incompatible_tracks {
@@ -271,10 +288,12 @@ impl MediaShackApp {
     pub(in crate::ui) fn apply_compat_quick_fix(
         &mut self,
         job: &JobRecord,
+        effective_recipe: &EncodeRecipe,
         fix: CompatQuickFix,
         cx: &mut Context<Self>,
     ) {
-        match self.backend.update_pending_job(&job.id, fix.into_patch(job)) {
+        let patch = fix.into_patch_with_recipe(effective_recipe, &job.compat_overrides);
+        match self.backend.update_pending_job(&job.id, patch) {
             Ok(updated) => {
                 if self.transcode.detail_job_id.as_deref() == Some(updated.id.as_str()) {
                     self.transcode.detail_job_record = Some(updated.clone());
@@ -355,15 +374,17 @@ impl MediaShackApp {
         let custom_flags = recipe.custom_flags.clone().unwrap_or_default();
         let can_apply = j.status.is_pending_editable();
         let is_mock = j.source_path.starts_with("mock://");
-        let is_replaced_or_trashed = j.cleanup_outcome == CleanupOutcome::Trashed
-            || (j.status == JobStatus::Completed
-                && j.output_mode == OutputMode::ReplaceOriginal
-                && j.destination_path == j.source_path);
-        let can_requeue = !is_mock && !is_replaced_or_trashed;
+        let src_exists = !is_mock && std::path::Path::new(&j.source_path).is_file();
+        let output_only = !is_mock
+            && !src_exists
+            && j.status == JobStatus::Completed
+            && !j.destination_path.trim().is_empty()
+            && std::path::Path::new(&j.destination_path).is_file();
+        let can_requeue = !is_mock && (src_exists || output_only);
         let requeue_block_reason = if is_mock {
             Some("Sample/mock items cannot be re-queued.".to_string())
-        } else if is_replaced_or_trashed {
-            Some("Original source file was replaced or moved to Trash, so this job cannot be re-queued.".to_string())
+        } else if !src_exists && !output_only {
+            Some("No existing source file or completed output was found on disk.".to_string())
         } else {
             None
         };
@@ -452,6 +473,7 @@ impl MediaShackApp {
         consent_confirmed: Option<bool>,
         cx: &mut Context<Self>,
     ) {
+        self.flush_active_tab_setup_sync(Some(queue_id), cx);
         match self
             .backend
             .enqueue_jobs(queue_id, job_ids, consent_confirmed)
@@ -483,6 +505,7 @@ impl MediaShackApp {
         consent_confirmed: Option<bool>,
         cx: &mut Context<Self>,
     ) {
+        self.flush_active_tab_setup_sync(Some(queue_id), cx);
         match self.backend.start_queue(queue_id, consent_confirmed) {
             Ok(resp) => {
                 if resp.requires_cleanup_consent {
@@ -505,6 +528,7 @@ impl MediaShackApp {
         consent_confirmed: Option<bool>,
         cx: &mut Context<Self>,
     ) {
+        self.flush_active_tab_setup_sync(None, cx);
         match self.backend.start_all_ready_queues(consent_confirmed) {
             Ok(resp) => {
                 if resp.requires_cleanup_consent {
@@ -681,13 +705,16 @@ impl MediaShackApp {
                 | JobStatus::Canceled
                 | JobStatus::NeedsAttention
         ) {
+            let has_plan_issues = full_job
+                .and_then(|j| j.plan.as_ref())
+                .is_some_and(|p| !p.is_ready);
             let jid = job_id.clone();
             queue_recipe_btns.push(
                 detail_pill_btn(
                     "jd-retry",
                     IconName::RefreshCw,
                     "Retry Job",
-                    true,
+                    !has_plan_issues,
                     cx.listener(move |this, _, _, cx| {
                         match this.backend.retry_jobs(std::slice::from_ref(&jid)) {
                             Ok(n) => {
@@ -1181,27 +1208,13 @@ impl MediaShackApp {
                     "Revert to Original",
                     false,
                     cx.listener(move |this, _, _, cx| {
-                        this.release_inline_preview_handles();
-                        match this
-                            .backend
-                            .revert_jobs_to_original(std::slice::from_ref(&jid))
-                        {
-                            Ok(res) => {
-                                let msg = res
-                                    .first()
-                                    .and_then(|(_, r)| r.as_ref().err())
-                                    .cloned();
-                                if let Some(err) = msg {
-                                    this.set_error(err);
-                                } else {
-                                    this.transcode.detail_job_id = None;
-                                    this.set_status("Reverted job to original source file.");
-                                    this.reload_meta_only(cx);
-                                }
-                            }
-                            Err(e) => this.set_error(e),
-                        }
-                        cx.notify();
+                        this.run_batch_reviewable_op(
+                            crate::ui::palette::BatchReviewAction::RevertToOriginal,
+                            vec![jid.clone()],
+                            false,
+                            true,
+                            cx,
+                        );
                     }),
                 )
                 .into_any_element(),
@@ -1667,9 +1680,23 @@ impl MediaShackApp {
                             )
                     }))
                     .children(plan.issues.iter().enumerate().map(|(iss_i, iss)| {
+                        let effective_recipe = if effective_status == JobStatus::Listed {
+                            self.active_tab()
+                                .map(|t| t.recipe.clone())
+                                .or_else(|| full_job.map(|j| j.recipe.clone()))
+                        } else {
+                            full_job.map(|j| j.recipe.clone())
+                        };
                         let fixes: Vec<CompatQuickFix> = if is_editable {
                             full_job
-                                .map(|j| compat_quick_fixes_for_issue(iss, j))
+                                .zip(effective_recipe.as_ref())
+                                .map(|(j, r)| {
+                                    compat_quick_fixes_for_issue_with_recipe(
+                                        iss,
+                                        r,
+                                        &j.compat_overrides,
+                                    )
+                                })
                                 .unwrap_or_default()
                         } else {
                             Vec::new()
@@ -1694,6 +1721,7 @@ impl MediaShackApp {
                                         .gap(px(5.0))
                                         .children(fixes.into_iter().filter_map(|fix| {
                                             let job_snap = full_job.cloned()?;
+                                            let eff_r = effective_recipe.clone()?;
                                             let btn_id = format!(
                                                 "jd-fix-{iss_i}-{}",
                                                 fix.id_suffix()
@@ -1705,7 +1733,7 @@ impl MediaShackApp {
                                                 false,
                                                 cx.listener(move |this, _, _, cx| {
                                                     this.apply_compat_quick_fix(
-                                                        &job_snap, fix, cx,
+                                                        &job_snap, &eff_r, fix, cx,
                                                     );
                                                 }),
                                             ))
@@ -2095,5 +2123,61 @@ mod tests {
         let hdr_ov = hdr_patch.compat_overrides.expect("hdr compat_overrides");
         assert!(hdr_ov.allow_hdr_encode);
         assert!(!hdr_ov.tonemap_hdr_to_sdr);
+    }
+
+    #[test]
+    fn gated_interlaced_bt_and_pix_fmt_issue_exposes_each_override_without_changing_recipe() {
+        let mut job = test_job();
+        job.recipe.crf = 18;
+        job.recipe.effort = "slower".to_string();
+        let iss = CompatIssue {
+            kind: CompatIssueKind::UnsupportedVideoFeature,
+            stream_index: Some(0),
+            summary: "Gated video format: Interlaced video (field_order=bt); Unsupported pixel format 'yuv422p' (certified: 8/10-bit SDR 4:2:0)".to_string(),
+            details: "Interlaced video (field_order=bt); Unsupported pixel format 'yuv422p' (certified: 8/10-bit SDR 4:2:0). Choose an explicit encode option (deinterlace, 4:2:0 conversion, HDR → SDR tonemap, or 10-bit HDR output) or Remux (stream copy).".to_string(),
+            can_use_mkv: false,
+            can_remux: true,
+            can_opt_in_fallback: true,
+            fallback_description: None,
+        };
+        let fixes = compat_quick_fixes_for_issue(&iss, &job);
+        assert_eq!(
+            fixes,
+            vec![
+                CompatQuickFix::AllowPixFmtConvert,
+                CompatQuickFix::AllowDeinterlace,
+                CompatQuickFix::SwitchToRemux,
+                CompatQuickFix::ForceOverrideGates,
+            ]
+        );
+
+        let deint_patch = CompatQuickFix::AllowDeinterlace.into_patch(&job);
+        assert!(deint_patch.recipe.is_none());
+        let deint_ov = deint_patch.compat_overrides.expect("deinterlace override");
+        assert!(deint_ov.allow_deinterlace);
+        assert!(!deint_ov.allow_pix_fmt_convert);
+
+        let pix_patch = CompatQuickFix::AllowPixFmtConvert.into_patch(&job);
+        assert!(pix_patch.recipe.is_none());
+        let pix_ov = pix_patch.compat_overrides.expect("pix_fmt override");
+        assert!(pix_ov.allow_pix_fmt_convert);
+        assert!(!pix_ov.allow_deinterlace);
+
+        // Using effective recipe allows SwitchToRemux when job.recipe was stale Remux.
+        let mut stale_remux_job = test_job();
+        stale_remux_job.recipe.family = crate::models::PresetFamily::Remux;
+        let active_archive_recipe = EncodeRecipe::archive_balanced_default();
+        let eff_fixes = super::compat_quick_fixes_for_issue_with_recipe(
+            &iss,
+            &active_archive_recipe,
+            &stale_remux_job.compat_overrides,
+        );
+        assert!(eff_fixes.contains(&CompatQuickFix::SwitchToRemux));
+        let remux_patch = CompatQuickFix::SwitchToRemux
+            .into_patch_with_recipe(&active_archive_recipe, &stale_remux_job.compat_overrides);
+        let patched_recipe = remux_patch.recipe.expect("remux recipe patch");
+        assert_eq!(patched_recipe.family, crate::models::PresetFamily::Remux);
+        assert_eq!(patched_recipe.crf, active_archive_recipe.crf);
+        assert_eq!(patched_recipe.effort, active_archive_recipe.effort);
     }
 }

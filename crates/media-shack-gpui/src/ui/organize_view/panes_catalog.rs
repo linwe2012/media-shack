@@ -122,6 +122,11 @@ impl MediaShackApp {
                                         return;
                                     }
                                     this.organize_ui.busy_ai = true;
+                                    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                                    let pause = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                                    this.organize_ui
+                                        .active_op_controls
+                                        .insert(OrganizeOpKind::Faces, (cancel.clone(), pause.clone()));
                                     let (prog_shared, in_flight) = this.start_organize_op_poller(
                                         OrganizeOpProgress::initial(
                                             OrganizeOpKind::Faces,
@@ -135,19 +140,24 @@ impl MediaShackApp {
                                     let backend = this.backend.clone();
                                     let q = qid_scan.clone();
                                     let q2 = qid_scan.clone();
+                                    let cancel_bg = cancel.clone();
+                                    let pause_bg = pause.clone();
                                     cx.spawn(async move |this, cx| {
                                         let res = cx
                                             .background_executor()
                                             .spawn(async move {
-                                                backend.tab_run_face_grouping_with_progress(
+                                                backend.tab_run_face_grouping_with_control(
                                                     &q,
                                                     Some(prog_shared),
+                                                    Some(cancel_bg),
+                                                    Some(pause_bg),
                                                 )
                                             })
                                             .await;
                                         in_flight.store(false, Ordering::Relaxed);
                                         let _ = this.update(cx, |app, cx| {
                                             app.organize_ui.active_ops.remove(&OrganizeOpKind::Faces);
+                                            app.organize_ui.active_op_controls.remove(&OrganizeOpKind::Faces);
                                             app.organize_ui.busy_ai = app.organize_ui.active_ops.contains_key(&OrganizeOpKind::Watermarks)
                                                 || app.organize_ui.active_ops.contains_key(&OrganizeOpKind::TagSuggestions);
                                             app.organize_ui.faces_completed = true;
@@ -158,7 +168,10 @@ impl MediaShackApp {
                                                     ));
                                                     app.refresh_organize_overview(&q2);
                                                 }
-                                                Err(e) => app.set_error(e),
+                                                Err(e) => {
+                                                    app.set_error(e);
+                                                    app.refresh_organize_overview(&q2);
+                                                }
                                             }
                                             cx.notify();
                                         });

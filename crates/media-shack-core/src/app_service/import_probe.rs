@@ -1,6 +1,6 @@
 use super::{build_mock_job, AppService};
 use crate::models::*;
-use crate::planner::{build_track_plan, probe_file, resolve_destination_path_with_config};
+use crate::planner::{build_track_plan, probe_file, probe_file_with_cancel, resolve_destination_path_with_config};
 use crate::platform::disk_space_for_path;
 use crate::scanner::{scan_import_paths_with_progress, ImportScanProgress};
 use crate::scheduler::Scheduler;
@@ -43,6 +43,7 @@ pub struct DeltaScanReport {
     pub elapsed_ms: f64,
     pub is_mock: bool,
     pub preserved_missing_job_ids: HashSet<String>,
+    pub skipped_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -77,63 +78,198 @@ fn should_descend_rescan_dir(path: &Path, recursive_import: bool) -> bool {
     !name.starts_with('.') && name != "node_modules" && name != "$RECYCLE.BIN"
 }
 
-fn resolve_tab_rescan_roots(
+struct SkippedPaths {
+    paths: Vec<PathBuf>,
+    seen: HashSet<PathBuf>,
+}
+
+impl SkippedPaths {
+    fn from_paths(initial: Vec<PathBuf>) -> Self {
+        let mut out = Self {
+            paths: Vec::with_capacity(initial.len()),
+            seen: HashSet::with_capacity(initial.len()),
+        };
+        out.extend(initial);
+        out
+    }
+
+    fn push(&mut self, path: &Path) {
+        if !self.seen.contains(path) {
+            let owned = path.to_path_buf();
+            self.seen.insert(owned.clone());
+            self.paths.push(owned);
+        }
+    }
+
+    fn extend(&mut self, iter: impl IntoIterator<Item = PathBuf>) {
+        for p in iter {
+            if self.seen.insert(p.clone()) {
+                self.paths.push(p);
+            }
+        }
+    }
+
+    fn extend_refs<'a>(&mut self, iter: impl IntoIterator<Item = &'a PathBuf>) {
+        for p in iter {
+            if !self.seen.contains(p) {
+                let owned = p.clone();
+                self.seen.insert(owned.clone());
+                self.paths.push(owned);
+            }
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+    }
+
+    fn as_slice(&self) -> &[PathBuf] {
+        &self.paths
+    }
+
+    fn into_lossy_strings(self) -> Vec<String> {
+        let mut seen: HashSet<String> = HashSet::with_capacity(self.paths.len());
+        let mut out = Vec::with_capacity(self.paths.len());
+        for p in self.paths {
+            let s = p.to_string_lossy().to_string();
+            if seen.insert(s.clone()) {
+                out.push(s);
+            }
+        }
+        out
+    }
+}
+
+fn collect_unvisited_nested_unavailable_roots(
+    nested_unavailable: &[PathBuf],
+    visited_dirs: &HashSet<String>,
+    recursive_import: bool,
+    skipped_paths: &mut SkippedPaths,
+) {
+    for u in nested_unavailable {
+        let was_checked = if recursive_import {
+            let parent_visited_cleanly = u
+                .parent()
+                .map(|p| {
+                    let ps = p.to_string_lossy();
+                    visited_dirs.contains(ps.as_ref()) && !skipped_paths.seen.contains(p)
+                })
+                .unwrap_or(false);
+            parent_visited_cleanly && should_descend_rescan_dir(u, true)
+        } else {
+            let us = u.to_string_lossy();
+            visited_dirs.contains(us.as_ref())
+        };
+        if !was_checked {
+            skipped_paths.push(u);
+        }
+    }
+}
+
+fn resolve_tab_rescan_roots_with_unavailable(
     db: &crate::db::Database,
     queue_id: &str,
     existing_jobs: &[JobRecord],
     root_path: Option<&str>,
-) -> Vec<PathBuf> {
+    recursive_import: bool,
+) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
     let scoped_root = root_path
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.starts_with("mock://"));
     let mut dedup_roots: Vec<PathBuf> = Vec::new();
+    let mut unavailable_roots: Vec<PathBuf> = Vec::new();
+    let mut nested_unavailable: Vec<PathBuf> = Vec::new();
     if let Some(rp) = scoped_root {
         let p = PathBuf::from(rp);
         if p.is_dir() {
             dedup_roots.push(p);
-        } else if let Some(parent) = p.parent().filter(|p| p.is_dir()) {
-            dedup_roots.push(parent.to_path_buf());
+        } else if p.is_file() {
+            if let Some(parent) = p.parent().filter(|parent| parent.is_dir()) {
+                dedup_roots.push(parent.to_path_buf());
+            } else {
+                unavailable_roots.push(p);
+            }
+        } else {
+            unavailable_roots.push(p);
         }
-        return dedup_roots;
+        return (dedup_roots, unavailable_roots, nested_unavailable);
     }
-    let mut root_set: HashSet<PathBuf> = HashSet::new();
+    // Deduplicate candidate path slices before issuing any `is_dir()` syscalls.
+    let mut candidate_roots: HashSet<&Path> = HashSet::new();
     for j in existing_jobs {
         if let Some(sr) = &j.source_root {
-            let p = PathBuf::from(sr);
-            if !sr.starts_with("mock://") && p.is_dir() {
-                root_set.insert(p);
-                continue;
+            if !sr.starts_with("mock://") {
+                let sr_trimmed = sr.trim();
+                if !sr_trimmed.is_empty() {
+                    candidate_roots.insert(Path::new(sr_trimmed));
+                    continue;
+                }
             }
         }
         if !j.source_path.starts_with("mock://") {
-            if let Some(parent) = Path::new(&j.source_path).parent().filter(|p| p.is_dir()) {
-                root_set.insert(parent.to_path_buf());
+            if let Some(parent) = Path::new(&j.source_path).parent() {
+                if !parent.as_os_str().is_empty() {
+                    candidate_roots.insert(parent);
+                }
             }
         }
     }
-    if root_set.is_empty() {
-        if let Ok(meta_map) = db.get_workspace_json::<HashMap<String, TabWorkspaceMeta>>("ws_tab_meta") {
+    let mut fallback_source: Option<PathBuf> = None;
+    if candidate_roots.is_empty() {
+        if let Ok(meta_map) =
+            db.get_workspace_json::<HashMap<String, TabWorkspaceMeta>>("ws_tab_meta")
+        {
             if let Some(src) = meta_map
                 .get(queue_id)
                 .and_then(|m| m.resource_source.as_deref())
                 .map(str::trim)
                 .filter(|s| !s.is_empty() && !s.starts_with("mock://"))
             {
-                let p = PathBuf::from(src);
-                if p.is_dir() {
-                    root_set.insert(p);
-                }
+                fallback_source = Some(PathBuf::from(src));
             }
         }
     }
-    let mut roots: Vec<PathBuf> = root_set.into_iter().collect();
-    roots.sort_by_key(|p| p.components().count());
-    for r in roots {
-        if !dedup_roots.iter().any(|anc| r.starts_with(anc)) {
-            dedup_roots.push(r);
+
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut missing: Vec<PathBuf> = Vec::new();
+    if let Some(p) = fallback_source {
+        if p.is_dir() {
+            roots.push(p);
+        } else {
+            missing.push(p);
+        }
+    } else {
+        for p in candidate_roots {
+            if p.is_dir() {
+                roots.push(p.to_path_buf());
+            } else {
+                missing.push(p.to_path_buf());
+            }
         }
     }
-    dedup_roots
+
+    roots.sort_by(|a, b| a.components().count().cmp(&b.components().count()).then_with(|| a.cmp(b)));
+    if recursive_import {
+        for r in roots {
+            if !dedup_roots.iter().any(|anc| r.starts_with(anc)) {
+                dedup_roots.push(r);
+            }
+        }
+    } else {
+        dedup_roots = roots;
+    }
+
+    missing.sort_by(|a, b| a.components().count().cmp(&b.components().count()).then_with(|| a.cmp(b)));
+    for r in missing {
+        if dedup_roots.iter().any(|anc| r.starts_with(anc)) {
+            if !nested_unavailable.iter().any(|anc| r.starts_with(anc)) {
+                nested_unavailable.push(r);
+            }
+        } else if !unavailable_roots.iter().any(|anc| r.starts_with(anc)) {
+            unavailable_roots.push(r);
+        }
+    }
+    (dedup_roots, unavailable_roots, nested_unavailable)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1222,8 +1358,27 @@ impl AppService {
         let scoped_root = root_path
             .map(str::trim)
             .filter(|s| !s.is_empty() && !s.starts_with("mock://"));
-        let dedup_roots = resolve_tab_rescan_roots(db, queue_id, &existing_jobs, root_path);
+        let (dedup_roots, unavailable_roots, nested_unavailable) =
+            resolve_tab_rescan_roots_with_unavailable(
+                db,
+                queue_id,
+                &existing_jobs,
+                root_path,
+                queue.recursive_import,
+            );
+        let mut skipped_paths = SkippedPaths::from_paths(unavailable_roots);
         if dedup_roots.is_empty() {
+            skipped_paths.extend(nested_unavailable);
+            on_progress(&RescanProgressEvent {
+                queue_id: queue_id.to_string(),
+                root_path: root_for_emit,
+                dirs_checked: 0,
+                percent: 100,
+                current_dir: String::new(),
+                stage: String::new(),
+                detail: String::new(),
+                active: false,
+            });
             return Ok(RescanDeltaReport {
                 queue_id: queue_id.to_string(),
                 roots_scanned: 0,
@@ -1234,6 +1389,7 @@ impl AppService {
                 removed_count: 0,
                 unchanged_count: existing_jobs.len(),
                 elapsed_ms: t0.elapsed().as_millis() as u64,
+                skipped_paths: skipped_paths.into_lossy_strings(),
             });
         }
 
@@ -1280,10 +1436,12 @@ impl AppService {
                 }
                 let dir_meta = match std::fs::metadata(&dir) {
                     Ok(m) => m,
-                    Err(_) => continue,
+                    Err(_) => {
+                        skipped_paths.push(&dir);
+                        continue;
+                    }
                 };
                 let mtime_ns = dir_meta.modified().map(system_time_to_nanos).unwrap_or(0);
-                next_dir_mtimes.insert(dir_str.clone(), mtime_ns);
                 dirs_checked += 1;
                 if last_emit.elapsed().as_millis() >= 100 {
                     last_emit = std::time::Instant::now();
@@ -1308,14 +1466,30 @@ impl AppService {
                 }
                 let entries = match std::fs::read_dir(&dir) {
                     Ok(rd) => rd,
-                    Err(_) => continue,
+                    Err(_) => {
+                        skipped_paths.push(&dir);
+                        continue;
+                    }
                 };
-                for entry in entries.flatten() {
-                    let ft = match entry.file_type() {
-                        Ok(ft) => ft,
-                        Err(_) => continue,
+                let mut dir_had_error = false;
+                for entry_res in entries {
+                    let entry = match entry_res {
+                        Ok(e) => e,
+                        Err(_) => {
+                            dir_had_error = true;
+                            skipped_paths.push(&dir);
+                            continue;
+                        }
                     };
                     let path = entry.path();
+                    let ft = match entry.file_type() {
+                        Ok(ft) => ft,
+                        Err(_) => {
+                            dir_had_error = true;
+                            skipped_paths.push(&path);
+                            continue;
+                        }
+                    };
                     if ft.is_dir() && !ft.is_symlink() {
                         if should_descend_rescan_dir(&path, queue.recursive_import) {
                             stack.push(path);
@@ -1323,11 +1497,23 @@ impl AppService {
                     } else if ft.is_file() && crate::planner::is_video_hint_ext(&path) {
                         if entry.metadata().is_ok() {
                             discovered_paths.push(path);
+                        } else {
+                            dir_had_error = true;
+                            skipped_paths.push(&path);
                         }
                     }
                 }
+                if !dir_had_error {
+                    next_dir_mtimes.insert(dir_str.clone(), mtime_ns);
+                }
             }
         }
+        collect_unvisited_nested_unavailable_roots(
+            &nested_unavailable,
+            &visited_dirs,
+            queue.recursive_import,
+            &mut skipped_paths,
+        );
         discovered_paths.sort();
         discovered_paths.dedup();
 
@@ -1368,7 +1554,7 @@ impl AppService {
                 });
             }
         };
-        let identity_report = crate::reconcile_queue_rescan_identities_with_status(
+        let identity_report = crate::queue_rescan::reconcile_queue_rescan_identities_with_skips(
             db,
             queue_id,
             &dedup_roots,
@@ -1376,7 +1562,9 @@ impl AppService {
             None,
             None,
             Some(&reconcile_status),
+            skipped_paths.as_slice(),
         )?;
+        skipped_paths.extend_refs(identity_report.skipped_paths.iter());
         reserved_dests.extend(
             existing_jobs
                 .iter()
@@ -1397,11 +1585,15 @@ impl AppService {
                 .get(&identity_key)
                 .cloned()
             else {
+                skipped_paths.push(path);
                 continue;
             };
             let meta = match std::fs::metadata(path) {
                 Ok(m) => m,
-                Err(_) => continue,
+                Err(_) => {
+                    skipped_paths.push(path);
+                    continue;
+                }
             };
             let file_size = meta.len();
             let root = dedup_roots
@@ -1516,17 +1708,30 @@ impl AppService {
                                 ),
                                 active: true,
                             });
-                            if let Ok(pr) = probe_file(fp, p) {
-                                let pl = build_track_plan(p, &pr, &j.recipe, &j.compat_overrides);
-                                if j.status != JobStatus::Completed {
-                                    if let Ok(meta) = std::fs::metadata(p) {
-                                        j.input_bytes = meta.len();
+                            match probe_file_with_cancel(fp, p, None) {
+                                Ok(pr) => {
+                                    let pl = build_track_plan(p, &pr, &j.recipe, &j.compat_overrides);
+                                    if j.status != JobStatus::Completed {
+                                        if let Ok(meta) = std::fs::metadata(p) {
+                                            j.input_bytes = meta.len();
+                                        }
+                                    }
+                                    j.probe = Some(pr);
+                                    j.plan = Some(pl);
+                                    j.error_stage = None;
+                                    j.error_message = None;
+                                    j.updated_at = now;
+                                    refreshed.push(j);
+                                }
+                                Err(err) => {
+                                    if j.status != JobStatus::Completed {
+                                        j.status = JobStatus::NeedsAttention;
+                                        j.error_stage = Some("probe".to_string());
+                                        j.error_message = Some(err);
+                                        j.updated_at = now;
+                                        refreshed.push(j);
                                     }
                                 }
-                                j.probe = Some(pr);
-                                j.plan = Some(pl);
-                                j.updated_at = now;
-                                refreshed.push(j);
                             }
                         }
                     }
@@ -1565,6 +1770,7 @@ impl AppService {
             removed_count,
             unchanged_count,
             elapsed_ms: t0.elapsed().as_millis() as u64,
+            skipped_paths: skipped_paths.into_lossy_strings(),
         };
         if report.added_count > 0 || report.updated_count > 0 {
             if let Ok(queue_jobs) = db.list_jobs_for_queue(queue_id) {
@@ -1660,6 +1866,9 @@ impl AppService {
         on_progress: impl Fn(&RescanProgressEvent) + Send + Sync,
     ) -> Result<DeltaScanReport, String> {
         let started = std::time::Instant::now();
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err("Rescan canceled.".to_string());
+        }
         let queue = self
             .scheduler
             .db
@@ -1678,11 +1887,36 @@ impl AppService {
                 .unwrap_or_default()
         });
 
-        let dedup_roots = if source_str.starts_with("mock://") {
-            Vec::new()
-        } else {
-            resolve_tab_rescan_roots(&self.scheduler.db, queue_id, &existing_rows, target_source)
-        };
+        let (dedup_roots, unavailable_roots, nested_unavailable) =
+            if source_str.starts_with("mock://") {
+                (Vec::new(), Vec::new(), Vec::new())
+            } else {
+                resolve_tab_rescan_roots_with_unavailable(
+                    &self.scheduler.db,
+                    queue_id,
+                    &existing_rows,
+                    target_source,
+                    queue.recursive_import,
+                )
+            };
+        let mut skipped_paths = SkippedPaths::from_paths(unavailable_roots);
+
+        if dedup_roots.is_empty() && !skipped_paths.is_empty() {
+            skipped_paths.extend(nested_unavailable);
+            return Ok(DeltaScanReport {
+                scanned_dirs: 0,
+                unchanged_dirs: 0,
+                added: 0,
+                modified: 0,
+                removed: 0,
+                unchanged_files: existing_rows.len(),
+                probed_files: 0,
+                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+                is_mock: false,
+                preserved_missing_job_ids: existing_rows.iter().map(|j| j.id.clone()).collect(),
+                skipped_paths: skipped_paths.into_lossy_strings(),
+            });
+        }
 
         if !dedup_roots.is_empty() {
             let dir_cache = self.scheduler.db.get_dir_scan_cache(queue_id)?;
@@ -1729,26 +1963,49 @@ impl AppService {
                             active: true,
                         });
                     }
-                    let dir_mtime = std::fs::metadata(&dir)
+                    let dir_meta = match std::fs::metadata(&dir) {
+                        Ok(m) => m,
+                        Err(_) => {
+                            skipped_paths.push(&dir);
+                            continue;
+                        }
+                    };
+                    let dir_mtime = dir_meta
+                        .modified()
                         .ok()
-                        .and_then(|m| m.modified().ok())
                         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                         .map(|d| d.as_nanos() as i64)
                         .unwrap_or(0);
-                    if dir_cache.get(&dir_key).copied() == Some(dir_mtime) && dir_mtime > 0 {
-                        unchanged_dirs += 1;
-                    }
-                    updated_dirs.push((dir_key, dir_mtime));
 
-                    let entries = std::fs::read_dir(&dir)
-                        .map_err(|e| format!("Could not scan {}: {e}", dir.display()))?;
-                    for entry in entries {
-                        let entry = entry.map_err(|e| {
-                            format!("Could not read entries in {}: {e}", dir.display())
-                        })?;
+                    let entries = match std::fs::read_dir(&dir) {
+                        Ok(rd) => rd,
+                        Err(_) => {
+                            skipped_paths.push(&dir);
+                            continue;
+                        }
+                    };
+                    let mut dir_had_error = false;
+                    for entry_res in entries {
+                        if cancel_flag.load(Ordering::Relaxed) {
+                            return Err("Rescan canceled.".to_string());
+                        }
+                        let entry = match entry_res {
+                            Ok(e) => e,
+                            Err(_) => {
+                                dir_had_error = true;
+                                skipped_paths.push(&dir);
+                                continue;
+                            }
+                        };
                         let path = entry.path();
-                        let meta = std::fs::symlink_metadata(&path)
-                            .map_err(|e| format!("Could not inspect {}: {e}", path.display()))?;
+                        let meta = match std::fs::symlink_metadata(&path) {
+                            Ok(m) => m,
+                            Err(_) => {
+                                dir_had_error = true;
+                                skipped_paths.push(&path);
+                                continue;
+                            }
+                        };
                         if meta.file_type().is_symlink() {
                             continue;
                         }
@@ -1761,8 +2018,20 @@ impl AppService {
                             new_or_mod_files.push((path, size_bytes));
                         }
                     }
+                    if !dir_had_error {
+                        if dir_cache.get(&dir_key).copied() == Some(dir_mtime) && dir_mtime > 0 {
+                            unchanged_dirs += 1;
+                        }
+                        updated_dirs.push((dir_key, dir_mtime));
+                    }
                 }
             }
+            collect_unvisited_nested_unavailable_roots(
+                &nested_unavailable,
+                &visited_dirs,
+                queue.recursive_import,
+                &mut skipped_paths,
+            );
             new_or_mod_files.sort_by(|a, b| a.0.cmp(&b.0));
             new_or_mod_files.dedup_by(|a, b| a.0 == b.0);
 
@@ -1788,7 +2057,7 @@ impl AppService {
                     active: true,
                 });
             };
-            let identity = crate::reconcile_queue_rescan_identities_with_status(
+            let identity = crate::queue_rescan::reconcile_queue_rescan_identities_with_skips(
                 &self.scheduler.db,
                 queue_id,
                 &dedup_roots,
@@ -1796,7 +2065,9 @@ impl AppService {
                 Some(cancel_flag),
                 None,
                 Some(&identity_progress),
+                skipped_paths.as_slice(),
             )?;
+            skipped_paths.extend_refs(identity.skipped_paths.iter());
             if cancel_flag.load(Ordering::Relaxed) {
                 return Err("Rescan canceled.".to_string());
             }
@@ -1820,22 +2091,34 @@ impl AppService {
                 active: true,
             });
             let probed_counter = AtomicUsize::new(0);
-            let probed_entries: Vec<(&PathBuf, u64, Option<ProbeResult>, Option<TrackPlan>)> = {
+            let probed_entries: Vec<(&PathBuf, u64, Option<ProbeResult>, Option<TrackPlan>, Option<String>)> = {
                 use rayon::prelude::*;
                 new_or_mod_files
                     .par_iter()
                     .map(|(path, size_bytes)| {
                         if cancel_flag.load(Ordering::Relaxed) {
-                            return (path, *size_bytes, None, None);
+                            return (path, *size_bytes, None, None, None);
                         }
-                        let probe = ffprobe_path.as_deref().and_then(|fp| {
-                            probed_counter.fetch_add(1, Ordering::Relaxed);
-                            probe_file(fp, path).ok()
-                        });
+                        let (probe, probe_err) = match ffprobe_path.as_deref() {
+                            Some(fp) => {
+                                probed_counter.fetch_add(1, Ordering::Relaxed);
+                                match probe_file_with_cancel(fp, path, Some(cancel_flag)) {
+                                    Ok(pr) => (Some(pr), None),
+                                    Err(err) => {
+                                        if cancel_flag.load(Ordering::Relaxed) {
+                                            (None, None)
+                                        } else {
+                                            (None, Some(err))
+                                        }
+                                    }
+                                }
+                            }
+                            None => (None, None),
+                        };
                         let plan = probe.as_ref().map(|pr| {
                             build_track_plan(path, pr, &queue.recipe, &CompatOverrides::default())
                         });
-                        (path, *size_bytes, probe, plan)
+                        (path, *size_bytes, probe, plan, probe_err)
                     })
                     .collect()
             };
@@ -1853,7 +2136,8 @@ impl AppService {
                 .map(|r| r.destination_path.to_ascii_lowercase())
                 .collect();
 
-            for (next_pos, (path, size_bytes, probe, plan)) in (start_pos..).zip(probed_entries) {
+            let mut next_pos = start_pos;
+            for (path, size_bytes, probe, plan, probe_err) in probed_entries {
                 let root_dir = dedup_roots
                     .iter()
                     .filter(|r| path.starts_with(r))
@@ -1865,13 +2149,16 @@ impl AppService {
                     .to_string_lossy()
                     .to_string();
                 let path_key = crate::catalog::normalize_display_path(path);
-                let source_fingerprint = identity
+                let Some(source_fingerprint) = identity
                     .fingerprints_by_path
                     .get(&path_key)
                     .cloned()
-                    .ok_or_else(|| {
-                        format!("Could not fingerprint {} during rescan", path.display())
-                    })?;
+                else {
+                    skipped_paths.push(path);
+                    continue;
+                };
+                let pos = next_pos;
+                next_pos += 1;
                 let job_id = if identity.content_changed_paths.contains(&path_key) {
                     Uuid::new_v4().to_string()
                 } else {
@@ -1907,11 +2194,26 @@ impl AppService {
                         queue.recipe.container.ext()
                     ))
                 });
+                let (status, error_stage, error_message) = if let Some(err) = probe_err {
+                    (JobStatus::NeedsAttention, Some("probe".to_string()), Some(err))
+                } else if let Some(ref pl) = plan {
+                    if pl.is_ready {
+                        (JobStatus::Listed, None, None)
+                    } else {
+                        (
+                            JobStatus::NeedsAttention,
+                            Some("planning".to_string()),
+                            pl.issues.first().map(|i| i.summary.clone()),
+                        )
+                    }
+                } else {
+                    (JobStatus::Listed, None, None)
+                };
                 new_jobs.push(JobRecord {
                     id: job_id,
                     queue_id: queue_id.to_string(),
                     batch_id: batch_id.clone(),
-                    position: next_pos,
+                    position: pos,
                     source_path: path_key.clone(),
                     source_rel_path: rel,
                     source_root: Some(crate::catalog::normalize_display_path(root_dir)),
@@ -1924,15 +2226,15 @@ impl AppService {
                     staged_bytes: None,
                     recipe: queue.recipe.clone(),
                     compat_overrides: CompatOverrides::default(),
-                    status: JobStatus::Listed,
+                    status,
                     status_reason: None,
                     probe,
                     plan,
                     input_bytes: size_bytes,
                     output_bytes: None,
                     output_fingerprint: None,
-                    error_stage: None,
-                    error_message: None,
+                    error_stage,
+                    error_message,
                     diagnostics: None,
                     cleanup_policy: queue.cleanup_policy,
                     cleanup_outcome: CleanupOutcome::None,
@@ -1985,18 +2287,36 @@ impl AppService {
                     let refreshed: Vec<JobRecord> = stale_jobs
                         .into_par_iter()
                         .filter_map(|mut j| {
+                            if cancel_flag.load(Ordering::Relaxed) {
+                                return None;
+                            }
                             let p = Path::new(&j.source_path);
-                            let pr = probe_file(fp, p).ok()?;
-                            let pl = build_track_plan(p, &pr, &j.recipe, &j.compat_overrides);
-                            if j.status != JobStatus::Completed {
-                                if let Ok(meta) = std::fs::metadata(p) {
-                                    j.input_bytes = meta.len();
+                            match probe_file_with_cancel(fp, p, Some(cancel_flag)) {
+                                Ok(pr) => {
+                                    let pl = build_track_plan(p, &pr, &j.recipe, &j.compat_overrides);
+                                    if j.status != JobStatus::Completed {
+                                        if let Ok(meta) = std::fs::metadata(p) {
+                                            j.input_bytes = meta.len();
+                                        }
+                                    }
+                                    j.probe = Some(pr);
+                                    j.plan = Some(pl);
+                                    j.error_stage = None;
+                                    j.error_message = None;
+                                    j.updated_at = now;
+                                    Some(j)
+                                }
+                                Err(err) => {
+                                    if cancel_flag.load(Ordering::Relaxed) || j.status == JobStatus::Completed {
+                                        return None;
+                                    }
+                                    j.status = JobStatus::NeedsAttention;
+                                    j.error_stage = Some("probe".to_string());
+                                    j.error_message = Some(err);
+                                    j.updated_at = now;
+                                    Some(j)
                                 }
                             }
-                            j.probe = Some(pr);
-                            j.plan = Some(pl);
-                            j.updated_at = now;
-                            Some(j)
                         })
                         .collect();
                     reprobed_stale = refreshed.len();
@@ -2011,7 +2331,7 @@ impl AppService {
                 .upsert_dir_scan_cache(queue_id, &updated_dirs);
             self.scheduler.emit_snapshot_changed();
 
-            let added_count = new_or_mod_files.len().saturating_sub(modified_count);
+            let added_count = new_jobs.len().saturating_sub(modified_count);
             let removed_count = identity.pruned_missing_job_ids.len();
             on_progress(&RescanProgressEvent {
                 queue_id: queue_id.to_string(),
@@ -2034,6 +2354,7 @@ impl AppService {
                 elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
                 is_mock: false,
                 preserved_missing_job_ids: identity.preserved_missing_job_ids,
+                skipped_paths: skipped_paths.into_lossy_strings(),
             });
         }
 
@@ -2091,6 +2412,527 @@ impl AppService {
             elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
             is_mock: true,
             preserved_missing_job_ids: HashSet::new(),
+            skipped_paths: Vec::new(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_rescan_skips_offline_root_and_preserves_jobs() {
+        let tmp_root = std::env::temp_dir()
+            .join(format!("media_shack_partial_rescan_{}", Uuid::new_v4()));
+        let app_data = tmp_root.join("app_data");
+        let reachable_dir = tmp_root.join("reachable");
+        let offline_dir = tmp_root.join("offline");
+        std::fs::create_dir_all(&reachable_dir).unwrap();
+
+        let keep_path = reachable_dir.join("keep.mp4");
+        let added_path = reachable_dir.join("added.mp4");
+        std::fs::write(&keep_path, b"keep-video-bytes-0001").unwrap();
+        std::fs::write(&added_path, b"added-video-bytes-0002").unwrap();
+
+        let service = AppService::new_for_test(app_data).unwrap();
+        let queue = crate::app_service::new_default_tab(
+            "q-partial".to_string(),
+            "Partial Rescan".to_string(),
+            0,
+            TabType::Encode,
+        );
+        service.scheduler.db.upsert_queue(&queue).unwrap();
+
+        let now = Utc::now().timestamp();
+        let keep_fp = crate::capture_file_identity_with_hash_cache(
+            &service.scheduler.db,
+            &keep_path,
+            None,
+            None,
+        )
+        .unwrap();
+        let offline_path = offline_dir.join("offline.mp4");
+        let offline_job_id = "job-offline".to_string();
+        let keep_job_id = "job-keep".to_string();
+
+        let make_job = |id: &str,
+                        pos: i64,
+                        root: &Path,
+                        src: &Path,
+                        rel: &str,
+                        fp: Option<SourceFingerprint>,
+                        bytes: u64| JobRecord {
+            id: id.to_string(),
+            queue_id: queue.id.clone(),
+            batch_id: "batch-init".to_string(),
+            position: pos,
+            source_path: crate::catalog::normalize_display_path(src),
+            source_rel_path: rel.to_string(),
+            source_root: Some(crate::catalog::normalize_display_path(root)),
+            source_fingerprint: fp,
+            destination_path: reachable_dir.join(format!("{id}.out.mp4")).to_string_lossy().to_string(),
+            dest_volume_id: None,
+            output_mode: queue.output_config.mode,
+            replace_behavior: queue.output_config.replace_behavior,
+            staged_path: None,
+            staged_bytes: None,
+            recipe: queue.recipe.clone(),
+            compat_overrides: CompatOverrides::default(),
+            status: JobStatus::Listed,
+            status_reason: None,
+            probe: None,
+            plan: None,
+            input_bytes: bytes,
+            output_bytes: None,
+            output_fingerprint: None,
+            error_stage: None,
+            error_message: None,
+            diagnostics: None,
+            cleanup_policy: queue.cleanup_policy,
+            cleanup_outcome: CleanupOutcome::None,
+            cleanup_error: None,
+            consent_id: None,
+            full_decode_verified: false,
+            min_savings_enabled: queue.min_savings_enabled,
+            min_savings_pct: queue.min_savings_pct,
+            min_savings_mb: queue.min_savings_mb,
+            tool_versions: None,
+            current_attempt_id: None,
+            encode_elapsed_secs: None,
+            created_at: now,
+            updated_at: now,
+            completed_at: None,
+        };
+
+        let offline_job = make_job(
+            &offline_job_id,
+            0,
+            &offline_dir,
+            &offline_path,
+            "offline.mp4",
+            None,
+            1024,
+        );
+        let keep_job = make_job(
+            &keep_job_id,
+            1,
+            &reachable_dir,
+            &keep_path,
+            "keep.mp4",
+            Some(keep_fp),
+            21,
+        );
+        service
+            .scheduler
+            .db
+            .upsert_jobs_batch(&[offline_job, keep_job])
+            .unwrap();
+
+        let offline_str = offline_dir.to_string_lossy().to_string();
+
+        let report = service
+            .rescan_tab_folders_with_progress(&queue.id, None, |_| {})
+            .unwrap();
+        assert_eq!(report.added_count, 1);
+        assert_eq!(report.removed_count, 0);
+        assert!(report.skipped_paths.contains(&offline_str));
+
+        let after_first = service.scheduler.db.list_jobs_for_queue(&queue.id).unwrap();
+        assert_eq!(after_first.len(), 3);
+        assert!(after_first.iter().any(|j| j.id == offline_job_id));
+        assert!(after_first.iter().any(|j| j.id == keep_job_id));
+
+        let added2_path = reachable_dir.join("added2.mp4");
+        std::fs::write(&added2_path, b"added-video-bytes-0003").unwrap();
+        let cancel = AtomicBool::new(false);
+        let delta = service
+            .delta_rescan_tab_source_with_control(&queue.id, None, &cancel, |_| {})
+            .unwrap();
+        assert_eq!(delta.added, 1);
+        assert_eq!(delta.removed, 0);
+        assert!(delta.skipped_paths.contains(&offline_str));
+
+        let after_second = service.scheduler.db.list_jobs_for_queue(&queue.id).unwrap();
+        assert_eq!(after_second.len(), 4);
+        assert!(after_second.iter().any(|j| j.id == offline_job_id));
+        assert!(after_second.iter().any(|j| j.id == keep_job_id));
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn all_unavailable_roots_return_skipped_without_error() {
+        let tmp_root = std::env::temp_dir()
+            .join(format!("media_shack_all_offline_{}", Uuid::new_v4()));
+        let app_data = tmp_root.join("app_data");
+        let offline_dir = tmp_root.join("offline_only");
+
+        let service = AppService::new_for_test(app_data).unwrap();
+        let queue = crate::app_service::new_default_tab(
+            "q-offline".to_string(),
+            "All Offline".to_string(),
+            0,
+            TabType::Encode,
+        );
+        service.scheduler.db.upsert_queue(&queue).unwrap();
+
+        let now = Utc::now().timestamp();
+        let offline_path = offline_dir.join("missing.mp4");
+        let offline_job = JobRecord {
+            id: "job-only-offline".to_string(),
+            queue_id: queue.id.clone(),
+            batch_id: "batch-init".to_string(),
+            position: 0,
+            source_path: crate::catalog::normalize_display_path(&offline_path),
+            source_rel_path: "missing.mp4".to_string(),
+            source_root: Some(crate::catalog::normalize_display_path(&offline_dir)),
+            source_fingerprint: None,
+            destination_path: offline_dir.join("missing.out.mp4").to_string_lossy().to_string(),
+            dest_volume_id: None,
+            output_mode: queue.output_config.mode,
+            replace_behavior: queue.output_config.replace_behavior,
+            staged_path: None,
+            staged_bytes: None,
+            recipe: queue.recipe.clone(),
+            compat_overrides: CompatOverrides::default(),
+            status: JobStatus::Listed,
+            status_reason: None,
+            probe: None,
+            plan: None,
+            input_bytes: 2048,
+            output_bytes: None,
+            output_fingerprint: None,
+            error_stage: None,
+            error_message: None,
+            diagnostics: None,
+            cleanup_policy: queue.cleanup_policy,
+            cleanup_outcome: CleanupOutcome::None,
+            cleanup_error: None,
+            consent_id: None,
+            full_decode_verified: false,
+            min_savings_enabled: queue.min_savings_enabled,
+            min_savings_pct: queue.min_savings_pct,
+            min_savings_mb: queue.min_savings_mb,
+            tool_versions: None,
+            current_attempt_id: None,
+            encode_elapsed_secs: None,
+            created_at: now,
+            updated_at: now,
+            completed_at: None,
+        };
+        service.scheduler.db.upsert_job(&offline_job).unwrap();
+
+        let offline_str = offline_dir.to_string_lossy().to_string();
+
+        let report = service
+            .rescan_tab_folders_with_progress(&queue.id, None, |_| {})
+            .unwrap();
+        assert_eq!(report.added_count, 0);
+        assert_eq!(report.removed_count, 0);
+        assert!(report.skipped_paths.contains(&offline_str));
+
+        let cancel = AtomicBool::new(false);
+        let delta = service
+            .delta_rescan_tab_source_with_control(&queue.id, None, &cancel, |_| {})
+            .unwrap();
+        assert_eq!(delta.added, 0);
+        assert_eq!(delta.removed, 0);
+        assert!(delta.skipped_paths.contains(&offline_str));
+        assert!(delta.preserved_missing_job_ids.contains("job-only-offline"));
+
+        let jobs = service.scheduler.db.list_jobs_for_queue(&queue.id).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].id, "job-only-offline");
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn nonrecursive_rescan_skips_unvisited_nested_unavailable_root() {
+        let tmp_root = std::env::temp_dir()
+            .join(format!("media_shack_nonrec_nested_{}", Uuid::new_v4()));
+        let app_data = tmp_root.join("app_data");
+        let root_dir = tmp_root.join("root");
+        let nested_missing = root_dir.join("nested_missing");
+        std::fs::create_dir_all(&root_dir).unwrap();
+
+        let keep_path = root_dir.join("keep.mp4");
+        let added_path = root_dir.join("added.mp4");
+        std::fs::write(&keep_path, b"nonrec-keep-bytes").unwrap();
+        std::fs::write(&added_path, b"nonrec-added-bytes").unwrap();
+
+        let service = AppService::new_for_test(app_data).unwrap();
+        let mut queue = crate::app_service::new_default_tab(
+            "q-nonrec".to_string(),
+            "Nonrecursive Rescan".to_string(),
+            0,
+            TabType::Encode,
+        );
+        queue.recursive_import = false;
+        service.scheduler.db.upsert_queue(&queue).unwrap();
+
+        let now = Utc::now().timestamp();
+        let keep_fp = crate::capture_file_identity_with_hash_cache(
+            &service.scheduler.db,
+            &keep_path,
+            None,
+            None,
+        )
+        .unwrap();
+        let nested_path = nested_missing.join("video.mp4");
+        let make_job = |id: &str, pos: i64, root: &Path, src: &Path, fp: Option<SourceFingerprint>| {
+            JobRecord {
+                id: id.to_string(),
+                queue_id: queue.id.clone(),
+                batch_id: "batch-init".to_string(),
+                position: pos,
+                source_path: crate::catalog::normalize_display_path(src),
+                source_rel_path: "video.mp4".to_string(),
+                source_root: Some(crate::catalog::normalize_display_path(root)),
+                source_fingerprint: fp,
+                destination_path: root_dir.join(format!("{id}.out.mp4")).to_string_lossy().to_string(),
+                dest_volume_id: None,
+                output_mode: queue.output_config.mode,
+                replace_behavior: queue.output_config.replace_behavior,
+                staged_path: None,
+                staged_bytes: None,
+                recipe: queue.recipe.clone(),
+                compat_overrides: CompatOverrides::default(),
+                status: JobStatus::Listed,
+                status_reason: None,
+                probe: None,
+                plan: None,
+                input_bytes: 17,
+                output_bytes: None,
+                output_fingerprint: None,
+                error_stage: None,
+                error_message: None,
+                diagnostics: None,
+                cleanup_policy: queue.cleanup_policy,
+                cleanup_outcome: CleanupOutcome::None,
+                cleanup_error: None,
+                consent_id: None,
+                full_decode_verified: false,
+                min_savings_enabled: queue.min_savings_enabled,
+                min_savings_pct: queue.min_savings_pct,
+                min_savings_mb: queue.min_savings_mb,
+                tool_versions: None,
+                current_attempt_id: None,
+                encode_elapsed_secs: None,
+                created_at: now,
+                updated_at: now,
+                completed_at: None,
+            }
+        };
+        service
+            .scheduler
+            .db
+            .upsert_jobs_batch(&[
+                make_job("job-keep", 0, &root_dir, &keep_path, Some(keep_fp)),
+                make_job("job-nested", 1, &nested_missing, &nested_path, None),
+            ])
+            .unwrap();
+
+        let nested_str = nested_missing.to_string_lossy().to_string();
+
+        let report = service
+            .rescan_tab_folders_with_progress(&queue.id, None, |_| {})
+            .unwrap();
+        assert_eq!(report.added_count, 1);
+        assert_eq!(report.removed_count, 0);
+        assert!(report.skipped_paths.contains(&nested_str));
+
+        let added2_path = root_dir.join("added2.mp4");
+        std::fs::write(&added2_path, b"nonrec-added-bytes-2").unwrap();
+        let cancel = AtomicBool::new(false);
+        let delta = service
+            .delta_rescan_tab_source_with_control(&queue.id, None, &cancel, |_| {})
+            .unwrap();
+        assert_eq!(delta.added, 1);
+        assert_eq!(delta.removed, 0);
+        assert!(delta.skipped_paths.contains(&nested_str));
+
+        let jobs = service.scheduler.db.list_jobs_for_queue(&queue.id).unwrap();
+        assert!(jobs.iter().any(|j| j.id == "job-nested"));
+        assert!(jobs.iter().any(|j| j.id == "job-keep"));
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_unreadable_child_dir_is_skipped_and_sibling_processed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestoreDirPerms {
+            path: PathBuf,
+            mode: u32,
+        }
+
+        impl Drop for RestoreDirPerms {
+            fn drop(&mut self) {
+                let perms = std::fs::Permissions::from_mode(self.mode);
+                let _ = std::fs::set_permissions(&self.path, perms);
+            }
+        }
+
+        let tmp_root = std::env::temp_dir()
+            .join(format!("media_shack_unix_unreadable_{}", Uuid::new_v4()));
+        let app_data = tmp_root.join("app_data");
+        let root_dir = tmp_root.join("library");
+        let healthy_dir = root_dir.join("healthy");
+        let unreadable_dir = root_dir.join("unreadable");
+        let nested_under_unreadable = unreadable_dir.join("nested_offline");
+        std::fs::create_dir_all(&healthy_dir).unwrap();
+        std::fs::create_dir_all(&unreadable_dir).unwrap();
+
+        let healthy_path = healthy_dir.join("healthy.mp4");
+        let locked_path = unreadable_dir.join("locked.mp4");
+        let added_path = healthy_dir.join("added.mp4");
+        std::fs::write(&healthy_path, b"healthy-bytes-0001").unwrap();
+        std::fs::write(&locked_path, b"locked-bytes-0002").unwrap();
+        std::fs::write(&added_path, b"added-bytes-0003").unwrap();
+
+        let service = AppService::new_for_test(app_data).unwrap();
+        let queue = crate::app_service::new_default_tab(
+            "q-unix-skip".to_string(),
+            "Unix Unreadable".to_string(),
+            0,
+            TabType::Encode,
+        );
+        service.scheduler.db.upsert_queue(&queue).unwrap();
+
+        let now = Utc::now().timestamp();
+        let healthy_fp = crate::capture_file_identity_with_hash_cache(
+            &service.scheduler.db,
+            &healthy_path,
+            None,
+            None,
+        )
+        .unwrap();
+        let locked_fp = crate::capture_file_identity_with_hash_cache(
+            &service.scheduler.db,
+            &locked_path,
+            None,
+            None,
+        )
+        .unwrap();
+        let nested_path = nested_under_unreadable.join("deep.mp4");
+
+        let make_job = |id: &str,
+                        pos: i64,
+                        root: &Path,
+                        src: &Path,
+                        rel: &str,
+                        fp: Option<SourceFingerprint>| JobRecord {
+            id: id.to_string(),
+            queue_id: queue.id.clone(),
+            batch_id: "batch-init".to_string(),
+            position: pos,
+            source_path: crate::catalog::normalize_display_path(src),
+            source_rel_path: rel.to_string(),
+            source_root: Some(crate::catalog::normalize_display_path(root)),
+            source_fingerprint: fp,
+            destination_path: healthy_dir.join(format!("{id}.out.mp4")).to_string_lossy().to_string(),
+            dest_volume_id: None,
+            output_mode: queue.output_config.mode,
+            replace_behavior: queue.output_config.replace_behavior,
+            staged_path: None,
+            staged_bytes: None,
+            recipe: queue.recipe.clone(),
+            compat_overrides: CompatOverrides::default(),
+            status: JobStatus::Listed,
+            status_reason: None,
+            probe: None,
+            plan: None,
+            input_bytes: 18,
+            output_bytes: None,
+            output_fingerprint: None,
+            error_stage: None,
+            error_message: None,
+            diagnostics: None,
+            cleanup_policy: queue.cleanup_policy,
+            cleanup_outcome: CleanupOutcome::None,
+            cleanup_error: None,
+            consent_id: None,
+            full_decode_verified: false,
+            min_savings_enabled: queue.min_savings_enabled,
+            min_savings_pct: queue.min_savings_pct,
+            min_savings_mb: queue.min_savings_mb,
+            tool_versions: None,
+            current_attempt_id: None,
+            encode_elapsed_secs: None,
+            created_at: now,
+            updated_at: now,
+            completed_at: None,
+        };
+        service
+            .scheduler
+            .db
+            .upsert_jobs_batch(&[
+                make_job("job-healthy", 0, &root_dir, &healthy_path, "healthy/healthy.mp4", Some(healthy_fp)),
+                make_job("job-locked", 1, &root_dir, &locked_path, "unreadable/locked.mp4", Some(locked_fp)),
+                make_job("job-nested-locked", 2, &nested_under_unreadable, &nested_path, "deep.mp4", None),
+            ])
+            .unwrap();
+
+        let original_mode = std::fs::metadata(&unreadable_dir)
+            .unwrap()
+            .permissions()
+            .mode();
+        std::fs::set_permissions(&unreadable_dir, std::fs::Permissions::from_mode(0o000))
+            .unwrap();
+        let restore_guard = RestoreDirPerms {
+            path: unreadable_dir.clone(),
+            mode: original_mode,
+        };
+
+        // Running as root bypasses chmod 000; skip assertions if directory remains readable.
+        if std::fs::read_dir(&unreadable_dir).is_ok() {
+            drop(restore_guard);
+            let _ = std::fs::remove_dir_all(&tmp_root);
+            return;
+        }
+
+        let unreadable_str = unreadable_dir.to_string_lossy().to_string();
+        let nested_str = nested_under_unreadable.to_string_lossy().to_string();
+
+        let report = service
+            .rescan_tab_folders_with_progress(&queue.id, None, |_| {})
+            .unwrap();
+        assert_eq!(report.added_count, 1);
+        assert_eq!(report.removed_count, 0);
+        assert!(report.skipped_paths.contains(&unreadable_str));
+        assert!(report.skipped_paths.contains(&nested_str));
+
+        let tab_mtimes = service.scheduler.db.get_tab_dir_mtimes(&queue.id).unwrap();
+        assert!(!tab_mtimes.contains_key(&unreadable_str));
+
+        let after_first = service.scheduler.db.list_jobs_for_queue(&queue.id).unwrap();
+        assert!(after_first.iter().any(|j| j.id == "job-healthy"));
+        assert!(after_first.iter().any(|j| j.id == "job-locked"));
+        assert!(after_first.iter().any(|j| j.id == "job-nested-locked"));
+
+        let added2_path = healthy_dir.join("added2.mp4");
+        std::fs::write(&added2_path, b"added-bytes-0004").unwrap();
+        let cancel = AtomicBool::new(false);
+        let delta = service
+            .delta_rescan_tab_source_with_control(&queue.id, None, &cancel, |_| {})
+            .unwrap();
+        assert_eq!(delta.added, 1);
+        assert_eq!(delta.removed, 0);
+        assert!(delta.skipped_paths.contains(&unreadable_str));
+
+        let dir_cache = service.scheduler.db.get_dir_scan_cache(&queue.id).unwrap();
+        assert!(!dir_cache.contains_key(&unreadable_str));
+
+        let after_second = service.scheduler.db.list_jobs_for_queue(&queue.id).unwrap();
+        assert!(after_second.iter().any(|j| j.id == "job-healthy"));
+        assert!(after_second.iter().any(|j| j.id == "job-locked"));
+        assert!(after_second.iter().any(|j| j.id == "job-nested-locked"));
+
+        drop(restore_guard);
+        let _ = std::fs::remove_dir_all(&tmp_root);
     }
 }

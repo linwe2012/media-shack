@@ -2,14 +2,18 @@ use crate::analysis::apply_no_window;
 use crate::catalog::{query_catalog, to_long_fs_path, CatalogFilter};
 use crate::db::Database;
 use crate::duplicates::compute_file_hashes;
-use crate::planner::probe_file;
+use crate::planner::probe_file_with_cancel;
 use crate::verify::run_full_decode_check;
 use chrono::Utc;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,6 +130,32 @@ pub fn verify_file_integrity_with_hashes(
     precomputed_hashes: Option<(String, String)>,
     prior_blake3_override: Option<String>,
 ) -> Result<IntegrityCheckRecord, String> {
+    verify_file_integrity_with_cancel(
+        db,
+        ffmpeg_path,
+        ffprobe_path,
+        file_key,
+        full_decode,
+        precomputed_hashes,
+        prior_blake3_override,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn verify_file_integrity_with_cancel(
+    db: &Database,
+    ffmpeg_path: Option<&Path>,
+    ffprobe_path: Option<&Path>,
+    file_key: &str,
+    full_decode: bool,
+    precomputed_hashes: Option<(String, String)>,
+    prior_blake3_override: Option<String>,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<IntegrityCheckRecord, String> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err("Integrity verification canceled.".to_string());
+    }
     let mut items = crate::catalog::load_entries_by_file_keys(db, &[file_key.to_string()])?;
     let entry = items
         .pop()
@@ -180,7 +210,7 @@ pub fn verify_file_integrity_with_hashes(
     let (b3, s2) = match precomputed_hashes {
         Some((b, s)) => (b, s),
         None => {
-            let (b, s_opt) = compute_file_hashes(p, true)?;
+            let (b, s_opt) = compute_file_hashes_cancellable(p, true, cancel)?;
             (b, s_opt.unwrap_or_default())
         }
     };
@@ -239,37 +269,81 @@ pub fn verify_file_integrity_with_hashes(
 
     // Structural FFprobe + optional full A/V decode check for video/audio
     if entry.media_type == "video" || entry.media_type == "audio" {
-        if let Some(fp) = ffprobe_path {
-            if let Err(e) = probe_file(fp, p) {
-                return record_integrity_outcome(
-                    db,
-                    &entry.file_key,
-                    &entry.path,
-                    "ffprobe",
-                    "corrupted",
-                    Some(b3),
-                    Some(s2),
-                    &format!("FFprobe failed: {e}"),
-                    now,
-                );
-            }
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err("Integrity verification canceled.".to_string());
         }
-        if full_decode {
-            if let Some(ff) = ffmpeg_path {
-                if let Err(e) = run_full_decode_check(ff, p) {
+        let mut skipped_checks: Vec<&str> = Vec::new();
+        if let Some(fp) = ffprobe_path {
+            match probe_file_with_cancel(fp, p, cancel.map(|v| v.as_ref())) {
+                Ok(_) => {}
+                Err(e) if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) => {
+                    return Err(format!("Integrity verification canceled: {e}"));
+                }
+                Err(e) => {
                     return record_integrity_outcome(
                         db,
                         &entry.file_key,
                         &entry.path,
-                        "full_decode",
+                        "ffprobe",
                         "corrupted",
                         Some(b3),
                         Some(s2),
-                        &format!("Full A/V decode failed: {e}"),
+                        &format!("FFprobe failed: {e}"),
                         now,
                     );
                 }
             }
+        } else {
+            skipped_checks.push("FFprobe structural probe (ffprobe not configured)");
+        }
+        if full_decode {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err("Integrity verification canceled.".to_string());
+            }
+            if let Some(ff) = ffmpeg_path {
+                let decode_res = if let Some(c) = cancel {
+                    run_full_decode_check_cancellable(ff, p, c)
+                } else {
+                    run_full_decode_check(ff, p)
+                };
+                match decode_res {
+                    Ok(()) => {}
+                    Err(e) if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) => {
+                        return Err(format!("Integrity verification canceled: {e}"));
+                    }
+                    Err(e) => {
+                        return record_integrity_outcome(
+                            db,
+                            &entry.file_key,
+                            &entry.path,
+                            "full_decode",
+                            "corrupted",
+                            Some(b3),
+                            Some(s2),
+                            &format!("Full A/V decode failed: {e}"),
+                            now,
+                        );
+                    }
+                }
+            } else {
+                skipped_checks.push("FFmpeg full A/V decode (ffmpeg not configured)");
+            }
+        }
+        if !skipped_checks.is_empty() {
+            return record_integrity_outcome(
+                db,
+                &entry.file_key,
+                &entry.path,
+                "checksum_only",
+                "unverified",
+                Some(b3),
+                Some(s2),
+                &format!(
+                    "Checksum recorded, but structural verification could not run: {}.",
+                    skipped_checks.join("; ")
+                ),
+                now,
+            );
         }
     }
 
@@ -288,6 +362,101 @@ pub fn verify_file_integrity_with_hashes(
         "Checksum and container integrity verified.",
         now,
     )
+}
+
+fn compute_file_hashes_cancellable(
+    path: &Path,
+    include_sha256: bool,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<(String, Option<String>), String> {
+    let Some(cancel_flag) = cancel else {
+        return compute_file_hashes(path, include_sha256);
+    };
+    use sha2::{Digest, Sha256};
+    let long_p = to_long_fs_path(path);
+    let mut file = std::fs::File::open(&long_p).map_err(|e| format!("Cannot open file: {e}"))?;
+    let mut b3 = blake3::Hasher::new();
+    let mut s2 = if include_sha256 { Some(Sha256::new()) } else { None };
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err("Integrity verification canceled.".to_string());
+        }
+        let n = file.read(&mut buf).map_err(|e| format!("Read failed: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        b3.update(&buf[..n]);
+        if let Some(ref mut hasher) = s2 {
+            hasher.update(&buf[..n]);
+        }
+    }
+    let b3_hex = b3.finalize().to_hex().to_string();
+    let s2_hex = s2.map(|h| format!("{:x}", h.finalize()));
+    Ok((b3_hex, s2_hex))
+}
+
+fn run_full_decode_check_cancellable(
+    ffmpeg_path: &Path,
+    media_path: &Path,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    let mut cmd = Command::new(ffmpeg_path);
+    cmd.args([
+        "-hide_banner",
+        "-v",
+        "error",
+        "-xerror",
+        "-protocol_whitelist",
+        "file,pipe",
+        "-i",
+    ])
+    .arg(to_long_fs_path(media_path))
+    .args(["-f", "null", "-"])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped());
+    apply_no_window(&mut cmd);
+    let mut child = cmd.spawn().map_err(|e| format!("Failed spawning ffmpeg: {e}"))?;
+    let stderr_handle = child.stderr.take().map(|mut se| {
+        std::thread::spawn(move || {
+            let mut out = String::new();
+            let _ = se.read_to_string(&mut out);
+            out
+        })
+    });
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stderr = stderr_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+                if status.success() {
+                    return Ok(());
+                }
+                let detail = stderr.trim();
+                return Err(if detail.is_empty() {
+                    format!("ffmpeg decode exited with status {status}")
+                } else {
+                    detail.chars().take(400).collect()
+                });
+            }
+            Ok(None) => {
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    return Err("Integrity verification canceled.".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Failed waiting on ffmpeg decode: {e}"));
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -509,13 +678,48 @@ pub fn create_par2_parity_if_available(
     };
     let mut cmd = Command::new(par2);
     cmd.args(["c", &format!("-r{}", redundancy_pct.clamp(5, 50))])
-        .arg(to_long_fs_path(target_path));
+        .arg(to_long_fs_path(target_path))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
     apply_no_window(&mut cmd);
-    let out = cmd
-        .output()
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("Failed launching par2: {e}"))?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).to_string());
+    let stderr_handle = child.stderr.take().map(|mut se| {
+        std::thread::spawn(move || {
+            let mut out = String::new();
+            let _ = se.read_to_string(&mut out);
+            out
+        })
+    });
+    let started = Instant::now();
+    let timeout = Duration::from_secs(300);
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                let stderr = stderr_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+                if !st.success() {
+                    return Err(stderr.trim().to_string());
+                }
+                return Ok("Created PAR2 parity recovery files.".to_string());
+            }
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    return Err("PAR2 parity creation timed out after 300s.".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Failed waiting on par2: {e}"));
+            }
+        }
     }
-    Ok("Created PAR2 parity recovery files.".to_string())
 }

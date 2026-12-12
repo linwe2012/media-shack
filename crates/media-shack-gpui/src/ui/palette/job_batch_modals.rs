@@ -1891,21 +1891,15 @@ impl MediaShackApp {
                                         "Permanently Delete Originals",
                                         true,
                                         cx.listener(move |this, _, _, cx| {
-                                            this.release_inline_preview_handles();
-                                            match this.backend.trash_selected_originals(&ids_tr_perm, true) {
-                                                Ok(res) => {
-                                                    let ok = res.iter().filter(|(_, r)| r.is_ok()).count();
-                                                    this.transcode.batch_resolve_confirm_perm_delete = false;
-                                                    this.transcode.batch_resolve_open = false;
-                                                    this.set_status(format!(
-                                                        "Cleaned {ok} / {} original(s) (permanent delete approved).",
-                                                        res.len()
-                                                    ));
-                                                    this.reload_meta_only(cx);
-                                                }
-                                                Err(e) => this.set_error(e),
-                                            }
-                                            cx.notify();
+                                            this.run_batch_reviewable_op(
+                                                super::BatchReviewAction::TrashOriginals {
+                                                    allow_permanent_delete: true,
+                                                },
+                                                ids_tr_perm.clone(),
+                                                true,
+                                                false,
+                                                cx,
+                                            );
                                         }),
                                     ))
                                     .child(modal_btn(
@@ -1983,17 +1977,15 @@ impl MediaShackApp {
                                     cx.notify();
                                     return;
                                 }
-                                this.release_inline_preview_handles();
-                                match this.backend.trash_selected_originals(&ids_tr, false) {
-                                    Ok(res) => {
-                                        let ok = res.iter().filter(|(_, r)| r.is_ok()).count();
-                                        this.transcode.batch_resolve_open = false;
-                                        this.set_status(format!("Moved {ok} / {} original(s) to Trash.", res.len()));
-                                        this.reload_meta_only(cx);
-                                    }
-                                    Err(e) => this.set_error(e),
-                                }
-                                cx.notify();
+                                this.run_batch_reviewable_op(
+                                    super::BatchReviewAction::TrashOriginals {
+                                        allow_permanent_delete: false,
+                                    },
+                                    ids_tr.clone(),
+                                    true,
+                                    false,
+                                    cx,
+                                );
                             }),
                         ))
                         .child(modal_btn(
@@ -2001,17 +1993,13 @@ impl MediaShackApp {
                             "Revert to Originals",
                             false,
                             cx.listener(move |this, _, _, cx| {
-                                this.release_inline_preview_handles();
-                                match this.backend.revert_jobs_to_original(&ids_rev) {
-                                    Ok(res) => {
-                                        let ok = res.iter().filter(|(_, r)| r.is_ok()).count();
-                                        this.transcode.batch_resolve_open = false;
-                                        this.set_status(format!("Reverted {ok} / {} item(s) to original.", res.len()));
-                                        this.reload_meta_only(cx);
-                                    }
-                                    Err(e) => this.set_error(e),
-                                }
-                                cx.notify();
+                                this.run_batch_reviewable_op(
+                                    super::BatchReviewAction::RevertToOriginal,
+                                    ids_rev.clone(),
+                                    true,
+                                    false,
+                                    cx,
+                                );
                             }),
                         )),
                 )

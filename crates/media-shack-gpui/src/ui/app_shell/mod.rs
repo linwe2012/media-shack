@@ -407,12 +407,12 @@ impl MediaShackApp {
                     }
                 }
             }
-            let refreshed_meta = if needs_meta {
-                backend_poll.ui_meta_snapshot().ok()
-            } else {
-                None
-            };
             let update_res = this.update(cx, |app, cx| {
+                let refreshed_meta = if needs_meta {
+                    app.backend.ui_meta_snapshot().ok()
+                } else {
+                    None
+                };
                 if let Some(m) = refreshed_meta {
                     let active_qid = m.active_queue_id.clone();
                     let active_is_encoding = m
@@ -473,12 +473,6 @@ impl MediaShackApp {
                             *tab = p_tab.clone();
                         }
                     }
-                    if let Some((ref p_qid, p_crf)) = app.transcode.pending_crf {
-                        if let Some(tab) = m.queues.iter_mut().find(|q| q.id == *p_qid) {
-                            tab.recipe.crf = p_crf;
-                            tab.recipe.is_custom = !tab.recipe.matches_builtin_defaults();
-                        }
-                    }
                     if let Some((ref p_qid, p_mode)) = app.transcode.pending_tab_type {
                         if let Some(tab) = m.queues.iter_mut().find(|q| q.id == *p_qid) {
                             if tab.tab_type == p_mode {
@@ -490,7 +484,7 @@ impl MediaShackApp {
                             app.transcode.pending_tab_type = None;
                         }
                     }
-                    let filter_meta_changed = app.meta.as_ref().map_or(true, |prev| {
+                    let filter_meta_changed = app.meta.as_ref().is_none_or(|prev| {
                         let prev_mode = prev
                             .queues
                             .iter()
@@ -507,6 +501,9 @@ impl MediaShackApp {
                             || prev.protected_sources != m.protected_sources
                     });
                     app.meta = Some(m);
+                    if app.transcode.pending_tab_update.is_none() {
+                        app.sync_crf_slider_from_active_tab(cx);
+                    }
                     app.sync_live_speed_history_from_meta();
                     if app.transcode.queue_view_active
                         || app.queue_ui.queued_jobs_cache.contains_key(&active_qid)
@@ -868,10 +865,10 @@ impl MediaShackApp {
                 scroll_handle: UniformListScrollHandle::new(),
                 gallery_scroll_handle: UniformListScrollHandle::new(),
                 crf_slider,
-                crf_commit_seq: 0,
-                pending_crf: None,
                 tab_commit_seq: 0,
                 pending_tab_update: None,
+                tab_writer_active: false,
+                tab_writer_debounce_until: None,
                 pending_tab_type: None,
                 tune_menu_open: false,
                 aq_menu_open: false,
@@ -910,7 +907,10 @@ impl MediaShackApp {
                 pending_cleanup_consent: None,
                 skip_confirm_replace_original_session: false,
                 skip_confirm_replace_larger_session: false,
+                skip_replace_verification_session: false,
                 replace_larger_modal: None,
+                batch_review_modal: None,
+                batch_review_in_flight: false,
                 replace_in_flight_sources: HashSet::new(),
                 probe_reload_in_flight_job_ids: HashSet::new(),
                 batch_resolve_open: false,
@@ -1491,18 +1491,12 @@ impl MediaShackApp {
                         *tab = p_tab.clone();
                     }
                 }
-                if let Some((ref p_qid, p_crf)) = self.transcode.pending_crf {
-                    if let Some(tab) = m.queues.iter_mut().find(|q| q.id == *p_qid) {
-                        tab.recipe.crf = p_crf;
-                        tab.recipe.is_custom = !tab.recipe.matches_builtin_defaults();
-                    }
-                }
                 if let Some((ref p_qid, p_mode)) = self.transcode.pending_tab_type {
                     if let Some(tab) = m.queues.iter_mut().find(|q| q.id == *p_qid) {
                         tab.tab_type = p_mode;
                     }
                 }
-                let filter_meta_changed = self.meta.as_ref().map_or(true, |prev| {
+                let filter_meta_changed = self.meta.as_ref().is_none_or(|prev| {
                     let prev_mode = prev
                         .queues
                         .iter()
@@ -1527,6 +1521,9 @@ impl MediaShackApp {
                     .collect();
                 self.sync_encode_run_order();
                 self.meta = Some(m);
+                if self.transcode.pending_tab_update.is_none() {
+                    self.sync_crf_slider_from_active_tab(cx);
+                }
                 let next_setup_key = self.active_tab().map(|t| {
                     (
                         t.id.clone(),
@@ -1550,17 +1547,58 @@ impl MediaShackApp {
         cx.notify();
     }
 
+    /// Invalidates any queued/debounced Queue Setup save (e.g. after a synchronous
+    /// preset/profile SQLite mutation so stale background writes cannot overwrite it).
+    pub(in crate::ui) fn invalidate_pending_tab_update(&mut self, queue_id: Option<&str>) {
+        let should_clear = match (queue_id, self.transcode.pending_tab_update.as_ref()) {
+            (None, Some(_)) => true,
+            (Some(qid), Some((p_qid, _))) => p_qid == qid,
+            _ => false,
+        };
+        if should_clear {
+            self.transcode.pending_tab_update = None;
+        }
+        self.transcode.tab_writer_debounce_until = None;
+        self.transcode.tab_commit_seq = self.transcode.tab_commit_seq.wrapping_add(1);
+    }
+
+    /// Reads the latest active tab, applies `mutate`, updates optimistic state immediately,
+    /// and serializes the SQLite write off the UI thread.
+    pub(in crate::ui) fn mutate_active_tab_async(
+        &mut self,
+        sync_crf_slider: bool,
+        cx: &mut Context<Self>,
+        mutate: impl FnOnce(&mut QueueTab),
+    ) {
+        let Some(mut next) = self.active_tab().cloned() else {
+            return;
+        };
+        mutate(&mut next);
+        self.enqueue_tab_save(next, sync_crf_slider, false, cx);
+    }
+
     /// Optimistically updates a queue tab's settings in memory and persists to SQLite off the UI thread,
     /// eliminating main-thread SQLite blocking and unnecessary job-list re-filtering on Queue Setup edits.
     pub(in crate::ui) fn update_active_tab_async(
         &mut self,
+        next: QueueTab,
+        cx: &mut Context<Self>,
+    ) {
+        self.enqueue_tab_save(next, true, false, cx);
+    }
+
+    fn enqueue_tab_save(
+        &mut self,
         mut next: QueueTab,
+        sync_crf_slider: bool,
+        debounce: bool,
         cx: &mut Context<Self>,
     ) {
         next.recipe.is_custom = !next.recipe.matches_builtin_defaults();
+        let mut setup_changed = false;
         if let Some(meta) = self.meta.as_mut() {
             if let Some(tab) = meta.queues.iter_mut().find(|q| q.id == next.id) {
-                let setup_changed = tab.recipe != next.recipe
+                setup_changed = tab.recipe != next.recipe
                     || tab.output_config != next.output_config
                     || tab.destination_root != next.destination_root;
                 if setup_changed
@@ -1583,33 +1621,25 @@ impl MediaShackApp {
                 *tab = next.clone();
             }
         }
+        if sync_crf_slider {
+            self.sync_crf_slider_from_active_tab(cx);
+        }
         self.transcode.tab_commit_seq = self.transcode.tab_commit_seq.wrapping_add(1);
-        let seq = self.transcode.tab_commit_seq;
-        self.transcode.pending_tab_update = Some((next.id.clone(), next.clone()));
+        self.transcode.pending_tab_update = Some((next.id.clone(), next));
+        self.transcode.tab_writer_debounce_until = if debounce {
+            Some(Instant::now() + Duration::from_millis(140))
+        } else {
+            None
+        };
+        if setup_changed {
+            self.transcode.preflight_report = None;
+        }
         cx.notify();
-
-        let backend = self.backend.clone();
-        let tab_to_save = next;
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { backend.update_queue_tab(&tab_to_save) })
-                .await;
-            let _ = this.update(cx, |app, cx| {
-                if app.transcode.tab_commit_seq == seq {
-                    app.transcode.pending_tab_update = None;
-                    if let Err(err) = res {
-                        app.set_error(err);
-                        app.reload_meta_only(cx);
-                    }
-                }
-            });
-        })
-        .detach();
+        self.ensure_tab_writer_running(cx);
     }
 
     /// Updates the active tab's CRF immediately in-memory for lag-free slider dragging
-    /// and stepper clicks, then persists to SQLite asynchronously (debounced during drags).
+    /// and stepper clicks, then persists to SQLite through the single serialized tab writer.
     pub(in crate::ui) fn set_active_tab_crf(
         &mut self,
         raw_crf: u32,
@@ -1617,78 +1647,202 @@ impl MediaShackApp {
         debounce: bool,
         cx: &mut Context<Self>,
     ) {
-        let active_qid = self.active_queue_id();
-        if active_qid.is_empty() {
-            return;
-        }
-        let Some(meta) = self.meta.as_mut() else {
+        let Some(mut next) = self.active_tab().cloned() else {
             return;
         };
-        let Some(tab) = meta.queues.iter_mut().find(|q| q.id == active_qid) else {
-            return;
-        };
-        let (min_c, max_c) = tab.recipe.codec.crf_range();
+        let (min_c, max_c) = next.recipe.codec.crf_range();
         let new_crf = raw_crf.clamp(min_c, max_c);
-        if tab.recipe.crf == new_crf {
+        if next.recipe.crf == new_crf {
             return;
         }
-        tab.recipe.crf = new_crf;
-        tab.recipe.is_custom = !tab.recipe.matches_builtin_defaults();
-        tab.profile_id = None;
-        tab.profile_name = None;
-        let tab_to_save = tab.clone();
-        self.transcode.preflight_report = None;
-        if sync_slider {
-            self.transcode.crf_slider.update(cx, |st, cx| {
-                st.set_range_and_value(min_c as f32, max_c as f32, new_crf as f32, cx);
-            });
-        }
-        self.transcode.crf_commit_seq = self.transcode.crf_commit_seq.wrapping_add(1);
-        let seq = self.transcode.crf_commit_seq;
-        self.transcode.pending_crf = Some((active_qid.clone(), new_crf));
-        cx.notify();
+        next.recipe.crf = new_crf;
+        next.recipe.preset_name = None;
+        self.enqueue_tab_save(next, sync_slider, debounce, cx);
+    }
 
+    fn ensure_tab_writer_running(&mut self, cx: &mut Context<Self>) {
+        if self.transcode.tab_writer_active {
+            return;
+        }
+        self.transcode.tab_writer_active = true;
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
-            if debounce {
-                cx.background_executor()
-                    .timer(Duration::from_millis(140))
-                    .await;
+            loop {
                 loop {
-                    let (stale, dragging) = this
+                    let wait_for = this
                         .read_with(cx, |app, cx| {
-                            (
-                                app.transcode.crf_commit_seq != seq,
-                                app.transcode.crf_slider.read(cx).is_dragging(),
-                            )
+                            if app.transcode.crf_slider.read(cx).is_dragging() {
+                                return Some(Duration::from_millis(60));
+                            }
+                            app.transcode
+                                .tab_writer_debounce_until
+                                .and_then(|until| until.checked_duration_since(Instant::now()))
                         })
-                        .unwrap_or((true, false));
-                    if stale {
-                        return;
-                    }
-                    if !dragging {
+                        .ok()
+                        .flatten();
+                    let Some(delay) = wait_for else {
                         break;
-                    }
+                    };
                     cx.background_executor()
-                        .timer(Duration::from_millis(60))
+                        .timer(delay.min(Duration::from_millis(60)).max(Duration::from_millis(15)))
                         .await;
                 }
-            }
-            let res = cx
-                .background_executor()
-                .spawn(async move { backend.update_queue_tab(&tab_to_save) })
-                .await;
-            let _ = this.update(cx, |app, cx| {
-                if app.transcode.crf_commit_seq == seq {
-                    app.transcode.pending_crf = None;
-                    if let Err(err) = res {
-                        app.set_error(err);
-                        app.reload_meta_only(cx);
-                    }
+
+                let next_job = this
+                    .read_with(cx, |app, _| {
+                        app.transcode
+                            .pending_tab_update
+                            .as_ref()
+                            .map(|(_, tab)| (app.transcode.tab_commit_seq, tab.clone()))
+                    })
+                    .ok()
+                    .flatten();
+                let Some((seq, tab_to_save)) = next_job else {
+                    let _ = this.update(cx, |app, _| {
+                        app.transcode.tab_writer_active = false;
+                        app.transcode.tab_writer_debounce_until = None;
+                    });
+                    break;
+                };
+
+                let backend_bg = backend.clone();
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { backend_bg.update_queue_tab(&tab_to_save) })
+                    .await;
+
+                let should_continue = this
+                    .update(cx, |app, cx| {
+                        match res {
+                            Ok(saved) => {
+                                if app.transcode.tab_commit_seq == seq {
+                                    app.transcode.pending_tab_update = None;
+                                    app.transcode.tab_writer_debounce_until = None;
+                                    app.transcode.tab_writer_active = false;
+                                    if let Some(meta) = app.meta.as_mut() {
+                                        if let Some(tab) =
+                                            meta.queues.iter_mut().find(|q| q.id == saved.id)
+                                        {
+                                            let keep_type = app
+                                                .transcode
+                                                .pending_tab_type
+                                                .as_ref()
+                                                .filter(|(pid, _)| pid == &saved.id)
+                                                .map(|(_, m)| *m)
+                                                .unwrap_or(tab.tab_type);
+                                            *tab = saved;
+                                            tab.tab_type = keep_type;
+                                        }
+                                    }
+                                    false
+                                } else {
+                                    true
+                                }
+                            }
+                            Err(err) => {
+                                app.transcode.tab_commit_seq =
+                                    app.transcode.tab_commit_seq.wrapping_add(1);
+                                app.transcode.pending_tab_update = None;
+                                app.transcode.tab_writer_debounce_until = None;
+                                app.transcode.tab_writer_active = false;
+                                app.set_error(err);
+                                app.reload_meta_only(cx);
+                                false
+                            }
+                        }
+                    })
+                    .unwrap_or(false);
+
+                if !should_continue {
+                    break;
                 }
-            });
+            }
         })
         .detach();
+    }
+
+    /// Flushes any pending Queue Setup edits (including unblurred text inputs and debounced
+    /// slider/preset saves) synchronously to SQLite before enqueueing or starting jobs.
+    pub(in crate::ui) fn flush_active_tab_setup_sync(
+        &mut self,
+        queue_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let active_qid = self.active_queue_id();
+        let target_is_active = queue_id.is_none_or(|qid| qid == active_qid);
+        if target_is_active && !active_qid.is_empty() {
+            let flags_raw = self.transcode.custom_flags_input.read(cx).value().trim().to_string();
+            let flags_val = if flags_raw.is_empty() { None } else { Some(flags_raw) };
+            let tmpl_raw = self.transcode.output_tmpl_input.read(cx).value().trim().to_string();
+            let tmpl_val = if tmpl_raw.is_empty() { None } else { Some(tmpl_raw) };
+            let rxf_raw = self.transcode.regex_find_input.read(cx).value().trim().to_string();
+            let rxf_val = if rxf_raw.is_empty() { None } else { Some(rxf_raw) };
+            let rxr_raw = self.transcode.regex_replace_input.read(cx).value().to_string();
+            let rxr_val = if rxr_raw.is_empty() { None } else { Some(rxr_raw) };
+            if let Some(mut next) = self.active_tab().cloned() {
+                let inputs_differ = next.recipe.custom_flags != flags_val
+                    || next.output_config.path_template != tmpl_val
+                    || next.output_config.regex_find != rxf_val
+                    || next.output_config.regex_replace != rxr_val;
+                if inputs_differ {
+                    next.recipe.custom_flags = flags_val;
+                    next.output_config.path_template = tmpl_val;
+                    next.output_config.regex_find = rxf_val;
+                    next.output_config.regex_replace = rxr_val;
+                    next.recipe.is_custom = !next.recipe.matches_builtin_defaults();
+                    next.profile_id = None;
+                    next.profile_name = None;
+                    if let Some(meta) = self.meta.as_mut() {
+                        if let Some(tab) = meta.queues.iter_mut().find(|q| q.id == next.id) {
+                            *tab = next.clone();
+                        }
+                    }
+                    self.transcode.pending_tab_update = Some((next.id.clone(), next));
+                }
+            }
+        }
+
+        let pending_match = self
+            .transcode
+            .pending_tab_update
+            .as_ref()
+            .filter(|(p_qid, _)| queue_id.is_none_or(|qid| qid == p_qid))
+            .map(|(_, tab)| tab.clone());
+        if let Some(tab_to_flush) = pending_match {
+            self.transcode.tab_commit_seq = self.transcode.tab_commit_seq.wrapping_add(1);
+            self.transcode.pending_tab_update = None;
+            self.transcode.tab_writer_debounce_until = None;
+            match self.backend.update_queue_tab(&tab_to_flush) {
+                Ok(saved) => {
+                    if let Some(meta) = self.meta.as_mut() {
+                        if let Some(tab) = meta.queues.iter_mut().find(|q| q.id == saved.id) {
+                            let keep_type = self
+                                .transcode
+                                .pending_tab_type
+                                .as_ref()
+                                .filter(|(pid, _)| pid == &saved.id)
+                                .map(|(_, m)| *m)
+                                .unwrap_or(tab.tab_type);
+                            *tab = saved;
+                            tab.tab_type = keep_type;
+                        }
+                    }
+                }
+                Err(err) => {
+                    self.set_error(err);
+                }
+            }
+        }
+    }
+
+    pub(in crate::ui) fn sync_crf_slider_from_active_tab(&mut self, cx: &mut Context<Self>) {
+        if let Some(tab) = self.active_tab().cloned() {
+            let max_c = tab.recipe.codec.crf_range().1 as f32;
+            let cur_crf = tab.recipe.crf as f32;
+            self.transcode.crf_slider.update(cx, |st, cx| {
+                st.sync_range_and_value(0.0, max_c, cur_crf, cx);
+            });
+        }
     }
 
     /// Syncs all imperative GPUI setup controls (CRF slider + text inputs) to the active tab.
@@ -1735,7 +1889,7 @@ impl MediaShackApp {
         self.transcode.detail_job_id = None;
         self.transcode.detail_job_record = None;
         self.transcode.preflight_report = None;
-        self.transcode.pending_crf = None;
+        self.transcode.tab_writer_debounce_until = None;
         self.transcode.pending_tab_type = None;
         self.transcode.queue_checked_ids.clear();
         self.transcode.queue_checked_anchor = None;

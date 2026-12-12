@@ -265,7 +265,7 @@ fn sync_parent_dir(path: &Path) {
     let _ = path;
 }
 
-fn path_exists_no_follow(path: &Path) -> Result<bool, String> {
+pub(crate) fn path_exists_no_follow(path: &Path) -> Result<bool, String> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -557,17 +557,25 @@ pub fn fault_tolerant_replace_file(
     // directly (preserving its real filename and Finder/Explorer Put-Back path) before moving
     // the staged replacement into place.
     if use_trash_for_source && same_path && path_exists_no_follow(source_path).unwrap_or(false) {
-        let fp = match expected_source_fp.cloned() {
-            Some(fp) => fp,
-            None => match capture_file_identity(source_path) {
-                Ok(fp) => fp,
-                Err(e) => {
-                    restore_staged(moved_from_staged);
-                    return Err(format!(
-                        "Cannot inspect original before moving to Trash: {e}. Staged output preserved."
-                    ));
+        let fp = match capture_file_identity(source_path) {
+            Ok(actual) => {
+                if let Some(expected) = expected_source_fp {
+                    if !replacement_identity_matches(expected, &actual) {
+                        restore_staged(moved_from_staged);
+                        return Err(
+                            "Original identity changed before moving to Trash; no files were removed."
+                                .into(),
+                        );
+                    }
                 }
-            },
+                actual
+            }
+            Err(e) => {
+                restore_staged(moved_from_staged);
+                return Err(format!(
+                    "Cannot inspect original before moving to Trash: {e}. Staged output preserved."
+                ));
+            }
         };
         if let Err(e) = move_to_recoverable_trash_verified(source_path, &fp) {
             restore_staged(moved_from_staged);
@@ -669,8 +677,15 @@ pub fn fault_tolerant_replace_file(
                 }
                 chosen = src_dir.join(format!("{stem}.orig ({n}).{ext}"));
             }
-            if std::fs::rename(&bak, &chosen).is_ok() {
+            if path_exists_no_follow(&chosen).unwrap_or(true) {
+                chosen = src_dir.join(format!("{stem}.orig-{}.{ext}", uuid::Uuid::new_v4()));
+            }
+            if matches!(atomic_publish_no_replace(&bak, &chosen), PublishOutcome::Published) {
                 return Ok(Some(chosen));
+            }
+            let fallback = src_dir.join(format!("{stem}.orig-{}.{ext}", uuid::Uuid::new_v4()));
+            if matches!(atomic_publish_no_replace(&bak, &fallback), PublishOutcome::Published) {
+                return Ok(Some(fallback));
             }
             return Ok(Some(bak));
         }
@@ -689,17 +704,33 @@ pub fn fault_tolerant_replace_file(
                 ));
             }
         }
-        let _ = remove_file_with_sharing_retry(&bak);
+        remove_file_with_sharing_retry(&bak).map_err(|e| {
+            format!(
+                "Replacement published at {}, but failed removing original backup {}: {e}",
+                final_path.display(),
+                bak.display()
+            )
+        })?;
     } else if !same_path && path_exists_no_follow(source_path).unwrap_or(false) {
         if use_trash_for_source {
-            let fp = match expected_source_fp.cloned() {
-                Some(fp) => fp,
-                None => capture_file_identity(source_path).map_err(|e| {
-                    format!(
+            let fp = match capture_file_identity(source_path) {
+                Ok(actual) => {
+                    if let Some(expected) = expected_source_fp {
+                        if !replacement_identity_matches(expected, &actual) {
+                            return Err(format!(
+                                "Replacement succeeded at {}, but original identity changed before moving to Trash (original kept safely).",
+                                final_path.display()
+                            ));
+                        }
+                    }
+                    actual
+                }
+                Err(e) => {
+                    return Err(format!(
                         "Replacement succeeded at {}, but failed inspecting original before moving to Trash: {e}",
                         final_path.display()
-                    )
-                })?,
+                    ));
+                }
             };
             move_to_recoverable_trash_verified(source_path, &fp).map_err(|e| {
                 format!(
@@ -708,7 +739,13 @@ pub fn fault_tolerant_replace_file(
                 )
             })?;
         } else {
-            let _ = remove_file_with_sharing_retry(source_path);
+            remove_file_with_sharing_retry(source_path).map_err(|e| {
+                format!(
+                    "Replacement succeeded at {}, but failed removing original {}: {e}",
+                    final_path.display(),
+                    source_path.display()
+                )
+            })?;
         }
     }
 
@@ -719,8 +756,14 @@ fn replacement_identity_matches(expected: &SourceFingerprint, actual: &SourceFin
     expected.size_bytes == actual.size_bytes
         && expected.mtime_ns == actual.mtime_ns
         && expected.head_hash == actual.head_hash
-        && (expected.volume_id.is_empty() || expected.volume_id == actual.volume_id)
-        && (expected.file_id.is_empty() || expected.file_id == actual.file_id)
+        && match (expected.sampled_blake3.as_deref(), actual.sampled_blake3.as_deref()) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        }
+        && match (expected.full_blake3.as_deref(), actual.full_blake3.as_deref()) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        }
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -1030,5 +1073,41 @@ mod mount_tests {
         assert_eq!(std::fs::read(&src).unwrap(), b"new-content");
         assert_eq!(std::fs::read(&backup).unwrap(), b"original-content");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replacement_identity_matches_content_without_dev_or_inode_checks() {
+        let a = SourceFingerprint {
+            volume_id: "dev:100".to_string(),
+            file_id: "dev:100:ino:42".to_string(),
+            size_bytes: 4096,
+            mtime_ns: 1_700_000_000_000_000_000,
+            head_hash: "abc123head".to_string(),
+            link_count: 1,
+            sampled_blake3: Some("sample1".to_string()),
+            full_blake3: Some("full1".to_string()),
+        };
+        // Both device ID and inode can change freely as long as content matches.
+        let mut b = a.clone();
+        b.volume_id = "dev:999".to_string();
+        b.file_id = "dev:999:ino:88888".to_string();
+        assert!(replacement_identity_matches(&a, &b));
+
+        // Contradictory content/metadata still fails.
+        let mut diff_size = b.clone();
+        diff_size.size_bytes += 1;
+        assert!(!replacement_identity_matches(&a, &diff_size));
+
+        let mut diff_mtime = b.clone();
+        diff_mtime.mtime_ns += 1;
+        assert!(!replacement_identity_matches(&a, &diff_mtime));
+
+        let mut diff_head = b.clone();
+        diff_head.head_hash = "other".to_string();
+        assert!(!replacement_identity_matches(&a, &diff_head));
+
+        let mut diff_full = b.clone();
+        diff_full.full_blake3 = Some("other-full".to_string());
+        assert!(!replacement_identity_matches(&a, &diff_full));
     }
 }

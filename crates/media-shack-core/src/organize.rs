@@ -101,6 +101,8 @@ pub struct JournalEntry {
     pub dst_file_id: Option<String>,
     #[serde(default)]
     pub status_note: Option<String>,
+    #[serde(default)]
+    pub undone: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -808,34 +810,59 @@ fn apply_rename_transforms(stem: &str, opts: &RenameOptions) -> Result<String, S
     Ok(s)
 }
 
-fn validate_target_path(path: &Path) -> Option<String> {
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    if name.trim().is_empty() {
-        return Some("Resulting filename is empty.".to_string());
-    }
-    if name.ends_with(' ') || name.ends_with('.') {
-        return Some("Filename cannot end with a space or dot on Windows.".to_string());
-    }
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_uppercase();
+fn is_windows_reserved_stem(stem: &str) -> bool {
     const RESERVED: &[&str] = &[
         "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
         "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
     ];
-    if RESERVED.contains(&stem.as_str()) {
-        return Some(format!("Reserved Windows device name: {stem}"));
-    }
-    if name
-        .chars()
-        .any(|c| matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
+    RESERVED.contains(&stem.trim().to_ascii_uppercase().as_str())
+}
+
+fn validate_target_path(path: &Path) -> Option<String> {
+    validate_target_path_for_os(path, cfg!(target_os = "windows"))
+}
+
+fn validate_target_path_for_os(path: &Path, is_windows: bool) -> Option<String> {
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
     {
-        return Some("Filename contains invalid Windows characters.".to_string());
+        return Some("Path traversal ('..') is not allowed.".to_string());
     }
-    if normalize_display_path(path).len() > 255 {
-        return Some("Path exceeds 255 characters.".to_string());
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if name.trim().is_empty() || name == "." || name == ".." {
+        return Some("Resulting filename is empty.".to_string());
+    }
+    if name.contains('\0') {
+        return Some("Filename contains invalid NUL character.".to_string());
+    }
+    if is_windows {
+        if name.ends_with(' ') || name.ends_with('.') {
+            return Some("Filename cannot end with a space or dot on Windows.".to_string());
+        }
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        if is_windows_reserved_stem(stem) {
+            return Some(format!(
+                "Reserved Windows device name: {}",
+                stem.trim().to_ascii_uppercase()
+            ));
+        }
+        if name
+            .chars()
+            .any(|c| matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
+        {
+            return Some("Filename contains invalid Windows characters.".to_string());
+        }
+        if normalize_display_path(path).len() > 255 {
+            return Some("Path exceeds 255 characters.".to_string());
+        }
+    } else {
+        if name.contains('/') {
+            return Some("Filename cannot contain '/'.".to_string());
+        }
+        if name.len() > 255 {
+            return Some("Filename exceeds 255 bytes.".to_string());
+        }
     }
     None
 }
@@ -875,13 +902,11 @@ pub fn preview_batch_rename(
             .unwrap_or_else(|| entry.extension.clone());
 
         let transformed_stem = apply_rename_transforms(&raw_stem, opts)?;
-        let raw_upper = transformed_stem.trim().to_ascii_uppercase();
-        const RESERVED_NAMES: &[&str] = &[
-            "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
-            "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-        ];
-        let reserved_err = if RESERVED_NAMES.contains(&raw_upper.as_str()) {
-            Some(format!("Reserved Windows device name: {raw_upper}"))
+        let reserved_err = if cfg!(target_os = "windows") && is_windows_reserved_stem(&transformed_stem) {
+            Some(format!(
+                "Reserved Windows device name: {}",
+                transformed_stem.trim().to_ascii_uppercase()
+            ))
         } else {
             None
         };
@@ -1361,22 +1386,15 @@ fn execute_batch_file_operations_bound(
     bound_items: &[PlannedBatchItemBound],
     op_summary: &str,
 ) -> Result<BatchOpExecResult, String> {
-    if let Some(bad) = bound_items
-        .iter()
-        .find(|b| b.item.validation_error.is_some())
-    {
-        return Err(bad
-            .item
-            .validation_error
-            .clone()
-            .unwrap_or_else(|| "Validation error in batch preview".to_string()));
-    }
-
     let op_id = Uuid::new_v4().to_string();
+    let mut errors: Vec<String> = bound_items
+        .iter()
+        .filter_map(|b| b.item.validation_error.as_ref().map(|e| format!("{}: {e}", b.item.old_path)))
+        .collect();
     let active_bounds: Vec<(usize, &PlannedBatchItemBound)> = bound_items
         .iter()
         .enumerate()
-        .filter(|(_, b)| b.item.old_path != b.item.new_path)
+        .filter(|(_, b)| b.item.validation_error.is_none() && b.item.old_path != b.item.new_path)
         .collect();
 
     // Persist complete per-item plan journal BEFORE any filesystem mutation; abort if journaling fails.
@@ -1407,7 +1425,6 @@ fn execute_batch_file_operations_bound(
 
     let mut journal: Vec<JournalEntry> = Vec::new();
     let mut succeeded = 0usize;
-    let mut errors = Vec::new();
 
     // Separate same-volume moves (staged via private temp names to break cycles) vs cross-volume moves vs copies
     let mut staged_same_vol: Vec<(usize, &PlannedBatchItemBound, PathBuf)> = Vec::new();
@@ -1444,8 +1461,8 @@ fn execute_batch_file_operations_bound(
                 continue;
             }
         };
-        if !b.src_file_id.is_empty()
-            && (src_fp.file_id != b.src_file_id || src_fp.head_hash != b.src_head_hash)
+        if b.src_size > 0
+            && (src_fp.size_bytes != b.src_size || src_fp.head_hash != b.src_head_hash)
         {
             let msg = format!(
                 "Source file changed since preview ({}); left untouched.",
@@ -1546,6 +1563,7 @@ fn execute_batch_file_operations_bound(
                             src_file_id: Some(src_fp.file_id.clone()),
                             dst_file_id: dst_fid,
                             status_note: Some("Copied; original retained".to_string()),
+                            undone: false,
                         });
                         errors.push(format!("{}: {reason}", it.new_path));
                         continue;
@@ -1575,6 +1593,7 @@ fn execute_batch_file_operations_bound(
                         src_file_id: Some(src_fp.file_id.clone()),
                         dst_file_id: dst_fid,
                         status_note: metadata_error,
+                        undone: false,
                     });
                     succeeded += 1;
                 }
@@ -1651,6 +1670,9 @@ fn execute_batch_file_operations_bound(
             PublishOutcome::Published => {
                 let dst_fp = capture_file_identity(dst).ok();
                 let dst_fid = dst_fp.as_ref().map(|f| f.file_id.clone());
+                let content_hash = capture_file_identity_with_blake3(dst)
+                    .ok()
+                    .and_then(|fp| fp.full_blake3);
                 let sync_error = sync_jobs_after_file_move(db, &it.old_path, dst, dst_fp.as_ref()).err();
                 let catalog_error = update_catalog_location_after_move(db, &it.file_key, &it.old_path, dst).err();
                 let metadata_error = sync_error.or(catalog_error).map(|e| format!("File moved, but library references need repair: {e}"));
@@ -1669,26 +1691,44 @@ fn execute_batch_file_operations_bound(
                     op_kind: it.op_kind.clone(),
                     from_path: it.old_path.clone(),
                     to_path: it.new_path.clone(),
-                    blake3_hash: None,
+                    blake3_hash: content_hash,
                     cross_volume: false,
                     src_volume_id: Some(b.src_volume_id.clone()).filter(|s| !s.is_empty()),
                     src_file_id: Some(b.src_file_id.clone()).filter(|s| !s.is_empty()),
                     dst_file_id: dst_fid,
                     status_note: metadata_error,
+                    undone: false,
                 });
                 succeeded += 1;
             }
             PublishOutcome::DestinationExists => {
-                let _ = atomic_publish_no_replace(&tmp, old_p);
-                let msg = format!(
-                    "Destination appeared concurrently at {}; original restored.",
-                    it.new_path
-                );
+                let restored = matches!(atomic_publish_no_replace(&tmp, old_p), PublishOutcome::Published);
+                let (phase, staging, msg) = if restored {
+                    (
+                        "rolled_back",
+                        None,
+                        format!(
+                            "Destination appeared concurrently at {}; original restored.",
+                            it.new_path
+                        ),
+                    )
+                } else {
+                    (
+                        "stranded_staged",
+                        Some(tmp.to_string_lossy().to_string()),
+                        format!(
+                            "Destination appeared concurrently at {} and rollback to {} failed; original file is preserved at {}",
+                            it.new_path,
+                            it.old_path,
+                            tmp.display()
+                        ),
+                    )
+                };
                 let _ = db.update_file_op_journal_phase(
                     &op_id,
                     idx,
-                    "rolled_back",
-                    None,
+                    phase,
+                    staging.as_deref(),
                     None,
                     None,
                     Some(&msg),
@@ -1696,13 +1736,30 @@ fn execute_batch_file_operations_bound(
                 errors.push(msg);
             }
             PublishOutcome::Error(e) => {
-                let _ = atomic_publish_no_replace(&tmp, old_p);
-                let msg = format!("Commit no-replace rename failed for {}: {e}", it.new_path);
+                let restored = matches!(atomic_publish_no_replace(&tmp, old_p), PublishOutcome::Published);
+                let (phase, staging, msg) = if restored {
+                    (
+                        "rolled_back",
+                        None,
+                        format!("Commit no-replace rename failed for {}: {e}", it.new_path),
+                    )
+                } else {
+                    (
+                        "stranded_staged",
+                        Some(tmp.to_string_lossy().to_string()),
+                        format!(
+                            "Commit no-replace rename failed for {} ({e}) and rollback to {} failed; original file is preserved at {}",
+                            it.new_path,
+                            it.old_path,
+                            tmp.display()
+                        ),
+                    )
+                };
                 let _ = db.update_file_op_journal_phase(
                     &op_id,
                     idx,
-                    "rolled_back",
-                    None,
+                    phase,
+                    staging.as_deref(),
                     None,
                     None,
                     Some(&msg),
@@ -1716,8 +1773,22 @@ fn execute_batch_file_operations_bound(
         let it = &b.item;
         let src = Path::new(&it.old_path);
         let dst = Path::new(&it.new_path);
-        let src_fp = capture_file_identity(src).ok();
-        match copy_and_verify_blake3(src, dst, src_fp.as_ref()) {
+        let src_fp = match capture_file_identity(src) {
+            Ok(fp) if b.src_size == 0 || (fp.size_bytes == b.src_size && fp.head_hash == b.src_head_hash) => fp,
+            Ok(_) => {
+                let msg = format!("Source file changed since preview ({}); copy skipped.", it.old_path);
+                let _ = db.update_file_op_journal_phase(&op_id, idx, "failed", None, None, None, Some(&msg));
+                errors.push(msg);
+                continue;
+            }
+            Err(e) => {
+                let msg = format!("Missing or unreadable source {}: {e}", it.old_path);
+                let _ = db.update_file_op_journal_phase(&op_id, idx, "failed", None, None, None, Some(&msg));
+                errors.push(msg);
+                continue;
+            }
+        };
+        match copy_and_verify_blake3(src, dst, Some(&src_fp)) {
             Ok(hash) => {
                 let dst_fid = capture_file_identity(dst).ok().map(|f| f.file_id);
                 let _ = db.update_file_op_journal_phase(
@@ -1736,10 +1807,11 @@ fn execute_batch_file_operations_bound(
                     to_path: it.new_path.clone(),
                     blake3_hash: Some(hash),
                     cross_volume: it.cross_volume,
-                    src_volume_id: src_fp.as_ref().map(|f| f.volume_id.clone()),
-                    src_file_id: src_fp.as_ref().map(|f| f.file_id.clone()),
+                    src_volume_id: Some(src_fp.volume_id.clone()),
+                    src_file_id: Some(src_fp.file_id.clone()),
                     dst_file_id: dst_fid,
                     status_note: None,
+                    undone: false,
                 });
                 succeeded += 1;
             }
@@ -1893,7 +1965,7 @@ pub fn list_operation_history(db: &Database) -> Result<Vec<OperationHistoryRecor
 }
 
 pub fn undo_operation(db: &Database, operation_id: &str) -> Result<BatchOpExecResult, String> {
-    let rec = list_operation_history(db)?
+    let mut rec = list_operation_history(db)?
         .into_iter()
         .find(|o| o.id == operation_id)
         .ok_or_else(|| "Operation history record not found.".to_string())?;
@@ -1903,9 +1975,13 @@ pub fn undo_operation(db: &Database, operation_id: &str) -> Result<BatchOpExecRe
 
     let mut succeeded = 0usize;
     let mut errors = Vec::new();
+    let mut undone_indices: HashSet<usize> = HashSet::new();
 
     // Check conflicts before mutating
-    for entry in rec.entries.iter().rev() {
+    for (idx, entry) in rec.entries.iter().enumerate().rev() {
+        if entry.undone {
+            continue;
+        }
         let to_p = Path::new(&entry.to_path);
         let from_p = Path::new(&entry.from_path);
         if !to_long_fs_path(to_p).exists() {
@@ -1956,7 +2032,10 @@ pub fn undo_operation(db: &Database, operation_id: &str) -> Result<BatchOpExecRe
             }
             // Dispose of the eligible copy via recoverable OS Trash only
             match move_to_recoverable_trash_verified(to_p, &dst_fp) {
-                Ok(()) => succeeded += 1,
+                Ok(()) => {
+                    undone_indices.insert(idx);
+                    succeeded += 1;
+                }
                 Err(e) => errors.push(format!(
                     "Recoverable Trash unavailable for copy {} ({e}); copy kept.",
                     entry.to_path
@@ -1969,7 +2048,7 @@ pub fn undo_operation(db: &Database, operation_id: &str) -> Result<BatchOpExecRe
         let in_cycle_src = rec
             .entries
             .iter()
-            .any(|other| other.to_path.eq_ignore_ascii_case(&entry.from_path));
+            .any(|other| !other.undone && other.to_path.eq_ignore_ascii_case(&entry.from_path));
         if path_exists_case_aware(from_p) && !in_cycle_src {
             errors.push(format!(
                 "Undo conflict: original path {} is now occupied; keeping moved file at {}.",
@@ -1979,14 +2058,17 @@ pub fn undo_operation(db: &Database, operation_id: &str) -> Result<BatchOpExecRe
         }
     }
 
-    if !errors.is_empty() && succeeded == 0 && rec.entries.iter().any(|e| e.op_kind != "copy") {
+    if !errors.is_empty()
+        && succeeded == 0
+        && rec.entries.iter().any(|e| !e.undone && e.op_kind != "copy")
+    {
         return Err(errors.join("\n"));
     }
 
     // Reverse non-copy moves safely via no-replace staging (handles rename cycles)
-    let mut staged_undo: Vec<(&JournalEntry, PathBuf)> = Vec::new();
-    for entry in rec.entries.iter().rev() {
-        if entry.op_kind == "copy" {
+    let mut staged_undo: Vec<(usize, PathBuf)> = Vec::new();
+    for (idx, entry) in rec.entries.iter().enumerate().rev() {
+        if entry.undone || entry.op_kind == "copy" {
             continue;
         }
         let to_p = Path::new(&entry.to_path);
@@ -1997,27 +2079,65 @@ pub fn undo_operation(db: &Database, operation_id: &str) -> Result<BatchOpExecRe
         let in_cycle_src = rec
             .entries
             .iter()
-            .any(|other| other.to_path.eq_ignore_ascii_case(&entry.from_path));
+            .any(|other| !other.undone && other.to_path.eq_ignore_ascii_case(&entry.from_path));
         if path_exists_case_aware(from_p) && !in_cycle_src {
             continue;
         }
         let Ok(cur_fp) = capture_file_identity(to_p) else {
             continue;
         };
-        if let Some(ref exp_fid) = entry.dst_file_id {
-            if &cur_fp.file_id != exp_fid {
+        if let Some(ref expected_hash) = entry.blake3_hash {
+            let content_matches = capture_file_identity_with_blake3(to_p)
+                .ok()
+                .and_then(|fp| fp.full_blake3)
+                .as_deref()
+                == Some(expected_hash.as_str());
+            if !content_matches {
                 errors.push(format!(
-                    "File identity at {} changed; refusing Undo.",
+                    "File content at {} changed; refusing Undo.",
                     entry.to_path
                 ));
                 continue;
+            }
+        } else if let Some(ref exp_fid) = entry.dst_file_id {
+            if &cur_fp.file_id != exp_fid {
+                let journal_content_matches = db
+                    .lock_conn()
+                    .ok()
+                    .and_then(|conn| {
+                        conn.query_row(
+                            "SELECT src_size, src_head_hash FROM file_op_journal WHERE op_id = ?1 AND to_path = ?2 LIMIT 1",
+                            params![operation_id, entry.to_path],
+                            |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<String>>(1)?)),
+                        )
+                        .optional()
+                        .ok()
+                        .flatten()
+                    })
+                    .is_some_and(|(sz, hh)| {
+                        sz.map(|s| s as u64) == Some(cur_fp.size_bytes)
+                            && hh.as_deref() == Some(cur_fp.head_hash.as_str())
+                    });
+                if !journal_content_matches {
+                    errors.push(format!(
+                        "File at {} changed; refusing Undo without content evidence.",
+                        entry.to_path
+                    ));
+                    continue;
+                }
             }
         }
         if entry.cross_volume {
             match copy_and_verify_blake3(to_p, from_p, Some(&cur_fp)) {
                 Ok(_) => {
                     let from_fp = capture_file_identity(from_p).ok();
-                    let _ = std::fs::remove_file(to_long_fs_path(to_p));
+                    if let Err(e) = std::fs::remove_file(to_long_fs_path(to_p)) {
+                        errors.push(format!(
+                            "Undo copied back to {}, but failed removing moved copy {}: {e}",
+                            from_p.display(),
+                            to_p.display()
+                        ));
+                    }
                     if let Err(e) = sync_jobs_after_file_move(db, &entry.to_path, from_p, from_fp.as_ref()) {
                         errors.push(format!("Undo moved file to {}, but job references need repair: {e}", from_p.display()));
                     }
@@ -2029,6 +2149,7 @@ pub fn undo_operation(db: &Database, operation_id: &str) -> Result<BatchOpExecRe
                     ) {
                         errors.push(format!("Undo moved file to {}, but catalog reference needs repair: {e}", from_p.display()));
                     }
+                    undone_indices.insert(idx);
                     succeeded += 1;
                 }
                 Err(e) => errors.push(format!("Undo cross-volume move failed: {e}")),
@@ -2036,7 +2157,7 @@ pub fn undo_operation(db: &Database, operation_id: &str) -> Result<BatchOpExecRe
         } else {
             let tmp = to_p.with_file_name(format!(".mediashack-undo-{}", Uuid::new_v4()));
             match atomic_publish_no_replace(to_p, &tmp) {
-                PublishOutcome::Published => staged_undo.push((entry, tmp)),
+                PublishOutcome::Published => staged_undo.push((idx, tmp)),
                 PublishOutcome::DestinationExists | PublishOutcome::Error(_) => {
                     errors.push(format!("Undo stage failed for {}", entry.to_path));
                 }
@@ -2044,7 +2165,8 @@ pub fn undo_operation(db: &Database, operation_id: &str) -> Result<BatchOpExecRe
         }
     }
 
-    for (entry, tmp) in staged_undo {
+    for (idx, tmp) in staged_undo {
+        let entry = &rec.entries[idx];
         let from_p = Path::new(&entry.from_path);
         match atomic_publish_no_replace(&tmp, from_p) {
             PublishOutcome::Published => {
@@ -2055,6 +2177,7 @@ pub fn undo_operation(db: &Database, operation_id: &str) -> Result<BatchOpExecRe
                 if let Err(e) = update_catalog_location_after_move(db, &entry.file_key, &entry.to_path, from_p) {
                     errors.push(format!("Undo moved file to {}, but catalog reference needs repair: {e}", from_p.display()));
                 }
+                undone_indices.insert(idx);
                 succeeded += 1;
             }
             PublishOutcome::DestinationExists => {
@@ -2071,15 +2194,21 @@ pub fn undo_operation(db: &Database, operation_id: &str) -> Result<BatchOpExecRe
         }
     }
 
+    for idx in undone_indices {
+        if let Some(entry) = rec.entries.get_mut(idx) {
+            entry.undone = true;
+        }
+    }
+    let updated_entries_json = serde_json::to_string(&rec.entries).map_err(|e| e.to_string())?;
     let conn = db.lock_conn()?;
-    let new_state = if errors.is_empty() {
+    let new_state = if errors.is_empty() && rec.entries.iter().all(|e| e.undone) {
         "undone"
     } else {
         "partial"
     };
     conn.execute(
-        "UPDATE operation_history SET state = ?1, undone_at = ?2 WHERE id = ?3",
-        params![new_state, Utc::now().timestamp(), operation_id],
+        "UPDATE operation_history SET entries_json = ?1, state = ?2, undone_at = ?3 WHERE id = ?4",
+        params![updated_entries_json, new_state, Utc::now().timestamp(), operation_id],
     )
     .map_err(|e| e.to_string())?;
 
@@ -2132,10 +2261,10 @@ pub fn reconcile_organizer_on_launch(db: &Database) -> Result<(), String> {
                 .is_some_and(|actual| expected == &actual.file_id)
         });
         let matches_same_volume_source = !row.cross_volume
-            && row.src_file_id.as_ref().is_some_and(|expected| {
-                dest_identity
-                    .as_ref()
-                    .is_some_and(|actual| expected == &actual.file_id)
+            && dest_identity.as_ref().is_some_and(|actual| {
+                row.src_file_id.as_deref() == Some(actual.file_id.as_str())
+                    || (row.src_size == Some(actual.size_bytes)
+                        && row.src_head_hash.as_deref() == Some(actual.head_hash.as_str()))
             });
         let matches_recorded_content = row.blake3_hash.as_deref().is_some_and(|expected| {
             capture_file_identity_with_blake3(to_p)
@@ -2174,6 +2303,7 @@ pub fn reconcile_organizer_on_launch(db: &Database) -> Result<(), String> {
                     src_file_id: row.src_file_id.clone(),
                     dst_file_id,
                     status_note: Some("Recovered after interruption; review before undo.".to_string()),
+                    undone: false,
                 });
         }
         let _ = db.update_file_op_journal_phase(
@@ -2839,5 +2969,33 @@ mod interruption_tests {
         assert!(from.is_file());
         assert!(!to.exists());
         let _ = std::fs::remove_dir_all(scratch);
+    }
+
+    #[test]
+    fn validate_target_path_separates_os_rules_and_blocks_traversal_always() {
+        let traversal = Path::new("/media/../escape/clip.mp4");
+        assert!(validate_target_path_for_os(traversal, false).is_some());
+        assert!(validate_target_path_for_os(traversal, true).is_some());
+
+        let reserved = Path::new("/media/CON.mp4");
+        assert!(validate_target_path_for_os(reserved, false).is_none());
+        assert!(validate_target_path_for_os(reserved, true).is_some());
+
+        let trailing_space = Path::new("/media/clip .mp4");
+        assert!(validate_target_path_for_os(trailing_space, false).is_none());
+        let trailing_dot = Path::new("/media/clip.");
+        assert!(validate_target_path_for_os(trailing_dot, false).is_none());
+        assert!(validate_target_path_for_os(trailing_dot, true).is_some());
+
+        let long_path = format!("/media/{}/clip.mp4", "a".repeat(260));
+        assert!(validate_target_path_for_os(Path::new(&long_path), false).is_none());
+        assert!(validate_target_path_for_os(Path::new(&long_path), true).is_some());
+
+        let too_long_name = format!("/media/{}.mp4", "b".repeat(255));
+        assert!(validate_target_path_for_os(Path::new(&too_long_name), false).is_some());
+
+        let colon = Path::new("/media/Scene: 01.mp4");
+        assert!(validate_target_path_for_os(colon, false).is_none());
+        assert!(validate_target_path_for_os(colon, true).is_some());
     }
 }

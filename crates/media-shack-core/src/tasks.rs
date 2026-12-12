@@ -649,53 +649,68 @@ impl TaskManager {
     }
 
     pub fn pause_task(&self, task_id: &str) -> Result<(), String> {
+        let changed = {
+            let conn = self.db.lock_conn()?;
+            conn.execute(
+                "UPDATE analysis_jobs SET state = 'paused', updated_at = ?1
+                 WHERE id = ?2 AND state IN ('queued', 'running')",
+                params![Utc::now().timestamp(), task_id],
+            )
+            .map_err(|e| e.to_string())?
+        };
+        if changed == 0 {
+            return Err("Task is not running or queued and cannot be paused.".to_string());
+        }
         if let Ok(pf) = self.pause_flags.lock() {
             if let Some(flag) = pf.get(task_id) {
                 flag.store(true, Ordering::Relaxed);
             }
         }
-        let conn = self.db.lock_conn()?;
-        conn.execute(
-            "UPDATE analysis_jobs SET state = 'paused', updated_at = ?1
-             WHERE id = ?2 AND state IN ('queued', 'running')",
-            params![Utc::now().timestamp(), task_id],
-        )
-        .map_err(|e| e.to_string())?;
         self.notify_waiters();
         Ok(())
     }
 
     pub fn resume_task(&self, task_id: &str) -> Result<(), String> {
+        let changed = {
+            let conn = self.db.lock_conn()?;
+            conn.execute(
+                "UPDATE analysis_jobs SET state = 'running', updated_at = ?1
+                 WHERE id = ?2 AND state = 'paused'",
+                params![Utc::now().timestamp(), task_id],
+            )
+            .map_err(|e| e.to_string())?
+        };
+        if changed == 0 {
+            return Err("Task is not paused and cannot be resumed.".to_string());
+        }
         if let Ok(pf) = self.pause_flags.lock() {
             if let Some(flag) = pf.get(task_id) {
                 flag.store(false, Ordering::Relaxed);
             }
         }
-        let conn = self.db.lock_conn()?;
-        conn.execute(
-            "UPDATE analysis_jobs SET state = 'running', updated_at = ?1
-             WHERE id = ?2 AND state = 'paused'",
-            params![Utc::now().timestamp(), task_id],
-        )
-        .map_err(|e| e.to_string())?;
         self.notify_waiters();
         Ok(())
     }
 
     pub fn cancel_task(&self, task_id: &str) -> Result<(), String> {
+        let now = Utc::now().timestamp();
+        let changed = {
+            let conn = self.db.lock_conn()?;
+            conn.execute(
+                "UPDATE analysis_jobs SET state = 'canceled', updated_at = ?1, completed_at = COALESCE(completed_at, ?1)
+                 WHERE id = ?2 AND state NOT IN ('completed', 'failed', 'canceled')",
+                params![now, task_id],
+            )
+            .map_err(|e| e.to_string())?
+        };
+        if changed == 0 {
+            return Err("Task is already finished or could not be found.".to_string());
+        }
         if let Ok(cf) = self.cancel_flags.lock() {
             if let Some(flag) = cf.get(task_id) {
                 flag.store(true, Ordering::Relaxed);
             }
         }
-        let now = Utc::now().timestamp();
-        let conn = self.db.lock_conn()?;
-        conn.execute(
-            "UPDATE analysis_jobs SET state = 'canceled', updated_at = ?1, completed_at = COALESCE(completed_at, ?1)
-             WHERE id = ?2 AND state NOT IN ('completed', 'failed', 'canceled')",
-            params![now, task_id],
-        )
-        .map_err(|e| e.to_string())?;
         self.notify_waiters();
         Ok(())
     }
@@ -729,17 +744,26 @@ impl TaskManager {
         Ok(())
     }
 
-    /// Reconcile any background analysis tasks that were left `running` on unexpected exit.
+    /// Reconcile any background analysis tasks left `running`, `queued`, or `paused`
+    /// on unexpected exit so no orphaned zombie rows remain without live workers.
     pub fn reconcile_interrupted_tasks_on_launch(&self) -> Result<usize, String> {
+        let now = Utc::now().timestamp();
         let conn = self.db.lock_conn()?;
-        let updated = conn
+        let queued_updated = conn
             .execute(
-                "UPDATE analysis_jobs SET state = 'interrupted', error_message = 'Interrupted by previous exit — start a fresh attempt to retry', updated_at = ?1
-                 WHERE state IN ('running', 'queued')",
-                params![Utc::now().timestamp()],
+                "UPDATE analysis_jobs SET state = 'interrupted', error_message = 'Did not start before previous exit — re-run from its workspace to start a fresh attempt', updated_at = ?1
+                 WHERE state = 'queued'",
+                params![now],
             )
             .map_err(|e| e.to_string())?;
-        Ok(updated)
+        let active_updated = conn
+            .execute(
+                "UPDATE analysis_jobs SET state = 'interrupted', error_message = 'Interrupted by previous exit — re-run from its workspace to start a fresh attempt', updated_at = ?1
+                 WHERE state IN ('running', 'paused')",
+                params![now],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(queued_updated + active_updated)
     }
 
     /// Acquire a per-volume HDD I/O lock if storage_kind is mechanical/unknown, serializing heavy random-access ops on HDDs.
@@ -960,19 +984,34 @@ mod tests {
             )
             .unwrap();
 
+        let paused = tm
+            .enqueue_task("ocr_analyze", "ocr", vec![], 5, "cpu", serde_json::json!({}))
+            .unwrap();
+        tm.update_task_progress(&paused.id, "running", 15.0, None, None)
+            .unwrap();
+        tm.pause_task(&paused.id).unwrap();
+
         let count = tm.reconcile_interrupted_tasks_on_launch().unwrap();
-        assert_eq!(count, 2);
+        assert_eq!(count, 3);
 
         let tasks = tm.list_tasks().unwrap();
-        for id in [&running.id, &queued.id] {
+        for id in [&running.id, &queued.id, &paused.id] {
             let rec = tasks.iter().find(|t| &t.id == id).unwrap();
             assert_eq!(rec.state, "interrupted");
-            assert!(rec
-                .error_message
-                .as_deref()
-                .unwrap_or("")
-                .contains("Interrupted"));
+            let msg = rec.error_message.as_deref().unwrap_or("");
+            assert!(
+                msg.contains("re-run from its workspace"),
+                "expected honest recovery hint, got: {msg}"
+            );
         }
+        let queued_rec = tasks.iter().find(|t| t.id == queued.id).unwrap();
+        assert!(queued_rec.error_message.as_deref().unwrap_or("").contains("Did not start"));
+
+        // Invalid state transitions must return Err instead of silent Ok(())
+        assert!(tm.pause_task(&running.id).is_err());
+        assert!(tm.resume_task(&paused.id).is_err());
+        tm.cancel_task(&running.id).unwrap();
+        assert!(tm.cancel_task(&running.id).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -11,13 +11,15 @@ pub use enqueue::{
 pub use file_ops::{
     batch_resolve_staged_publish_in_scheduler, build_staged_output_info,
     delete_job_outputs_in_scheduler, delete_job_sources_in_scheduler,
-    delete_single_job_output_in_db, execute_single_job_resolution, rename_job_source_in_scheduler,
+    delete_single_job_output_in_db, delete_single_job_output_in_db_with_review,
+    execute_single_job_resolution, rename_job_source_in_scheduler,
     replace_original_with_completed_output_in_db,
     replace_original_with_completed_output_in_db_with_options,
     replace_original_with_completed_output_in_db_with_backup_options,
     replace_original_with_completed_output_in_db_with_probe,
+    replace_original_with_completed_output_in_db_with_review,
     revert_jobs_to_original_in_scheduler, revert_single_job_in_db,
-    trash_selected_originals_in_scheduler, BatchJobOutcomes,
+    revert_single_job_in_db_with_review, trash_selected_originals_in_scheduler, BatchJobOutcomes,
 };
 pub use mutations::{
     check_close_status_in_scheduler, requeue_job_with_recipe_in_scheduler, resume_job_in_scheduler,
@@ -53,6 +55,8 @@ pub struct StartQueueResponse {
     pub consent_jobs: Vec<JobRecord>,
     pub consent_total_bytes: u64,
     pub destination_root: Option<String>,
+    #[serde(default)]
+    pub skipped_errors: Vec<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -81,25 +85,6 @@ pub(super) fn ffmpeg_from_scheduler(sched: &Scheduler) -> Option<PathBuf> {
     sched
         .ensure_valid_tool_capabilities()
         .map(|c| PathBuf::from(&c.ffmpeg_path))
-}
-
-pub(super) fn apply_queue_config_to_job(
-    q: &QueueTab,
-    job: &mut JobRecord,
-    reserved: &mut HashSet<String>,
-    ffprobe_opt: Option<&PathBuf>,
-    force_ready_on_ok: bool,
-    preserve_existing_dest_reservation: bool,
-) -> Result<(), String> {
-    apply_config_and_recipe_to_job(
-        q,
-        &q.recipe,
-        job,
-        reserved,
-        ffprobe_opt,
-        force_ready_on_ok,
-        preserve_existing_dest_reservation,
-    )
 }
 
 pub(super) fn clear_stale_job_attempt_state(job: &mut JobRecord, clear_compat: bool) {

@@ -1,5 +1,5 @@
 use super::{
-    apply_queue_config_to_job, clear_stale_job_attempt_state, delete_single_job_output_in_db,
+    apply_config_and_recipe_to_job, clear_stale_job_attempt_state, delete_single_job_output_in_db,
     StartQueueResponse,
 };
 use crate::cleanup::record_batch_cleanup_consent;
@@ -241,56 +241,177 @@ pub(super) fn repair_aliased_template_destinations(
     Ok(changed)
 }
 
+/// Validates output path safety and destination write permissions for a single job.
+pub(super) fn validate_single_job_preflight(
+    j: &JobRecord,
+    seen_dirs: &mut HashMap<PathBuf, DestinationCapabilities>,
+) -> Result<(), String> {
+    let src = Path::new(&j.source_path);
+    if !src.is_file() {
+        return Err(format!(
+            "Source file missing before start: {}",
+            j.source_path
+        ));
+    }
+    let dst = Path::new(&j.destination_path);
+    if j.output_mode == OutputMode::TemplateFolder && dst == src {
+        return Err(format!(
+            "Output path aliases source for '{}'. Switch to Replace Original mode or adjust template.",
+            j.source_rel_path
+        ));
+    }
+    if j.output_mode == OutputMode::ReplaceOriginal
+        && dst.exists()
+        && !crate::platform::paths_refer_to_same_file(src, dst)
+    {
+        return Err(format!(
+            "Destination '{}' already exists as a different sibling file for '{}'. Refusing to overwrite unrelated file; switch output folder or choose a distinct filename.",
+            dst.display(),
+            j.source_rel_path
+        ));
+    }
+    let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+    let caps = if let Some(c) = seen_dirs.get(parent) {
+        c.clone()
+    } else {
+        match destination_capabilities(parent) {
+            Ok(c) => {
+                seen_dirs.insert(parent.to_path_buf(), c.clone());
+                c
+            }
+            Err(e) => {
+                return Err(format!(
+                    "Destination '{}' is unavailable or cannot be inspected: {e}",
+                    parent.display()
+                ));
+            }
+        }
+    };
+    if caps.is_read_only || !caps.is_writable {
+        return Err(format!(
+            "Destination '{}' on {} ({}) is read-only or not writable.",
+            parent.display(),
+            caps.mount_point,
+            caps.fs_type
+        ));
+    }
+    Ok(())
+}
+
 /// Validates output path safety and destination write permissions before starting jobs.
 pub fn validate_preflight_before_run(q: &QueueTab, jobs: &[&JobRecord]) -> Result<(), String> {
     apply_output_regex_to_stem("check", &q.output_config)?;
     let mut seen_dirs: HashMap<PathBuf, DestinationCapabilities> = HashMap::new();
     for j in jobs {
-        let src = Path::new(&j.source_path);
-        if !src.is_file() {
-            return Err(format!(
-                "Source file missing before start: {}",
-                j.source_path
-            ));
-        }
-        let dst = Path::new(&j.destination_path);
-        if j.output_mode == OutputMode::TemplateFolder && dst == src {
-            return Err(format!(
-                "Output path aliases source for '{}'. Switch to Replace Original mode or adjust template.",
-                j.source_rel_path
-            ));
-        }
-        if j.output_mode == OutputMode::ReplaceOriginal
-            && dst.exists()
-            && !crate::platform::paths_refer_to_same_file(src, dst)
-        {
-            return Err(format!(
-                "Destination '{}' already exists as a different sibling file for '{}'. Refusing to overwrite unrelated file; switch output folder or choose a distinct filename.",
-                dst.display(),
-                j.source_rel_path
-            ));
-        }
-        let parent = dst.parent().unwrap_or_else(|| Path::new("."));
-        let caps = if let Some(c) = seen_dirs.get(parent) {
-            Some(c.clone())
-        } else if let Ok(c) = destination_capabilities(parent) {
-            seen_dirs.insert(parent.to_path_buf(), c.clone());
-            Some(c)
-        } else {
-            None
-        };
-        if let Some(c) = caps {
-            if c.is_read_only || !c.is_writable {
+        validate_single_job_preflight(j, &mut seen_dirs)?;
+    }
+    Ok(())
+}
+
+pub(super) struct RequeueSourceResolution {
+    pub path: PathBuf,
+    pub used_output_fallback: bool,
+    pub protect_only_good_copy: bool,
+}
+
+/// Resolves the existing file to use when re-queuing a job as a new variant.
+/// Always prefers the current file at `source_path` (even if a prior row was marked
+/// `Trashed` or `ReplaceOriginal`). Only auto-falls back to `destination_path` when
+/// the original was intentionally trashed/replaced or `allow_output_fallback` is true.
+pub(super) fn resolve_requeue_source_for_job(
+    job: &JobRecord,
+) -> Result<RequeueSourceResolution, String> {
+    resolve_requeue_source_for_job_with_fallback(job, false)
+}
+
+pub(super) fn resolve_requeue_source_for_job_with_fallback(
+    job: &JobRecord,
+    allow_output_fallback: bool,
+) -> Result<RequeueSourceResolution, String> {
+    let src = Path::new(&job.source_path);
+    if src.is_file() {
+        let protect_only_good_copy = job.cleanup_outcome == CleanupOutcome::Trashed
+            || (job.status == JobStatus::Completed
+                && job.output_mode == OutputMode::ReplaceOriginal
+                && job.destination_path == job.source_path);
+        return Ok(RequeueSourceResolution {
+            path: src.to_path_buf(),
+            used_output_fallback: false,
+            protect_only_good_copy,
+        });
+    }
+    if job.status == JobStatus::Completed {
+        let dest_trimmed = job.destination_path.trim();
+        if !dest_trimmed.is_empty() {
+            let dest = Path::new(dest_trimmed);
+            if dest.is_file() {
+                let intentional_replacement = job.cleanup_outcome == CleanupOutcome::Trashed
+                    || (job.output_mode == OutputMode::ReplaceOriginal
+                        && job.destination_path == job.source_path);
+                if allow_output_fallback || intentional_replacement {
+                    return Ok(RequeueSourceResolution {
+                        path: dest.to_path_buf(),
+                        used_output_fallback: true,
+                        protect_only_good_copy: true,
+                    });
+                }
                 return Err(format!(
-                    "Destination '{}' on {} ({}) is read-only or not writable.",
-                    parent.display(),
-                    c.mount_point,
-                    c.fs_type
+                    "Original source '{}' is missing, while completed output '{}' still exists. Reconnect the original source drive or explicitly confirm re-encoding from the completed output.",
+                    job.source_path, dest_trimmed
                 ));
             }
         }
     }
-    Ok(())
+    Err(format!(
+        "Source file is missing ({}); cannot re-queue without an existing file.",
+        job.source_path
+    ))
+}
+
+/// Refreshes a cloned job row's source path, fingerprint, size, and stale probe/plan
+/// against the resolved current file so duplicate checks and encoding always inspect
+/// the real file on disk.
+pub(super) fn refresh_cloned_source_metadata(
+    updated: &mut JobRecord,
+    resolved: &RequeueSourceResolution,
+) {
+    let prev_fp = updated.source_fingerprint.clone();
+    updated.source_path = resolved.path.to_string_lossy().to_string();
+    if resolved.used_output_fallback {
+        if let Some(name) = resolved.path.file_name().and_then(|n| n.to_str()) {
+            if !name.is_empty() {
+                updated.source_rel_path = name.to_string();
+            }
+        }
+    }
+    let fresh_fp = crate::platform::capture_file_identity(&resolved.path).ok();
+    let fp_changed = match (prev_fp.as_ref(), fresh_fp.as_ref()) {
+        (Some(old), Some(new)) => !crate::scheduler::source_fingerprint_matches(old, new),
+        _ => false,
+    };
+    let must_refresh = resolved.protect_only_good_copy || resolved.used_output_fallback || fp_changed;
+    if let Some(mut fp) = fresh_fp {
+        if !must_refresh {
+            if let Some(old_b3) = prev_fp.and_then(|p| p.full_blake3) {
+                fp.full_blake3 = Some(old_b3);
+            }
+        }
+        updated.input_bytes = fp.size_bytes;
+        updated.source_fingerprint = Some(fp);
+    }
+    if must_refresh {
+        updated.probe = None;
+        updated.plan = None;
+    }
+}
+
+/// Returns a queue config copy forced to write to a distinct template output path
+/// without auto-deleting the source file (used when re-queuing the only good copy).
+pub(super) fn safe_queue_for_only_good_copy(q: &QueueTab) -> QueueTab {
+    let mut safe_q = q.clone();
+    safe_q.output_config.mode = OutputMode::TemplateFolder;
+    safe_q.cleanup_policy = CleanupPolicy::KeepOriginals;
+    safe_q
 }
 
 /// Moves checked Listed/Terminal items into the active Encode Queue with the tab's active recipe.
@@ -421,27 +542,39 @@ pub fn enqueue_jobs_in_db(
             let clear_compat = should_clone || existing.recipe != q.recipe;
             clear_stale_job_attempt_state(&mut updated, clear_compat);
         }
+        let mut safe_queue_override: Option<QueueTab> = None;
         if should_clone {
-            if !Path::new(&existing.source_path).is_file() {
-                blocked_reasons.push(format!(
-                    "Source file missing: {} (cannot re-queue without original).",
-                    existing.source_rel_path
-                ));
-                continue;
-            }
+            let resolved = match resolve_requeue_source_for_job(existing) {
+                Ok(r) => r,
+                Err(msg) => {
+                    blocked_reasons.push(msg);
+                    continue;
+                }
+            };
             updated.id = Uuid::new_v4().to_string();
             updated.status = JobStatus::Listed;
             updated.created_at = now;
             updated.completed_at = None;
+            refresh_cloned_source_metadata(&mut updated, &resolved);
+            if resolved.protect_only_good_copy {
+                safe_queue_override = Some(safe_queue_for_only_good_copy(&q));
+            }
         }
-        apply_queue_config_to_job(
-            &q,
+        let target_q = safe_queue_override.as_ref().unwrap_or(&q);
+        apply_config_and_recipe_to_job(
+            target_q,
+            &q.recipe,
             &mut updated,
             &mut reserved,
             ffprobe_opt,
             true,
             should_clone,
         )?;
+        if safe_queue_override.is_some() {
+            updated.output_mode = OutputMode::TemplateFolder;
+            updated.cleanup_policy = CleanupPolicy::KeepOriginals;
+            updated.consent_id = None;
+        }
         if updated.status == JobStatus::Ready
             && updated.plan.as_ref().map(|p| p.is_ready).unwrap_or(false)
         {
@@ -482,6 +615,17 @@ pub fn enqueue_jobs_in_db(
             }
         }
     }
+
+    apply_output_regex_to_stem("check", &q.output_config)?;
+    let mut seen_dirs: HashMap<PathBuf, DestinationCapabilities> = HashMap::new();
+    let mut valid_candidates: Vec<(String, JobRecord)> = Vec::with_capacity(staged_candidates.len());
+    for (orig_id, candidate) in staged_candidates {
+        match validate_single_job_preflight(&candidate, &mut seen_dirs) {
+            Ok(()) => valid_candidates.push((orig_id, candidate)),
+            Err(reason) => blocked_reasons.push(reason),
+        }
+    }
+    let staged_candidates = valid_candidates;
 
     let candidate_ids: Vec<String> = staged_candidates
         .iter()
@@ -528,6 +672,7 @@ pub fn enqueue_jobs_in_db(
                     consent_jobs,
                     consent_total_bytes: total_bytes,
                     destination_root: q.destination_root,
+                    skipped_errors: blocked_reasons,
                 },
                 Vec::new(),
             ));
@@ -535,10 +680,6 @@ pub fn enqueue_jobs_in_db(
     }
 
     let start_pos = db.next_job_position(queue_id)?;
-    // Only preflight-validate the jobs being enqueued right now so an unrelated/unselected
-    // job sitting in the tab never blocks adding the user's selected video(s).
-    let preflight_targets: Vec<&JobRecord> = staged_candidates.iter().map(|(_, j)| j).collect();
-    validate_preflight_before_run(&q, &preflight_targets)?;
     let _ = repair_aliased_template_destinations(db, &q, &mut jobs)?;
 
     let mut updated_ids = Vec::with_capacity(staged_candidates.len());
@@ -590,6 +731,7 @@ pub fn enqueue_jobs_in_db(
             consent_jobs: Vec::new(),
             consent_total_bytes: 0,
             destination_root: q.destination_root,
+            skipped_errors: blocked_reasons,
         },
         updated_ids,
     ))
@@ -611,6 +753,7 @@ pub fn dequeue_jobs_with_cleanup_in_db(
     let now = Utc::now().timestamp();
     let mut touched_queues = HashSet::new();
     let mut removed = 0usize;
+    let mut active_skipped: Vec<String> = Vec::new();
 
     for jid in job_ids {
         let Some(mut job) = db.get_job(jid)? else {
@@ -620,20 +763,10 @@ pub fn dequeue_jobs_with_cleanup_in_db(
             job.status,
             JobStatus::Probing | JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing
         ) {
-            return Err(format!(
-                "Cannot remove '{}' while actively processing. Cancel it first.",
-                job.source_rel_path
-            ));
-        }
-        touched_queues.insert(job.queue_id.clone());
-        let is_preflight_issue = job.status == JobStatus::NeedsAttention
-            && matches!(
-                job.error_stage.as_deref(),
-                Some("probe" | "planning" | "preflight") | None
-            );
-        if is_preflight_issue {
+            active_skipped.push(job.source_rel_path.clone());
             continue;
         }
+        touched_queues.insert(job.queue_id.clone());
         if let Some(move_to_trash) = delete_outputs {
             let has_separate_completed = job.status == JobStatus::Completed
                 && job.cleanup_outcome != CleanupOutcome::Trashed
@@ -681,6 +814,14 @@ pub fn dequeue_jobs_with_cleanup_in_db(
                 db.upsert_queue(&q)?;
             }
         }
+    }
+
+    if removed == 0 && !active_skipped.is_empty() {
+        return Err(format!(
+            "Cannot remove {} actively processing item(s) ({}). Cancel them first.",
+            active_skipped.len(),
+            active_skipped.join(", ")
+        ));
     }
 
     Ok(removed)

@@ -457,6 +457,7 @@ pub fn run_recovery_pipeline(
     };
     let selected_has_b_frames = is_binary_scan_candidate && has_b_frames;
 
+    let mut sidecar_warnings: Vec<String> = Vec::new();
     let mut selected_output = None;
     let mut selected_strategy = None;
     let mut contact_sheet_path = None;
@@ -509,12 +510,33 @@ pub fn run_recovery_pipeline(
             let parent = opts.output_path.parent().unwrap_or_else(|| Path::new("."));
             for (idx, sp) in b.segment_paths.iter().enumerate() {
                 let dst_seg = parent.join(format!("{stem}_part{:03}.mp4", idx + 1));
-                if !dst_seg.exists()
-                    && !crate::platform::paths_refer_to_same_file(&opts.input_path, &dst_seg)
-                    && std::fs::copy(sp, &dst_seg).is_ok()
-                {
-                    if let Some(seg_info) = selected_segments.get_mut(idx) {
-                        seg_info.output_path = Some(dst_seg.to_string_lossy().to_string());
+                if dst_seg.exists() {
+                    sidecar_warnings.push(format!(
+                        "Segment part {:03} skipped because {} already exists.",
+                        idx + 1,
+                        dst_seg.display()
+                    ));
+                    continue;
+                }
+                if crate::platform::paths_refer_to_same_file(&opts.input_path, &dst_seg) {
+                    sidecar_warnings.push(format!(
+                        "Segment part {:03} skipped because destination aliases the source file.",
+                        idx + 1
+                    ));
+                    continue;
+                }
+                match std::fs::copy(sp, &dst_seg) {
+                    Ok(_) => {
+                        if let Some(seg_info) = selected_segments.get_mut(idx) {
+                            seg_info.output_path = Some(dst_seg.to_string_lossy().to_string());
+                        }
+                    }
+                    Err(e) => {
+                        sidecar_warnings.push(format!(
+                            "Segment part {:03} failed to copy to {}: {e}",
+                            idx + 1,
+                            dst_seg.display()
+                        ));
                     }
                 }
             }
@@ -638,13 +660,75 @@ pub fn run_recovery_pipeline(
         provenance: ProvenanceSummary {
             recovered_data,
             inferred_metadata,
-            irrecoverable_or_omitted: irrecoverable,
+            irrecoverable_or_omitted: {
+                irrecoverable.extend(sidecar_warnings);
+                irrecoverable
+            },
         },
         vr_status,
         contact_sheet_path,
         overall_status,
         honest_summary,
     })
+}
+
+fn run_command_bounded(
+    cmd: &mut Command,
+    timeout: std::time::Duration,
+) -> Option<std::process::Output> {
+    use std::io::Read;
+    use std::process::Stdio;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().ok()?;
+    let so_h = child.stdout.take().map(|mut so| {
+        std::thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = so.read_to_end(&mut b);
+            b
+        })
+    });
+    let se_h = child.stderr.take().map(|mut se| {
+        std::thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = se.read_to_end(&mut b);
+            b
+        })
+    });
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stdout = so_h.and_then(|h| h.join().ok()).unwrap_or_default();
+                let stderr = se_h.and_then(|h| h.join().ok()).unwrap_or_default();
+                return Some(std::process::Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = so_h {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = se_h {
+                        let _ = h.join();
+                    }
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
 }
 
 fn run_ffmpeg_remux(ffmpeg_path: &Path, input: &Path, out: &Path, video_only: bool) -> bool {
@@ -657,7 +741,7 @@ fn run_ffmpeg_remux(ffmpeg_path: &Path, input: &Path, out: &Path, video_only: bo
     }
     cmd.args(["-c", "copy", "-movflags", "+faststart"]).arg(out);
     crate::analysis::apply_no_window(&mut cmd);
-    cmd.output()
+    run_command_bounded(&mut cmd, std::time::Duration::from_secs(120))
         .map(|o| o.status.success() && out.is_file())
         .unwrap_or(false)
 }
@@ -888,7 +972,7 @@ fn inspect_untrunc_help(bin: &Path) -> String {
     let mut cmd = Command::new(bin);
     cmd.arg("--help");
     crate::analysis::apply_no_window(&mut cmd);
-    cmd.output()
+    run_command_bounded(&mut cmd, std::time::Duration::from_secs(10))
         .map(|o| {
             let mut s = String::from_utf8_lossy(&o.stdout).to_string();
             s.push_str(&String::from_utf8_lossy(&o.stderr));

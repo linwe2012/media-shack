@@ -841,6 +841,10 @@ impl Database {
             "ALTER TABLE file_content_hash_cache ADD COLUMN full_blake3 TEXT",
             [],
         );
+        let _ = conn.execute(
+            "ALTER TABLE publish_intents ADD COLUMN staged_head_hash TEXT",
+            [],
+        );
 
         // Demote any legacy GPUI-imported rows that were mistakenly inserted as `ready` with
         // placeholder `destination_path == source_path` in TemplateFolder mode back to `listed`

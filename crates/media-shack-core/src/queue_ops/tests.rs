@@ -169,6 +169,37 @@ fn enqueue_and_dequeue_round_trip() {
 }
 
 #[test]
+fn dequeue_removes_needs_attention_preflight_and_continues_past_active_jobs() {
+    let dir = temp_test_dir("deq_preflight_active");
+    let db = Database::open(&dir).unwrap();
+    let q = seed_queue(&db, &dir);
+
+    let active = seed_job(&db, &dir, &q.id, "active.mp4", JobStatus::Encoding);
+    let mut preflight = seed_job(&db, &dir, &q.id, "needs_preflight.mp4", JobStatus::NeedsAttention);
+    preflight.error_stage = Some("preflight".to_string());
+    preflight.error_message = Some("Gated video format".to_string());
+    db.upsert_job(&preflight).unwrap();
+    let ready = seed_job(&db, &dir, &q.id, "ready.mp4", JobStatus::Ready);
+
+    // Mixed batch: active job is skipped honestly while preflight and ready rows are dequeued.
+    let removed = dequeue_jobs_in_db(&db, &[active.id.clone(), preflight.id.clone(), ready.id.clone()])
+        .expect("healthy and preflight rows must dequeue even when another row is active");
+    assert_eq!(removed, 2);
+    assert_eq!(db.get_job(&active.id).unwrap().unwrap().status, JobStatus::Encoding);
+    let preflight_after = db.get_job(&preflight.id).unwrap().unwrap();
+    assert_eq!(preflight_after.status, JobStatus::Listed);
+    assert!(preflight_after.error_stage.is_none());
+    assert!(preflight_after.error_message.is_none());
+    assert_eq!(db.get_job(&ready.id).unwrap().unwrap().status, JobStatus::Listed);
+
+    // All-active batch returns an explicit error instead of reporting silent success.
+    let err = dequeue_jobs_in_db(&db, std::slice::from_ref(&active.id))
+        .expect_err("all-active dequeue must report error");
+    assert!(err.contains("actively processing"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn check_preflight_catches_invalid_regex() {
     let dir = temp_test_dir("preflight");
     let db = Database::open(&dir).unwrap();
@@ -626,24 +657,255 @@ fn replace_original_succeeds_with_listed_sibling_and_syncs_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn parse_review_token(err: &str) -> &str {
+    let rest = err
+        .strip_prefix("REPLACE_REVIEW:")
+        .expect("expected REPLACE_REVIEW:<token>:<reason>");
+    let (token, _reason) = rest
+        .split_once(':')
+        .expect("expected colon separating token and reason");
+    assert_eq!(token.len(), 64, "BLAKE3 hex token should be 64 chars");
+    token
+}
+
 #[test]
-fn replace_original_rejects_legacy_missing_identity_without_mutating_files() {
-    let dir = temp_test_dir("replace_legacy_identity");
+fn replace_original_accepts_device_and_file_id_drift_without_strong_hashes() {
+    let dir = temp_test_dir("replace_device_drift");
+    let db = Database::open(&dir).unwrap();
+    let queue = seed_queue(&db, &dir);
+    let mut job = seed_job(&db, &dir, &queue.id, "remount.mkv", JobStatus::Completed);
+    let source = PathBuf::from(&job.source_path);
+    let source_len = std::fs::metadata(&source).unwrap().len();
+    let output = dir.join("remount_output.mp4");
+    std::fs::write(&output, b"remounted output bytes").unwrap();
+
+    // Capture head_hash-only fingerprints (no full/sampled BLAKE3) and drift only device/file IDs.
+    let mut src_fp = capture_file_identity(&source).unwrap();
+    let mut out_fp = capture_file_identity(&output).unwrap();
+    assert!(src_fp.full_blake3.is_none() && src_fp.sampled_blake3.is_none());
+    assert!(out_fp.full_blake3.is_none() && out_fp.sampled_blake3.is_none());
+    src_fp.volume_id = "dev:999001".to_string();
+    src_fp.file_id = "dev:999001:ino:888001".to_string();
+    out_fp.volume_id = "dev:999002".to_string();
+    out_fp.file_id = "dev:999002:ino:888002".to_string();
+
+    job.input_bytes = source_len;
+    job.probe.as_mut().unwrap().format.size_bytes = Some(source_len);
+    job.destination_path = output.to_string_lossy().to_string();
+    job.output_bytes = Some(std::fs::metadata(&output).unwrap().len());
+    job.source_fingerprint = Some(src_fp);
+    job.output_fingerprint = Some(out_fp);
+    db.upsert_job(&job).unwrap();
+
+    let updated = replace_original_with_completed_output_in_db(&db, &job.id)
+        .expect("encrypted-drive device/inode drift with matching size+head_hash+mtime must replace without prompt");
+    assert_eq!(PathBuf::from(&updated.destination_path), source);
+    assert_eq!(std::fs::read(&source).unwrap(), b"remounted output bytes");
+    assert!(!output.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn replace_original_missing_identity_with_matching_sizes_succeeds_in_one_click() {
+    let dir = temp_test_dir("replace_legacy_identity_one_click");
     let db = Database::open(&dir).unwrap();
     let queue = seed_queue(&db, &dir);
     let mut job = seed_job(&db, &dir, &queue.id, "legacy.mkv", JobStatus::Completed);
     let source = PathBuf::from(&job.source_path);
+    let source_len = std::fs::metadata(&source).unwrap().len();
     let output = dir.join("legacy_output.mp4");
     std::fs::write(&output, b"verified-looking output").unwrap();
+    job.input_bytes = source_len;
+    job.probe.as_mut().unwrap().format.size_bytes = Some(source_len);
+    job.destination_path = output.to_string_lossy().to_string();
+    job.output_bytes = Some(std::fs::metadata(&output).unwrap().len());
+    db.upsert_job(&job).unwrap();
+
+    let updated = replace_original_with_completed_output_in_db(&db, &job.id)
+        .expect("legacy rows with missing fingerprints and matching nonzero sizes should replace in one click");
+    assert_eq!(PathBuf::from(&updated.destination_path), source);
+    assert_eq!(std::fs::read(&source).unwrap(), b"verified-looking output");
+    assert!(!output.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn replace_original_rejects_legacy_missing_identity_when_size_mismatches() {
+    let dir = temp_test_dir("replace_legacy_identity_mismatch");
+    let db = Database::open(&dir).unwrap();
+    let queue = seed_queue(&db, &dir);
+    let mut job = seed_job(&db, &dir, &queue.id, "legacy_bad.mkv", JobStatus::Completed);
+    let source = PathBuf::from(&job.source_path);
+    let output = dir.join("legacy_bad_output.mp4");
+    std::fs::write(&output, b"verified-looking output").unwrap();
+    // seed_job writes 36 bytes while recording input_bytes = 34.
     job.destination_path = output.to_string_lossy().to_string();
     job.output_bytes = Some(std::fs::metadata(&output).unwrap().len());
     db.upsert_job(&job).unwrap();
 
     let error = replace_original_with_completed_output_in_db(&db, &job.id)
-        .expect_err("legacy rows without recorded identities must require re-verification");
-    assert!(error.contains("rescan the library"));
+        .expect_err("legacy rows whose recorded source size mismatches disk must require review");
+    assert!(error.starts_with("REPLACE_REVIEW:"));
+    assert!(error.contains("size no longer matches"));
     assert_eq!(std::fs::read(source).unwrap(), b"dummy video bytes for queue ops test");
     assert_eq!(std::fs::read(output).unwrap(), b"verified-looking output");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn replace_original_review_token_rejects_stale_and_authorizes_fresh_bytes() {
+    let dir = temp_test_dir("replace_review_stale_token");
+    let db = Database::open(&dir).unwrap();
+    let queue = seed_queue(&db, &dir);
+    let mut job = seed_job(&db, &dir, &queue.id, "review.mkv", JobStatus::Completed);
+    let source = PathBuf::from(&job.source_path);
+    let output = dir.join("review_output.mp4");
+    std::fs::write(&output, b"approved output bytes").unwrap();
+    job.destination_path = output.to_string_lossy().to_string();
+    job.output_bytes = Some(std::fs::metadata(&output).unwrap().len());
+    job.source_fingerprint = Some(capture_file_identity_with_blake3(&source).unwrap());
+    job.output_fingerprint = Some(capture_file_identity_with_blake3(&output).unwrap());
+    db.upsert_job(&job).unwrap();
+
+    // Mutate output once -> get review token 1.
+    std::fs::write(&output, b"modified output v1").unwrap();
+    let err1 = replace_original_with_completed_output_in_db(&db, &job.id)
+        .expect_err("changed output must require review");
+    assert!(err1.contains("Completed output changed"));
+    let tok1 = parse_review_token(&err1).to_string();
+
+    // Mutate output again -> token 1 must now be rejected as stale with a new token.
+    std::fs::write(&output, b"modified output v2 longer").unwrap();
+    let err2 = replace_original_with_completed_output_in_db_with_review(
+        &db,
+        &job.id,
+        None,
+        true,
+        false,
+        Some(&tok1),
+    )
+    .expect_err("stale review token must not authorize newly changed bytes");
+    let tok2 = parse_review_token(&err2).to_string();
+    assert_ne!(tok1, tok2);
+    assert_eq!(std::fs::read(&source).unwrap(), b"dummy video bytes for queue ops test");
+
+    // Retrying with the exact current token succeeds and records actual output size/fresh hash.
+    let updated = replace_original_with_completed_output_in_db_with_review(
+        &db,
+        &job.id,
+        None,
+        true,
+        false,
+        Some(&tok2),
+    )
+    .expect("exact current review token should authorize replacement");
+    assert_eq!(std::fs::read(&source).unwrap(), b"modified output v2 longer");
+    assert_eq!(updated.output_bytes, Some(b"modified output v2 longer".len() as u64));
+    let expected_new_hash = blake3::hash(b"modified output v2 longer").to_hex().to_string();
+    assert_eq!(
+        updated.output_fingerprint.as_ref().and_then(|f| f.full_blake3.as_deref()),
+        Some(expected_new_hash.as_str()),
+        "must record fresh hash, never stale hash"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn replace_original_protected_source_requests_review_then_succeeds_with_token() {
+    let dir = temp_test_dir("replace_protected_review");
+    let db = Database::open(&dir).unwrap();
+    let queue = seed_queue(&db, &dir);
+    let mut job = seed_job(&db, &dir, &queue.id, "protected.mkv", JobStatus::Completed);
+    let source = PathBuf::from(&job.source_path);
+    let output = dir.join("protected_output.mp4");
+    std::fs::write(&output, b"new replacement bytes").unwrap();
+    job.destination_path = output.to_string_lossy().to_string();
+    job.output_bytes = Some(std::fs::metadata(&output).unwrap().len());
+    job.source_fingerprint = Some(capture_file_identity_with_blake3(&source).unwrap());
+    job.output_fingerprint = Some(capture_file_identity_with_blake3(&output).unwrap());
+    db.upsert_job(&job).unwrap();
+
+    db.set_workspace_json(
+        "ws_protected_sources",
+        &vec![source.to_string_lossy().to_string()],
+    )
+    .unwrap();
+
+    let err = replace_original_with_completed_output_in_db(&db, &job.id)
+        .expect_err("protected source must require review before replacing");
+    assert!(err.contains("protected"));
+    let token = parse_review_token(&err).to_string();
+    assert_eq!(std::fs::read(&source).unwrap(), b"dummy video bytes for queue ops test");
+
+    replace_original_with_completed_output_in_db_with_review(
+        &db,
+        &job.id,
+        None,
+        true,
+        false,
+        Some(&token),
+    )
+    .expect("exact review token should authorize protected manual replace");
+    assert_eq!(std::fs::read(&source).unwrap(), b"new replacement bytes");
+    assert!(!output.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn replace_original_accepts_retimestamped_and_reinoded_files_with_matching_hash() {
+    let dir = temp_test_dir("replace_retimestamped_hash");
+    let db = Database::open(&dir).unwrap();
+    let queue = seed_queue(&db, &dir);
+    let mut job = seed_job(&db, &dir, &queue.id, "retimed.mkv", JobStatus::Completed);
+    let source = PathBuf::from(&job.source_path);
+    let source_len = std::fs::metadata(&source).unwrap().len();
+    let output = dir.join("retimed_output.mp4");
+    std::fs::write(&output, b"verified replacement bytes").unwrap();
+    let mut src_fp = capture_file_identity_with_blake3(&source).unwrap();
+    let mut out_fp = capture_file_identity_with_blake3(&output).unwrap();
+    // Simulate changed timestamp and inode while keeping identical saved content hashes.
+    src_fp.mtime_ns += 5_000_000_000;
+    src_fp.file_id = "dev:0:ino:999991".to_string();
+    out_fp.mtime_ns += 5_000_000_000;
+    out_fp.file_id = "dev:0:ino:999992".to_string();
+    job.input_bytes = source_len;
+    job.probe.as_mut().unwrap().format.size_bytes = Some(source_len);
+    job.destination_path = output.to_string_lossy().to_string();
+    job.output_bytes = Some(std::fs::metadata(&output).unwrap().len());
+    job.source_fingerprint = Some(src_fp);
+    job.output_fingerprint = Some(out_fp);
+    db.upsert_job(&job).unwrap();
+
+    let updated = replace_original_with_completed_output_in_db(&db, &job.id)
+        .expect("saved hash match should allow manual replace after timestamp/inode change");
+    assert_eq!(PathBuf::from(&updated.destination_path), source);
+    assert_eq!(std::fs::read(&source).unwrap(), b"verified replacement bytes");
+    assert!(!output.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn replace_original_rejects_same_size_source_content_change_even_with_hash() {
+    let dir = temp_test_dir("replace_source_mismatch");
+    let db = Database::open(&dir).unwrap();
+    let queue = seed_queue(&db, &dir);
+    let mut job = seed_job(&db, &dir, &queue.id, "src_changed.mkv", JobStatus::Completed);
+    let source = PathBuf::from(&job.source_path);
+    let output = dir.join("src_changed_output.mp4");
+    std::fs::write(&output, b"approved output bytes").unwrap();
+    job.destination_path = output.to_string_lossy().to_string();
+    job.output_bytes = Some(std::fs::metadata(&output).unwrap().len());
+    job.source_fingerprint = Some(capture_file_identity_with_blake3(&source).unwrap());
+    job.output_fingerprint = Some(capture_file_identity_with_blake3(&output).unwrap());
+    db.upsert_job(&job).unwrap();
+    // Overwrite source with different bytes of the exact same length (36 bytes).
+    std::fs::write(&source, b"OTHER video bytes for queue ops test").unwrap();
+
+    let error = replace_original_with_completed_output_in_db(&db, &job.id)
+        .expect_err("same-size source content mismatch must be rejected");
+    assert!(error.contains("Original source changed"));
+    assert_eq!(std::fs::read(&source).unwrap(), b"OTHER video bytes for queue ops test");
+    assert_eq!(std::fs::read(&output).unwrap(), b"approved output bytes");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1402,7 +1664,7 @@ fn batch_50_replacements_from_fixture_keep_backup_and_reject_replay_and_stale_so
         true,
     )
     .expect_err("mutated stale source must fail replace verification");
-    assert!(stale_err.contains("changed since this job was verified"));
+    assert!(stale_err.contains("Original source changed"));
     assert_eq!(std::fs::read(&stale_src).unwrap(), mutated_src);
     assert_eq!(std::fs::read(&stale_out).unwrap(), stale_out_bytes);
 
@@ -1410,5 +1672,315 @@ fn batch_50_replacements_from_fixture_keep_backup_and_reject_replay_and_stale_so
         "[batch_50_fixture_replace] 50 replacements + replay + stale-source checks completed in {:.3}s",
         timer.elapsed().as_secs_f64()
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+mod remount_and_review_tests {
+    use super::super::file_ops::{
+        delete_single_job_output_in_db_with_review, revert_single_job_in_db_with_review,
+    };
+    use super::*;
+    use crate::scheduler::Scheduler;
+
+    fn drift_device_inode_and_mtime(fp: &mut SourceFingerprint, fake_dev: &str, fake_ino: &str) {
+        fp.volume_id = format!("dev:{fake_dev}");
+        fp.file_id = format!("dev:{fake_dev}:ino:{fake_ino}");
+        fp.mtime_ns = fp.mtime_ns.wrapping_add(123_456_789);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confirm_delete_original_accepts_drifted_device_inode_mtime_and_rejects_mismatch() {
+        let dir = temp_test_dir("confirm_del_remount");
+        let db = Database::open(&dir).unwrap();
+        let sched = Scheduler::new(db.clone());
+        let q = seed_queue(&db, &dir);
+
+        // 1. Completely different volume_id, file_id, and mtime with matching content succeeds
+        let mut job = seed_job(&db, &dir, &q.id, "remount_orig.mp4", JobStatus::NeedsAttention);
+        let src = PathBuf::from(&job.source_path);
+        let out = PathBuf::from(&job.destination_path);
+        std::fs::write(&out, b"verified output bytes for remount").unwrap();
+        let mut src_fp = capture_file_identity(&src).unwrap();
+        let mut out_fp = capture_file_identity(&out).unwrap();
+        drift_device_inode_and_mtime(&mut src_fp, "991001", "771001");
+        drift_device_inode_and_mtime(&mut out_fp, "991002", "771002");
+        job.source_fingerprint = Some(src_fp);
+        job.output_fingerprint = Some(out_fp);
+        job.output_bytes = Some(std::fs::metadata(&out).unwrap().len());
+        db.upsert_job(&job).unwrap();
+
+        let res = execute_single_job_resolution(
+            &sched,
+            &job.id,
+            "confirm_delete_original",
+            None,
+            false,
+        );
+        assert!(
+            res.is_ok(),
+            "drifted device/inode/mtime with matching content should be accepted: {res:?}"
+        );
+        assert!(out.is_file());
+
+        // 2. Keep original backup skips cleanup identity checks even with missing fingerprints
+        let mut keep = seed_job(&db, &dir, &q.id, "keep_orig.mp4", JobStatus::NeedsAttention);
+        let keep_src = PathBuf::from(&keep.source_path);
+        let keep_out = PathBuf::from(&keep.destination_path);
+        std::fs::write(&keep_out, b"keep both output bytes").unwrap();
+        keep.source_fingerprint = None;
+        keep.output_fingerprint = None;
+        db.upsert_job(&keep).unwrap();
+        let kept_job = execute_single_job_resolution(
+            &sched,
+            &keep.id,
+            "confirm_delete_original",
+            None,
+            true,
+        )
+        .expect("keep_original_backup should skip cleanup-only checks");
+        assert_eq!(kept_job.cleanup_outcome, CleanupOutcome::Kept);
+        assert!(keep_src.is_file());
+        assert!(keep_out.is_file());
+
+        // 3. Real content mismatch is rejected with precise reason and preserves source
+        let mut bad = seed_job(&db, &dir, &q.id, "mismatch_orig.mp4", JobStatus::NeedsAttention);
+        let bad_src = PathBuf::from(&bad.source_path);
+        let bad_out = PathBuf::from(&bad.destination_path);
+        std::fs::write(&bad_out, b"verified output bytes for bad").unwrap();
+        bad.source_fingerprint = Some(capture_file_identity_with_blake3(&bad_src).unwrap());
+        bad.output_fingerprint = Some(capture_file_identity_with_blake3(&bad_out).unwrap());
+        bad.output_bytes = Some(std::fs::metadata(&bad_out).unwrap().len());
+        db.upsert_job(&bad).unwrap();
+        std::fs::write(&bad_src, b"MODIFIED SOURCE BYTES AFTER VERIFY").unwrap();
+
+        let err = execute_single_job_resolution(
+            &sched,
+            &bad.id,
+            "confirm_delete_original",
+            None,
+            false,
+        )
+        .expect_err("real source mismatch must be rejected");
+        assert!(err.contains("changed since verification"));
+        assert!(bad_src.is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn revert_accepts_drifted_device_inode_mtime_and_overrides_mismatch_with_exact_token() {
+        let dir = temp_test_dir("revert_remount_review");
+        let db = Database::open(&dir).unwrap();
+        let q = seed_queue(&db, &dir);
+
+        // 1. Completely different volume_id, file_id, and mtime pass silently without review token
+        let mut remount = seed_job(&db, &dir, &q.id, "rev_remount.mp4", JobStatus::Completed);
+        let dst1 = PathBuf::from(&remount.destination_path);
+        std::fs::write(&dst1, b"encoded output remount revert").unwrap();
+        let mut src_fp = capture_file_identity(Path::new(&remount.source_path)).unwrap();
+        let mut out_fp = capture_file_identity(&dst1).unwrap();
+        drift_device_inode_and_mtime(&mut src_fp, "992001", "772001");
+        drift_device_inode_and_mtime(&mut out_fp, "992002", "772002");
+        remount.source_fingerprint = Some(src_fp);
+        remount.output_fingerprint = Some(out_fp);
+        remount.output_bytes = Some(std::fs::metadata(&dst1).unwrap().len());
+        db.upsert_job(&remount).unwrap();
+
+        revert_single_job_in_db(&db, &remount.id)
+            .expect("drifted device/inode/mtime must pass revert without review");
+        assert!(Path::new(&remount.source_path).is_file());
+        assert!(!dst1.exists());
+
+        // 2. Real mismatch returns REPLACE_REVIEW token; stale token rejected; exact token overrides
+        let mut changed = seed_job(&db, &dir, &q.id, "rev_mismatch.mp4", JobStatus::Completed);
+        let dst2 = PathBuf::from(&changed.destination_path);
+        std::fs::write(&dst2, b"original encoded output v1").unwrap();
+        changed.source_fingerprint =
+            Some(capture_file_identity_with_blake3(Path::new(&changed.source_path)).unwrap());
+        changed.output_fingerprint = Some(capture_file_identity_with_blake3(&dst2).unwrap());
+        changed.output_bytes = Some(std::fs::metadata(&dst2).unwrap().len());
+        db.upsert_job(&changed).unwrap();
+
+        std::fs::write(&dst2, b"mutated output v1").unwrap();
+        let err1 = revert_single_job_in_db(&db, &changed.id)
+            .expect_err("mutated output must require review token");
+        let tok1 = parse_review_token(&err1).to_string();
+
+        std::fs::write(&dst2, b"mutated output v2 different bytes").unwrap();
+        let err2 = revert_single_job_in_db_with_review(&db, &changed.id, Some(&tok1))
+            .expect_err("stale token must be rejected after further mutation");
+        let tok2 = parse_review_token(&err2).to_string();
+        assert_ne!(tok1, tok2);
+        assert!(dst2.is_file());
+
+        revert_single_job_in_db_with_review(&db, &changed.id, Some(&tok2))
+            .expect("exact matching token should override mismatch and revert");
+        assert!(!dst2.exists());
+        assert!(Path::new(&changed.source_path).is_file());
+
+        // 3. Missing source reports path-specific IO failure from identity capture
+        let mut missing = seed_job(&db, &dir, &q.id, "rev_missing.mp4", JobStatus::Completed);
+        let missing_src = PathBuf::from(&missing.source_path);
+        let missing_dst = PathBuf::from(&missing.destination_path);
+        std::fs::write(&missing_dst, b"output preserved when source missing").unwrap();
+        std::fs::remove_file(&missing_src).unwrap();
+        missing.source_fingerprint = Some(out_fp_dummy());
+        db.upsert_job(&missing).unwrap();
+        let err_missing = revert_single_job_in_db(&db, &missing.id)
+            .expect_err("missing source must fail with path-specific capture error");
+        assert!(err_missing.contains("rev_missing.mp4"));
+        assert!(missing_dst.is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn out_fp_dummy() -> SourceFingerprint {
+        SourceFingerprint {
+            volume_id: "dev:1".to_string(),
+            file_id: "dev:1:ino:1".to_string(),
+            size_bytes: 1,
+            mtime_ns: 0,
+            head_hash: "0000000000000001:0000000000000001".to_string(),
+            link_count: 1,
+            sampled_blake3: None,
+            full_blake3: None,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_output_accepts_drifted_device_inode_mtime_and_overrides_mismatch_with_exact_token() {
+        let dir = temp_test_dir("del_out_remount_review");
+        let db = Database::open(&dir).unwrap();
+        let q = seed_queue(&db, &dir);
+
+        // 1. Completely different volume_id, file_id, and mtime pass silently without review token
+        let mut remount = seed_job(&db, &dir, &q.id, "del_remount.mp4", JobStatus::Completed);
+        let dst1 = PathBuf::from(&remount.destination_path);
+        std::fs::write(&dst1, b"encoded output remount delete").unwrap();
+        let mut src_fp = capture_file_identity(Path::new(&remount.source_path)).unwrap();
+        let mut out_fp = capture_file_identity(&dst1).unwrap();
+        drift_device_inode_and_mtime(&mut src_fp, "993001", "773001");
+        drift_device_inode_and_mtime(&mut out_fp, "993002", "773002");
+        remount.source_fingerprint = Some(src_fp);
+        remount.output_fingerprint = Some(out_fp);
+        remount.output_bytes = Some(std::fs::metadata(&dst1).unwrap().len());
+        db.upsert_job(&remount).unwrap();
+
+        delete_single_job_output_in_db(&db, &remount.id, false)
+            .expect("drifted device/inode/mtime must pass delete output without review");
+        assert!(Path::new(&remount.source_path).is_file());
+        assert!(!dst1.exists());
+
+        // 2. Real mismatch returns REPLACE_REVIEW token; wrong action token rejected; exact token overrides
+        let mut changed = seed_job(&db, &dir, &q.id, "del_mismatch.mp4", JobStatus::Completed);
+        let dst2 = PathBuf::from(&changed.destination_path);
+        std::fs::write(&dst2, b"original encoded output delete").unwrap();
+        changed.source_fingerprint =
+            Some(capture_file_identity_with_blake3(Path::new(&changed.source_path)).unwrap());
+        changed.output_fingerprint = Some(capture_file_identity_with_blake3(&dst2).unwrap());
+        changed.output_bytes = Some(std::fs::metadata(&dst2).unwrap().len());
+        db.upsert_job(&changed).unwrap();
+
+        std::fs::write(&dst2, b"unrelated replacement file").unwrap();
+        let err_trash = delete_single_job_output_in_db(&db, &changed.id, true)
+            .expect_err("mutated output must require review token for trash");
+        let tok_trash = parse_review_token(&err_trash).to_string();
+
+        let err_perm =
+            delete_single_job_output_in_db_with_review(&db, &changed.id, false, Some(&tok_trash))
+                .expect_err("trash review token must not authorize permanent delete");
+        let tok_perm = parse_review_token(&err_perm).to_string();
+        assert_ne!(tok_trash, tok_perm);
+        assert!(dst2.is_file());
+
+        delete_single_job_output_in_db_with_review(&db, &changed.id, false, Some(&tok_perm))
+            .expect("exact matching token should override mismatch and delete output");
+        assert!(!dst2.exists());
+        assert!(Path::new(&changed.source_path).is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn update_pending_job_reuses_cached_probe_and_preserves_planning_error_stage() {
+    let dir = temp_test_dir("cached_probe_planning_fix");
+    let db = Database::open(&dir).unwrap();
+    let sched = crate::scheduler::Scheduler::new(db.clone());
+    // Ensure ffprobe is unavailable so the test proves no disk rescan/ffprobe call occurs.
+    if let Ok(mut ts) = sched.tool_status.lock() {
+        ts.capabilities = None;
+    }
+    let q = seed_queue(&db, &dir);
+
+    let mut job = seed_job(&db, &dir, &q.id, "interlaced_422.mpg", JobStatus::NeedsAttention);
+    job.recipe.crf = 18;
+    job.recipe.effort = "slower".to_string();
+    job.error_stage = Some("planning".to_string());
+    if let Some(ref mut probe) = job.probe {
+        probe.streams[0].field_order = Some("bt".to_string());
+        probe.streams[0].pix_fmt = Some("yuv422p".to_string());
+        probe.streams[0].bit_depth = Some(8);
+    }
+    let initial_plan = crate::planner::build_track_plan(
+        Path::new(&job.source_path),
+        job.probe.as_ref().unwrap(),
+        &job.recipe,
+        &job.compat_overrides,
+    );
+    assert!(!initial_plan.is_ready);
+    job.error_message = initial_plan.issues.first().map(|i| i.summary.clone());
+    job.plan = Some(initial_plan);
+    db.upsert_job(&job).unwrap();
+
+    // 1. Apply only deinterlace override: must rebuild plan from cache, keep NeedsAttention + error_stage="planning"
+    let after_deint = update_pending_job_in_scheduler(
+        &sched,
+        &job.id,
+        PendingJobPatch {
+            compat_overrides: Some(CompatOverrides {
+                allow_deinterlace: true,
+                ..Default::default()
+            }),
+            recipe: None,
+            destination_path: None,
+        },
+    )
+    .expect("override should succeed using cached probe without ffprobe");
+    assert_eq!(after_deint.status, JobStatus::NeedsAttention);
+    assert_eq!(after_deint.error_stage.as_deref(), Some("planning"));
+    assert!(after_deint
+        .error_message
+        .as_deref()
+        .unwrap_or("")
+        .contains("Unsupported pixel format 'yuv422p'"));
+    assert_eq!(after_deint.recipe.crf, 18);
+    assert_eq!(after_deint.recipe.effort, "slower");
+
+    // 2. Apply both deinterlace and pix_fmt conversion: becomes Listed, clears error_stage & error_message
+    let after_both = update_pending_job_in_scheduler(
+        &sched,
+        &job.id,
+        PendingJobPatch {
+            compat_overrides: Some(CompatOverrides {
+                allow_deinterlace: true,
+                allow_pix_fmt_convert: true,
+                ..Default::default()
+            }),
+            recipe: None,
+            destination_path: None,
+        },
+    )
+    .expect("second override should succeed using cached probe without ffprobe");
+    assert_eq!(after_both.status, JobStatus::Listed);
+    assert!(after_both.error_stage.is_none());
+    assert!(after_both.error_message.is_none());
+    assert!(after_both.plan.as_ref().is_some_and(|p| p.is_ready));
+    assert_eq!(after_both.recipe.crf, 18);
+    assert_eq!(after_both.recipe.effort, "slower");
+
     let _ = std::fs::remove_dir_all(&dir);
 }

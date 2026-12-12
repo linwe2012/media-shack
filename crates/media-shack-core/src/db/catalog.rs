@@ -358,13 +358,39 @@ impl Database {
         staged_size: u64,
         final_path: &str,
     ) -> Result<(), String> {
+        self.save_publish_intent_with_hash(
+            intent_id,
+            job_id,
+            attempt_id,
+            staged_path,
+            staged_volume_id,
+            staged_file_id,
+            staged_size,
+            final_path,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_publish_intent_with_hash(
+        &self,
+        intent_id: &str,
+        job_id: &str,
+        attempt_id: &str,
+        staged_path: &str,
+        staged_volume_id: &str,
+        staged_file_id: &str,
+        staged_size: u64,
+        final_path: &str,
+        staged_head_hash: Option<&str>,
+    ) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let now = Utc::now().timestamp();
         conn.execute(
             "INSERT OR REPLACE INTO publish_intents (
                 intent_id, job_id, attempt_id, staged_path, staged_volume_id,
-                staged_file_id, staged_size, final_path, state, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9, ?9)",
+                staged_file_id, staged_size, final_path, state, staged_head_hash, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9, ?10, ?10)",
             params![
                 intent_id,
                 job_id,
@@ -374,6 +400,7 @@ impl Database {
                 staged_file_id,
                 staged_size as i64,
                 final_path,
+                staged_head_hash,
                 now
             ],
         )
@@ -410,7 +437,7 @@ impl Database {
         let mut stmt = conn
             .prepare(
                 "SELECT intent_id, job_id, attempt_id, staged_path, staged_volume_id,
-                        staged_file_id, staged_size, final_path, state
+                        staged_file_id, staged_size, final_path, state, staged_head_hash
                  FROM publish_intents WHERE state = 'pending'",
             )
             .map_err(|e| e.to_string())?;
@@ -426,6 +453,7 @@ impl Database {
                     staged_size: r.get::<_, i64>(6)? as u64,
                     final_path: r.get(7)?,
                     state: r.get(8)?,
+                    staged_head_hash: r.get(9)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -440,7 +468,7 @@ impl Database {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.query_row(
             "SELECT intent_id, job_id, attempt_id, staged_path, staged_volume_id,
-                    staged_file_id, staged_size, final_path, state
+                    staged_file_id, staged_size, final_path, state, staged_head_hash
              FROM publish_intents
              WHERE job_id = ?1
              ORDER BY updated_at DESC
@@ -457,6 +485,7 @@ impl Database {
                     staged_size: r.get::<_, i64>(6)? as u64,
                     final_path: r.get(7)?,
                     state: r.get(8)?,
+                    staged_head_hash: r.get(9)?,
                 })
             },
         )
@@ -797,6 +826,7 @@ pub struct PublishIntentRecord {
     pub staged_size: u64,
     pub final_path: String,
     pub state: String,
+    pub staged_head_hash: Option<String>,
 }
 
 #[derive(Debug, Clone)]

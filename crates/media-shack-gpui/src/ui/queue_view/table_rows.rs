@@ -598,7 +598,8 @@ impl MediaShackApp {
                         .text_size(px(10.5))
                         .text_color(Palette::accent_text())
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.apply_compat_quick_fix(&j_click, fix, cx);
+                            let effective_recipe = j_click.recipe.clone();
+                            this.apply_compat_quick_fix(&j_click, &effective_recipe, fix, cx);
                         }))
                         .child(fix.label())
                         .into_any_element(),

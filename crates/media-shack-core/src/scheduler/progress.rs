@@ -386,24 +386,21 @@ impl Scheduler {
 pub fn source_fingerprint_matches(prev: &SourceFingerprint, current: &SourceFingerprint) -> bool {
     if prev.size_bytes != current.size_bytes
         || prev.mtime_ns != current.mtime_ns
+        || prev.head_hash.is_empty()
         || prev.head_hash != current.head_hash
     {
         return false;
     }
+    if let (Some(a), Some(b)) = (
+        prev.sampled_blake3.as_deref(),
+        current.sampled_blake3.as_deref(),
+    ) {
+        if a != b {
+            return false;
+        }
+    }
     if prev.full_blake3.is_some() && prev.full_blake3 != current.full_blake3 {
         return false;
-    }
-    if prev.volume_id != current.volume_id || prev.file_id != current.file_id {
-        // On macOS/Unix, reconnecting an external or SMB drive can assign a new OS device ID
-        // (`st_dev`), changing `volume_id` (`dev:<st_dev>`) and the `dev:` prefix of `file_id`
-        // (`dev:<st_dev>:ino:<st_ino>`). Allow the match when the inode suffix is identical
-        // and size, mtime, head_hash, and full_blake3 all match.
-        let prev_ino = prev.file_id.split_once(":ino:").map(|(_, ino)| ino);
-        let curr_ino = current.file_id.split_once(":ino:").map(|(_, ino)| ino);
-        match (prev_ino, curr_ino) {
-            (Some(a), Some(b)) if !a.is_empty() && a == b => {}
-            _ => return false,
-        }
     }
     true
 }
@@ -496,5 +493,68 @@ pub fn format_canceled_stats_summary(
     parts.push(elapsed_str);
     let preserved_bytes = est_out_opt.or_else(|| (p.bytes_written > 0).then_some(p.bytes_written));
     (preserved_bytes, parts.join(" · "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fp(dev: &str, ino: &str) -> SourceFingerprint {
+        SourceFingerprint {
+            volume_id: format!("dev:{dev}"),
+            file_id: format!("dev:{dev}:ino:{ino}"),
+            size_bytes: 2048,
+            mtime_ns: 1_700_000_000_000,
+            head_hash: "deadbeef".to_string(),
+            link_count: 1,
+            sampled_blake3: Some("s1".to_string()),
+            full_blake3: None,
+        }
+    }
+
+    #[test]
+    fn source_fingerprint_matches_ignores_device_and_file_ids_and_checks_data() {
+        let a = fp("11", "777");
+        let b = fp("22", "999");
+        assert!(source_fingerprint_matches(&a, &b));
+
+        // Arbitrary non-Unix / mismatched volume and file IDs still match when data matches.
+        let mut c = b.clone();
+        c.volume_id = "vol:ABCDEF01".to_string();
+        c.file_id = "vol:ABCDEF01:idx:12345".to_string();
+        assert!(source_fingerprint_matches(&a, &c));
+
+        // Empty head_hash is rejected.
+        let mut a_empty = a.clone();
+        a_empty.head_hash.clear();
+        let mut b_empty = b.clone();
+        b_empty.head_hash.clear();
+        assert!(!source_fingerprint_matches(&a_empty, &b_empty));
+
+        // Mismatched head_hash, size, or mtime is rejected.
+        let mut b_bad_head = b.clone();
+        b_bad_head.head_hash = "cafebabe".to_string();
+        assert!(!source_fingerprint_matches(&a, &b_bad_head));
+
+        let mut b_bad_size = b.clone();
+        b_bad_size.size_bytes += 1;
+        assert!(!source_fingerprint_matches(&a, &b_bad_size));
+
+        let mut b_bad_mtime = b.clone();
+        b_bad_mtime.mtime_ns += 1;
+        assert!(!source_fingerprint_matches(&a, &b_bad_mtime));
+
+        // Contradictory sampled_blake3 is rejected.
+        let mut b_bad_sample = b.clone();
+        b_bad_sample.sampled_blake3 = Some("s2".to_string());
+        assert!(!source_fingerprint_matches(&a, &b_bad_sample));
+
+        // Contradictory full_blake3 is rejected when recorded on prev.
+        let mut a_full = a.clone();
+        a_full.full_blake3 = Some("full-a".to_string());
+        let mut b_full = b.clone();
+        b_full.full_blake3 = Some("full-b".to_string());
+        assert!(!source_fingerprint_matches(&a_full, &b_full));
+    }
 }
 

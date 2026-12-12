@@ -2,6 +2,19 @@
   const params = new URLSearchParams(location.search);
   const size = params.get("size") || "smoke";
   const replaceFixture = params.get("replace") === "1";
+  const parentParams = (() => {
+    try {
+      return window.parent && window.parent !== window
+        ? new URLSearchParams(window.parent.location.search)
+        : null;
+    } catch {
+      return null;
+    }
+  })();
+  const reviewFixture =
+    params.get("review") === "1" || parentParams?.get("review") === "1";
+  const REVIEW_TOKEN = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+  const REVIEW_REASON = "Original file changed on disk after encoding finished.";
   const allQueuedFixture = params.get("allQueued") === "1";
   const variantFixture = params.get("variants") === "1";
   const paged = params.get("paged") === "1" || params.get("paged") === "true";
@@ -487,6 +500,17 @@
       return snapshot.tools;
     if (command === "get_cleanup_candidates") return [];
     if (command === "check_close_status") return false;
+    if (command === "replace_original_with_completed_output" && replaceFixture && reviewFixture) {
+      const token = args.reviewToken ?? null;
+      if (!token) {
+        throw `REPLACE_REVIEW:${REVIEW_TOKEN}:${REVIEW_REASON}`;
+      }
+      if (token !== REVIEW_TOKEN) {
+        throw `Invalid review token: ${String(token)}`;
+      }
+      const job = jobs.find((item) => item.id === args.jobId) || null;
+      return job ? { ...job, cleanup_outcome: "trashed" } : { ok: true };
+    }
     // Destructive commands deliberately remain in-memory no-ops.
     return { ok: true, count: 0, items: [] };
   }
@@ -648,6 +672,9 @@
       churnTimer = null;
     },
     paged,
+    reviewFixture: replaceFixture && reviewFixture
+      ? { token: REVIEW_TOKEN, reason: REVIEW_REASON }
+      : null,
     enqueuedCalls,
     searchQueries,
     data: { queues, jobs, snapshot },

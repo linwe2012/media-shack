@@ -525,14 +525,29 @@ impl AppService {
                     sched.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
                     return;
                 }
-                match verify_file_integrity(
+                match crate::integrity::verify_file_integrity_with_cancel(
                     &db,
                     ff_opt.as_deref(),
                     fp_opt.as_deref(),
                     fk,
                     full_decode,
+                    None,
+                    None,
+                    Some(&cancel),
                 ) {
                     Ok(rec) if rec.status == "valid" => ok_cnt += 1,
+                    Err(_) if cancel.load(std::sync::atomic::Ordering::Relaxed) => {
+                        let _ = tm.update_task_progress_for_attempt(
+                            &tid,
+                            attempt_gen,
+                            "canceled",
+                            (idx as f64 / total as f64) * 100.0,
+                            Some("Canceled"),
+                            None,
+                        );
+                        sched.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
+                        return;
+                    }
                     _ => fail_cnt += 1,
                 }
                 let pct = ((idx + 1) as f64 / total as f64) * 100.0;

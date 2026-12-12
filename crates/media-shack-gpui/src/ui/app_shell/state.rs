@@ -5,8 +5,8 @@ use crate::models::{
 };
 use crate::mpv_player::{MpvPlayer, MpvStatus};
 use crate::ui::palette::{
-    CommandPaletteView, DeleteOutputModalState, DeleteSourceModalState, DequeueJobsModalState,
-    PendingCleanupConsent, ReplaceLargerModalState, SaveNameKind,
+    BatchReviewModalState, CommandPaletteView, DeleteOutputModalState, DeleteSourceModalState,
+    DequeueJobsModalState, PendingCleanupConsent, ReplaceLargerModalState, SaveNameKind,
 };
 use crate::ui::preview_modal::{InlinePreviewCompareState, PreviewCompareState};
 use crate::ui::slider::MediaSlider;
@@ -14,6 +14,7 @@ use gpui_kit::component::input::InputState;
 use gpui_kit::{Entity, FocusHandle, RenderImage, ScrollHandle, UniformListScrollHandle};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::ui) enum SidebarTab {
@@ -261,10 +262,10 @@ pub(in crate::ui) struct TranscodeState {
     pub(in crate::ui) scroll_handle: UniformListScrollHandle,
     pub(in crate::ui) gallery_scroll_handle: UniformListScrollHandle,
     pub(in crate::ui) crf_slider: Entity<MediaSlider>,
-    pub(in crate::ui) crf_commit_seq: u64,
-    pub(in crate::ui) pending_crf: Option<(String, u32)>,
     pub(in crate::ui) tab_commit_seq: u64,
     pub(in crate::ui) pending_tab_update: Option<(String, QueueTab)>,
+    pub(in crate::ui) tab_writer_active: bool,
+    pub(in crate::ui) tab_writer_debounce_until: Option<Instant>,
     pub(in crate::ui) pending_tab_type: Option<(String, crate::models::TabType)>,
     pub(in crate::ui) tune_menu_open: bool,
     pub(in crate::ui) aq_menu_open: bool,
@@ -303,7 +304,10 @@ pub(in crate::ui) struct TranscodeState {
     pub(in crate::ui) pending_cleanup_consent: Option<PendingCleanupConsent>,
     pub(in crate::ui) skip_confirm_replace_original_session: bool,
     pub(in crate::ui) skip_confirm_replace_larger_session: bool,
+    pub(in crate::ui) skip_replace_verification_session: bool,
     pub(in crate::ui) replace_larger_modal: Option<ReplaceLargerModalState>,
+    pub(in crate::ui) batch_review_modal: Option<BatchReviewModalState>,
+    pub(in crate::ui) batch_review_in_flight: bool,
     pub(in crate::ui) replace_in_flight_sources: HashSet<String>,
     pub(in crate::ui) probe_reload_in_flight_job_ids: HashSet<String>,
     pub(in crate::ui) batch_resolve_open: bool,

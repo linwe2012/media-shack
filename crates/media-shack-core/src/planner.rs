@@ -73,6 +73,21 @@ pub fn requires_tolerant_decode(input_path: &Path, probe: &ProbeResult) -> bool 
 }
 
 pub fn probe_file(ffprobe_path: &Path, input_path: &Path) -> Result<ProbeResult, String> {
+    probe_file_with_cancel(ffprobe_path, input_path, None)
+}
+
+pub fn probe_file_with_cancel(
+    ffprobe_path: &Path,
+    input_path: &Path,
+    cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<ProbeResult, String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::sync::atomic::Ordering;
+
+    if cancel_flag.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err("Probe canceled.".to_string());
+    }
     if let Some(reason) = is_blocked_input_path(input_path) {
         return Err(reason);
     }
@@ -95,7 +110,10 @@ pub fn probe_file(ffprobe_path: &Path, input_path: &Path) -> Result<ProbeResult,
             "-of",
             "json",
         ])
-        .arg(input_path);
+        .arg(input_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
         #[cfg(target_os = "windows")]
         {
             use std::os::windows::process::CommandExt;
@@ -105,12 +123,12 @@ pub fn probe_file(ffprobe_path: &Path, input_path: &Path) -> Result<ProbeResult,
         cmd
     };
 
-    let out = match build_cmd(ffprobe_path).output() {
-        Ok(o) => o,
+    let mut child = match build_cmd(ffprobe_path).spawn() {
+        Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if let Ok((_, fallback_fp)) = crate::tools::find_tool_pair(None, None, None) {
                 if fallback_fp != ffprobe_path {
-                    build_cmd(&fallback_fp).output().map_err(|e2| {
+                    build_cmd(&fallback_fp).spawn().map_err(|e2| {
                         format!("Failed to run ffprobe ({}): {e2}", fallback_fp.display())
                     })?
                 } else {
@@ -133,18 +151,70 @@ pub fn probe_file(ffprobe_path: &Path, input_path: &Path) -> Result<ProbeResult,
             ));
         }
     };
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut p) = stdout_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut p) = stderr_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let started = std::time::Instant::now();
+    let timeout = std::time::Duration::from_secs(60);
+    let status = loop {
+        if cancel_flag.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_handle.join();
+            let _ = stderr_handle.join();
+            return Err("Probe canceled.".to_string());
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    return Err("ffprobe timed out after 60s.".to_string());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(format!("Failed waiting for ffprobe: {e}"));
+            }
+        }
+    };
+
+    let stdout = stdout_handle.join().unwrap_or_default();
+    let stderr = stderr_handle.join().unwrap_or_default();
+    if !status.success() {
+        let err = String::from_utf8_lossy(&stderr).trim().to_string();
         return Err(if err.is_empty() {
-            format!("ffprobe exited with {:?}", out.status.code())
+            format!("ffprobe exited with {:?}", status.code())
         } else {
             err
         });
     }
 
-    let root: Value = serde_json::from_slice(&out.stdout)
+    let root: Value = serde_json::from_slice(&stdout)
         .or_else(|_| {
-            let lossy = String::from_utf8_lossy(&out.stdout);
+            let lossy = String::from_utf8_lossy(&stdout);
             serde_json::from_str(&lossy)
         })
         .map_err(|e| format!("Invalid ffprobe JSON output: {e}"))?;
@@ -2467,5 +2537,107 @@ mod fgs_denoise_tests {
             .tracks
             .iter()
             .any(|t| t.stream_index == 2 && t.action == TrackAction::Omit));
+    }
+
+    #[test]
+    fn interlaced_bt_and_unsupported_pix_fmt_recover_individually_and_via_remux() {
+        let mut probe = sample_probe();
+        probe.streams[0].field_order = Some("bt".to_string());
+        probe.streams[0].pix_fmt = Some("yuv422p".to_string());
+        probe.streams[0].bit_depth = Some(8);
+
+        let mut recipe = EncodeRecipe::default_for(
+            PresetFamily::Archive,
+            PresetVariant::Balanced,
+            VideoCodec::Hevc,
+            ContainerFormat::Mkv,
+        );
+        recipe.crf = 19;
+        recipe.effort = "slow".to_string();
+        recipe.ten_bit = true;
+
+        // Default: gated with both reasons in one actionable issue
+        let gated = build_track_plan(
+            Path::new("/tmp/capture.mpg"),
+            &probe,
+            &recipe,
+            &CompatOverrides::default(),
+        );
+        assert!(!gated.is_ready);
+        assert_eq!(gated.issues.len(), 1);
+        assert!(gated.issues[0]
+            .summary
+            .contains("Interlaced video (field_order=bt)"));
+        assert!(gated.issues[0]
+            .summary
+            .contains("Unsupported pixel format 'yuv422p'"));
+        assert!(gated.issues[0].can_remux);
+        assert!(gated.issues[0].can_opt_in_fallback);
+
+        // Enabling only deinterlace clears field_order=bt while keeping pix_fmt gated
+        let only_deint = build_track_plan(
+            Path::new("/tmp/capture.mpg"),
+            &probe,
+            &recipe,
+            &CompatOverrides {
+                allow_deinterlace: true,
+                ..Default::default()
+            },
+        );
+        assert!(!only_deint.is_ready);
+        assert!(!only_deint.issues[0].summary.contains("Interlaced"));
+        assert!(only_deint.issues[0]
+            .summary
+            .contains("Unsupported pixel format 'yuv422p'"));
+
+        // Enabling only pix_fmt convert clears yuv422p while keeping field_order=bt gated
+        let only_pix = build_track_plan(
+            Path::new("/tmp/capture.mpg"),
+            &probe,
+            &recipe,
+            &CompatOverrides {
+                allow_pix_fmt_convert: true,
+                ..Default::default()
+            },
+        );
+        assert!(!only_pix.is_ready);
+        assert!(only_pix.issues[0]
+            .summary
+            .contains("Interlaced video (field_order=bt)"));
+        assert!(!only_pix.issues[0].summary.contains("pixel format"));
+
+        // Enabling both unblocks cleanly with bwdif + yuv420p10le (respecting recipe.ten_bit)
+        let both = build_track_plan(
+            Path::new("/tmp/capture.mpg"),
+            &probe,
+            &recipe,
+            &CompatOverrides {
+                allow_deinterlace: true,
+                allow_pix_fmt_convert: true,
+                ..Default::default()
+            },
+        );
+        assert!(both.is_ready);
+        assert!(both.issues.is_empty());
+        let vf_idx = both
+            .argv
+            .iter()
+            .position(|a| a == "-filter:v:0")
+            .expect("expected bwdif filter for field_order=bt");
+        assert_eq!(both.argv[vf_idx + 1], "bwdif=mode=send_frame:parity=auto:deint=all");
+        assert_eq!(both.target_pix_fmt.as_deref(), Some("yuv420p10le"));
+
+        // Remux bypasses both gates via stream copy without mutating crf/effort
+        let mut remux_recipe = recipe.clone();
+        remux_recipe.family = PresetFamily::Remux;
+        let remux = build_track_plan(
+            Path::new("/tmp/capture.mpg"),
+            &probe,
+            &remux_recipe,
+            &CompatOverrides::default(),
+        );
+        assert!(remux.is_ready);
+        assert_eq!(remux_recipe.crf, 19);
+        assert_eq!(remux_recipe.effort, "slow");
     }
 }

@@ -13,6 +13,25 @@
   const activeTasksCount = $derived(
     tasksView.tasks.filter((t) => ['queued', 'running', 'paused'].includes(t.state)).length,
   );
+
+  function recoveryWorkspaceFor(task: { task_type: string; category: string }): string {
+    const tt = task.task_type.toLowerCase();
+    const cat = task.category.toLowerCase();
+    if (tt.includes('duplicate') || cat === 'duplicates') return 'Duplicates';
+    if (tt.includes('scan_library') || cat === 'scan' || cat === 'catalog') return 'Library';
+    if (tt.includes('ocr') || cat === 'ocr' || tt.includes('semantic') || tt.includes('face')) return 'Organize';
+    if (tt.includes('repair') || cat === 'repair') return 'Repair';
+    if (tt.includes('integrity') || cat === 'integrity') return 'Integrity';
+    return 'its workspace';
+  }
+
+  function taskDetailMessage(task: { state: string; error_message: string | null }): string | null {
+    if (task.error_message) return task.error_message;
+    if (task.state === 'failed') return 'Task failed — no details recorded.';
+    if (task.state === 'interrupted') return 'Interrupted before completion — re-run from its workspace.';
+    if (task.state === 'canceled') return 'Canceled before completion.';
+    return null;
+  }
 </script>
 
 {#if tasksView.budgets && tasksView.cache}
@@ -95,6 +114,12 @@
         <button id="btn-stop-all-tasks" class="btn btn-danger-outline btn-sm" type="button" onclick={() => emit('ms-task-cancel-all')}>Stop All ({activeTasksCount})</button>
       {/if}
     </div>
+    {#if tasksView.actionMessage}
+      <div
+        role="status"
+        style={`font-size:12px;margin-bottom:8px;padding:6px 10px;border-radius:6px;border:1px solid ${tasksView.actionIsError ? 'var(--err)' : 'var(--border)'};color:${tasksView.actionIsError ? 'var(--err)' : 'var(--text)'};`}
+      >{tasksView.actionMessage}</div>
+    {/if}
     {#if tasksView.tasks.length === 0}
       <div class="muted" style="font-size:12px;padding:8px 0;">No background tasks running or queued.</div>
     {:else}
@@ -103,20 +128,30 @@
         <tbody>
           {#each tasksView.tasks as task (task.id)}
             {@const isStoppable = ['queued', 'running', 'paused'].includes(task.state)}
+            {@const isRecoverable = ['failed', 'interrupted', 'canceled'].includes(task.state)}
+            {@const isErrorState = task.state === 'failed' || task.state === 'interrupted'}
+            {@const detail = taskDetailMessage(task)}
             <tr>
               <td>{task.task_type}</td>
               <td>{task.category} ({task.resource_kind})</td>
               <td>{task.priority}</td>
-              <td><strong>{task.state}</strong>{#if task.error_message}<div class="muted">{task.error_message}</div>{/if}</td>
+              <td>
+                <strong style={isErrorState ? 'color:var(--err);' : ''}>{task.state}</strong>
+                {#if detail}<div style={isErrorState ? 'color:var(--err);font-size:11.5px;' : 'font-size:11.5px;'} class:muted={!isErrorState}>{detail}</div>{/if}
+              </td>
               <td>{Math.round(task.progress_pct)}% {#if task.throughput_label}· {task.throughput_label}{/if}</td>
               <td>
                 {#if isStoppable}
                   {#if task.state === 'paused'}
-                    <button class="btn btn-ghost btn-sm" data-tresume={task.id} type="button" onclick={() => emit('ms-task-resume', { taskId: task.id })}>Resume</button>
+                    <button class="btn btn-ghost btn-sm" data-tresume={task.id} type="button" title="Resume paused task" onclick={() => emit('ms-task-resume', { taskId: task.id })}>Resume</button>
                   {:else}
-                    <button class="btn btn-ghost btn-sm" data-tpause={task.id} type="button" onclick={() => emit('ms-task-pause', { taskId: task.id })}>Pause</button>
+                    <button class="btn btn-ghost btn-sm" data-tpause={task.id} type="button" title="Pause task" onclick={() => emit('ms-task-pause', { taskId: task.id })}>Pause</button>
                   {/if}
-                  <button class="btn btn-danger-outline btn-sm" data-tcancel={task.id} type="button" onclick={() => emit('ms-task-cancel', { taskId: task.id })}>Stop</button>
+                  <button class="btn btn-danger-outline btn-sm" data-tcancel={task.id} type="button" title="Stop and cancel task" onclick={() => emit('ms-task-cancel', { taskId: task.id })}>Stop</button>
+                {:else if isRecoverable}
+                  <span class="muted" style="font-size:11.5px;" title="No background retry runner exists for this task type; start a fresh run from its workspace.">Re-run in {recoveryWorkspaceFor(task)}</span>
+                {:else}
+                  <span class="muted" style="font-size:11.5px;">Done</span>
                 {/if}
               </td>
             </tr>

@@ -689,14 +689,14 @@ fn source_fingerprint_matches_tolerates_remounted_st_dev() {
         "remounted volume with same inode, size, mtime, and hashes should match"
     );
 
-    let wrong_ino = SourceFingerprint {
+    let diff_ids = SourceFingerprint {
         volume_id: "dev:205".to_string(),
         file_id: "dev:205:ino:999999".to_string(),
         ..original.clone()
     };
     assert!(
-        !source_fingerprint_matches(&original, &wrong_ino),
-        "different inode must not match"
+        source_fingerprint_matches(&original, &diff_ids),
+        "arbitrary historical volume/file IDs must not fail when data matches"
     );
 
     let wrong_size = SourceFingerprint {

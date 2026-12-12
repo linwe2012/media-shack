@@ -794,9 +794,19 @@ impl MediaShackApp {
                         &cancel_bg,
                         |_| {},
                     )?;
-                    let meta = backend.ui_meta_snapshot()?;
-                    let rows = backend.load_tab_rows(&qid_bg)?;
-                    Ok::<_, String>((report, meta, rows))
+                    let probe_err = if report.added > 0 || report.modified > 0 {
+                        backend.resume_pending_probes(0).err()
+                    } else {
+                        None
+                    };
+                    let refresh_res = match backend.ui_meta_snapshot() {
+                        Ok(meta) => match backend.load_tab_rows(&qid_bg) {
+                            Ok(rows) => Ok((meta, rows)),
+                            Err(e) => Err(e),
+                        },
+                        Err(e) => Err(e),
+                    };
+                    Ok::<_, String>((report, probe_err, refresh_res))
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
@@ -804,35 +814,74 @@ impl MediaShackApp {
                 app.delta_rescan_cancel = None;
                 app.record_bg_task_run("scan");
                 match res {
-                    Ok((report, meta, rows)) => {
+                    Ok((report, probe_err, refresh_res)) => {
                         app.queue_ui
                             .missing_source_job_ids_by_queue
                             .insert(qid.clone(), report.preserved_missing_job_ids.clone());
-                        app.transcode.active_progress = meta.active_progress.clone();
-                        app.meta = Some(meta);
-                        if app.tab_rows_load_gen.get(&qid).copied() == Some(rows_generation) {
-                            app.tab_rows_cache.insert(qid.clone(), Arc::new(rows));
-                        }
-                        app.transcode.dismissed_pending_probes_banner_tabs.remove(&qid);
-                        app.last_from_cache = false;
-                        app.rebuild_filtered_cache();
-        app.ensure_posters_warmed_for_active_tab(cx);
+                        let refresh_err = match refresh_res {
+                            Ok((meta, rows)) => {
+                                app.transcode.active_progress = meta.active_progress.clone();
+                                app.meta = Some(meta);
+                                if app.tab_rows_load_gen.get(&qid).copied() == Some(rows_generation) {
+                                    app.tab_rows_cache.insert(qid.clone(), Arc::new(rows));
+                                }
+                                app.transcode.dismissed_pending_probes_banner_tabs.remove(&qid);
+                                app.last_from_cache = false;
+                                app.rebuild_filtered_cache();
+                                app.ensure_posters_warmed_for_active_tab(cx);
+                                None
+                            }
+                            Err(e) => Some(e),
+                        };
                         let mode_tag = if report.is_mock {
                             "Mock delta"
                         } else {
                             "Delta rescan"
                         };
-                        app.set_status(format!(
-                            "{mode_tag} in {:.1} ms · +{} new, {} modified, {} removed · {} unchanged skipped ({} ffprobe calls, {}/{} dirs unchanged).",
-                            report.elapsed_ms,
-                            report.added,
-                            report.modified,
-                            report.removed,
-                            format_thousands(report.unchanged_files),
-                            report.probed_files,
-                            report.unchanged_dirs,
-                            report.scanned_dirs
-                        ));
+                        let skipped_count = report.skipped_paths.len();
+                        if let Some(ref rerr) = refresh_err {
+                            app.set_error(format!(
+                                "{mode_tag} completed (+{} new, {} modified, {} removed), but refreshing the table failed: {rerr}",
+                                report.added, report.modified, report.removed
+                            ));
+                        } else if let Some(ref perr) = probe_err {
+                            app.set_error(format!(
+                                "{mode_tag} completed (+{} new, {} modified, {} removed), but resuming probes failed: {perr}",
+                                report.added, report.modified, report.removed
+                            ));
+                        } else if skipped_count > 0 {
+                            let first_skipped = report.skipped_paths[0].as_str();
+                            let extra = if skipped_count > 1 {
+                                format!(" (+{} more)", skipped_count - 1)
+                            } else {
+                                String::new()
+                            };
+                            if report.scanned_dirs == 0 {
+                                app.set_error(format!(
+                                    "{mode_tag}: all folders unavailable ({skipped_count} skipped: {first_skipped}{extra})."
+                                ));
+                            } else {
+                                app.set_error(format!(
+                                    "{mode_tag} partial ({:.1} ms): +{} new, {} modified, {} removed · {skipped_count} unavailable ({first_skipped}{extra}).",
+                                    report.elapsed_ms,
+                                    report.added,
+                                    report.modified,
+                                    report.removed,
+                                ));
+                            }
+                        } else {
+                            app.set_status(format!(
+                                "{mode_tag} in {:.1} ms · +{} new, {} modified, {} removed · {} unchanged skipped ({} ffprobe calls, {}/{} dirs unchanged).",
+                                report.elapsed_ms,
+                                report.added,
+                                report.modified,
+                                report.removed,
+                                format_thousands(report.unchanged_files),
+                                report.probed_files,
+                                report.unchanged_dirs,
+                                report.scanned_dirs
+                            ));
+                        }
                     }
                     Err(_err) if cancel.load(Ordering::Relaxed) => {
                         app.set_status("Rescan stopped.");

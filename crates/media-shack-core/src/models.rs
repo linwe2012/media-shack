@@ -1527,6 +1527,8 @@ pub struct RescanDeltaReport {
     pub removed_count: usize,
     pub unchanged_count: usize,
     pub elapsed_ms: u64,
+    #[serde(default)]
+    pub skipped_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

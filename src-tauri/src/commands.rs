@@ -1,4 +1,3 @@
-use crate::cleanup::execute_cleanup_for_job_with_options;
 use crate::models::*;
 use crate::planner::{
     build_track_plan, probe_file, resolve_destination_path_with_config,
@@ -885,13 +884,21 @@ pub async fn replace_original_with_completed_output(
     job_id: String,
     permanent_delete: Option<bool>,
     keep_backup: Option<bool>,
+    review_token: Option<String>,
 ) -> Result<JobRecord, String> {
     let svc = state.service.clone();
     let perm = permanent_delete.unwrap_or(false);
     let backup = keep_backup.unwrap_or(false);
-    tokio::task::spawn_blocking(move || svc.replace_original_with_completed_output_options(&job_id, perm, backup))
-        .await
-        .map_err(|e| format!("replace_original_with_completed_output task failed: {e}"))?
+    tokio::task::spawn_blocking(move || {
+        svc.replace_original_with_completed_output_review(
+            &job_id,
+            perm,
+            backup,
+            review_token.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| format!("replace_original_with_completed_output task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -900,99 +907,19 @@ pub async fn trash_selected_originals(
     state: State<'_, AppState>,
     job_ids: Vec<String>,
     allow_permanent_delete: Option<bool>,
+    review_tokens: Option<HashMap<String, String>>,
 ) -> Result<Vec<(String, Result<String, String>)>, String> {
-    let sched = state.scheduler.clone();
+    let svc = state.service.clone();
     let allow_perm = allow_permanent_delete.unwrap_or(false);
     tokio::task::spawn_blocking(move || {
-        let _guard = sched.cleanup_lock.lock();
-        let ffmpeg_opt = sched.tool_status.lock().ok().and_then(|t| {
-            t.capabilities
-                .as_ref()
-                .map(|c| PathBuf::from(&c.ffmpeg_path))
-        });
-
-        let total = job_ids.len();
-        let mut results = Vec::with_capacity(total);
-        let mut succeeded = 0usize;
-        let mut failed = 0usize;
-
-        for (idx, jid) in job_ids.into_iter().enumerate() {
-            let Some(job) = sched.db.get_job(&jid)? else {
-                failed += 1;
-                results.push((jid, Err("Job record not found.".to_string())));
-                continue;
-            };
-            let current_file = Path::new(&job.source_path)
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| job.source_rel_path.clone());
-            let _ = app.emit(
-                "review_originals_progress",
-                serde_json::json!({
-                    "total": total,
-                    "done": idx,
-                    "succeeded": succeeded,
-                    "failed": failed,
-                    "current_file": current_file,
-                }),
-            );
-
-            let src_p = Path::new(&job.source_path);
-            match crate::cleanup::is_file_protected(
-                &sched.db,
-                Some(src_p),
-                job.source_fingerprint.as_ref(),
-            ) {
-                Ok(true) => {
-                    failed += 1;
-                    results.push((
-                        jid,
-                        Err(
-                            "Protected source ★ — original is locked against cleanup across tabs."
-                                .to_string(),
-                        ),
-                    ));
-                    continue;
-                }
-                Ok(false) => {}
-                Err(e) => {
-                    failed += 1;
-                    results.push((
-                        jid,
-                        Err(format!(
-                            "Cannot verify protection state ({e}); kept safely."
-                        )),
-                    ));
-                    continue;
-                }
-            }
-            let res = execute_cleanup_for_job_with_options(
-                &sched.db,
-                ffmpeg_opt.as_deref(),
-                &jid,
-                false,
-                allow_perm,
-            )
-            .map(|_| "Deleted original".to_string());
-            if res.is_ok() {
-                succeeded += 1;
-            } else {
-                failed += 1;
-            }
-            results.push((jid, res));
-            sched.emit_snapshot_changed();
-            let _ = app.emit(
-                "review_originals_progress",
-                serde_json::json!({
-                    "total": total,
-                    "done": idx + 1,
-                    "succeeded": succeeded,
-                    "failed": failed,
-                    "current_file": current_file,
-                }),
-            );
-        }
-        Ok(results)
+        svc.trash_selected_originals_review_with_progress(
+            &job_ids,
+            allow_perm,
+            review_tokens.as_ref(),
+            |ev| {
+                let _ = app.emit("review_originals_progress", ev);
+            },
+        )
     })
     .await
     .map_err(|e| format!("trash_selected_originals task failed: {e}"))?
@@ -2544,57 +2471,17 @@ pub async fn revert_jobs_to_original(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     job_ids: Vec<String>,
+    review_tokens: Option<HashMap<String, String>>,
 ) -> Result<Vec<(String, Result<String, String>)>, String> {
-    let sched = state.scheduler.clone();
+    let svc = state.service.clone();
     tokio::task::spawn_blocking(move || {
-        let _guard = sched.cleanup_lock.lock();
-        let total = job_ids.len();
-        let mut results = Vec::with_capacity(total);
-        let mut succeeded = 0usize;
-        let mut failed = 0usize;
-
-        for (idx, jid) in job_ids.into_iter().enumerate() {
-            let Some(job) = sched.db.get_job(&jid)? else {
-                failed += 1;
-                results.push((jid, Err("Job record not found.".to_string())));
-                continue;
-            };
-            let current_file = Path::new(&job.source_path)
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| job.source_rel_path.clone());
-            let _ = app.emit(
-                "review_originals_progress",
-                serde_json::json!({
-                    "total": total,
-                    "done": idx,
-                    "succeeded": succeeded,
-                    "failed": failed,
-                    "current_file": current_file,
-                }),
-            );
-
-            let res = crate::queue_ops::revert_single_job_in_db(&sched.db, &jid);
-
-            if res.is_ok() {
-                succeeded += 1;
-            } else {
-                failed += 1;
-            }
-            results.push((jid, res));
-            sched.emit_snapshot_changed();
-            let _ = app.emit(
-                "review_originals_progress",
-                serde_json::json!({
-                    "total": total,
-                    "done": idx + 1,
-                    "succeeded": succeeded,
-                    "failed": failed,
-                    "current_file": current_file,
-                }),
-            );
-        }
-        Ok(results)
+        svc.revert_jobs_to_original_review_with_progress(
+            &job_ids,
+            review_tokens.as_ref(),
+            |ev| {
+                let _ = app.emit("review_originals_progress", ev);
+            },
+        )
     })
     .await
     .map_err(|e| format!("revert_jobs_to_original task failed: {e}"))?
@@ -2602,14 +2489,25 @@ pub async fn revert_jobs_to_original(
 
 #[tauri::command]
 pub async fn delete_job_outputs(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     job_ids: Vec<String>,
     move_to_trash: bool,
+    review_tokens: Option<HashMap<String, String>>,
 ) -> Result<Vec<(String, Result<String, String>)>, String> {
     let svc = state.service.clone();
-    tokio::task::spawn_blocking(move || svc.delete_job_outputs(&job_ids, move_to_trash))
-        .await
-        .map_err(|e| format!("delete_job_outputs task failed: {e}"))?
+    tokio::task::spawn_blocking(move || {
+        svc.delete_job_outputs_review_with_progress(
+            &job_ids,
+            move_to_trash,
+            review_tokens.as_ref(),
+            |ev| {
+                let _ = app.emit("review_originals_progress", ev);
+            },
+        )
+    })
+    .await
+    .map_err(|e| format!("delete_job_outputs task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -2987,6 +2885,7 @@ pub async fn rescan_tab_folders(
         removed_count: report.removed,
         unchanged_count: report.unchanged_files,
         elapsed_ms: report.elapsed_ms.round() as u64,
+        skipped_paths: report.skipped_paths,
     })
 }
 

@@ -57,6 +57,8 @@ export interface TasksViewState {
   budgets: ResourceBudgets | null;
   cache: CacheStats | null;
   policy: BackgroundTaskPolicy;
+  actionMessage: string | null;
+  actionIsError: boolean;
 }
 
 export const tasksView = $state<TasksViewState>({
@@ -64,7 +66,14 @@ export const tasksView = $state<TasksViewState>({
   budgets: null,
   cache: null,
   policy: defaultBackgroundPolicy(),
+  actionMessage: null,
+  actionIsError: false,
 });
+
+export function setTasksFeedback(message: string | null, isError = false): void {
+  tasksView.actionMessage = message;
+  tasksView.actionIsError = isError;
+}
 
 export function setTasksView(
   tasks: TaskRecord[],

@@ -381,7 +381,7 @@ impl Scheduler {
         status
     }
 
-    /// Returns cached tool capabilities if their binary paths still exist on disk,
+    /// Returns cached tool capabilities if their binary paths still exist and are executable,
     /// otherwise re-probes tool locations (self-healing after in-place app/Homebrew updates).
     pub fn ensure_valid_tool_capabilities(&self) -> Option<ToolCapabilities> {
         let cached = self
@@ -390,11 +390,7 @@ impl Scheduler {
             .ok()
             .and_then(|t| t.capabilities.clone());
         if let Some(ref caps) = cached {
-            let ff = Path::new(&caps.ffmpeg_path);
-            let fp = Path::new(&caps.ffprobe_path);
-            let ff_ok = !ff.is_absolute() || ff.is_file();
-            let fp_ok = !fp.is_absolute() || fp.is_file();
-            if ff_ok && fp_ok {
+            if tool_capabilities_paths_valid(caps) {
                 return cached;
             }
         }
@@ -410,7 +406,7 @@ impl Scheduler {
 
             if final_p.exists() {
                 if let Ok(fp) = capture_file_identity(final_p) {
-                    if fp.file_id == intent.staged_file_id && fp.size_bytes == intent.staged_size {
+                    if publish_intent_matches(&fp, &intent) {
                         let _ = self.db.update_publish_intent_state(
                             &intent.intent_id,
                             "published",
@@ -432,7 +428,7 @@ impl Scheduler {
 
             if !handled && staged_p.exists() {
                 if let Ok(fp) = capture_file_identity(staged_p) {
-                    if fp.file_id == intent.staged_file_id && fp.size_bytes == intent.staged_size {
+                    if publish_intent_matches(&fp, &intent) {
                         if intent.state == "awaiting_confirmation" {
                             if let Ok(Some(mut job)) = self.db.get_job(&intent.job_id) {
                                 job.status = JobStatus::NeedsAttention;
@@ -632,4 +628,24 @@ impl Scheduler {
         Ok(())
     }
 
+}
+
+pub(crate) fn tool_capabilities_paths_valid(caps: &ToolCapabilities) -> bool {
+    let ff = Path::new(&caps.ffmpeg_path);
+    let fp = Path::new(&caps.ffprobe_path);
+    let ff_ok = !ff.is_absolute() || crate::tools::is_executable_file(ff);
+    let fp_ok = !fp.is_absolute() || crate::tools::is_executable_file(fp);
+    ff_ok && fp_ok
+}
+
+fn publish_intent_matches(
+    fp: &SourceFingerprint,
+    intent: &crate::db::PublishIntentRecord,
+) -> bool {
+    fp.size_bytes == intent.staged_size
+        && (fp.file_id == intent.staged_file_id
+            || intent
+                .staged_head_hash
+                .as_deref()
+                .is_some_and(|h| !h.is_empty() && h == fp.head_hash))
 }

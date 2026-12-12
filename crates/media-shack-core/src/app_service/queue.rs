@@ -14,6 +14,7 @@ use crate::queue_ops::{
     enqueue_jobs_in_db, execute_single_job_resolution, rename_job_source_in_scheduler,
     replace_original_with_completed_output_in_db_with_options,
     replace_original_with_completed_output_in_db_with_backup_options,
+    replace_original_with_completed_output_in_db_with_review,
     requeue_job_with_recipe_in_scheduler, resume_job_in_scheduler,
     retry_job_with_preset_in_scheduler, retry_jobs_in_scheduler, retry_jobs_tolerant_in_scheduler,
     revert_jobs_to_original_in_scheduler, start_all_ready_queues_in_scheduler,
@@ -1732,6 +1733,76 @@ impl AppService {
         Ok(job)
     }
 
+    pub fn replace_original_with_completed_output_review(
+        &self,
+        job_id: &str,
+        permanent_delete: bool,
+        keep_backup: bool,
+        review_token: Option<&str>,
+    ) -> Result<JobRecord, String> {
+        let _guard = self.scheduler.cleanup_lock.lock();
+        let (_, ffprobe_opt) = self.tool_paths();
+        let job = replace_original_with_completed_output_in_db_with_review(
+            &self.scheduler.db,
+            job_id,
+            ffprobe_opt.as_deref(),
+            permanent_delete,
+            keep_backup,
+            review_token,
+        )?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(job)
+    }
+
+    fn run_review_batch_with_progress(
+        &self,
+        job_ids: &[String],
+        mut on_progress: impl FnMut(&ReviewOriginalsProgress),
+        mut op: impl FnMut(&str) -> Result<String, String>,
+    ) -> Result<BatchJobOutcomes, String> {
+        let _guard = self.scheduler.cleanup_lock.lock();
+        let total = job_ids.len();
+        let mut results = Vec::with_capacity(total);
+        let mut succeeded = 0usize;
+        let mut failed = 0usize;
+
+        for (idx, jid) in job_ids.iter().enumerate() {
+            let Some(job) = self.scheduler.db.get_job(jid)? else {
+                failed += 1;
+                results.push((jid.clone(), Err("Job record not found.".to_string())));
+                continue;
+            };
+            let current_file = Path::new(&job.source_path)
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| job.source_rel_path.clone());
+            on_progress(&ReviewOriginalsProgress {
+                total,
+                done: idx,
+                succeeded,
+                failed,
+                current_file: current_file.clone(),
+            });
+
+            let res = op(jid);
+            if res.is_ok() {
+                succeeded += 1;
+            } else {
+                failed += 1;
+            }
+            results.push((jid.clone(), res));
+            self.scheduler.emit_snapshot_changed();
+            on_progress(&ReviewOriginalsProgress {
+                total,
+                done: idx + 1,
+                succeeded,
+                failed,
+                current_file,
+            });
+        }
+        Ok(results)
+    }
+
     pub fn trash_selected_originals(
         &self,
         job_ids: &[String],
@@ -1740,142 +1811,90 @@ impl AppService {
         trash_selected_originals_in_scheduler(&self.scheduler, job_ids, allow_permanent_delete)
     }
 
+    pub fn trash_selected_originals_review(
+        &self,
+        ids: &[String],
+        allow_permanent_delete: bool,
+        tokens: &HashMap<String, String>,
+    ) -> Result<BatchJobOutcomes, String> {
+        self.trash_selected_originals_review_with_progress(
+            ids,
+            allow_permanent_delete,
+            Some(tokens),
+            |_| {},
+        )
+    }
+
     pub fn trash_selected_originals_with_progress(
         &self,
         job_ids: &[String],
         allow_permanent_delete: bool,
-        mut on_progress: impl FnMut(&ReviewOriginalsProgress),
+        on_progress: impl FnMut(&ReviewOriginalsProgress),
     ) -> Result<BatchJobOutcomes, String> {
-        let _guard = self.scheduler.cleanup_lock.lock();
+        self.trash_selected_originals_review_with_progress(
+            job_ids,
+            allow_permanent_delete,
+            None,
+            on_progress,
+        )
+    }
+
+    pub fn trash_selected_originals_review_with_progress(
+        &self,
+        job_ids: &[String],
+        allow_permanent_delete: bool,
+        review_tokens: Option<&HashMap<String, String>>,
+        on_progress: impl FnMut(&ReviewOriginalsProgress),
+    ) -> Result<BatchJobOutcomes, String> {
         let (ffmpeg_opt, _) = self.tool_paths();
-        let total = job_ids.len();
-        let mut results = Vec::with_capacity(total);
-        let mut succeeded = 0usize;
-        let mut failed = 0usize;
-
-        for (idx, jid) in job_ids.iter().enumerate() {
-            let Some(job) = self.scheduler.db.get_job(jid)? else {
-                failed += 1;
-                results.push((jid.clone(), Err("Job record not found.".to_string())));
-                continue;
-            };
-            let current_file = Path::new(&job.source_path)
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| job.source_rel_path.clone());
-            on_progress(&ReviewOriginalsProgress {
-                total,
-                done: idx,
-                succeeded,
-                failed,
-                current_file: current_file.clone(),
-            });
-
-            let src_p = Path::new(&job.source_path);
-            match crate::cleanup::is_file_protected(
-                &self.scheduler.db,
-                Some(src_p),
-                job.source_fingerprint.as_ref(),
-            ) {
-                Ok(true) => {
-                    failed += 1;
-                    results.push((
-                        jid.clone(),
-                        Err(
-                            "Protected source ★ — original is locked against cleanup across tabs."
-                                .to_string(),
-                        ),
-                    ));
-                    continue;
-                }
-                Ok(false) => {}
-                Err(e) => {
-                    failed += 1;
-                    results.push((
-                        jid.clone(),
-                        Err(format!(
-                            "Cannot verify protection state ({e}); kept safely."
-                        )),
-                    ));
-                    continue;
-                }
-            }
-            let res = crate::cleanup::execute_cleanup_for_job_with_options(
+        self.run_review_batch_with_progress(job_ids, on_progress, |jid| {
+            let review_token = review_tokens.and_then(|m| m.get(jid).map(String::as_str));
+            crate::cleanup::execute_cleanup_for_job_with_review(
                 &self.scheduler.db,
                 ffmpeg_opt.as_deref(),
                 jid,
                 false,
                 allow_permanent_delete,
+                review_token,
             )
-            .map(|_| "Deleted original".to_string());
-            if res.is_ok() {
-                succeeded += 1;
-            } else {
-                failed += 1;
-            }
-            results.push((jid.clone(), res));
-            self.scheduler.emit_snapshot_changed();
-            on_progress(&ReviewOriginalsProgress {
-                total,
-                done: idx + 1,
-                succeeded,
-                failed,
-                current_file,
-            });
-        }
-        Ok(results)
+            .map(|_| "Deleted original".to_string())
+        })
     }
 
     pub fn revert_jobs_to_original(&self, job_ids: &[String]) -> Result<BatchJobOutcomes, String> {
         revert_jobs_to_original_in_scheduler(&self.scheduler, job_ids)
     }
 
+    pub fn revert_jobs_to_original_review(
+        &self,
+        ids: &[String],
+        tokens: &HashMap<String, String>,
+    ) -> Result<BatchJobOutcomes, String> {
+        self.revert_jobs_to_original_review_with_progress(ids, Some(tokens), |_| {})
+    }
+
     pub fn revert_jobs_to_original_with_progress(
         &self,
         job_ids: &[String],
-        mut on_progress: impl FnMut(&ReviewOriginalsProgress),
+        on_progress: impl FnMut(&ReviewOriginalsProgress),
     ) -> Result<BatchJobOutcomes, String> {
-        let _guard = self.scheduler.cleanup_lock.lock();
-        let total = job_ids.len();
-        let mut results = Vec::with_capacity(total);
-        let mut succeeded = 0usize;
-        let mut failed = 0usize;
+        self.revert_jobs_to_original_review_with_progress(job_ids, None, on_progress)
+    }
 
-        for (idx, jid) in job_ids.iter().enumerate() {
-            let Some(job) = self.scheduler.db.get_job(jid)? else {
-                failed += 1;
-                results.push((jid.clone(), Err("Job record not found.".to_string())));
-                continue;
-            };
-            let current_file = Path::new(&job.source_path)
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| job.source_rel_path.clone());
-            on_progress(&ReviewOriginalsProgress {
-                total,
-                done: idx,
-                succeeded,
-                failed,
-                current_file: current_file.clone(),
-            });
-
-            let res = crate::queue_ops::revert_single_job_in_db(&self.scheduler.db, jid);
-            if res.is_ok() {
-                succeeded += 1;
-            } else {
-                failed += 1;
-            }
-            results.push((jid.clone(), res));
-            self.scheduler.emit_snapshot_changed();
-            on_progress(&ReviewOriginalsProgress {
-                total,
-                done: idx + 1,
-                succeeded,
-                failed,
-                current_file,
-            });
-        }
-        Ok(results)
+    pub fn revert_jobs_to_original_review_with_progress(
+        &self,
+        job_ids: &[String],
+        review_tokens: Option<&HashMap<String, String>>,
+        on_progress: impl FnMut(&ReviewOriginalsProgress),
+    ) -> Result<BatchJobOutcomes, String> {
+        self.run_review_batch_with_progress(job_ids, on_progress, |jid| {
+            let review_token = review_tokens.and_then(|m| m.get(jid).map(String::as_str));
+            crate::queue_ops::revert_single_job_in_db_with_review(
+                &self.scheduler.db,
+                jid,
+                review_token,
+            )
+        })
     }
 
     pub fn delete_job_outputs(
@@ -1884,6 +1903,33 @@ impl AppService {
         move_to_trash: bool,
     ) -> Result<BatchJobOutcomes, String> {
         delete_job_outputs_in_scheduler(&self.scheduler, job_ids, move_to_trash)
+    }
+
+    pub fn delete_job_outputs_review(
+        &self,
+        ids: &[String],
+        move_to_trash: bool,
+        tokens: &HashMap<String, String>,
+    ) -> Result<BatchJobOutcomes, String> {
+        self.delete_job_outputs_review_with_progress(ids, move_to_trash, Some(tokens), |_| {})
+    }
+
+    pub fn delete_job_outputs_review_with_progress(
+        &self,
+        job_ids: &[String],
+        move_to_trash: bool,
+        review_tokens: Option<&HashMap<String, String>>,
+        on_progress: impl FnMut(&ReviewOriginalsProgress),
+    ) -> Result<BatchJobOutcomes, String> {
+        self.run_review_batch_with_progress(job_ids, on_progress, |jid| {
+            let review_token = review_tokens.and_then(|m| m.get(jid).map(String::as_str));
+            crate::queue_ops::delete_single_job_output_in_db_with_review(
+                &self.scheduler.db,
+                jid,
+                move_to_trash,
+                review_token,
+            )
+        })
     }
 
     pub fn rename_job_source(&self, job_id: &str, new_name: &str) -> Result<JobRecord, String> {

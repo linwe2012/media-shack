@@ -692,8 +692,13 @@ export function startPlatform() {
         refreshLibrary();
       },
       onRescanRoot: async (rootId) => {
-        await invoke("catalog_scan_root", { rootId, targetLevel: 1 });
-        refreshTasksView();
+        try {
+          showToast("Started library root rescan…", "info");
+          await invoke("catalog_scan_root", { rootId, targetLevel: 1 });
+          refreshTasksView();
+        } catch (err) {
+          showToast(`Failed to rescan library root: ${String(err)}`, "warn");
+        }
       },
       onRemoveRoot: async (root) => {
         const ok = await confirmInAppModal(
@@ -718,9 +723,21 @@ export function startPlatform() {
         refreshLibrary();
       },
       onDeleteCollection: async (id) => {
-        await invoke("collections_delete", { id });
-        if (state.activeCollectionId === id) state.activeCollectionId = null;
-        refreshLibrary();
+        const col = state.collections.find((c) => c.id === id);
+        const ok = await confirmInAppModal(
+          "Delete Collection?",
+          `Delete saved collection "${col?.name || id}"? Your media files on disk will not be affected.`,
+          "Delete",
+        );
+        if (!ok) return;
+        try {
+          await invoke("collections_delete", { id });
+          if (state.activeCollectionId === id) state.activeCollectionId = null;
+          showToast(`Deleted collection "${col?.name || id}".`, "info");
+          refreshLibrary();
+        } catch (err) {
+          showToast(`Failed to delete collection: ${String(err)}`, "warn");
+        }
       },
       onToggleTag: (tagName) => {
         const active = state.filter.include_tags.includes(tagName);
@@ -843,37 +860,59 @@ export function startPlatform() {
           loadInspector(fk);
         },
         onRemoveTag: async (assetId, fk, tagId) => {
-          await invoke("tags_remove_bulk", {
-            assetIds: [assetId],
-            tagIds: [tagId],
-            markRejected: true,
-          });
-          refreshLibrary();
-          loadInspector(fk);
+          try {
+            await invoke("tags_remove_bulk", {
+              assetIds: [assetId],
+              tagIds: [tagId],
+              markRejected: true,
+            });
+            refreshLibrary();
+            loadInspector(fk);
+          } catch (err) {
+            showToast(`Failed to remove tag: ${String(err)}`, "warn");
+          }
         },
         onAcceptSuggestion: async (assetId, fk, tagName) => {
-          await invoke("tags_assign_bulk", {
-            assetIds: [assetId],
-            tagNames: [tagName],
-            source: "manual",
-            confidence: 1.0,
-          });
-          refreshLibrary();
-          loadInspector(fk);
+          try {
+            await invoke("tags_assign_bulk", {
+              assetIds: [assetId],
+              tagNames: [tagName],
+              source: "manual",
+              confidence: 1.0,
+            });
+            refreshLibrary();
+            loadInspector(fk);
+          } catch (err) {
+            showToast(`Failed to accept tag suggestion: ${String(err)}`, "warn");
+          }
         },
         onDismissSuggestion: async (assetId, fk, tagName) => {
-          await invoke("tags_dismiss_suggestion", { assetId, tagName });
-          loadInspector(fk);
+          try {
+            await invoke("tags_dismiss_suggestion", { assetId, tagName });
+            loadInspector(fk);
+          } catch (err) {
+            showToast(`Failed to dismiss tag suggestion: ${String(err)}`, "warn");
+          }
         },
         onSyncOs: async (fk, policy) => {
-          const rep = await invoke<MetadataSyncReport>("metadata_sync_os_tags", { fileKey: fk, direction: "push", policy });
-          showToast(`${rep.target}: ${rep.status} — ${rep.message}`, rep.status === "error" ? "err" : "info");
+          try {
+            const rep = await invoke<MetadataSyncReport>("metadata_sync_os_tags", { fileKey: fk, direction: "push", policy });
+            showToast(`${rep.target}: ${rep.status} — ${rep.message}`, rep.status === "error" ? "err" : "info");
+          } catch (err) {
+            showToast(`Failed to push OS tags: ${String(err)}`, "warn");
+          }
         },
         onPullOs: async (fk, policy) => {
-          const rep = await invoke<MetadataSyncReport>("metadata_sync_os_tags", { fileKey: fk, direction: "pull", policy });
-          showToast(`${rep.target}: ${rep.status} — ${rep.message}`, rep.status === "error" ? "err" : "info");
-          refreshLibrary();
-          loadInspector(fk);
+          try {
+            const rep = await invoke<MetadataSyncReport>("metadata_sync_os_tags", { fileKey: fk, direction: "pull", policy });
+            showToast(`${rep.target}: ${rep.status} — ${rep.message}`, rep.status === "error" ? "err" : "info");
+            if (rep.status !== "error") {
+              refreshLibrary();
+              loadInspector(fk);
+            }
+          } catch (err) {
+            showToast(`Failed to pull OS tags: ${String(err)}`, "warn");
+          }
         },
         onWriteEmbedded: async (entry: CatalogEntry) => {
           try {
@@ -888,14 +927,24 @@ export function startPlatform() {
           } catch (err) { showToast(String(err), "err"); }
         },
         onExportSidecars: async (fk) => {
-          const files = await invoke<string[]>("metadata_export_sidecars", { fileKey: fk, writeJson: true, writeXmp: true });
-          showToast(`Exported sidecars: ${files.join(", ")}`, "success");
+          try {
+            const files = await invoke<string[]>("metadata_export_sidecars", { fileKey: fk, writeJson: true, writeXmp: true });
+            showToast(`Exported sidecars: ${files.join(", ")}`, "success");
+          } catch (err) {
+            showToast(`Failed to export sidecars: ${String(err)}`, "warn");
+          }
         },
         onImportSidecar: async (fk, policy) => {
-          const rep = await invoke<MetadataSyncReport>("metadata_import_sidecar", { fileKey: fk, policy });
-          showToast(`${rep.status}: ${rep.message}`, rep.status === "error" ? "err" : "info");
-          refreshLibrary();
-          loadInspector(fk);
+          try {
+            const rep = await invoke<MetadataSyncReport>("metadata_import_sidecar", { fileKey: fk, policy });
+            showToast(`${rep.status}: ${rep.message}`, rep.status === "error" ? "err" : "info");
+            if (rep.status !== "error") {
+              refreshLibrary();
+              loadInspector(fk);
+            }
+          } catch (err) {
+            showToast(`Failed to import sidecar: ${String(err)}`, "warn");
+          }
         },
       };
 
@@ -927,11 +976,11 @@ export function startPlatform() {
         { label: "Verify Integrity (BLAKE3 + Probe)", onSelect: () => { void invoke<TaskRecord>("integrity_verify_files", { fileKeys: keys, fullDecode: false }).then(async (task) => { showToast(`${task.state === "running" ? "Already running" : "Started"} integrity verification for ${keys.length} file(s).`, "info"); await refreshTasksView(); refreshLibrary(); }).catch((err) => showToast(String(err), "warn")); } },
         { label: "Analyze OCR & Watermarks", onSelect: () => { void invoke<TaskRecord>("ocr_analyze_files", { fileKeys: keys }).then(async (task) => { showToast(`${task.state === "running" ? "Already running" : "Started"} OCR & watermark analysis for ${keys.length} file(s).`, "info"); await refreshTasksView(); refreshLibrary(); }).catch((err) => showToast(String(err), "warn")); } },
         { label: "Index Semantic Search", onSelect: () => { void invoke<TaskRecord>("semantic_index_files", { fileKeys: keys }).then(async (task) => { showToast(`${task.state === "running" ? "Already running" : "Started"} semantic indexing for ${keys.length} file(s).`, "info"); await refreshTasksView(); }).catch((err) => showToast(String(err), "warn")); } },
-        { label: "Detect Black / Frozen Frames", onSelect: () => { void invoke<BlackFrozenReport>("analyze_black_frozen", { fileKey: item.file_key }).then((r) => showToast(`Sampled ${r.sampled_frames} frames · Black ratio ${(r.black_ratio * 100).toFixed(0)}% · Frozen segments: ${r.frozen_intervals.length}`, "info")); } },
+        { label: "Detect Black / Frozen Frames", onSelect: () => { void invoke<BlackFrozenReport>("analyze_black_frozen", { fileKey: item.file_key }).then((r) => showToast(`Sampled ${r.sampled_frames} frames · Black ratio ${(r.black_ratio * 100).toFixed(0)}% · Frozen segments: ${r.frozen_intervals.length}`, "info")).catch((err) => showToast(`Black/frozen analysis failed: ${String(err)}`, "warn")); } },
         { label: "Send to Organize", onSelect: () => openOrganizeSubtab("batch") },
         { label: "Send to Transcode Queue", onSelect: () => { void sendSelectionToTranscode(); } },
         { label: "Send to Repair", onSelect: () => { control("inp-rep-damaged").value = item.path; openOrganizeSubtab("integrity"); } },
-        { label: "Reveal in File Manager", onSelect: () => { void invoke("reveal_output", { path: item.path }); } },
+        { label: "Reveal in File Manager", onSelect: () => { void invoke("reveal_output", { path: item.path }).catch((err) => showToast(`Failed to reveal file: ${String(err)}`, "warn")); } },
       ],
     };
   }
@@ -1424,12 +1473,17 @@ export function startPlatform() {
     const keys = Array.from(state.selectedFileKeys);
     if (!keys.length) return showToast("Select files in Library first.", "warn");
     try {
-      const prop = await invoke<LlmProposal>("llm_propose_organization", {
+      const prop = await invoke<LlmProposal & { preview_errors?: string[]; analyzed_count?: number; omitted_count?: number }>("llm_propose_organization", {
         instruction: platformUi.batchOrganize.llmInstruction,
         fileKeys: keys,
       });
       latestLlmSuggestedTags = prop.suggested_tags || [];
       platformUi.batchOrganize.llmSuggestedTagsCount = latestLlmSuggestedTags.length;
+      if (prop.preview_errors && prop.preview_errors.length > 0) {
+        showToast(prop.preview_errors.join(" · "), "warn");
+      } else if (prop.omitted_count && prop.omitted_count > 0) {
+        showToast(`Analyzed first ${prop.analyzed_count ?? 40} selected items (${prop.omitted_count} omitted).`, "info");
+      }
       if (prop.rename_preview && prop.move_preview) {
         const choice = await chooseInAppModal(
           "Choose Preview Mode",
@@ -1449,12 +1503,37 @@ export function startPlatform() {
   };
   platformUi.batchOrganize.onApplyLlmTags = async () => {
     const entryMap = new Map(state.catalogPage.items.map((e) => [e.file_key, e]));
+    let applied = 0;
+    let skipped = 0;
+    const failed: string[] = [];
     for (const [fk, tnames] of latestLlmSuggestedTags) {
-      const e = entryMap.get(fk);
-      if (e) await invoke("tags_assign_bulk", { assetIds: [e.asset_id], tagNames: tnames, source: "ai_suggested", confidence: 0.85 });
+      let assetId = entryMap.get(fk)?.asset_id;
+      if (!assetId) {
+        try {
+          const detail = await invoke<CatalogEntry | null>("catalog_get_asset_detail", { fileKey: fk });
+          assetId = detail?.asset_id;
+        } catch {
+          assetId = undefined;
+        }
+      }
+      if (!assetId) {
+        skipped += 1;
+        continue;
+      }
+      try {
+        await invoke("tags_assign_bulk", { assetIds: [assetId], tagNames: tnames, source: "ai_suggested", confidence: 0.85 });
+        applied += 1;
+      } catch (err) {
+        failed.push(`${fk}: ${String(err)}`);
+      }
     }
-    showToast("Applied AI-suggested tags (manual tags remain protected).", "success");
-    refreshLibrary();
+    if (failed.length > 0 || skipped > 0) {
+      const detail = failed.length > 0 ? ` (${failed[0]})` : "";
+      showToast(`AI tags: ${applied} applied, ${skipped} skipped, ${failed.length} failed${detail}.`, applied > 0 ? "warn" : "err");
+    } else {
+      showToast(`Applied AI-suggested tags to ${applied} item${applied === 1 ? "" : "s"} (manual tags remain protected).`, "success");
+    }
+    if (applied > 0) refreshLibrary();
   };
   platformUi.batchOrganize.onUndoHistory = async (operationId: string) => {
     try {
@@ -2369,7 +2448,10 @@ export function startPlatform() {
         autoResumeQueue: Boolean(detail?.autoResumeQueue),
       });
       updateSettingsView({ autoRetryInterrupted: retry, autoResumeQueue: resume });
-    } catch {}
+    } catch (err) {
+      showToast(`Failed to save queue recovery settings: ${String(err)}`, "warn");
+      void refreshSettingsView();
+    }
   });
   onAppEvent("ms-settings-preview-muted", ({ enabled }) => {
     state.previewMuted = enabled;
@@ -2684,14 +2766,19 @@ export function startPlatform() {
   event.listen("duplicates_changed", () => { if (state.currentView === "transcode" && state.activeOrgTool === "catalog_dups") refreshDuplicates(); });
   event.listen<{ state: string; pct: number; phase?: string; done?: number; total?: number; current_file?: string; label?: string }>("catalog_dup_progress", (e) => renderDupScanProgress(e.payload));
   event.listen("tasks_changed", () => { void refreshTasksView().catch((err) => showToast(String(err), "warn")); });
-  event.listen<{ task_type?: string; state?: string; message?: string }>("background_task_finished", (e) => {
+  event.listen<{ task_type?: string; state?: string; message?: string; failed?: number }>("background_task_finished", (e) => {
     const label = e.payload.task_type === "ocr_watermark_analysis"
       ? "OCR & watermark analysis"
       : e.payload.task_type === "semantic_embedding_index"
         ? "Semantic indexing"
         : "Integrity verification";
     const message = e.payload.message ? `${label}: ${e.payload.message}` : `${label} finished.`;
-    showToast(message, e.payload.state === "failed" ? "warn" : e.payload.state === "canceled" ? "info" : "success");
+    const tone = e.payload.state === "failed" || e.payload.state === "partial" || (e.payload.failed ?? 0) > 0
+      ? "warn"
+      : e.payload.state === "canceled"
+        ? "info"
+        : "success";
+    showToast(message, tone);
   });
   event.listen<SettingsUpdateProgress>("update_download_progress", (e) => {
     state.updateProgress = e.payload;

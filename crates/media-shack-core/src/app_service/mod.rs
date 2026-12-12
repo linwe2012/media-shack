@@ -453,4 +453,101 @@ mod tests {
         assert_eq!(added[0].status, JobStatus::Listed);
         assert!(added[0].source_fingerprint.is_some());
     }
+
+    #[test]
+    fn delta_rescan_prunes_deleted_files_without_missing_file_error() {
+        let tmp = TestDir::new();
+        let svc = AppService::new_for_test(tmp.path().join("data")).expect("svc");
+        let media_dir = tmp.path().join("videos");
+        std::fs::create_dir_all(&media_dir).expect("mkdir");
+        let keep_file = media_dir.join("keep.mp4");
+        let gone_file = media_dir.join("gone.mp4");
+        std::fs::write(&keep_file, vec![0x11u8; 4096]).expect("write keep");
+        std::fs::write(&gone_file, vec![0x22u8; 4096]).expect("write gone");
+
+        let q = svc
+            .create_queue_tab(Some("Rescan".to_string()), Some(TabType::Encode))
+            .expect("tab");
+        svc.commit_staged_import(
+            &q.id,
+            &media_dir.to_string_lossy(),
+            EncodeRecipe::archive_balanced_default(),
+            vec![
+                CommitImportItem {
+                    source_path: keep_file.to_string_lossy().to_string(),
+                    source_rel_path: "keep.mp4".to_string(),
+                    source_root: Some(media_dir.to_string_lossy().to_string()),
+                    destination_path: media_dir.join("keep.enc.mkv").to_string_lossy().to_string(),
+                    input_bytes: 4096,
+                    probe: None,
+                    plan: None,
+                    unreadable_error: None,
+                },
+                CommitImportItem {
+                    source_path: gone_file.to_string_lossy().to_string(),
+                    source_rel_path: "gone.mp4".to_string(),
+                    source_root: Some(media_dir.to_string_lossy().to_string()),
+                    destination_path: media_dir.join("gone.enc.mkv").to_string_lossy().to_string(),
+                    input_bytes: 4096,
+                    probe: None,
+                    plan: None,
+                    unreadable_error: None,
+                },
+            ],
+        )
+        .expect("commit");
+
+        std::fs::remove_file(&gone_file).expect("delete gone");
+        let report = svc
+            .delta_rescan_tab(&q.id)
+            .expect("rescan should succeed when tracked file was deleted");
+        assert_eq!(report.removed, 1);
+        let remaining = svc.scheduler.db.list_jobs_for_queue(&q.id).expect("jobs");
+        assert_eq!(remaining.len(), 1);
+        assert!(remaining[0].source_path.ends_with("keep.mp4"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delta_rescan_skips_broken_symlink_without_not_found_error() {
+        let tmp = TestDir::new();
+        let svc = AppService::new_for_test(tmp.path().join("data")).expect("svc");
+        let media_dir = tmp.path().join("videos");
+        std::fs::create_dir_all(&media_dir).expect("mkdir");
+        let valid_file = media_dir.join("valid.mp4");
+        std::fs::write(&valid_file, vec![0x44u8; 4096]).expect("write valid");
+        let broken_link = media_dir.join("dangling.mp4");
+        std::os::unix::fs::symlink(media_dir.join("does_not_exist.mp4"), &broken_link)
+            .expect("symlink");
+
+        let q = svc
+            .create_queue_tab(Some("SymlinkScan".to_string()), Some(TabType::Encode))
+            .expect("tab");
+        svc.commit_staged_import(
+            &q.id,
+            &media_dir.to_string_lossy(),
+            EncodeRecipe::archive_balanced_default(),
+            vec![CommitImportItem {
+                source_path: valid_file.to_string_lossy().to_string(),
+                source_rel_path: "valid.mp4".to_string(),
+                source_root: Some(media_dir.to_string_lossy().to_string()),
+                destination_path: media_dir.join("valid.enc.mkv").to_string_lossy().to_string(),
+                input_bytes: 4096,
+                probe: None,
+                plan: None,
+                unreadable_error: None,
+            }],
+        )
+        .expect("commit");
+
+        let new_file = media_dir.join("added.mp4");
+        std::fs::write(&new_file, vec![0x55u8; 4096]).expect("write added");
+
+        let report = svc
+            .delta_rescan_tab(&q.id)
+            .expect("rescan should skip dangling symlink and discover new file");
+        assert_eq!(report.added, 1);
+        let jobs = svc.scheduler.db.list_jobs_for_queue(&q.id).expect("jobs");
+        assert_eq!(jobs.len(), 2);
+    }
 }

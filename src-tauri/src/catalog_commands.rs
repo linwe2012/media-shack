@@ -5,7 +5,8 @@ use crate::catalog::{
 };
 use crate::commands::AppState;
 use crate::duplicates::{
-    run_full_duplicate_scan_with_progress, DuplicateGroup, DuplicateProgressCb, SimilarioSettings,
+    run_full_duplicate_scan_with_progress_controlled, DuplicateGroup, DuplicateProgressCb,
+    SimilarioSettings,
 };
 use crate::integrity::{verify_file_integrity, IntegrityCheckRecord};
 use crate::intelligence::{
@@ -462,7 +463,7 @@ pub fn duplicates_run_scan(
             "min_similarity_pct": min_similarity_pct.unwrap_or(crate::duplicates::DEFAULT_PERCEPTUAL_MATCH_PCT)
         }),
     )?;
-    let (cancel, _) = state.task_manager.register_control_flags(&task.id);
+    let (cancel, pause) = state.task_manager.register_control_flags(&task.id);
     let db = state.scheduler.db.clone();
     let tm = state.task_manager.clone();
     let (ffmpeg_opt, _) = state.service.tool_paths();
@@ -574,12 +575,13 @@ pub fn duplicates_run_scan(
                 }
             });
 
-        match run_full_duplicate_scan_with_progress(
+        match run_full_duplicate_scan_with_progress_controlled(
             &db,
             ffmpeg_opt.as_deref(),
             sha,
             perc,
             &cancel,
+            Some(&pause),
             Some(&cb),
         ) {
             Ok(sum) if sum.canceled || cancel.load(std::sync::atomic::Ordering::Relaxed) => {
@@ -918,21 +920,38 @@ pub async fn integrity_verify_files(
                 let _ = worker_app.emit("tasks_changed", ());
             }
         }
-        let terminal_state = if !failures.is_empty() && out.is_empty() { "failed" } else { "completed" };
-        let error_message = failures.first().map(String::as_str);
+        let terminal_state = if !failures.is_empty() && out.is_empty() {
+            "failed"
+        } else if !failures.is_empty() {
+            "partial"
+        } else {
+            "completed"
+        };
+        let summary_err = if failures.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "{} verified, {} failed (first: {})",
+                out.len(),
+                failures.len(),
+                failures[0]
+            ))
+        };
         let _ = tm.update_task_progress(
             &tid,
             terminal_state,
             100.0,
-            Some(&format!("{} verified", out.len())),
-            error_message,
+            Some(&format!("{} verified, {} failed", out.len(), failures.len())),
+            summary_err.as_deref(),
         );
         let _ = worker_app.emit("tasks_changed", ());
         let _ = worker_app.emit("background_task_finished", serde_json::json!({
             "task_id": tid,
             "task_type": "integrity_verification",
             "state": terminal_state,
-            "message": error_message.map(str::to_string).unwrap_or_else(|| format!("{} files verified", out.len()))
+            "succeeded": out.len(),
+            "failed": failures.len(),
+            "message": summary_err.unwrap_or_else(|| format!("{} files verified", out.len()))
         }));
         let _ = out;
     });
@@ -1290,21 +1309,39 @@ pub async fn ocr_analyze_files(
                 let _ = worker_app.emit("tasks_changed", ());
             }
         }
-        let terminal_state = if !failures.is_empty() && failures.len() >= file_keys.len() { "failed" } else { "completed" };
-        let error_message = failures.first().map(String::as_str);
+        let succeeded_cnt = file_keys.len().saturating_sub(failures.len());
+        let terminal_state = if !failures.is_empty() && succeeded_cnt == 0 {
+            "failed"
+        } else if !failures.is_empty() {
+            "partial"
+        } else {
+            "completed"
+        };
+        let summary_err = if failures.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "{succeeded_cnt} analyzed ({} detections), {} failed (first: {})",
+                all.len(),
+                failures.len(),
+                failures[0]
+            ))
+        };
         let _ = tm.update_task_progress(
             &tid,
             terminal_state,
             100.0,
-            Some(&format!("{} detections", all.len())),
-            error_message,
+            Some(&format!("{} detections, {} failed", all.len(), failures.len())),
+            summary_err.as_deref(),
         );
         let _ = worker_app.emit("tasks_changed", ());
         let _ = worker_app.emit("background_task_finished", serde_json::json!({
             "task_id": tid,
             "task_type": "ocr_watermark_analysis",
             "state": terminal_state,
-            "message": error_message.map(str::to_string).unwrap_or_else(|| format!("{} detections", all.len()))
+            "succeeded": succeeded_cnt,
+            "failed": failures.len(),
+            "message": summary_err.unwrap_or_else(|| format!("{} detections", all.len()))
         }));
         let _ = all;
     });
@@ -1516,21 +1553,38 @@ pub async fn semantic_index_files(
                 let _ = worker_app.emit("tasks_changed", ());
             }
         }
-        let terminal_state = if !failures.is_empty() && failures.len() >= file_keys.len() { "failed" } else { "completed" };
-        let error_message = failures.first().map(String::as_str);
+        let succeeded_cnt = file_keys.len().saturating_sub(failures.len());
+        let terminal_state = if !failures.is_empty() && succeeded_cnt == 0 {
+            "failed"
+        } else if !failures.is_empty() {
+            "partial"
+        } else {
+            "completed"
+        };
+        let summary_err = if failures.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "{succeeded_cnt} indexed ({count} vectors), {} failed (first: {})",
+                failures.len(),
+                failures[0]
+            ))
+        };
         let _ = tm.update_task_progress(
             &tid,
             terminal_state,
             100.0,
-            Some(&format!("{count} vectors")),
-            error_message,
+            Some(&format!("{count} vectors, {} failed", failures.len())),
+            summary_err.as_deref(),
         );
         let _ = worker_app.emit("tasks_changed", ());
         let _ = worker_app.emit("background_task_finished", serde_json::json!({
             "task_id": tid,
             "task_type": "semantic_embedding_index",
             "state": terminal_state,
-            "message": error_message.map(str::to_string).unwrap_or_else(|| format!("{count} frame vectors indexed"))
+            "succeeded": succeeded_cnt,
+            "failed": failures.len(),
+            "message": summary_err.unwrap_or_else(|| format!("{count} frame vectors indexed"))
         }));
         let _ = count;
     });

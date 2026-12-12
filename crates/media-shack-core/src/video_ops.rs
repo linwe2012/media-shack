@@ -809,6 +809,37 @@ pub fn build_rotate_ffmpeg_argv(
     Ok((args, warnings))
 }
 
+fn validate_video_op_output_path(input_paths: &[&Path], final_path: &Path) -> Result<(), String> {
+    if crate::platform::path_exists_no_follow(final_path).unwrap_or(false) {
+        return Err(format!(
+            "Output path already exists: {}. Choose a new path so existing media is not overwritten.",
+            final_path.display()
+        ));
+    }
+    let resolved_final = final_path.canonicalize().ok().or_else(|| {
+        let parent = final_path.parent()?.canonicalize().ok()?;
+        let name = final_path.file_name()?;
+        Some(parent.join(name))
+    });
+    for inp in input_paths {
+        if *inp == final_path {
+            return Err(
+                "Output path must be different from the source file to keep the original safe."
+                    .to_string(),
+            );
+        }
+        if let (Some(rf), Ok(ri)) = (&resolved_final, inp.canonicalize()) {
+            if *rf == ri {
+                return Err(
+                    "Output path resolves to the same file as a source input; choose a different path."
+                        .to_string(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_ffmpeg_video_op(
     ffmpeg_path: &Path,
@@ -964,7 +995,7 @@ fn execute_ffmpeg_video_op(
         on_progress(ev);
     }
 
-    if was_canceled || cancel_flag.load(Ordering::Relaxed) {
+    if was_canceled || cancel_flag.load(Ordering::SeqCst) {
         let _ = std::fs::remove_file(partial_path);
         return Err("Operation canceled.".to_string());
     }
@@ -976,10 +1007,24 @@ fn execute_ffmpeg_video_op(
 
     match exit_status {
         Some(st) if st.success() => {
-            std::fs::rename(partial_path, final_path).map_err(|e| {
+            if cancel_flag.load(Ordering::SeqCst) {
                 let _ = std::fs::remove_file(partial_path);
-                format!("Failed publishing output file: {e}")
-            })?;
+                return Err("Operation canceled.".to_string());
+            }
+            match crate::platform::atomic_publish_no_replace(partial_path, final_path) {
+                crate::platform::PublishOutcome::Published => {}
+                crate::platform::PublishOutcome::DestinationExists => {
+                    let _ = std::fs::remove_file(partial_path);
+                    return Err(format!(
+                        "Output path already exists ({}); refusing to overwrite existing media.",
+                        final_path.display()
+                    ));
+                }
+                crate::platform::PublishOutcome::Error(e) => {
+                    let _ = std::fs::remove_file(partial_path);
+                    return Err(format!("Failed publishing output file: {e}"));
+                }
+            }
             let bytes = std::fs::metadata(final_path).map(|m| m.len()).unwrap_or(0);
             on_progress(VideoOpProgress {
                 op_id: op_id.to_string(),
@@ -1028,6 +1073,8 @@ pub fn run_merge_operation(
         .map(str::to_string)
         .unwrap_or_else(|| default_merge_output_path(&req.input_paths, req.container));
     let final_path = PathBuf::from(&final_output_str);
+    let input_refs: Vec<&Path> = req.input_paths.iter().map(Path::new).collect();
+    validate_video_op_output_path(&input_refs, &final_path)?;
     let partial_path = final_path.with_extension(format!(
         "{}.ms-part-{}",
         req.container.ext(),
@@ -1162,6 +1209,7 @@ pub fn run_rotate_operation(
         .map(str::to_string)
         .unwrap_or_else(|| default_rotate_output_path(&req.input_path, req.transform, req.container));
     let final_path = PathBuf::from(&final_output_str);
+    validate_video_op_output_path(&[input_path], &final_path)?;
     let partial_path = final_path.with_extension(format!(
         "{}.ms-part-{}",
         req.container.ext(),
@@ -1637,12 +1685,7 @@ pub fn run_chapters_operation(
         .map(str::to_string)
         .unwrap_or_else(|| default_chapters_output_path(&req.input_path, req.container));
     let final_path = PathBuf::from(&final_output_str);
-    if final_path == input_path {
-        return Err(
-            "Output path must be different from the source file to keep the original safe."
-                .to_string(),
-        );
-    }
+    validate_video_op_output_path(&[input_path], &final_path)?;
     let partial_path = final_path.with_extension(format!(
         "{}.ms-part-{}",
         req.container.ext(),

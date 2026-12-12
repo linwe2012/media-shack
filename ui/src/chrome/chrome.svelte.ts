@@ -98,6 +98,9 @@ export interface ReplaceLargerModalState {
   trashNote: string | null;
   dontAskAgain: boolean;
   scope: "session" | "forever";
+  keepBackup?: boolean;
+  reviewToken?: string | null;
+  reviewReason?: string | null;
 }
 
 export interface RetryPresetModalState {

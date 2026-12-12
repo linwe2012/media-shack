@@ -132,7 +132,13 @@ impl MediaShackApp {
             || (!job.destination_path.is_empty() && job.destination_path == job.source_path);
         let is_source_replaced = is_self_replaced || replaced_sibling.is_some();
 
-        let can_retry_preset = !is_mock && !is_source_replaced;
+        let src_exists = !is_mock && std::path::Path::new(&job.source_path).is_file();
+        let output_only = !is_mock
+            && !src_exists
+            && job.status == JobStatus::Completed
+            && !job.destination_path.trim().is_empty()
+            && std::path::Path::new(&job.destination_path).is_file();
+        let can_retry_preset = !is_mock && (src_exists || output_only);
         let saved_presets = if can_retry_preset {
             collect_saved_preset_retry_options(self.meta.as_ref(), &job.recipe)
         } else {
@@ -223,9 +229,14 @@ impl MediaShackApp {
         }
 
         if job.status != JobStatus::Listed {
+            let requeue_label = if output_only {
+                "Encode current output"
+            } else {
+                "Re-queue with current setup"
+            };
             entries.push(QueueRowMenuEntry::action(
                 "requeue",
-                "Re-queue with current setup",
+                requeue_label,
                 false,
             ));
         }

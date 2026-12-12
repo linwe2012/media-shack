@@ -65,11 +65,11 @@ impl MpvPlayer {
                 },
                 Some(Self { engine }),
             ),
-            Err((found_path, _err)) => (
+            Err((found_path, err)) => (
                 MpvStatus {
-                    available: found_path.is_some(),
+                    available: false,
                     library_path: found_path,
-                    install_hint,
+                    install_hint: format!("libmpv failed to initialize ({err}). {install_hint}"),
                 },
                 None,
             ),

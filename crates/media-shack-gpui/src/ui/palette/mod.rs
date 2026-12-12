@@ -37,6 +37,10 @@ pub struct ReplaceLargerModalState {
     /// `false` = this session, `true` = forever (persisted in Settings).
     pub scope_forever: bool,
     pub close_detail_on_confirm: bool,
+    pub keep_backup: bool,
+    pub review_token: Option<String>,
+    pub review_reason: Option<String>,
+    pub caps_error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -54,6 +58,31 @@ pub struct DeleteOutputModalState {
     pub display_name: String,
     pub total_bytes: u64,
     pub perm_and_remove: bool,
+    pub busy: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchReviewAction {
+    DeleteOutputs { move_to_trash: bool },
+    RevertToOriginal,
+    TrashOriginals { allow_permanent_delete: bool },
+}
+
+#[derive(Debug, Clone)]
+pub struct BatchReviewItem {
+    pub job_id: String,
+    pub label: String,
+    pub token: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct BatchReviewModalState {
+    pub action: BatchReviewAction,
+    pub items: Vec<BatchReviewItem>,
+    pub prev_ok: usize,
+    pub prev_total: usize,
+    pub other_errors: Vec<String>,
     pub busy: bool,
 }
 
@@ -95,6 +124,9 @@ impl MediaShackApp {
         }
         if self.transcode.replace_larger_modal.is_some() {
             overlays.push(self.render_replace_larger_modal(cx).into_any_element());
+        }
+        if self.transcode.batch_review_modal.is_some() {
+            overlays.push(self.render_batch_review_modal(cx).into_any_element());
         }
         if self.transcode.job_edit_id.is_some() {
             overlays.push(self.render_job_edit_modal(cx).into_any_element());

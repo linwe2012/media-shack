@@ -781,17 +781,10 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
       "interrupted",
     ].includes(job.status);
     const isMock = String(job.source_path || "").startsWith("mock://");
-    const isReplacedOrTrashed =
-      job.cleanup_outcome === "trashed" ||
-      (job.status === "completed" &&
-        job.output_mode === "replace_original" &&
-        job.destination_path === job.source_path);
-    const canRequeue = !isMock && !isReplacedOrTrashed;
+    const canRequeue = !isMock;
     const requeueBlockedReason = isMock
       ? "Sample/mock items cannot be re-queued."
-      : isReplacedOrTrashed
-        ? "Original source file was replaced or moved to Trash, so this job cannot be re-queued."
-        : null;
+      : null;
     const origDest = job.destination_path || "";
     const presets = (ctx.getSnapshot()?.named_presets || []).filter((p) => !p.playground_only);
 
@@ -1058,9 +1051,12 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
       const isNoticeablyLarger = job.status === "below_savings_target"
         || (knownOutBytes > 0 && job.input_bytes > 0 && knownOutBytes > job.input_bytes * 1.05)
         || Boolean(active?.est_final_ratio && active.est_final_ratio > 0 && active.est_final_ratio < 0.95);
-      const canRetryWithPreset = job.cleanup_outcome !== "trashed"
-        && !(job.status === "completed" && job.output_mode === "replace_original" && job.destination_path === job.source_path)
-        && !String(job.source_path || "").startsWith("mock://");
+      const isOutputOnly =
+        job.status === "completed" &&
+        job.cleanup_outcome === "trashed" &&
+        Boolean(job.destination_path) &&
+        job.destination_path !== job.source_path;
+      const canRetryWithPreset = !String(job.source_path || "").startsWith("mock://");
       const savedPresetOptions = canRetryWithPreset
         ? [
             ...(snapshot?.named_presets || []).filter((p) => !p.playground_only && JSON.stringify(p.recipe) !== JSON.stringify(job.recipe)).map((p) => ({
@@ -1163,7 +1159,14 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
         if (job.destination_path && !job.source_path?.startsWith("mock://")) {
           overflowActions.push({ id: "show", label: "Reveal Output", title: "Reveal encoded output file in file manager", className: "btn btn-sm btn-ghost" });
         }
-        overflowActions.push({ id: "requeue", label: "Re-queue with current setup", title: "Re-queue with current setup to compare format/size/time", className: "btn btn-sm btn-secondary" });
+        overflowActions.push({
+          id: "requeue",
+          label: isOutputOnly ? "Encode current output" : "Re-queue with current setup",
+          title: isOutputOnly
+            ? "Queue a new encode using the existing completed output file to a distinct destination"
+            : "Re-queue with current setup to compare format/size/time",
+          className: "btn btn-sm btn-secondary",
+        });
         if (jobHasDeletableOutput(job)) {
           overflowActions.push({ id: "delete-output", label: "Delete Output…", title: "Move this encoded output to Trash or delete it permanently (keeps original/replaced file)", className: "btn btn-sm btn-danger-outline", danger: true });
           overflowActions.push({ id: "delete-output-perm-remove", label: "Delete Output Permanently & Remove…", title: "Permanently delete this encoded output from disk and remove this job from the queue", className: "btn btn-sm btn-danger-outline", danger: true });

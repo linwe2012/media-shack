@@ -208,7 +208,26 @@ impl MediaShackApp {
             self.library_ui.selected_keys.iter().cloned().collect()
         } else {
             self.library_ui.active_key = Some(file_key.clone());
-            self.library_ui.active_detail = self.backend.catalog_get_asset_detail(&file_key).ok();
+            self.library_ui.active_detail = None;
+            let backend = self.backend.clone();
+            let fk_bg = file_key.clone();
+            let fk_check = file_key.clone();
+            cx.spawn(async move |this, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { backend.catalog_get_asset_detail(&fk_bg) })
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    if app.library_ui.active_key.as_deref() == Some(fk_check.as_str()) {
+                        match res {
+                            Ok(detail) => app.library_ui.active_detail = Some(detail),
+                            Err(e) => app.set_error(format!("Failed to load library item details: {e}")),
+                        }
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
             Vec::new()
         };
 
@@ -810,6 +829,7 @@ impl MediaShackApp {
                     false,
                     move |this, _, cx| {
                         let qid = this.active_queue_id();
+                        this.flush_active_tab_setup_sync(Some(&qid), cx);
                         match this.backend.transcode_enqueue_from_catalog(&qid, &k_send) {
                             Ok(n) => {
                                 this.set_status(format!(
@@ -878,6 +898,7 @@ impl MediaShackApp {
             false,
             move |this, _, cx| {
                 let qid = this.active_queue_id();
+                this.flush_active_tab_setup_sync(Some(&qid), cx);
                 match this
                     .backend
                     .transcode_enqueue_from_catalog(&qid, std::slice::from_ref(&fk_send))

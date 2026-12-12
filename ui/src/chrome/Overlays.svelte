@@ -220,9 +220,19 @@
             {/each}
           {:else if modal.body.kind === "replaceLarger"}
             {@const rl = modal.body.state}
-            {@const effectivePerm = !rl.trashSupported || rl.permanentDelete}
+            {@const isReviewMode = Boolean(rl.reviewToken)}
+            {@const effectivePerm = isReviewMode ? rl.permanentDelete : (!rl.trashSupported || rl.permanentDelete)}
             <div class="replace-warn-summary">
-              {#if rl.isLarger}
+              {#if isReviewMode}
+                <p style="margin:0;">
+                  Replace original <strong>{rl.srcName}</strong> with encoded <strong>{rl.destName}</strong>?
+                </p>
+                {#if rl.reviewReason}
+                  <div class="replace-warn-callout">
+                    <span>{rl.reviewReason}</span>
+                  </div>
+                {/if}
+              {:else if rl.isLarger}
                 <p style="margin:0;">
                   The encoded output <strong>{rl.destName}</strong> is larger than the original file <strong>{rl.srcName}</strong>.
                 </p>
@@ -244,59 +254,63 @@
                 {/if}
               {/if}
               <p class="muted" style="margin:0;font-size:12px;">
-                {#if effectivePerm}
+                {#if rl.keepBackup}
+                  If you continue, a backup of the original file will be kept and this output will replace it in the original folder.
+                {:else if effectivePerm}
                   If you continue, the original file will be <strong>permanently deleted</strong> and replaced by this output in the original folder.
                 {:else}
                   If you continue, the original file will be moved to OS Trash and replaced by this output in the original folder.
                 {/if}
               </p>
-              <div class="replace-warn-pref" style="display:flex;flex-direction:column;gap:8px;">
-                <label
-                  class="inline-row"
-                  style={`gap:8px;font-size:12px;${rl.trashSupported ? "cursor:pointer;" : "cursor:not-allowed;opacity:0.65;"}`}
-                  title={rl.trashSupported ? "When unchecked, moves the original file to OS Trash instead of deleting it permanently" : "OS Trash is not available on this volume — originals are always permanently deleted"}
-                >
-                  <input
-                    type="checkbox"
-                    checked={effectivePerm}
-                    disabled={!rl.trashSupported}
-                    onchange={(e) => {
-                      if (rl.trashSupported) rl.permanentDelete = e.currentTarget.checked;
-                    }}
-                  />
-                  <span>Permanently delete original</span>
-                </label>
-                {#if !rl.trashSupported}
-                  <span class="muted" style="font-size:11px;margin-left:22px;">
-                    {rl.trashNote || "OS Trash is unavailable on this volume — permanent delete is always on."}
-                  </span>
-                {/if}
-                <label class="inline-row" style="gap:8px;cursor:pointer;font-size:12px;">
-                  <input type="checkbox" bind:checked={rl.dontAskAgain} />
-                  <span>{rl.isLarger ? "Don't ask again when replacing with a larger output" : "Don't ask again when replacing originals"}</span>
-                </label>
-                {#if rl.dontAskAgain}
-                  <div class="replace-warn-scope-row">
-                    <div class="mode-switcher mode-switcher-sm" role="group" aria-label="Don't ask again duration">
-                      <button
-                        type="button"
-                        class="tab-mode-btn"
-                        class:active={rl.scope === "session"}
-                        aria-pressed={rl.scope === "session"}
-                        onclick={() => { rl.scope = "session"; }}
-                      >This session</button>
-                      <button
-                        type="button"
-                        class="tab-mode-btn"
-                        class:active={rl.scope === "forever"}
-                        aria-pressed={rl.scope === "forever"}
-                        onclick={() => { rl.scope = "forever"; }}
-                      >Forever</button>
+              {#if !isReviewMode}
+                <div class="replace-warn-pref" style="display:flex;flex-direction:column;gap:8px;">
+                  <label
+                    class="inline-row"
+                    style={`gap:8px;font-size:12px;${rl.trashSupported ? "cursor:pointer;" : "cursor:not-allowed;opacity:0.65;"}`}
+                    title={rl.trashSupported ? "When unchecked, moves the original file to OS Trash instead of deleting it permanently" : "OS Trash is not available on this volume — originals are always permanently deleted"}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={effectivePerm}
+                      disabled={!rl.trashSupported}
+                      onchange={(e) => {
+                        if (rl.trashSupported) rl.permanentDelete = e.currentTarget.checked;
+                      }}
+                    />
+                    <span>Permanently delete original</span>
+                  </label>
+                  {#if !rl.trashSupported}
+                    <span class="muted" style="font-size:11px;margin-left:22px;">
+                      {rl.trashNote || "OS Trash is unavailable on this volume — permanent delete is always on."}
+                    </span>
+                  {/if}
+                  <label class="inline-row" style="gap:8px;cursor:pointer;font-size:12px;">
+                    <input type="checkbox" bind:checked={rl.dontAskAgain} />
+                    <span>{rl.isLarger ? "Don't ask again when replacing with a larger output" : "Don't ask again when replacing originals"}</span>
+                  </label>
+                  {#if rl.dontAskAgain}
+                    <div class="replace-warn-scope-row">
+                      <div class="mode-switcher mode-switcher-sm" role="group" aria-label="Don't ask again duration">
+                        <button
+                          type="button"
+                          class="tab-mode-btn"
+                          class:active={rl.scope === "session"}
+                          aria-pressed={rl.scope === "session"}
+                          onclick={() => { rl.scope = "session"; }}
+                        >This session</button>
+                        <button
+                          type="button"
+                          class="tab-mode-btn"
+                          class:active={rl.scope === "forever"}
+                          aria-pressed={rl.scope === "forever"}
+                          onclick={() => { rl.scope = "forever"; }}
+                        >Forever</button>
+                      </div>
+                      <span class="muted" style="font-size:11px;">You can turn this back on in Settings.</span>
                     </div>
-                    <span class="muted" style="font-size:11px;">You can turn this back on in Settings.</span>
-                  </div>
-                {/if}
-              </div>
+                  {/if}
+                </div>
+              {/if}
             </div>
           {:else if modal.body.kind === "jobRecipe"}
             <JobRecipeModal state={modal.body.state} />

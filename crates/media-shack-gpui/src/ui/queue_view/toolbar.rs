@@ -1934,6 +1934,7 @@ impl MediaShackApp {
                                             tab.priority = prio;
                                             match this.backend.update_queue_tab(&tab) {
                                                 Ok(_) => {
+                                                    this.invalidate_pending_tab_update(Some(&tab.id));
                                                     this.set_status(format!(
                                                         "Queue CPU priority set to {lbl}."
                                                     ));

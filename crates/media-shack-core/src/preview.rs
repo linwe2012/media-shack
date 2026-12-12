@@ -275,7 +275,7 @@ impl PreviewManager {
             ])
             .arg(&orig_clip);
         crate::analysis::apply_no_window(&mut ref_cmd);
-        let _ = ref_cmd.output();
+        let _ = run_command_with_timeout(&mut ref_cmd, Duration::from_secs(45));
 
         // Build actual sample encode command mirroring the real recipe
         let mut args = vec![
@@ -445,7 +445,7 @@ impl PreviewManager {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x08000000);
         }
-        let res = cmd.output();
+        let res = run_command_with_timeout(&mut cmd, Duration::from_secs(90));
         let elapsed_secs = t0.elapsed().as_secs_f64();
 
         let state = match res {
@@ -587,7 +587,7 @@ impl PreviewManager {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x08000000);
         }
-        let out = cmd.output().map_err(|e| e.to_string())?;
+        let out = run_command_with_timeout(&mut cmd, Duration::from_secs(15))?;
         if !out.status.success() || out.stdout.is_empty() {
             return Err(format!(
                 "Failed to decode frame: {}",
@@ -827,9 +827,14 @@ impl PreviewManager {
         };
 
         if let Some((jpeg, matched_ts, wpid)) = decoded {
-            let orig_jpeg = orig_src_opt
+            let (orig_jpeg, orig_err) = match orig_src_opt
                 .as_ref()
-                .and_then(|sp| decode_live_reference_frame(ffmpeg_path, sp, matched_ts).ok());
+                .map(|sp| decode_live_reference_frame(ffmpeg_path, sp, matched_ts))
+            {
+                Some(Ok(bytes)) => (Some(bytes), None),
+                Some(Err(err)) => (None, Some(err)),
+                None => (None, None),
+            };
             let _guard = self
                 .live_state_lock
                 .lock()
@@ -857,7 +862,7 @@ impl PreviewManager {
                 *lj = Some((next_seq, matched_ts, jpeg));
             }
             if let Ok(mut loj) = self.latest_live_orig_jpeg.lock() {
-                *loj = orig_jpeg.map(|b| (next_seq, matched_ts, b));
+                *loj = orig_jpeg.as_ref().map(|b| (next_seq, matched_ts, b.clone()));
             }
             if let Ok(mut li) = self.live_info.lock() {
                 if let Some(ref mut info) = *li {
@@ -871,6 +876,18 @@ impl PreviewManager {
                     info.encoded_secs = info.encoded_secs.max(current_enc_ts).max(matched_ts);
                     info.seek_target_secs = self.live_seek_target.lock().ok().and_then(|g| *g);
                     info.worker_pid = wpid;
+                    if let Some(ref err) = orig_err {
+                        info.limitation = Some(format!(
+                            "Source reference frame unavailable at {matched_ts:.1}s: {err}"
+                        ));
+                    } else if orig_jpeg.is_some()
+                        && info
+                            .limitation
+                            .as_deref()
+                            .is_some_and(|l| l.starts_with("Source reference frame unavailable"))
+                    {
+                        info.limitation = None;
+                    }
                 }
             }
         }
@@ -1584,19 +1601,41 @@ pub fn poster_cache_target_for_mode(
 ) -> Result<(PathBuf, PathBuf, String, String), String> {
     let meta =
         std::fs::metadata(source_path).map_err(|e| format!("Cannot read source metadata: {e}"))?;
-    let mtime_secs = meta
+    let mtime_nanos = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
+        .map(|d| d.as_nanos())
         .unwrap_or(0);
-    Ok(poster_cache_target_from_meta_for_mode(
-        preview_dir,
-        source_path,
-        meta.len(),
-        mtime_secs,
-        encrypted,
-    ))
+    let head_sig = std::fs::File::open(source_path)
+        .ok()
+        .and_then(|mut f| {
+            let mut buf = [0u8; 4096];
+            f.read(&mut buf).ok().map(|n| {
+                blake3::hash(&buf[..n]).to_hex()[..16].to_string()
+            })
+        })
+        .unwrap_or_default();
+    let src_str = source_path.to_string_lossy();
+    let len_str = meta.len().to_string();
+    let mtime_str = mtime_nanos.to_string();
+    let hash = crate::cache::cache_key_hex(&[
+        &src_str,
+        &len_str,
+        &mtime_str,
+        &head_sig,
+        POSTER_CACHE_VERSION,
+    ]);
+    let cache_dir = preview_dir.join("posters");
+    let ext = if encrypted {
+        crate::cache_crypto::ENCRYPTED_EXT
+    } else {
+        "jpg"
+    };
+    let fname = format!("poster_{hash}.{ext}");
+    let final_path = cache_dir.join(&fname);
+    let rel_path = format!("posters/{fname}");
+    Ok((cache_dir, final_path, rel_path, hash))
 }
 
 pub fn poster_cache_target(
@@ -1895,6 +1934,66 @@ pub fn prune_poster_cache(cache_dir: &Path, keep_file: &Path, max_total_bytes: u
 const POSTER_EXTRACT_TIMEOUT: Duration = Duration::from_secs(12);
 const POSTER_STDERR_CAP_BYTES: usize = 8192;
 const POSTER_TIMEOUT_ERR: &str = "FFmpeg poster extraction timed out.";
+
+fn run_command_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("Failed spawning command: {e}"))?;
+    let stdout_handle = child.stdout.take().map(|mut so| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = so.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut se| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = se.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stdout = stdout_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+                let stderr = stderr_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+                return Ok(std::process::Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    return Err(format!(
+                        "Preview FFmpeg subprocess timed out after {}s.",
+                        timeout.as_secs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Failed waiting on preview subprocess: {e}"));
+            }
+        }
+    }
+}
 
 fn wait_child_with_cancel_and_timeout(
     mut child: std::process::Child,

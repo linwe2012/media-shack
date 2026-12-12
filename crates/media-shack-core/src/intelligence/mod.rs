@@ -100,6 +100,12 @@ pub struct LlmOrganizationProposal {
     pub rename_preview: Option<FileOpPreviewResult>,
     pub move_preview: Option<FileOpPreviewResult>,
     pub raw_model_output: String,
+    #[serde(default)]
+    pub preview_errors: Vec<String>,
+    #[serde(default)]
+    pub analyzed_count: usize,
+    #[serde(default)]
+    pub omitted_count: usize,
 }
 
 

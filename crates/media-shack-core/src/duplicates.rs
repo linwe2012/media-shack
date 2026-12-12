@@ -158,6 +158,24 @@ pub fn detect_exact_duplicates_with_progress(
     cancel_flag: &Arc<AtomicBool>,
     progress_cb: Option<&DuplicateProgressCb>,
 ) -> Result<(usize, u64), String> {
+    detect_exact_duplicates_with_progress_controlled(
+        db,
+        also_sha256,
+        max_workers,
+        cancel_flag,
+        None,
+        progress_cb,
+    )
+}
+
+pub fn detect_exact_duplicates_with_progress_controlled(
+    db: &Database,
+    also_sha256: bool,
+    max_workers: usize,
+    cancel_flag: &Arc<AtomicBool>,
+    pause_flag: Option<&Arc<AtomicBool>>,
+    progress_cb: Option<&DuplicateProgressCb>,
+) -> Result<(usize, u64), String> {
     let mut entries = load_all_online_entries_paged(db, None)?;
     refresh_changed_duplicate_signatures(db, &mut entries, cancel_flag)?;
     entries.retain(|entry| entry.is_online);
@@ -214,7 +232,7 @@ pub fn detect_exact_duplicates_with_progress(
             to_hash
                 .par_iter()
                 .filter_map(|(fkey, path, vol, oid)| {
-                    if cancel_flag.load(Ordering::Relaxed) {
+                    if wait_while_paused(cancel_flag, pause_flag.map(|p| p.as_ref())) {
                         return None;
                     }
                     let p = Path::new(path);
@@ -332,12 +350,7 @@ fn refresh_changed_duplicate_signatures(
                     && stat.mtime_ns == entry.mtime_ns => {}
             Ok(stat) => {
                 let fingerprint = capture_file_identity(Path::new(&entry.path))?;
-                // A changed native ID or mtime with matching size/head-tail cannot prove
-                // the interior bytes stayed the same. Treat it as changed for cache
-                // invalidation rather than reusing visual/analysis results on assumption.
-                let content_changed = entry.volume_id != stat.volume_id
-                    || entry.os_file_id != stat.file_id
-                    || entry.size_bytes != stat.size_bytes
+                let content_changed = entry.size_bytes != stat.size_bytes
                     || entry.mtime_ns != stat.mtime_ns
                     || entry.size_bytes != fingerprint.size_bytes
                     || entry.head_hash != fingerprint.head_hash;
@@ -347,8 +360,10 @@ fn refresh_changed_duplicate_signatures(
                 entry.mtime_ns = fingerprint.mtime_ns;
                 entry.head_hash = fingerprint.head_hash.clone();
                 entry.link_count = fingerprint.link_count;
-                entry.blake3_hash = None;
-                entry.sha256_hash = None;
+                if content_changed {
+                    entry.blake3_hash = None;
+                    entry.sha256_hash = None;
+                }
                 changed.push((entry.file_key.clone(), fingerprint, content_changed));
             }
             Err(_) => {
@@ -368,17 +383,29 @@ fn refresh_changed_duplicate_signatures(
     let mut conn = db.lock_conn()?;
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     for (file_key, fp, content_changed) in changed {
+        if !content_changed {
+            // Identity-only remount change (volume_id/os_file_id shifted while size, mtime,
+            // and head_hash match): refresh mount identity without wiping cached hashes/edges.
+            tx.execute(
+                "UPDATE media_files SET volume_id = ?1, os_file_id = ?2, link_count = ?3,
+                    updated_at = ?4
+                 WHERE file_key = ?5",
+                params![fp.volume_id, fp.file_id, fp.link_count as i64, now, file_key],
+            )
+            .map_err(|e| e.to_string())?;
+            continue;
+        }
         tx.execute(
             "UPDATE media_files SET volume_id = ?1, os_file_id = ?2, size_bytes = ?3,
                 mtime_ns = ?4, head_hash = ?5, link_count = ?6, blake3_hash = NULL,
-                sha256_hash = NULL, analysis_level = CASE WHEN ?7 THEN 0 ELSE analysis_level END,
-                analysis_unverified = CASE WHEN ?7 THEN 0 ELSE 1 END,
-                integrity_status = CASE WHEN ?7 THEN 'unverified' ELSE integrity_status END,
-                content_revision = CASE WHEN ?7 THEN COALESCE(content_revision, 1) + 1 ELSE content_revision END,
-                updated_at = ?8
-             WHERE file_key = ?9",
+                sha256_hash = NULL, analysis_level = 0,
+                analysis_unverified = 0,
+                integrity_status = 'unverified',
+                content_revision = COALESCE(content_revision, 1) + 1,
+                updated_at = ?7
+             WHERE file_key = ?8",
             params![fp.volume_id, fp.file_id, fp.size_bytes as i64, fp.mtime_ns,
-                fp.head_hash, fp.link_count as i64, content_changed, now, file_key],
+                fp.head_hash, fp.link_count as i64, now, file_key],
         )
         .map_err(|e| e.to_string())?;
         tx.execute(
@@ -398,11 +425,9 @@ fn refresh_changed_duplicate_signatures(
             params![Uuid::new_v4().to_string(), file_key, fp.head_hash, now],
         )
         .map_err(|e| e.to_string())?;
-        if content_changed {
-            for table in ["analysis_results", "media_embeddings", "ocr_detections", "face_observations"] {
-                tx.execute(&format!("DELETE FROM {table} WHERE file_key = ?1"), params![file_key])
-                    .map_err(|e| e.to_string())?;
-            }
+        for table in ["analysis_results", "media_embeddings", "ocr_detections", "face_observations"] {
+            tx.execute(&format!("DELETE FROM {table} WHERE file_key = ?1"), params![file_key])
+                .map_err(|e| e.to_string())?;
         }
     }
     for (file_key, path) in missing {
@@ -516,6 +541,22 @@ pub fn detect_equivalent_encoded_media_with_progress(
     cancel_flag: &Arc<AtomicBool>,
     progress_cb: Option<&DuplicateProgressCb>,
 ) -> Result<usize, String> {
+    detect_equivalent_encoded_media_with_progress_controlled(
+        db,
+        ffmpeg_path,
+        cancel_flag,
+        None,
+        progress_cb,
+    )
+}
+
+pub fn detect_equivalent_encoded_media_with_progress_controlled(
+    db: &Database,
+    ffmpeg_path: &Path,
+    cancel_flag: &Arc<AtomicBool>,
+    pause_flag: Option<&Arc<AtomicBool>>,
+    progress_cb: Option<&DuplicateProgressCb>,
+) -> Result<usize, String> {
     let entries = load_all_online_entries_paged(db, Some("video"))?;
     let stream_cache: HashMap<String, String> = {
         let conn = db.lock_conn()?;
@@ -539,7 +580,7 @@ pub fn detect_equivalent_encoded_media_with_progress(
     let total_entries = entries.len();
 
     for (idx, e) in entries.into_iter().enumerate() {
-        if cancel_flag.load(Ordering::Relaxed) {
+        if wait_while_paused(cancel_flag, pause_flag.map(|p| p.as_ref())) {
             break;
         }
         if let Some(cb) = progress_cb {
@@ -1823,7 +1864,7 @@ pub fn detect_perceptual_similarities_detailed_controlled(
     if !image_entries.is_empty() && !cancel_flag.load(Ordering::Relaxed) {
         let mut items: Vec<(CatalogEntry, Vec<TimedPerceptualHash>)> = Vec::new();
         for e in image_entries {
-            if cancel_flag.load(Ordering::Relaxed) {
+            if wait_while_paused(cancel_flag, pause_flag.map(|p| p.as_ref())) {
                 break;
             }
             processed += 1;
@@ -2030,8 +2071,14 @@ pub fn run_full_duplicate_scan_with_progress_controlled(
         .flatten()
         .map(|b| b.cpu_workers)
         .unwrap_or(4);
-    let (exact_groups_found, bytes_hashed) =
-        detect_exact_duplicates_with_progress(db, also_sha256, workers, cancel_flag, progress_cb)?;
+    let (exact_groups_found, bytes_hashed) = detect_exact_duplicates_with_progress_controlled(
+        db,
+        also_sha256,
+        workers,
+        cancel_flag,
+        pause_flag,
+        progress_cb,
+    )?;
     let mut equivalent_pairs_found = 0usize;
     let mut perceptual_pairs_found = 0usize;
     let mut partial_overlaps_found = 0usize;
@@ -2039,8 +2086,13 @@ pub fn run_full_duplicate_scan_with_progress_controlled(
 
     if let Some(ff) = ffmpeg_path {
         if !wait_while_paused(cancel_flag, pause_flag.map(|p| p.as_ref())) {
-            equivalent_pairs_found =
-                detect_equivalent_encoded_media_with_progress(db, ff, cancel_flag, progress_cb)?;
+            equivalent_pairs_found = detect_equivalent_encoded_media_with_progress_controlled(
+                db,
+                ff,
+                cancel_flag,
+                pause_flag,
+                progress_cb,
+            )?;
         }
         if include_perceptual && !wait_while_paused(cancel_flag, pause_flag.map(|p| p.as_ref())) {
             let (perc, part, reduced) = detect_perceptual_similarities_detailed_controlled(
@@ -2437,6 +2489,28 @@ mod tests {
         assert_eq!(reached.len(), hashes.len(), "every member must connect to the representative graph");
         assert!(pairs.iter().all(|(a, b)| hashes[*a].is_none() || hashes[*a] != hashes[*b]));
         assert!(bounded_equivalent_comparisons(&vec![Some("one-hash".to_string()); 200]).is_empty());
+    }
+
+    #[test]
+    fn wait_while_paused_blocks_until_resumed_or_canceled() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let pause = Arc::new(AtomicBool::new(true));
+
+        let c1 = cancel.clone();
+        let p1 = pause.clone();
+        let resumed = std::thread::spawn(move || wait_while_paused(&c1, Some(&p1)));
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        assert!(!resumed.is_finished(), "must remain paused while pause_flag is true");
+        pause.store(false, Ordering::Relaxed);
+        assert!(!resumed.join().unwrap(), "resumed call must not report canceled");
+
+        pause.store(true, Ordering::Relaxed);
+        let c2 = cancel.clone();
+        let p2 = pause.clone();
+        let canceled = std::thread::spawn(move || wait_while_paused(&c2, Some(&p2)));
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        cancel.store(true, Ordering::Relaxed);
+        assert!(canceled.join().unwrap(), "cancel while paused must unblock and return true");
     }
 
     #[test]

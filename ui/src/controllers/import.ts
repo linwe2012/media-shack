@@ -103,8 +103,18 @@ export function createImportController(ctx: AppContext): ImportController {
         removed_count: number;
         unchanged_count: number;
         elapsed_ms: number;
+        skipped_paths?: string[];
       }>("rescan_tab_folders", { queueId: q.id, rootPath: rootPath ?? null });
-      if (rep.roots_scanned === 0) {
+      const skippedPaths = Array.isArray(rep.skipped_paths) ? rep.skipped_paths : [];
+      const skippedCount = skippedPaths.length;
+      const firstSkipped = skippedCount > 0 ? skippedPaths[0] : "";
+      const skippedExtra = skippedCount > 1 ? ` (+${skippedCount - 1} more)` : "";
+      if (rep.roots_scanned === 0 && skippedCount > 0) {
+        showToast(
+          `Rescan unavailable: all folders unreachable (${skippedCount} skipped: ${firstSkipped}${skippedExtra}).`,
+          "warn",
+        );
+      } else if (rep.roots_scanned === 0) {
         showToast("No local folders attached to this tab to rescan.", "info");
       } else {
         const parts: string[] = [];
@@ -112,10 +122,19 @@ export function createImportController(ctx: AppContext): ImportController {
         if (rep.updated_count > 0) parts.push(`${rep.updated_count} updated`);
         if (rep.removed_count > 0) parts.push(`${rep.removed_count} removed`);
         const summary = parts.length > 0 ? parts.join(", ") : "no changes";
-        const skipped = rep.dirs_skipped_unchanged > 0 ? ` · ${rep.dirs_skipped_unchanged} unchanged folders skipped` : "";
-        showToast(`Delta rescan (${rep.elapsed_ms} ms): ${summary}${skipped}`, "ok");
+        if (skippedCount > 0) {
+          showToast(
+            `Partial rescan (${rep.elapsed_ms} ms): ${summary} · ${skippedCount} unavailable (${firstSkipped}${skippedExtra})`,
+            "warn",
+          );
+        } else {
+          const skipped = rep.dirs_skipped_unchanged > 0 ? ` · ${rep.dirs_skipped_unchanged} unchanged folders skipped` : "";
+          showToast(`Delta rescan (${rep.elapsed_ms} ms): ${summary}${skipped}`, "ok");
+        }
         if (rep.added_count > 0 || rep.updated_count > 0) {
-          ctx.invoke("resume_pending_probes").catch(() => {});
+          ctx.invoke("resume_pending_probes").catch((err) => {
+            showToast(`Rescan finished, but resuming media probes failed: ${String(err)}`, "warn");
+          });
         }
         if (rep.added_count > 0 || rep.updated_count > 0 || rep.removed_count > 0) {
           ctx.bgBuffersByQueue.delete(q.id);

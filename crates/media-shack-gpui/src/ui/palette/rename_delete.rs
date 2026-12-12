@@ -691,73 +691,48 @@ impl MediaShackApp {
         if state.busy {
             return;
         }
+        let perm_and_remove = state.perm_and_remove;
+        if !perm_and_remove && self.transcode.batch_review_in_flight {
+            return;
+        }
         state.busy = true;
         let job_ids = state.job_ids.clone();
-        let perm_and_remove = state.perm_and_remove;
+        if !perm_and_remove {
+            self.run_batch_reviewable_op(
+                super::BatchReviewAction::DeleteOutputs { move_to_trash },
+                job_ids,
+                false,
+                false,
+                cx,
+            );
+            return;
+        }
         self.release_inline_preview_handles();
         cx.notify();
 
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
-            if perm_and_remove {
-                let ids_bg = job_ids.clone();
-                let res = cx
-                    .background_executor()
-                    .spawn(async move { backend.dequeue_jobs_with_cleanup(&ids_bg, Some(false)) })
-                    .await;
-                let _ = this.update(cx, |app, cx| {
-                    app.palette.delete_output_modal = None;
-                    match res {
-                        Ok(n) => {
-                            for id in &job_ids {
-                                app.transcode.queue_checked_ids.remove(id);
-                            }
-                            app.set_status(format!(
-                                "Permanently deleted output and removed {n} job(s) from Queue."
-                            ));
-                            app.reload_active_queue_data(cx);
+            let ids_bg = job_ids.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move { backend.dequeue_jobs_with_cleanup(&ids_bg, Some(false)) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.palette.delete_output_modal = None;
+                match res {
+                    Ok(n) => {
+                        for id in &job_ids {
+                            app.transcode.queue_checked_ids.remove(id);
                         }
-                        Err(err) => app.set_error(err),
+                        app.set_status(format!(
+                            "Permanently deleted output and removed {n} job(s) from Queue."
+                        ));
+                        app.reload_active_queue_data(cx);
                     }
-                    cx.notify();
-                });
-            } else {
-                let ids_bg = job_ids.clone();
-                let res = cx
-                    .background_executor()
-                    .spawn(async move { backend.delete_job_outputs(&ids_bg, move_to_trash) })
-                    .await;
-                let _ = this.update(cx, |app, cx| {
-                    app.palette.delete_output_modal = None;
-                    match res {
-                        Ok(outcomes) => {
-                            let ok = outcomes.iter().filter(|(_, r)| r.is_ok()).count();
-                            let errs: Vec<String> = outcomes
-                                .iter()
-                                .filter_map(|(_, r)| r.as_ref().err().cloned())
-                                .collect();
-                            if errs.is_empty() {
-                                app.set_status(if move_to_trash {
-                                    format!("Moved {ok} output file(s) to Trash.")
-                                } else {
-                                    format!("Permanently deleted {ok} output file(s).")
-                                });
-                            } else if ok > 0 {
-                                app.set_error(format!(
-                                    "Deleted {ok} / {} output(s). First error: {}",
-                                    outcomes.len(),
-                                    errs[0]
-                                ));
-                            } else {
-                                app.set_error(errs[0].clone());
-                            }
-                            app.reload_active_queue_data(cx);
-                        }
-                        Err(err) => app.set_error(err),
-                    }
-                    cx.notify();
-                });
-            }
+                    Err(err) => app.set_error(err),
+                }
+                cx.notify();
+            });
         })
         .detach();
     }

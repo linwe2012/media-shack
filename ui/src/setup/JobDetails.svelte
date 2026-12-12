@@ -899,7 +899,8 @@
         <span class="setup-kicker">Compatibility Issues ({effectivePlan.issues.length})</span>
         <div class="sidebar-panel-stack" style:gap="8px">
           {#each effectivePlan.issues as iss, i (i)}
-            {@const baseCompat = job.status === 'listed' ? (chromeState.queueSetup?.queue?.recipe?.compat_overrides ?? job.recipe?.compat_overrides) : job.recipe?.compat_overrides}
+            {@const baseRecipe = job.status === 'listed' ? (chromeState.queueSetup?.queue?.recipe ?? job.recipe) : job.recipe}
+            {@const baseCompat = baseRecipe?.compat_overrides}
             {@const ov = mergeCompatOverrides(baseCompat, job.compat_overrides)}
             <div style="font-size:11.5px;line-height:1.4;display:flex;flex-direction:column;gap:6px;">
               <div><strong>{iss.summary}</strong> — {iss.details}</div>
@@ -908,7 +909,7 @@
                   {#if iss.kind === 'unsupported_video_feature' && iss.details.includes('HDR') && !ov.allow_hdr_encode && !ov.tonemap_hdr_to_sdr}
                     <button
                       type="button"
-                      class="btn btn-sm btn-primary"
+                      class="btn btn-sm btn-secondary"
                       disabled={quickFixBusy}
                       onclick={() => applyCompatQuickFix(
                         { compat_overrides: { ...ov, tonemap_hdr_to_sdr: true, allow_hdr_encode: false } },
@@ -947,24 +948,24 @@
                       )}
                     >Allow Deinterlace</button>
                   {/if}
-                  {#if iss.can_use_mkv && job.recipe?.container !== 'mkv'}
+                  {#if iss.can_use_mkv && baseRecipe?.container !== 'mkv'}
                     <button
                       type="button"
                       class="btn btn-sm btn-secondary"
                       disabled={quickFixBusy}
                       onclick={() => applyCompatQuickFix(
-                        { recipe: { ...job.recipe, container: 'mkv' } },
+                        { recipe: { ...baseRecipe, container: 'mkv' } },
                         'Switched job container to MKV.'
                       )}
                     >Switch to MKV</button>
                   {/if}
-                  {#if iss.can_remux && job.recipe?.family !== 'remux'}
+                  {#if iss.can_remux && baseRecipe?.family !== 'remux'}
                     <button
                       type="button"
                       class="btn btn-sm btn-secondary"
                       disabled={quickFixBusy}
                       onclick={() => applyCompatQuickFix(
-                        { recipe: { ...job.recipe, family: 'remux' } },
+                        { recipe: { ...baseRecipe, family: 'remux' } },
                         'Switched job to Remux mode.'
                       )}
                     >Switch to Remux</button>

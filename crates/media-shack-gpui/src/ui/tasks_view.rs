@@ -171,7 +171,12 @@ impl MediaShackApp {
                                         .text_xs()
                                         .text_color(Palette::danger())
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            let _ = this.backend.tasks_cancel_all();
+                                            match this.backend.tasks_cancel_all() {
+                                                Ok(n) => this.set_status(format!(
+                                                    "Stopped {n} background task(s)."
+                                                )),
+                                                Err(e) => this.set_error(e),
+                                            }
                                             this.refresh_tasks_and_cache(cx);
                                         }))
                                         .child(format!("Stop All ({active_tasks_cnt})")),
@@ -416,20 +421,45 @@ impl MediaShackApp {
                                 let is_paused = t.state == "paused";
                                 let is_active =
                                     matches!(t.state.as_str(), "queued" | "running" | "paused");
+                                let is_recoverable = matches!(
+                                    t.state.as_str(),
+                                    "failed" | "interrupted" | "canceled"
+                                );
+                                let is_error_state =
+                                    matches!(t.state.as_str(), "failed" | "interrupted");
+                                let is_library_task = t.task_type.contains("scan_library")
+                                    || t.category == "scan"
+                                    || t.category == "catalog";
+                                let recovery_hint = task_recovery_workspace(&t.task_type, &t.category);
+                                let detail_msg = t.error_message.clone().or_else(|| {
+                                    match t.state.as_str() {
+                                        "failed" => Some("Task failed — no details recorded.".to_string()),
+                                        "interrupted" => Some("Interrupted before completion — re-run from its workspace.".to_string()),
+                                        "canceled" => Some("Canceled before completion.".to_string()),
+                                        _ => None,
+                                    }
+                                });
                                 div()
                                     .flex()
                                     .items_center()
                                     .justify_between()
+                                    .gap(px(8.0))
                                     .p(px(8.0))
                                     .rounded(px(7.0))
                                     .bg(Palette::canvas())
                                     .border_1()
-                                    .border_color(Palette::border())
+                                    .border_color(if is_error_state {
+                                        Palette::danger()
+                                    } else {
+                                        Palette::border()
+                                    })
                                     .text_xs()
                                     .child(
                                         div()
                                             .flex()
                                             .flex_col()
+                                            .flex_1()
+                                            .min_w_0()
                                             .gap(px(2.0))
                                             .child(
                                                 div()
@@ -446,6 +476,17 @@ impl MediaShackApp {
                                                         .text_color(Palette::muted())
                                                         .child(lbl.clone()),
                                                 )
+                                            })
+                                            .when_some(detail_msg, |d2, msg| {
+                                                d2.child(
+                                                    div()
+                                                        .text_color(if is_error_state {
+                                                            Palette::danger()
+                                                        } else {
+                                                            Palette::muted()
+                                                        })
+                                                        .child(msg),
+                                                )
                                             }),
                                     )
                                     .when(is_active, |d| {
@@ -458,11 +499,14 @@ impl MediaShackApp {
                                                     if is_paused { "Resume" } else { "Pause" },
                                                     false,
                                                     cx.listener(move |this, _, _, cx| {
-                                                        let _ = if is_paused {
+                                                        let res = if is_paused {
                                                             this.backend.tasks_resume(&tid_p)
                                                         } else {
                                                             this.backend.tasks_pause(&tid_r)
                                                         };
+                                                        if let Err(e) = res {
+                                                            this.set_error(e);
+                                                        }
                                                         this.refresh_tasks_and_cache(cx);
                                                     }),
                                                 ))
@@ -482,9 +526,12 @@ impl MediaShackApp {
                                                         .text_color(Palette::danger())
                                                         .on_click(cx.listener(
                                                             move |this, _, _, cx| {
-                                                                let _ = this
+                                                                if let Err(e) = this
                                                                     .backend
-                                                                    .tasks_cancel(&tid_c);
+                                                                    .tasks_cancel(&tid_c)
+                                                                {
+                                                                    this.set_error(e);
+                                                                }
                                                                 this.refresh_tasks_and_cache(cx);
                                                             },
                                                         ))
@@ -492,9 +539,60 @@ impl MediaShackApp {
                                                 ),
                                         )
                                     })
+                                    .when(is_recoverable, |d| {
+                                        d.child(if is_library_task {
+                                            modal_btn(
+                                                SharedString::from(format!("tm-go-{i}")),
+                                                "Open Library",
+                                                false,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.library_view_active = true;
+                                                    this.tasks_modal_open = false;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .into_any_element()
+                                        } else {
+                                            div()
+                                                .px(px(7.0))
+                                                .py(px(3.0))
+                                                .rounded(px(6.0))
+                                                .bg(Palette::surface_elevated())
+                                                .border_1()
+                                                .border_color(Palette::border())
+                                                .text_color(Palette::muted())
+                                                .child(format!("Re-run in {recovery_hint}"))
+                                                .into_any_element()
+                                        })
+                                    })
+                                    .when(t.state == "completed", |d| {
+                                        d.child(
+                                            div()
+                                                .text_color(Palette::muted())
+                                                .child("Done"),
+                                        )
+                                    })
                             }))
                             .overflow_y_scrollbar(),
                     ),
             )
+    }
+}
+
+fn task_recovery_workspace(task_type: &str, category: &str) -> &'static str {
+    let tt = task_type.to_ascii_lowercase();
+    let cat = category.to_ascii_lowercase();
+    if tt.contains("duplicate") || cat == "duplicates" {
+        "Duplicates"
+    } else if tt.contains("scan_library") || cat == "scan" || cat == "catalog" {
+        "Library"
+    } else if tt.contains("ocr") || cat == "ocr" || tt.contains("semantic") || tt.contains("face") {
+        "Organize"
+    } else if tt.contains("repair") || cat == "repair" {
+        "Repair"
+    } else if tt.contains("integrity") || cat == "integrity" {
+        "Integrity"
+    } else {
+        "its workspace"
     }
 }

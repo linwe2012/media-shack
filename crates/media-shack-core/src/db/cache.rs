@@ -170,7 +170,7 @@ impl Database {
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
-            .unwrap_or((0, 0, 0));
+            .map_err(|e| e.to_string())?;
         Ok(HashCacheStats {
             entry_count: cnt.max(0) as usize,
             total_hashed_bytes: sum_bytes.max(0) as u64,

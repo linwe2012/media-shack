@@ -453,6 +453,21 @@ impl Backend {
         )
     }
 
+    pub fn replace_original_with_completed_output_review(
+        &self,
+        job_id: &str,
+        permanent_delete: bool,
+        keep_backup: bool,
+        review_token: Option<&str>,
+    ) -> Result<JobRecord, String> {
+        self.service.replace_original_with_completed_output_review(
+            job_id,
+            permanent_delete,
+            keep_backup,
+            review_token,
+        )
+    }
+
     pub fn delta_rescan_tab_source_with_control(
         &self,
         queue_id: &str,
@@ -477,8 +492,26 @@ impl Backend {
             .trash_selected_originals(job_ids, allow_permanent_delete)
     }
 
+    pub fn trash_selected_originals_review(
+        &self,
+        ids: &[String],
+        allow_permanent_delete: bool,
+        tokens: &HashMap<String, String>,
+    ) -> Result<BatchJobOutcomes, String> {
+        self.service
+            .trash_selected_originals_review(ids, allow_permanent_delete, tokens)
+    }
+
     pub fn revert_jobs_to_original(&self, job_ids: &[String]) -> Result<BatchJobOutcomes, String> {
         self.service.revert_jobs_to_original(job_ids)
+    }
+
+    pub fn revert_jobs_to_original_review(
+        &self,
+        ids: &[String],
+        tokens: &HashMap<String, String>,
+    ) -> Result<BatchJobOutcomes, String> {
+        self.service.revert_jobs_to_original_review(ids, tokens)
     }
 
     pub fn delete_job_outputs(
@@ -487,6 +520,16 @@ impl Backend {
         move_to_trash: bool,
     ) -> Result<BatchJobOutcomes, String> {
         self.service.delete_job_outputs(job_ids, move_to_trash)
+    }
+
+    pub fn delete_job_outputs_review(
+        &self,
+        ids: &[String],
+        move_to_trash: bool,
+        tokens: &HashMap<String, String>,
+    ) -> Result<BatchJobOutcomes, String> {
+        self.service
+            .delete_job_outputs_review(ids, move_to_trash, tokens)
     }
 
     pub fn rename_job_source(&self, job_id: &str, new_name: &str) -> Result<JobRecord, String> {
@@ -1361,6 +1404,17 @@ impl Backend {
             .tab_run_face_grouping_with_progress(queue_id, progress)
     }
 
+    pub fn tab_run_face_grouping_with_control(
+        &self,
+        queue_id: &str,
+        progress: Option<Arc<Mutex<OrganizeOpProgress>>>,
+        cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+        pause: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<usize, String> {
+        self.service
+            .tab_run_face_grouping_with_control(queue_id, progress, cancel, pause)
+    }
+
     pub fn tab_label_face_and_tag(
         &self,
         queue_id: &str,
@@ -1687,6 +1741,13 @@ impl Backend {
 
     pub fn semantic_index_files(&self, file_keys: &[String]) -> Result<usize, String> {
         self.service.semantic_index_files(file_keys)
+    }
+
+    pub fn semantic_index_files_with_errors(
+        &self,
+        file_keys: &[String],
+    ) -> Result<(usize, Vec<(String, String)>), String> {
+        self.service.semantic_index_files_with_errors(file_keys)
     }
 
     pub fn semantic_search(

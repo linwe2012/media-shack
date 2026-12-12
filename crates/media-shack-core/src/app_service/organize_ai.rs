@@ -1432,6 +1432,16 @@ impl AppService {
         queue_id: &str,
         progress: Option<Arc<Mutex<OrganizeOpProgress>>>,
     ) -> Result<usize, String> {
+        self.tab_run_face_grouping_with_control(queue_id, progress, None, None)
+    }
+
+    pub fn tab_run_face_grouping_with_control(
+        &self,
+        queue_id: &str,
+        progress: Option<Arc<Mutex<OrganizeOpProgress>>>,
+        cancel: Option<Arc<AtomicBool>>,
+        pause: Option<Arc<AtomicBool>>,
+    ) -> Result<usize, String> {
         if !is_face_grouping_enabled(&self.scheduler.db)? {
             return Err(
                 "Anonymous Face Grouping is disabled. Enable opt-in Face Grouping in Settings first."
@@ -1443,7 +1453,24 @@ impl AppService {
         let ff = ff_opt.ok_or_else(|| "FFmpeg not configured.".to_string())?;
         let total = jobs.len();
         let mut fkeys = Vec::new();
+        let mut skipped_missing = 0usize;
+        let mut skipped_errors: Vec<String> = Vec::new();
         for (idx, j) in jobs.into_iter().enumerate() {
+            while pause
+                .as_ref()
+                .is_some_and(|p| p.load(Ordering::Relaxed))
+                && !cancel
+                    .as_ref()
+                    .is_some_and(|c| c.load(Ordering::Relaxed))
+            {
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
+            if cancel
+                .as_ref()
+                .is_some_and(|c| c.load(Ordering::Relaxed))
+            {
+                return Err("People detection canceled.".to_string());
+            }
             let fname = Path::new(&j.source_path)
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -1460,19 +1487,43 @@ impl AppService {
                 idx + 1,
                 total,
                 Some(pct),
-                fname,
+                fname.clone(),
             );
             let p = Path::new(&j.source_path);
-            if p.is_file() {
-                if let Ok((fk, _)) =
-                    ensure_path_in_catalog(&self.scheduler.db, p, fp_opt.as_deref())
-                {
-                    fkeys.push(fk);
-                }
+            if !p.is_file() {
+                skipped_missing += 1;
+                continue;
+            }
+            match ensure_path_in_catalog(&self.scheduler.db, p, fp_opt.as_deref()) {
+                Ok((fk, _)) => fkeys.push(fk),
+                Err(e) => skipped_errors.push(format!("{fname}: {e}")),
             }
         }
+        if cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+        {
+            return Err("People detection canceled.".to_string());
+        }
         if fkeys.is_empty() {
-            return Ok(0);
+            if total == 0 {
+                return Ok(0);
+            }
+            let mut reasons = Vec::new();
+            if skipped_missing > 0 {
+                reasons.push(format!("{skipped_missing} offline/missing"));
+            }
+            if !skipped_errors.is_empty() {
+                reasons.push(format!(
+                    "{} failed catalog prep ({})",
+                    skipped_errors.len(),
+                    skipped_errors[0]
+                ));
+            }
+            return Err(format!(
+                "No usable files available for face detection ({}).",
+                reasons.join(", ")
+            ));
         }
         update_org_progress(
             &progress,
@@ -1482,9 +1533,40 @@ impl AppService {
             Some(65.0),
             format!("{} file(s)", fkeys.len()),
         );
-        let obs = run_face_grouping_for_files(&self.scheduler.db, &ff, &fkeys)?;
+        let mut total_obs = 0usize;
+        for (i, fk) in fkeys.iter().enumerate() {
+            while pause
+                .as_ref()
+                .is_some_and(|p| p.load(Ordering::Relaxed))
+                && !cancel
+                    .as_ref()
+                    .is_some_and(|c| c.load(Ordering::Relaxed))
+            {
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
+            if cancel
+                .as_ref()
+                .is_some_and(|c| c.load(Ordering::Relaxed))
+            {
+                self.scheduler.emit_snapshot_changed();
+                return Err(format!(
+                    "People detection canceled after {i}/{} files ({total_obs} observations saved).",
+                    fkeys.len()
+                ));
+            }
+            let pct = 50.0 + ((i + 1) as f64 / fkeys.len().max(1) as f64) * 50.0;
+            update_org_progress(
+                &progress,
+                "Detecting & clustering faces",
+                i + 1,
+                fkeys.len(),
+                Some(pct),
+                format!("{} / {} file(s)", i + 1, fkeys.len()),
+            );
+            total_obs += run_face_grouping_for_files(&self.scheduler.db, &ff, std::slice::from_ref(fk))?;
+        }
         self.scheduler.emit_snapshot_changed();
-        Ok(obs)
+        Ok(total_obs)
     }
 
     pub fn tab_label_face_and_tag(
@@ -1602,15 +1684,32 @@ impl AppService {
     }
 
     pub fn semantic_index_files(&self, file_keys: &[String]) -> Result<usize, String> {
+        let (total, failed) = self.semantic_index_files_with_errors(file_keys)?;
+        if total == 0 && !failed.is_empty() {
+            return Err(format!(
+                "Semantic indexing failed for all {} file(s): {}",
+                failed.len(),
+                failed.iter().take(3).map(|(k, e)| format!("{k}: {e}")).collect::<Vec<_>>().join("; ")
+            ));
+        }
+        Ok(total)
+    }
+
+    pub fn semantic_index_files_with_errors(
+        &self,
+        file_keys: &[String],
+    ) -> Result<(usize, Vec<(String, String)>), String> {
         let (ff, _) = self.tool_paths();
         let ff = ff.ok_or_else(|| "FFmpeg not configured.".to_string())?;
         let mut total = 0usize;
+        let mut failed: Vec<(String, String)> = Vec::new();
         for fk in file_keys {
-            if let Ok(n) = index_semantic_embeddings(&self.scheduler.db, &ff, fk) {
-                total += n;
+            match index_semantic_embeddings(&self.scheduler.db, &ff, fk) {
+                Ok(n) => total += n,
+                Err(e) => failed.push((fk.clone(), e)),
             }
         }
-        Ok(total)
+        Ok((total, failed))
     }
 
     pub fn semantic_search(

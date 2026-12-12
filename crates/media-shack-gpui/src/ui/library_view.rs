@@ -504,11 +504,23 @@ impl MediaShackApp {
                                     cx.spawn(async move |this, cx| {
                                         let res = cx
                                             .background_executor()
-                                            .spawn(async move { backend.semantic_index_files(&keys) })
+                                            .spawn(async move { backend.semantic_index_files_with_errors(&keys) })
                                             .await;
                                         let _ = this.update(cx, |app, cx| {
                                             match res {
-                                                Ok(n) => app.set_status(format!("Indexed {n} frame embedding(s).")),
+                                                Ok((n, failed)) if failed.is_empty() => {
+                                                    app.set_status(format!("Indexed {n} frame embedding(s)."));
+                                                }
+                                                Ok((n, failed)) => {
+                                                    let first = failed
+                                                        .first()
+                                                        .map(|(k, e)| format!("{k}: {e}"))
+                                                        .unwrap_or_default();
+                                                    app.set_error(format!(
+                                                        "Indexed {n} frame embedding(s), {} file(s) failed ({first}).",
+                                                        failed.len()
+                                                    ));
+                                                }
                                                 Err(e) => app.set_error(e),
                                             }
                                             cx.notify();
@@ -543,6 +555,7 @@ impl MediaShackApp {
                                 true,
                                 cx.listener(move |this, _, _, cx| {
                                     let qid = this.active_queue_id();
+                                    this.flush_active_tab_setup_sync(Some(&qid), cx);
                                     match this.backend.transcode_enqueue_from_catalog(&qid, &k_q) {
                                         Ok(n) => {
                                             this.set_status(format!("Added {n} catalog video(s) to current tab."));

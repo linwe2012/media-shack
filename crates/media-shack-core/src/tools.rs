@@ -111,7 +111,7 @@ fn clean_setting_path(opt: Option<&str>) -> Option<PathBuf> {
         .filter(|p| p.is_absolute())
 }
 
-fn is_executable_file(path: &Path) -> bool {
+pub(crate) fn is_executable_file(path: &Path) -> bool {
     if !path.is_file() {
         return false;
     }

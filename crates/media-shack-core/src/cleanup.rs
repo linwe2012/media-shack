@@ -40,12 +40,14 @@ pub fn is_file_protected(
     let path_str = path.map(crate::catalog::normalize_display_path);
     let raw_path_str = path.map(|p| p.to_string_lossy().to_string());
 
-    if let Some(f) = fp {
-        if entries
-            .iter()
-            .any(|e| e.file_id == f.file_id && e.volume_id == f.volume_id)
-        {
-            return Ok(true);
+    if path_str.is_none() {
+        if let Some(f) = fp {
+            if entries
+                .iter()
+                .any(|e| !e.file_id.is_empty() && e.file_id == f.file_id && e.volume_id == f.volume_id)
+            {
+                return Ok(true);
+            }
         }
     }
     if let Some(ref norm) = path_str {
@@ -60,18 +62,20 @@ pub fn is_file_protected(
     }
 
     // Check job-level `protected` decisions across all queues too (fail closed on DB read error)
+    if !dec_map.values().any(|s| s == "protected") {
+        return Ok(false);
+    }
     let all_jobs = db.list_all_jobs()?;
     for j in all_jobs {
         if dec_map.get(&j.id).map(|s| s.as_str()) != Some("protected") {
             continue;
         }
-        if let (Some(f), Some(ref jfp)) = (fp, &j.source_fingerprint) {
-            if jfp.file_id == f.file_id && jfp.volume_id == f.volume_id {
-                return Ok(true);
-            }
-        }
         if let Some(ref norm) = path_str {
             if crate::catalog::normalize_display_path(Path::new(&j.source_path)) == *norm {
+                return Ok(true);
+            }
+        } else if let (Some(f), Some(ref jfp)) = (fp, &j.source_fingerprint) {
+            if jfp.file_id == f.file_id && jfp.volume_id == f.volume_id {
                 return Ok(true);
             }
         }
@@ -166,13 +170,8 @@ pub fn sync_protection_entry(
             if dec_map.get(&j.id).map(|s| s.as_str()) != Some("protected") {
                 return false;
             }
-            if j.source_path == path_str {
-                return true;
-            }
-            match (&fp, &j.source_fingerprint) {
-                (Some(f), Some(jf)) => jf.file_id == f.file_id && jf.volume_id == f.volume_id,
-                _ => false,
-            }
+            j.source_path == path_str
+                || crate::catalog::normalize_display_path(Path::new(&j.source_path)) == norm_path
         });
         if !still_protected {
             legacy_paths.retain(|p| p != &path_str && p != &norm_path);
@@ -196,17 +195,36 @@ pub fn sync_protection_entry(
     Ok(())
 }
 
+fn fingerprint_content_matches_or_refresh(
+    stored: &SourceFingerprint,
+    live: &SourceFingerprint,
+) -> Option<SourceFingerprint> {
+    let content_ok = live.size_bytes == stored.size_bytes
+        && live.mtime_ns == stored.mtime_ns
+        && live.head_hash == stored.head_hash
+        && (stored.full_blake3.is_none() || live.full_blake3 == stored.full_blake3)
+        && (stored.sampled_blake3.is_none()
+            || live.sampled_blake3.is_none()
+            || live.sampled_blake3 == stored.sampled_blake3);
+    if content_ok {
+        let mut fresh = live.clone();
+        if fresh.full_blake3.is_none() {
+            fresh.full_blake3 = stored.full_blake3.clone();
+        }
+        if fresh.sampled_blake3.is_none() {
+            fresh.sampled_blake3 = stored.sampled_blake3.clone();
+        }
+        return Some(fresh);
+    }
+    None
+}
+
 pub(crate) fn job_references_same_source(
     other: &JobRecord,
     norm_path: &str,
-    fp: Option<&SourceFingerprint>,
+    _fp: Option<&SourceFingerprint>,
 ) -> bool {
-    match (&other.source_fingerprint, fp) {
-        (Some(ofp), Some(target_fp)) => {
-            ofp.file_id == target_fp.file_id && ofp.volume_id == target_fp.volume_id
-        }
-        _ => crate::catalog::normalize_display_path(Path::new(&other.source_path)) == norm_path,
-    }
+    crate::catalog::normalize_display_path(Path::new(&other.source_path)) == norm_path
 }
 
 pub fn find_blocking_job_reference(
@@ -369,14 +387,13 @@ pub fn verify_batch_consent(db: &Database, job: &JobRecord) -> Result<(), String
     let items: Vec<ConsentSourceItem> = serde_json::from_str(&manifest_json)
         .map_err(|e| format!("Invalid consent manifest: {e}"))?;
     let recipe_json = serde_json::to_string(&job.recipe).unwrap_or_default();
-    let src_file_id = job
-        .source_fingerprint
-        .as_ref()
-        .map(|f| f.file_id.as_str())
-        .unwrap_or("");
+    let norm_src = crate::catalog::normalize_display_path(Path::new(&job.source_path));
 
     let matched = items.iter().any(|it| {
-        it.job_id == job.id && it.file_id == src_file_id && it.recipe_json == recipe_json
+        it.job_id == job.id
+            && crate::catalog::normalize_display_path(Path::new(&it.source_path)) == norm_src
+            && it.size_bytes == job.input_bytes
+            && it.recipe_json == recipe_json
     });
     if !matched {
         return Err("Source file or recipe was added/modified after batch consent.".to_string());
@@ -637,7 +654,7 @@ pub fn execute_cleanup_for_job_with_options(
 
     let out_path = std::path::PathBuf::from(&job.destination_path);
     let src_path = std::path::PathBuf::from(&job.source_path);
-    let src_fp = job
+    let stored_src_fp = job
         .source_fingerprint
         .clone()
         .ok_or_else(|| "Missing source fingerprint".to_string())?;
@@ -647,7 +664,7 @@ pub fn execute_cleanup_for_job_with_options(
         .ok_or_else(|| "Missing verified output fingerprint".to_string())?;
 
     // Recheck verified output presence & full identity/content fingerprint
-    let out_fp = if recorded_out_fp.full_blake3.is_some() {
+    let live_out_fp = if recorded_out_fp.full_blake3.is_some() {
         capture_file_identity_with_blake3(&out_path)
     } else {
         capture_file_identity(&out_path)
@@ -660,31 +677,58 @@ pub fn execute_cleanup_for_job_with_options(
         msg
     })?;
 
-    if Some(out_fp.size_bytes) != job.output_bytes {
+    if Some(live_out_fp.size_bytes) != job.output_bytes {
         let msg = format!(
             "Verified output size changed since publication (expected {:?}, got {}). Keeping original.",
-            job.output_bytes, out_fp.size_bytes
+            job.output_bytes, live_out_fp.size_bytes
         );
         job.cleanup_outcome = CleanupOutcome::Failed;
         job.cleanup_error = Some(msg.clone());
         let _ = db.upsert_job(&job);
         return Err(msg);
     }
-    if out_fp.file_id != recorded_out_fp.file_id
-        || out_fp.volume_id != recorded_out_fp.volume_id
-        || out_fp.mtime_ns != recorded_out_fp.mtime_ns
-        || out_fp.head_hash != recorded_out_fp.head_hash
-        || (recorded_out_fp.full_blake3.is_some()
-            && out_fp.full_blake3 != recorded_out_fp.full_blake3)
-    {
-        let msg =
-            "Verified output file identity or content changed since publication. Keeping original."
-                .to_string();
+    let out_fp = match fingerprint_content_matches_or_refresh(&recorded_out_fp, &live_out_fp) {
+        Some(fresh) => fresh,
+        None => {
+            let msg = format!(
+                "{} Keeping original.",
+                describe_fingerprint_diff("Verified output", &recorded_out_fp, &live_out_fp)
+            );
+            job.cleanup_outcome = CleanupOutcome::Failed;
+            job.cleanup_error = Some(msg.clone());
+            let _ = db.upsert_job(&job);
+            return Err(msg);
+        }
+    };
+
+    // Recheck source content at the saved path (ignores historical volume/file_id changes)
+    let live_src_fp = capture_matching_identity(&src_path, Some(&stored_src_fp)).map_err(|e| {
+        let msg = format!("Source file missing or unreadable before cleanup: {e}");
         job.cleanup_outcome = CleanupOutcome::Failed;
+        job.cleanup_error = Some(msg.clone());
+        let _ = db.upsert_job(&job);
+        msg
+    })?;
+    if live_src_fp.link_count > 1 {
+        let msg = "File has multiple hard links (ambiguous identity). Keeping original.".to_string();
+        job.cleanup_outcome = CleanupOutcome::Skipped;
         job.cleanup_error = Some(msg.clone());
         let _ = db.upsert_job(&job);
         return Err(msg);
     }
+    let Some(src_fp) = fingerprint_content_matches_or_refresh(&stored_src_fp, &live_src_fp)
+    else {
+        let msg = format!(
+            "{} Keeping original.",
+            describe_fingerprint_diff("Source file", &stored_src_fp, &live_src_fp)
+        );
+        job.cleanup_outcome = CleanupOutcome::Failed;
+        job.cleanup_error = Some(msg.clone());
+        let _ = db.upsert_job(&job);
+        return Err(msg);
+    };
+    job.source_fingerprint = Some(src_fp.clone());
+    job.output_fingerprint = Some(out_fp.clone());
 
     // Never allow source and output to alias each other
     if out_fp.file_id == src_fp.file_id || out_path == src_path {
@@ -753,6 +797,7 @@ pub fn execute_cleanup_for_job_with_options(
                     && cur_src.volume_id == src_fp.volume_id
                     && cur_src.size_bytes == src_fp.size_bytes
                     && cur_src.mtime_ns == src_fp.mtime_ns
+                    && cur_src.head_hash == src_fp.head_hash
                     && cur_src.link_count <= 1 =>
             {
                 std::fs::remove_file(&src_path)
@@ -774,6 +819,453 @@ pub fn execute_cleanup_for_job_with_options(
             job.cleanup_error = None;
             db.upsert_job(&job)?;
             // Drop stale passive Listed rows in other tabs that pointed at the removed source.
+            let norm_src = crate::catalog::normalize_display_path(&src_path);
+            for other in &all_jobs {
+                if other.id != job.id
+                    && other.status == JobStatus::Listed
+                    && job_references_same_source(other, &norm_src, Some(&src_fp))
+                {
+                    let _ = db.delete_job(&other.id);
+                }
+            }
+            Ok(job)
+        }
+        Err(e) => {
+            let _ = db.update_cleanup_intent(&action_id, "failed", Some(&e));
+            job.cleanup_outcome = CleanupOutcome::Failed;
+            job.cleanup_error = Some(e.clone());
+            let _ = db.upsert_job(&job);
+            Err(e)
+        }
+    }
+}
+
+fn capture_matching_identity(
+    path: &Path,
+    expected: Option<&SourceFingerprint>,
+) -> Result<SourceFingerprint, String> {
+    if expected.is_some_and(|fp| fp.full_blake3.is_some()) {
+        capture_file_identity_with_blake3(path)
+    } else {
+        capture_file_identity(path)
+    }
+}
+
+fn describe_fingerprint_diff(
+    label: &str,
+    expected: &SourceFingerprint,
+    actual: &SourceFingerprint,
+) -> String {
+    let mut diffs = Vec::new();
+    if expected.size_bytes != actual.size_bytes {
+        diffs.push(format!(
+            "size {} -> {} bytes",
+            expected.size_bytes, actual.size_bytes
+        ));
+    }
+    if expected.mtime_ns != actual.mtime_ns {
+        diffs.push(format!(
+            "mtime {} -> {} ns",
+            expected.mtime_ns, actual.mtime_ns
+        ));
+    }
+    if expected.head_hash != actual.head_hash {
+        diffs.push("head hash changed".to_string());
+    }
+    if expected.full_blake3.is_some() && expected.full_blake3 != actual.full_blake3 {
+        diffs.push("full BLAKE3 changed".to_string());
+    }
+    if expected.sampled_blake3.is_some()
+        && actual.sampled_blake3.is_some()
+        && expected.sampled_blake3 != actual.sampled_blake3
+    {
+        diffs.push("sampled BLAKE3 changed".to_string());
+    }
+    if expected.volume_id != actual.volume_id || expected.file_id != actual.file_id {
+        diffs.push(format!(
+            "identity {} -> {}",
+            expected.file_id, actual.file_id
+        ));
+    }
+    if diffs.is_empty() {
+        format!("{label} identity or content changed.")
+    } else {
+        format!("{label} changed ({}).", diffs.join(", "))
+    }
+}
+
+fn record_cleanup_abort(
+    db: &Database,
+    job: &mut JobRecord,
+    outcome: CleanupOutcome,
+    msg: String,
+) -> String {
+    job.cleanup_outcome = outcome;
+    job.cleanup_error = Some(msg.clone());
+    let _ = db.upsert_job(job);
+    msg
+}
+
+pub(crate) fn review_content_key(
+    fp: &SourceFingerprint,
+) -> (u64, i64, &str, Option<&str>, Option<&str>, u64) {
+    (
+        fp.size_bytes,
+        fp.mtime_ns,
+        fp.head_hash.as_str(),
+        fp.sampled_blake3.as_deref(),
+        fp.full_blake3.as_deref(),
+        fp.link_count,
+    )
+}
+
+fn compute_replace_review_token(
+    job_id: &str,
+    action: &str,
+    source_path: &str,
+    dest_path: &str,
+    live_src_fp: &SourceFingerprint,
+    live_out_fp: &SourceFingerprint,
+    reasons: &[String],
+) -> Result<String, String> {
+    let payload = serde_json::to_vec(&(
+        job_id,
+        action,
+        source_path,
+        dest_path,
+        review_content_key(live_src_fp),
+        review_content_key(live_out_fp),
+        reasons,
+    ))
+    .map_err(|e| format!("Failed to serialize review token payload: {e}"))?;
+    Ok(blake3::hash(&payload).to_hex().to_string())
+}
+
+/// Executes cleanup for a job with explicit review-token override for manual cleanup warnings
+/// (protection, missing recorded fingerprints, or real source/output mismatches).
+/// Unattended calls delegate verbatim to `execute_cleanup_for_job_with_options`.
+/// Missing files, aliases, hard links, non-completed jobs, and active/blocking sibling jobs
+/// can never be overridden.
+pub fn execute_cleanup_for_job_with_review(
+    db: &Database,
+    ffmpeg_path: Option<&Path>,
+    job_id: &str,
+    is_unattended: bool,
+    allow_permanent_delete: bool,
+    review_token: Option<&str>,
+) -> Result<JobRecord, String> {
+    if is_unattended {
+        return execute_cleanup_for_job_with_options(
+            db,
+            ffmpeg_path,
+            job_id,
+            true,
+            allow_permanent_delete,
+        );
+    }
+
+    let all_jobs = db.list_all_jobs()?;
+    let mut job = all_jobs
+        .iter()
+        .find(|j| j.id == job_id)
+        .cloned()
+        .ok_or_else(|| "Job not found".to_string())?;
+
+    let fail = |db: &Database, job: &mut JobRecord, outcome: CleanupOutcome, msg: String| {
+        Err(record_cleanup_abort(db, job, outcome, msg))
+    };
+
+    if job.cleanup_outcome == CleanupOutcome::Trashed {
+        return Ok(job);
+    }
+    if job.status != JobStatus::Completed {
+        let msg = format!(
+            "Only Completed jobs are eligible for cleanup (current status: {:?}).",
+            job.status
+        );
+        return fail(db, &mut job, CleanupOutcome::Skipped, msg);
+    }
+
+    let mut decode_failure: Option<String> = None;
+    if !job.full_decode_verified {
+        if let Some(ff) = ffmpeg_path {
+            let out_p = Path::new(&job.destination_path);
+            match crate::verify::run_full_decode_check(ff, out_p) {
+                Ok(()) => {
+                    job.full_decode_verified = true;
+                    let _ = db.upsert_job(&job);
+                }
+                Err(e) => {
+                    decode_failure = Some(e);
+                }
+            }
+        }
+    }
+
+    if job.output_bytes == Some(0) {
+        return fail(
+            db,
+            &mut job,
+            CleanupOutcome::Skipped,
+            "Verified output size is zero.".to_string(),
+        );
+    }
+
+    let out_path = std::path::PathBuf::from(&job.destination_path);
+    let src_path = std::path::PathBuf::from(&job.source_path);
+
+    let live_out_fp = match capture_matching_identity(&out_path, job.output_fingerprint.as_ref()) {
+        Ok(fp) => fp,
+        Err(e) => {
+            return fail(
+                db,
+                &mut job,
+                CleanupOutcome::Failed,
+                format!("Verified output missing or unreadable before cleanup: {e}"),
+            );
+        }
+    };
+    if live_out_fp.size_bytes == 0 {
+        return fail(
+            db,
+            &mut job,
+            CleanupOutcome::Failed,
+            "Output file is 0 bytes; keeping original.".to_string(),
+        );
+    }
+
+    let live_src_fp = match capture_matching_identity(&src_path, job.source_fingerprint.as_ref()) {
+        Ok(fp) => fp,
+        Err(e) => {
+            return fail(
+                db,
+                &mut job,
+                CleanupOutcome::Failed,
+                format!("Source file missing or unreadable before cleanup: {e}"),
+            );
+        }
+    };
+    if live_src_fp.link_count > 1 {
+        return fail(
+            db,
+            &mut job,
+            CleanupOutcome::Skipped,
+            "File has multiple hard links (ambiguous identity). Keeping original.".to_string(),
+        );
+    }
+    if live_out_fp.file_id == live_src_fp.file_id || out_path == src_path {
+        return fail(
+            db,
+            &mut job,
+            CleanupOutcome::Failed,
+            "Source and verified output share the same file identity (alias). Keeping original."
+                .to_string(),
+        );
+    }
+    if let Some(reason) = find_blocking_job_reference(
+        &all_jobs,
+        Some(&job.id),
+        None,
+        &src_path,
+        Some(&live_src_fp),
+        false,
+        Some(job.cleanup_policy),
+    ) {
+        return fail(db, &mut job, CleanupOutcome::Skipped, reason);
+    }
+
+    let mut review_reasons: Vec<String> = Vec::new();
+    if let Some(detail) = decode_failure {
+        review_reasons.push(format!("Full output decode check failed: {detail}."));
+    }
+    let protected_live = is_file_protected(db, Some(&src_path), Some(&live_src_fp));
+    let protected_stored = if job.source_fingerprint.is_some() {
+        is_file_protected(db, Some(&src_path), job.source_fingerprint.as_ref())
+    } else {
+        Ok(false)
+    };
+    match (protected_live, protected_stored) {
+        (Err(e), _) | (_, Err(e)) => {
+            return fail(
+                db,
+                &mut job,
+                CleanupOutcome::Skipped,
+                format!("Protection check failed ({e}); keeping original for safety."),
+            );
+        }
+        (Ok(true), _) | (_, Ok(true)) => {
+            review_reasons.push("Source file is marked protected ★.".to_string());
+        }
+        (Ok(false), Ok(false)) => {}
+    }
+
+    let out_fp = match job.output_fingerprint.as_ref() {
+        None => {
+            if job.output_bytes.is_none() {
+                review_reasons.push(format!(
+                    "Recorded output size is missing (live output is {} bytes).",
+                    live_out_fp.size_bytes
+                ));
+            }
+            review_reasons.push("Recorded verified output fingerprint is missing.".to_string());
+            live_out_fp.clone()
+        }
+        Some(recorded_out) => {
+            let mut out_ok = true;
+            if let Some(expected_bytes) = job.output_bytes {
+                if live_out_fp.size_bytes != expected_bytes {
+                    review_reasons.push(format!(
+                        "Verified output size changed ({expected_bytes} -> {} bytes).",
+                        live_out_fp.size_bytes
+                    ));
+                    out_ok = false;
+                }
+            } else {
+                review_reasons.push(format!(
+                    "Recorded output size is missing (live output is {} bytes).",
+                    live_out_fp.size_bytes
+                ));
+            }
+            if let Some(fresh) =
+                fingerprint_content_matches_or_refresh(recorded_out, &live_out_fp)
+            {
+                if out_ok {
+                    fresh
+                } else {
+                    live_out_fp.clone()
+                }
+            } else {
+                review_reasons.push(describe_fingerprint_diff(
+                    "Verified output",
+                    recorded_out,
+                    &live_out_fp,
+                ));
+                live_out_fp.clone()
+            }
+        }
+    };
+
+    let src_fp = match job.source_fingerprint.as_ref() {
+        None => {
+            review_reasons.push("Recorded source fingerprint is missing.".to_string());
+            live_src_fp.clone()
+        }
+        Some(stored_src) => {
+            if let Some(fresh) =
+                fingerprint_content_matches_or_refresh(stored_src, &live_src_fp)
+            {
+                fresh
+            } else {
+                review_reasons.push(describe_fingerprint_diff(
+                    "Source file",
+                    stored_src,
+                    &live_src_fp,
+                ));
+                live_src_fp.clone()
+            }
+        }
+    };
+
+    let trash_ok = match check_trash_support(&src_path) {
+        Ok(true) => true,
+        Ok(false) => {
+            if allow_permanent_delete {
+                false
+            } else {
+                return fail(
+                    db,
+                    &mut job,
+                    CleanupOutcome::Failed,
+                    "Recoverable OS Trash is not supported on this volume.".to_string(),
+                );
+            }
+        }
+        Err(e) => {
+            if allow_permanent_delete {
+                false
+            } else {
+                return fail(db, &mut job, CleanupOutcome::Failed, e);
+            }
+        }
+    };
+
+    if !review_reasons.is_empty() {
+        let action = if trash_ok {
+            "manual_cleanup_trash"
+        } else {
+            "manual_cleanup_delete"
+        };
+        let expected_token = compute_replace_review_token(
+            &job.id,
+            action,
+            &job.source_path,
+            &job.destination_path,
+            &live_src_fp,
+            &live_out_fp,
+            &review_reasons,
+        )?;
+        let approved = review_token
+            .map(str::trim)
+            .is_some_and(|tok| !tok.is_empty() && tok == expected_token);
+        if !approved {
+            return Err(format!(
+                "REPLACE_REVIEW:{expected_token}:{}",
+                review_reasons.join(" ")
+            ));
+        }
+    }
+
+    let action_id = Uuid::new_v4().to_string();
+    let intent = CleanupIntentRecord {
+        action_id: action_id.clone(),
+        job_id: job.id.clone(),
+        queue_id: job.queue_id.clone(),
+        batch_id: job.batch_id.clone(),
+        source_path: job.source_path.clone(),
+        source_volume_id: src_fp.volume_id.clone(),
+        source_file_id: src_fp.file_id.clone(),
+        source_size: src_fp.size_bytes,
+        verified_output_path: job.destination_path.clone(),
+        verified_output_file_id: out_fp.file_id.clone(),
+        consent_id: job.consent_id.clone(),
+        state: "intent_created".to_string(),
+        error_message: None,
+    };
+    db.save_cleanup_intent(&intent)?;
+    db.update_cleanup_intent(&action_id, "executing", None)?;
+
+    let removal_res = if trash_ok {
+        move_to_recoverable_trash_verified(&src_path, &src_fp)
+    } else {
+        match capture_file_identity(&src_path) {
+            Ok(cur_src)
+                if cur_src.file_id == src_fp.file_id
+                    && cur_src.volume_id == src_fp.volume_id
+                    && cur_src.size_bytes == src_fp.size_bytes
+                    && cur_src.mtime_ns == src_fp.mtime_ns
+                    && cur_src.head_hash == src_fp.head_hash
+                    && cur_src.link_count <= 1 =>
+            {
+                std::fs::remove_file(&src_path)
+                    .map_err(|e| format!("Failed removing original file on non-Trash volume: {e}"))
+            }
+            Ok(_) => Err(
+                "Source file identity changed before permanent deletion; kept safely.".to_string(),
+            ),
+            Err(e) => Err(format!(
+                "Cannot inspect source file before deletion ({e}); kept safely."
+            )),
+        }
+    };
+
+    match removal_res {
+        Ok(()) => {
+            db.update_cleanup_intent(&action_id, "trashed", None)?;
+            job.source_fingerprint = Some(src_fp.clone());
+            job.output_fingerprint = Some(out_fp.clone());
+            job.cleanup_outcome = CleanupOutcome::Trashed;
+            job.cleanup_error = None;
+            db.upsert_job(&job)?;
             let norm_src = crate::catalog::normalize_display_path(&src_path);
             for other in &all_jobs {
                 if other.id != job.id
@@ -938,10 +1430,25 @@ pub fn preview_guarded_trash(
                         }
                     }
                 };
-                if elig && (fp.file_id != entry.os_file_id || fp.volume_id != entry.volume_id) {
-                    elig = false;
-                    block_reason =
-                        Some("File identity at path changed since last scan.".to_string());
+                if elig {
+                    let stored_entry_fp = SourceFingerprint {
+                        volume_id: entry.volume_id.clone(),
+                        file_id: entry.os_file_id.clone(),
+                        size_bytes: entry.size_bytes,
+                        mtime_ns: entry.mtime_ns,
+                        head_hash: entry.head_hash.clone(),
+                        link_count: entry.link_count,
+                        sampled_blake3: None,
+                        full_blake3: entry.blake3_hash.clone(),
+                    };
+                    if fingerprint_content_matches_or_refresh(&stored_entry_fp, &fp).is_none() {
+                        elig = false;
+                        block_reason = Some(describe_fingerprint_diff(
+                            "File content at path",
+                            &stored_entry_fp,
+                            &fp,
+                        ));
+                    }
                 }
                 if elig && fp.link_count > 1 {
                     elig = false;
@@ -1124,10 +1631,13 @@ pub fn preview_guarded_trash(
                 }
                 if elig && !is_mock {
                     if let Some(ref stored) = job.source_fingerprint {
-                        if stored.file_id != fp.file_id || stored.volume_id != fp.volume_id {
+                        if fingerprint_content_matches_or_refresh(stored, &fp).is_none() {
                             elig = false;
-                            block_reason =
-                                Some("File identity at path changed since attachment.".to_string());
+                            block_reason = Some(describe_fingerprint_diff(
+                                "File content at path",
+                                stored,
+                                &fp,
+                            ));
                         }
                     }
                 }
@@ -1170,6 +1680,13 @@ pub fn preview_guarded_trash(
                 if elig && reason == RemovalReason::QueueDuplicateGroup {
                     if let Some(grp) = grp_opt {
                         if grp.match_type.starts_with("Exact") {
+                            let target_blake3 = if is_mock {
+                                None
+                            } else {
+                                capture_file_identity_with_blake3(p)
+                                    .ok()
+                                    .and_then(|f| f.full_blake3)
+                            };
                             let has_distinct_survivor = grp.items.iter().any(|it| {
                                 if it.trashed || target_job_set.contains(&it.job_id) {
                                     return false;
@@ -1184,10 +1701,14 @@ pub fn preview_guarded_trash(
                                     }
                                     return false;
                                 }
+                                let Some(ref tb3) = target_blake3 else {
+                                    return false;
+                                };
                                 let sp = Path::new(&it.path);
-                                if let Ok(sfp) = capture_file_identity(sp) {
+                                if let Ok(sfp) = capture_file_identity_with_blake3(sp) {
                                     (sfp.volume_id != fp.volume_id || sfp.file_id != fp.file_id)
                                         && sfp.size_bytes == fp.size_bytes
+                                        && sfp.full_blake3.as_deref() == Some(tb3.as_str())
                                 } else {
                                     false
                                 }
@@ -1389,11 +1910,7 @@ pub fn execute_guarded_trash_plan(
             }
         };
 
-        if live_fp.file_id != it.file_id
-            || live_fp.volume_id != it.volume_id
-            || live_fp.size_bytes != it.size_bytes
-            || live_fp.head_hash != it.head_hash
-        {
+        if live_fp.size_bytes != it.size_bytes || live_fp.head_hash != it.head_hash {
             failed_count += 1;
             outcomes.push(TrashItemOutcome {
                 item_id: it.item_id.clone(),
@@ -1401,7 +1918,7 @@ pub fn execute_guarded_trash_plan(
                 path: it.path.clone(),
                 moved: false,
                 error: Some(
-                    "File identity or content changed after preview; left untouched.".to_string(),
+                    "File content changed after preview; left untouched.".to_string(),
                 ),
             });
             continue;
@@ -1531,6 +2048,9 @@ pub fn execute_guarded_trash_plan(
                     .and_then(|gs| gs.iter().find(|g| &g.id == gid))
                 {
                     if grp.match_type.starts_with("Exact") {
+                        let target_blake3 = capture_file_identity_with_blake3(p)
+                            .ok()
+                            .and_then(|f| f.full_blake3);
                         let has_survivor = grp.items.iter().any(|m| {
                             if m.trashed
                                 || m.job_id == it.item_id
@@ -1538,12 +2058,16 @@ pub fn execute_guarded_trash_plan(
                             {
                                 return false;
                             }
+                            let Some(ref tb3) = target_blake3 else {
+                                return false;
+                            };
                             let sp = Path::new(&m.path);
-                            capture_file_identity(sp)
+                            capture_file_identity_with_blake3(sp)
                                 .map(|sfp| {
                                     (sfp.volume_id != live_fp.volume_id
                                         || sfp.file_id != live_fp.file_id)
                                         && sfp.size_bytes == live_fp.size_bytes
+                                        && sfp.full_blake3.as_deref() == Some(tb3.as_str())
                                 })
                                 .unwrap_or(false)
                         });
@@ -1973,5 +2497,465 @@ mod tests {
                 "manual cleanup/replacement must not be blocked by terminal sibling {status:?}: {manual_reason:?}"
             );
         }
+    }
+
+    fn fake_dev_and_ino(fp: &SourceFingerprint, dev: &str, ino: &str) -> SourceFingerprint {
+        let mut changed = fp.clone();
+        changed.volume_id = format!("dev:{dev}");
+        changed.file_id = format!("dev:{dev}:ino:{ino}");
+        changed
+    }
+
+    #[test]
+    fn changed_device_and_inode_at_same_path_allowed_without_matching_other_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::open(dir.path()).expect("open db");
+        let q = make_queue("q-remount", 0);
+        db.upsert_queue(&q).expect("upsert queue");
+
+        let src = dir.path().join("clip.mp4");
+        let out = dir.path().join("clip.compressed.mp4");
+        std::fs::write(&src, b"original-source-bytes-remount").expect("write src");
+        std::fs::write(&out, b"encoded-output-bytes-remount").expect("write out");
+        let live_src = capture_file_identity(&src).expect("live_src");
+        let live_out = capture_file_identity_with_blake3(&out).expect("live_out");
+
+        // Arbitrary unrelated device ID AND inode number.
+        let stale_src = fake_dev_and_ino(&live_src, "9999991", "1111111");
+        let stale_out = fake_dev_and_ino(&live_out, "9999992", "2222222");
+
+        let mut job = make_completed_job(
+            "job-remount",
+            &q.id,
+            1,
+            &src,
+            &out,
+            Some(stale_src.clone()),
+            Some(stale_out.clone()),
+        );
+        job.output_bytes = Some(live_out.size_bytes);
+        db.upsert_job(&job).expect("upsert job");
+
+        // Path-keyed association matches same path, does NOT match an unrelated copy at another path.
+        let norm = crate::catalog::normalize_display_path(&src);
+        assert!(job_references_same_source(&job, &norm, Some(&live_src)));
+        let other_path = dir.path().join("unrelated-copy.mp4");
+        let other_norm = crate::catalog::normalize_display_path(&other_path);
+        assert!(!job_references_same_source(&job, &other_norm, Some(&live_src)));
+
+        // preview_guarded_trash accepts changed dev + ino at same path and emits fresh live IDs.
+        let plan = preview_guarded_trash(
+            &db,
+            Some(&q.id),
+            &[job.id.clone()],
+            RemovalReason::QueueSpecificItems,
+        )
+        .expect("preview should succeed");
+        assert_eq!(plan.items.len(), 1);
+        assert!(
+            plan.items[0].eligible,
+            "remounted file at same path should be eligible in preview: {:?}",
+            plan.items[0].reason
+        );
+        assert_eq!(plan.items[0].volume_id, live_src.volume_id);
+        assert_eq!(plan.items[0].file_id, live_src.file_id);
+
+        // Protection decision on another path with identical content/stale ID does NOT match when path is supplied.
+        let mut prot_other = make_completed_job(
+            "job-prot-other",
+            &q.id,
+            2,
+            &other_path,
+            &dir.path().join("other-out.mp4"),
+            Some(stale_src.clone()),
+            None,
+        );
+        prot_other.status = JobStatus::Listed;
+        db.upsert_job(&prot_other).expect("upsert prot_other");
+        let mut decisions: HashMap<String, String> = HashMap::new();
+        decisions.insert(prot_other.id.clone(), "protected".to_string());
+        db.set_workspace_json("ws_job_decisions", &decisions)
+            .expect("set decision");
+        assert!(
+            !is_file_protected(&db, Some(&src), Some(&live_src)).expect("check protected by path"),
+            "unrelated copy at another path must not protect this path"
+        );
+
+        // Manual cleanup succeeds with changed dev + ino and records live fingerprints.
+        decisions.clear();
+        db.set_workspace_json("ws_job_decisions", &decisions)
+            .expect("clear decision");
+        let cleaned = execute_cleanup_for_job_with_options(&db, None, &job.id, false, true)
+            .expect("manual cleanup after dev/ino change should succeed");
+        assert_eq!(cleaned.cleanup_outcome, CleanupOutcome::Trashed);
+        assert_eq!(
+            cleaned.source_fingerprint.as_ref().map(|f| f.file_id.as_str()),
+            Some(live_src.file_id.as_str())
+        );
+        assert_eq!(
+            cleaned.output_fingerprint.as_ref().map(|f| f.file_id.as_str()),
+            Some(live_out.file_id.as_str())
+        );
+        assert!(!src.exists(), "source should be removed after manual cleanup");
+    }
+
+    #[test]
+    fn unattended_cleanup_allows_changed_dev_and_ino_when_consent_and_content_match() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::open(dir.path()).expect("open db");
+        let q = make_queue("q-unattended-remount", 0);
+        db.upsert_queue(&q).expect("upsert queue");
+
+        let src = dir.path().join("clip.mp4");
+        let out = dir.path().join("clip.compressed.mp4");
+        std::fs::write(&src, b"original-source-unattended").expect("write src");
+        std::fs::write(&out, b"encoded-output-unattended").expect("write out");
+        let live_src = capture_file_identity(&src).expect("live_src");
+        let live_out = capture_file_identity_with_blake3(&out).expect("live_out");
+
+        let stale_src = fake_dev_and_ino(&live_src, "8888881", "3333331");
+        let stale_out = fake_dev_and_ino(&live_out, "8888882", "3333332");
+
+        let mut job = make_completed_job(
+            "job-unattended",
+            &q.id,
+            1,
+            &src,
+            &out,
+            Some(stale_src),
+            Some(stale_out),
+        );
+        job.output_bytes = Some(live_out.size_bytes);
+        job.cleanup_policy = CleanupPolicy::TrashAfterEachFile;
+        job.batch_id = "b-remount".to_string();
+        db.upsert_job(&job).expect("upsert job");
+
+        let _consent_id =
+            record_batch_cleanup_consent(&db, &q.id, "b-remount", &[job.id.clone()])
+                .expect("record consent");
+
+        // Unattended cleanup verifies consent strictly and checks content at the authorized path.
+        // Note: on volumes without OS Trash it fails for Trash support, not dev/ino mismatch.
+        let res = execute_cleanup_for_job_with_options(&db, None, &job.id, true, false);
+        match res {
+            Ok(cleaned) => assert_eq!(cleaned.cleanup_outcome, CleanupOutcome::Trashed),
+            Err(err) => assert!(
+                err.contains("Trash"),
+                "expected only Trash-support failure if unsupported, got: {err}"
+            ),
+        }
+    }
+
+    fn parse_review_token(err: &str) -> &str {
+        err.strip_prefix("REPLACE_REVIEW:")
+            .and_then(|rest| rest.split_once(':'))
+            .map(|(tok, _)| tok)
+            .expect("expected REPLACE_REVIEW:<token>:<reason>")
+    }
+
+    #[test]
+    fn review_cleanup_requires_exact_token_for_warnings_and_stores_no_token() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::open(dir.path()).expect("open db");
+        let q = make_queue("q-review", 0);
+        db.upsert_queue(&q).expect("upsert queue");
+
+        let src = dir.path().join("clip.mp4");
+        let out = dir.path().join("clip.compressed.mp4");
+        std::fs::write(&src, b"original-review-content").expect("write src");
+        std::fs::write(&out, b"encoded-review-content").expect("write out");
+        let out_fp = capture_file_identity(&out).expect("out_fp");
+
+        // Missing recorded fingerprints + protected source -> REPLACE_REVIEW token required.
+        let mut job = make_completed_job("job-review", &q.id, 1, &src, &out, None, None);
+        job.output_bytes = Some(out_fp.size_bytes);
+        db.upsert_job(&job).expect("upsert job");
+        let prot = vec![src.to_string_lossy().to_string()];
+        db.set_workspace_json("ws_protected_sources", &prot)
+            .expect("protect src");
+
+        let err = execute_cleanup_for_job_with_review(&db, None, &job.id, false, true, None)
+            .unwrap_err();
+        let token = parse_review_token(&err).to_string();
+        assert!(err.contains("protected") && err.contains("missing"), "got: {err}");
+        assert!(src.exists(), "must not delete before token approval");
+
+        // Raw token must not be stored in job state.
+        let saved = db.get_job(&job.id).expect("get job").expect("job exists");
+        assert!(
+            saved.cleanup_error.as_deref().is_none_or(|e| !e.contains(&token)),
+            "raw token must not be persisted"
+        );
+
+        // Wrong token is rejected.
+        let bad_err = execute_cleanup_for_job_with_review(
+            &db,
+            None,
+            &job.id,
+            false,
+            true,
+            Some("deadbeef"),
+        )
+        .unwrap_err();
+        assert_eq!(parse_review_token(&bad_err), token);
+        assert!(src.exists());
+
+        // Real mismatch changes the required token so old token cannot override new state.
+        std::fs::write(&src, b"modified-review-content-longer").expect("modify src");
+        let mismatch_err = execute_cleanup_for_job_with_review(
+            &db,
+            None,
+            &job.id,
+            false,
+            true,
+            Some(&token),
+        )
+        .unwrap_err();
+        let new_token = parse_review_token(&mismatch_err).to_string();
+        assert_ne!(new_token, token);
+        assert!(src.exists());
+
+        // Exact token for current live state succeeds and records live fingerprints.
+        let live_src = capture_file_identity(&src).expect("live_src");
+        let live_out = capture_file_identity(&out).expect("live_out");
+        let cleaned = execute_cleanup_for_job_with_review(
+            &db,
+            None,
+            &job.id,
+            false,
+            true,
+            Some(&new_token),
+        )
+        .expect("exact token should override warnings");
+        assert_eq!(cleaned.cleanup_outcome, CleanupOutcome::Trashed);
+        assert_eq!(
+            cleaned.source_fingerprint.as_ref().map(|f| f.file_id.as_str()),
+            Some(live_src.file_id.as_str())
+        );
+        assert_eq!(
+            cleaned.output_fingerprint.as_ref().map(|f| f.file_id.as_str()),
+            Some(live_out.file_id.as_str())
+        );
+        assert!(!src.exists());
+    }
+
+    #[test]
+    fn review_cleanup_blocks_non_overridable_conditions_and_unattended() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::open(dir.path()).expect("open db");
+        let q = make_queue("q-review-hard", 0);
+        db.upsert_queue(&q).expect("upsert queue");
+
+        let src = dir.path().join("clip.mp4");
+        let out = dir.path().join("clip.out.mp4");
+        std::fs::write(&src, b"src-bytes").expect("write src");
+        std::fs::write(&out, b"out-bytes").expect("write out");
+        let out_fp = capture_file_identity(&out).expect("out_fp");
+
+        // Alias (destination_path == source_path) is never overridable.
+        let mut alias_job = make_completed_job("job-alias", &q.id, 1, &src, &src, None, None);
+        alias_job.output_bytes = Some(out_fp.size_bytes);
+        db.upsert_job(&alias_job).expect("upsert alias");
+        let alias_err =
+            execute_cleanup_for_job_with_review(&db, None, &alias_job.id, false, true, Some("x"))
+                .unwrap_err();
+        assert!(!alias_err.starts_with("REPLACE_REVIEW:"), "got: {alias_err}");
+
+        // Blocking active sibling job is never overridable.
+        let mut main_job = make_completed_job("job-main", &q.id, 2, &src, &out, None, None);
+        main_job.output_bytes = Some(out_fp.size_bytes);
+        db.upsert_job(&main_job).expect("upsert main");
+        let mut blocker = make_completed_job("job-blocker", &q.id, 3, &src, &out, None, None);
+        blocker.status = JobStatus::Encoding;
+        db.upsert_job(&blocker).expect("upsert blocker");
+        let block_err =
+            execute_cleanup_for_job_with_review(&db, None, &main_job.id, false, true, Some("x"))
+                .unwrap_err();
+        assert!(!block_err.starts_with("REPLACE_REVIEW:"), "got: {block_err}");
+
+        // Unattended never emits REPLACE_REVIEW.
+        db.delete_job(&blocker.id).expect("delete blocker");
+        let unatt_err =
+            execute_cleanup_for_job_with_review(&db, None, &main_job.id, true, false, Some("x"))
+                .unwrap_err();
+        assert!(!unatt_err.starts_with("REPLACE_REVIEW:"), "got: {unatt_err}");
+
+        // Missing source file is never overridable.
+        std::fs::remove_file(&src).expect("remove src");
+        let missing_err =
+            execute_cleanup_for_job_with_review(&db, None, &main_job.id, false, true, Some("x"))
+                .unwrap_err();
+        assert!(!missing_err.starts_with("REPLACE_REVIEW:"), "got: {missing_err}");
+    }
+
+    #[test]
+    fn review_cleanup_allows_missing_output_size_if_live_nonzero_and_keeps_zero_blocked() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::open(dir.path()).expect("open db");
+        let q = make_queue("q-review-size", 0);
+        db.upsert_queue(&q).expect("upsert queue");
+
+        let src = dir.path().join("clip.mp4");
+        let out = dir.path().join("clip.out.mp4");
+        std::fs::write(&src, b"src-content-123").expect("write src");
+        std::fs::write(&out, b"nonzero-out-bytes").expect("write out");
+        let live_src = capture_file_identity_with_blake3(&src).expect("live_src");
+        let live_out = capture_file_identity_with_blake3(&out).expect("live_out");
+
+        // Missing stored output_bytes with nonzero live output -> reviewable warning.
+        let mut job = make_completed_job(
+            "job-missing-size",
+            &q.id,
+            1,
+            &src,
+            &out,
+            Some(live_src.clone()),
+            Some(live_out.clone()),
+        );
+        job.output_bytes = None;
+        db.upsert_job(&job).expect("upsert job");
+
+        let err = execute_cleanup_for_job_with_review(&db, None, &job.id, false, true, None)
+            .unwrap_err();
+        let tok = parse_review_token(&err).to_string();
+        assert!(err.contains("output size is missing"), "got: {err}");
+
+        // Stored full BLAKE3 source hash must be preserved after review override.
+        let cleaned =
+            execute_cleanup_for_job_with_review(&db, None, &job.id, false, true, Some(&tok))
+                .expect("review token should approve missing stored output size");
+        assert_eq!(cleaned.cleanup_outcome, CleanupOutcome::Trashed);
+        assert_eq!(
+            cleaned.source_fingerprint.as_ref().and_then(|f| f.full_blake3.as_deref()),
+            live_src.full_blake3.as_deref()
+        );
+
+        // 0-byte live output is never overridable.
+        std::fs::write(&src, b"src-content-zero").expect("write src2");
+        std::fs::write(&out, b"").expect("write zero out");
+        let mut zero_job = make_completed_job("job-zero-out", &q.id, 2, &src, &out, None, None);
+        zero_job.output_bytes = None;
+        db.upsert_job(&zero_job).expect("upsert zero job");
+        let zero_err =
+            execute_cleanup_for_job_with_review(&db, None, &zero_job.id, false, true, Some("x"))
+                .unwrap_err();
+        assert!(!zero_err.starts_with("REPLACE_REVIEW:"), "got: {zero_err}");
+    }
+
+    #[test]
+    fn review_cleanup_reports_full_blake3_mismatch_and_precise_diffs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::open(dir.path()).expect("open db");
+        let q = make_queue("q-review-diff", 0);
+        db.upsert_queue(&q).expect("upsert queue");
+
+        let src = dir.path().join("clip.mp4");
+        let out = dir.path().join("clip.out.mp4");
+        std::fs::write(&src, b"src-blake3-check").expect("write src");
+        std::fs::write(&out, b"out-blake3-check").expect("write out");
+        let mut stored_src = capture_file_identity_with_blake3(&src).expect("stored_src");
+        let live_out = capture_file_identity_with_blake3(&out).expect("live_out");
+        stored_src.full_blake3 = Some("0000000000000000".to_string());
+        stored_src.size_bytes = 9999;
+
+        let mut job = make_completed_job(
+            "job-diff",
+            &q.id,
+            1,
+            &src,
+            &out,
+            Some(stored_src),
+            Some(live_out.clone()),
+        );
+        job.output_bytes = Some(live_out.size_bytes);
+        db.upsert_job(&job).expect("upsert job");
+
+        let err = execute_cleanup_for_job_with_review(&db, None, &job.id, false, true, None)
+            .unwrap_err();
+        assert!(err.starts_with("REPLACE_REVIEW:"), "got: {err}");
+        assert!(err.contains("size 9999 ->"), "expected size diff, got: {err}");
+        assert!(
+            err.contains("full BLAKE3 changed"),
+            "expected full BLAKE3 diff, got: {err}"
+        );
+    }
+
+    #[test]
+    fn verify_batch_consent_matches_path_size_recipe_across_dev_and_ino_changes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::open(dir.path()).expect("open db");
+        let q = make_queue("q-consent", 0);
+        db.upsert_queue(&q).expect("upsert queue");
+
+        let src = dir.path().join("clip.mp4");
+        let out = dir.path().join("clip.out.mp4");
+        std::fs::write(&src, b"consent-source-bytes").expect("write src");
+        std::fs::write(&out, b"consent-output-bytes").expect("write out");
+        let live_src = capture_file_identity(&src).expect("live_src");
+        let live_out = capture_file_identity(&out).expect("live_out");
+
+        let mut job = make_completed_job(
+            "job-consent",
+            &q.id,
+            1,
+            &src,
+            &out,
+            Some(live_src.clone()),
+            Some(live_out),
+        );
+        job.input_bytes = live_src.size_bytes;
+        job.batch_id = "b-consent".to_string();
+        db.upsert_job(&job).expect("upsert job");
+
+        let _consent_id =
+            record_batch_cleanup_consent(&db, &q.id, "b-consent", &[job.id.clone()])
+                .expect("record consent");
+
+        // Changing device ID and inode after consent still validates for the same path, size, and recipe.
+        let mut remounted_job = db.get_job(&job.id).expect("get job").expect("job exists");
+        remounted_job.source_fingerprint = Some(fake_dev_and_ino(&live_src, "7777", "8888"));
+        verify_batch_consent(&db, &remounted_job).expect("consent valid after dev/ino change");
+
+        // Changing source path must fail consent.
+        let mut moved_job = remounted_job.clone();
+        moved_job.source_path = dir.path().join("different.mp4").to_string_lossy().to_string();
+        assert!(
+            verify_batch_consent(&db, &moved_job).is_err(),
+            "different source path must fail batch consent"
+        );
+
+        // Changing recorded size must fail consent.
+        let mut resized_job = remounted_job;
+        resized_job.input_bytes += 1;
+        assert!(
+            verify_batch_consent(&db, &resized_job).is_err(),
+            "changed recorded size must fail batch consent"
+        );
+
+        // Review token hashes content fields only (independent of device/inode IDs).
+        let a = fake_dev_and_ino(&live_src, "100", "200");
+        let b = fake_dev_and_ino(&live_src, "300", "400");
+        let reasons = vec!["test".to_string()];
+        let tok_a = compute_replace_review_token(
+            "job-1",
+            "manual_cleanup_trash",
+            &job.source_path,
+            &job.destination_path,
+            &a,
+            &a,
+            &reasons,
+        )
+        .expect("tok_a");
+        let tok_b = compute_replace_review_token(
+            "job-1",
+            "manual_cleanup_trash",
+            &job.source_path,
+            &job.destination_path,
+            &b,
+            &b,
+            &reasons,
+        )
+        .expect("tok_b");
+        assert_eq!(tok_a, tok_b, "review token must not depend on dev/ino IDs");
     }
 }

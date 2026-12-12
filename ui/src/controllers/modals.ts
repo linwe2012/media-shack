@@ -4,7 +4,7 @@ import type {
   PreflightReport,
   QueueTab,
 } from "../app-domain";
-import { chromeState, showToast, type ModalBody, type ModalButton } from "../chrome/chrome.svelte";
+import { chromeState, showToast, type ModalBody, type ModalButton, type ModalMessageParagraph } from "../chrome/chrome.svelte";
 import { emitAppEvent } from "../chrome/events";
 import type {
   BatchResolveResult,
@@ -444,13 +444,24 @@ export function createModalsController(ctx: AppContext): ModalsController {
                   cls: "btn btn-danger",
                   onClick: async () => {
                     await runWithProgress("Switching back to original", async () => {
-                      const res = await ctx.invoke<ReviewResult[]>("revert_jobs_to_original", { jobIds: selectedRevertable.map((c) => c.job_id) });
-                      const errs = (res || []).flatMap(([, result]) => "Err" in result ? [result.Err] : []);
-                      const okCnt = (res || []).length - errs.length;
-                      await ctx.refreshSnapshot();
-                      if (errs.length > 0) showToast(`Reverted ${okCnt}/${res.length}: ${errs[0]}`, "warn");
-                      else showToast(`Kept original & removed ${okCnt} encoded output(s).`, "success");
-                      void openReviewOriginalsModal(queueId);
+                      const targetIds = selectedRevertable.map((c) => c.job_id);
+                      const fileMap = new Map(selectedRevertable.map((c) => [c.job_id, c.source_path.split(/[\\/]/).pop() || c.source_path]));
+                      const res = await ctx.invoke<ReviewResult[]>("revert_jobs_to_original", { jobIds: targetIds });
+                      await handleBatchReviewOutcome(res, {
+                        actionLabel: "Delete outputs anyway",
+                        consequenceText: "Delete encoded output(s) and keep original source file(s).",
+                        danger: true,
+                        fileNameForId: (id) => fileMap.get(id) || id,
+                        invokeBatch: (jobIds, reviewTokens) =>
+                          ctx.invoke<ReviewResult[]>("revert_jobs_to_original", { jobIds, ...(reviewTokens ? { reviewTokens } : {}) }),
+                        onComplete: async (okIds, failCount) => {
+                          await ctx.refreshSnapshot();
+                          if (failCount === 0 && okIds.length > 0) {
+                            showToast(`Kept original & removed ${okIds.length} encoded output(s).`, "success");
+                          }
+                        },
+                        onReopen: () => openReviewOriginalsModal(queueId),
+                      });
                     });
                   },
                 },
@@ -464,16 +475,34 @@ export function createModalsController(ctx: AppContext): ModalsController {
             onClick: async () => {
               const runDelete = async () => {
                 await runWithProgress("Deleting originals", async () => {
+                  const targetIds = selectedDeletable.map((c) => c.job_id);
+                  const allowPerm = nonTrashCount > 0;
+                  const fileMap = new Map(selectedDeletable.map((c) => [c.job_id, c.source_path.split(/[\\/]/).pop() || c.source_path]));
                   const res = await ctx.invoke<ReviewResult[]>("trash_selected_originals", {
-                    jobIds: selectedDeletable.map((c) => c.job_id),
-                    allowPermanentDelete: nonTrashCount > 0,
+                    jobIds: targetIds,
+                    allowPermanentDelete: allowPerm,
                   });
-                  const errs = (res || []).flatMap(([, result]) => "Err" in result ? [result.Err] : []);
-                  const okCnt = (res || []).length - errs.length;
-                  await ctx.refreshSnapshot();
-                  if (errs.length > 0) showToast(`Deleted ${okCnt}/${res.length} original(s): ${errs[0]}`, "warn");
-                  else showToast(`Deleted ${okCnt} verified original(s).`, "success");
-                  void openReviewOriginalsModal(queueId);
+                  await handleBatchReviewOutcome(res, {
+                    actionLabel: allowPerm ? "Delete originals anyway" : "Move originals to Trash anyway",
+                    consequenceText: allowPerm
+                      ? "Move originals to OS Trash (or permanently delete on volumes without Trash)."
+                      : "Move selected original source file(s) to OS Trash.",
+                    danger: allowPerm,
+                    fileNameForId: (id) => fileMap.get(id) || id,
+                    invokeBatch: (jobIds, reviewTokens) =>
+                      ctx.invoke<ReviewResult[]>("trash_selected_originals", {
+                        jobIds,
+                        allowPermanentDelete: allowPerm,
+                        ...(reviewTokens ? { reviewTokens } : {}),
+                      }),
+                    onComplete: async (okIds, failCount) => {
+                      await ctx.refreshSnapshot();
+                      if (failCount === 0 && okIds.length > 0) {
+                        showToast(`Deleted ${okIds.length} verified original(s).`, "success");
+                      }
+                    },
+                    onReopen: () => openReviewOriginalsModal(queueId),
+                  });
                 });
               };
               if (nonTrashCount > 0) {
@@ -881,26 +910,43 @@ export function createModalsController(ctx: AppContext): ModalsController {
     };
     const runDelete = async (moveToTrash: boolean) => {
       closeModal();
+      const targetIds = targets.map((j) => j.id);
+      const fileMap = new Map(targets.map((j) => [j.id, jobFileName(j)]));
       try {
         await releaseActiveVideoHandles();
         const res = await ctx.invoke<ReviewResult[]>("delete_job_outputs", {
-          jobIds: targets.map((j) => j.id),
+          jobIds: targetIds,
           moveToTrash,
         });
-        const errs = (res || []).flatMap(([, r]) => "Err" in r ? [r.Err] : []);
-        const okCnt = (res || []).length - errs.length;
-        if (errs.length > 0) {
-          showToast(`Deleted ${okCnt}/${targets.length}: ${errs[0]}`, "warn");
-        } else {
-          showToast(
-            moveToTrash
-              ? `Moved ${okCnt} encoded output${okCnt === 1 ? "" : "s"} to Trash.`
-              : `Permanently deleted ${okCnt} encoded output${okCnt === 1 ? "" : "s"}.`,
-            "success"
-          );
-        }
+        await handleBatchReviewOutcome(res, {
+          actionLabel: moveToTrash ? "Move outputs to Trash anyway" : "Delete outputs permanently anyway",
+          consequenceText: moveToTrash
+            ? "Move selected encoded output(s) to OS Trash."
+            : "Permanently delete selected encoded output(s).",
+          danger: !moveToTrash,
+          fileNameForId: (id) => fileMap.get(id) || id,
+          invokeBatch: (jobIds, reviewTokens) =>
+            ctx.invoke<ReviewResult[]>("delete_job_outputs", {
+              jobIds,
+              moveToTrash,
+              ...(reviewTokens ? { reviewTokens } : {}),
+            }),
+          onComplete: async (okIds, failCount) => {
+            if (failCount === 0 && okIds.length > 0) {
+              showToast(
+                moveToTrash
+                  ? `Moved ${okIds.length} encoded output${okIds.length === 1 ? "" : "s"} to Trash.`
+                  : `Permanently deleted ${okIds.length} encoded output${okIds.length === 1 ? "" : "s"}.`,
+                "success",
+              );
+            }
+          },
+        });
       } catch (err) {
-        showToast(String(err), "warn");
+        showToast(sanitizeReplaceError(err), "warn", {
+          label: "Retry",
+          onClick: () => { void runDelete(moveToTrash); },
+        });
       }
     };
     openModalEl(heading, body, [
@@ -1112,31 +1158,261 @@ export function createModalsController(ctx: AppContext): ModalsController {
     ]);
   }
 
+  function sanitizeReplaceError(err: unknown): string {
+    const text = String(err ?? "").trim();
+    const prefix = "REPLACE_REVIEW:";
+    if (text.startsWith(prefix)) {
+      const rest = text.slice(prefix.length);
+      const sepIdx = rest.indexOf(":");
+      if (sepIdx > 0) {
+        const reason = rest.slice(sepIdx + 1).trim();
+        if (reason) return reason;
+      }
+      return "File review required before completing this operation.";
+    }
+    return text;
+  }
+
+  interface BatchReviewConfig {
+    actionLabel: string;
+    consequenceText: string;
+    danger: boolean;
+    fileNameForId: (jobId: string) => string;
+    invokeBatch: (jobIds: string[], reviewTokens?: Record<string, string>) => Promise<ReviewResult[]>;
+    onComplete: (okIds: string[], failCount: number) => Promise<void> | void;
+    onReopen?: () => Promise<void> | void;
+  }
+
+  async function handleBatchReviewOutcome(
+    res: ReviewResult[],
+    cfg: BatchReviewConfig,
+    prevOkIds: string[] = [],
+  ): Promise<void> {
+    const okIds = [...prevOkIds];
+    const reviewItems: Array<{ jobId: string; token: string; reason: string }> = [];
+    const otherErrs: Array<{ jobId: string; message: string }> = [];
+
+    for (const [jid, outcome] of res || []) {
+      if ("Ok" in outcome) {
+        okIds.push(jid);
+      } else {
+        const parsed = parseReplaceReviewError(outcome.Err);
+        if (parsed) {
+          reviewItems.push({ jobId: jid, token: parsed.token, reason: parsed.reason });
+        } else {
+          otherErrs.push({ jobId: jid, message: sanitizeReplaceError(outcome.Err) });
+        }
+      }
+    }
+
+    const showRetryToast = (message: string, retryIds: string[], retryTokens?: Record<string, string>) => {
+      showToast(message, "warn", {
+        label: "Retry",
+        onClick: () => {
+          void cfg.invokeBatch(retryIds, retryTokens).then((nextRes) =>
+            handleBatchReviewOutcome(nextRes, cfg, okIds),
+          ).catch((e) => showToast(sanitizeReplaceError(e), "warn"));
+        },
+      });
+    };
+
+    if (reviewItems.length > 0) {
+      const reviewIds = reviewItems.map((r) => r.jobId);
+      const reviewTokens: Record<string, string> = {};
+      for (const r of reviewItems) reviewTokens[r.jobId] = r.token;
+
+      const paragraphs: ModalMessageParagraph[] = [
+        {
+          compact: true,
+          segments: [
+            { text: `${reviewItems.length} item${reviewItems.length === 1 ? "" : "s"} need review before proceeding. ` },
+            { text: cfg.consequenceText, bold: true },
+          ],
+        },
+        ...reviewItems.map((r) => ({
+          compact: true,
+          segments: [
+            { text: `${cfg.fileNameForId(r.jobId)}: `, bold: true },
+            { text: r.reason },
+          ],
+        })),
+      ];
+      if (okIds.length > 0 || otherErrs.length > 0) {
+        const notes: string[] = [];
+        if (okIds.length > 0) notes.push(`${okIds.length} already completed (will not be retried).`);
+        if (otherErrs.length > 0) notes.push(`${otherErrs.length} failed: ${otherErrs[0].message}`);
+        paragraphs.push({ muted: true, segments: [{ text: notes.join(" ") }] });
+      }
+
+      let submitting = false;
+      const onSkip = () => {
+        closeModal();
+        void cfg.onComplete(okIds, reviewItems.length + otherErrs.length);
+        if (otherErrs.length > 0) {
+          showRetryToast(
+            `${okIds.length > 0 ? `Completed ${okIds.length}. ` : ""}Skipped ${reviewItems.length}; ${otherErrs.length} failed: ${otherErrs[0].message}`,
+            otherErrs.map((e) => e.jobId),
+          );
+        } else if (okIds.length > 0) {
+          showToast(`Completed ${okIds.length}; skipped ${reviewItems.length} item${reviewItems.length === 1 ? "" : "s"}.`, "info");
+        }
+        void cfg.onReopen?.();
+      };
+
+      const reopenReviewModal = (retryError?: string) => {
+        const displayParagraphs = retryError
+          ? [{ segments: [{ text: `Retry failed: ${retryError}`, strong: true }] }, ...paragraphs]
+          : paragraphs;
+        openModalEl(
+          `Review ${reviewItems.length} Item${reviewItems.length === 1 ? "" : "s"} Before Continuing`,
+          { kind: "message", paragraphs: displayParagraphs },
+          [
+            { label: "Skip", cls: "btn btn-secondary", onClick: onSkip },
+            {
+              label: retryError ? `Retry ${cfg.actionLabel}` : cfg.actionLabel,
+              cls: cfg.danger ? "btn btn-danger" : "btn btn-warn",
+              onClick: async () => {
+                if (submitting) return;
+                submitting = true;
+                try {
+                  const nextRes = await cfg.invokeBatch(reviewIds, reviewTokens);
+                  closeModal();
+                  await handleBatchReviewOutcome(nextRes, cfg, okIds);
+                } catch (e) {
+                  submitting = false;
+                  const errMsg = sanitizeReplaceError(e);
+                  showRetryToast(errMsg, reviewIds, reviewTokens);
+                  reopenReviewModal(errMsg);
+                }
+              },
+            },
+          ],
+          { onClose: onSkip },
+        );
+      };
+      reopenReviewModal();
+      return;
+    }
+
+    await cfg.onComplete(okIds, otherErrs.length);
+    if (otherErrs.length > 0) {
+      showRetryToast(
+        `Completed ${okIds.length}/${okIds.length + otherErrs.length}: ${otherErrs[0].message}`,
+        otherErrs.map((e) => e.jobId),
+      );
+    }
+    void cfg.onReopen?.();
+  }
+
+  function parseReplaceReviewError(err: unknown): { token: string; reason: string } | null {
+    const text = String(err ?? "").trim();
+    const prefix = "REPLACE_REVIEW:";
+    if (!text.startsWith(prefix)) return null;
+    const rest = text.slice(prefix.length);
+    const sepIdx = rest.indexOf(":");
+    if (sepIdx <= 0) return null;
+    const token = rest.slice(0, sepIdx).trim();
+    const reason = rest.slice(sepIdx + 1).trim();
+    if (!/^[0-9a-fA-F]+$/.test(token) || !reason) return null;
+    return { token, reason };
+  }
+
   async function executeReplaceOriginalWithCompletedJob(
     job: JobRecord,
     srcName: string,
     destName: string,
     permanentDelete: boolean,
-  ) {
+    keepBackup = false,
+    reviewToken: string | null = null,
+  ): Promise<boolean> {
     try {
       await releaseActiveVideoHandles();
       await ctx.invoke("replace_original_with_completed_output", {
         jobId: job.id,
         permanentDelete,
-        keepBackup: false,
+        keepBackup,
+        reviewToken,
       });
       ctx.bumpJobPoster(job.id);
       ctx.setEncodeRowsCache(null);
       ctx.bgBuffersByQueue.delete(job.queue_id);
       await ctx.refreshSnapshot();
       showToast(
-        permanentDelete
-          ? `Replaced original "${srcName}" with "${destName}" (original permanently deleted).`
-          : `Replaced original "${srcName}" with "${destName}" (original moved to Trash).`,
+        keepBackup
+          ? `Replaced original "${srcName}" with "${destName}" (backup kept).`
+          : permanentDelete
+            ? `Replaced original "${srcName}" with "${destName}" (original permanently deleted).`
+            : `Replaced original "${srcName}" with "${destName}" (original moved to Trash).`,
         "success",
       );
+      return false;
     } catch (err) {
-      showToast(String(err), "warn");
+      const review = parseReplaceReviewError(err);
+      if (review && review.token !== reviewToken) {
+        let submitting = false;
+        let handedOff = false;
+        const outBytes = knownJobOutputBytes(job);
+        const rlState = {
+          isLarger: false,
+          hasSizes: job.input_bytes > 0 && outBytes > 0,
+          srcName,
+          destName,
+          inputBytesLabel: fmtBytes(job.input_bytes),
+          outputBytesLabel: fmtBytes(outBytes),
+          pctLarger: 0,
+          diffBytesLabel: fmtBytes(0),
+          savedPct: 0,
+          savedBytesLabel: fmtBytes(0),
+          permanentDelete,
+          trashSupported: !permanentDelete,
+          trashNote: null,
+          dontAskAgain: false,
+          scope: "session" as "session" | "forever",
+          keepBackup,
+          reviewToken: review.token,
+          reviewReason: review.reason,
+        };
+        openModalEl(
+          "Review before replacing original?",
+          { kind: "replaceLarger", state: rlState },
+          [
+            {
+              label: "Cancel",
+              cls: "btn btn-secondary",
+              onClick: () => {
+                if (!handedOff) setReplaceJobInFlight(job, false);
+                closeModal();
+              },
+            },
+            {
+              label: "Replace anyway",
+              cls: permanentDelete && !keepBackup ? "btn btn-danger" : "btn btn-warn",
+              onClick: async () => {
+                if (submitting) return;
+                submitting = true;
+                handedOff = true;
+                try {
+                  closeModal();
+                  const reopened = await executeReplaceOriginalWithCompletedJob(job, srcName, destName, permanentDelete, keepBackup, review.token);
+                  if (!reopened) setReplaceJobInFlight(job, false);
+                } catch (e) {
+                  setReplaceJobInFlight(job, false);
+                  showToast(sanitizeReplaceError(e), "warn");
+                }
+              },
+            },
+          ],
+          { onClose: () => { if (!handedOff) setReplaceJobInFlight(job, false); } },
+        );
+        return true;
+      }
+      showToast(sanitizeReplaceError(err), "warn", {
+        label: "Retry",
+        onClick: () => {
+          void executeReplaceOriginalWithCompletedJob(job, srcName, destName, permanentDelete, keepBackup, reviewToken);
+        },
+      });
+      return false;
     }
   }
 
@@ -1175,7 +1451,7 @@ export function createModalsController(ctx: AppContext): ModalsController {
     const skipConfirm = capabilitiesKnown && trashSupported && !defaultPerm && skipConfirmByPreference;
 
     if (skipConfirm) {
-      await executeReplaceOriginalWithCompletedJob(job, srcName, destName, defaultPerm);
+      waitingForConfirmation = await executeReplaceOriginalWithCompletedJob(job, srcName, destName, defaultPerm);
       return;
     }
 
@@ -1191,6 +1467,7 @@ export function createModalsController(ctx: AppContext): ModalsController {
       : 0;
 
     let submitting = false;
+    let handedOff = false;
     const rlState = {
       isLarger,
       hasSizes,
@@ -1253,15 +1530,19 @@ export function createModalsController(ctx: AppContext): ModalsController {
                   emitAppEvent(evName, { sessionMuted: true });
                 }
               }
+              handedOff = true;
               closeModal();
-              await executeReplaceOriginalWithCompletedJob(job, srcName, destName, effectivePerm);
-            } finally {
+              const openedReview = await executeReplaceOriginalWithCompletedJob(job, srcName, destName, effectivePerm, false, null);
+              if (openedReview) return;
               setReplaceJobInFlight(job, false);
+            } catch (err) {
+              setReplaceJobInFlight(job, false);
+              showToast(sanitizeReplaceError(err), "warn");
             }
           },
         },
       ],
-      { onClose: () => setReplaceJobInFlight(job, false) },
+      { onClose: () => { if (!handedOff) setReplaceJobInFlight(job, false); } },
     );
     waitingForConfirmation = true;
     } catch (err) {

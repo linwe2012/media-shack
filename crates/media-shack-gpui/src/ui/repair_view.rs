@@ -149,14 +149,19 @@ impl MediaShackApp {
                                 "Clear",
                                 false,
                                 cx.listener(move |this, _, _, cx| {
-                                    let _ = this.backend.update_repair_tab_meta(
+                                    match this.backend.update_repair_tab_meta(
                                         &qid_clr_refs,
                                         Vec::new(),
                                         m_clr.repair_video_only,
                                         m_clr.repair_deep_scan,
                                         m_clr.repair_timeout_secs,
-                                    );
-                                    this.reload_meta_only(cx);
+                                    ) {
+                                        Ok(()) => this.reload_meta_only(cx),
+                                        Err(e) => {
+                                            this.set_error(format!("Failed to clear repair references: {e}"));
+                                            cx.notify();
+                                        }
+                                    }
                                 }),
                             ))
                         }),
@@ -190,14 +195,19 @@ impl MediaShackApp {
                             "Video Only",
                             m_vo.repair_video_only,
                             cx.listener(move |this, _, _, cx| {
-                                let _ = this.backend.update_repair_tab_meta(
+                                match this.backend.update_repair_tab_meta(
                                     &qid_vo,
                                     m_vo.repair_refs.clone(),
                                     !m_vo.repair_video_only,
                                     m_vo.repair_deep_scan,
                                     m_vo.repair_timeout_secs,
-                                );
-                                this.reload_meta_only(cx);
+                                ) {
+                                    Ok(()) => this.reload_meta_only(cx),
+                                    Err(e) => {
+                                        this.set_error(format!("Failed to save Video Only setting: {e}"));
+                                        cx.notify();
+                                    }
+                                }
                             }),
                         ))
                         .child(toggle_chip(
@@ -205,14 +215,19 @@ impl MediaShackApp {
                             "Deep Bitstream Scan",
                             m_ds.repair_deep_scan,
                             cx.listener(move |this, _, _, cx| {
-                                let _ = this.backend.update_repair_tab_meta(
+                                match this.backend.update_repair_tab_meta(
                                     &qid_ds,
                                     m_ds.repair_refs.clone(),
                                     m_ds.repair_video_only,
                                     !m_ds.repair_deep_scan,
                                     m_ds.repair_timeout_secs,
-                                );
-                                this.reload_meta_only(cx);
+                                ) {
+                                    Ok(()) => this.reload_meta_only(cx),
+                                    Err(e) => {
+                                        this.set_error(format!("Failed to save Deep Bitstream Scan setting: {e}"));
+                                        cx.notify();
+                                    }
+                                }
                             }),
                         ))
                 })
@@ -244,14 +259,19 @@ impl MediaShackApp {
                                     "−30s",
                                     false,
                                     cx.listener(move |this, _, _, cx| {
-                                        let _ = this.backend.update_repair_tab_meta(
+                                        match this.backend.update_repair_tab_meta(
                                             &qid_tdec,
                                             m_td.repair_refs.clone(),
                                             m_td.repair_video_only,
                                             m_td.repair_deep_scan,
                                             tsecs.saturating_sub(30).max(30),
-                                        );
-                                        this.reload_meta_only(cx);
+                                        ) {
+                                            Ok(()) => this.reload_meta_only(cx),
+                                            Err(e) => {
+                                                this.set_error(format!("Failed to save repair timeout: {e}"));
+                                                cx.notify();
+                                            }
+                                        }
                                     }),
                                 ))
                                 .child(modal_btn(
@@ -259,14 +279,19 @@ impl MediaShackApp {
                                     "+30s",
                                     false,
                                     cx.listener(move |this, _, _, cx| {
-                                        let _ = this.backend.update_repair_tab_meta(
+                                        match this.backend.update_repair_tab_meta(
                                             &qid_tinc,
                                             m_ti.repair_refs.clone(),
                                             m_ti.repair_video_only,
                                             m_ti.repair_deep_scan,
                                             tsecs.saturating_add(30).min(3600),
-                                        );
-                                        this.reload_meta_only(cx);
+                                        ) {
+                                            Ok(()) => this.reload_meta_only(cx),
+                                            Err(e) => {
+                                                this.set_error(format!("Failed to save repair timeout: {e}"));
+                                                cx.notify();
+                                            }
+                                        }
                                     }),
                                 )),
                         )

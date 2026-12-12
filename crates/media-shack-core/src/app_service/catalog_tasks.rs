@@ -469,11 +469,18 @@ impl AppService {
         let batch_id = Uuid::new_v4().to_string();
         let now = Utc::now().timestamp();
         let mut added = 0usize;
+        let mut skipped_reasons: Vec<String> = Vec::new();
         for fk in file_keys {
             let Some(entry) = map.get(fk) else {
+                skipped_reasons.push(format!("{fk}: entry not found in catalog"));
                 continue;
             };
-            if !entry.is_online || entry.media_type != "video" {
+            if !entry.is_online {
+                skipped_reasons.push(format!("{}: file is currently offline", entry.filename));
+                continue;
+            }
+            if entry.media_type != "video" {
+                skipped_reasons.push(format!("{}: not a video file", entry.filename));
                 continue;
             }
             let src_p = Path::new(&entry.path);
@@ -488,14 +495,20 @@ impl AppService {
                         .to_path_buf()
                 });
             let rel = PathBuf::from(&entry.filename);
-            let dest = resolve_destination_path_with_config(
+            let dest = match resolve_destination_path_with_config(
                 src_p,
                 &rel,
                 &dest_root,
                 &q.recipe,
                 &q.output_config,
                 &mut reserved,
-            )?;
+            ) {
+                Ok(d) => d,
+                Err(e) => {
+                    skipped_reasons.push(format!("{}: {e}", entry.filename));
+                    continue;
+                }
+            };
             let dest_vol = dest
                 .parent()
                 .and_then(|p| disk_space_for_path(p).ok())
@@ -516,12 +529,18 @@ impl AppService {
                 },
                 None => (None, None, JobStatus::Listed, None),
             };
-            let source_fingerprint = crate::capture_file_identity_with_hash_cache(
+            let source_fingerprint = match crate::capture_file_identity_with_hash_cache(
                 &self.scheduler.db,
                 src_p,
                 None,
                 None,
-            )?;
+            ) {
+                Ok(fp) => fp,
+                Err(e) => {
+                    skipped_reasons.push(format!("{}: {e}", entry.filename));
+                    continue;
+                }
+            };
             let job = JobRecord {
                 id: Uuid::new_v4().to_string(),
                 queue_id: queue_id.to_string(),
@@ -571,6 +590,13 @@ impl AppService {
             self.scheduler.db.upsert_job(&job)?;
             pos += 1;
             added += 1;
+        }
+        if added == 0 && !skipped_reasons.is_empty() {
+            return Err(format!(
+                "No videos were added to the queue ({} skipped: {}).",
+                skipped_reasons.len(),
+                skipped_reasons.iter().take(3).cloned().collect::<Vec<_>>().join("; ")
+            ));
         }
         self.scheduler.emit_snapshot_changed();
         Ok(added)

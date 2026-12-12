@@ -1,6 +1,6 @@
 use super::{
     format_bytes_short, format_canceled_stats_summary, source_fingerprint_matches,
-    PendingSampleRequest, Scheduler,
+    tool_capabilities_paths_valid, PendingSampleRequest, Scheduler,
 };
 use crate::cleanup::execute_cleanup_for_job;
 use crate::models::*;
@@ -63,8 +63,9 @@ impl Scheduler {
             let mut idle_ticks: u32 = 0;
             loop {
                 let active_now = sched.active_workers.load(Ordering::Acquire);
-                if active_now == 0 {
-                    // Handle queued 15-second sample preview when no encode workers are occupying the budget
+                if active_now < sched.get_parallel_encode_limit() {
+                    // Samples share the encode budget, but may use any free slot. Requiring
+                    // complete idleness starves previews whenever another queue stays busy.
                     let sample_req = sched.pending_sample.lock().ok().and_then(|mut g| g.take());
                     if let Some(req) = sample_req {
                         idle_ticks = 0;
@@ -142,9 +143,11 @@ impl Scheduler {
             .ensure_valid_tool_capabilities()
             .map(|c| PathBuf::from(&c.ffmpeg_path));
         let Some(ffmpeg_path) = ff_opt else {
+            self.finish_sample_request_with_error(&req, "FFmpeg tools are unavailable. Locate FFmpeg tools and retry the preview.");
             return;
         };
         let Ok(Some(job)) = self.db.get_job(&req.job_id) else {
+            self.finish_sample_request_with_error(&req, "The preview job could not be found. Reopen the job and retry the preview.");
             return;
         };
         if let Ok(mut br) = self.busy_reason.lock() {
@@ -186,13 +189,32 @@ impl Scheduler {
         self.emit_snapshot_changed();
     }
 
+    fn finish_sample_request_with_error(&self, req: &PendingSampleRequest, message: &str) {
+        if let Ok(mut state) = self.previews.sample_state.lock() {
+            if let Some(state) = state.as_mut().filter(|state| state.job_id == req.job_id) {
+                state.status = "failed".to_string();
+                state.progress_pct = 0.0;
+                state.error = Some(message.to_string());
+                state.waiting_reason = None;
+            }
+        }
+        if let Ok(mut br) = self.busy_reason.lock() {
+            *br = None;
+        }
+        if let Some(state) = self.previews.sample_state.lock().ok().and_then(|g| g.clone()) {
+            if state.job_id == req.job_id {
+                self.emit_event("sample_preview_updated", serde_json::to_value(state).unwrap_or_default());
+            }
+        }
+        self.emit_snapshot_changed();
+    }
+
     pub(super) fn pick_next_job(&self, rr_cursor: &mut usize) -> Option<(QueueTab, JobRecord)> {
         let mut queues = self.db.list_queues().ok()?;
         if queues.is_empty() {
             return None;
         }
         let n = queues.len();
-        let blocked = self.blocked_volumes.lock().ok()?.clone();
         let in_flight_jobs = self
             .in_flight_jobs
             .lock()
@@ -213,11 +235,17 @@ impl Scheduler {
             .unwrap_or_default();
         let max_parallel = self.get_parallel_encode_limit();
         let active_workers_now = self.active_workers.load(Ordering::Acquire);
-        let tools_caps = self
+        let mut tools_caps = self
             .tool_status
             .lock()
             .ok()
             .and_then(|t| t.capabilities.clone());
+        if tools_caps
+            .as_ref()
+            .is_some_and(|caps| !tool_capabilities_paths_valid(caps))
+        {
+            tools_caps = self.ensure_valid_tool_capabilities();
+        }
 
         for offset in 0..n {
             let idx = (*rr_cursor + offset) % n;
@@ -231,15 +259,19 @@ impl Scheduler {
             }
             let mut found_ready: Option<JobRecord> = None;
             let mut has_pending_work = in_flight_queues.get(&q.id).copied().unwrap_or(0) > 0;
+            let mut db_error = false;
             let mut block_reason: Option<String> = None;
             let mut cand_offset = 0usize;
             const CAND_BATCH: usize = 32;
 
             loop {
-                let cands = self
+                let Ok(cands) = self
                     .db
                     .list_pending_candidates_for_queue(&q.id, cand_offset, CAND_BATCH)
-                    .ok()?;
+                else {
+                    db_error = true;
+                    break;
+                };
                 if cands.is_empty() {
                     break;
                 }
@@ -251,12 +283,6 @@ impl Scheduler {
                     has_pending_work = true;
                     if in_flight_jobs.contains(&c.id) {
                         continue;
-                    }
-                    if let Some(ref vid) = c.dest_volume_id {
-                        if let Some(reason) = blocked.get(vid) {
-                            block_reason = Some(reason.clone());
-                            continue;
-                        }
                     }
                     match &tools_caps {
                         None => {
@@ -280,24 +306,44 @@ impl Scheduler {
                         }
                         _ => {}
                     }
-                    if let Ok(Some(full_job)) = self.db.get_job(&c.id) {
-                        let dest_key = if full_job.output_mode == OutputMode::ReplaceOriginal {
-                            full_job.source_path.to_ascii_lowercase()
-                        } else {
-                            full_job.destination_path.to_ascii_lowercase()
-                        };
-                        if in_flight_dests.contains(&dest_key) {
-                            continue;
+                    match self.db.get_job(&c.id) {
+                        Ok(Some(full_job)) => {
+                            let dest_key = if full_job.output_mode == OutputMode::ReplaceOriginal {
+                                full_job.source_path.to_ascii_lowercase()
+                            } else {
+                                full_job.destination_path.to_ascii_lowercase()
+                            };
+                            if in_flight_dests.contains(&dest_key) {
+                                continue;
+                            }
+                            // Claim atomically before returning the clone to the worker. Rescan
+                            // treats Probing as active, so it cannot rebind paths in this gap.
+                            match self.db.claim_job_for_dispatch(&c.id) {
+                                Ok(Some(claimed_job)) => {
+                                    found_ready = Some(claimed_job);
+                                    break;
+                                }
+                                Ok(None) => continue,
+                                Err(e) => {
+                                    db_error = true;
+                                    block_reason = Some(format!(
+                                        "Database error claiming queued job: {e}"
+                                    ));
+                                    break;
+                                }
+                            }
                         }
-                        // Claim atomically before returning the clone to the worker. Rescan
-                        // treats Probing as active, so it cannot rebind paths in this gap.
-                        if let Ok(Some(claimed_job)) = self.db.claim_job_for_dispatch(&c.id) {
-                            found_ready = Some(claimed_job);
+                        Ok(None) => continue,
+                        Err(e) => {
+                            db_error = true;
+                            block_reason = Some(format!(
+                                "Database error reading queued job: {e}"
+                            ));
+                            break;
                         }
-                        break;
                     }
                 }
-                if found_ready.is_some() || batch_len < CAND_BATCH {
+                if found_ready.is_some() || db_error || batch_len < CAND_BATCH {
                     break;
                 }
                 cand_offset += batch_len;
@@ -326,6 +372,15 @@ impl Scheduler {
                     let _ = self.db.upsert_queue(&q);
                 }
                 return Some((q, job));
+            } else if db_error {
+                let reason = block_reason.or_else(|| {
+                    Some("Database error while dispatching queue; will retry automatically.".to_string())
+                });
+                if q.waiting_reason != reason {
+                    q.waiting_reason = reason;
+                    let _ = self.db.upsert_queue(&q);
+                    self.emit_snapshot_changed();
+                }
             } else {
                 if !has_pending_work {
                     q.is_running = false;
@@ -367,7 +422,12 @@ impl Scheduler {
         self.acquire_power_assertion_if_needed(&queue);
 
         let Some(caps) = self.ensure_valid_tool_capabilities() else {
+            self.set_queue_waiting_reason(
+                &queue.id,
+                Some("FFmpeg tools missing — click Locate FFmpeg tools".to_string()),
+            );
             self.release_preflight_claim(&mut job);
+            self.emit_snapshot_changed();
             return;
         };
         let ffmpeg_path = PathBuf::from(&caps.ffmpeg_path);
@@ -440,6 +500,47 @@ impl Scheduler {
             self.emit_snapshot_changed();
             return;
         }
+        // Validate actual destination mount unconditionally (trust saved path, never compare
+        // historical volume IDs) BEFORE checking writability (on macOS, an offline
+        // /Volumes/<Drive> falls back to root-owned /Volumes on "/", which would otherwise
+        // falsely report read-only).
+        let vol_stats = match disk_space_for_path(dest_parent) {
+            Ok(vs) => vs,
+            Err(e) => {
+                job.status = JobStatus::NeedsAttention;
+                job.error_stage = Some("preflight".to_string());
+                job.error_message = Some(format!(
+                    "Destination drive unavailable for {}: {e}",
+                    dest_path.display()
+                ));
+                job.updated_at = Utc::now().timestamp();
+                let _ = self.db.upsert_job(&job);
+                self.emit_snapshot_changed();
+                return;
+            }
+        };
+
+        if let Err(mount_err) = validate_destination_volume_mount(&dest_path, &vol_stats) {
+            job.status = JobStatus::NeedsAttention;
+            job.error_stage = Some("preflight".to_string());
+            job.error_message = Some(format!(
+                "Destination drive disconnected for {} ({mount_err}). Refusing to write to fallback local mount.",
+                dest_path.display()
+            ));
+            job.updated_at = Utc::now().timestamp();
+            let _ = self.db.upsert_job(&job);
+            self.emit_snapshot_changed();
+            return;
+        }
+        // Refresh current volume bookkeeping for space/cache only.
+        if let Ok(mut bv) = self.blocked_volumes.lock() {
+            bv.remove(&vol_stats.volume_id);
+        }
+        if job.dest_volume_id.as_deref() != Some(vol_stats.volume_id.as_str()) {
+            job.dest_volume_id = Some(vol_stats.volume_id.clone());
+            let _ = self.db.upsert_job(&job);
+        }
+
         if let Ok(caps) = destination_capabilities(dest_parent) {
             if caps.is_read_only || !caps.is_writable {
                 job.status = JobStatus::NeedsAttention;
@@ -455,58 +556,6 @@ impl Scheduler {
             }
         }
 
-        // Create destination dir only if volume identity matches!
-        // Check nearest existing ancestor's volume_id against recorded dest_volume_id
-        let vol_stats = match disk_space_for_path(dest_parent) {
-            Ok(vs) => vs,
-            Err(e) => {
-                if let Some(ref vid) = job.dest_volume_id {
-                    if let Ok(mut bv) = self.blocked_volumes.lock() {
-                        bv.insert(vid.clone(), format!("Destination drive unavailable: {e}"));
-                    }
-                }
-                self.set_queue_waiting_reason(
-                    &queue.id,
-                    Some(format!("Waiting for destination drive: {e}")),
-                );
-                self.release_preflight_claim(&mut job);
-                self.emit_snapshot_changed();
-                return;
-            }
-        };
-
-        if let Some(ref expected_vid) = job.dest_volume_id {
-            if &vol_stats.volume_id != expected_vid {
-                match validate_destination_volume_mount(&dest_path, &vol_stats) {
-                    Ok(()) => {
-                        // Drive was legitimately remounted (macOS assigns a new st_dev on reconnect).
-                        if let Ok(mut bv) = self.blocked_volumes.lock() {
-                            bv.remove(expected_vid);
-                        }
-                        job.dest_volume_id = Some(vol_stats.volume_id.clone());
-                        let _ = self.db.upsert_job(&job);
-                    }
-                    Err(mount_err) => {
-                        let reason = format!(
-                            "Destination drive disconnected ({mount_err}). Refusing to write to fallback local mount."
-                        );
-                        if let Ok(mut bv) = self.blocked_volumes.lock() {
-                            bv.insert(expected_vid.clone(), reason.clone());
-                        }
-                        self.set_queue_waiting_reason(
-                            &queue.id,
-                            Some("Waiting for destination drive".to_string()),
-                        );
-                        self.release_preflight_claim(&mut job);
-                        self.emit_snapshot_changed();
-                        return;
-                    }
-                }
-            }
-        } else {
-            job.dest_volume_id = Some(vol_stats.volume_id.clone());
-        }
-
         let reserve_bytes = self
             .db
             .get_volume_reserve(&vol_stats.volume_id)
@@ -515,16 +564,20 @@ impl Scheduler {
             .unwrap_or(0);
         if reserve_bytes > 0 && vol_stats.free_bytes < reserve_bytes {
             let reason = format!(
-                "Waiting for space on {} (free {} < reserve {})",
+                "Insufficient free space on {} for {} (free {} < reserve {}). Free space or choose another destination.",
                 vol_stats.mount_point,
+                dest_path.display(),
                 format_bytes_short(vol_stats.free_bytes),
                 format_bytes_short(reserve_bytes)
             );
             if let Ok(mut bv) = self.blocked_volumes.lock() {
                 bv.insert(vol_stats.volume_id.clone(), reason.clone());
             }
-            self.set_queue_waiting_reason(&queue.id, Some(reason));
-            self.release_preflight_claim(&mut job);
+            job.status = JobStatus::NeedsAttention;
+            job.error_stage = Some("preflight".to_string());
+            job.error_message = Some(reason);
+            job.updated_at = Utc::now().timestamp();
+            let _ = self.db.upsert_job(&job);
             self.emit_snapshot_changed();
             return;
         }
@@ -538,16 +591,20 @@ impl Scheduler {
             && vol_stats.free_bytes.saturating_sub(reserve_bytes) < working_needed
         {
             let reason = format!(
-                "Waiting for working space on {} (free above reserve {} < needed {})",
+                "Insufficient working space on {} for {} (free above reserve {} < needed {}). Free space or choose another destination.",
                 vol_stats.mount_point,
+                dest_path.display(),
                 format_bytes_short(vol_stats.free_bytes.saturating_sub(reserve_bytes)),
                 format_bytes_short(working_needed)
             );
             if let Ok(mut bv) = self.blocked_volumes.lock() {
                 bv.insert(vol_stats.volume_id.clone(), reason.clone());
             }
-            self.set_queue_waiting_reason(&queue.id, Some(reason));
-            self.release_preflight_claim(&mut job);
+            job.status = JobStatus::NeedsAttention;
+            job.error_stage = Some("preflight".to_string());
+            job.error_message = Some(reason);
+            job.updated_at = Utc::now().timestamp();
+            let _ = self.db.upsert_job(&job);
             self.emit_snapshot_changed();
             return;
         }
@@ -870,6 +927,9 @@ impl Scheduler {
                 error_message,
                 diagnostics,
             } => {
+                if is_missing_tool_spawn_error(exit_code, &error_message, &diagnostics) {
+                    let _ = self.refresh_tools(true);
+                }
                 let _ = self
                     .db
                     .record_attempt_finish(&attempt_id, exit_code, "failed");
@@ -929,7 +989,7 @@ impl Scheduler {
         ffprobe_path: &Path,
         staging_dir: &Path,
         partial_path: &Path,
-        dest_volume_id: &str,
+        _dest_volume_id: &str,
         reserve_bytes: u64,
         diagnostics: &str,
     ) {
@@ -1035,7 +1095,7 @@ impl Scheduler {
 
         let intent_id = Uuid::new_v4().to_string();
         let mut final_dest = PathBuf::from(&job.destination_path);
-        if let Err(e) = self.db.save_publish_intent(
+        if let Err(e) = self.db.save_publish_intent_with_hash(
             &intent_id,
             &job.id,
             attempt_id,
@@ -1044,6 +1104,7 @@ impl Scheduler {
             &staged_fp.file_id,
             report.output_bytes,
             &final_dest.to_string_lossy(),
+            Some(&staged_fp.head_hash),
         ) {
             let reason = format!(
                 "Failed recording durable publish intent before publication ({e}); verified staged output preserved for retry."
@@ -1061,42 +1122,36 @@ impl Scheduler {
             return;
         }
 
-        // Final free-space & volume identity recheck before publication (preserve staged file on trouble!)
+        // Final free-space & mount recheck before publication (preserve staged file on trouble!)
         let dest_parent = final_dest.parent().unwrap_or_else(|| Path::new("."));
         if let Ok(vs) = disk_space_for_path(dest_parent) {
-            if vs.volume_id != dest_volume_id {
-                match validate_destination_volume_mount(&final_dest, &vs) {
-                    Ok(()) => {
-                        if let Ok(mut bv) = self.blocked_volumes.lock() {
-                            bv.remove(dest_volume_id);
-                        }
-                        job.dest_volume_id = Some(vs.volume_id.clone());
-                    }
-                    Err(mount_err) => {
-                        let reason = format!(
-                            "Destination drive changed before publication ({mount_err}); staged output preserved for review."
-                        );
-                        if let Ok(mut bv) = self.blocked_volumes.lock() {
-                            bv.insert(dest_volume_id.to_string(), reason.clone());
-                        }
-                        let _ = self
-                            .db
-                            .update_publish_intent_state(&intent_id, "needs_attention", None);
-                        job.status = JobStatus::NeedsAttention;
-                        job.output_bytes = Some(report.output_bytes);
-                        job.error_stage = Some("publishing".to_string());
-                        job.error_message = Some(reason);
-                        job.diagnostics = Some(diagnostics.to_string());
-                        job.updated_at = Utc::now().timestamp();
-                        let _ = self.db.upsert_job(job);
-                        return;
-                    }
+            if let Err(mount_err) = validate_destination_volume_mount(&final_dest, &vs) {
+                let reason = format!(
+                    "Destination drive changed before publication ({mount_err}); staged output preserved for review."
+                );
+                if let Ok(mut bv) = self.blocked_volumes.lock() {
+                    bv.insert(vs.volume_id.clone(), reason.clone());
                 }
+                let _ = self
+                    .db
+                    .update_publish_intent_state(&intent_id, "needs_attention", None);
+                job.status = JobStatus::NeedsAttention;
+                job.output_bytes = Some(report.output_bytes);
+                job.error_stage = Some("publishing".to_string());
+                job.error_message = Some(reason);
+                job.diagnostics = Some(diagnostics.to_string());
+                job.updated_at = Utc::now().timestamp();
+                let _ = self.db.upsert_job(job);
+                return;
             }
+            if let Ok(mut bv) = self.blocked_volumes.lock() {
+                bv.remove(&vs.volume_id);
+            }
+            job.dest_volume_id = Some(vs.volume_id.clone());
             if reserve_bytes > 0 && vs.free_bytes < reserve_bytes {
                 let reason = "Destination free space below reserve before publication; staged output preserved.".to_string();
                 if let Ok(mut bv) = self.blocked_volumes.lock() {
-                    bv.insert(dest_volume_id.to_string(), reason.clone());
+                    bv.insert(vs.volume_id.clone(), reason.clone());
                 }
                 let _ = self
                     .db
@@ -1627,37 +1682,29 @@ impl Scheduler {
         };
         let plan = build_track_plan(src_path, &probe, &job.recipe, &job.compat_overrides);
 
-        // Verify destination volume matches recorded dest_volume_id (never silently fall back to boot drive!)
+        // Validate actual destination mount unconditionally (never silently fall back to boot drive!)
         let dest_parent = Path::new(&job.destination_path)
             .parent()
             .unwrap_or_else(|| Path::new("."));
         match disk_space_for_path(dest_parent) {
             Ok(vs) => {
-                if let Some(ref expected_vid) = job.dest_volume_id {
-                    if &vs.volume_id != expected_vid {
-                        match validate_destination_volume_mount(Path::new(&job.destination_path), &vs) {
-                            Ok(()) => {
-                                if let Ok(mut bv) = self.blocked_volumes.lock() {
-                                    bv.remove(expected_vid);
-                                }
-                                job.dest_volume_id = Some(vs.volume_id);
-                            }
-                            Err(mount_err) => {
-                                let msg = format!(
-                                    "Destination volume is disconnected ({mount_err}). Reconnect drive or choose a new destination."
-                                );
-                                job.error_stage = Some("preflight".to_string());
-                                job.error_message = Some(msg.clone());
-                                job.updated_at = Utc::now().timestamp();
-                                let _ = self.db.upsert_job(&job);
-                                self.emit_snapshot_changed();
-                                return Err(msg);
-                            }
-                        }
-                    }
-                } else {
-                    job.dest_volume_id = Some(vs.volume_id);
+                if let Err(mount_err) =
+                    validate_destination_volume_mount(Path::new(&job.destination_path), &vs)
+                {
+                    let msg = format!(
+                        "Destination volume is disconnected ({mount_err}). Reconnect drive or choose a new destination."
+                    );
+                    job.error_stage = Some("preflight".to_string());
+                    job.error_message = Some(msg.clone());
+                    job.updated_at = Utc::now().timestamp();
+                    let _ = self.db.upsert_job(&job);
+                    self.emit_snapshot_changed();
+                    return Err(msg);
                 }
+                if let Ok(mut bv) = self.blocked_volumes.lock() {
+                    bv.remove(&vs.volume_id);
+                }
+                job.dest_volume_id = Some(vs.volume_id);
             }
             Err(e) => {
                 let msg = format!("Destination volume unavailable: {e}");
@@ -1680,15 +1727,18 @@ impl Scheduler {
         job.source_fingerprint = Some(fp);
         job.input_bytes = probe.format.size_bytes.unwrap_or(job.input_bytes);
         job.probe = Some(probe);
-        job.status = if plan.is_ready {
-            JobStatus::Ready
+        if plan.is_ready {
+            job.status = JobStatus::Ready;
+            job.error_stage = None;
+            job.error_message = None;
+            job.status_reason = None;
         } else {
-            JobStatus::NeedsAttention
-        };
+            job.status = JobStatus::NeedsAttention;
+            job.error_stage = Some("planning".to_string());
+            job.error_message = plan.issues.first().map(|i| i.summary.clone());
+            job.status_reason = None;
+        }
         job.plan = Some(plan);
-        job.error_stage = None;
-        job.error_message = None;
-        job.status_reason = None;
         job.updated_at = Utc::now().timestamp();
         self.db.upsert_job(&job)?;
         self.wake_scheduler();
@@ -1709,10 +1759,40 @@ impl Scheduler {
                 }
                 if let Ok(jobs) = self.db.list_jobs_for_queue(&q.id) {
                     for mut job in jobs {
-                        if matches!(job.status, JobStatus::Completed | JobStatus::Canceled) {
+                        if matches!(
+                            job.status,
+                            JobStatus::Completed
+                                | JobStatus::Canceled
+                                | JobStatus::Probing
+                                | JobStatus::Encoding
+                                | JobStatus::Verifying
+                                | JobStatus::Publishing
+                        ) {
                             continue;
                         }
                         if job.destination_path.is_empty() {
+                            continue;
+                        }
+                        let is_stale_vol_err = job
+                            .error_message
+                            .as_deref()
+                            .map(|m| {
+                                let lower = m.to_ascii_lowercase();
+                                lower.contains("disconnected or remounted")
+                                    || lower.contains("destination drive disconnected")
+                                    || lower.contains("destination drive unavailable")
+                                    || lower.contains("destination drive changed before publication")
+                                    || lower.contains("destination volume is disconnected")
+                                    || lower.contains("destination volume unavailable")
+                                    || lower.contains("insufficient free space")
+                                    || lower.contains("insufficient working space")
+                            })
+                            .unwrap_or(false);
+                        // Only stat jobs that actually failed on a stale volume/space check;
+                        // avoid unnecessary statfs calls across large Listed/Ready queues.
+                        if !(is_stale_vol_err
+                            && matches!(job.status, JobStatus::Failed | JobStatus::NeedsAttention))
+                        {
                             continue;
                         }
                         let dest_p = Path::new(&job.destination_path);
@@ -1723,36 +1803,14 @@ impl Scheduler {
                         if validate_destination_volume_mount(dest_p, &vs).is_err() {
                             continue;
                         }
-                        let mut changed = false;
-                        if job.dest_volume_id.as_deref() != Some(vs.volume_id.as_str()) {
-                            job.dest_volume_id = Some(vs.volume_id.clone());
-                            changed = true;
+                        job.dest_volume_id = Some(vs.volume_id.clone());
+                        job.error_stage = None;
+                        job.error_message = None;
+                        if job.plan.as_ref().map(|p| p.is_ready).unwrap_or(false) {
+                            job.status = JobStatus::Ready;
                         }
-                        let is_stale_vol_err = job
-                            .error_message
-                            .as_deref()
-                            .map(|m| {
-                                let lower = m.to_ascii_lowercase();
-                                lower.contains("disconnected or remounted")
-                                    || lower.contains("destination drive disconnected")
-                                    || lower.contains("destination volume is disconnected")
-                                    || lower.contains("destination volume unavailable")
-                            })
-                            .unwrap_or(false);
-                        if is_stale_vol_err
-                            && matches!(job.status, JobStatus::Failed | JobStatus::NeedsAttention)
-                        {
-                            job.error_stage = None;
-                            job.error_message = None;
-                            if job.plan.as_ref().map(|p| p.is_ready).unwrap_or(false) {
-                                job.status = JobStatus::Ready;
-                            }
-                            changed = true;
-                        }
-                        if changed {
-                            job.updated_at = Utc::now().timestamp();
-                            let _ = self.db.upsert_job(&job);
-                        }
+                        job.updated_at = Utc::now().timestamp();
+                        let _ = self.db.upsert_job(&job);
                     }
                 }
             }
@@ -1991,16 +2049,11 @@ impl Scheduler {
             self.release_preflight_claim(job);
             return false;
         };
-        if let Some(ref expected_vid) = job.dest_volume_id {
-            if &vol_stats.volume_id != expected_vid
-                && validate_destination_volume_mount(&final_dest, &vol_stats).is_err()
-            {
-                self.release_preflight_claim(job);
-                return false;
-            }
-        } else {
-            job.dest_volume_id = Some(vol_stats.volume_id.clone());
+        if validate_destination_volume_mount(&final_dest, &vol_stats).is_err() {
+            self.release_preflight_claim(job);
+            return false;
         }
+        job.dest_volume_id = Some(vol_stats.volume_id.clone());
         let reserve_bytes = self
             .db
             .get_volume_reserve(&vol_stats.volume_id)
@@ -2056,7 +2109,7 @@ impl Scheduler {
         let intent_id = Uuid::new_v4().to_string();
         if self
             .db
-            .save_publish_intent(
+            .save_publish_intent_with_hash(
                 &intent_id,
                 &job.id,
                 &attempt_id,
@@ -2065,6 +2118,7 @@ impl Scheduler {
                 &staged_fp.file_id,
                 output_bytes,
                 &final_dest.to_string_lossy(),
+                Some(&staged_fp.head_hash),
             )
             .is_err()
         {
@@ -2098,6 +2152,23 @@ impl Scheduler {
         );
         true
     }
+}
+
+fn is_missing_tool_spawn_error(
+    exit_code: Option<i32>,
+    error_message: &str,
+    diagnostics: &str,
+) -> bool {
+    if exit_code == Some(127) {
+        return true;
+    }
+    let combined = format!("{error_message}\n{diagnostics}").to_ascii_lowercase();
+    (combined.contains("supervisor failed to spawn")
+        || combined.contains("failed to spawn ffmpeg"))
+        && (combined.contains("no such file or directory")
+            || combined.contains("not found")
+            || combined.contains("cannot find the path specified")
+            || combined.contains("permission denied"))
 }
 
 fn jobs_share_encode_settings(a: &JobRecord, b: &JobRecord) -> bool {
@@ -2446,6 +2517,365 @@ mod duplicate_reuse_tests {
             Some("Reused encode from one.mp4")
         );
         assert_eq!(std::fs::read(&dst_b).unwrap(), encoded_payload);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod queue_blocking_tests {
+    use super::*;
+    use crate::db::Database;
+
+    fn make_ready_plan() -> TrackPlan {
+        TrackPlan {
+            tracks: Vec::new(),
+            issues: Vec::new(),
+            is_ready: true,
+            has_omitted_tracks: false,
+            has_approved_conversions: false,
+            argv: Vec::new(),
+            printable_command: String::new(),
+            target_pix_fmt: None,
+            target_dimensions: None,
+            preserve_rotation: true,
+            muxer: "matroska".to_string(),
+        }
+    }
+
+    fn make_job(
+        queue_id: &str,
+        id: &str,
+        position: i64,
+        src: &Path,
+        dest: &Path,
+        dest_volume_id: Option<String>,
+        status: JobStatus,
+    ) -> JobRecord {
+        let now = Utc::now().timestamp();
+        JobRecord {
+            id: id.to_string(),
+            queue_id: queue_id.to_string(),
+            batch_id: "batch-1".to_string(),
+            position,
+            source_path: src.to_string_lossy().to_string(),
+            source_rel_path: src
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "file.mp4".to_string()),
+            source_root: src.parent().map(|p| p.to_string_lossy().to_string()),
+            source_fingerprint: None,
+            destination_path: dest.to_string_lossy().to_string(),
+            dest_volume_id,
+            output_mode: OutputMode::TemplateFolder,
+            replace_behavior: ReplaceBehavior::AutoDeleteOriginal,
+            staged_path: None,
+            staged_bytes: None,
+            recipe: EncodeRecipe::archive_balanced_default(),
+            compat_overrides: CompatOverrides::default(),
+            status,
+            status_reason: None,
+            probe: None,
+            plan: Some(make_ready_plan()),
+            input_bytes: 1024,
+            output_bytes: None,
+            output_fingerprint: None,
+            error_stage: None,
+            error_message: None,
+            diagnostics: None,
+            cleanup_policy: CleanupPolicy::KeepOriginals,
+            cleanup_outcome: CleanupOutcome::None,
+            cleanup_error: None,
+            consent_id: None,
+            full_decode_verified: false,
+            min_savings_enabled: false,
+            min_savings_pct: 15.0,
+            min_savings_mb: 0.0,
+            tool_versions: None,
+            current_attempt_id: None,
+            encode_elapsed_secs: None,
+            created_at: now,
+            updated_at: now,
+            completed_at: None,
+        }
+    }
+
+    #[test]
+    fn detects_missing_tool_spawn_failures() {
+        assert!(is_missing_tool_spawn_error(
+            Some(127),
+            "FFmpeg exited with 127",
+            ""
+        ));
+        assert!(is_missing_tool_spawn_error(
+            Some(1),
+            "Supervisor failed to spawn /Applications/Media Shack.app/Contents/MacOS/ffmpeg: No such file or directory (os error 2)",
+            ""
+        ));
+        assert!(is_missing_tool_spawn_error(
+            None,
+            "encode failed",
+            "Failed to spawn FFmpeg supervisor: not found"
+        ));
+        assert!(!is_missing_tool_spawn_error(
+            Some(1),
+            "Invalid data found when processing input",
+            "moov atom not found"
+        ));
+    }
+
+    #[test]
+    fn pick_next_job_does_not_let_blocked_volumes_inhibit_healthy_path() {
+        let dir = std::env::temp_dir().join(format!("ms-skip-blocked-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(&dir).unwrap();
+        let sched = Scheduler::new(db.clone());
+        let mut q = db.list_queues().unwrap().remove(0);
+        q.is_running = true;
+        q.is_paused = false;
+        db.upsert_queue(&q).unwrap();
+
+        let src_ok = dir.join("ok.mp4");
+        let dst_ok = dir.join("ok.mkv");
+        std::fs::write(&src_ok, b"valid").unwrap();
+
+        let j_stale_vid = make_job(
+            &q.id,
+            "j-stale-vid",
+            0,
+            &src_ok,
+            &dst_ok,
+            Some("dev:stale-blocked-999".to_string()),
+            JobStatus::Ready,
+        );
+        db.upsert_job(&j_stale_vid).unwrap();
+
+        sched.blocked_volumes.lock().unwrap().insert(
+            "dev:stale-blocked-999".to_string(),
+            "Destination drive disconnected".to_string(),
+        );
+
+        if let Ok(mut ts) = sched.tool_status.lock() {
+            ts.discovered = true;
+            ts.capabilities = Some(ToolCapabilities {
+                ffmpeg_path: "ffmpeg".to_string(),
+                ffprobe_path: "ffprobe".to_string(),
+                ffmpeg_version: "7".to_string(),
+                ffprobe_version: "7".to_string(),
+                has_libx265: true,
+                has_libsvtav1: true,
+                has_aac: true,
+                has_matroska: true,
+                has_mp4: true,
+                has_mov_text: true,
+                available_codecs: vec![VideoCodec::Hevc, VideoCodec::Av1],
+                smoke_tests: vec![],
+                checked_at: 0,
+                identity_key: "test".to_string(),
+            });
+        }
+
+        let mut rr = 0;
+        let (_, picked) = sched
+            .pick_next_job(&mut rr)
+            .expect("cached blocked_volumes must not inhibit healthy path");
+        assert_eq!(picked.id, "j-stale-vid");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unavailable_destination_marks_job_needs_attention_and_does_not_block_healthy_job() {
+        let dir = std::env::temp_dir().join(format!("ms-unavail-dest-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(&dir).unwrap();
+        let sched = Scheduler::new(db.clone());
+        let mut q = db.list_queues().unwrap().remove(0);
+        q.is_running = true;
+        q.is_paused = false;
+        db.upsert_queue(&q).unwrap();
+
+        let src_ok = dir.join("clip.mp4");
+        std::fs::write(&src_ok, b"valid-media-bytes").unwrap();
+        let offline_dest = PathBuf::from("/Volumes/MediaShackOfflineTest999/out.mkv");
+        let healthy_dest = dir.join("healthy.mkv");
+
+        db.upsert_job(&make_job(
+            &q.id,
+            "j-offline",
+            0,
+            &src_ok,
+            &offline_dest,
+            None,
+            JobStatus::Ready,
+        ))
+        .unwrap();
+        db.upsert_job(&make_job(
+            &q.id,
+            "j-healthy",
+            1,
+            &src_ok,
+            &healthy_dest,
+            None,
+            JobStatus::Ready,
+        ))
+        .unwrap();
+
+        if let Ok(mut ts) = sched.tool_status.lock() {
+            ts.discovered = true;
+            ts.capabilities = Some(ToolCapabilities {
+                ffmpeg_path: "ffmpeg".to_string(),
+                ffprobe_path: "ffprobe".to_string(),
+                ffmpeg_version: "7".to_string(),
+                ffprobe_version: "7".to_string(),
+                has_libx265: true,
+                has_libsvtav1: true,
+                has_aac: true,
+                has_matroska: true,
+                has_mp4: true,
+                has_mov_text: true,
+                available_codecs: vec![VideoCodec::Hevc, VideoCodec::Av1],
+                smoke_tests: vec![],
+                checked_at: 0,
+                identity_key: "test".to_string(),
+            });
+        }
+
+        let mut rr = 0;
+        let (picked_q, picked_first) = sched.pick_next_job(&mut rr).expect("pick first");
+        assert_eq!(picked_first.id, "j-offline");
+        sched.execute_job(picked_q, picked_first);
+
+        let after_offline = db.get_job("j-offline").unwrap().unwrap();
+        assert_eq!(after_offline.status, JobStatus::NeedsAttention);
+        assert_eq!(after_offline.error_stage.as_deref(), Some("preflight"));
+        let msg = after_offline.error_message.unwrap_or_default();
+        assert!(msg.contains("MediaShackOfflineTest999/out.mkv"), "got: {msg}");
+
+        let (_, picked_second) = sched
+            .pick_next_job(&mut rr)
+            .expect("healthy next job must not starve");
+        assert_eq!(picked_second.id, "j-healthy");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recheck_volumes_clears_drive_unavailable_and_publication_errors() {
+        let dir = std::env::temp_dir().join(format!("ms-recheck-extra-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(&dir).unwrap();
+        let sched = Scheduler::new(db.clone());
+        let q = db.list_queues().unwrap().remove(0);
+
+        let dest_path = dir.join("out.mkv");
+        let live_vid = disk_space_for_path(&dir).unwrap().volume_id;
+
+        for (id, msg) in [
+            (
+                "j-unavail",
+                "Destination drive unavailable: statfs failed",
+            ),
+            (
+                "j-pub-chg",
+                "Destination drive changed before publication (offline); staged output preserved for review.",
+            ),
+        ] {
+            let mut job = make_job(
+                &q.id,
+                id,
+                0,
+                &dir.join("src.mp4"),
+                &dest_path,
+                Some("dev:stale-123".to_string()),
+                JobStatus::NeedsAttention,
+            );
+            job.error_stage = Some("preflight".to_string());
+            job.error_message = Some(msg.to_string());
+            db.upsert_job(&job).unwrap();
+        }
+        let mut active_job = make_job(
+            &q.id,
+            "j-running",
+            1,
+            &dir.join("src.mp4"),
+            &dest_path,
+            Some("dev:stale-123".to_string()),
+            JobStatus::Encoding,
+        );
+        active_job.updated_at = 42;
+        db.upsert_job(&active_job).unwrap();
+
+        sched.recheck_volumes_and_resume();
+
+        for id in ["j-unavail", "j-pub-chg"] {
+            let updated = db.get_job(id).unwrap().unwrap();
+            assert_eq!(updated.dest_volume_id.as_deref(), Some(live_vid.as_str()));
+            assert_eq!(updated.status, JobStatus::Ready);
+            assert!(updated.error_message.is_none());
+            assert!(updated.error_stage.is_none());
+        }
+        let still_running = db.get_job("j-running").unwrap().unwrap();
+        assert_eq!(still_running.status, JobStatus::Encoding);
+        assert_eq!(still_running.dest_volume_id.as_deref(), Some("dev:stale-123"));
+        assert_eq!(still_running.updated_at, 42);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pick_next_job_self_heals_stale_tool_capabilities_before_dispatch() {
+        let dir = std::env::temp_dir().join(format!("ms-pick-heal-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(&dir).unwrap();
+        let sched = Scheduler::new(db.clone());
+        let mut q = db.list_queues().unwrap().remove(0);
+        q.is_running = true;
+        q.is_paused = false;
+        db.upsert_queue(&q).unwrap();
+
+        let src = dir.join("clip.mp4");
+        let dst = dir.join("out.mkv");
+        std::fs::write(&src, b"valid").unwrap();
+        db.upsert_job(&make_job(&q.id, "j-heal", 0, &src, &dst, None, JobStatus::Ready))
+            .unwrap();
+
+        if let Ok(mut ts) = sched.tool_status.lock() {
+            ts.discovered = true;
+            ts.capabilities = Some(ToolCapabilities {
+                ffmpeg_path: dir
+                    .join("Old Media Shack.app/Contents/MacOS/ffmpeg")
+                    .to_string_lossy()
+                    .to_string(),
+                ffprobe_path: dir
+                    .join("Old Media Shack.app/Contents/MacOS/ffprobe")
+                    .to_string_lossy()
+                    .to_string(),
+                ffmpeg_version: "old".to_string(),
+                ffprobe_version: "old".to_string(),
+                has_libx265: true,
+                has_libsvtav1: true,
+                has_aac: true,
+                has_matroska: true,
+                has_mp4: true,
+                has_mov_text: true,
+                available_codecs: vec![VideoCodec::Hevc, VideoCodec::Av1],
+                smoke_tests: vec![],
+                checked_at: 0,
+                identity_key: "stale-app-bundle".to_string(),
+            });
+        }
+
+        let mut rr = 0;
+        let _ = sched.pick_next_job(&mut rr);
+
+        let ts = sched.tool_status.lock().unwrap();
+        if let Some(ref caps) = ts.capabilities {
+            assert_ne!(caps.identity_key, "stale-app-bundle");
+            assert!(tool_capabilities_paths_valid(caps));
+        } else {
+            assert!(!ts.discovered);
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

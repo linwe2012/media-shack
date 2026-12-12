@@ -219,53 +219,149 @@ pub fn execute_single_job_resolution(
             Ok(job)
         }
         "confirm_delete_original" => {
-            if !final_dest.is_file() {
+            let out_meta = std::fs::metadata(&final_dest).map_err(|e| {
+                format!(
+                    "Cannot access published output '{}': {e}",
+                    final_dest.display()
+                )
+            })?;
+            if !out_meta.is_file() {
                 return Err(format!(
-                    "Published output not found at {}",
+                    "Published output path '{}' is not a regular file.",
                     final_dest.display()
                 ));
             }
-            let out_bytes = std::fs::metadata(&final_dest).map(|m| m.len()).unwrap_or(0);
-            let src_p = Path::new(&job.source_path);
-            let expected_src = job.source_fingerprint.as_ref().ok_or_else(|| {
-                "Original identity is unavailable; rescan and verify the source before cleanup.".to_string()
-            })?;
-            let expected_out = job.output_fingerprint.as_ref().ok_or_else(|| {
-                "Published output identity is unavailable; verify the output before cleanup.".to_string()
-            })?;
-            if is_file_protected(&sched.db, Some(src_p), Some(expected_src))? {
-                return Err("Original source file is protected and cannot be removed.".to_string());
-            }
-            let live_src = capture_replace_identity(src_p, expected_src)
-            .map_err(|e| format!("Cannot verify original source before cleanup: {e}"))?;
-            if !replace_identity_matches(expected_src, &live_src) {
-                return Err("Original source changed since verification; no cleanup was performed.".into());
-            }
-            let live_out = capture_replace_identity(&final_dest, expected_out)
-            .map_err(|e| format!("Cannot verify published output before cleanup: {e}"))?;
-            if !replace_identity_matches(expected_out, &live_out)
-                || (job.output_bytes.is_some() && job.output_bytes != Some(live_out.size_bytes))
-            {
-                return Err("Published output changed since verification; no cleanup was performed.".into());
-            }
+            let out_bytes = out_meta.len();
             let mut deleted = false;
-            if src_p != final_dest && src_p.exists() && !keep_original_backup {
-                let prefer_trash =
-                    matches!(destination_capabilities(src_p), Ok(c) if c.supports_trash);
-                if prefer_trash {
-                    move_to_recoverable_trash_verified(src_p, expected_src).map_err(|e| {
-                        format!("Could not safely move the verified original to Trash; it was kept: {e}")
-                    })?;
-                    deleted = true;
-                } else {
-                    let latest = capture_file_identity(src_p)
-                        .map_err(|e| format!("Cannot recheck original before permanent deletion: {e}"))?;
-                    if !replace_identity_metadata_matches(expected_src, &latest) {
-                        return Err("Original source changed before deletion; it was kept safely.".into());
+            if !keep_original_backup {
+                let src_p = Path::new(&job.source_path);
+                let live_src = match job.source_fingerprint.as_ref() {
+                    Some(expected_src) => capture_replace_identity(src_p, expected_src),
+                    None => capture_file_identity(src_p),
+                }
+                .map_err(|e| {
+                    format!(
+                        "Cannot verify original source '{}' before cleanup: {e}",
+                        src_p.display()
+                    )
+                })?;
+                if is_file_protected(&sched.db, Some(src_p), Some(&live_src))? {
+                    return Err(
+                        "Original source file is protected and cannot be removed.".to_string(),
+                    );
+                }
+                if let Some(expected_src) = job.source_fingerprint.as_ref() {
+                    if !manual_content_matches(expected_src, &live_src) {
+                        return Err(format!(
+                            "Original source changed since verification ({}); no cleanup was performed.",
+                            describe_fingerprint_diff(expected_src, &live_src)
+                        ));
                     }
-                    std::fs::remove_file(src_p)
-                        .map_err(|e| format!("Failed removing original file: {e}"))?;
-                    deleted = true;
+                } else {
+                    let probe_size = job
+                        .probe
+                        .as_ref()
+                        .and_then(|p| p.format.size_bytes)
+                        .filter(|&s| s > 0);
+                    let recorded_size = (job.input_bytes > 0).then_some(job.input_bytes);
+                    if recorded_size.is_none() && probe_size.is_none() {
+                        return Err(
+                            "Original source identity is missing (no recorded size or fingerprint); no cleanup was performed."
+                                .to_string(),
+                        );
+                    }
+                    if let Some(expected_bytes) = recorded_size {
+                        if expected_bytes != live_src.size_bytes {
+                            return Err(format!(
+                                "Original source size changed since recording (expected {expected_bytes} bytes, found {} bytes); no cleanup was performed.",
+                                live_src.size_bytes
+                            ));
+                        }
+                    }
+                    if let Some(expected_bytes) = probe_size {
+                        if expected_bytes != live_src.size_bytes {
+                            return Err(format!(
+                                "Original source size changed since probing (expected {expected_bytes} bytes, found {} bytes); no cleanup was performed.",
+                                live_src.size_bytes
+                            ));
+                        }
+                    }
+                }
+                let live_out = match job.output_fingerprint.as_ref() {
+                    Some(expected_out) => capture_replace_identity(&final_dest, expected_out),
+                    None => capture_file_identity(&final_dest),
+                }
+                .map_err(|e| {
+                    format!(
+                        "Cannot verify published output '{}' before cleanup: {e}",
+                        final_dest.display()
+                    )
+                })?;
+                if let Some(expected_out) = job.output_fingerprint.as_ref() {
+                    if !manual_content_matches(expected_out, &live_out) {
+                        return Err(format!(
+                            "Published output changed since verification ({}); no cleanup was performed.",
+                            describe_fingerprint_diff(expected_out, &live_out)
+                        ));
+                    }
+                    if let Some(expected_bytes) = job.output_bytes {
+                        if live_out.size_bytes != expected_bytes {
+                            return Err(format!(
+                                "Published output size changed since verification (expected {expected_bytes} bytes, found {} bytes); no cleanup was performed.",
+                                live_out.size_bytes
+                            ));
+                        }
+                    }
+                } else {
+                    match job.output_bytes.filter(|&s| s > 0) {
+                        Some(expected_bytes) if expected_bytes != live_out.size_bytes => {
+                            return Err(format!(
+                                "Published output size changed since recording (expected {expected_bytes} bytes, found {} bytes); no cleanup was performed.",
+                                live_out.size_bytes
+                            ));
+                        }
+                        Some(_) => {}
+                        None => {
+                            return Err(
+                                "Published output identity is missing (no recorded size or fingerprint); no cleanup was performed."
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
+                if same_physical_file_identity(&live_src, &live_out) {
+                    return Err(
+                        "Original source and published output refer to the same file; no cleanup was performed."
+                            .into(),
+                    );
+                }
+                if src_p != final_dest {
+                    let prefer_trash =
+                        matches!(destination_capabilities(src_p), Ok(c) if c.supports_trash);
+                    if prefer_trash {
+                        move_to_recoverable_trash_verified(src_p, &live_src).map_err(|e| {
+                            format!("Could not safely move the verified original to Trash; it was kept: {e}")
+                        })?;
+                        deleted = true;
+                    } else {
+                        let latest = capture_file_identity(src_p).map_err(|e| {
+                            format!(
+                                "Cannot recheck original '{}' before permanent deletion: {e}",
+                                src_p.display()
+                            )
+                        })?;
+                        // Live-to-live race guard immediately before permanent delete.
+                        if !replace_identity_metadata_matches(&live_src, &latest) {
+                            return Err(format!(
+                                "Original source changed before deletion ({}); it was kept safely.",
+                                describe_fingerprint_diff(&live_src, &latest)
+                            ));
+                        }
+                        std::fs::remove_file(src_p).map_err(|e| {
+                            format!("Failed removing original file '{}': {e}", src_p.display())
+                        })?;
+                        deleted = true;
+                    }
                 }
             }
             let saved_cleanup_policy = job.cleanup_policy;
@@ -620,6 +716,28 @@ pub fn replace_original_with_completed_output_in_db_with_backup_options(
     permanent_delete: bool,
     keep_backup: bool,
 ) -> Result<JobRecord, String> {
+    replace_original_with_completed_output_in_db_with_review(
+        db,
+        job_id,
+        ffprobe_path,
+        permanent_delete,
+        keep_backup,
+        None,
+    )
+}
+
+/// Replaces the original source file with the completed output file for one job,
+/// allowing reviewable warnings (identity mismatch, legacy missing fingerprints,
+/// or protected source) to proceed only when retried with the exact matching
+/// `REPLACE_REVIEW:<token>:<reason>` token.
+pub fn replace_original_with_completed_output_in_db_with_review(
+    db: &Database,
+    job_id: &str,
+    ffprobe_path: Option<&Path>,
+    permanent_delete: bool,
+    keep_backup: bool,
+    review_token: Option<&str>,
+) -> Result<JobRecord, String> {
     let mut job = db
         .get_job(job_id)?
         .ok_or_else(|| "Job not found.".to_string())?;
@@ -631,54 +749,52 @@ pub fn replace_original_with_completed_output_in_db_with_backup_options(
     if src_p == cur_out_p {
         return Err("This output has already replaced the original file.".to_string());
     }
-    if !src_p.is_file() {
-        return Err(format!(
-            "Original source file not found: {}",
+    let old_src_fp = job.source_fingerprint.clone();
+    let live_src_fp = match job.source_fingerprint.as_ref() {
+        Some(expected) => capture_replace_identity(&src_p, expected),
+        None => capture_file_identity(&src_p),
+    }
+    .map_err(|e| {
+        format!(
+            "Failed inspecting original source '{}': {e}",
             src_p.display()
-        ));
+        )
+    })?;
+
+    let live_out_fp = match job.output_fingerprint.as_ref() {
+        Some(expected) => capture_replace_identity(&cur_out_p, expected),
+        None => capture_file_identity(&cur_out_p),
     }
-    if !cur_out_p.is_file() {
-        return Err(format!(
-            "Completed output file not found: {}",
+    .map_err(|e| {
+        format!(
+            "Failed inspecting completed output '{}': {e}",
             cur_out_p.display()
-        ));
+        )
+    })?;
+
+    // Hard non-overridable guards: same physical file, active siblings, and unrelated target conflict.
+    if !live_src_fp.volume_id.is_empty()
+        && !live_src_fp.file_id.is_empty()
+        && live_src_fp.volume_id == live_out_fp.volume_id
+        && live_src_fp.file_id == live_out_fp.file_id
+    {
+        return Err("Original source and completed output refer to the same file; no files were replaced.".into());
     }
-    if is_file_protected(db, Some(&src_p), job.source_fingerprint.as_ref())? {
-        return Err("Original source file is protected and cannot be replaced.".to_string());
-    }
+
     let all_jobs = db.list_all_jobs()?;
     if let Some(reason) = find_blocking_job_reference(
         &all_jobs,
         Some(&job.id),
         None,
         &src_p,
-        job.source_fingerprint.as_ref(),
+        Some(&live_src_fp),
         false,
         None,
     ) {
         return Err(reason);
     }
 
-    let expected_src_fp = job.source_fingerprint.as_ref().ok_or_else(|| {
-        "Original source identity is unavailable; rescan the library before replacing it.".to_string()
-    })?;
-    let expected_out_fp = job.output_fingerprint.as_ref().ok_or_else(|| {
-        "Completed output identity is unavailable; verify the output before replacing it.".to_string()
-    })?;
-    let live_src_fp = capture_replace_identity(&src_p, expected_src_fp)
-        .map_err(|e| format!("Failed inspecting original source: {e}"))?;
-    if !replace_identity_matches(expected_src_fp, &live_src_fp) {
-        return Err("Original source changed since this job was verified; rescan before replacing it.".into());
-    }
-    let live_out_fp = capture_replace_identity(&cur_out_p, expected_out_fp)
-        .map_err(|e| format!("Failed inspecting completed output: {e}"))?;
-    if !replace_identity_matches(expected_out_fp, &live_out_fp) {
-        return Err("Completed output changed since verification; verify it again before replacing it.".into());
-    }
     let out_bytes = live_out_fp.size_bytes;
-    if job.output_bytes.is_some_and(|expected| expected != out_bytes) {
-        return Err("Completed output size no longer matches the verified job record.".into());
-    }
     let src_dir = src_p
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -706,14 +822,50 @@ pub fn replace_original_with_completed_output_in_db_with_backup_options(
         ));
     }
 
+    // Collect reviewable warnings (device/inode drift with matching size+head_hash+mtime passes silently).
+    let mut review_reasons = Vec::new();
+    if is_file_protected(db, Some(&src_p), Some(&live_src_fp))? {
+        review_reasons.push("Original source file is protected".to_string());
+    }
+    if let Some(reason) = evaluate_manual_replace_source_review(&job, &live_src_fp) {
+        review_reasons.push(reason);
+    }
+    if let Some(reason) = evaluate_manual_replace_output_review(&job, &live_out_fp) {
+        review_reasons.push(reason);
+    }
+
+    if !review_reasons.is_empty() {
+        let operation = format!("replace_original:perm={permanent_delete}:backup={keep_backup}");
+        let expected_token = compute_review_token(
+            &job.id,
+            &operation,
+            &src_p,
+            &cur_out_p,
+            &live_src_fp,
+            Some(&live_out_fp),
+            &review_reasons,
+        );
+        let authorized = review_token
+            .map(str::trim)
+            .is_some_and(|tok| !tok.is_empty() && tok == expected_token);
+        if !authorized {
+            return Err(format!(
+                "REPLACE_REVIEW:{expected_token}:{}",
+                review_reasons.join("; ")
+            ));
+        }
+    }
+
     let prefer_trash = !permanent_delete && !keep_backup;
-    let src_fp_fallback = Some(expected_src_fp.clone());
+    // Pass the freshly verified live source fingerprint so the final replace and Trash
+    // guards match remounted/retimestamped/re-inoded sources while still rejecting concurrent mutations.
+    let src_fp_for_replace = Some(live_src_fp.clone());
     let preserved_source_backup = fault_tolerant_replace_file(
         &cur_out_p,
         &src_p,
         &replace_dest,
         out_bytes,
-        src_fp_fallback.as_ref(),
+        src_fp_for_replace.as_ref(),
         prefer_trash,
         keep_backup,
     )?;
@@ -721,9 +873,9 @@ pub fn replace_original_with_completed_output_in_db_with_backup_options(
     let now = Utc::now().timestamp();
     let new_dest_str = replace_dest.to_string_lossy().to_string();
     let mut new_out_fp = capture_file_identity(&replace_dest).ok();
-    if let (Some(actual), Some(verified)) = (new_out_fp.as_mut(), job.output_fingerprint.as_ref()) {
-        actual.sampled_blake3 = verified.sampled_blake3.clone();
-        actual.full_blake3 = verified.full_blake3.clone();
+    if let Some(actual) = new_out_fp.as_mut() {
+        actual.sampled_blake3 = live_out_fp.sampled_blake3.clone();
+        actual.full_blake3 = live_out_fp.full_blake3.clone();
     }
     let new_probe = ffprobe_path.and_then(|fp| crate::planner::probe_file(fp, &replace_dest).ok());
     let replaced_name = replace_dest
@@ -815,7 +967,7 @@ pub fn replace_original_with_completed_output_in_db_with_backup_options(
             && crate::cleanup::job_references_same_source(
                 &sibling,
                 &norm_src,
-                src_fp_fallback.as_ref(),
+                old_src_fp.as_ref().or(Some(&live_src_fp)),
             )
         {
             let old_src_str = src_p.to_string_lossy();
@@ -871,16 +1023,145 @@ pub fn replace_original_with_completed_output_in_db_with_backup_options(
     Ok(job)
 }
 
-fn replace_identity_matches(expected: &SourceFingerprint, actual: &SourceFingerprint) -> bool {
-    let content_matches = if let Some(hash) = expected.full_blake3.as_ref() {
-        actual.full_blake3.as_ref() == Some(hash)
+fn evaluate_manual_replace_source_review(
+    job: &JobRecord,
+    live: &SourceFingerprint,
+) -> Option<String> {
+    if let Some(expected) = job.source_fingerprint.as_ref() {
+        if !replace_identity_matches_for_manual_replace(expected, live) {
+            return Some(format!(
+                "Original source changed ({})",
+                describe_fingerprint_diff(expected, live)
+            ));
+        }
+        return None;
+    }
+
+    let probe_size = job
+        .probe
+        .as_ref()
+        .and_then(|p| p.format.size_bytes)
+        .filter(|&s| s > 0);
+    let recorded_size = (job.input_bytes > 0).then_some(job.input_bytes);
+    if recorded_size.is_none() && probe_size.is_none() {
+        return Some("Original source identity is missing (no recorded size or fingerprint)".to_string());
+    }
+    if recorded_size.is_some_and(|expected| expected != live.size_bytes)
+        || probe_size.is_some_and(|expected| expected != live.size_bytes)
+    {
+        return Some(format!(
+            "Original source identity is missing and size no longer matches the recorded job (found {} bytes)",
+            live.size_bytes
+        ));
+    }
+    None
+}
+
+fn evaluate_manual_replace_output_review(
+    job: &JobRecord,
+    live: &SourceFingerprint,
+) -> Option<String> {
+    if let Some(expected) = job.output_fingerprint.as_ref() {
+        if !replace_identity_matches_for_manual_replace(expected, live) {
+            return Some(format!(
+                "Completed output changed ({})",
+                describe_fingerprint_diff(expected, live)
+            ));
+        }
+        if let Some(expected_bytes) = job.output_bytes {
+            if expected_bytes != live.size_bytes {
+                return Some(format!(
+                    "Completed output size no longer matches the recorded job (expected {expected_bytes} bytes, found {} bytes)",
+                    live.size_bytes
+                ));
+            }
+        }
+        return None;
+    }
+
+    match job.output_bytes.filter(|&s| s > 0) {
+        Some(expected_bytes) if expected_bytes != live.size_bytes => Some(format!(
+            "Completed output identity is missing and size no longer matches the recorded job (expected {expected_bytes} bytes, found {} bytes)",
+            live.size_bytes
+        )),
+        Some(_) => None,
+        None => Some("Completed output identity is missing (no recorded size or fingerprint)".to_string()),
+    }
+}
+
+fn describe_fingerprint_diff(expected: &SourceFingerprint, actual: &SourceFingerprint) -> String {
+    let mut diffs = Vec::new();
+    if expected.size_bytes != actual.size_bytes {
+        diffs.push(format!(
+            "size {} -> {} bytes",
+            expected.size_bytes, actual.size_bytes
+        ));
+    }
+    if expected.head_hash.is_empty() || expected.head_hash != actual.head_hash {
+        diffs.push("head/tail hash differs".to_string());
+    }
+    if let Some(ref h) = expected.full_blake3 {
+        if actual.full_blake3.as_ref() != Some(h) {
+            diffs.push("full BLAKE3 hash differs".to_string());
+        }
+    } else if let Some(ref h) = expected.sampled_blake3 {
+        if actual.sampled_blake3.as_ref() != Some(h) {
+            diffs.push("sampled BLAKE3 hash differs".to_string());
+        }
+    }
+    if diffs.is_empty() {
+        "file identity differs".to_string()
     } else {
-        expected
-            .sampled_blake3
-            .as_ref()
-            .map_or(true, |hash| actual.sampled_blake3.as_ref() == Some(hash))
-    };
-    replace_identity_metadata_matches(expected, actual) && content_matches
+        diffs.join(", ")
+    }
+}
+
+fn compute_review_token(
+    job_id: &str,
+    operation: &str,
+    src_path: &Path,
+    dst_path: &Path,
+    live_src: &SourceFingerprint,
+    live_out: Option<&SourceFingerprint>,
+    review_reasons: &[String],
+) -> String {
+    let payload = (
+        "review_v1",
+        job_id,
+        operation,
+        src_path.to_string_lossy(),
+        dst_path.to_string_lossy(),
+        crate::cleanup::review_content_key(live_src),
+        live_out.map(crate::cleanup::review_content_key),
+        review_reasons,
+    );
+    let encoded = serde_json::to_vec(&payload)
+        .expect("review token payload is a simple serializable tuple");
+    blake3::hash(&encoded).to_hex().to_string()
+}
+
+fn replace_identity_matches_for_manual_replace(
+    expected: &SourceFingerprint,
+    actual: &SourceFingerprint,
+) -> bool {
+    manual_content_matches(expected, actual)
+}
+
+fn manual_content_matches(expected: &SourceFingerprint, actual: &SourceFingerprint) -> bool {
+    if expected.size_bytes != actual.size_bytes {
+        return false;
+    }
+    if expected.head_hash.is_empty() || expected.head_hash != actual.head_hash {
+        return false;
+    }
+    if let Some(hash) = expected.full_blake3.as_ref() {
+        return actual.full_blake3.as_ref() == Some(hash);
+    }
+    if let Some(hash) = expected.sampled_blake3.as_ref() {
+        return actual.sampled_blake3.as_ref() == Some(hash);
+    }
+    // Saved path is the key for manual actions; ignore device, inode, and mtime drift alone.
+    true
 }
 
 fn replace_identity_metadata_matches(expected: &SourceFingerprint, actual: &SourceFingerprint) -> bool {
@@ -963,103 +1244,172 @@ pub fn trash_selected_originals_in_scheduler(
     Ok(results)
 }
 
+fn same_physical_file_identity(a: &SourceFingerprint, b: &SourceFingerprint) -> bool {
+    !a.volume_id.is_empty()
+        && !a.file_id.is_empty()
+        && a.volume_id == b.volume_id
+        && a.file_id == b.file_id
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_manual_source_and_output_for_removal(
+    job: &JobRecord,
+    operation: &str,
+    same_path_msg: &str,
+    same_resolved_msg: &str,
+    src_changed_prefix: &str,
+    alias_msg: &str,
+    review_token: Option<&str>,
+) -> Result<Option<SourceFingerprint>, String> {
+    let src_p = Path::new(&job.source_path);
+    let dst_p = Path::new(&job.destination_path);
+    if src_p == dst_p {
+        return Err(same_path_msg.to_string());
+    }
+    if let (Ok(sc), Ok(dc)) = (src_p.canonicalize(), dst_p.canonicalize()) {
+        if sc == dc {
+            return Err(same_resolved_msg.to_string());
+        }
+    }
+
+    let current_src = match job.source_fingerprint.as_ref() {
+        Some(recorded_src) => capture_replace_identity(src_p, recorded_src),
+        None => capture_file_identity(src_p),
+    }
+    .map_err(|e| {
+        format!(
+            "Failed verifying original source identity for '{}' ({e}); keeping encoded output safely.",
+            src_p.display()
+        )
+    })?;
+
+    let mut review_reasons = Vec::new();
+    match job.source_fingerprint.as_ref() {
+        Some(recorded_src) => {
+            if !manual_content_matches(recorded_src, &current_src) {
+                review_reasons.push(format!(
+                    "{src_changed_prefix} ({})",
+                    describe_fingerprint_diff(recorded_src, &current_src)
+                ));
+            }
+        }
+        None => {
+            review_reasons.push(
+                "Missing recorded source fingerprint; refusing to remove encoded output without proof."
+                    .to_string(),
+            );
+        }
+    }
+
+    let mut current_out_opt = None;
+    match std::fs::symlink_metadata(dst_p) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "Failed inspecting encoded output '{}' ({e}); refusing to remove destination file.",
+                dst_p.display()
+            ));
+        }
+        Ok(_) => {
+            let current_out = match job.output_fingerprint.as_ref() {
+                Some(recorded_out) => capture_replace_identity(dst_p, recorded_out),
+                None => capture_file_identity(dst_p),
+            }
+            .map_err(|e| {
+                format!(
+                    "Failed verifying encoded output identity for '{}' ({e}); refusing to remove destination file.",
+                    dst_p.display()
+                )
+            })?;
+
+            // Live-to-live alias guard (hardlink/symlink/same physical file on disk).
+            if same_physical_file_identity(&current_src, &current_out) {
+                return Err(alias_msg.to_string());
+            }
+            if let Some(expected_bytes) = job.output_bytes {
+                if current_out.size_bytes != expected_bytes {
+                    review_reasons.push(format!(
+                        "Destination file size changed since publication (expected {expected_bytes} bytes, found {} bytes)",
+                        current_out.size_bytes
+                    ));
+                }
+            }
+            match job.output_fingerprint.as_ref() {
+                Some(recorded_out) => {
+                    if !manual_content_matches(recorded_out, &current_out) {
+                        review_reasons.push(format!(
+                            "Destination file identity or content changed since publication ({})",
+                            describe_fingerprint_diff(recorded_out, &current_out)
+                        ));
+                    }
+                }
+                None => {
+                    review_reasons.push(
+                        "Missing recorded output fingerprint; refusing to remove destination file without proof."
+                            .to_string(),
+                    );
+                }
+            }
+            current_out_opt = Some(current_out);
+        }
+    }
+
+    if !review_reasons.is_empty() {
+        let expected_token = compute_review_token(
+            &job.id,
+            operation,
+            src_p,
+            dst_p,
+            &current_src,
+            current_out_opt.as_ref(),
+            &review_reasons,
+        );
+        let authorized = review_token
+            .map(str::trim)
+            .is_some_and(|tok| !tok.is_empty() && tok == expected_token);
+        if !authorized {
+            return Err(format!(
+                "REPLACE_REVIEW:{expected_token}:{}",
+                review_reasons.join("; ")
+            ));
+        }
+    }
+
+    Ok(current_out_opt)
+}
+
 /// Verifies both retained original and published output fingerprints before removing the output file.
 pub fn revert_single_job_in_db(db: &Database, job_id: &str) -> Result<String, String> {
+    revert_single_job_in_db_with_review(db, job_id, None)
+}
+
+/// Verifies both retained original and published output fingerprints before removing the output file,
+/// allowing a real identity mismatch or missing stored fingerprint to proceed only when retried with
+/// the exact matching `REPLACE_REVIEW:<token>:<reason>` token.
+pub fn revert_single_job_in_db_with_review(
+    db: &Database,
+    job_id: &str,
+    review_token: Option<&str>,
+) -> Result<String, String> {
     let mut job = db
         .get_job(job_id)?
         .ok_or_else(|| "Job record not found.".to_string())?;
     if job.cleanup_outcome == CleanupOutcome::Trashed {
         return Err("Original was already deleted/trashed; cannot switch back.".to_string());
     }
-    let src_p = Path::new(&job.source_path);
-    let dst_p = Path::new(&job.destination_path);
-    if !src_p.is_file() {
-        return Err(
-            "Original source file is missing on disk; keeping encoded file safely.".to_string(),
-        );
-    }
-    if src_p == dst_p {
-        return Err(
-            "Original and destination paths are identical; refusing to remove file.".to_string(),
-        );
-    }
-    if let (Ok(sc), Ok(dc)) = (src_p.canonicalize(), dst_p.canonicalize()) {
-        if sc == dc {
-            return Err(
-                "Original and destination resolve to the same file; keeping file safely."
-                    .to_string(),
-            );
-        }
-    }
 
-    let recorded_src = job.source_fingerprint.as_ref().ok_or_else(|| {
-        "Missing recorded source fingerprint; refusing to remove encoded output without proof."
-            .to_string()
-    })?;
-    let current_src = if recorded_src.full_blake3.is_some() {
-        capture_file_identity_with_blake3(src_p)
-    } else {
-        capture_file_identity(src_p)
-    }
-    .map_err(|e| {
-        format!("Failed verifying original source identity ({e}); keeping encoded output safely.")
-    })?;
+    let current_out_opt = verify_manual_source_and_output_for_removal(
+        &job,
+        "revert",
+        "Original and destination paths are identical; refusing to remove file.",
+        "Original and destination resolve to the same file; keeping file safely.",
+        "Original source file changed or was replaced since import",
+        "Original and encoded file share the same file identity (hardlink/alias); keeping file safely.",
+        review_token,
+    )?;
 
-    if current_src.file_id != recorded_src.file_id
-        || current_src.volume_id != recorded_src.volume_id
-        || current_src.size_bytes != recorded_src.size_bytes
-        || current_src.mtime_ns != recorded_src.mtime_ns
-        || current_src.head_hash != recorded_src.head_hash
-        || (recorded_src.full_blake3.is_some()
-            && current_src.full_blake3 != recorded_src.full_blake3)
-    {
-        return Err(
-            "Original source file changed or was replaced since import; keeping encoded output safely."
-                .to_string(),
-        );
-    }
-
-    if dst_p.is_file() {
-        let recorded_out = job.output_fingerprint.as_ref().ok_or_else(|| {
-            "Missing recorded output fingerprint; refusing to remove destination file without proof."
-                .to_string()
-        })?;
-        let current_out = if recorded_out.full_blake3.is_some() {
-            capture_file_identity_with_blake3(dst_p)
-        } else {
-            capture_file_identity(dst_p)
-        }
-        .map_err(|e| {
-            format!("Failed verifying encoded output identity ({e}); refusing to remove destination file.")
-        })?;
-
-        if current_src.file_id == current_out.file_id
-            && current_src.volume_id == current_out.volume_id
-        {
-            return Err(
-                "Original and encoded file share the same file identity (hardlink/alias); keeping file safely."
-                    .to_string(),
-            );
-        }
-        if job.output_bytes.is_some() && Some(current_out.size_bytes) != job.output_bytes {
-            return Err(
-                "Destination file size changed since publication; refusing to delete unrelated file."
-                    .to_string(),
-            );
-        }
-        if current_out.file_id != recorded_out.file_id
-            || current_out.volume_id != recorded_out.volume_id
-            || current_out.size_bytes != recorded_out.size_bytes
-            || current_out.mtime_ns != recorded_out.mtime_ns
-            || current_out.head_hash != recorded_out.head_hash
-            || (recorded_out.full_blake3.is_some()
-                && current_out.full_blake3 != recorded_out.full_blake3)
-        {
-            return Err(
-                "Destination file identity or content changed since publication; refusing to delete unrelated file."
-                    .to_string(),
-            );
-        }
+    if current_out_opt.is_some() {
+        let dst_p = Path::new(&job.destination_path);
         std::fs::remove_file(dst_p)
             .map_err(|e| format!("Failed removing encoded output {}: {e}", dst_p.display()))?;
     }
@@ -1080,6 +1430,18 @@ pub fn delete_single_job_output_in_db(
     db: &Database,
     job_id: &str,
     move_to_trash: bool,
+) -> Result<String, String> {
+    delete_single_job_output_in_db_with_review(db, job_id, move_to_trash, None)
+}
+
+/// Safely deletes a job's unused encoded output file (or canceled partial staging file),
+/// allowing a real identity mismatch or missing stored fingerprint to proceed only when
+/// retried with the exact matching `REPLACE_REVIEW:<token>:<reason>` token.
+pub fn delete_single_job_output_in_db_with_review(
+    db: &Database,
+    job_id: &str,
+    move_to_trash: bool,
+    review_token: Option<&str>,
 ) -> Result<String, String> {
     let mut job = db
         .get_job(job_id)?
@@ -1142,93 +1504,25 @@ pub fn delete_single_job_output_in_db(
     if job.cleanup_outcome == CleanupOutcome::Trashed {
         return Err("This output already replaced the original file.".to_string());
     }
-    let src_p = Path::new(&job.source_path);
-    let dst_p = Path::new(&job.destination_path);
-    if !src_p.is_file() {
-        return Err(
-            "Original/current source file is missing on disk; keeping encoded file safely."
-                .to_string(),
-        );
-    }
-    if src_p == dst_p {
-        return Err("Output path matches source path; refusing to delete.".to_string());
-    }
-    if let (Ok(sc), Ok(dc)) = (src_p.canonicalize(), dst_p.canonicalize()) {
-        if sc == dc {
-            return Err(
-                "Output and source resolve to the same file; refusing to delete.".to_string(),
-            );
-        }
-    }
-
-    let recorded_src = job.source_fingerprint.as_ref().ok_or_else(|| {
-        "Missing recorded source fingerprint; refusing to remove encoded output without proof."
-            .to_string()
-    })?;
-    let current_src = if recorded_src.full_blake3.is_some() {
-        capture_file_identity_with_blake3(src_p)
+    let operation = if move_to_trash {
+        "delete_output_trash"
     } else {
-        capture_file_identity(src_p)
-    }
-    .map_err(|e| {
-        format!("Failed verifying source identity ({e}); keeping encoded output safely.")
-    })?;
-    if current_src.file_id != recorded_src.file_id
-        || current_src.volume_id != recorded_src.volume_id
-        || current_src.size_bytes != recorded_src.size_bytes
-        || current_src.mtime_ns != recorded_src.mtime_ns
-        || current_src.head_hash != recorded_src.head_hash
-        || (recorded_src.full_blake3.is_some()
-            && current_src.full_blake3 != recorded_src.full_blake3)
-    {
-        return Err(
-            "Source file changed since import/replacement; keeping encoded output safely."
-                .to_string(),
-        );
-    }
+        "delete_output_permanent"
+    };
+    let current_out_opt = verify_manual_source_and_output_for_removal(
+        &job,
+        operation,
+        "Output path matches source path; refusing to delete.",
+        "Output and source resolve to the same file; refusing to delete.",
+        "Source file changed since import/replacement",
+        "Source and encoded file share the same file identity; keeping file safely.",
+        review_token,
+    )?;
 
-    if dst_p.is_file() {
-        let recorded_out = job.output_fingerprint.as_ref().ok_or_else(|| {
-            "Missing recorded output fingerprint; refusing to remove destination file without proof."
-                .to_string()
-        })?;
-        let current_out = if recorded_out.full_blake3.is_some() {
-            capture_file_identity_with_blake3(dst_p)
-        } else {
-            capture_file_identity(dst_p)
-        }
-        .map_err(|e| {
-            format!("Failed verifying encoded output identity ({e}); refusing to remove destination file.")
-        })?;
-        if current_src.file_id == current_out.file_id
-            && current_src.volume_id == current_out.volume_id
-        {
-            return Err(
-                "Source and encoded file share the same file identity; keeping file safely."
-                    .to_string(),
-            );
-        }
-        if job.output_bytes.is_some() && Some(current_out.size_bytes) != job.output_bytes {
-            return Err(
-                "Destination file size changed since publication; refusing to delete unrelated file."
-                    .to_string(),
-            );
-        }
-        if current_out.file_id != recorded_out.file_id
-            || current_out.volume_id != recorded_out.volume_id
-            || current_out.size_bytes != recorded_out.size_bytes
-            || current_out.mtime_ns != recorded_out.mtime_ns
-            || current_out.head_hash != recorded_out.head_hash
-            || (recorded_out.full_blake3.is_some()
-                && current_out.full_blake3 != recorded_out.full_blake3)
-        {
-            return Err(
-                "Destination file identity or content changed since publication; refusing to delete unrelated file."
-                    .to_string(),
-            );
-        }
+    if let Some(current_out) = current_out_opt.as_ref() {
+        let dst_p = Path::new(&job.destination_path);
         if move_to_trash {
-            move_to_recoverable_trash_verified(dst_p, &current_out)?;
+            move_to_recoverable_trash_verified(dst_p, current_out)?;
         } else {
             std::fs::remove_file(dst_p)
                 .map_err(|e| format!("Failed removing encoded output {}: {e}", dst_p.display()))?;
