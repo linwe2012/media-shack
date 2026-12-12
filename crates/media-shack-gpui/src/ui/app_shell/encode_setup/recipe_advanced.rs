@@ -26,6 +26,213 @@ pub(in crate::ui) fn find_matching_preset<'a>(
 }
 
 impl MediaShackApp {
+    pub(super) fn render_saved_presets_section(
+        &self,
+        tab: &QueueTab,
+        named_presets: Vec<NamedPreset>,
+        matched_preset_id: Option<&str>,
+        matched_preset_name: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let qid_pr = tab.id.clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_xs()
+                    .child(
+                        div()
+                            .text_color(Palette::muted())
+                            .child("Saved Presets"),
+                    )
+                    .child(
+                        div()
+                            .id("btn-save-named-preset")
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(5.0))
+                            .cursor_pointer()
+                            .bg(Palette::surface())
+                            .border_1()
+                            .border_color(Palette::border())
+                            .text_color(Palette::accent_text())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_save_name_modal(SaveNameKind::Preset, window, cx);
+                            }))
+                            .child("+ Save Preset"),
+                    ),
+            )
+            .when(named_presets.is_empty(), |d| {
+                d.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(Palette::muted())
+                        .child("No saved presets yet — tune settings below or click + Save Preset."),
+                )
+            })
+            .when(!named_presets.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(4.0))
+                        .children(named_presets.into_iter().map(|pr| {
+                            let on = matched_preset_id == Some(pr.id.as_str());
+                            let qid_p = qid_pr.clone();
+                            let pid = pr.id.clone();
+                            let pid_del = pr.id.clone();
+                            let pname_status = pr.name.clone();
+                            div()
+                                .id(SharedString::from(format!("preset-{}", pr.id)))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .px(px(7.0))
+                                .py(px(3.0))
+                                .rounded(px(6.0))
+                                .cursor_pointer()
+                                .text_xs()
+                                .bg(if on {
+                                    Palette::accent_soft()
+                                } else {
+                                    Palette::surface()
+                                })
+                                .border_1()
+                                .border_color(if on {
+                                    Palette::accent_border()
+                                } else {
+                                    Palette::border()
+                                })
+                                .text_color(if on {
+                                    Palette::accent_text()
+                                } else {
+                                    Palette::text()
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    match this.backend.apply_named_preset_to_queue(&qid_p, &pid) {
+                                        Ok(_) => {
+                                            this.invalidate_pending_tab_update(Some(&qid_p));
+                                            this.reload_meta_only(cx);
+                                            this.sync_active_tab_setup_controls(window, cx);
+                                            this.set_status(format!(
+                                                "Applied preset \"{pname_status}\"."
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            this.set_error(e);
+                                            cx.notify();
+                                        }
+                                    }
+                                }))
+                                .when(on, |b| {
+                                    b.child(lucide_icon(
+                                        IconName::Check,
+                                        10.5,
+                                        Palette::accent_text(),
+                                    ))
+                                })
+                                .child(pr.name)
+                                .child({
+                                    let confirming = self.transcode.confirm_delete_preset_id.as_deref()
+                                        == Some(pid_del.as_str());
+                                    if confirming {
+                                        let pid_confirm = pid_del.clone();
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(3.0))
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "del-pr-ok-{pid_confirm}"
+                                                    )))
+                                                    .px(px(5.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(Palette::danger())
+                                                    .text_color(Palette::accent_fg())
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.transcode.confirm_delete_preset_id = None;
+                                                        match this
+                                                            .backend
+                                                            .delete_named_preset(&pid_confirm)
+                                                        {
+                                                            Ok(()) => {
+                                                                this.reload_meta_only(cx);
+                                                            }
+                                                            Err(e) => {
+                                                                this.settings.set_error_banner(format!(
+                                                                    "Failed to delete preset: {e}"
+                                                                ));
+                                                                cx.notify();
+                                                            }
+                                                        }
+                                                    }))
+                                                    .child("Delete?"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "del-pr-cancel-{pid_del}"
+                                                    )))
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.transcode.confirm_delete_preset_id = None;
+                                                        cx.notify();
+                                                    }))
+                                                    .child(lucide_icon(
+                                                        IconName::X,
+                                                        10.0,
+                                                        Palette::muted(),
+                                                    )),
+                                            )
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .id(SharedString::from(format!("del-pr-{pid_del}")))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.transcode.confirm_delete_preset_id =
+                                                    Some(pid_del.clone());
+                                                cx.notify();
+                                            }))
+                                            .child(lucide_icon(
+                                                IconName::X,
+                                                10.0,
+                                                Palette::muted(),
+                                            ))
+                                            .into_any_element()
+                                    }
+                                })
+                        })),
+                )
+            })
+            .when_some(matched_preset_name, |d, name| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .pt(px(2.0))
+                        .text_size(px(11.0))
+                        .text_color(Palette::ok())
+                        .child(lucide_icon(IconName::Check, 11.0, Palette::ok()))
+                        .child(format!("Matches saved preset \"{name}\"")),
+                )
+            })
+    }
+
     pub(super) fn append_encode_setup_recipe_advanced(
         &self,
         card: Div,
@@ -34,11 +241,6 @@ impl MediaShackApp {
     ) -> Div {
         let recipe = tab.recipe.clone();
         let is_av1 = recipe.codec == VideoCodec::Av1;
-        let named_presets = self
-            .meta
-            .as_ref()
-            .map(|m| m.named_presets.iter().filter(|p| !p.playground_only).cloned().collect::<Vec<_>>())
-            .unwrap_or_default();
 
         let help_tenbit = self.transcode.setup_help_open.contains("tenbit");
         let help_tolerant = self.transcode.setup_help_open.contains("tolerant");
@@ -1201,181 +1403,6 @@ impl MediaShackApp {
                                 .text_xs()
                                 .text_color(Palette::muted())
                                 .child("Applies to all queued jobs and saves with presets. Filter order: bwdif deinterlace always runs first, before max-resolution scale, HDR→SDR tonemap, pre-encode denoise, and rotate/flip."),
-                        )
-                    })
-            })
-            // Saved Presets (+ Save Preset & Delete)
-            .child({
-                let qid_pr = tab.id.clone();
-                let matched_preset = find_matching_preset(&recipe, &named_presets);
-                let matched_preset_id = matched_preset.map(|pr| pr.id.clone());
-                let matched_preset_name = matched_preset.map(|pr| pr.name.clone());
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .text_xs()
-                            .child(
-                                div()
-                                    .text_color(Palette::muted())
-                                    .child("Saved Presets"),
-                            )
-                            .child(
-                                div()
-                                    .id("btn-save-named-preset")
-                                    .px(px(7.0))
-                                    .py(px(2.0))
-                                    .rounded(px(5.0))
-                                    .cursor_pointer()
-                                    .bg(Palette::surface())
-                                    .border_1()
-                                    .border_color(Palette::border())
-                                    .text_color(Palette::accent_text())
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_save_name_modal(SaveNameKind::Preset, window, cx);
-                                    }))
-                                    .child("+ Save Preset"),
-                            ),
-                    )
-                    .when(!named_presets.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap(px(4.0))
-                                .children(named_presets.into_iter().map(|pr| {
-                                    let on = matched_preset_id.as_deref()
-                                        == Some(pr.id.as_str());
-                                    let qid_p = qid_pr.clone();
-                                    let pid = pr.id.clone();
-                                    let pid_del = pr.id.clone();
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "preset-{}",
-                                            pr.id
-                                        )))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .px(px(7.0))
-                                        .py(px(3.0))
-                                        .rounded(px(6.0))
-                                        .cursor_pointer()
-                                        .text_xs()
-                                        .bg(if on {
-                                            Palette::accent_soft()
-                                        } else {
-                                            Palette::surface()
-                                        })
-                                        .border_1()
-                                        .border_color(if on {
-                                            Palette::accent_border()
-                                        } else {
-                                            Palette::border()
-                                        })
-                                        .text_color(if on {
-                                            Palette::accent_text()
-                                        } else {
-                                            Palette::text()
-                                        })
-                                        .on_click(cx.listener(
-                                            move |this, _, window, cx| {
-                                                if this
-                                                    .backend
-                                                    .apply_named_preset_to_queue(&qid_p, &pid)
-                                                    .is_ok()
-                                                {
-                                                    this.reload_meta_only(cx);
-                                                    this.sync_active_tab_setup_controls(window, cx);
-                                                }
-                                            },
-                                        ))
-                                        .when(on, |b| {
-                                            b.child(lucide_icon(
-                                                IconName::Check,
-                                                10.5,
-                                                Palette::accent_text(),
-                                            ))
-                                        })
-                                        .child(pr.name)
-                                        .child({
-                                            let confirming = self.transcode.confirm_delete_preset_id.as_deref() == Some(pid_del.as_str());
-                                            if confirming {
-                                                let pid_confirm = pid_del.clone();
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(3.0))
-                                                    .child(
-                                                        div()
-                                                            .id(SharedString::from(format!("del-pr-ok-{pid_confirm}")))
-                                                            .px(px(5.0))
-                                                            .py(px(1.0))
-                                                            .rounded(px(4.0))
-                                                            .bg(Palette::danger())
-                                                            .text_color(Palette::accent_fg())
-                                                            .text_xs()
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .cursor_pointer()
-                                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                                cx.stop_propagation();
-                                                                this.transcode.confirm_delete_preset_id = None;
-                                                                match this.backend.delete_named_preset(&pid_confirm) {
-                                                                    Ok(()) => {
-                                                                        this.reload_meta_only(cx);
-                                                                    }
-                                                                    Err(e) => {
-                                                                        this.settings.set_error_banner(format!("Failed to delete preset: {e}"));
-                                                                        cx.notify();
-                                                                    }
-                                                                }
-                                                            }))
-                                                            .child("Delete?"),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .id(SharedString::from(format!("del-pr-cancel-{pid_del}")))
-                                                            .cursor_pointer()
-                                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                                cx.stop_propagation();
-                                                                this.transcode.confirm_delete_preset_id = None;
-                                                                cx.notify();
-                                                            }))
-                                                            .child(lucide_icon(IconName::X, 10.0, Palette::muted())),
-                                                    )
-                                                    .into_any_element()
-                                            } else {
-                                                div()
-                                                    .id(SharedString::from(format!("del-pr-{pid_del}")))
-                                                    .cursor_pointer()
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.transcode.confirm_delete_preset_id = Some(pid_del.clone());
-                                                        cx.notify();
-                                                    }))
-                                                    .child(lucide_icon(IconName::X, 10.0, Palette::muted()))
-                                                    .into_any_element()
-                                            }
-                                        })
-                                })),
-                        )
-                    })
-                    .when_some(matched_preset_name, |d, name| {
-                        d.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .pt(px(2.0))
-                                .text_size(px(11.0))
-                                .text_color(Palette::ok())
-                                .child(lucide_icon(IconName::Check, 11.0, Palette::ok()))
-                                .child(format!("Matches saved preset \"{name}\"")),
                         )
                     })
             })

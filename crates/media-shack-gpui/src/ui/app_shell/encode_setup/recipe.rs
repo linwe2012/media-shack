@@ -7,6 +7,27 @@ use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
+fn apply_builtin_tier_preserving_rules(
+    recipe: &mut EncodeRecipe,
+    variant: Option<PresetVariant>,
+    codec: Option<VideoCodec>,
+) {
+    let variant = variant.unwrap_or(recipe.variant);
+    let codec = codec.unwrap_or(recipe.codec);
+    let base = EncodeRecipe::default_for(PresetFamily::Archive, variant, codec, recipe.container);
+    recipe.family = PresetFamily::Archive;
+    recipe.variant = variant;
+    recipe.codec = codec;
+    recipe.crf = base.crf;
+    recipe.effort = base.effort;
+    recipe.ten_bit = base.ten_bit;
+    recipe.tune = None;
+    recipe.aq_mode = None;
+    recipe.film_grain = None;
+    recipe.hevc_denoise = None;
+    recipe.preset_name = None;
+}
+
 impl MediaShackApp {
     pub(super) fn render_encode_setup_recipe_card(
         &self,
@@ -28,21 +49,26 @@ impl MediaShackApp {
             ]
         };
 
+        let named_presets = self
+            .meta
+            .as_ref()
+            .map(|m| {
+                m.named_presets
+                    .iter()
+                    .filter(|p| !p.playground_only)
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let matched_preset = super::find_matching_preset(&recipe, &named_presets);
+        let matched_preset_id = matched_preset.map(|pr| pr.id.clone());
+        let matched_preset_name = matched_preset.map(|pr| pr.name.clone());
+        let builtin_tier_active = !is_remux && recipe.matches_builtin_defaults();
+
         let help_crf = self.transcode.setup_help_open.contains("crf");
         let help_effort = self.transcode.setup_help_open.contains("effort");
         let help_max_res = self.transcode.setup_help_open.contains("max_res");
         let help_tune = self.transcode.setup_help_open.contains("tune");
-
-        let tab_reset = tab.clone();
-        let tab_arch = tab.clone();
-        let tab_remux = tab.clone();
-        let tab_hevc = tab.clone();
-        let tab_av1 = tab.clone();
-        let tab_mkv = tab.clone();
-        let tab_mp4 = tab.clone();
-        let tab_bal = tab.clone();
-        let tab_best = tab.clone();
-        let tab_anime = tab.clone();
 
         div()
             .flex()
@@ -58,6 +84,7 @@ impl MediaShackApp {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(6.0))
                     .text_xs()
                     .child(
                         div()
@@ -65,43 +92,54 @@ impl MediaShackApp {
                             .text_color(Palette::text())
                             .child("Encoding Recipe"),
                     )
-                    .when(recipe.is_custom, |row| {
+                    .when(matched_preset_name.is_some() || recipe.is_custom, |row| {
+                        let preset_badge = matched_preset_name.clone();
                         row.child(
                             div()
                                 .flex()
                                 .items_center()
                                 .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .px(px(6.0))
-                                        .py(px(1.0))
-                                        .rounded_full()
-                                        .bg(Palette::warn_soft())
-                                        .text_color(Palette::warn())
-                                        .child("Custom"),
-                                )
+                                .when_some(preset_badge, |d, pname| {
+                                    d.child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(1.0))
+                                            .rounded_full()
+                                            .bg(Palette::accent_soft())
+                                            .text_color(Palette::accent_text())
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(format!("Preset: {pname}")),
+                                    )
+                                })
+                                .when(matched_preset_name.is_none() && recipe.is_custom, |d| {
+                                    d.child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(1.0))
+                                            .rounded_full()
+                                            .bg(Palette::warn_soft())
+                                            .text_color(Palette::warn())
+                                            .child("Custom"),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .id("btn-reset-recipe")
                                         .cursor_pointer()
                                         .text_color(Palette::accent_text())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            let mut next = tab_reset.clone();
-                                            next.recipe = EncodeRecipe::default_for(
-                                                next.recipe.family,
-                                                next.recipe.variant,
-                                                next.recipe.codec,
-                                                next.recipe.container,
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.transcode.custom_flags_input.update(
+                                                cx,
+                                                |s, cx| s.set_value(String::new(), window, cx),
                                             );
-                                            let max_c =
-                                                next.recipe.codec.crf_range().1 as f32;
-                                            let crf_v = next.recipe.crf as f32;
-                                            this.transcode.crf_slider.update(cx, |st, cx| {
-                                                st.set_range_and_value(
-                                                    0.0, max_c, crf_v, cx,
+                                            this.mutate_active_tab_async(true, cx, |next| {
+                                                next.recipe = EncodeRecipe::default_for(
+                                                    next.recipe.family,
+                                                    next.recipe.variant,
+                                                    next.recipe.codec,
+                                                    next.recipe.container,
                                                 );
                                             });
-                                            this.update_active_tab_async(next, cx);
                                         }))
                                         .child("Reset"),
                                 ),
@@ -122,32 +160,33 @@ impl MediaShackApp {
                         "Remux",
                         !is_remux,
                         cx.listener(move |this, _, _, cx| {
-                            let mut next = tab_arch.clone();
-                            next.recipe = EncodeRecipe::default_for(
-                                PresetFamily::Archive,
-                                next.recipe.variant,
-                                next.recipe.codec,
-                                next.recipe.container,
-                            );
-                            let max_c = next.recipe.codec.crf_range().1 as f32;
-                            let crf_v = next.recipe.crf as f32;
-                            this.transcode.crf_slider.update(cx, |st, cx| {
-                                st.set_range_and_value(0.0, max_c, crf_v, cx);
+                            this.mutate_active_tab_async(true, cx, |next| {
+                                next.recipe.family = PresetFamily::Archive;
+                                if next.recipe.crf == 0 || next.recipe.effort == "none" {
+                                    apply_builtin_tier_preserving_rules(
+                                        &mut next.recipe,
+                                        None,
+                                        None,
+                                    );
+                                }
                             });
-                            this.update_active_tab_async(next, cx);
                         }),
                         cx.listener(move |this, _, _, cx| {
-                            let mut next = tab_remux.clone();
-                            next.recipe = EncodeRecipe::default_for(
-                                PresetFamily::Remux,
-                                next.recipe.variant,
-                                next.recipe.codec,
-                                next.recipe.container,
-                            );
-                            this.update_active_tab_async(next, cx);
+                            this.mutate_active_tab_async(false, cx, |next| {
+                                next.recipe.family = PresetFamily::Remux;
+                                next.recipe.preset_name = None;
+                            });
                         }),
-                    ))
+                    )),
             )
+            // Saved Presets right near the top so preset selection is always obvious
+            .child(self.render_saved_presets_section(
+                tab,
+                named_presets,
+                matched_preset_id.as_deref(),
+                matched_preset_name.as_deref(),
+                cx,
+            ))
             // Encode-only controls (hidden when Mode == Remux, matching Tauri QueueSetup)
             .when(!is_remux, |card| {
                 let tune_opts: [(Option<&str>, &str); 4] = [
@@ -187,32 +226,26 @@ impl MediaShackApp {
                                         "AV1",
                                         !is_av1,
                                         cx.listener(move |this, _, _, cx| {
-                                            let mut next = tab_hevc.clone();
-                                            next.recipe = EncodeRecipe::default_for(
-                                                next.recipe.family,
-                                                next.recipe.variant,
-                                                VideoCodec::Hevc,
-                                                next.recipe.container,
-                                            );
-                                            let crf_v = next.recipe.crf as f32;
-                                            this.transcode.crf_slider.update(cx, |st, cx| {
-                                                st.set_range_and_value(0.0, 51.0, crf_v, cx);
+                                            this.mutate_active_tab_async(true, cx, |next| {
+                                                if next.recipe.codec != VideoCodec::Hevc {
+                                                    apply_builtin_tier_preserving_rules(
+                                                        &mut next.recipe,
+                                                        None,
+                                                        Some(VideoCodec::Hevc),
+                                                    );
+                                                }
                                             });
-                                            this.update_active_tab_async(next, cx);
                                         }),
                                         cx.listener(move |this, _, _, cx| {
-                                            let mut next = tab_av1.clone();
-                                            next.recipe = EncodeRecipe::default_for(
-                                                next.recipe.family,
-                                                next.recipe.variant,
-                                                VideoCodec::Av1,
-                                                next.recipe.container,
-                                            );
-                                            let crf_v = next.recipe.crf as f32;
-                                            this.transcode.crf_slider.update(cx, |st, cx| {
-                                                st.set_range_and_value(0.0, 63.0, crf_v, cx);
+                                            this.mutate_active_tab_async(true, cx, |next| {
+                                                if next.recipe.codec != VideoCodec::Av1 {
+                                                    apply_builtin_tier_preserving_rules(
+                                                        &mut next.recipe,
+                                                        None,
+                                                        Some(VideoCodec::Av1),
+                                                    );
+                                                }
                                             });
-                                            this.update_active_tab_async(next, cx);
                                         }),
                                     )),
                             )
@@ -235,19 +268,21 @@ impl MediaShackApp {
                                         "MP4",
                                         recipe.container == ContainerFormat::Mkv,
                                         cx.listener(move |this, _, _, cx| {
-                                            let mut next = tab_mkv.clone();
-                                            next.recipe.container = ContainerFormat::Mkv;
-                                            this.update_active_tab_async(next, cx);
+                                            this.mutate_active_tab_async(false, cx, |next| {
+                                                next.recipe.container = ContainerFormat::Mkv;
+                                                next.recipe.preset_name = None;
+                                            });
                                         }),
                                         cx.listener(move |this, _, _, cx| {
-                                            let mut next = tab_mp4.clone();
-                                            next.recipe.container = ContainerFormat::Mp4;
-                                            this.update_active_tab_async(next, cx);
+                                            this.mutate_active_tab_async(false, cx, |next| {
+                                                next.recipe.container = ContainerFormat::Mp4;
+                                                next.recipe.preset_name = None;
+                                            });
                                         }),
                                     )),
                             ),
                     )
-                    // Preset Tier: Balanced | Best
+                    // Built-in Tier: Balanced | Best (mutually exclusive highlight when customized or on a Saved Preset)
                     .child(
                         div()
                             .flex()
@@ -255,47 +290,65 @@ impl MediaShackApp {
                             .gap(px(4.0))
                             .child(
                                 div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
                                     .text_xs()
-                                    .text_color(Palette::muted())
-                                    .child("Preset Tier"),
+                                    .child(
+                                        div()
+                                            .text_color(Palette::muted())
+                                            .child("Built-in Tier"),
+                                    )
+                                    .when(!builtin_tier_active, |d| {
+                                        d.child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(Palette::muted())
+                                                .child(if matched_preset_name.is_some() {
+                                                    "Saved preset active"
+                                                } else {
+                                                    "Modified"
+                                                }),
+                                        )
+                                    }),
                             )
-                            .child(sidebar_seg_pair(
-                                "seg-tier-balanced",
-                                "Balanced",
-                                "seg-tier-best",
-                                "Best",
-                                recipe.variant == PresetVariant::Balanced,
-                                cx.listener(move |this, _, _, cx| {
-                                    let mut next = tab_bal.clone();
-                                    next.recipe = EncodeRecipe::default_for(
-                                        next.recipe.family,
-                                        PresetVariant::Balanced,
-                                        next.recipe.codec,
-                                        next.recipe.container,
-                                    );
-                                    let max_c = next.recipe.codec.crf_range().1 as f32;
-                                    let crf_v = next.recipe.crf as f32;
-                                    this.transcode.crf_slider.update(cx, |st, cx| {
-                                        st.set_range_and_value(0.0, max_c, crf_v, cx);
-                                    });
-                                    this.update_active_tab_async(next, cx);
-                                }),
-                                cx.listener(move |this, _, _, cx| {
-                                    let mut next = tab_best.clone();
-                                    next.recipe = EncodeRecipe::default_for(
-                                        next.recipe.family,
-                                        PresetVariant::Best,
-                                        next.recipe.codec,
-                                        next.recipe.container,
-                                    );
-                                    let max_c = next.recipe.codec.crf_range().1 as f32;
-                                    let crf_v = next.recipe.crf as f32;
-                                    this.transcode.crf_slider.update(cx, |st, cx| {
-                                        st.set_range_and_value(0.0, max_c, crf_v, cx);
-                                    });
-                                    this.update_active_tab_async(next, cx);
-                                }),
-                            )),
+                            .child(
+                                seg_track()
+                                    .child(seg_option(
+                                        "seg-tier-balanced",
+                                        "Balanced",
+                                        builtin_tier_active
+                                            && matched_preset_id.is_none()
+                                            && recipe.variant == PresetVariant::Balanced,
+                                        true,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.mutate_active_tab_async(true, cx, |next| {
+                                                apply_builtin_tier_preserving_rules(
+                                                    &mut next.recipe,
+                                                    Some(PresetVariant::Balanced),
+                                                    None,
+                                                );
+                                            });
+                                        }),
+                                    ))
+                                    .child(seg_option(
+                                        "seg-tier-best",
+                                        "Best",
+                                        builtin_tier_active
+                                            && matched_preset_id.is_none()
+                                            && recipe.variant == PresetVariant::Best,
+                                        true,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.mutate_active_tab_async(true, cx, |next| {
+                                                apply_builtin_tier_preserving_rules(
+                                                    &mut next.recipe,
+                                                    Some(PresetVariant::Best),
+                                                    None,
+                                                );
+                                            });
+                                        }),
+                                    )),
+                            ),
                     )
                     // Constant Quality (CRF 0–51 / 0–63)
                     .child(
@@ -525,7 +578,6 @@ impl MediaShackApp {
                             )
                     .child(seg_track().children(efforts.into_iter().map(|(val, lbl)| {
                         let active = recipe.effort.eq_ignore_ascii_case(val);
-                        let tab_e = tab.clone();
                         let val_s = val.to_string();
                         seg_option(
                             SharedString::from(format!("eff-{val}")),
@@ -533,9 +585,11 @@ impl MediaShackApp {
                             active,
                             true,
                             cx.listener(move |this, _, _, cx| {
-                                let mut next = tab_e.clone();
-                                next.recipe.effort = val_s.clone();
-                                this.update_active_tab_async(next, cx);
+                                let eff = val_s.clone();
+                                this.mutate_active_tab_async(false, cx, |next| {
+                                    next.recipe.effort = eff;
+                                    next.recipe.preset_name = None;
+                                });
                             }),
                         )
                     })))
@@ -612,16 +666,16 @@ impl MediaShackApp {
                                 seg_track_grid().children([row1, row2].into_iter().map(|opts| {
                                     seg_grid_row().children(opts.into_iter().map(|(val, lbl)| {
                                         let active = cur_max == val;
-                                        let tab_r = tab.clone();
                                         seg_option(
                                             SharedString::from(format!("max-res-{lbl}")),
                                             lbl,
                                             active,
                                             true,
                                             cx.listener(move |this, _, _, cx| {
-                                                let mut next = tab_r.clone();
-                                                next.recipe.max_height = val;
-                                                this.update_active_tab_async(next, cx);
+                                                this.mutate_active_tab_async(false, cx, |next| {
+                                                    next.recipe.max_height = val;
+                                                    next.recipe.preset_name = None;
+                                                });
                                             }),
                                         )
                                     }))
@@ -682,30 +736,24 @@ impl MediaShackApp {
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .on_click(cx.listener(
                                                     move |this, _, _, cx| {
-                                                        let mut next = tab_anime.clone();
-                                                        next.recipe.codec =
-                                                            VideoCodec::Hevc;
-                                                        next.recipe.tune =
-                                                            Some("animation".to_string());
-                                                        next.recipe.ten_bit = true;
-                                                        next.recipe.aq_mode = Some(3);
-                                                        if next.recipe.crf > 21 {
-                                                            next.recipe.crf = 19;
-                                                        }
-                                                        let crf_v = next.recipe.crf as f32;
-                                                        this.transcode.crf_slider.update(
-                                                            cx,
-                                                            |st, cx| {
-                                                                st.set_range_and_value(
-                                                                    0.0, 51.0, crf_v,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        );
                                                         this.set_status(
                                                             "Applied Anime 10-bit HEVC tuning.",
                                                         );
-                                                        this.update_active_tab_async(next, cx);
+                                                        this.mutate_active_tab_async(
+                                                            true,
+                                                            cx,
+                                                            |next| {
+                                                                next.recipe.codec = VideoCodec::Hevc;
+                                                                next.recipe.tune =
+                                                                    Some("animation".to_string());
+                                                                next.recipe.ten_bit = true;
+                                                                next.recipe.aq_mode = Some(3);
+                                                                next.recipe.preset_name = None;
+                                                                if next.recipe.crf > 21 {
+                                                                    next.recipe.crf = 19;
+                                                                }
+                                                            },
+                                                        );
                                                     },
                                                 ))
                                                 .child("Anime Preset"),
@@ -725,8 +773,6 @@ impl MediaShackApp {
                                     .unwrap_or("AQ: Default");
                                 let tune_open = self.transcode.tune_menu_open;
                                 let aq_open = self.transcode.aq_menu_open;
-                                let tab_for_tune = tab.clone();
-                                let tab_for_aq = tab.clone();
                                 d.child(
                                     div()
                                         .flex()
@@ -794,7 +840,6 @@ impl MediaShackApp {
                                                                 .min_w(px(172.0))
                                                                 .children(tune_opts.into_iter().map(|(val, lbl)| {
                                                                     let on = recipe.tune.as_deref() == val;
-                                                                    let tab_t = tab_for_tune.clone();
                                                                     let val_o = val.map(str::to_string);
                                                                     div()
                                                                         .id(SharedString::from(format!(
@@ -824,10 +869,11 @@ impl MediaShackApp {
                                                                         .hover(|s| s.bg(Palette::hover_bg()))
                                                                         .on_click(cx.listener(move |this, _, _, cx| {
                                                                             this.transcode.tune_menu_open = false;
-                                                                            let mut next = tab_t.clone();
-                                                                            next.recipe.tune = val_o.clone();
-                                                                            this.update_active_tab_async(next, cx);
-                                                                            cx.notify();
+                                                                            let next_tune = val_o.clone();
+                                                                            this.mutate_active_tab_async(false, cx, |next| {
+                                                                                next.recipe.tune = next_tune;
+                                                                                next.recipe.preset_name = None;
+                                                                            });
                                                                         }))
                                                                         .child(format!("Tune: {lbl}"))
                                                                         .when(on, |row| {
@@ -904,7 +950,6 @@ impl MediaShackApp {
                                                                 .min_w(px(164.0))
                                                                 .children(aq_opts.into_iter().map(|(val, lbl)| {
                                                                     let on = recipe.aq_mode == val;
-                                                                    let tab_a = tab_for_aq.clone();
                                                                     div()
                                                                         .id(SharedString::from(format!(
                                                                             "aq-opt-{}",
@@ -934,10 +979,10 @@ impl MediaShackApp {
                                                                         .hover(|s| s.bg(Palette::hover_bg()))
                                                                         .on_click(cx.listener(move |this, _, _, cx| {
                                                                             this.transcode.aq_menu_open = false;
-                                                                            let mut next = tab_a.clone();
-                                                                            next.recipe.aq_mode = val;
-                                                                            this.update_active_tab_async(next, cx);
-                                                                            cx.notify();
+                                                                            this.mutate_active_tab_async(false, cx, |next| {
+                                                                                next.recipe.aq_mode = val;
+                                                                                next.recipe.preset_name = None;
+                                                                            });
                                                                         }))
                                                                         .child(lbl)
                                                                         .when(on, |row| {
@@ -975,5 +1020,52 @@ impl MediaShackApp {
                     .when(!is_remux, |card| {
                         self.append_encode_setup_recipe_advanced(card, tab, cx)
                     })
+    }
+}
+
+#[cfg(test)]
+mod recipe_tests {
+    use super::apply_builtin_tier_preserving_rules;
+    use crate::models::{
+        CompatOverrides, DenoiseFilter, EncodeRecipe, PresetFamily, PresetVariant, VideoCodec,
+        VideoTransform,
+    };
+
+    #[::core::prelude::v1::test]
+    fn tier_and_codec_switches_preserve_user_rules_and_clear_preset_name() {
+        let mut r = EncodeRecipe::archive_balanced_default();
+        r.preset_name = Some("Custom Saved".to_string());
+        r.max_height = Some(1080);
+        r.denoise_filter = DenoiseFilter::ChromaSpeckles;
+        r.video_transform = VideoTransform::Rotate90Cw;
+        r.tolerant_decode = true;
+        r.compat_overrides = CompatOverrides {
+            allow_pix_fmt_convert: true,
+            ..CompatOverrides::default()
+        };
+        r.custom_flags = Some("-an".to_string());
+        r.tune = Some("animation".to_string());
+
+        apply_builtin_tier_preserving_rules(&mut r, Some(PresetVariant::Best), None);
+        assert_eq!(r.family, PresetFamily::Archive);
+        assert_eq!(r.variant, PresetVariant::Best);
+        assert_eq!(r.codec, VideoCodec::Hevc);
+        assert_eq!(r.crf, 17);
+        assert_eq!(r.effort, "slower");
+        assert_eq!(r.preset_name, None);
+        assert_eq!(r.tune, None);
+        assert_eq!(r.max_height, Some(1080));
+        assert_eq!(r.denoise_filter, DenoiseFilter::ChromaSpeckles);
+        assert_eq!(r.video_transform, VideoTransform::Rotate90Cw);
+        assert!(r.tolerant_decode);
+        assert!(r.compat_overrides.allow_pix_fmt_convert);
+        assert_eq!(r.custom_flags.as_deref(), Some("-an"));
+
+        apply_builtin_tier_preserving_rules(&mut r, None, Some(VideoCodec::Av1));
+        assert_eq!(r.codec, VideoCodec::Av1);
+        assert_eq!(r.crf, 22);
+        assert_eq!(r.effort, "3");
+        assert_eq!(r.max_height, Some(1080));
+        assert_eq!(r.custom_flags.as_deref(), Some("-an"));
     }
 }

@@ -29,13 +29,6 @@ impl MediaShackApp {
             .unwrap_or(0.0);
         let help_tmpl = self.transcode.setup_help_open.contains("tmpl");
 
-        let tab_out_folder = tab.clone();
-        let tab_out_replace = tab.clone();
-        let tab_reset_dest = tab.clone();
-        let tab_choose_dest = tab.clone();
-        let tab_rep_cmp = tab.clone();
-        let tab_rep_auto = tab.clone();
-
         div()
             .flex()
             .flex_col()
@@ -70,14 +63,14 @@ impl MediaShackApp {
                         "Replace Original",
                         !replacing,
                         cx.listener(move |this, _, _, cx| {
-                            let mut next = tab_out_folder.clone();
-                            next.output_config.mode = OutputMode::TemplateFolder;
-                            this.update_active_tab_async(next, cx);
+                            this.mutate_active_tab_async(false, cx, |next| {
+                                next.output_config.mode = OutputMode::TemplateFolder;
+                            });
                         }),
                         cx.listener(move |this, _, _, cx| {
-                            let mut next = tab_out_replace.clone();
-                            next.output_config.mode = OutputMode::ReplaceOriginal;
-                            this.update_active_tab_async(next, cx);
+                            this.mutate_active_tab_async(false, cx, |next| {
+                                next.output_config.mode = OutputMode::ReplaceOriginal;
+                            });
                         }),
                     ))
             )
@@ -127,11 +120,14 @@ impl MediaShackApp {
                                                         .text_color(Palette::accent_text())
                                                         .on_click(cx.listener(
                                                             move |this, _, _, cx| {
-                                                                let mut next =
-                                                                    tab_reset_dest.clone();
-                                                                next.destination_root =
-                                                                    None;
-                                                                this.update_active_tab_async(next, cx);
+                                                                this.mutate_active_tab_async(
+                                                                    false,
+                                                                    cx,
+                                                                    |next| {
+                                                                        next.destination_root =
+                                                                            None;
+                                                                    },
+                                                                );
                                                             },
                                                         ))
                                                         .child("Reset"),
@@ -175,7 +171,6 @@ impl MediaShackApp {
                                                 "Choose Encoded Output Folder".into(),
                                             ),
                                         });
-                                        let tab_bg = tab_choose_dest.clone();
                                         cx.spawn(async move |this, cx| {
                                             let Ok(Ok(Some(paths))) = rx.await else {
                                                 return;
@@ -186,9 +181,9 @@ impl MediaShackApp {
                                             let chosen =
                                                 first.to_string_lossy().to_string();
                                             let _ = this.update(cx, |app, cx| {
-                                                let mut next = tab_bg.clone();
-                                                next.destination_root = Some(chosen);
-                                                app.update_active_tab_async(next, cx);
+                                                app.mutate_active_tab_async(false, cx, |next| {
+                                                    next.destination_root = Some(chosen);
+                                                });
                                             });
                                         })
                                         .detach();
@@ -225,7 +220,6 @@ impl MediaShackApp {
                                     .children(tmpl_presets.into_iter().map(
                                         |(val, lbl)| {
                                             let on = output.path_template.as_deref() == val;
-                                            let tab_tm = tab.clone();
                                             let val_o = val.map(str::to_string);
                                             div()
                                                 .id(SharedString::from(format!(
@@ -253,11 +247,27 @@ impl MediaShackApp {
                                                     Palette::muted()
                                                 })
                                                 .on_click(cx.listener(
-                                                    move |this, _, _, cx| {
-                                                        let mut next = tab_tm.clone();
-                                                        next.output_config.path_template =
-                                                            val_o.clone();
-                                                        this.update_active_tab_async(next, cx);
+                                                    move |this, _, window, cx| {
+                                                        let val_for_input = val_o.clone().unwrap_or_default();
+                                                        let val_for_tab = val_o.clone();
+                                                        this.transcode.output_tmpl_input.update(
+                                                            cx,
+                                                            |s, cx| {
+                                                                s.set_value(
+                                                                    val_for_input,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        );
+                                                        this.mutate_active_tab_async(
+                                                            false,
+                                                            cx,
+                                                            |next| {
+                                                                next.output_config.path_template =
+                                                                    val_for_tab;
+                                                            },
+                                                        );
                                                     },
                                                 ))
                                                 .child(lbl)
@@ -296,7 +306,6 @@ impl MediaShackApp {
                                     .child(div().flex_1().child(Input::new(&self.transcode.regex_replace_input).with_size(ComponentSize::XSmall))),
                             )
                             .child({
-                                let tab_sv = tab.clone();
                                 div()
                                     .flex()
                                     .flex_wrap()
@@ -317,15 +326,15 @@ impl MediaShackApp {
                                                 let tmpl = this.transcode.output_tmpl_input.read(cx).value().trim().to_string();
                                                 let rxf = this.transcode.regex_find_input.read(cx).value().trim().to_string();
                                                 let rxr = this.transcode.regex_replace_input.read(cx).value().to_string();
-                                                let mut next = tab_sv.clone();
-                                                next.output_config.path_template =
-                                                    if tmpl.is_empty() { None } else { Some(tmpl) };
-                                                next.output_config.regex_find =
-                                                    if rxf.is_empty() { None } else { Some(rxf) };
-                                                next.output_config.regex_replace =
-                                                    if rxr.is_empty() { None } else { Some(rxr) };
                                                 this.set_status("Saved output template & regex rule.");
-                                                this.update_active_tab_async(next, cx);
+                                                this.mutate_active_tab_async(false, cx, |next| {
+                                                    next.output_config.path_template =
+                                                        if tmpl.is_empty() { None } else { Some(tmpl) };
+                                                    next.output_config.regex_find =
+                                                        if rxf.is_empty() { None } else { Some(rxf) };
+                                                    next.output_config.regex_replace =
+                                                        if rxr.is_empty() { None } else { Some(rxr) };
+                                                });
                                             }))
                                             .child("Apply Template / Regex"),
                                     )
@@ -485,10 +494,10 @@ impl MediaShackApp {
                                     Palette::muted()
                                 })
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    let mut next = tab_rep_cmp.clone();
-                                    next.output_config.replace_behavior =
-                                        ReplaceBehavior::KeepForComparison;
-                                    this.update_active_tab_async(next, cx);
+                                    this.mutate_active_tab_async(false, cx, |next| {
+                                        next.output_config.replace_behavior =
+                                            ReplaceBehavior::KeepForComparison;
+                                    });
                                 }))
                                 .child("Compare before deleting original (safest)"),
                         )
@@ -517,10 +526,10 @@ impl MediaShackApp {
                                     Palette::muted()
                                 })
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    let mut next = tab_rep_auto.clone();
-                                    next.output_config.replace_behavior =
-                                        ReplaceBehavior::AutoDeleteOriginal;
-                                    this.update_active_tab_async(next, cx);
+                                    this.mutate_active_tab_async(false, cx, |next| {
+                                        next.output_config.replace_behavior =
+                                            ReplaceBehavior::AutoDeleteOriginal;
+                                    });
                                 }))
                                 .child("Replace & remove original after verify"),
                         )

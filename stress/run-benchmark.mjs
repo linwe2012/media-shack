@@ -215,7 +215,8 @@ try {
   const replaceTest = await evaluate(`
     (async () => {
       const h = window.__stressHarness;
-      if (!new URL(location.href).searchParams.has('replace')) return { skipped: true };
+      const params = new URL(location.href).searchParams;
+      if (!params.has('replace') || params.get('review') === '1') return { skipped: true };
       const doc = h.frame.contentWindow.document;
       const needle = 'SENTINEL-LAST-FILE-${String(expectedCounts[size]).padStart(6, '0')}';
       const result = await h.find(needle);
@@ -235,6 +236,158 @@ try {
     throw new Error(`One-click replace validation failed: ${JSON.stringify(replaceTest)}`);
   }
   report.oneClickReplace = replaceTest;
+
+  const replaceReviewTest = await evaluate(`
+    (async () => {
+      const h = window.__stressHarness;
+      const params = new URL(location.href).searchParams;
+      if (params.get('replace') !== '1' || params.get('review') !== '1') return { skipped: true };
+      const frameHarness = h.frame.contentWindow.__stressHarness;
+      const expected = frameHarness?.reviewFixture;
+      const doc = h.frame.contentWindow.document;
+      const padded = '${String(expectedCounts[size]).padStart(6, '0')}';
+      const jobId = 'stress-' + padded;
+      const needle = 'SENTINEL-LAST-FILE-' + padded;
+      const getRowButton = () => {
+        const r = [...doc.querySelectorAll('#queue-rows tr[data-job-id]')]
+          .find(el => el.dataset.jobId === jobId);
+        return r?.querySelector('[data-row-action="replace-orig"]') || null;
+      };
+      const waitForModal = async (expectedOpen, timeout = 1500) => {
+        const deadline = performance.now() + timeout;
+        while (performance.now() < deadline) {
+          const open = Boolean(doc.querySelector('#modal-root:not(.hidden)'));
+          if (open === expectedOpen) return true;
+          await new Promise(resolve => setTimeout(resolve, 20));
+        }
+        return false;
+      };
+      const waitForButtonUnlocked = async (timeout = 1500) => {
+        const deadline = performance.now() + timeout;
+        while (performance.now() < deadline) {
+          const btn = getRowButton();
+          if (btn && !btn.disabled && btn.dataset.inFlight !== '1') return btn;
+          await new Promise(resolve => setTimeout(resolve, 20));
+        }
+        return null;
+      };
+      const getReplaceCalls = () =>
+        h.commandCalls.filter(call => call.command === 'replace_original_with_completed_output');
+      const getModalState = () => {
+        const title = doc.getElementById('modal-title')?.textContent?.trim() || '';
+        const reason = doc.querySelector('.replace-warn-callout')?.textContent?.trim() || '';
+        const buttons = [...doc.querySelectorAll('#modal-root .modal-foot button')];
+        return {
+          title,
+          reason,
+          buttonLabels: buttons.map(b => b.textContent?.trim() || ''),
+          cancelBtn: buttons.find(b => b.textContent?.trim() === 'Cancel') || null,
+          confirmBtn: buttons.find(b => b.textContent?.trim() === 'Replace anyway') || null,
+        };
+      };
+
+      const result = await h.find(needle);
+      const initialBtn = await waitForButtonUnlocked();
+      if (!result.found || !initialBtn || !expected || !/^[0-9a-fA-F]{64}$/.test(expected.token)) {
+        return {
+          found: result.found,
+          button: Boolean(initialBtn),
+          fixtureValid: Boolean(expected && /^[0-9a-fA-F]{64}$/.test(expected.token)),
+        };
+      }
+
+      // 1. Initial Replace triggers REPLACE_REVIEW modal.
+      initialBtn.click();
+      const openedFirst = await waitForModal(true);
+      const firstModal = getModalState();
+      const firstCallCount = getReplaceCalls().length;
+      const firstHasReason = Boolean(firstModal.reason && firstModal.reason.includes(expected.reason));
+      const firstHasChoices = Boolean(firstModal.cancelBtn && firstModal.confirmBtn);
+
+      // 2. Cancel closes modal and unlocks the row button.
+      firstModal.cancelBtn?.click();
+      const closedAfterCancel = await waitForModal(false);
+      const reopenBtn = await waitForButtonUnlocked();
+      const unlockedAfterCancel = Boolean(reopenBtn);
+
+      // 3. Reopen triggers REPLACE_REVIEW modal again.
+      reopenBtn?.click();
+      const openedSecond = await waitForModal(true);
+      const secondModal = getModalState();
+      const secondCallCount = getReplaceCalls().length;
+      const secondHasReason = Boolean(secondModal.reason && secondModal.reason.includes(expected.reason));
+      const secondHasChoices = Boolean(secondModal.cancelBtn && secondModal.confirmBtn);
+
+      // 4. Replace anyway sends exact token only once and unlocks on success.
+      secondModal.confirmBtn?.click();
+      secondModal.confirmBtn?.click();
+      const closedAfterConfirm = await waitForModal(false);
+      const waitCallsDeadline = performance.now() + 1500;
+      while (!getReplaceCalls().some(c => Boolean(c.args?.reviewToken)) && performance.now() < waitCallsDeadline) {
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      const unlockedBtnAfterSuccess = await waitForButtonUnlocked();
+      const allCalls = getReplaceCalls();
+      const withoutToken = allCalls.filter(c => !c.args?.reviewToken);
+      const withToken = allCalls.filter(c => Boolean(c.args?.reviewToken));
+      const sentToken = withToken[0]?.args?.reviewToken || null;
+      const toastText = doc.querySelector('#toast-container .toast-item.success .toast-msg')?.textContent?.trim() || null;
+
+      return {
+        found: result.found,
+        button: true,
+        fixtureValid: true,
+        openedFirst,
+        firstTitle: firstModal.title,
+        firstHasReason,
+        firstHasChoices,
+        firstButtonLabels: firstModal.buttonLabels,
+        firstCallCount,
+        closedAfterCancel,
+        unlockedAfterCancel,
+        openedSecond,
+        secondTitle: secondModal.title,
+        secondHasReason,
+        secondHasChoices,
+        secondCallCount,
+        closedAfterConfirm,
+        unlockedAfterSuccess: Boolean(unlockedBtnAfterSuccess),
+        totalCalls: allCalls.length,
+        callsWithoutToken: withoutToken.length,
+        callsWithToken: withToken.length,
+        tokenMatches: sentToken === expected.token,
+        tokenIsHex64: Boolean(sentToken && /^[0-9a-fA-F]{64}$/.test(sentToken)),
+        toastText,
+      };
+    })()
+  `);
+  if (!replaceReviewTest.skipped && (
+    !replaceReviewTest.found ||
+    !replaceReviewTest.button ||
+    !replaceReviewTest.fixtureValid ||
+    !replaceReviewTest.openedFirst ||
+    replaceReviewTest.firstTitle !== 'Review before replacing original?' ||
+    !replaceReviewTest.firstHasReason ||
+    !replaceReviewTest.firstHasChoices ||
+    replaceReviewTest.firstCallCount !== 1 ||
+    !replaceReviewTest.closedAfterCancel ||
+    !replaceReviewTest.unlockedAfterCancel ||
+    !replaceReviewTest.openedSecond ||
+    replaceReviewTest.secondTitle !== 'Review before replacing original?' ||
+    !replaceReviewTest.secondHasReason ||
+    !replaceReviewTest.secondHasChoices ||
+    replaceReviewTest.secondCallCount !== 2 ||
+    !replaceReviewTest.closedAfterConfirm ||
+    !replaceReviewTest.unlockedAfterSuccess ||
+    replaceReviewTest.totalCalls !== 3 ||
+    replaceReviewTest.callsWithoutToken !== 2 ||
+    replaceReviewTest.callsWithToken !== 1 ||
+    !replaceReviewTest.tokenMatches ||
+    !replaceReviewTest.tokenIsHex64
+  )) {
+    throw new Error(`Replace review validation failed: ${JSON.stringify(replaceReviewTest)}`);
+  }
+  report.replaceReview = replaceReviewTest;
 
   const repairProgress = await evaluate(`
     (async () => {

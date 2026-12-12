@@ -304,7 +304,6 @@ pub(in crate::ui) struct TranscodeState {
     pub(in crate::ui) pending_cleanup_consent: Option<PendingCleanupConsent>,
     pub(in crate::ui) skip_confirm_replace_original_session: bool,
     pub(in crate::ui) skip_confirm_replace_larger_session: bool,
-    pub(in crate::ui) skip_replace_verification_session: bool,
     pub(in crate::ui) replace_larger_modal: Option<ReplaceLargerModalState>,
     pub(in crate::ui) batch_review_modal: Option<BatchReviewModalState>,
     pub(in crate::ui) batch_review_in_flight: bool,

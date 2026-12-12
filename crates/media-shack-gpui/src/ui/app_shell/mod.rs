@@ -907,7 +907,6 @@ impl MediaShackApp {
                 pending_cleanup_consent: None,
                 skip_confirm_replace_original_session: false,
                 skip_confirm_replace_larger_session: false,
-                skip_replace_verification_session: false,
                 replace_larger_modal: None,
                 batch_review_modal: None,
                 batch_review_in_flight: false,
