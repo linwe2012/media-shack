@@ -320,6 +320,17 @@ pub fn normalize_display_path(path: &Path) -> String {
     s
 }
 
+fn normalize_parent_canonical_display_path(path: &Path) -> String {
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        if !parent.as_os_str().is_empty() {
+            if let Ok(canon_parent) = parent.canonicalize() {
+                return normalize_display_path(&canon_parent.join(name));
+            }
+        }
+    }
+    normalize_display_path(path)
+}
+
 /// Rebind a catalog location after an explicit replacement without rescanning the
 /// library. The old physical file record remains as an offline historical location;
 /// the replacement gets a fresh file record under the same logical media asset.
@@ -330,12 +341,12 @@ pub fn rebind_replaced_catalog_location(
     fingerprint: &crate::models::SourceFingerprint,
 ) -> Result<bool, String> {
     let old_norm = normalize_display_path(old_path);
-    let new_norm = normalize_display_path(new_path);
+    let new_norm = normalize_parent_canonical_display_path(new_path);
     let filename = new_path
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| new_norm.clone());
-    let parent_dir = new_path
+    let parent_dir = Path::new(&new_norm)
         .parent()
         .map(normalize_display_path)
         .unwrap_or_default();
@@ -347,16 +358,25 @@ pub fn rebind_replaced_catalog_location(
 
     let mut conn = db.lock_conn()?;
     let tx = conn.transaction().map_err(|e| e.to_string())?;
-    let old: Option<(String, String, Option<String>)> = tx
-        .query_row(
-            "SELECT fl.location_id, fl.file_key, mf.asset_id
+    let find_current =
+        |candidate: &str| -> Result<Option<(String, String, Option<String>)>, String> {
+            tx.query_row(
+                "SELECT fl.location_id, fl.file_key, mf.asset_id
              FROM file_locations fl JOIN media_files mf ON mf.file_key = fl.file_key
              WHERE fl.path = ?1 AND fl.is_current = 1 LIMIT 1",
-            params![old_norm],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?;
+                params![candidate],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())
+        };
+    let mut old = find_current(&old_norm)?;
+    if old.is_none() {
+        let old_parent_canon = normalize_parent_canonical_display_path(old_path);
+        if old_parent_canon != old_norm {
+            old = find_current(&old_parent_canon)?;
+        }
+    }
     let Some((old_location_id, old_file_key, asset_id)) = old else {
         tx.commit().map_err(|e| e.to_string())?;
         return Ok(false);
@@ -2082,6 +2102,13 @@ pub fn refresh_fts_row_tx(tx: &rusqlite::Transaction<'_>, asset_id: &str) -> Res
              LEFT JOIN media_files mf ON mf.asset_id = ma.asset_id
              LEFT JOIN file_locations fl ON fl.file_key = mf.file_key AND fl.is_current = 1
              WHERE ma.asset_id = ?1
+             ORDER BY
+                (COALESCE(fl.is_current, 0) = 1 AND COALESCE(fl.is_online, 0) = 1) DESC,
+                (COALESCE(fl.is_current, 0) = 1) DESC,
+                COALESCE(mf.is_online, 0) DESC,
+                COALESCE(fl.last_seen_at, 0) DESC,
+                COALESCE(mf.updated_at, 0) DESC,
+                COALESCE(mf.file_key, '') DESC
              LIMIT 1",
             params![asset_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
@@ -3045,28 +3072,445 @@ mod tests {
         let root = add_library_root(&db, &media_dir, Some("FTS"), true, vec![], false, 0).unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
         scan_library_root(&db, &root.id, None, Some(0), &cancel, None).unwrap();
-        let asset_id: String = db.lock_conn().unwrap().query_row(
-            "SELECT asset_id FROM media_files LIMIT 1", [], |row| row.get(0)
-        ).unwrap();
-        let rowid: i64 = db.lock_conn().unwrap().query_row(
-            "SELECT fts_rowid FROM media_fts_lookup WHERE asset_id = ?1", params![asset_id], |row| row.get(0)
-        ).unwrap();
-        let plan: String = db.lock_conn().unwrap().query_row(
-            "EXPLAIN QUERY PLAN SELECT fts_rowid FROM media_fts_lookup WHERE asset_id = ?1",
-            params![asset_id], |row| row.get::<_, String>(3)
-        ).unwrap();
-        assert!(plan.contains("INDEX"), "asset lookup should use its unique index: {plan}");
+        let asset_id: String = db
+            .lock_conn()
+            .unwrap()
+            .query_row("SELECT asset_id FROM media_files LIMIT 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let rowid: i64 = db
+            .lock_conn()
+            .unwrap()
+            .query_row(
+                "SELECT fts_rowid FROM media_fts_lookup WHERE asset_id = ?1",
+                params![asset_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let plan: String = db
+            .lock_conn()
+            .unwrap()
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT fts_rowid FROM media_fts_lookup WHERE asset_id = ?1",
+                params![asset_id],
+                |row| row.get::<_, String>(3),
+            )
+            .unwrap();
+        assert!(
+            plan.contains("INDEX"),
+            "asset lookup should use its unique index: {plan}"
+        );
         refresh_fts_for_asset(&db, &asset_id).unwrap();
-        let refreshed_rowid: i64 = db.lock_conn().unwrap().query_row(
-            "SELECT rowid FROM media_fts WHERE asset_id = ?1", params![asset_id], |row| row.get(0)
-        ).unwrap();
+        let refreshed_rowid: i64 = db
+            .lock_conn()
+            .unwrap()
+            .query_row(
+                "SELECT rowid FROM media_fts WHERE asset_id = ?1",
+                params![asset_id],
+                |row| row.get(0),
+            )
+            .unwrap();
         assert_eq!(refreshed_rowid, rowid);
         remove_library_root(&db, &root.id, true).unwrap();
-        let remaining: i64 = db.lock_conn().unwrap().query_row(
-            "SELECT COUNT(*) FROM media_fts_lookup WHERE asset_id = ?1", params![asset_id], |row| row.get(0)
-        ).unwrap();
-        assert_eq!(remaining, 0, "orphan FTS lookup rows should be removed with the last location");
+        let remaining: i64 = db
+            .lock_conn()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM media_fts_lookup WHERE asset_id = ?1",
+                params![asset_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            remaining, 0,
+            "orphan FTS lookup rows should be removed with the last location"
+        );
+        let remaining_fts: i64 = db
+            .lock_conn()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM media_fts WHERE asset_id = ?1",
+                params![asset_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            remaining_fts, 0,
+            "orphan FTS rows should be removed with the last location"
+        );
         drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fts_rebind_replaced_location_matches_new_filename_and_keeps_rowid() {
+        let dir = temp_catalog_dir("fts_rebind");
+        let media_dir = dir.join("media");
+        std::fs::create_dir_all(&media_dir).unwrap();
+        // Canonicalize so old_path/new_path match the canonical paths stored by add_library_root
+        // (on macOS, temp_dir() uses /var while canonicalize() resolves to /private/var).
+        let media_dir = media_dir.canonicalize().unwrap();
+        let old_path = media_dir.join("OriginalClipName.mp4");
+        let new_path = media_dir.join("ReplacedClipName.mkv");
+        std::fs::write(&old_path, vec![0x41u8; 4096]).unwrap();
+
+        let db = Database::open(&dir).unwrap();
+        let root =
+            add_library_root(&db, &media_dir, Some("Rebind"), true, vec![], false, 0).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        scan_library_root(&db, &root.id, None, Some(0), &cancel, None).unwrap();
+
+        let old_norm = normalize_display_path(&old_path);
+        let (old_asset_id, old_rowid): (String, i64) = {
+            let conn = db.lock_conn().unwrap();
+            let asset_id: String = conn
+                .query_row(
+                    "SELECT mf.asset_id FROM file_locations fl
+                     JOIN media_files mf ON mf.file_key = fl.file_key
+                     WHERE fl.path = ?1 AND fl.is_current = 1",
+                    params![old_norm],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let rowid: i64 = conn
+                .query_row(
+                    "SELECT fts_rowid FROM media_fts_lookup WHERE asset_id = ?1",
+                    params![asset_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            (asset_id, rowid)
+        };
+
+        // Create a distinct physical file and replace the original path via production helper.
+        std::fs::write(&new_path, vec![0x52u8; 6144]).unwrap();
+        std::fs::remove_file(&old_path).unwrap();
+        let new_fp = capture_file_identity(&new_path).unwrap();
+        let rebound = rebind_replaced_catalog_location(&db, &old_path, &new_path, &new_fp).unwrap();
+        assert!(
+            rebound,
+            "expected rebind_replaced_catalog_location to match existing asset"
+        );
+
+        let new_norm = normalize_display_path(&new_path);
+        let (active_asset_id, asset_file_count, new_rowid): (String, i64, i64) = {
+            let conn = db.lock_conn().unwrap();
+            let aid: String = conn
+                .query_row(
+                    "SELECT mf.asset_id FROM file_locations fl
+                     JOIN media_files mf ON mf.file_key = fl.file_key
+                     WHERE fl.path = ?1 AND fl.is_current = 1 AND fl.is_online = 1",
+                    params![new_norm],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM media_files WHERE asset_id = ?1",
+                    params![aid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let rowid: i64 = conn
+                .query_row(
+                    "SELECT fts_rowid FROM media_fts_lookup WHERE asset_id = ?1",
+                    params![aid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            (aid, count, rowid)
+        };
+
+        assert_eq!(
+            active_asset_id, old_asset_id,
+            "rebind must reuse the same asset_id"
+        );
+        assert_eq!(
+            asset_file_count, 2,
+            "old offline and new online media_files rows coexist"
+        );
+        assert_eq!(
+            new_rowid, old_rowid,
+            "FTS lookup rowid must stay stable across rebind"
+        );
+
+        let (
+            fts_new_filename_hits,
+            fts_new_path_hits,
+            fts_old_filename_or_path_hits,
+            fts_old_title_hits,
+            fts_old_global_hits,
+            indexed_filename,
+            indexed_title,
+        ): (i64, i64, i64, i64, i64, String, String) = {
+            let conn = db.lock_conn().unwrap();
+            let new_fn: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM media_fts WHERE media_fts MATCH 'filename : ReplacedClipName'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let new_p: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM media_fts WHERE media_fts MATCH 'path : ReplacedClipName'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let old_fp: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM media_fts WHERE media_fts MATCH 'filename : OriginalClipName OR path : OriginalClipName'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let old_t: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM media_fts WHERE media_fts MATCH 'title : OriginalClipName'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let old_global: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM media_fts WHERE media_fts MATCH 'OriginalClipName'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let (fname, title): (String, String) = conn
+                .query_row(
+                    "SELECT filename, title FROM media_fts WHERE asset_id = ?1",
+                    params![active_asset_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            (new_fn, new_p, old_fp, old_t, old_global, fname, title)
+        };
+        assert_eq!(
+            indexed_filename, "ReplacedClipName.mkv",
+            "media_fts must index the active replacement file, not the old offline row"
+        );
+        assert_eq!(
+            fts_new_filename_hits, 1,
+            "FTS filename column must match the new filename"
+        );
+        assert_eq!(
+            fts_new_path_hits, 1,
+            "FTS path column must match the new path"
+        );
+        assert_eq!(
+            fts_old_filename_or_path_hits, 0,
+            "FTS filename and path columns must not keep matching the old filename"
+        );
+        // `media_assets` has no title-source flag to distinguish an explicit user title from the
+        // initial stem default, so rebind preserves `title` (explaining the global MATCH hit).
+        assert_eq!(indexed_title, "OriginalClipName");
+        assert_eq!(fts_old_title_hits, 1);
+        assert_eq!(fts_old_global_hits, 1);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fts_rebind_same_name_via_symlinked_parent_stores_canonical_path_and_keeps_match() {
+        let dir = temp_catalog_dir("fts_rebind_symlink_parent");
+        let real_media = dir.join("real_media");
+        let link_media = dir.join("link_media");
+        std::fs::create_dir_all(&real_media).unwrap();
+        let real_media = real_media.canonicalize().unwrap();
+        std::os::unix::fs::symlink(&real_media, &link_media).unwrap();
+
+        let real_clip = real_media.join("SameNameClip.mp4");
+        let link_clip = link_media.join("SameNameClip.mp4");
+        std::fs::write(&real_clip, vec![0x31u8; 4096]).unwrap();
+
+        let db = Database::open(&dir).unwrap();
+        let root =
+            add_library_root(&db, &real_media, Some("SymParent"), true, vec![], false, 0).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        scan_library_root(&db, &root.id, None, Some(0), &cancel, None).unwrap();
+
+        let (orig_asset_id, orig_rowid): (String, i64) = {
+            let conn = db.lock_conn().unwrap();
+            let aid: String = conn
+                .query_row("SELECT asset_id FROM media_files LIMIT 1", [], |r| r.get(0))
+                .unwrap();
+            let rid: i64 = conn
+                .query_row(
+                    "SELECT fts_rowid FROM media_fts_lookup WHERE asset_id = ?1",
+                    params![aid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            (aid, rid)
+        };
+
+        // Replace with a distinct inode at the same filename and rebind via symlinked parent path.
+        let tmp = real_media.join("SameNameClip.new.mp4");
+        std::fs::write(&tmp, vec![0x44u8; 6144]).unwrap();
+        std::fs::rename(&tmp, &real_clip).unwrap();
+        let new_fp = capture_file_identity(&link_clip).unwrap();
+        assert!(
+            rebind_replaced_catalog_location(&db, &link_clip, &link_clip, &new_fp).unwrap(),
+            "parent-canonical fallback must match when called through a symlinked parent"
+        );
+
+        let expected_norm = normalize_display_path(&real_clip);
+        let (stored_path, stored_asset_id, new_rowid, indexed_name, match_hits): (
+            String,
+            String,
+            i64,
+            String,
+            i64,
+        ) = {
+            let conn = db.lock_conn().unwrap();
+            let (p, aid): (String, String) = conn
+                .query_row(
+                    "SELECT fl.path, mf.asset_id FROM file_locations fl
+                     JOIN media_files mf ON mf.file_key = fl.file_key
+                     WHERE fl.is_current = 1 AND fl.is_online = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            let rid: i64 = conn
+                .query_row(
+                    "SELECT fts_rowid FROM media_fts_lookup WHERE asset_id = ?1",
+                    params![aid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let fname: String = conn
+                .query_row(
+                    "SELECT filename FROM media_fts WHERE asset_id = ?1",
+                    params![aid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let hits: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM media_fts WHERE media_fts MATCH 'SameNameClip'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            (p, aid, rid, fname, hits)
+        };
+        assert_eq!(
+            stored_path, expected_norm,
+            "stored location must use canonical parent path"
+        );
+        assert_eq!(stored_asset_id, orig_asset_id);
+        assert_eq!(new_rowid, orig_rowid);
+        assert_eq!(indexed_name, "SameNameClip.mp4");
+        assert_eq!(match_hits, 1);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_v5_backfills_nonempty_fts_lookup_and_deduplicates_rows() {
+        let dir = temp_catalog_dir("mig_v5_backfill");
+        let media_dir = dir.join("media");
+        std::fs::create_dir_all(&media_dir).unwrap();
+        std::fs::write(media_dir.join("PreV5Clip.mp4"), vec![0x61u8; 4096]).unwrap();
+
+        let db = Database::open(&dir).unwrap();
+        let root =
+            add_library_root(&db, &media_dir, Some("PreV5"), true, vec![], false, 0).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        scan_library_root(&db, &root.id, None, Some(0), &cancel, None).unwrap();
+
+        let (asset_id, expected_min_rowid): (String, i64) = {
+            let conn = db.lock_conn().unwrap();
+            let aid: String = conn
+                .query_row("SELECT asset_id FROM media_files LIMIT 1", [], |r| r.get(0))
+                .unwrap();
+            // Simulate a pre-v5 (v4) database with duplicate media_fts rows and a NULL asset_id row.
+            conn.execute_batch(
+                "DELETE FROM schema_migrations WHERE version = 5;
+                 DROP TABLE media_fts_lookup;
+                 DELETE FROM media_fts;",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO media_fts (asset_id, filename, path, title, creator, tags_text, ocr_text, codec)
+                 VALUES (?1, 'PreV5Clip.mp4', '/tmp/PreV5Clip.mp4', 'PreV5Clip', '', '', '', 'h264')",
+                params![aid],
+            )
+            .unwrap();
+            let min_rowid = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO media_fts (asset_id, filename, path, title, creator, tags_text, ocr_text, codec)
+                 VALUES (?1, 'PreV5Clip_dup.mp4', '/tmp/PreV5Clip_dup.mp4', 'Duplicate', '', '', '', 'h264')",
+                params![aid],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO media_fts (asset_id, filename, path, title, creator, tags_text, ocr_text, codec)
+                 VALUES (NULL, 'Orphan.mp4', '/tmp/Orphan.mp4', 'Orphan', '', '', '', 'h264')",
+                [],
+            )
+            .unwrap();
+            (aid, min_rowid)
+        };
+        drop(db);
+
+        // Reopen database to run migration v5 on the nonempty pre-v5 state.
+        let reopened = Database::open(&dir).unwrap();
+        let (has_v5, lookup_count, lookup_rowid, fts_count, match_count): (
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+        ) = {
+            let conn = reopened.lock_conn().unwrap();
+            let v5: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM schema_migrations WHERE version = 5",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let lc: i64 = conn
+                .query_row("SELECT COUNT(*) FROM media_fts_lookup", [], |r| r.get(0))
+                .unwrap();
+            let lr: i64 = conn
+                .query_row(
+                    "SELECT fts_rowid FROM media_fts_lookup WHERE asset_id = ?1",
+                    params![asset_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let fc: i64 = conn
+                .query_row("SELECT COUNT(*) FROM media_fts", [], |r| r.get(0))
+                .unwrap();
+            let mc: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM media_fts WHERE media_fts MATCH 'PreV5Clip'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            (v5, lc, lr, fc, mc)
+        };
+        assert_eq!(has_v5, 1);
+        assert_eq!(lookup_count, 1);
+        assert_eq!(lookup_rowid, expected_min_rowid);
+        assert_eq!(
+            fts_count, 1,
+            "duplicate and NULL asset_id rows must be pruned"
+        );
+        assert_eq!(match_count, 1, "backfilled FTS row must remain searchable");
+
+        drop(reopened);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

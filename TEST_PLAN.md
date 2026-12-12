@@ -164,6 +164,8 @@ Use a disposable test account or volume. Inspect the source folder, output folde
 
 ## Package and overnight sign-off
 
+Local automated evidence for `v0.4.60` (15 release-mode core tests and the 50k physical catalog/duplicate rerun) is recorded in [stress/RESULTS.md](stress/RESULTS.md#v0460-measured-outcomes); installed desktop checks remain unrun.
+
 | Test installation | Package | Build or artifact | Desktop result and evidence |
 | --- | --- | --- | --- |
 | macOS Apple Silicon · Tauri | DMG | | Unrun |

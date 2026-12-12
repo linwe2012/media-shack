@@ -39,3 +39,11 @@ The separate macOS catalog test indexed 10,000 temporary placeholder files in ab
   ```sh
   MEDIA_SHACK_PROBE_FIXTURE=/path/to/probe-fixture MEDIA_SHACK_FFMPEG=/path/to/ffmpeg MEDIA_SHACK_FFPROBE=/path/to/ffprobe cargo test --release -p media-shack-core real_probe_and_perceptual_smoke -- --ignored --nocapture
   ```
+
+## v0.4.60 measured outcomes
+
+- **Focused release-mode core tests:** **15 passed**, covering FTS current path after replacement, preserved title, Unix alias parent and same-name replacement, and migration of a populated pre-v5 search index.
+- **Physical 50k catalog scan & exact duplicates rerun** (same tiny-clip fixture, probing disabled):
+  - Initial scan: **119,109.2 ms**.
+  - Unchanged rescan: **1,151.4 ms**.
+  - Exact duplicates: cold **3,590.8 ms** hashing **161,514,308** bytes; repeat **1,179.6 ms** with **0** bytes rehashed (both reporting **25,000** exact groups).
