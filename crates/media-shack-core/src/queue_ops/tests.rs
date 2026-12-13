@@ -279,6 +279,41 @@ fn cleanup_job(db: &Database, dir: &Path, queue: &QueueTab, name: &str, status: 
 }
 
 #[test]
+fn review_snapshot_flushes_after_last_update_and_early_query_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = crate::app_service::AppService::new_for_test(dir.path().to_owned()).unwrap();
+    let db = &service.scheduler.db;
+    let queue = seed_queue(db, dir.path());
+    let create = |name: &str| cleanup_job(db, dir.path(), &queue, name, JobStatus::Completed);
+    // All outputs are absent. Only the synthetic database can be changed.
+    let ids: Vec<_> = (0..40).map(|i| create(&format!("clip-{i}.mp4")).id).collect();
+    let before = service.scheduler.snapshot_revision();
+    let mut done = 0;
+    let results = service.delete_job_outputs_review_with_progress(&ids, false, None, |p| {
+        done = p.done;
+    }).unwrap();
+    assert_eq!(done, ids.len());
+    assert!(results.iter().all(|(_, result)| result.is_ok()));
+    let updates = service.scheduler.snapshot_revision() - before;
+    assert!(updates > 0 && updates < ids.len() as u64);
+    eprintln!("{} successful rows: {updates} snapshot invalidations", ids.len());
+    assert_eq!(db.get_job(ids.last().unwrap()).unwrap().unwrap().status, JobStatus::BelowSavingsTarget);
+
+    let first = create("committed.mp4");
+    let bad = create("unreadable.mp4");
+    // A non-text SQLite value gives a deterministic read error on the second
+    // label query. The first job write must still invalidate the final view.
+    db.lock_conn().unwrap().execute("UPDATE jobs SET source_path = X'FF' WHERE id = ?1", [&bad.id]).unwrap();
+    let before = service.scheduler.snapshot_revision();
+    assert!(service.delete_job_outputs_review_with_progress(
+        &[first.id.clone(), bad.id], false, None, |_| {},
+    ).is_err());
+    assert!(service.scheduler.snapshot_revision() > before);
+    assert_eq!(db.get_job(&first.id).unwrap().unwrap().status, JobStatus::BelowSavingsTarget);
+    assert!(Path::new(&first.source_path).exists());
+}
+
+#[test]
 fn queue_review_consent_commit_rolls_back_on_changed_or_vanished_rows() {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::in_memory().unwrap();

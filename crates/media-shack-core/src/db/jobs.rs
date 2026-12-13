@@ -941,6 +941,22 @@ impl Database {
         Self::collect_jobs(&mut stmt, [])
     }
 
+    /// A progress label does not need a second full JobRecord, JSON plans,
+    /// publish-intent subqueries, or filesystem checks of a staged output.
+    pub(crate) fn job_progress_label(&self, job_id: &str) -> Result<Option<String>, String> {
+        use rusqlite::OptionalExtension;
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT source_path, source_rel_path FROM jobs WHERE id = ?1",
+        ).map_err(|e| e.to_string())?;
+        stmt.query_row(params![job_id], |r| {
+            let path: String = r.get(0)?;
+            let fallback: String = r.get(1)?;
+            Ok(std::path::Path::new(&path).file_name()
+                .map(|name| name.to_string_lossy().into_owned()).unwrap_or(fallback))
+        }).optional().map_err(|e| e.to_string())
+    }
+
     pub fn get_job(&self, job_id: &str) -> Result<Option<JobRecord>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn

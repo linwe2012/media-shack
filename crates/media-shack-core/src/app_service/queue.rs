@@ -90,6 +90,31 @@ pub struct JobComparisonAvailability {
     pub reason: Option<String>,
 }
 
+/// Item progress remains independent. Invalidate expensive queue snapshots
+/// at most four times per second plus a final flush. Mark before the operation:
+/// an error may still follow an already-committed write on a previous row.
+struct ReviewSnapshots<'a> {
+    scheduler: &'a crate::scheduler::Scheduler,
+    last: std::time::Instant,
+    dirty: bool,
+}
+
+impl ReviewSnapshots<'_> {
+    fn flush(&mut self) {
+        if self.dirty {
+            self.scheduler.emit_snapshot_changed();
+            self.last = std::time::Instant::now();
+            self.dirty = false;
+        }
+    }
+}
+
+impl Drop for ReviewSnapshots<'_> {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ReviewOriginalsProgress {
     pub total: usize,
@@ -1772,21 +1797,27 @@ impl AppService {
         mut op: impl FnMut(&str) -> Result<String, String>,
     ) -> Result<BatchJobOutcomes, String> {
         let _guard = self.scheduler.cleanup_lock.lock();
+        // Drop before releasing cleanup_lock, including query errors or a
+        // future early-return/cancel after any per-item write.
+        let mut snapshots = ReviewSnapshots {
+            scheduler: &self.scheduler,
+            last: std::time::Instant::now(),
+            dirty: false,
+        };
         let total = job_ids.len();
         let mut results = Vec::with_capacity(total);
         let mut succeeded = 0usize;
         let mut failed = 0usize;
 
         for (idx, jid) in job_ids.iter().enumerate() {
-            let Some(job) = self.scheduler.db.get_job(jid)? else {
+            let Some(current_file) = self.scheduler.db.job_progress_label(jid)? else {
                 failed += 1;
                 results.push((jid.clone(), Err("Job record not found.".to_string())));
+                on_progress(&ReviewOriginalsProgress {
+                    total, done: idx + 1, succeeded, failed, current_file: String::new(),
+                });
                 continue;
             };
-            let current_file = Path::new(&job.source_path)
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| job.source_rel_path.clone());
             on_progress(&ReviewOriginalsProgress {
                 total,
                 done: idx,
@@ -1795,6 +1826,7 @@ impl AppService {
                 current_file: current_file.clone(),
             });
 
+            snapshots.dirty = true;
             let res = op(jid);
             if res.is_ok() {
                 succeeded += 1;
@@ -1802,7 +1834,9 @@ impl AppService {
                 failed += 1;
             }
             results.push((jid.clone(), res));
-            self.scheduler.emit_snapshot_changed();
+            if snapshots.last.elapsed() >= std::time::Duration::from_millis(250) {
+                snapshots.flush();
+            }
             on_progress(&ReviewOriginalsProgress {
                 total,
                 done: idx + 1,
