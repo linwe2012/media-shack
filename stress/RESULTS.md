@@ -70,3 +70,23 @@ not measure OS WebView or storage latency. The import progress regression
 exercises a synthetic burst and the real staged scanner callback, confirming
 that discovery, preparation and loading report their own counts, including
 the final count without an unbounded stream of UI updates.
+
+### Video comparison renderer
+
+Mounted the real Svelte control in headless Chrome 158 on an Apple M4.
+Only the app's preview protocol was substituted with same-origin Blobs holding
+generated 1080p VP8 test clips. Figures are per canvas paint, not decoder
+startup times or observed output FPS.
+
+| Fixture | Active heatmap, median before → after | Paused gain, observed range before → after |
+| --- | ---: | ---: |
+| 1080p, 4 fps source | 70.4 → 44.2 ms | 78.7–91.4 → 15.2–19.4 ms |
+| 1080p, 30 fps source | 71.0 → 32.4 ms | 85.1–93.8 → 17.4–18.9 ms |
+
+With and without frame callbacks, unchanged re-seeks and paused gain changes
+did not reread either video. The sampled paused RGB and heatmap canvases had
+identical hashes to the baseline on both fixtures; gain and resize were
+exercised, as were hiding/reopening panes and detaching media after close.
+The 30 fps test supplied 30 fps source clips; it does not assert that every
+frame was displayed. Installed WebView2, WebKit, native GPUI playback and
+different GPUs are not covered by this renderer benchmark.
