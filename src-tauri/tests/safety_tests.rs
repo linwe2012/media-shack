@@ -208,14 +208,26 @@ fn test_late_protection_missing_and_swapped_output_block_cleanup() {
     let mut job_swapped = db.get_job(&job.id).unwrap().unwrap();
     job_swapped.output_fingerprint = Some(capture_file_identity_with_blake3(&out).unwrap());
     db.upsert_job(&job_swapped).unwrap();
-    // Overwrite output with DIFFERENT content of the EXACT SAME byte length
+    // Keep length and mtime unchanged so the content guard is exercised.
+    let modified_before = std::fs::metadata(&out).unwrap().modified().unwrap();
     std::fs::write(&out, vec![b'X'; 4096]).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&out)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(modified_before))
+        .unwrap();
+    assert_eq!(
+        std::fs::metadata(&out).unwrap().modified().unwrap(),
+        modified_before,
+    );
     let err_swap = execute_cleanup_for_job(&db, None, &job.id, true).unwrap_err();
     assert!(
-        err_swap.contains("content changed") || err_swap.contains("fingerprint"),
-        "Equal-size output swap must block cleanup: {err_swap}"
+        err_swap.starts_with("Verified output changed") && err_swap.contains("full BLAKE3 changed"),
+        "Equal-size output swap must be detected by the content fingerprint: {err_swap}"
     );
-    assert!(src.exists());
+    assert_eq!(std::fs::read(&src).unwrap(), vec![b'S'; 8192]);
+    assert_eq!(std::fs::read(&out).unwrap(), vec![b'X'; 4096]);
 }
 
 #[test]
