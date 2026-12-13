@@ -812,8 +812,66 @@
   background: rgba(16, 185, 129, 0.22);
 }
 
+/* Workspace and Transcode controls share a 28px hit area. The selected
+   control, not a surrounding track and an extra outline, carries state. */
+:root:not([data-theme="high-contrast"]) :is(#tab-mode-switcher, .encode-strip-seg, .enc-unified-right .mode-switcher, #side-panel .sidebar-switcher) {
+  background: transparent;
+  border-color: transparent;
+}
+
+:root:not([data-theme="high-contrast"]) :is(#tab-mode-switcher, .encode-strip-seg, .enc-unified-right .mode-switcher, #side-panel .sidebar-switcher) > .active {
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+  box-shadow: none;
+}
+
+:root:not([data-theme="high-contrast"]) .action-bar-left > .btn-segmented-group {
+  gap: 2px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  overflow: visible;
+}
+
+:root:not([data-theme="high-contrast"]) .action-bar-left > .btn-segmented-group > .btn {
+  border: none;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--text) 5%, transparent);
+}
+
+:root:not([data-theme="high-contrast"]) .action-bar-left > .btn-segmented-group > .btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+}
+
+#side-panel .sidebar-switcher-wrap {
+  padding: 6px 12px 2px;
+  border-bottom: none;
+}
+
+#side-panel .sidebar-tab-btn {
+  height: 28px;
+  padding-block: 0;
+}
+
+.enc-unified-right .mode-switcher-sm {
+  height: 28px;
+  padding: 0;
+  border: none;
+}
+
+.enc-unified-right .mode-switcher-sm .tab-mode-btn.enc-icon-btn {
+  width: 28px;
+  justify-content: center;
+}
+
+@media (max-width: 940px) {
+  #tab-mode-switcher .tab-mode-btn:not(.active) svg {
+    display: none;
+  }
+}
+
 .encode-strip-bar {
   display: flex;
+  container: progress-strip / inline-size;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -821,7 +879,12 @@
   padding: 0;
   margin-bottom: 0;
   flex-shrink: 0;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+
+.encode-strip-right {
+  margin-left: auto;
 }
 
 .encode-strip-left,
@@ -888,6 +951,33 @@
   min-width: 0;
   overflow: hidden;
   white-space: nowrap;
+}
+
+.encode-strip-prog-item.is-idle {
+  flex: none;
+}
+
+/* Available width depends on the user's sidebar width, not the viewport.
+   Keep both progress values together on their own line before clipping them. */
+@container progress-strip (max-width: 900px) {
+  .encode-strip-progress:has(.encode-strip-fill) {
+    flex-basis: 100%;
+    order: 1;
+    padding: 0;
+  }
+}
+
+@container progress-strip (max-width: 720px) {
+  .encode-strip-progress {
+    flex-basis: 100%;
+    order: 1;
+    padding: 0;
+  }
+
+  .encode-strip-seg .tab-mode-btn,
+  .encode-strip-right .btn.btn-sm {
+    padding-inline: 6px;
+  }
 }
 
 .encode-strip-prog-lbl {

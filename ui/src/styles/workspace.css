@@ -651,6 +651,16 @@
   #side-panel-resizer {
     display: none;
   }
+
+  /* The fixed overlay otherwise covers the Actions column even at the
+     horizontal scroll limit, and overlaps a wrapped toolbar. */
+  .ws-body:has(#mode-view-encode:not(.hidden)) > #side-panel {
+    position: static;
+    max-width: min(37vw, 348px);
+    box-shadow: none;
+    z-index: auto;
+  }
+
   .side-panel {
     position: fixed;
     right: 0;
@@ -733,6 +743,17 @@
 :root[data-backdrop="liquid_glass"] .sidebar-body .setup-card {
   background: transparent;
   box-shadow: none;
+}
+
+/* Separate related setup sections by spacing, not nested panel borders. */
+:root:not([data-theme="high-contrast"]) #panel-queue-setup {
+  gap: 18px;
+}
+
+:root:not([data-theme="high-contrast"]) #panel-queue-setup > .setup-card {
+  padding: 2px 3px;
+  border: none;
+  border-radius: 0;
 }
 
 .setup-card-head,

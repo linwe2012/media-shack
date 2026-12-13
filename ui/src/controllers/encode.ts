@@ -967,7 +967,9 @@ export function createEncodeController(ctx: AppContext) {
       inp.title = sm.error ? `Invalid regex: ${sm.error}` : "";
     }
     ctx.$("enc-search-mode-seg")?.querySelectorAll("[data-search-mode]").forEach((b) => {
-      b.classList.toggle("active", b.getAttribute("data-search-mode") === ef.searchMode);
+      const selected = b.getAttribute("data-search-mode") === ef.searchMode;
+      b.classList.toggle("active", selected);
+      b.setAttribute("aria-pressed", String(selected));
     });
 
     const chips: { key: string; col: string; label: string; tone?: "exclude" | "error" }[] = [];

@@ -324,8 +324,6 @@
             </button>
           </div>
 
-          <div class="divider-v"></div>
-
           <AddMediaButtons filesId="btn-add-files" folderId="btn-add-folder" />
         </div>
 
@@ -555,11 +553,13 @@
 
                 {#if encodeStrip.queueCount > 0}
                   <div class="encode-strip-progress" data-encode-strip-progress>
-                    <div class="encode-strip-prog-item" title={`Current: ${encodeStrip.curTitle} (${encodeStrip.curStat})`}>
-                      <span class="encode-strip-prog-lbl">Current</span>
-                      <div class="encode-strip-track">
-                        <div class={`encode-strip-fill ${encodeStrip.curTone}`} data-strip-cur-fill style:width={`${Math.max(0, Math.min(100, encodeStrip.curPct)).toFixed(1)}%`}></div>
-                      </div>
+                    <div class="encode-strip-prog-item" class:is-idle={!encodeStrip.isRunning} title={`Current: ${encodeStrip.curTitle} (${encodeStrip.curStat})`}>
+                      {#if encodeStrip.isRunning}
+                        <span class="encode-strip-prog-lbl">Current</span>
+                        <div class="encode-strip-track">
+                          <div class={`encode-strip-fill ${encodeStrip.curTone}`} data-strip-cur-fill style:width={`${Math.max(0, Math.min(100, encodeStrip.curPct)).toFixed(1)}%`}></div>
+                        </div>
+                      {/if}
                       <span class="encode-strip-pct tabular-nums" data-strip-cur-stat>{encodeStrip.curStat}</span>
                     </div>
                     <span class="encode-strip-sep" aria-hidden="true">·</span>
@@ -655,7 +655,7 @@
                         <button
                           type="button"
                           class="enc-chip-edit"
-                          title="Click to change filter"
+                          title={`Change filter: ${chip.label}`}
                           onclick={(e) => { e.stopPropagation(); encodeState.onEditChip(chip.col, e.currentTarget); }}
                         >
                           <span>{chip.label}</span>
@@ -664,7 +664,8 @@
                         <button
                           type="button"
                           class="enc-chip-clear"
-                          title="Remove filter"
+                          title={`Remove filter: ${chip.label}`}
+                          aria-label={`Remove filter: ${chip.label}`}
                           onclick={(e) => { e.stopPropagation(); encodeState.onClearChip(chip.key); }}
                         >
                           ×
@@ -676,7 +677,6 @@
                         type="button"
                         id="enc-chips-clear-all"
                         class="btn btn-sm btn-ghost"
-                        style="height:24px;padding:0 8px;font-size:11px;"
                         onclick={() => encodeState.onClearAllChips()}
                       >
                         Clear all
@@ -685,7 +685,6 @@
                   </div>
                   <span id="lbl-queue-filter-bar" class="tabular-nums muted hidden"></span>
                 </div>
-                <div class="divider-v enc-bar-sep" aria-hidden="true"></div>
                 <div class="enc-unified-right">
                   <div class="mode-switcher mode-switcher-sm" role="group" aria-label="Transcode display mode">
                     <button id="btn-enc-view-list" type="button" class="tab-mode-btn enc-icon-btn active" aria-pressed="true" title="List view" aria-label="List view">
