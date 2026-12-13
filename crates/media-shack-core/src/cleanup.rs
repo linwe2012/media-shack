@@ -1419,7 +1419,17 @@ pub fn preview_guarded_trash(
                 let mut elig = true;
                 let mut block_reason: Option<String> = None;
 
-                let fp = match capture_file_identity(p) {
+                let stored_entry_fp = SourceFingerprint {
+                    volume_id: entry.volume_id.clone(),
+                    file_id: entry.os_file_id.clone(),
+                    size_bytes: entry.size_bytes,
+                    mtime_ns: entry.mtime_ns,
+                    head_hash: entry.head_hash.clone(),
+                    link_count: entry.link_count,
+                    sampled_blake3: None,
+                    full_blake3: entry.blake3_hash.clone(),
+                };
+                let fp = match capture_matching_identity(p, Some(&stored_entry_fp)) {
                     Ok(f) => f,
                     Err(e) => {
                         elig = false;
@@ -1437,16 +1447,6 @@ pub fn preview_guarded_trash(
                     }
                 };
                 if elig {
-                    let stored_entry_fp = SourceFingerprint {
-                        volume_id: entry.volume_id.clone(),
-                        file_id: entry.os_file_id.clone(),
-                        size_bytes: entry.size_bytes,
-                        mtime_ns: entry.mtime_ns,
-                        head_hash: entry.head_hash.clone(),
-                        link_count: entry.link_count,
-                        sampled_blake3: None,
-                        full_blake3: entry.blake3_hash.clone(),
-                    };
                     if fingerprint_content_matches_or_refresh(&stored_entry_fp, &fp).is_none() {
                         elig = false;
                         block_reason = Some(describe_fingerprint_diff(
@@ -1901,7 +1901,7 @@ pub fn execute_guarded_trash_plan(
         }
 
         let p = Path::new(&it.path);
-        let live_fp = match capture_file_identity(p) {
+        let mut live_fp = match capture_file_identity(p) {
             Ok(fp) => fp,
             Err(e) => {
                 failed_count += 1;
@@ -2016,6 +2016,23 @@ pub fn execute_guarded_trash_plan(
                     .iter()
                     .find(|m| m.entry.file_key == it.item_id)
                     .and_then(|m| m.entry.blake3_hash.as_deref());
+                // Preserve the exact identity approved in preview. Pass the catalog's
+                // full hash to the fd-based Trash helper so it verifies the target
+                // immediately before moving it, without hashing large files twice.
+                let Some(expected_hash) = my_blake3.filter(|_| {
+                    live_fp.volume_id == it.volume_id && live_fp.file_id == it.file_id
+                }) else {
+                    failed_count += 1;
+                    outcomes.push(TrashItemOutcome {
+                        item_id: it.item_id.clone(),
+                        filename: it.filename.clone(),
+                        path: it.path.clone(),
+                        moved: false,
+                        error: Some("Exact duplicate target changed or could not be verified; left untouched.".to_string()),
+                    });
+                    continue;
+                };
+                live_fp.full_blake3 = Some(expected_hash.to_string());
                 let has_survivor = grp.members.iter().any(|m| {
                     if m.entry.file_key == it.item_id
                         || trashed_lib_keys.contains(&m.entry.file_key)
