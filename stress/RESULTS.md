@@ -47,3 +47,26 @@ The separate macOS catalog test indexed 10,000 temporary placeholder files in ab
   - Initial scan: **119,109.2 ms**.
   - Unchanged rescan: **1,151.4 ms**.
   - Exact duplicates: cold **3,590.8 ms** hashing **161,514,308** bytes; repeat **1,179.6 ms** with **0** bytes rehashed (both reporting **25,000** exact groups).
+
+## Performance audit after v0.4.69
+
+Apple M4, release-mode Rust and isolated headless Chrome. No personal catalog
+or media was used. These are workload-specific observations, not latency promises.
+
+| Path | Before | After | Scope |
+| --- | ---: | ---: | --- |
+| Read hash-cache statistics | 6.82 ms | 0.004 ms | Median across 11 calls with 50,000 entries; warm unchanged cache vs aggregate |
+| Load rows for exact-duplicate scan | 28.4 ms | 5.6 ms | Median across 7 reads of 5,000 indexed rows; display projection vs scan projection |
+| Reserve 1,500 same-basename outputs | 433 ms | 45 ms | Same simulated batch in both modes; exact output-path set preserved |
+| Exact-duplicate scan, cold | 5.27 s | 2.80–4.67 s | One baseline and two candidate runs; 50,000 physical short H.264 clips, identical 25,000 groups and 161,514,308 bytes hashed |
+| Exact-duplicate scan, repeat | 1.72 s | 0.48–0.87 s | Same fixture, 25,000 groups, zero bytes rehashed in all runs |
+
+The 50,000-clip measurements were separate, not interleaved paired runs;
+other local work can affect wall time. They do not measure the speed of
+verifying or deleting a large output on an external drive. The browser mock's
+50,000-row Encode list rendered 17 rows initially, found and selected the
+last record, and loaded 1,700 rows by the end of the rank jumps. It does
+not measure OS WebView or storage latency. The import progress regression
+exercises a synthetic burst and the real staged scanner callback, confirming
+that discovery, preparation and loading report their own counts, including
+the final count without an unbounded stream of UI updates.
