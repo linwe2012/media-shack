@@ -34,3 +34,49 @@ export function createComparisonPainter(
     },
   };
 }
+
+/** Observe presentation, not the monitor refresh rate. In older WebViews a
+ * decoded-frame counter is preferable to a clock which advances on stalls. */
+export function watchComparisonFrames(videos: HTMLVideoElement[], invalidate: () => void) {
+  let active = true;
+  if (videos.every(v => typeof v.requestVideoFrameCallback === "function"
+    && typeof v.cancelVideoFrameCallback === "function")) {
+    const tickets = videos.map((video, index) => {
+      const next = () => {
+        if (!active) return;
+        tickets[index] = video.requestVideoFrameCallback(next);
+        invalidate();
+      };
+      return video.requestVideoFrameCallback(next);
+    });
+    return () => {
+      active = false;
+      videos.forEach((video, i) => video.cancelVideoFrameCallback(tickets[i]));
+    };
+  }
+  const mark = (v: HTMLVideoElement) =>
+    v.getVideoPlaybackQuality?.().totalVideoFrames
+      || (v as HTMLVideoElement & { webkitDecodedFrameCount?: number }).webkitDecodedFrameCount
+      || v.currentTime;
+  const previous = videos.map(mark);
+  let last = -Infinity;
+  const check = (now: number) => {
+    if (!active) return;
+    if (now - last >= 80) {
+      last = now;
+      let changed = false;
+      for (let i = 0; i < videos.length; i++) {
+        const current = mark(videos[i]);
+        changed ||= previous[i] !== current;
+        previous[i] = current;
+      }
+      if (changed) invalidate();
+    }
+    ticket = requestAnimationFrame(check);
+  };
+  let ticket = requestAnimationFrame(check);
+  return () => {
+    active = false;
+    cancelAnimationFrame(ticket);
+  };
+}

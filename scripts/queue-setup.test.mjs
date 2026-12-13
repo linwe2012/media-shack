@@ -485,3 +485,87 @@ test('import counters start at zero after discovery and show the current phase',
   assert.deepEqual(importProgressView({ ...progress, phase: 'loading', total: 9000, probed: 9000 }),
     { done: 9000, total: 9000, phase: 'Loading', percent: 100 });
 });
+
+test('comparison heatmap is byte-exact through all nonsaturated RGB differences and gain boundaries', async () => {
+  const { colorDifference, readDifference } = await server.ssrLoadModule('/src/preview/compare-difference.ts');
+  const { sampleHeatmapColor } = await server.ssrLoadModule('/src/preview/compare-helpers.ts');
+  let reads = 0;
+  const ctx = {
+    drawImage() {},
+    getImageData() {
+      const rgb = ++reads === 1 ? [30, 0, 200, 128] : [100, 26, 171, 254];
+      return { data: Uint8ClampedArray.from(rgb) };
+    },
+  };
+  const still = readDifference(ctx, {}, {}, 1, 1);
+  assert.deepEqual([...colorDifference(still, false, 4).data], [255, 104, 116, 255]);
+  colorDifference(still, true, 8);
+  assert.deepEqual([...colorDifference(still, false, 4).data], [255, 104, 116, 255]);
+  assert.equal(reads, 2, 'recoloring must not read another frame');
+  for (const gain of [4, 8, 16]) {
+    const size = Math.ceil(255 / (0.65 * gain)) + 1;
+    const raw = new Uint8ClampedArray(size ** 3 * 4 + 4);
+    const expected = new Uint8ClampedArray(raw.length);
+    for (let j = 0; j < size ** 3; j++) {
+      const r = Math.floor(j / (size * size)), g = Math.floor(j / size) % size, b = j % size;
+      const i = 4 * j;
+      raw[i] = r; raw[i + 1] = g; raw[i + 2] = b;
+      const err = Math.max(0.114 * b + 0.587 * g + 0.299 * r, Math.max(r, g, b) * 0.65);
+      const [hr, hg, hb] = sampleHeatmapColor(Math.min(1, err * gain / 255));
+      expected[i] = hr; expected[i + 1] = hg; expected[i + 2] = hb; expected[i + 3] = 255;
+    }
+    raw.fill(255, raw.length - 4);
+    expected.fill(255, expected.length - 4);
+    const frame = { raw, output: { data: new Uint8ClampedArray(raw.length) } };
+    const actual = colorDifference(frame, true, gain).data;
+    const mismatch = Buffer.compare(Buffer.from(actual.buffer), Buffer.from(expected.buffer));
+    assert.equal(mismatch, 0, 'gain ' + gain + ' must preserve every channel');
+  }
+});
+
+test('video presentation callbacks stop on teardown, and older WebViews skip unchanged decoded frames', async () => {
+  const { watchComparisonFrames } = await server.ssrLoadModule('/src/preview/compare-paint.ts');
+  let draws = 0;
+  const handles = new Map();
+  let next = 0;
+  const request = callback => { handles.set(++next, callback); return next; };
+  const cancel = id => { handles.delete(id); };
+  const video = { requestVideoFrameCallback: request, cancelVideoFrameCallback: cancel };
+  const stop = watchComparisonFrames([video, video], () => draws++);
+  const frame = handles.get(1);
+  handles.delete(1);
+  frame();
+  assert.equal(draws, 1);
+  assert.equal(handles.size, 2);
+  stop();
+  frame();
+  assert.equal(draws, 1);
+  assert.equal(handles.size, 0);
+
+  const prevRequest = globalThis.requestAnimationFrame, prevCancel = globalThis.cancelAnimationFrame;
+  globalThis.requestAnimationFrame = request;
+  globalThis.cancelAnimationFrame = cancel;
+  try {
+    const clock = { currentTime: 1 }, counters = { frames: 1, currentTime: 1,
+      getVideoPlaybackQuality() { return { totalVideoFrames: this.frames }; } };
+    const end = watchComparisonFrames([counters, clock], () => draws++);
+    const tick = now => { const f = handles.get(next); handles.delete(next); f(now); };
+    counters.currentTime = 2;
+    tick(20);
+    tick(120);
+    assert.equal(draws, 1, 'a stalled frame is not a new frame');
+    counters.frames++;
+    tick(220);
+    assert.equal(draws, 2);
+    clock.currentTime++;
+    tick(320);
+    assert.equal(draws, 3);
+    end();
+    assert.equal(handles.size, 0);
+  } finally {
+    if (prevRequest) globalThis.requestAnimationFrame = prevRequest;
+    else delete globalThis.requestAnimationFrame;
+    if (prevCancel) globalThis.cancelAnimationFrame = prevCancel;
+    else delete globalThis.cancelAnimationFrame;
+  }
+});

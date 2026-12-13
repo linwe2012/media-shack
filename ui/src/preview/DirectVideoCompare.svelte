@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { createComparisonPainter } from './compare-paint';
+  import { createComparisonPainter, watchComparisonFrames } from './compare-paint';
+  import { colorDifference, readDifference, type DifferenceFrame } from './compare-difference';
   import SegmentedControl from '../components/SegmentedControl.svelte';
   import { formatDuration } from '../format-media';
   import ComparisonPane from './ComparisonPane.svelte';
@@ -9,7 +10,7 @@
   type CompareLayout = 'split' | 'sbs' | 'wipe';
   type DeltaMode = 'off' | 'rgb' | 'heatmap';
 
-  import { computeWipePercentFromPointer, sampleHeatmapColor } from './compare-helpers';
+  import { computeWipePercentFromPointer } from './compare-helpers';
 
   let { jobId, duration, live, onFallback }: {
     jobId: string;
@@ -37,10 +38,23 @@
   let error = $state('');
   const painter = createComparisonPainter(paint);
   let failed = false;
+  let still: DifferenceFrame | undefined;
+
+  function releaseVideo(el: HTMLVideoElement) {
+    // Wipe replaces both elements. Removing a node alone can keep a source
+    // and its decoder alive until collection, even after closing the preview.
+    return { destroy() {
+      still = undefined;
+      el.pause();
+      el.removeAttribute('src');
+      el.load();
+    } };
+  }
 
   const sourceUrl = $derived(`${proto}/job/${encodeURIComponent(jobId)}`);
   const outputUrl = $derived(`${proto}/output/${encodeURIComponent(jobId)}`);
   const showDelta = $derived(layout === 'split' && deltaMode !== 'off');
+  const deltaVisible = $derived(showDelta && (!solo || solo === 'delta'));
 
   function fallback(reason: string) {
     if (failed) return;
@@ -109,7 +123,8 @@
   }
 
   function paint() {
-    if (!showDelta || !canvas || !original || !encoded || original.readyState < 2 || encoded.readyState < 2) return;
+    if (!deltaVisible || !canvas || !original || !encoded || original.seeking || encoded.seeking
+      || original.readyState < 2 || encoded.readyState < 2) return;
     try {
       const sourceWidth = encoded.videoWidth;
       const sourceHeight = encoded.videoHeight;
@@ -122,34 +137,10 @@
       }
       const ctx = canvas.getContext('2d', { willReadFrequently: true });
       if (!ctx) return;
-      ctx.drawImage(original, 0, 0, w, h);
-      const a = ctx.getImageData(0, 0, w, h);
-      ctx.drawImage(encoded, 0, 0, w, h);
-      const b = ctx.getImageData(0, 0, w, h);
-      if (deltaMode === 'heatmap') {
-        for (let i = 0; i < b.data.length; i += 4) {
-          const dr = Math.abs(a.data[i] - b.data[i]);
-          const dg = Math.abs(a.data[i + 1] - b.data[i + 1]);
-          const db = Math.abs(a.data[i + 2] - b.data[i + 2]);
-          const lumaDiff = 0.114 * db + 0.587 * dg + 0.299 * dr;
-          const maxCh = Math.max(db, dg, dr);
-          const err = Math.max(lumaDiff, maxCh * 0.65);
-          const t = Math.min(1, Math.max(0, (err * gain) / 255));
-          const [hr, hg, hb] = sampleHeatmapColor(t);
-          b.data[i] = hr;
-          b.data[i + 1] = hg;
-          b.data[i + 2] = hb;
-          b.data[i + 3] = 255;
-        }
-      } else {
-        for (let i = 0; i < b.data.length; i += 4) {
-          b.data[i] = Math.min(255, Math.abs(a.data[i] - b.data[i]) * gain);
-          b.data[i + 1] = Math.min(255, Math.abs(a.data[i + 1] - b.data[i + 1]) * gain);
-          b.data[i + 2] = Math.min(255, Math.abs(a.data[i + 2] - b.data[i + 2]) * gain);
-          b.data[i + 3] = 255;
-        }
-      }
-      ctx.putImageData(b, 0, 0);
+      const frame = !playing && still && still.output.width === w && still.output.height === h
+        ? still : readDifference(ctx, original, encoded, w, h);
+      still = playing ? undefined : frame;
+      ctx.putImageData(colorDifference(frame, deltaMode === 'heatmap', gain), 0, 0);
     } catch (e) {
       fallback(`Native video comparison is unavailable: ${String(e)}`);
     }
@@ -158,6 +149,9 @@
   function seek(t: number) {
     if (!original || !encoded) return;
     const next = Math.max(0, Math.min(maxTime, t));
+    if (!live && original.readyState >= 2 && encoded.readyState >= 2
+      && original.currentTime === next && encoded.currentTime === next) return;
+    still = undefined;
     timestamp = next;
     original.currentTime = next;
     encoded.currentTime = next;
@@ -168,11 +162,14 @@
     if (playing) {
       original.pause(); encoded.pause(); playing = false;
     } else {
+      const left = original, right = encoded;
+      still = undefined;
       try {
-        original.currentTime = encoded.currentTime;
-        await Promise.all([original.play(), encoded.play()]);
-        playing = true;
+        if (left.currentTime !== right.currentTime) left.currentTime = right.currentTime;
+        await Promise.all([left.play(), right.play()]);
+        if (left.isConnected && right.isConnected) playing = true;
       } catch (e) {
+        if (!left.isConnected || !right.isConnected) return;
         fallback(`This format cannot be played by the native video decoder: ${String(e)}`);
       }
     }
@@ -183,24 +180,32 @@
   });
 
   $effect(() => {
-    if (!showDelta || !canvas || !original || !encoded) return;
-    const videos = [original, encoded];
-    // A seek, a new source, a changed gain or a layout toggle invalidates a still.
+    if (!original || !encoded) return;
     void sourceUrl;
     void outputUrl;
+    const videos = [original, encoded];
+    const changed = () => {
+      still = undefined;
+      if (deltaVisible) painter.invalidate();
+    };
+    still = undefined;
+    const events = ['loadeddata', 'seeked', 'resize'];
+    for (const v of videos) for (const name of events) v.addEventListener(name, changed);
+    return () => {
+      for (const v of videos) for (const name of events) v.removeEventListener(name, changed);
+      still = undefined;
+    };
+  });
+
+  $effect(() => {
+    if (!deltaVisible || !canvas || !original || !encoded) return;
     void deltaMode;
     void gain;
     void zoom;
-    for (const video of videos) {
-      video.addEventListener('loadeddata', painter.invalidate);
-      video.addEventListener('seeked', painter.invalidate);
-    }
-    painter.start(playing);
+    painter.start(false);
+    const stop = playing ? watchComparisonFrames([original, encoded], painter.invalidate) : null;
     return () => {
-      for (const video of videos) {
-        video.removeEventListener('loadeddata', painter.invalidate);
-        video.removeEventListener('seeked', painter.invalidate);
-      }
+      stop?.();
       painter.stop();
     };
   });
@@ -291,6 +296,7 @@
       }}
     >
       <video
+        use:releaseVideo
         bind:this={original}
         src={sourceUrl}
         muted
@@ -302,6 +308,7 @@
         style="width:100%;max-height:420px;object-fit:contain;display:block;pointer-events:none;"
       ></video>
       <video
+        use:releaseVideo
         bind:this={encoded}
         src={outputUrl}
         muted
@@ -326,6 +333,7 @@
   <div id="lp-grid" class="compare-grid" class:cols-3={showDelta} class:has-solo={Boolean(solo)}>
     <ComparisonPane id="lp-pane-orig" title="Reference (Original)" {zoom} hidden={false} solo={solo === 'orig'} toggleSolo={() => toggleSolo('orig')}>
       <video
+        use:releaseVideo
         bind:this={original}
         src={sourceUrl}
         muted
@@ -339,6 +347,7 @@
     </ComparisonPane>
     <ComparisonPane id="lp-pane-enc" title={live ? 'Test (Encoded Live)' : 'Test (Encoded Output)'} {zoom} hidden={false} solo={solo === 'enc'} toggleSolo={() => toggleSolo('enc')}>
       <video
+        use:releaseVideo
         bind:this={encoded}
         src={outputUrl}
         muted
