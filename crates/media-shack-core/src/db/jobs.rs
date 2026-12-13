@@ -142,8 +142,9 @@ impl Database {
             .query_map([], |r| r.get::<_, String>(0))
             .map_err(|e| e.to_string())?;
         let mut out = std::collections::HashSet::new();
-        for p in rows.flatten() {
-            out.insert(p.to_ascii_lowercase());
+        for p in rows {
+            // A failed row must not silently free a reserved output name.
+            out.insert(p.map_err(|e| e.to_string())?.to_ascii_lowercase());
         }
         Ok(out)
     }
@@ -471,11 +472,11 @@ impl Database {
         Self::collect_jobs(&mut stmt, [])
     }
 
-    /// Fast indexed check for `(has_waiting_ready, has_unconsented_waiting)` in an Encode tab,
-    /// avoiding full-queue row deserialization during startup reconciliation.
-    pub fn queue_launch_readiness_flags(&self, queue_id: &str) -> Result<(bool, bool), String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let has_waiting_ready: bool = conn
+    fn has_waiting_jobs_locked(
+        conn: &rusqlite::Connection,
+        queue_id: &str,
+    ) -> Result<bool, String> {
+        conn
             .query_row(
                 "SELECT EXISTS(
                     SELECT 1 FROM jobs
@@ -486,7 +487,20 @@ impl Database {
                 |r| r.get::<_, i64>(0),
             )
             .map(|v| v != 0)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())
+    }
+
+    /// Do not materialize every probe, recipe and plan to answer a yes/no question.
+    pub(crate) fn queue_has_waiting_jobs(&self, queue_id: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        Self::has_waiting_jobs_locked(&conn, queue_id)
+    }
+
+    /// Fast indexed check for `(has_waiting_ready, has_unconsented_waiting)` in an Encode tab,
+    /// avoiding full-queue row deserialization during startup reconciliation.
+    pub fn queue_launch_readiness_flags(&self, queue_id: &str) -> Result<(bool, bool), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let has_waiting_ready = Self::has_waiting_jobs_locked(&conn, queue_id)?;
         if !has_waiting_ready {
             return Ok((false, false));
         }

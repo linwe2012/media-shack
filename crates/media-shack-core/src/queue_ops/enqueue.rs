@@ -831,11 +831,7 @@ pub(crate) fn dequeue_jobs_with_progress_in_db(
     }
     for qid in touched_queues {
         if let Ok(Some(mut q)) = db.get_queue(&qid) {
-            let still_ready = db
-                .list_jobs_for_queue(&qid)?
-                .iter()
-                .any(|j| matches!(j.status, JobStatus::Ready | JobStatus::Queued));
-            if !still_ready && q.is_running {
+            if q.is_running && !db.queue_has_waiting_jobs(&qid)? {
                 q.is_running = false;
                 q.pause_after_current = false;
                 q.waiting_reason = None;

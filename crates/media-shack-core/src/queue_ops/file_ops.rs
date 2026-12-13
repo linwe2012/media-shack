@@ -565,12 +565,7 @@ pub fn batch_resolve_staged_publish_in_scheduler(
         apply_output_regex_to_stem("check", &custom_cfg)?;
     }
 
-    let mut reserved: HashSet<String> = sched
-        .db
-        .list_all_jobs()?
-        .into_iter()
-        .map(|j| j.destination_path.to_ascii_lowercase())
-        .collect();
+    let mut reserved = sched.db.list_all_destination_paths()?;
 
     let total = job_ids.len();
     let mut succeeded = 0usize;
@@ -1927,11 +1922,7 @@ pub fn delete_job_sources_in_scheduler(
 
     for qid in touched_queues {
         if let Ok(Some(mut q)) = db.get_queue(&qid) {
-            let still_ready = db
-                .list_jobs_for_queue(&qid)?
-                .iter()
-                .any(|j| matches!(j.status, JobStatus::Ready | JobStatus::Queued));
-            if !still_ready && q.is_running {
+            if q.is_running && !db.queue_has_waiting_jobs(&qid)? {
                 q.is_running = false;
                 q.pause_after_current = false;
                 q.waiting_reason = None;

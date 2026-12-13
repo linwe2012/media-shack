@@ -196,6 +196,68 @@ fn dequeue_progress_counts_hash_bytes_and_preserves_review_guards() {
 }
 
 #[test]
+fn dequeue_checks_only_waiting_jobs_in_running_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::in_memory().unwrap();
+    let mut q = seed_queue(&db, dir.path());
+    let other = seed_queue(&db, dir.path());
+    let ready = seed_job(&db, dir.path(), &q.id, "ready.mp4", JobStatus::Ready);
+    let queued = seed_job(&db, dir.path(), &q.id, "queued.mp4", JobStatus::Queued);
+    let idle = seed_job(&db, dir.path(), &other.id, "idle.mp4", JobStatus::Queued);
+    seed_job(&db, dir.path(), &q.id, "listed.mp4", JobStatus::Listed);
+    q.is_running = true;
+    q.pause_after_current = true;
+    db.upsert_queue(&q).unwrap();
+    for id in [&ready.id, &queued.id] {
+        assert!(db.queue_has_waiting_jobs(&q.id).unwrap());
+        assert!(db.get_queue(&q.id).unwrap().unwrap().is_running);
+        assert_eq!(dequeue_jobs_in_db(&db, std::slice::from_ref(id)).unwrap(), 1);
+    }
+    let stopped = db.get_queue(&q.id).unwrap().unwrap();
+    assert!(!stopped.is_running && !stopped.pause_after_current);
+    assert!(!db.queue_has_waiting_jobs(&q.id).unwrap());
+    assert!(db.queue_has_waiting_jobs(&other.id).unwrap());
+    assert_eq!(dequeue_jobs_in_db(&db, &[idle.id]).unwrap(), 1);
+    assert!(!db.get_queue(&other.id).unwrap().unwrap().is_running);
+}
+
+#[test]
+#[ignore = "synthetic release-mode timing; run with --ignored --nocapture"]
+fn benchmark_queue_readiness_and_reservation_queries() {
+    use std::time::Instant;
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::in_memory().unwrap();
+    let q = seed_queue(&db, dir.path());
+    let mut job = seed_job(&db, dir.path(), &q.id, "synthetic.mp4", JobStatus::Listed);
+    job.probe.as_mut().unwrap().format.tags.insert("padding".into(), "x".repeat(8192));
+    let root = job.id.clone();
+    for i in 0..5_000 {
+        job.id = format!("{root}-{i}");
+        job.destination_path = format!("Output-{i}.mkv");
+        db.upsert_job(&job).unwrap();
+    }
+    for _ in 0..3 {
+        let t = Instant::now();
+        let old = db.list_jobs_for_queue(&q.id).unwrap().iter()
+            .any(|j| matches!(j.status, JobStatus::Ready | JobStatus::Queued));
+        let old_time = t.elapsed();
+        let t = Instant::now();
+        let new = db.queue_has_waiting_jobs(&q.id).unwrap();
+        let new_time = t.elapsed();
+        assert_eq!(old, new);
+        let t = Instant::now();
+        let old: HashSet<_> = db.list_all_jobs().unwrap().into_iter()
+            .map(|j| j.destination_path.to_ascii_lowercase()).collect();
+        let old_paths = t.elapsed();
+        let t = Instant::now();
+        let new = db.list_all_destination_paths().unwrap();
+        let new_paths = t.elapsed();
+        assert_eq!(old, new);
+        eprintln!("5,001 rows: waiting {old_time:?} -> {new_time:?}, paths {old_paths:?} -> {new_paths:?}");
+    }
+}
+
+#[test]
 fn enqueue_and_dequeue_round_trip() {
     let dir = temp_test_dir("enq");
     let db = Database::open(&dir).unwrap();
