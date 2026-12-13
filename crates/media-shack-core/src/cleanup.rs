@@ -23,6 +23,52 @@ pub struct ReviewedTrashPlanPayload {
     pub queue_name: Option<String>,
     pub removal_reason: RemovalReason,
     pub items: Vec<TrashPreviewItem>,
+    // Older plans cannot tell a reviewed non-exact choice from an exact
+    // group that disappeared. Never infer permission from a missing binding.
+    #[serde(default)]
+    library_targets: HashMap<String, ReviewedLibraryTarget>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+enum ReviewedLibraryTarget {
+    NonExact,
+    Exact { group_id: String, full_blake3: String },
+}
+
+fn reviewed_library_target(
+    group: Option<&crate::duplicates::DuplicateGroup>,
+    full_blake3: Option<&str>,
+) -> Option<ReviewedLibraryTarget> {
+    let Some(group) = group else {
+        return Some(ReviewedLibraryTarget::NonExact);
+    };
+    let hash = full_blake3.filter(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))?;
+    // The UI group_id uses the first edge of a HashSet. Bind the entire
+    // exact component instead, independent of traversal order.
+    let mut edges: Vec<_> = group
+        .edges
+        .iter()
+        .map(|edge| (&edge.id, &edge.file_key_a, &edge.file_key_b))
+        .collect();
+    if edges.is_empty() {
+        return None;
+    }
+    edges.sort_unstable();
+    let group_id = blake3::hash(&serde_json::to_vec(&edges).ok()?)
+        .to_hex()
+        .to_string();
+    Some(ReviewedLibraryTarget::Exact {
+        group_id,
+        full_blake3: hash.to_owned(),
+    })
+}
+
+fn matches_library_review(
+    reviewed: Option<&ReviewedLibraryTarget>,
+    group: Option<&crate::duplicates::DuplicateGroup>,
+    catalog_hash: Option<&str>,
+) -> bool {
+    reviewed.is_some() && reviewed_library_target(group, catalog_hash).as_ref() == reviewed
 }
 
 /// Fail-closed check of Protected status across path, `(volume_id, file_id)`, and `ws_job_decisions`.
@@ -1392,6 +1438,7 @@ pub fn preview_guarded_trash(
         db.get_workspace_json_strict("ws_tab_dedupe_groups")?;
 
     let mut preview_items = Vec::new();
+    let mut library_targets = HashMap::new();
     let mut total_bytes = 0u64;
     let mut eligible_count = 0usize;
     let mut blocked_count = 0usize;
@@ -1405,7 +1452,7 @@ pub fn preview_guarded_trash(
                 .into_iter()
                 .map(|e| (e.file_key.clone(), e))
                 .collect();
-            let groups = crate::duplicates::list_duplicate_groups(db, None)?;
+            let groups = crate::duplicates::list_duplicate_groups(db, Some("exact"))?;
 
             for fk in item_ids {
                 let Some(entry) = entry_map.get(fk) else {
@@ -1494,8 +1541,11 @@ pub fn preview_guarded_trash(
                     let containing = groups
                         .iter()
                         .find(|g| g.members.iter().any(|m| &m.entry.file_key == fk));
-                    if let Some(grp) = containing {
-                        if grp.match_kind == "exact" {
+                    if let Some(binding) =
+                        reviewed_library_target(containing, entry.blake3_hash.as_deref())
+                    {
+                        library_targets.insert(fk.clone(), binding);
+                        if let Some(grp) = containing {
                             let target_keys: HashSet<&str> =
                                 item_ids.iter().map(|s| s.as_str()).collect();
                             let has_distinct_survivor = grp.members.iter().any(|m| {
@@ -1517,6 +1567,9 @@ pub fn preview_guarded_trash(
                                 block_reason = Some("Cannot remove: no distinct accessible exact copy would survive outside selection.".to_string());
                             }
                         }
+                    } else {
+                        elig = false;
+                        block_reason = Some("Exact copy identity or full hash is unavailable; refresh the duplicate scan.".to_string());
                     }
                 }
                 if elig {
@@ -1768,6 +1821,7 @@ pub fn preview_guarded_trash(
         queue_name: queue_name.clone(),
         removal_reason: reason,
         items: preview_items.clone(),
+        library_targets,
     };
     let payload_json = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
     db.save_reviewed_plan(&plan_id, "trash", queue_id, &payload_json)?;
@@ -1831,7 +1885,7 @@ pub fn execute_guarded_trash_plan(
         }
     }
     let lib_dup_groups = if plan.removal_reason == RemovalReason::LibraryDuplicateCopy {
-        crate::duplicates::list_duplicate_groups(db, Some("exact")).unwrap_or_default()
+        crate::duplicates::list_duplicate_groups(db, Some("exact"))?
     } else {
         Vec::new()
     };
@@ -2008,31 +2062,35 @@ pub fn execute_guarded_trash_plan(
 
         // Re-verify last exact duplicate copy immediately before Trash in case survivor changed mid-batch
         if plan.removal_reason == RemovalReason::LibraryDuplicateCopy {
-            if let Some(grp) = lib_dup_groups.iter().find(|g| {
+            let group = lib_dup_groups.iter().find(|g| {
                 g.match_kind == "exact" && g.members.iter().any(|m| m.entry.file_key == it.item_id)
-            }) {
-                let my_blake3 = grp
-                    .members
+            });
+            let my_blake3 = group.and_then(|grp| {
+                grp.members
                     .iter()
                     .find(|m| m.entry.file_key == it.item_id)
-                    .and_then(|m| m.entry.blake3_hash.as_deref());
-                // Preserve the exact identity approved in preview. Pass the catalog's
-                // full hash to the fd-based Trash helper so it verifies the target
-                // immediately before moving it, without hashing large files twice.
-                let Some(expected_hash) = my_blake3.filter(|_| {
-                    live_fp.volume_id == it.volume_id && live_fp.file_id == it.file_id
-                }) else {
-                    failed_count += 1;
-                    outcomes.push(TrashItemOutcome {
-                        item_id: it.item_id.clone(),
-                        filename: it.filename.clone(),
-                        path: it.path.clone(),
-                        moved: false,
-                        error: Some("Exact duplicate target changed or could not be verified; left untouched.".to_string()),
-                    });
-                    continue;
-                };
-                live_fp.full_blake3 = Some(expected_hash.to_string());
+                    .and_then(|m| m.entry.blake3_hash.as_deref())
+            });
+            let reviewed = plan.library_targets.get(&it.item_id);
+            if !matches_library_review(reviewed, group, my_blake3)
+                || (group.is_some()
+                    && (live_fp.volume_id != it.volume_id || live_fp.file_id != it.file_id))
+            {
+                failed_count += 1;
+                outcomes.push(TrashItemOutcome {
+                    item_id: it.item_id.clone(),
+                    filename: it.filename.clone(),
+                    path: it.path.clone(),
+                    moved: false,
+                    error: Some("Duplicate group, target or full hash changed or was not reviewed; preview again. File left untouched.".to_string()),
+                });
+                continue;
+            }
+            if let (Some(grp), Some(ReviewedLibraryTarget::Exact { full_blake3, .. })) =
+                (group, reviewed)
+            {
+                // The fd-based helper verifies the *reviewed* target digest immediately before Trash.
+                live_fp.full_blake3 = Some(full_blake3.clone());
                 let has_survivor = grp.members.iter().any(|m| {
                     if m.entry.file_key == it.item_id
                         || trashed_lib_keys.contains(&m.entry.file_key)
@@ -2044,7 +2102,7 @@ pub fn execute_guarded_trash_plan(
                     capture_file_identity_with_blake3(sp)
                         .map(|sfp| {
                             (sfp.volume_id != live_fp.volume_id || sfp.file_id != live_fp.file_id)
-                                && sfp.full_blake3.as_deref() == my_blake3
+                                && sfp.full_blake3.as_deref() == Some(full_blake3.as_str())
                         })
                         .unwrap_or(false)
                 });
@@ -2197,6 +2255,45 @@ pub fn execute_guarded_trash_plan(
 mod tests {
     use super::*;
     use crate::platform::capture_file_identity;
+
+    #[test]
+    fn library_trash_binds_exact_group_and_digest_and_rejects_unreviewed_fallbacks() {
+        use crate::catalog::{add_library_root, scan_library_root};
+        use crate::duplicates::{list_duplicate_groups, run_full_duplicate_scan};
+        use std::sync::{atomic::AtomicBool, Arc};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::in_memory().unwrap();
+        for name in ["one.mp4", "two.mp4", "three.mp4"] {
+            std::fs::write(dir.path().join(name), vec![b'V'; 16_384]).unwrap();
+        }
+        let root = add_library_root(&db, dir.path(), None, true, vec![], false, 1).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        scan_library_root(&db, &root.id, None, None, &cancel, None).unwrap();
+        run_full_duplicate_scan(&db, None, true, false, &cancel).unwrap();
+        let mut group = list_duplicate_groups(&db, Some("exact")).unwrap().pop().unwrap();
+        let key = group.members[0].entry.file_key.clone();
+        let hash = group.members[0].entry.blake3_hash.clone().unwrap();
+        let preview = preview_guarded_trash(
+            &db, None, std::slice::from_ref(&key), RemovalReason::LibraryDuplicateCopy,
+        ).unwrap();
+        // Inspect the stored approval, without moving files or requiring OS Trash support.
+        let (_, json) = db.take_reviewed_plan(&preview.plan_id, "trash").unwrap();
+        let payload: ReviewedTrashPlanPayload = serde_json::from_str(&json).unwrap();
+        let reviewed = payload.library_targets.get(&key);
+        group.edges.reverse();
+        assert!(matches_library_review(reviewed, Some(&group), Some(&hash)));
+        assert!(!matches_library_review(reviewed, None, None));
+        assert!(!matches_library_review(reviewed, Some(&group), None));
+        let changed = "0".repeat(64);
+        assert!(!matches_library_review(reviewed, Some(&group), Some(&changed)));
+        group.edges[0].id.push_str("-rescanned");
+        assert!(!matches_library_review(reviewed, Some(&group), Some(&hash)));
+        assert!(!matches_library_review(None, None, None));
+        let manual = reviewed_library_target(None, None);
+        assert!(matches_library_review(manual.as_ref(), None, None));
+        assert!(!matches_library_review(manual.as_ref(), Some(&group), Some(&hash)));
+    }
 
     fn make_queue(id: &str, order: i32) -> QueueTab {
         QueueTab {
