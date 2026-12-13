@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { createLatestFrameRequest } from './latest-frame';
   import { formatBytes, formatDuration } from '../format-media';
   import ComparisonPane from './ComparisonPane.svelte';
   import type { ComparisonPane as Pane, FrameComparison, SamplePreviewState } from './preview-types';
@@ -26,7 +27,9 @@
   let error = $state('');
   let original = $state<HTMLVideoElement>();
   let encoded = $state<HTMLVideoElement>();
+  const reads = createLatestFrameRequest<FrameComparison>();
   let requestVersion = 0;
+  let loading = $state(false);
   let sampleVersion = 0;
 
   const proto = navigator.userAgent.includes('Windows') ? 'http://preview.localhost' : 'preview://localhost';
@@ -36,6 +39,8 @@
   function acceptSample(next: SamplePreviewState | null) {
     ++sampleVersion;
     ++requestVersion;
+    reads.reset();
+    loading = false;
     sample = next;
     seek = 0;
     frames = null;
@@ -52,6 +57,7 @@
     });
     return () => {
       destroyed = true;
+      reads.reset();
       ++requestVersion;
       ++sampleVersion;
       void unlisten.then((stop) => stop(), () => {});
@@ -80,23 +86,24 @@
     original?.pause();
     encoded?.pause();
     const version = ++requestVersion;
+    const args = {
+      sourcePath, encodedPath: ready.encoded_sample_path,
+      origTs: ready.start_secs + seek, encTs: seek,
+      fullResolution: zoom, includeDelta: showDelta, deltaGain: gain,
+    };
+    loading = true;
     try {
-      const next = await invoke<FrameComparison>('get_sample_comparison_pair', {
-        sourcePath,
-        encodedPath: ready.encoded_sample_path,
-        origTs: ready.start_secs + seek,
-        encTs: seek,
-        fullResolution: zoom,
-        includeDelta: showDelta,
-        deltaGain: gain,
-      });
-      if (version !== requestVersion) return;
+      const next = await reads.request(JSON.stringify(args),
+        () => invoke<FrameComparison>('get_sample_comparison_pair', args));
+      if (version !== requestVersion || !next) return;
       frames = next;
       frameMode = true;
       error = '';
       if (solo === 'delta' && !next.delta_data_url) solo = null;
     } catch (reason) {
       if (version === requestVersion) error = String(reason);
+    } finally {
+      if (version === requestVersion) loading = false;
     }
   }
 
@@ -113,7 +120,7 @@
 
   function updateSeek(value: number) {
     seek = value;
-    if (frameMode || showDelta) {
+    if (frameMode || showDelta || loading) {
       void loadFrames();
     } else {
       if (original?.readyState) original.currentTime = value;
@@ -126,6 +133,8 @@
     if (showDelta) void loadFrames();
     else {
       ++requestVersion;
+      reads.reset();
+      loading = false;
       if (solo === 'delta') solo = null;
     }
   }
@@ -135,6 +144,8 @@
     if (zoom || showDelta) void loadFrames();
     else {
       ++requestVersion;
+      reads.reset();
+      loading = false;
       frameMode = false;
       updateSeek(seek);
     }
@@ -158,10 +169,10 @@
 {:else if sample?.status === 'failed'}
   <div class="banner-card warn" role="status">{sample.error || 'Sample failed'}</div>
 {:else if ready}
-  <p><strong>Sample ready:</strong> {formatBytes(ready.measured_bytes)}{ready.elapsed_secs != null ? ` in ${ready.elapsed_secs.toFixed(1)}s` : ''}{ready.projected_bytes ? ` · Projected full file: ${formatBytes(ready.projected_bytes)} (~${formatDuration(ready.projected_secs)})` : ''}</p>
+  <p><strong role="status">{loading ? 'Decoding frames…' : 'Sample ready:'}</strong> {formatBytes(ready.measured_bytes)}{ready.elapsed_secs != null ? ` in ${ready.elapsed_secs.toFixed(1)}s` : ''}{ready.projected_bytes ? ` · Projected full file: ${formatBytes(ready.projected_bytes)} (~${formatDuration(ready.projected_secs)})` : ''}</p>
   {#key ready}
     <div class="inline-row" style="gap:8px;margin-bottom:8px;flex-wrap:wrap;">
-      <button id="cmp-play" class="btn btn-sm" type="button" disabled={frameMode} onclick={togglePlay}>Play / Pause</button>
+      <button id="cmp-play" class="btn btn-sm" type="button" disabled={frameMode || loading} onclick={togglePlay}>Play / Pause</button>
       <input id="cmp-seek" type="range" min="0" max={ready.duration_secs} step="0.2" value={seek} aria-label="Compare at timestamp" oninput={(e) => updateSeek(e.currentTarget.valueAsNumber)} style="flex:1;min-width:120px;" />
       <button id="cmp-zoom" class="btn btn-sm" type="button" onclick={toggleZoom}>{zoom ? 'Fit' : '100%'}</button>
       <button id="cmp-frames" class="btn btn-sm" type="button" onclick={loadFrames}>Exact frames</button>
@@ -178,7 +189,7 @@
         <span id="cmp-delta-stats" class="muted tabular-nums" style:font-size="11px">Diff MAE {frames?.mae_pct?.toFixed(2) ?? '—'}% · PSNR {frames?.psnr_db?.toFixed(1) ?? '—'} dB</span>
       {/if}
     </div>
-    <div id="cmp-grid" class="compare-grid" class:cols-3={deltaVisible} class:has-solo={Boolean(solo)}>
+    <div id="cmp-grid" aria-busy={loading} class="compare-grid" class:cols-3={deltaVisible} class:has-solo={Boolean(solo)}>
       <ComparisonPane id="pane-cmp-orig" title="Reference (Original)" {zoom} solo={solo === 'orig'} toggleSolo={() => toggleSolo('orig')}>
         <video id="vid-orig" class:hidden={frameMode} src={`${proto}/${encodeURIComponent(`${jobId}/original_sample.mp4`)}`} bind:this={original} controls muted playsinline onerror={loadFrames}></video>
         {#if frames?.orig_data_url && frameMode}<img id="img-orig" src={frames.orig_data_url} alt="Original comparison frame" />{/if}

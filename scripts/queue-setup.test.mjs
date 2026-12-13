@@ -486,6 +486,55 @@ test('import counters start at zero after discovery and show the current phase',
     { done: 9000, total: 9000, phase: 'Loading', percent: 100 });
 });
 
+test('frame decoder admits one running and one latest seek; errors and duplicate requests never stall it', async () => {
+  const { createLatestFrameRequest } = await server.ssrLoadModule('/src/preview/latest-frame.ts');
+  const queue = createLatestFrameRequest();
+  const started = [], releases = [];
+  let running = 0, peak = 0;
+  const load = n => queue.request(String(n), async () => {
+    started.push(n);
+    peak = Math.max(peak, ++running);
+    try { return await new Promise((ok, fail) => { releases.push({ ok, fail }); }); }
+    finally { running--; }
+  });
+  const first = load(1);
+  await Promise.resolve();
+  assert.equal(load(1), first);
+  const skip = Array.from({ length: 58 }, (_, n) => load(n + 2));
+  const last = load(60);
+  assert.deepEqual(await Promise.all(skip), Array(58).fill(undefined));
+  assert.deepEqual(started, [1]);
+  releases[0].fail(new Error('old seek failed'));
+  await assert.rejects(first, /old seek failed/);
+  assert.deepEqual(started, [1, 60]);
+  releases[1].ok('last frame');
+  assert.equal(await last, 'last frame');
+  assert.equal(peak, 1);
+  const burst = Array.from({ length: 60 }, (_, n) => load(n));
+  await Promise.resolve();
+  assert.deepEqual(started, [1, 60, 59]);
+  releases[2].ok('newest');
+  assert.equal((await Promise.all(burst)).at(-1), 'newest');
+});
+
+test('frame decoder discards queued and late work on reset even for identical input in a new session', async () => {
+  const { createLatestFrameRequest } = await server.ssrLoadModule('/src/preview/latest-frame.ts');
+  const queue = createLatestFrameRequest();
+  let resolveOld;
+  const old = queue.request('same', () => new Promise(ok => { resolveOld = ok; }));
+  await Promise.resolve();
+  const superseded = queue.request('outdated', () => assert.fail('ran a canceled decode'));
+  queue.reset();
+  assert.equal(await old, undefined);
+  assert.equal(await superseded, undefined);
+  const reopened = queue.request('same', async () => 'new frame');
+  resolveOld('stale frame');
+  assert.equal(await reopened, 'new frame');
+  const pending = queue.request('closing', () => assert.fail('started after unmount'));
+  queue.reset();
+  assert.equal(await pending, undefined);
+});
+
 test('comparison heatmap is byte-exact through all nonsaturated RGB differences and gain boundaries', async () => {
   const { colorDifference, readDifference } = await server.ssrLoadModule('/src/preview/compare-difference.ts');
   const { sampleHeatmapColor } = await server.ssrLoadModule('/src/preview/compare-helpers.ts');

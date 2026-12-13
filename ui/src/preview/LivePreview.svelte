@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { createLatestFrameRequest } from './latest-frame';
+  import { colorDifference, readDifference, type DifferenceFrame } from './compare-difference';
   import type { JobProgressEvent } from '../app-domain';
   import SegmentedControl from '../components/SegmentedControl.svelte';
   import { formatBytes, formatDuration } from '../format-media';
@@ -18,7 +19,7 @@
   type CompareLayout = 'split' | 'sbs' | 'wipe';
   type DeltaMode = 'off' | 'rgb' | 'heatmap';
 
-  import { computeWipePercentFromPointer, sampleHeatmapColor } from './compare-helpers';
+  import { computeWipePercentFromPointer } from './compare-helpers';
 
   let { jobId, duration, progress, jobStatus }: {
     jobId: string;
@@ -42,6 +43,14 @@
   let wipeDragging = $state(false);
   let wipeStageEl = $state<HTMLDivElement | null>(null);
   let heatmapCanvas = $state<HTMLCanvasElement | null>(null);
+  let originalImage = $state<HTMLImageElement>();
+  let encodedImage = $state<HTMLImageElement>();
+  let heatmapError = $state('');
+  let heatmap: { orig: string; enc: string; zoom: boolean; frame: DifferenceFrame } | undefined;
+  const stillReads = createLatestFrameRequest<FrameComparison>();
+  const liveReads = createLatestFrameRequest<LiveComparison>();
+  let displayed: { timestamp: number; zoom: boolean; gain: number | null } | undefined;
+  let session = 0;
   let pinned = $state<number | null>(null);
   let staticTs = $state(0);
   let scrubbing = $state(false);
@@ -93,7 +102,7 @@
     }
     if (mode === 'finished') {
       if (error) items.push(error);
-      else if (loadingStatic && !staticPair) items.push('Decoding Original, Encoded & Delta frames…');
+      else if (loadingStatic) items.push('Decoding Original, Encoded & Delta frames…');
       else items.push(`Finished Output · ${formatDuration(position)}${totalDuration > 0 ? ` / ${formatDuration(totalDuration)}` : ''}`);
       if (deltaMode !== 'off' && maePct != null) {
         items.push(`MAE ${maePct.toFixed(2)}% · PSNR ${psnrDb?.toFixed(1) ?? '—'} dB`);
@@ -139,10 +148,26 @@
     deltaMode = next;
     if (next === 'off' && solo === 'delta') solo = null;
     if (next !== 'off' && layout !== 'split') layout = 'split';
-    ++version;
-    if (mode === 'finished') void loadFinishedFrame();
-    else if (snapshotOnly) void seek(pinned);
-    else void poll();
+    refreshVisualization();
+  }
+
+  function refreshVisualization() {
+    if (mode === 'finished') {
+      // A gain only changes local heatmap colors, not MAE/PSNR. Server RGB
+      // images, in contrast, are gain-specific. Never use them for another gain.
+      if (staticPair && displayed && !loadingStatic && !error && displayed.zoom === zoom
+        && displayed.timestamp === staticTs && (deltaMode === 'off'
+          || (deltaMode === 'heatmap' && displayed.gain !== null)
+          || (deltaMode === 'rgb' && displayed.gain === gain && staticPair.delta_data_url))) return;
+      void loadFinishedFrame();
+    } else if (mode === 'live' && ready) {
+      if (deltaMode === 'heatmap' && !seekPending && bundle?.mae_pct != null) return;
+      if (snapshotOnly || pinned !== null || seekPending) void seek(pinned);
+      else {
+        ++version;
+        void poll();
+      }
+    }
   }
 
   function updateWipeFromPointer(clientX: number) {
@@ -150,59 +175,44 @@
     if (next !== null) wipePct = next;
   }
 
-  function loadImageEl(src: string): Promise<HTMLImageElement> {
-    return new Promise((resolve, reject) => {
-      const img = new Image();
-      img.onload = () => resolve(img);
-      img.onerror = reject;
-      img.src = src;
-    });
-  }
-
   $effect(() => {
-    if (deltaMode !== 'heatmap' || layout !== 'split' || !heatmapCanvas || !origUrl || !encUrl) return;
-    const targetCanvas = heatmapCanvas;
-    const srcA = origUrl;
-    const srcB = encUrl;
-    const currentGain = gain;
+    const target = heatmapCanvas, ref = originalImage, out = encodedImage;
+    const orig = origUrl, enc = encUrl, full = zoom, amplification = gain;
+    heatmapError = '';
+    if (deltaMode !== 'heatmap' || !showDelta || (solo && solo !== 'delta')
+      || !target || !ref || !out || !orig || !enc) {
+      heatmap = undefined;
+      return;
+    }
     let cancelled = false;
-    void Promise.all([loadImageEl(srcA), loadImageEl(srcB)])
-      .then(([imgA, imgB]) => {
+    const paint = async () => {
+      const cached = heatmap && heatmap.orig === orig && heatmap.enc === enc && heatmap.zoom === full
+        ? heatmap.frame : undefined;
+      if (!cached) {
+        // Decode the actual pane elements, not two more data-URL copies.
+        await Promise.all([ref.decode(), out.decode()]);
         if (cancelled) return;
-        const w = Math.min(imgB.naturalWidth || imgA.naturalWidth || 640, zoom ? 1920 : 640);
-        const rawH = imgB.naturalHeight || imgA.naturalHeight || 360;
-        const rawW = imgB.naturalWidth || imgA.naturalWidth || 640;
-        const h = Math.max(1, Math.round((rawH * w) / Math.max(1, rawW)));
-        if (targetCanvas.width !== w || targetCanvas.height !== h) {
-          targetCanvas.width = w;
-          targetCanvas.height = h;
-        }
-        const ctx = targetCanvas.getContext('2d', { willReadFrequently: true });
-        if (!ctx) return;
-        ctx.drawImage(imgA, 0, 0, w, h);
-        const a = ctx.getImageData(0, 0, w, h);
-        ctx.drawImage(imgB, 0, 0, w, h);
-        const b = ctx.getImageData(0, 0, w, h);
-        for (let i = 0; i < b.data.length; i += 4) {
-          const dr = Math.abs(a.data[i] - b.data[i]);
-          const dg = Math.abs(a.data[i + 1] - b.data[i + 1]);
-          const db = Math.abs(a.data[i + 2] - b.data[i + 2]);
-          const lumaDiff = 0.114 * db + 0.587 * dg + 0.299 * dr;
-          const maxCh = Math.max(db, dg, dr);
-          const err = Math.max(lumaDiff, maxCh * 0.65);
-          const t = Math.min(1, Math.max(0, (err * currentGain) / 255));
-          const [hr, hg, hb] = sampleHeatmapColor(t);
-          b.data[i] = hr;
-          b.data[i + 1] = hg;
-          b.data[i + 2] = hb;
-          b.data[i + 3] = 255;
-        }
-        ctx.putImageData(b, 0, 0);
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
+      }
+      const w = Math.min(out.naturalWidth || ref.naturalWidth || 640, full ? 1920 : 640);
+      const h = Math.max(1, Math.round((out.naturalHeight || ref.naturalHeight || 360) * w /
+        Math.max(1, out.naturalWidth || ref.naturalWidth || 640)));
+      if (target.width !== w || target.height !== h) {
+        target.width = w;
+        target.height = h;
+      }
+      const ctx = target.getContext('2d', { willReadFrequently: true });
+      if (!ctx) throw new Error('Canvas is unavailable.');
+      const frame = cached ?? readDifference(ctx, ref, out, w, h);
+      heatmap = { orig, enc, zoom: full, frame };
+      ctx.putImageData(colorDifference(frame, true, amplification), 0, 0);
     };
+    void paint().catch((reason) => {
+      if (cancelled) return;
+      heatmap = undefined;
+      target.getContext('2d')?.clearRect(0, 0, target.width, target.height);
+      heatmapError = 'Heatmap unavailable: ' + String(reason);
+    });
+    return () => { cancelled = true; };
   });
 
   async function loadFinishedFrame(tsOverride?: number) {
@@ -213,16 +223,14 @@
     loadingStatic = true;
     const request = ++version;
     try {
-      const next = await window.__TAURI__.core.invoke<FrameComparison>('get_sample_comparison_pair', {
-        sourcePath: avail.source_path,
-        encodedPath: avail.encoded_path,
-        origTs: ts,
-        encTs: ts,
-        fullResolution: zoom,
-        includeDelta: deltaMode !== 'off',
-        deltaGain: gain,
-      });
-      if (!destroyed && request === version) {
+      const args = {
+        sourcePath: avail.source_path, encodedPath: avail.encoded_path, origTs: ts, encTs: ts,
+        fullResolution: zoom, includeDelta: deltaMode !== 'off', deltaGain: gain,
+      };
+      const next = await stillReads.request(JSON.stringify(args),
+        () => window.__TAURI__.core.invoke<FrameComparison>('get_sample_comparison_pair', args));
+      if (!destroyed && request === version && next) {
+        displayed = { timestamp: ts, zoom: args.fullResolution, gain: args.includeDelta ? args.deltaGain : null };
         staticPair = next;
         error = '';
       }
@@ -241,9 +249,10 @@
   async function switchToFinishedIfAvailable() {
     if (switchingToFinished || destroyed) return;
     switchingToFinished = true;
+    const owner = session, request = version;
     try {
       const avail = await window.__TAURI__.core.invoke<JobComparisonAvailability>('get_job_comparison_availability', { jobId });
-      if (destroyed) return;
+      if (destroyed || session !== owner || request !== version) return;
       availability = avail;
       if (!avail.is_encoding && avail.can_compare && avail.encoded_path) {
         if (pollInterval !== undefined) {
@@ -263,7 +272,7 @@
     } catch {
       // Ignore transient check failure
     } finally {
-      switchingToFinished = false;
+      if (session === owner) switchingToFinished = false;
     }
   }
 
@@ -327,8 +336,10 @@
   }
 
   async function poll() {
-    if (mode !== 'live' || !ready || polling || seekPending || destroyed || snapshotOnly) return;
+    if (mode !== 'live' || !ready || polling || seekPending || destroyed || snapshotOnly
+      || scrubbing || (persistentDecoder && pinned !== null)) return;
     polling = true;
+    const owner = session;
     const request = version;
     try {
       if (persistentDecoder) {
@@ -359,12 +370,13 @@
         error = '';
       }
     } catch (reason) {
+      if (destroyed || request !== version) return;
       consecutivePollErrors += 1;
       if (!destroyed && consecutivePollErrors >= 2) {
         error = `Live preview interrupted: ${String(reason)}`;
       }
     } finally {
-      polling = false;
+      if (session === owner) polling = false;
     }
   }
 
@@ -380,44 +392,41 @@
     error = '';
     seekPending = true;
     const request = ++version;
+    const command = snapshotOnly ? 'get_live_comparison_snapshot'
+      : persistentDecoder ? 'get_persistent_live_comparison_bundle' : 'seek_live_preview';
+    const args = {
+      jobId, timestampSecs: timestamp,
+      ...(command === 'seek_live_preview'
+        ? { includeDelta: deltaMode !== 'off', deltaGain: gain }
+        : { deltaGain: deltaMode !== 'off' ? gain : null }),
+    };
     try {
-      if (snapshotOnly) {
-        const next = await window.__TAURI__.core.invoke<LiveComparison>('get_live_comparison_snapshot', {
-          jobId,
-          timestampSecs: timestamp,
-          deltaGain: deltaMode !== 'off' ? gain : null,
-        });
-        if (!destroyed && request === version && next) {
-          bundle = next;
-          if (next.info && !next.info.active) await switchToFinishedIfAvailable();
-        }
-        return;
+      const next = await liveReads.request(JSON.stringify([command, args]), () =>
+        command === 'seek_live_preview' ? runLivePreviewCommand<LiveComparison>(command, args)
+          : window.__TAURI__.core.invoke<LiveComparison>(command, args));
+      if (!destroyed && request === version && next) {
+        bundle = next;
+        if (next.info && !next.info.active) await switchToFinishedIfAvailable();
       }
-      if (persistentDecoder) {
-        const next = await window.__TAURI__.core.invoke<LiveComparison>('get_persistent_live_comparison_bundle', {
-          jobId,
-          timestampSecs: timestamp,
-          deltaGain: deltaMode !== 'off' ? gain : null,
-        });
-        if (!destroyed && request === version && next) bundle = next;
-        return;
-      }
-      const next = await runLivePreviewCommand<LiveComparison>('seek_live_preview', {
-        jobId,
-        timestampSecs: timestamp,
-        includeDelta: deltaMode !== 'off',
-        deltaGain: gain,
-      });
-      if (!destroyed && request === version && next) bundle = next;
     } catch (reason) {
       if (!destroyed && request === version) error = String(reason);
     } finally {
-      seekPending = false;
+      if (request === version) seekPending = false;
     }
   }
 
   $effect(() => {
     const activeJobId = jobId;
+    session += 1;
+    mode = 'checking';
+    initialInfo = null;
+    staticPair = null;
+    displayed = undefined;
+    pinned = null;
+    scrubbing = false;
+    loadingStatic = false;
+    polling = false;
+    seekPending = false;
     let cancelled = false;
     destroyed = false;
     ready = false;
@@ -446,13 +455,9 @@
           liveSessionStarted = true;
           void runLivePreviewCommand<LivePreviewInfo>('start_live_preview', { jobId: activeJobId }).then(
             (infoRes) => {
-              if (cancelled || destroyed) {
-                if (liveSessionStarted) {
-                  liveSessionStarted = false;
-                  void runLivePreviewCommand('stop_live_preview').catch(() => {});
-                }
-                return;
-              }
+              // The effect cleanup already queued a stop after this start.
+              // A late callback must not stop the replacement session.
+              if (cancelled || destroyed) return;
               initialInfo = infoRes;
               ready = true;
               void poll();
@@ -483,6 +488,8 @@
     return () => {
       cancelled = true;
       destroyed = true;
+      stillReads.reset();
+      liveReads.reset();
       if (pollInterval !== undefined) {
         clearInterval(pollInterval);
         pollInterval = undefined;
@@ -544,10 +551,7 @@
       {#if deltaMode !== 'off'}
         <select id="lp-delta-gain" style="width:74px;font-size:11px;" aria-label="Delta amplification" value={gain} onchange={(event) => {
           gain = Number(event.currentTarget.value);
-          ++version;
-          if (mode === 'finished') void loadFinishedFrame();
-          else if (snapshotOnly) void seek(pinned);
-          else void poll();
+          refreshVisualization();
         }}>
           <option value={4}>4× diff</option><option value={8}>8× diff</option><option value={16}>16× diff</option>
         </select>
@@ -663,13 +667,14 @@
   {:else}
     <div id="lp-grid" class="compare-grid" class:cols-1={!showOriginal && !showDelta} class:cols-3={showOriginal && showDelta} class:has-solo={Boolean(solo)}>
       <ComparisonPane id="lp-pane-orig" title="Reference (Original)" {zoom} hidden={!showOriginal} solo={solo === 'orig'} toggleSolo={() => toggleSolo('orig')}>
-        {#if origUrl}<img id="lp-img-orig" src={origUrl} alt="Reference frame" />{/if}
+        {#if origUrl}<img id="lp-img-orig" bind:this={originalImage} src={origUrl} alt="Reference frame" />{/if}
       </ComparisonPane>
       <ComparisonPane id="lp-pane-enc" title={mode === 'finished' ? 'Encoded Output' : 'Test (Encoded Live)'} {zoom} solo={solo === 'enc'} toggleSolo={() => toggleSolo('enc')}>
-        {#if encUrl}<img id="lp-img-enc" src={encUrl} alt="Encoded frame" />{/if}
+        {#if encUrl}<img id="lp-img-enc" bind:this={encodedImage} src={encUrl} alt="Encoded frame" />{/if}
       </ComparisonPane>
       <ComparisonPane id="lp-pane-delta" title={`${deltaMode === 'heatmap' ? 'Heatmap' : 'Delta'} (Amplified ${gain}× Diff)`} {zoom} hidden={!showDelta} solo={solo === 'delta'} toggleSolo={() => toggleSolo('delta')}>
         {#if deltaMode === 'heatmap'}
+          {#if heatmapError}<span class="muted" role="status">{heatmapError}</span>{/if}
           <canvas bind:this={heatmapCanvas} aria-label="Perceptual heatmap pixel difference" style={zoom ? 'width:auto;max-height:none;' : ''}></canvas>
         {:else if deltaUrl}
           <img id="lp-img-delta" src={deltaUrl} alt="Delta difference frame" />
