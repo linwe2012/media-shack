@@ -43,3 +43,7 @@ node stress/run-benchmark.mjs 50k 'http://127.0.0.1:4173/stress/?allQueued=1&var
 The runner looks for Chrome in standard macOS, Windows and Linux locations. Set `CHROME_BIN` to override the executable. It launches a fresh temporary profile, drives the app via Chrome DevTools Protocol, and prints JSON with fixture totals, database search and selection checks, rank scrolling, native `window.find`, progress DOM churn, browser memory, DOM counters, and environment details. The virtualized list begins with the 200-row snapshot and creates about 17 row elements at once; it requests additional 500-row pages as you scroll. `STRESS_TIMEOUT_MS` sets the run timeout. On systems with `ps`, `STRESS_MAX_RSS_MB` caps the sampled RSS of the isolated Chrome process tree (default 8192 MiB). The browser is stopped and the profile removed on completion or failure.
 
 See [measured results](RESULTS.md).
+
+## Mounted comparison regression
+
+Run `npm run dev` after `npm ci` and open [preview-scrub.test.html](http://127.0.0.1:5173/preview-scrub.test.html) in Chrome. This development-only route mounts the actual Sample and Live comparison controls with synthetic frames and a mock IPC bridge. The browser must reject the unavailable preview video URLs so the fallback decoder is exercised. Expect `PASS` after the slow, 60-step seeks, Delta toggle, Fit, playhead and lease checks. The page is not included in production builds.

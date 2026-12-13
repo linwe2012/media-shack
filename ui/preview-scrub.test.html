@@ -1,0 +1,105 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>Mounted comparison scrub regressions</title>
+<p id="result" role="status">Testing comparison controls…</p>
+<div id="fixture"></div>
+<script type="module">
+  // Vite dev-only entry, not shipped. Browser media URLs deliberately fail;
+  // only the IPC boundary is faked. Resolve slow reads explicitly, not on a timer.
+  import { mount, unmount, tick } from 'svelte';
+  import Sample from '/src/preview/SamplePreview.svelte';
+  import Live from '/src/preview/LivePreview.svelte';
+
+  const target = document.querySelector('#fixture');
+  const result = document.querySelector('#result');
+  const find = selector => target.querySelector(selector);
+  const assert = (ok, message) => { if (!ok) throw Error(message); };
+  async function until(check, message) {
+    const deadline = performance.now() + 8000;
+    while (!check()) {
+      assert(performance.now() < deadline, message);
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+  }
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 2;
+  const ctx = canvas.getContext('2d');
+  function image(t) {
+    ctx.fillStyle = 'rgb(' + Math.round(t * 12) + ',120,50)';
+    ctx.fillRect(0, 0, 2, 2);
+    return canvas.toDataURL();
+  }
+  const calls = [];
+  let leases = 0, release, hold = false;
+  const jobId = 'synthetic';
+  async function invoke(name, args) {
+    switch (name) {
+      case 'acquire_persistent_comparison_decoder': leases++; return;
+      case 'release_persistent_comparison_decoder': leases--; return;
+      case 'get_job_comparison_availability':
+        return { job_id: jobId, can_compare: true, original_available: true, encoded_available: true,
+          source_path: 'synthetic-in', encoded_path: 'synthetic-out', duration_secs: 15, is_encoding: true };
+      case 'get_sample_comparison_pair':
+      case 'get_persistent_live_comparison_bundle': {
+        const t = args.encTs ?? args.timestampSecs ?? 13;
+        calls.push(args);
+        if (hold && t === 12) await new Promise(resolve => { release = resolve; });
+        return { info: { active: true, job_id: jobId, media_time_secs: 14, encoded_secs: 14,
+          frame_seq: 1, mode: 'sample' }, matched_ts_secs: t, orig_data_url: image(0),
+          enc_data_url: image(t), delta_data_url: args.includeDelta ? image(7) : null, mae_pct: t, psnr_db: 49 };
+      }
+      default: throw Error('Unexpected command: ' + name);
+    }
+  }
+
+  async function burst(input, live) {
+    calls.length = 0;
+    hold = true;
+    release = undefined;
+    for (let i = 1; i <= 60; i++) {
+      input.value = String(i / 5);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      if (live) input.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    await until(() => !!release, 'The final 12s request was not dispatched');
+    await tick();
+    assert(calls.length === 1 && input.value === '12', 'Burst failed to collapse to a single 12s read');
+    hold = false;
+  }
+
+  async function run() {
+    assert(!window.__TAURI__, 'Run in a browser without a real Tauri bridge');
+    window.__TAURI__ = { core: { invoke }, event: { listen: async () => () => {} } };
+    const sample = mount(Sample, { target, props: { jobId, sourcePath: 'synthetic-in', duration: 20,
+      initialSample: { job_id: jobId, status: 'ready', encoded_sample_path: 'synthetic-out',
+        recipe_snapshot: { codec: 'hevc', container: 'mkv', crf: 20 }, start_secs: 3, duration_secs: 15, measured_bytes: 10 } } });
+    await until(() => find('#vid-enc')?.error && find('#vid-orig')?.error && find('#img-enc'), 'Expected frame fallback');
+    find('#cmp-delta-chk').click();
+    await until(() => find('#img-cmp-delta'), 'No initial sample delta');
+    await burst(find('#cmp-seek'), false);
+    assert(calls[0].origTs === 15, 'Original seek lost sample offset');
+    find('#cmp-delta-chk').click();
+    release();
+    await until(() => find('#cmp-grid').getAttribute('aria-busy') === 'false', 'Sample stayed busy');
+    assert(find('#img-enc')?.src === image(12) && !find('#cmp-delta-stats'), 'Delta off lost pending frame');
+    for (const full of [true, false]) {
+      const count = calls.length;
+      find('#cmp-zoom').click();
+      await until(() => calls.length > count && find('#cmp-grid').getAttribute('aria-busy') === 'false', 'Zoom did not settle');
+      assert(calls.at(-1).fullResolution === full && find('#img-enc')?.src === image(12), 'Fit restored failed video');
+    }
+    await unmount(sample);
+
+    const live = mount(Live, { target, props: { jobId, duration: 15, progress: null, jobStatus: 'encoding' } });
+    await until(() => find('#lp-img-enc')?.src === image(13), 'No initial persistent frame');
+    await burst(find('#lp-scrub'), true);
+    assert(find('#lp-time-cur').textContent === '0:12', 'Pending playhead label jumped back');
+    release();
+    await until(() => find('#lp-img-enc')?.src === image(12), 'Persistent seek lost its final frame');
+    await unmount(live);
+    await until(() => leases === 0, 'Persistent decoder lease not released');
+  }
+
+  run().then(() => { result.textContent = 'PASS: slow scrub, delta off, Fit, playhead and decoder release'; })
+    .catch(error => { result.textContent = 'FAIL: ' + String(error); throw error; });
+</script>

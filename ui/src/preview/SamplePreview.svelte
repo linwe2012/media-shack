@@ -132,16 +132,21 @@
     showDelta = enabled;
     if (showDelta) void loadFrames();
     else {
+      if (solo === 'delta') solo = null;
+      // Hiding the delta does not invalidate the selected reference/output.
+      // Let an exact or fallback read finish rather than leave an older pair.
+      if (frameMode || zoom || original?.error || encoded?.error) return;
       ++requestVersion;
       reads.reset();
       loading = false;
-      if (solo === 'delta') solo = null;
+      updateSeek(seek);
     }
   }
 
   function toggleZoom() {
     zoom = !zoom;
-    if (zoom || showDelta) void loadFrames();
+    // Fit must not switch back to video elements that cannot decode the clip.
+    if (zoom || showDelta || original?.error || encoded?.error) void loadFrames();
     else {
       ++requestVersion;
       reads.reset();

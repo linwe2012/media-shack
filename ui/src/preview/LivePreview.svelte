@@ -60,7 +60,7 @@
   let destroyed = false;
   let polling = false;
   let version = 0;
-  let seekPending = false;
+  let seekPending = $state(false);
   let pollInterval: ReturnType<typeof setInterval> | undefined;
   let liveSessionStarted = false;
   let persistentDecoder = false;
@@ -82,7 +82,7 @@
   const position = $derived(
     mode === 'finished'
       ? staticTs
-      : (scrubbing ? (pinned ?? encoded) : (bundle ? (matched ?? pinned ?? encoded) : (pinned ?? encoded)))
+      : (scrubbing || seekPending ? (pinned ?? encoded) : (matched ?? pinned ?? encoded))
   );
   const live = $derived(mode === 'live' && pinned === null && !scrubbing);
 
