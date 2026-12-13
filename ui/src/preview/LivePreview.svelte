@@ -6,6 +6,7 @@
   import ComparisonPane from './ComparisonPane.svelte';
   import DirectVideoCompare from './DirectVideoCompare.svelte';
   import { runLivePreviewCommand } from './live-session';
+  import { createDecoderLease } from './decoder-lease';
   import type {
     ComparisonPane as Pane,
     FrameComparison,
@@ -55,7 +56,7 @@
   let liveSessionStarted = false;
   let persistentDecoder = false;
   let snapshotOnly = false;
-  let decoderLease = false;
+  let decoderLease: ReturnType<typeof createDecoderLease> | null = null;
 
   const showOriginal = $derived(layout !== 'wipe');
   const showDelta = $derived(layout === 'split' && deltaMode !== 'off');
@@ -267,18 +268,22 @@
   }
 
   async function startLegacyDecoder(avail: JobComparisonAvailability) {
+    if (destroyed || !avail) return;
     directAvailability = null;
+    decoderLease?.close();
+    const lease = createDecoderLease((command) => window.__TAURI__.core.invoke(command));
+    decoderLease = lease;
+    const current = () => !destroyed && decoderLease === lease;
     if (avail.is_encoding || (jobStatus === 'encoding' && avail.original_available)) {
       mode = 'live';
       try {
-        await window.__TAURI__.core.invoke('acquire_persistent_comparison_decoder');
-        decoderLease = true;
+        if (!await lease.acquire() || !current()) return;
         const initial = await window.__TAURI__.core.invoke<LiveComparison>('get_persistent_live_comparison_bundle', {
           jobId,
           timestampSecs: null,
           deltaGain: deltaMode !== 'off' ? gain : null,
         });
-        if (destroyed) return;
+        if (!current()) return;
         persistentDecoder = true;
         bundle = initial;
         ready = true;
@@ -287,10 +292,8 @@
         return;
       } catch {
         // No frame timer fallback: a missing native decoder must not spawn FFmpeg per tick.
-        if (decoderLease) {
-          decoderLease = false;
-          void window.__TAURI__.core.invoke('release_persistent_comparison_decoder').catch(() => {});
-        }
+        lease.close();
+        if (!current()) return;
       }
       try {
         const snapshot = await window.__TAURI__.core.invoke<LiveComparison>('get_live_comparison_snapshot', {
@@ -298,22 +301,22 @@
           timestampSecs: null,
           deltaGain: deltaMode !== 'off' ? gain : null,
         });
-        if (destroyed) return;
+        if (!current()) return;
         snapshotOnly = true;
         bundle = snapshot;
         ready = true;
         error = snapshot.info?.limitation || 'Still frame inspection; live playback requires a native decoder.';
       } catch (reason) {
-        if (!destroyed) error = String(reason);
+        if (current()) error = String(reason);
       }
     } else if (avail.can_compare && avail.encoded_path) {
       mode = 'finished';
       try {
-        await window.__TAURI__.core.invoke('acquire_persistent_comparison_decoder');
-        decoderLease = true;
+        if (!await lease.acquire() || !current()) return;
       } catch {
         // The one-shot stopped-frame path remains available without libmpv.
       }
+      if (!current()) return;
       const dur = avail.duration_secs || duration || 0;
       staticTs = dur > 4 ? Math.min(2, dur * 0.25) : 0;
       void loadFinishedFrame(staticTs);
@@ -488,10 +491,8 @@
         liveSessionStarted = false;
         void runLivePreviewCommand('stop_live_preview').catch(() => {});
       }
-      if (decoderLease) {
-        decoderLease = false;
-        void window.__TAURI__.core.invoke('release_persistent_comparison_decoder').catch(() => {});
-      }
+      decoderLease?.close();
+      decoderLease = null;
     };
   });
 </script>

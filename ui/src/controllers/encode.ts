@@ -560,7 +560,7 @@ export function createEncodeController(ctx: AppContext) {
       encodeState.waitingBanner = {
         text: txt,
         otherQueueName: otherRunning ? otherRunning.name : null,
-        jumpToOther: otherRunning ? () => { void ctx.invoke("select_queue_tab", { queueId: otherRunning.id }); } : null,
+        jumpToOther: otherRunning ? () => { void ctx.activateQueueTab(otherRunning.id, true); } : null,
         dismiss: () => {
           dismissedWaitingBannerByTab.set(q.id, txt);
           encodeState.waitingBanner = null;

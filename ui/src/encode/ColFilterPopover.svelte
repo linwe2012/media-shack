@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { fitFilterPopover } from "./popover-position";
   import { encodeState } from "./encode-state.svelte";
 
   let popEl: HTMLDivElement | undefined = $state(undefined);
@@ -21,14 +22,26 @@
     const pop = encodeState.colFilterPopover;
     const el = popEl;
     if (!pop || !el) return;
-    const width = el.offsetWidth || 250;
-    const height = el.offsetHeight || 200;
-    leftPx = Math.min(window.innerWidth - width - 10, Math.max(8, pop.anchorLeft - 8));
-    topPx = Math.min(window.innerHeight - height - 10, pop.anchorBottom + 6);
-    if (pop.kind === "search" && searchInputEl) {
-      searchInputEl.focus();
-      searchInputEl.select();
-    }
+    const position = () => {
+      const point = fitFilterPopover(pop, el.offsetWidth || 250, el.offsetHeight || 200, window.innerWidth, window.innerHeight);
+      leftPx = point.left;
+      topPx = point.top;
+    };
+    position();
+    const observer = new ResizeObserver(position);
+    observer.observe(el);
+    window.addEventListener('resize', position);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', position);
+    };
+  });
+
+  // The controller rebuilds the popover on each keystroke. Select just once
+  // when the input is mounted, or the next key replaces the whole query.
+  $effect(() => {
+    searchInputEl?.focus();
+    searchInputEl?.select();
   });
 
   import { opSym } from '../controllers/helpers';
@@ -54,7 +67,7 @@
   <div
     bind:this={popEl}
     class="col-filter-popover"
-    style="left:{leftPx}px;top:{topPx}px;min-width:{pop.kind === 'search' || pop.kind === 'res_slider' ? '250px' : pop.kind === 'numeric_custom' ? '235px' : pop.kind === 'codec_multi' ? '225px' : '180px'};"
+    style="left:{leftPx}px;top:{topPx}px;min-width:min(calc(100vw - 16px), {pop.kind === 'search' || pop.kind === 'res_slider' ? '250px' : pop.kind === 'numeric_custom' ? '235px' : pop.kind === 'codec_multi' ? '225px' : '180px'});"
     onclick={(e) => e.stopPropagation()}
     onkeydown={(e) => { if (e.key === "Escape") pop.onClose(); }}
     role="dialog"

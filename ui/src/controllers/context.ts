@@ -205,6 +205,7 @@ export interface AppContext {
   // Core snapshot & active selection getters/setters
   getSnapshot: () => AppSnapshot | null;
   activeQueue: () => QueueTab | null;
+  activateQueueTab: (queueId: string, openQueue?: boolean, jobId?: string) => Promise<void>;
   activeQueueJobs: () => JobRecord[];
   activeTabMeta: (q: QueueTab | null) => TabWorkspaceMeta;
   findJobById: (jobId: string | null, q?: QueueTab | null, fallbackJobs?: JobRecord[]) => JobRecord | null;

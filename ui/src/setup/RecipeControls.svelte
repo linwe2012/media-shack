@@ -548,7 +548,7 @@
 
 {#snippet compatHelpBox()}
   <div id={id('help-compat-box')} class="help-tip-box" class:hidden={!help['compat']}>
-    <strong>Gated Video &amp; Compatibility:</strong> Applies to all queued jobs and saves with presets. Enable <strong>Force Override All Gates</strong> to never block any video.<br>• <strong>Filter order:</strong> <code>bwdif</code> deinterlace always runs <strong>first</strong>, before max-resolution scaling, HDR→SDR tonemapping, pre-encode denoise, and rotate/flip.
+    <strong>Gated Video &amp; Compatibility:</strong> Saved with the recipe. To update existing waiting jobs, use Apply. Fallbacks may select the first video, deinterlace, change pixel format, or convert or omit tracks. Missing video and safety checks still require attention.<br>• <strong>Filter order:</strong> <code>bwdif</code> deinterlace always runs <strong>first</strong>, before max-resolution scaling, HDR→SDR tonemapping, pre-encode denoise, and rotate/flip.
   </div>
 {/snippet}
 
@@ -1142,13 +1142,13 @@
               <SwitchRow
                 variant="row"
                 id={id('chk-compat-force-override')}
-                subtitle="Bypass all video/container gates automatically (auto-deinterlace, 4:2:0, HDR, MP4 fallbacks)"
+                subtitle="May use the first video angle, convert or omit incompatible tracks. Safety checks still apply."
                 checked={Boolean(compat.force_override_gates)}
                 onchange={(checked) => setCompat((ov) => { ov.force_override_gates = checked; })}
               >
                 {#snippet titleContent()}
                   <span style="display:inline-flex;align-items:center;">
-                    <label for={id('chk-compat-force-override')} style="cursor:pointer;">Force Override All Gates (Never Block)</label>
+                    <label for={id('chk-compat-force-override')} style="cursor:pointer;">Allow compatibility fallbacks</label>
                     <button type="button" class="help-q-btn" data-help-toggle={id('help-compat-box')} aria-expanded={Boolean(help['compat'])} class:active={help['compat']} onclick={() => help['compat'] = !help['compat']} title="How gated video compatibility settings work">?</button>
                   </span>
                 {/snippet}
@@ -1683,8 +1683,8 @@
       <SwitchRow
         variant="card"
         id={id('chk-compat-force-override')}
-        title="Force Override All Gates (Never Block)"
-        subtitle="Bypass all video/container gates automatically (auto-deinterlace, 4:2:0, HDR, MP4 fallbacks)"
+        title="Allow compatibility fallbacks"
+        subtitle="May use the first video angle, convert or omit incompatible tracks. Safety checks still apply."
         checked={Boolean(compat.force_override_gates)}
         onchange={(checked) => setCompat((ov) => { ov.force_override_gates = checked; })}
       />

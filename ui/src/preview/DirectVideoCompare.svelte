@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { createComparisonPainter } from './compare-paint';
   import SegmentedControl from '../components/SegmentedControl.svelte';
   import { formatDuration } from '../format-media';
   import ComparisonPane from './ComparisonPane.svelte';
@@ -34,8 +35,7 @@
   let timestamp = $state(0);
   let maxTime = $state(1);
   let error = $state('');
-  let raf = 0;
-  let lastPaint = 0;
+  const painter = createComparisonPainter(paint);
   let failed = false;
 
   const sourceUrl = $derived(`${proto}/job/${encodeURIComponent(jobId)}`);
@@ -108,10 +108,8 @@
     }
   }
 
-  function paint(now: number) {
-    raf = requestAnimationFrame(paint);
-    if (!showDelta || !canvas || !original || !encoded || original.readyState < 2 || encoded.readyState < 2 || now - lastPaint < 80) return;
-    lastPaint = now;
+  function paint() {
+    if (!showDelta || !canvas || !original || !encoded || original.readyState < 2 || encoded.readyState < 2) return;
     try {
       const sourceWidth = encoded.videoWidth;
       const sourceHeight = encoded.videoHeight;
@@ -182,8 +180,29 @@
 
   onMount(() => {
     maxTime = Math.max(1, duration);
-    raf = requestAnimationFrame(paint);
-    return () => cancelAnimationFrame(raf);
+  });
+
+  $effect(() => {
+    if (!showDelta || !canvas || !original || !encoded) return;
+    const videos = [original, encoded];
+    // A seek, a new source, a changed gain or a layout toggle invalidates a still.
+    void sourceUrl;
+    void outputUrl;
+    void deltaMode;
+    void gain;
+    void zoom;
+    for (const video of videos) {
+      video.addEventListener('loadeddata', painter.invalidate);
+      video.addEventListener('seeked', painter.invalidate);
+    }
+    painter.start(playing);
+    return () => {
+      for (const video of videos) {
+        video.removeEventListener('loadeddata', painter.invalidate);
+        video.removeEventListener('seeked', painter.invalidate);
+      }
+      painter.stop();
+    };
   });
 </script>
 

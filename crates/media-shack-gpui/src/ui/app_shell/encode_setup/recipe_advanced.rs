@@ -1180,13 +1180,13 @@ impl MediaShackApp {
                                             .text_xs()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(Palette::text())
-                                            .child("Force Override All Gates (Never Block)"),
+                                            .child("Allow compatibility fallbacks"),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
                                             .text_color(Palette::muted())
-                                            .child("Bypass all gated video & MP4 compatibility blocks"),
+                                            .child("May use the first angle, convert or omit tracks. Safety checks still apply."),
                                     ),
                             )
                             .child(render_toggle_pill(ov.force_override_gates)),

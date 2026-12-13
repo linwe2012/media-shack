@@ -1186,6 +1186,11 @@
 
 .col-filter-popover {
   position: fixed;
+  box-sizing: border-box;
+  max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 16px);
+  overflow: auto;
+  overscroll-behavior: contain;
   z-index: 950;
   min-width: 196px;
   padding: 8px;
@@ -1198,6 +1203,8 @@
   gap: 6px;
   font-size: 12px;
 }
+
+.col-filter-popover > * { flex-shrink: 0; }
 
 .col-filter-popover-title {
   font-size: 10.5px;

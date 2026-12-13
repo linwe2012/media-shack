@@ -209,8 +209,13 @@
     if (!detail || quickFixBusy) return;
     quickFixBusy = true;
     try {
-      await detail.updatePendingJob(patch);
-      showToast(feedback, 'ok');
+      const updated = await detail.updatePendingJob(patch);
+      if (updated.plan?.is_ready && updated.status !== 'needs_attention') {
+        showToast(feedback, 'ok');
+      } else {
+        const reason = updated.error_message || updated.plan?.issues?.[0]?.summary || 'Check the stream plan before encoding.';
+        showToast(feedback + ' ' + reason, 'warn');
+      }
     } catch (error) {
       showToast(String(error), 'warn');
     } finally {
@@ -225,7 +230,7 @@
       : job.recipe?.compat_overrides;
     const ov = mergeCompatOverrides(recipeCompat, job.compat_overrides);
     const labels: string[] = [];
-    if (ov.force_override_gates) labels.push('Force Override All Gates');
+    if (ov.force_override_gates) labels.push('Compatibility fallbacks');
     if (ov.tonemap_hdr_to_sdr) labels.push('HDR → SDR');
     if (ov.allow_hdr_encode) labels.push('Allow HDR');
     if (ov.allow_pix_fmt_convert) labels.push('4:2:0 Convert');
@@ -912,7 +917,7 @@
                       class="btn btn-sm btn-secondary"
                       disabled={quickFixBusy}
                       onclick={() => applyCompatQuickFix(
-                        { compat_overrides: { ...ov, tonemap_hdr_to_sdr: true, allow_hdr_encode: false } },
+                        { compat_overrides: { ...job.compat_overrides, tonemap_hdr_to_sdr: true, allow_hdr_encode: false } },
                         'Enabled HDR → SDR (Rec.709) tonemapping.'
                       )}
                     >Convert HDR → SDR</button>
@@ -921,7 +926,7 @@
                       class="btn btn-sm btn-secondary"
                       disabled={quickFixBusy}
                       onclick={() => applyCompatQuickFix(
-                        { compat_overrides: { ...ov, allow_hdr_encode: true, tonemap_hdr_to_sdr: false } },
+                        { compat_overrides: { ...job.compat_overrides, allow_hdr_encode: true, tonemap_hdr_to_sdr: false } },
                         'Enabled HDR/wide-gamut output.'
                       )}
                     >Allow HDR Output</button>
@@ -932,7 +937,7 @@
                       class="btn btn-sm btn-secondary"
                       disabled={quickFixBusy}
                       onclick={() => applyCompatQuickFix(
-                        { compat_overrides: { ...ov, allow_pix_fmt_convert: true } },
+                        { compat_overrides: { ...job.compat_overrides, allow_pix_fmt_convert: true } },
                         'Enabled 4:2:0 pixel-format conversion.'
                       )}
                     >Convert to 4:2:0</button>
@@ -943,7 +948,7 @@
                       class="btn btn-sm btn-secondary"
                       disabled={quickFixBusy}
                       onclick={() => applyCompatQuickFix(
-                        { compat_overrides: { ...ov, allow_deinterlace: true } },
+                        { compat_overrides: { ...job.compat_overrides, allow_deinterlace: true } },
                         'Enabled deinterlacing (bwdif).'
                       )}
                     >Allow Deinterlace</button>
@@ -976,7 +981,7 @@
                       class="btn btn-sm btn-secondary"
                       disabled={quickFixBusy}
                       onclick={() => applyCompatQuickFix(
-                        { compat_overrides: { ...ov, allow_mp4_audio_aac_fallback: true } },
+                        { compat_overrides: { ...job.compat_overrides, allow_mp4_audio_aac_fallback: true } },
                         'Enabled AAC audio fallback for MP4.'
                       )}
                     >Convert Audio to AAC</button>
@@ -987,7 +992,7 @@
                       class="btn btn-sm btn-secondary"
                       disabled={quickFixBusy}
                       onclick={() => applyCompatQuickFix(
-                        { compat_overrides: { ...ov, allow_mp4_sub_mov_text_fallback: true } },
+                        { compat_overrides: { ...job.compat_overrides, allow_mp4_sub_mov_text_fallback: true } },
                         'Enabled mov_text subtitle conversion for MP4.'
                       )}
                     >Convert to mov_text</button>
@@ -998,21 +1003,22 @@
                       class="btn btn-sm btn-secondary"
                       disabled={quickFixBusy}
                       onclick={() => applyCompatQuickFix(
-                        { compat_overrides: { ...ov, omit_incompatible_tracks: true } },
+                        { compat_overrides: { ...job.compat_overrides, omit_incompatible_tracks: true } },
                         'Enabled omitting incompatible MP4 tracks.'
                       )}
                     >Omit Incompatible</button>
                   {/if}
-                  {#if !ov.force_override_gates}
+                  {#if !ov.force_override_gates && !['no_video_stream', 'unreadable_input', 'multiple_moving_video_streams'].includes(iss.kind)}
                     <button
                       type="button"
-                      class="btn btn-sm btn-primary"
+                      class="btn btn-sm btn-secondary"
+                      title="May convert or omit incompatible tracks. Does not enqueue this job."
                       disabled={quickFixBusy}
                       onclick={() => applyCompatQuickFix(
-                        { compat_overrides: { ...ov, force_override_gates: true } },
-                        'Force-overrode all gates — job is ready to queue.'
+                        { compat_overrides: { ...job.compat_overrides, force_override_gates: true } },
+                        'Compatibility fallbacks applied.'
                       )}
-                    >Force Override &amp; Queue</button>
+                    >Allow compatibility fallbacks</button>
                   {/if}
                 </div>
               {/if}
@@ -1029,6 +1035,18 @@
           {#each effectivePlan.tracks as track (track.stream_index)}
             <div style="font-size:11px;padding:6px 8px;border-radius:7px;background:var(--surface);border:1px solid var(--border);">
               <span class="mono">#{track.stream_index}</span> <strong>{track.codec_type}</strong> ({track.codec_name}) → {track.action}
+              {#if editable.includes(job.status) && track.codec_type === 'video' && !track.is_attached_pic && track.action === 'omit'}
+                <button
+                  type="button"
+                  class="btn btn-sm btn-secondary"
+                  disabled={quickFixBusy}
+                  title="Keep this video stream and omit other angles"
+                  onclick={() => applyCompatQuickFix(
+                    { compat_overrides: { ...job.compat_overrides, selected_video_stream: track.stream_index } },
+                    'Video stream selected.'
+                  )}
+                >Use video #{track.stream_index}</button>
+              {/if}
             </div>
           {/each}
         </div>

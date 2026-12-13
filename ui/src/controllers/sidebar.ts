@@ -6,7 +6,6 @@ import type {
   QueueTab,
 } from "../app-domain";
 import { chromeState, showToast } from "../chrome/chrome.svelte";
-import { emitAppEvent } from "../chrome/events";
 import type { WorkspaceMode } from "../chrome/modes";
 import { encodingProgressPct, formatBytes as fmtBytes, formatDuration as fmtDuration } from "../format-media";
 import { settingsView } from "../settings-view.svelte";
@@ -378,8 +377,9 @@ export function createSidebarController(ctx: AppContext): SidebarController {
         }
       },
       updatePendingJob: async (patch) => {
-        await ctx.invoke("update_pending_job", { jobId: job.id, patch });
+        const updated = await ctx.invoke<JobRecord>("update_pending_job", { jobId: job.id, patch });
         await ctx.refreshSnapshot();
+        return updated;
       },
     };
   }
@@ -940,31 +940,7 @@ export function createSidebarController(ctx: AppContext): SidebarController {
         speedLabel,
         etaLabel,
         status: job.status,
-        select: () => {
-          void (async () => {
-            if (ctx.getCurrentPlatformView() !== "transcode") {
-              emitAppEvent("ms-request-switch-view", { view: "transcode" });
-            }
-            const curSnap = ctx.getSnapshot();
-            if (curSnap && curSnap.active_queue_id !== qid) {
-              await ctx.invoke("set_active_queue", { queueId: qid }).catch((err) => showToast(String(err), "warn"));
-              await ctx.refreshSnapshot();
-            }
-            const targetQ = ctx.getSnapshot()?.queues.find((x) => x.id === qid);
-            if (targetQ) {
-              if (activeMode(targetQ) !== "encode") {
-                await ctx.invoke("set_queue_tab_type", { queueId: targetQ.id, tabType: "encode" }).catch((err) => showToast(String(err), "warn"));
-                await ctx.refreshSnapshot();
-              }
-              ctx.setActiveEncodeSubView(targetQ, "queue");
-            }
-            ctx.setSelectedJobId(jid);
-            ctx.setSidebarMode("job");
-            ctx.renderWorkspace();
-            ctx.renderActionBar();
-            renderSidebar();
-          })();
-        },
+        select: () => { void ctx.activateQueueTab(qid, true, jid); },
       };
     });
   }

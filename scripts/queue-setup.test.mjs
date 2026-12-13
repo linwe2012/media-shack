@@ -150,3 +150,70 @@ test('partial enqueue clears accepted inputs only; skipped rows remain checked',
   assert.equal(chromeState.toasts.at(-1).tone, 'warn');
   assert.match(chromeState.toasts.at(-1).message, /Queued 1, skipped 1.*Needs a stream/);
 });
+
+test('mode writes serialize per queue and ignore superseded failures', async () => {
+  const { createLatestWrite } = await server.ssrLoadModule('/src/controllers/latest-write.ts');
+  const run = createLatestWrite();
+  const calls = [];
+  let release;
+  const delay = new Promise(resolve => { release = resolve; });
+  const older = run('a', async () => { calls.push('explore'); await delay; throw Error('late'); });
+  const latest = run('a', async () => { calls.push('repair'); });
+  assert.equal(await run('b', async () => { calls.push('other'); }), true);
+  assert.deepEqual(calls, ['explore', 'other']);
+  release();
+  assert.equal(await older, false);
+  assert.equal(await latest, true);
+  assert.deepEqual(calls, ['explore', 'other', 'repair']);
+  await assert.rejects(run('a', async () => { throw Error('the latest failed'); }), /latest failed/);
+});
+
+test('closing before or after decoder acquisition releases exactly once', async () => {
+  const { createDecoderLease } = await server.ssrLoadModule('/src/preview/decoder-lease.ts');
+  for (const closeEarly of [true, false]) {
+    let resolve;
+    const calls = [];
+    const lease = createDecoderLease(async command => {
+      calls.push(command);
+      if (command.startsWith('acquire')) await new Promise(done => { resolve = done; });
+    });
+    const acquired = lease.acquire();
+    if (closeEarly) lease.close();
+    resolve();
+    assert.equal(await acquired, !closeEarly);
+    lease.close();
+    lease.close();
+    assert.deepEqual(calls, ['acquire_persistent_comparison_decoder', 'release_persistent_comparison_decoder']);
+  }
+});
+
+test('paused delta paint is invalidation-only and stops on teardown', async () => {
+  const { createComparisonPainter } = await server.ssrLoadModule('/src/preview/compare-paint.ts');
+  let callback, draws = 0, id = 0;
+  const painter = createComparisonPainter(() => draws++, fn => { callback = fn; return ++id; },
+    () => { callback = undefined; });
+  const tick = time => { const fn = callback; callback = undefined; fn?.(time); };
+  painter.start(false);
+  for (let i = 0; i < 60; i++) tick(i * 1000 / 60);
+  assert.equal(draws, 1);
+  assert.equal(callback, undefined);
+  painter.invalidate();
+  painter.invalidate();
+  tick(1100);
+  assert.equal(draws, 2);
+  painter.start(true);
+  tick(1200);
+  tick(1300);
+  assert.equal(draws, 4);
+  painter.stop();
+  assert.equal(callback, undefined);
+});
+
+test('column filters stay inside the viewport when the panel grows or resizes', async () => {
+  const { fitFilterPopover } = await server.ssrLoadModule('/src/encode/popover-position.ts');
+  const anchor = { anchorLeft: 815, anchorBottom: 575 };
+  assert.deepEqual(fitFilterPopover(anchor, 250, 200, 820, 580), { left: 562, top: 372 });
+  assert.deepEqual(fitFilterPopover(anchor, 250, 650, 820, 580), { left: 562, top: 8 });
+  assert.deepEqual(fitFilterPopover(anchor, 250, 650, 220, 300), { left: 8, top: 8 });
+  assert.deepEqual(fitFilterPopover({ anchorLeft: -40, anchorBottom: 20 }, 250, 180, 820, 580), { left: 8, top: 26 });
+});

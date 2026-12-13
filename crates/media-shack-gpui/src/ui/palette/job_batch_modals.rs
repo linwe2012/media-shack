@@ -1332,8 +1332,8 @@ impl MediaShackApp {
                                                     ))
                                                 })
                                                 .child(setting_row(
-                                                    "Force Override All Gates".to_string(),
-                                                    "Bypass all video/container gates automatically (never block)",
+                                                    "Allow compatibility fallbacks".to_string(),
+                                                    "May use the first angle, convert or omit tracks. Safety checks still apply.",
                                                     !show_encode,
                                                     toggle_chip(
                                                         "je-ov-force-override",

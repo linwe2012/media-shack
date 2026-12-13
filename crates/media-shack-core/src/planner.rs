@@ -593,33 +593,29 @@ pub fn build_track_plan(
         });
     }
 
-    let selected_video_idx: Option<usize> = if moving_videos.len() > 1 {
-        if let Some(chosen) = overrides.selected_video_stream {
-            if moving_videos.iter().any(|s| s.index == chosen) {
-                Some(chosen)
-            } else if force_all {
-                moving_videos.first().map(|s| s.index)
-            } else {
-                None
-            }
-        } else if force_all {
-            moving_videos.first().map(|s| s.index)
-        } else {
-            issues.push(CompatIssue {
-                kind: CompatIssueKind::MultipleMovingVideoStreams,
-                stream_index: None,
-                summary: format!("Multiple video streams ({}) require selection", moving_videos.len()),
-                details: "Multi-angle or multi-track video inputs are blocked until you select which video stream to process or force override gates.".to_string(),
-                can_use_mkv: false,
-                can_remux: true,
-                can_opt_in_fallback: true,
-                fallback_description: Some("Force override to encode the primary video stream".to_string()),
-            });
-            None
-        }
-    } else {
-        moving_videos.first().map(|s| s.index)
+    // An explicit selection is a source identity, not a preference for the
+    // first angle. A stale index must never silently omit every video track
+    // or pick a different one, even when compatibility fallbacks are enabled.
+    let selected_video_idx = match overrides.selected_video_stream {
+        Some(index) => moving_videos.iter().find(|s| s.index == index).map(|s| s.index),
+        None if moving_videos.len() == 1 || force_all => moving_videos.first().map(|s| s.index),
+        None => None,
     };
+    if !moving_videos.is_empty() && selected_video_idx.is_none() {
+        issues.push(CompatIssue {
+            kind: CompatIssueKind::MultipleMovingVideoStreams,
+            stream_index: overrides.selected_video_stream,
+            summary: match overrides.selected_video_stream {
+                Some(index) => format!("Selected video stream #{index} is no longer available"),
+                None => format!("Select one of {} video streams", moving_videos.len()),
+            },
+            details: "Choose a moving video stream to keep. Other video angles will be omitted, even when remuxing.".to_string(),
+            can_use_mkv: false,
+            can_remux: false,
+            can_opt_in_fallback: false,
+            fallback_description: None,
+        });
+    }
 
     let mut out_audio_idx = 0usize;
     let mut out_sub_idx = 0usize;
@@ -1963,6 +1959,72 @@ mod fgs_denoise_tests {
             }],
             chapters: Vec::new(),
         }
+    }
+
+    #[test]
+    fn video_selection_must_map_a_real_angle_even_for_remux_and_fallbacks() {
+        let mut probe = sample_probe();
+        let mut second = probe.streams[0].clone();
+        second.index = 4;
+        probe.streams.push(second);
+        let mut cover = probe.streams[0].clone();
+        cover.index = 9;
+        cover.disposition.attached_pic = 1;
+        probe.streams.push(cover);
+
+        for family in [PresetFamily::Archive, PresetFamily::Remux] {
+            let recipe = EncodeRecipe::default_for(
+                family,
+                PresetVariant::Balanced,
+                VideoCodec::Hevc,
+                ContainerFormat::Mkv,
+            );
+            let plan_for = |index, force| {
+                let ov = CompatOverrides {
+                    selected_video_stream: index,
+                    force_override_gates: force,
+                    ..CompatOverrides::default()
+                };
+                build_track_plan(Path::new("/tmp/angles.mkv"), &probe, &recipe, &ov)
+            };
+            for (index, force) in [(None, false), (Some(9), true), (Some(7), false)] {
+                let blocked = plan_for(index, force);
+                assert!(!blocked.is_ready);
+                assert!(blocked.issues.iter().any(|issue| {
+                    issue.kind == CompatIssueKind::MultipleMovingVideoStreams
+                        && !issue.can_remux && !issue.can_opt_in_fallback
+                }));
+            }
+            for (index, force, expected) in [(Some(4), false, 4), (None, true, 0)] {
+                let ready = plan_for(index, force);
+                assert!(ready.is_ready, "{:?}", ready.issues);
+                let mapped: Vec<_> = ready.tracks.iter()
+                    .filter(|t| t.codec_type == "video" && !t.is_attached_pic && t.action != TrackAction::Omit)
+                    .map(|t| t.stream_index)
+                    .collect();
+                assert_eq!(mapped, vec![expected]);
+            }
+        }
+    }
+
+    #[test]
+    fn missing_video_and_stale_explicit_selection_are_not_soft_gates() {
+        let mut probe = sample_probe();
+        let mut recipe = EncodeRecipe::default_for(
+            PresetFamily::Archive,
+            PresetVariant::Balanced,
+            VideoCodec::Hevc,
+            ContainerFormat::Mkv,
+        );
+        recipe.compat_overrides.force_override_gates = true;
+        let mut ov = CompatOverrides::default();
+        ov.selected_video_stream = Some(2);
+        let path = Path::new("/tmp/cover.mkv");
+        assert!(!build_track_plan(path, &probe, &recipe, &ov).is_ready);
+        probe.streams[0].disposition.attached_pic = 1;
+        let blocked = build_track_plan(path, &probe, &recipe, &ov);
+        assert!(!blocked.is_ready);
+        assert!(blocked.issues.iter().any(|issue| issue.kind == CompatIssueKind::NoVideoStream));
     }
 
     #[test]

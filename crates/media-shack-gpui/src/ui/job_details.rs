@@ -26,6 +26,7 @@ pub(in crate::ui) enum CompatQuickFix {
     AllowMp4SubMovText,
     OmitIncompatibleTracks,
     ForceOverrideGates,
+    SelectVideoStream(usize),
 }
 
 impl CompatQuickFix {
@@ -41,6 +42,7 @@ impl CompatQuickFix {
             Self::AllowMp4SubMovText => "movtext",
             Self::OmitIncompatibleTracks => "omit",
             Self::ForceOverrideGates => "force-override",
+            Self::SelectVideoStream(_) => "video-stream",
         }
     }
 
@@ -55,7 +57,8 @@ impl CompatQuickFix {
             Self::AllowMp4AudioAac => "Convert Audio to AAC",
             Self::AllowMp4SubMovText => "Convert to mov_text",
             Self::OmitIncompatibleTracks => "Omit Incompatible",
-            Self::ForceOverrideGates => "Force Override & Queue",
+            Self::ForceOverrideGates => "Allow fallbacks",
+            Self::SelectVideoStream(_) => "Use this video",
         }
     }
 
@@ -78,7 +81,8 @@ impl CompatQuickFix {
             Self::AllowMp4AudioAac => "Enabled AAC audio fallback for MP4.",
             Self::AllowMp4SubMovText => "Enabled mov_text subtitle conversion for MP4.",
             Self::OmitIncompatibleTracks => "Enabled omitting incompatible MP4 tracks.",
-            Self::ForceOverrideGates => "Force-overrode all gates — job is ready to queue.",
+            Self::ForceOverrideGates => "Compatibility fallbacks applied.",
+            Self::SelectVideoStream(_) => "Video stream selected.",
         }
     }
 
@@ -109,6 +113,7 @@ impl CompatQuickFix {
             Self::AllowMp4SubMovText => ov.allow_mp4_sub_mov_text_fallback = true,
             Self::OmitIncompatibleTracks => ov.omit_incompatible_tracks = true,
             Self::ForceOverrideGates => ov.force_override_gates = true,
+            Self::SelectVideoStream(index) => ov.selected_video_stream = Some(index),
             Self::SwitchToRemux => {
                 let mut r = recipe.clone();
                 r.family = PresetFamily::Remux;
@@ -147,6 +152,11 @@ pub(in crate::ui) fn compat_quick_fixes_for_issue_with_recipe(
     let eff = recipe.compat_overrides.merge_with(job_overrides);
     let mut out = Vec::new();
     match iss.kind {
+        // Hard input problems cannot be fixed by enabling lossy fallbacks.
+        // Angle selection lives on the actual video rows in the stream plan.
+        CompatIssueKind::NoVideoStream
+        | CompatIssueKind::UnreadableInput
+        | CompatIssueKind::MultipleMovingVideoStreams => return Vec::new(),
         CompatIssueKind::UnsupportedVideoFeature => {
             if !eff.allow_pix_fmt_convert && issue_mentions_pix_fmt(iss) {
                 out.push(CompatQuickFix::AllowPixFmtConvert);
@@ -195,7 +205,6 @@ pub(in crate::ui) fn compat_quick_fixes_for_issue_with_recipe(
                 out.push(CompatQuickFix::OmitIncompatibleTracks);
             }
         }
-        _ => {}
     }
     if !eff.force_override_gates {
         out.push(CompatQuickFix::ForceOverrideGates);
@@ -299,9 +308,12 @@ impl MediaShackApp {
                     self.transcode.detail_job_record = Some(updated.clone());
                 }
                 if updated.plan.as_ref().is_some_and(|p| p.is_ready) {
-                    self.set_status(format!("{} Ready to encode.", fix.status_feedback()));
-                } else {
                     self.set_status(fix.status_feedback());
+                } else {
+                    let reason = updated.error_message.as_deref()
+                        .or_else(|| updated.plan.as_ref()?.issues.first().map(|i| i.summary.as_str()))
+                        .unwrap_or("Check the stream plan before encoding.");
+                    self.set_status(format!("{} {}", fix.status_feedback(), reason));
                 }
                 self.reload_meta_only(cx);
                 let qid = self.active_queue_id();
@@ -1718,6 +1730,27 @@ impl MediaShackApp {
                                     .text_color(act_fg)
                                     .child(act_lbl),
                             )
+                            .when_some(
+                                full_job.filter(|_| {
+                                    is_editable
+                                        && tr.codec_type == "video"
+                                        && !tr.is_attached_pic
+                                        && tr.action == TrackAction::Omit
+                                }),
+                                |row, job| {
+                                    let job = job.clone();
+                                    let fix = CompatQuickFix::SelectVideoStream(tr.stream_index);
+                                    row.flex_wrap().gap(px(4.0)).child(detail_pill_btn(
+                                        SharedString::from(format!("jd-video-{}", tr.stream_index)),
+                                        fix.icon(),
+                                        fix.label(),
+                                        false,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.apply_compat_quick_fix(&job, &job.recipe, fix, cx);
+                                        }),
+                                    ))
+                                },
+                            )
                     }))
                     .children(plan.issues.iter().enumerate().map(|(iss_i, iss)| {
                         let effective_recipe = if effective_status == JobStatus::Listed {
@@ -1796,7 +1829,7 @@ impl MediaShackApp {
                                 labels.push("4:2:0 Convert");
                             }
                             if ov.force_override_gates {
-                                labels.push("Force Override All Gates");
+                                labels.push("Compatibility fallbacks");
                             }
                             if ov.allow_deinterlace {
                                 labels.push("Deinterlace");
@@ -2094,6 +2127,35 @@ mod tests {
             updated_at: 0,
             completed_at: None,
         }
+    }
+
+    #[test]
+    fn hard_input_gates_offer_no_ineffective_force_or_remux_action() {
+        let mut job = test_job();
+        job.compat_overrides.allow_deinterlace = true;
+        for kind in [
+            CompatIssueKind::NoVideoStream,
+            CompatIssueKind::UnreadableInput,
+            CompatIssueKind::MultipleMovingVideoStreams,
+        ] {
+            let issue = CompatIssue {
+                kind,
+                stream_index: None,
+                summary: String::new(),
+                details: String::new(),
+                can_use_mkv: false,
+                can_remux: false,
+                can_opt_in_fallback: false,
+                fallback_description: None,
+            };
+            assert!(compat_quick_fixes_for_issue(&issue, &job).is_empty());
+        }
+        let patch = CompatQuickFix::SelectVideoStream(4).into_patch(&job);
+        let ov = patch.compat_overrides.unwrap();
+        assert_eq!(ov.selected_video_stream, Some(4));
+        assert!(ov.allow_deinterlace);
+        assert!(!ov.force_override_gates);
+        assert!(patch.recipe.is_none());
     }
 
     #[test]

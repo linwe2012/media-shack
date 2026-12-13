@@ -132,6 +132,21 @@ def check_no_dead_components(failures: list[str]) -> None:
             failures.append(f"[no_dead_components] unreferenced Svelte component: {rel}")
 
 
+def check_literal_commands(ui: str, failures: list[str]) -> None:
+    # A matching Rust function name is insufficient: the webview can invoke
+    # only registered commands. Dynamic command names need behavioral tests.
+    backend = (TAURI_RS / "lib.rs").read_text(encoding="utf-8")
+    handlers = re.findall(r"generate_handler!\s*\[([^\]]+)\]", backend, re.S)
+    registered = set(re.findall(r"\b(?:[a-z0-9_]+_)?commands::([a-z0-9_]+)", "\n".join(handlers)))
+    invoked = set(re.findall(
+        r"""\binvoke\s*(?:<[^;()]*?>)?\s*\(\s*['"]([a-z0-9_]+)['"]""", ui,
+    ))
+    if not registered or not invoked:
+        failures.append("[literal_commands] could not find handler registry or UI commands")
+    for cmd in sorted(invoked - registered):
+        failures.append(f"[literal_commands] unregistered Tauri command: {cmd}")
+
+
 def main() -> int:
     tauri_rs_corpus = read_tree(TAURI_RS, (".rs",))
     tauri_ui_corpus = read_tree(TAURI_UI, (".ts", ".svelte"))
@@ -167,6 +182,7 @@ def main() -> int:
         if f'"{cmd_id}"' not in gpui_palette:
             failures.append(f"[command_palette] missing canonical ID in command_palette.rs: {cmd_id}")
 
+    check_literal_commands(tauri_ui_corpus, failures)
     check_no_native_dialogs(failures)
     check_no_dead_components(failures)
 
@@ -176,7 +192,7 @@ def main() -> int:
             print(f"  - {f}", file=sys.stderr)
         return 1
 
-    total = len(TAURI_BACKEND_CAPABILITIES) + len(SHARED_CAPABILITIES) + len(CANONICAL_PALETTE_IDS) + 2
+    total = len(TAURI_BACKEND_CAPABILITIES) + len(SHARED_CAPABILITIES) + len(CANONICAL_PALETTE_IDS) + 3
     print(f"UI/Core parity guard OK ({total} checks verified across ui/src, src-tauri/src, and GPUI).")
     return 0
 

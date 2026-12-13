@@ -82,6 +82,16 @@ impl MediaShackApp {
         } else {
             format!("Apply to Selected ({})", targets.len())
         };
+        let can_apply = !self.transcode.applying_waiting && !targets.is_empty();
+        let apply_help = if !self.transcode.queue_view_active || waiting.is_empty() {
+            "Used automatically when adding to Queue."
+        } else if targets.is_empty() {
+            "Select a waiting job or clear the selection to apply to all waiting jobs."
+        } else if checked.is_empty() {
+            "Use Apply to update existing waiting jobs."
+        } else {
+            "Apply updates only selected waiting jobs."
+        };
         let qid_apply_waiting = tab.id.clone();
         let qid_cycle_profile = tab.id.clone();
         let current_pid = tab.profile_id.clone();
@@ -128,18 +138,20 @@ impl MediaShackApp {
                                         .px(px(8.0))
                                         .py(px(2.0))
                                         .rounded_full()
-                                        .cursor_pointer()
+                                        .when(!can_apply, |btn| btn.opacity(0.55))
                                         .whitespace_nowrap()
                                         .bg(Palette::accent_soft())
                                         .border_1()
                                         .border_color(Palette::accent_border())
                                         .text_color(Palette::accent_text())
                                         .font_weight(FontWeight::MEDIUM)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.apply_waiting_ids(
-                                                qid_apply_waiting.clone(), targets.clone(), cx,
-                                            );
-                                        }))
+                                        .when(can_apply, |btn| {
+                                            btn.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                                                this.apply_waiting_ids(
+                                                    qid_apply_waiting.clone(), targets.clone(), cx,
+                                                );
+                                            }))
+                                        })
                                         .child(apply_label),
                                 )
                             })
@@ -242,11 +254,7 @@ impl MediaShackApp {
                 div()
                     .text_xs()
                     .text_color(Palette::muted())
-                    .child(if waiting_count > 0 {
-                        "Updates already-queued waiting items"
-                    } else {
-                        "Used automatically when adding to Queue"
-                    }),
+                    .child(apply_help),
             )
     }
 }

@@ -1,3 +1,4 @@
+import { createLatestWrite } from "./controllers/latest-write";
 import { isCustomRecipe } from "./setup/recipe";
 import type { QueueSettingsPatch } from "./setup/setup-types";
 import { asElement, controlChecked, controlValue } from "./dom-controls";
@@ -1349,12 +1350,16 @@ export function startApp() {
     }
   }
 
-  let snapshotInFlight = false;
+  let snapshotInFlight: Promise<void> | null = null;
   let snapshotPending = false;
   let snapshotDebounceTimer = null;
   let didStartupProbeResume = false;
   let pendingActiveQueueId: string | null = null;
-  const pendingTabTypeByQueue = new Map<string, WorkspaceMode>();
+  let pendingActiveMinSeq = 0;
+  let navigationVersion = 0;
+  const writeSelection = createLatestWrite();
+  const writeMode = createLatestWrite();
+  const pendingTabTypeByQueue = new Map<string, { mode: WorkspaceMode; minSeq: number }>();
 
   function scheduleRefreshSnapshot(delayMs = 180) {
     if (snapshotDebounceTimer) clearTimeout(snapshotDebounceTimer);
@@ -1372,12 +1377,22 @@ export function startApp() {
 
   let snapshotSeq = 0;
 
-  async function refreshSnapshot() {
+  function refreshSnapshot(): Promise<void> {
     if (snapshotInFlight) {
       snapshotPending = true;
-      return;
+      return snapshotInFlight;
     }
-    snapshotInFlight = true;
+    snapshotInFlight = Promise.resolve().then(loadSnapshot);
+    return snapshotInFlight;
+  }
+
+  async function refreshAfterWrite() {
+    // The snapshot already in flight may predate this write.
+    if (snapshotInFlight) await snapshotInFlight.catch(() => {});
+    await (snapshotInFlight ?? refreshSnapshot());
+  }
+
+  async function loadSnapshot() {
     const startedSeq = ++snapshotSeq;
     const tStart = performance.now();
     try {
@@ -1387,7 +1402,7 @@ export function startApp() {
       resetPagedCachesForSnapshot();
       const tRenderStart = performance.now();
       if (pendingActiveQueueId) {
-        if (snapshot.active_queue_id === pendingActiveQueueId) {
+        if (startedSeq >= pendingActiveMinSeq && snapshot.active_queue_id === pendingActiveQueueId) {
           pendingActiveQueueId = null;
         } else if (snapshot.queues.some((q) => q.id === pendingActiveQueueId)) {
           snapshot.active_queue_id = pendingActiveQueueId;
@@ -1399,10 +1414,10 @@ export function startApp() {
         for (const qItem of snapshot.queues) {
           const expected = pendingTabTypeByQueue.get(qItem.id);
           if (!expected) continue;
-          if (qItem.tab_type === expected) {
+          if (startedSeq >= expected.minSeq && qItem.tab_type === expected.mode) {
             pendingTabTypeByQueue.delete(qItem.id);
           } else {
-            qItem.tab_type = expected;
+            qItem.tab_type = expected.mode;
           }
         }
       }
@@ -1481,7 +1496,7 @@ export function startApp() {
         loadOrganizeOverview(q.id, true);
       }
     } finally {
-      snapshotInFlight = false;
+      snapshotInFlight = null;
       if (snapshotPending) {
         snapshotPending = false;
         scheduleRefreshSnapshot(120);
@@ -1623,6 +1638,65 @@ export function startApp() {
     return computeDualProgressMetrics(q, qJobs, fallbackProg)?.totPct ?? 0;
   }
 
+  async function activateQueueTab(queueId: string, openQueue = false, jobId?: string) {
+    const q = snapshot?.queues.find((item) => item.id === queueId);
+    if (!q || !snapshot) return;
+    const intent = ++navigationVersion;
+    if (currentPlatformView !== "transcode") {
+      emitAppEvent("ms-request-switch-view", { view: "transcode" });
+    }
+    const switching = snapshot.active_queue_id !== queueId;
+    if (switching || openQueue) saveCurrentSubtabScroll();
+    if (openQueue) setActiveEncodeSubView(q, "queue");
+    if (switching) {
+      if (checkedJobsLoadedQueueId) persistCheckedJobsForQueue(checkedJobsLoadedQueueId);
+      pendingActiveQueueId = queueId;
+      pendingActiveMinSeq = Number.MAX_SAFE_INTEGER;
+      snapshot.active_queue_id = queueId;
+      resetPagedCachesForSnapshot();
+      updateBgLoadingIndicator();
+      rebuildSourceLookups();
+      const tabJobs = snapshot.jobs.filter((j) => j.queue_id === queueId);
+      if (selectedJobId && !tabJobs.some((j) => j.id === selectedJobId)) selectedJobId = null;
+      applySavedTabFilters(queueId);
+      syncCheckedJobsForQueue(queueId, tabJobs);
+      renderAll();
+      if (activeMode(q) === "organize") loadOrganizeOverview(queueId, false);
+    } else if (openQueue) {
+      renderWorkspace();
+      renderActionBar();
+      renderTabs();
+    } else {
+      renderTabs();
+    }
+    try {
+      if (switching || pendingActiveQueueId === queueId) {
+        const latest = await writeSelection("active", () => invoke("select_queue_tab", { queueId }));
+        if (!latest || intent !== navigationVersion) return;
+        pendingActiveMinSeq = snapshotSeq + 1;
+        await refreshAfterWrite();
+      }
+      if (!jobId || intent !== navigationVersion || activeQueue()?.id !== queueId) return;
+      const target = activeQueue();
+      if (!target || pendingActiveQueueId !== null) return;
+      if (activeMode(target) !== "encode") {
+        if (!await switchQueueModeOptimistic(target, "encode")) return;
+      }
+      if (intent !== navigationVersion || activeQueue()?.id !== queueId) return;
+      setActiveEncodeSubView(target, "queue");
+      selectedJobId = jobId;
+      sidebarMode = "job";
+      renderWorkspace();
+      renderActionBar();
+      renderSidebar();
+    } catch (error) {
+      if (intent !== navigationVersion) return;
+      if (pendingActiveQueueId === queueId) pendingActiveQueueId = null;
+      showToast(String(error), "warn");
+      void refreshAfterWrite().catch(() => {});
+    }
+  }
+
   function renderTabs() {
     const current = snapshot;
     if (!current) return;
@@ -1674,74 +1748,8 @@ export function startApp() {
         busy,
         count,
         progress: encBusy ? computeTabTotalProgressPct(q, qJobs, progress) : null,
-        select: () => {
-          if (currentPlatformView !== "transcode") {
-            emitAppEvent("ms-request-switch-view", { view: "transcode" });
-          }
-          if (snapshot && q.id !== snapshot.active_queue_id) {
-            if (checkedJobsLoadedQueueId) {
-              persistCheckedJobsForQueue(checkedJobsLoadedQueueId);
-            }
-            saveCurrentSubtabScroll();
-            pendingActiveQueueId = q.id;
-            snapshot.active_queue_id = q.id;
-            resetPagedCachesForSnapshot();
-            updateBgLoadingIndicator();
-            rebuildSourceLookups();
-            const qJobs = snapshot.jobs.filter((j) => j.queue_id === q.id);
-            if (selectedJobId && !qJobs.some((j) => j.id === selectedJobId)) {
-              selectedJobId = null;
-            }
-            applySavedTabFilters(q.id);
-            syncCheckedJobsForQueue(q.id, qJobs);
-            renderAll();
-            if (activeMode(q) === "organize") {
-              loadOrganizeOverview(q.id, false);
-            }
-            invoke("select_queue_tab", { queueId: q.id })
-              .then(() => { void refreshSnapshot(); })
-              .catch((err) => {
-                if (pendingActiveQueueId === q.id) pendingActiveQueueId = null;
-                showToast(String(err), "warn");
-              });
-          } else {
-            renderTabs();
-          }
-        },
-        openQueue: () => {
-          if (currentPlatformView !== "transcode") {
-            emitAppEvent("ms-request-switch-view", { view: "transcode" });
-          }
-          saveCurrentSubtabScroll();
-          setActiveEncodeSubView(q, "queue");
-          if (snapshot && q.id !== snapshot.active_queue_id) {
-            if (checkedJobsLoadedQueueId) {
-              persistCheckedJobsForQueue(checkedJobsLoadedQueueId);
-            }
-            pendingActiveQueueId = q.id;
-            snapshot.active_queue_id = q.id;
-            resetPagedCachesForSnapshot();
-            updateBgLoadingIndicator();
-            rebuildSourceLookups();
-            const tabJobs = snapshot.jobs.filter((j) => j.queue_id === q.id);
-            if (selectedJobId && !tabJobs.some((j) => j.id === selectedJobId)) {
-              selectedJobId = null;
-            }
-            applySavedTabFilters(q.id);
-            syncCheckedJobsForQueue(q.id, tabJobs);
-            renderAll();
-            invoke("select_queue_tab", { queueId: q.id })
-              .then(() => { void refreshSnapshot(); })
-              .catch((err) => {
-                if (pendingActiveQueueId === q.id) pendingActiveQueueId = null;
-                showToast(String(err), "warn");
-              });
-          } else {
-            renderWorkspace();
-            renderActionBar();
-            renderTabs();
-          }
-        },
+        select: () => { void activateQueueTab(q.id); },
+        openQueue: () => { void activateQueueTab(q.id, true); },
         rename: () => {
           openPromptModal("Rename Resource Tab", "Tab name:", q.name, async (name: string) => {
             await invoke("rename_queue_tab", { queueId: q.id, name });
@@ -2112,10 +2120,11 @@ export function startApp() {
 
   async function switchQueueModeOptimistic(q: QueueTab, nextMode: WorkspaceMode, showModeToast = false) {
     const prevMode = activeMode(q);
-    if (prevMode === nextMode) return;
+    if (prevMode === nextMode) return true;
     saveCurrentSubtabScroll();
     const t0 = performance.now();
-    pendingTabTypeByQueue.set(q.id, nextMode);
+    const intent = { mode: nextMode, minSeq: Number.MAX_SAFE_INTEGER };
+    pendingTabTypeByQueue.set(q.id, intent);
     q.tab_type = nextMode;
     sidebarMode = nextMode === "explore" || nextMode === "repair" ? "job" : "setup";
     renderTabs();
@@ -2126,12 +2135,16 @@ export function startApp() {
     if (nextMode === "organize") {
       loadOrganizeOverview(q.id, false);
     }
-    if (showModeToast) {
-      showToast(`Switched "${q.name}" to ${(MODE_META[nextMode] || MODE_META.encode).fullLabel} mode`, "info");
-    }
     try {
       const tIpc = performance.now();
-      await invoke("set_queue_tab_type", { queueId: q.id, tabType: nextMode });
+      const latest = await writeMode(q.id, () =>
+        invoke("set_queue_tab_type", { queueId: q.id, tabType: nextMode }));
+      if (!latest || pendingTabTypeByQueue.get(q.id) !== intent) return false;
+      intent.minSeq = snapshotSeq + 1;
+      scheduleRefreshSnapshot();
+      if (showModeToast) {
+        showToast(`Switched "${q.name}" to ${(MODE_META[nextMode] || MODE_META.encode).fullLabel} mode`, "info");
+      }
       console.log("[perf]", {
         op: "switchQueueMode",
         tab: q.name,
@@ -2140,11 +2153,20 @@ export function startApp() {
         optimisticRenderMs: +optimisticRenderMs.toFixed(1),
         ipcMs: +(performance.now() - tIpc).toFixed(1),
       });
+      return true;
     } catch (err) {
+      if (pendingTabTypeByQueue.get(q.id) !== intent) return false;
       pendingTabTypeByQueue.delete(q.id);
-      q.tab_type = prevMode;
-      renderAll();
+      // The prior optimistic mode may itself have failed. Prefer canonical state.
       showToast(String(err), "warn");
+      try {
+        await refreshAfterWrite();
+      } catch {
+        const current = snapshot?.queues.find((item) => item.id === q.id);
+        if (current && !pendingTabTypeByQueue.has(q.id)) current.tab_type = prevMode;
+        renderAll();
+      }
+      return false;
     }
   }
 
@@ -2443,6 +2465,7 @@ export function startApp() {
     replaceOriginalWithCompletedJob: (job) => modalsCtrl.replaceOriginalWithCompletedJob(job),
     requeueJobsWithCurrentSetup: (q, jobIds) => modalsCtrl.requeueJobsWithCurrentSetup(q, jobIds),
     releaseActiveVideoHandles: () => modalsCtrl.releaseActiveVideoHandles(),
+    activateQueueTab,
     waitForQueueSettings: (id) => sidebarCtrl.waitForQueueSettings(id),
     patchActiveQueueSettings: (mutator, queueId) => sidebarCtrl.patchActiveQueueSettings(mutator, queueId),
     jobPosterUrl: (jobId) => previewCtrl.jobPosterUrl(jobId),
