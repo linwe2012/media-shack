@@ -209,7 +209,7 @@ impl MediaShackApp {
                                             .px(px(12.0))
                                             .rounded_t(px(10.0))
                                             .whitespace_nowrap()
-                                            .cursor_pointer()
+                                            .cursor_default()
                                             .bg(if is_active {
                                                 Palette::active_tab_bg()
                                             } else {
@@ -227,8 +227,8 @@ impl MediaShackApp {
                                                 Palette::muted()
                                             })
                                             .when(!is_active, |el| {
-                                                el.hover(|s| {
-                                                    s.bg(Palette::tab_hover())
+                                                el.rounded(px(12.0)).hover(|s| {
+                                                    s.bg(Rgba { a: 0.08, ..Palette::text() })
                                                         .text_color(Palette::text())
                                                 })
                                             })
@@ -375,7 +375,7 @@ impl MediaShackApp {
                                                         )))
                                                         .p(px(2.0))
                                                         .rounded_full()
-                                                        .cursor_pointer()
+                                                        .cursor_default()
                                                         .hover(|s| {
                                                             s.bg(Palette::surface_elevated())
                                                         })
@@ -572,8 +572,8 @@ impl MediaShackApp {
                             .items_center()
                             .justify_center()
                             .rounded_full()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(Palette::surface_elevated()))
+                            .cursor_default()
+                            .hover(|s| s.bg(Rgba { a: 0.15, ..Palette::text() }))
                             .tooltip(shell_tooltip("New independent resource tab"))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(|this, _, window, cx| {
