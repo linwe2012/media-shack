@@ -279,6 +279,38 @@ fn cleanup_job(db: &Database, dir: &Path, queue: &QueueTab, name: &str, status: 
 }
 
 #[test]
+fn queue_review_consent_commit_rolls_back_on_changed_or_vanished_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::in_memory().unwrap();
+    let queue = seed_queue(&db, dir.path());
+    let first = cleanup_job(&db, dir.path(), &queue, "a.mp4", JobStatus::Ready);
+    let other = cleanup_job(&db, dir.path(), &queue, "b.mp4", JobStatus::Ready);
+    let approve = || crate::cleanup::record_reviewed_cleanup_consent(
+        &db, &queue.id, "only-these", &[&first, &other],
+    );
+    let mut stale = other.clone();
+    stale.source_fingerprint.as_mut().unwrap().file_id.push('x');
+    db.upsert_job(&stale).unwrap();
+    assert!(approve().is_err());
+    assert!(db.get_job(&first.id).unwrap().unwrap().consent_id.is_none());
+    db.delete_job(&other.id).unwrap();
+    assert!(approve().is_err());
+    assert!(db.get_job(&first.id).unwrap().unwrap().consent_id.is_none());
+    let count: i64 = db.lock_conn().unwrap().query_row(
+        "SELECT COUNT(*) FROM cleanup_consents WHERE batch_id = 'only-these'", [], |r| r.get(0),
+    ).unwrap();
+    assert_eq!(count, 0);
+    db.upsert_job(&other).unwrap();
+    let id = approve().unwrap();
+    for job in [first, other] {
+        let live = db.get_job(&job.id).unwrap().unwrap();
+        assert_eq!(live.consent_id.as_deref(), Some(id.as_str()));
+        assert_eq!(live.cleanup_policy, CleanupPolicy::TrashAfterEachFile);
+        crate::cleanup::verify_batch_consent(&db, &live).unwrap();
+    }
+}
+
+#[test]
 fn queue_review_resume_binds_waiting_set_before_any_repair_or_consent() {
     let dir = tempfile::tempdir().unwrap();
     let service = crate::app_service::AppService::new_for_test(dir.path().to_owned()).unwrap();
@@ -357,8 +389,8 @@ fn queue_review_token_is_order_independent_and_runtime_write_preserves_newer_set
     let dir = tempfile::tempdir().unwrap();
     let db = Database::in_memory().unwrap();
     let old = seed_queue(&db, dir.path());
-    let a = seed_job(&db, dir.path(), &old.id, "a.mp4", JobStatus::Ready);
-    let b = seed_job(&db, dir.path(), &old.id, "b.mp4", JobStatus::Queued);
+    let a = cleanup_job(&db, dir.path(), &old, "a.mp4", JobStatus::Ready);
+    let b = cleanup_job(&db, dir.path(), &old, "b.mp4", JobStatus::Queued);
     let inputs = [(a.id.as_str(), &a), (b.id.as_str(), &b)];
     let token = cleanup_review_token("resume", &old, inputs.iter().copied(), None).unwrap().unwrap();
     assert!(cleanup_review_token("resume", &old, inputs.iter().rev().copied(), Some(&token)).unwrap().is_none());

@@ -493,23 +493,57 @@ impl Database {
         .map_err(|e| e.to_string())
     }
 
-    pub fn save_cleanup_consent(
+    pub(crate) fn save_cleanup_consent(
         &self,
         consent_id: &str,
         queue_id: &str,
         batch_id: &str,
         source_manifest_json: &str,
         total_bytes: u64,
+        jobs: &[&JobRecord],
     ) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
         let now = Utc::now().timestamp();
-        conn.execute(
+        tx.execute(
             "INSERT INTO cleanup_consents (consent_id, queue_id, batch_id, source_manifest_json, total_bytes, approved_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![consent_id, queue_id, batch_id, source_manifest_json, total_bytes as i64, now],
+            params![consent_id, queue_id, batch_id, source_manifest_json, i64::try_from(total_bytes).map_err(|e| e.to_string())?, now],
         )
         .map_err(|e| e.to_string())?;
-        Ok(())
+        {
+            // Compare parsed identities and recipes, not raw JSON strings:
+            // equivalent older catalogs can omit newly defaulted fields.
+            let mut read = tx.prepare(
+                "SELECT source_fingerprint_json, recipe_json, compat_overrides_json
+                 FROM jobs WHERE id = ?1 AND queue_id = ?2 AND source_path = ?3
+                 AND input_bytes = ?4 AND status = ?5 AND consent_id IS ?6
+                 AND COALESCE(output_mode, 'template_folder') = ?7
+                 AND COALESCE(replace_behavior, 'auto_delete_original') = ?8",
+            ).map_err(|e| e.to_string())?;
+            let mut apply = tx.prepare(
+                "UPDATE jobs SET batch_id = ?1, consent_id = ?2,
+                 cleanup_policy = 'trash_after_each_file' WHERE id = ?3 AND queue_id = ?4",
+            ).map_err(|e| e.to_string())?;
+            for job in jobs {
+                let row = read.query_row(
+                    params![job.id, queue_id, job.source_path, job.input_bytes, job.status.as_str(),
+                        job.consent_id, job.output_mode.as_str(), job.replace_behavior.as_str()],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+                ).optional().map_err(|e| e.to_string())?;
+                let (fp, recipe, overrides) = row.ok_or("A reviewed job changed or vanished. Review cleanup again.")?;
+                if serde_json::from_str::<SourceFingerprint>(&fp).ok().as_ref() != job.source_fingerprint.as_ref()
+                    || serde_json::from_str::<EncodeRecipe>(&recipe).ok().as_ref() != Some(&job.recipe)
+                    || serde_json::from_str::<CompatOverrides>(&overrides).ok().as_ref() != Some(&job.compat_overrides)
+                {
+                    return Err("A reviewed source or recipe changed. Review cleanup again.".to_string());
+                }
+                if apply.execute(params![batch_id, consent_id, job.id, queue_id]).map_err(|e| e.to_string())? != 1 {
+                    return Err("Could not bind cleanup to every reviewed job.".to_string());
+                }
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())
     }
 
     pub fn get_cleanup_consent(

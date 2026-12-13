@@ -119,8 +119,7 @@ pub fn start_queue_in_scheduler(
     }
     if !unconsented.is_empty() {
         let batch_id = Uuid::new_v4().to_string();
-        let ids: Vec<String> = unconsented.iter().map(|j| j.id.clone()).collect();
-        record_batch_cleanup_consent(&sched.db, queue_id, &batch_id, &ids)?;
+        crate::cleanup::record_reviewed_cleanup_consent(&sched.db, queue_id, &batch_id, &unconsented)?;
     }
 
     sched.db.mark_queue_started(&q.id)?;

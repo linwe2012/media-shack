@@ -2,7 +2,7 @@ use super::{
     apply_config_and_recipe_to_job, clear_stale_job_attempt_state, RemovalTracker,
     StartQueueResponse,
 };
-use crate::cleanup::record_batch_cleanup_consent;
+use crate::cleanup::record_reviewed_cleanup_consent;
 use crate::db::Database;
 use crate::models::*;
 use crate::planner::{
@@ -723,16 +723,15 @@ pub fn enqueue_jobs_in_db(
     }
 
     if q.cleanup_policy == CleanupPolicy::TrashAfterEachFile && reviewed_batch.is_some() {
-        let unconsented_ids: Vec<String> = jobs
+        let unconsented: Vec<_> = jobs
             .iter()
             .filter(|j| {
                 matches!(j.status, JobStatus::Ready | JobStatus::Queued) && j.consent_id.is_none()
             })
-            .map(|j| j.id.clone())
             .collect();
-        if !unconsented_ids.is_empty() {
+        if !unconsented.is_empty() {
             let batch_id = Uuid::new_v4().to_string();
-            let _ = record_batch_cleanup_consent(db, queue_id, &batch_id, &unconsented_ids)?;
+            record_reviewed_cleanup_consent(db, queue_id, &batch_id, &unconsented)?;
         }
     }
 

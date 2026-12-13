@@ -1370,39 +1370,46 @@ pub fn record_batch_cleanup_consent(
     batch_id: &str,
     job_ids: &[String],
 ) -> Result<String, String> {
-    let all_jobs = db.list_all_jobs()?;
-    let id_set: HashSet<&String> = job_ids.iter().collect();
-    let mut manifest = Vec::new();
-    let mut total_bytes = 0u64;
-
-    for j in all_jobs {
-        if j.queue_id == queue_id && id_set.contains(&j.id) {
-            if let Some(ref fp) = j.source_fingerprint {
-                total_bytes += j.input_bytes;
-                manifest.push(ConsentSourceItem {
-                    job_id: j.id.clone(),
-                    source_path: j.source_path.clone(),
-                    file_id: fp.file_id.clone(),
-                    size_bytes: j.input_bytes,
-                    recipe_json: serde_json::to_string(&j.recipe).unwrap_or_default(),
-                });
-            }
-        }
+    let ids: HashSet<_> = job_ids.iter().cloned().collect();
+    let selected: Vec<_> = ids.into_iter().collect();
+    let jobs = db.list_jobs_by_ids(&selected)?;
+    if jobs.len() != selected.len() {
+        return Err("A selected job no longer exists. Review cleanup again.".to_string());
     }
+    record_reviewed_cleanup_consent(db, queue_id, batch_id, &jobs.iter().collect::<Vec<_>>())
+}
 
+/// Never scan or update unrelated jobs. The narrow transaction rechecks the
+/// approved rows and commits the manifest and references as one unit.
+pub(crate) fn record_reviewed_cleanup_consent(
+    db: &Database,
+    queue_id: &str,
+    batch_id: &str,
+    jobs: &[&JobRecord],
+) -> Result<String, String> {
+    if jobs.is_empty() {
+        return Err("No jobs selected for automatic cleanup.".to_string());
+    }
+    let mut manifest = Vec::with_capacity(jobs.len());
+    let mut total_bytes = 0u64;
+    for job in jobs {
+        if job.queue_id != queue_id {
+            return Err("A selected job changed queues. Review cleanup again.".to_string());
+        }
+        let fp = job.source_fingerprint.as_ref()
+            .ok_or("Missing source identity. Re-scan or keep the originals.")?;
+        total_bytes = total_bytes.checked_add(job.input_bytes).ok_or("Invalid cleanup size.")?;
+        manifest.push(ConsentSourceItem {
+            job_id: job.id.clone(),
+            source_path: job.source_path.clone(),
+            file_id: fp.file_id.clone(),
+            size_bytes: job.input_bytes,
+            recipe_json: serde_json::to_string(&job.recipe).map_err(|e| e.to_string())?,
+        });
+    }
     let consent_id = Uuid::new_v4().to_string();
     let manifest_json = serde_json::to_string(&manifest).map_err(|e| e.to_string())?;
-    db.save_cleanup_consent(&consent_id, queue_id, batch_id, &manifest_json, total_bytes)?;
-
-    for item in &manifest {
-        if let Ok(Some(mut j)) = db.get_job(&item.job_id) {
-            j.batch_id = batch_id.to_string();
-            j.consent_id = Some(consent_id.clone());
-            j.cleanup_policy = CleanupPolicy::TrashAfterEachFile;
-            let _ = db.upsert_job(&j);
-        }
-    }
-
+    db.save_cleanup_consent(&consent_id, queue_id, batch_id, &manifest_json, total_bytes, jobs)?;
     Ok(consent_id)
 }
 

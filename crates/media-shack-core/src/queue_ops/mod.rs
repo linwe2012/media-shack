@@ -82,6 +82,9 @@ fn cleanup_review_token<'a>(
 ) -> Result<Option<String>, String> {
     let mut entries = Vec::new();
     for (input_id, job) in inputs {
+        if reviewed.is_some() && job.source_fingerprint.is_none() {
+            return Err("Missing source identity. Re-scan or keep the originals.".to_string());
+        }
         let bytes = serde_json::to_vec(&(
             input_id, input_id != job.id, &job.queue_id, &job.source_path,
             &job.source_fingerprint, job.input_bytes, &job.recipe, &job.compat_overrides,
