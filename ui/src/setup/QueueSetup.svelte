@@ -280,6 +280,10 @@
 </script>
 
 <div id="panel-queue-setup" class="sidebar-panel-stack">
+  <!-- Keep the shell (including its hidden state) and same-queue focus stable.
+       A different queue must never inherit unsaved native input values, even
+       when both queues have identical persisted defaults. -->
+  {#key queueId}
   <div class="setup-card">
     <div class="setup-card-head">
       <span class="setup-kicker">Workflow Profile</span>
@@ -607,4 +611,5 @@
       <SwitchRow variant="card" id="chk-full-decode" title="Full A/V decode verify" style="cursor:pointer;" checked={Boolean(queue?.full_decode_verify)} onchange={(value) => { void update((patch) => { patch.full_decode_verify = value; }); }} />
     </div>
   </div>
+  {/key}
 </div>
