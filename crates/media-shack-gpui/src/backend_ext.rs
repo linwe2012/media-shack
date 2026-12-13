@@ -17,7 +17,7 @@ use media_shack_core::organize::{
     BatchOpExecResult, CollectionRecord, FileOpPreviewResult, OperationHistoryRecord,
     RenameOptions, TagRecord,
 };
-use media_shack_core::preview::compute_frame_delta_jpeg;
+use media_shack_core::preview::{compute_frame_delta_jpeg, LiveFrameBytes};
 use media_shack_core::queue_ops::{BatchResolveResult, PendingJobPatch, StartQueueResponse};
 use media_shack_core::recovery;
 use media_shack_core::tasks::{ResourceBudgets, TaskRecord};
@@ -61,7 +61,7 @@ impl DecodedComparisonFrames {
 /// Decodes JPEG/PNG bytes into a BGRA `RgbaImage` matching GPUI `RenderImage` pixel order.
 pub fn decode_image_bytes_to_bgra(bytes: &[u8]) -> Option<RgbaImage> {
     let img = image::load_from_memory(bytes).ok()?;
-    let mut rgba: RgbaImage = img.to_rgba8();
+    let mut rgba: RgbaImage = img.into_rgba8();
     for px in rgba.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
     }
@@ -102,67 +102,58 @@ pub fn cached_image_source(app_data_dir: &Path, path: PathBuf) -> ImageSource {
     ImageSource::from(path)
 }
 
-fn decode_data_url_to_bgra(data_url: &str) -> Option<RgbaImage> {
-    let b64 = data_url.split_once("base64,")?.1;
-    let bytes = decode_base64_str(b64).ok()?;
-    decode_image_bytes_to_bgra(&bytes)
+fn jpeg_from_data_url(data_url: &str) -> Option<Vec<u8>> {
+    decode_base64_str(data_url.split_once("base64,")?.1).ok()
 }
 
-fn decode_data_url_to_render_image(data_url: &str) -> Option<Arc<RenderImage>> {
-    let bgra = decode_data_url_to_bgra(data_url)?;
-    Some(Arc::new(RenderImage::new(vec![Frame::new(bgra)])))
-}
-
+// The seek API is also used by Tauri. It returns data URLs, but GPUI needs
+// the source images only and always computes the chosen visualization locally.
 fn build_frames_from_live_bundle(
     b: LiveComparisonBundle,
     include_delta: bool,
     delta_gain: f64,
     viz_mode: crate::mpv_player::DeltaVizMode,
 ) -> DecodedComparisonFrames {
-    let orig_bgra = b
-        .orig_data_url
-        .as_deref()
-        .and_then(decode_data_url_to_bgra)
-        .map(Arc::new);
-    let enc_bgra = b
-        .enc_data_url
-        .as_deref()
-        .and_then(decode_data_url_to_bgra)
-        .map(Arc::new);
+    build_frames_from_live_bytes(
+        LiveFrameBytes {
+            info: b.info,
+            matched_ts_secs: b.matched_ts_secs,
+            original: b.orig_data_url.as_deref().and_then(jpeg_from_data_url),
+            encoded: b.enc_data_url.as_deref().and_then(jpeg_from_data_url),
+        },
+        include_delta, delta_gain, viz_mode,
+    )
+}
+
+fn build_frames_from_live_bytes(
+    b: LiveFrameBytes,
+    include_delta: bool,
+    delta_gain: f64,
+    viz_mode: crate::mpv_player::DeltaVizMode,
+) -> DecodedComparisonFrames {
+    let orig_bgra = b.original.as_deref().and_then(decode_image_bytes_to_bgra).map(Arc::new);
+    let enc_bgra = b.encoded.as_deref().and_then(decode_image_bytes_to_bgra).map(Arc::new);
     let orig_image = orig_bgra
         .as_ref()
         .map(|img| crate::mpv_player::render_image_from_bgra((**img).clone()));
     let enc_image = enc_bgra
         .as_ref()
         .map(|img| crate::mpv_player::render_image_from_bgra((**img).clone()));
-    let (delta_image, mae_pct, psnr_db) = if include_delta {
-        if let (Some(orig), Some(enc)) = (orig_bgra.as_ref(), enc_bgra.as_ref()) {
-            let (d_img, mae, psnr) =
-                crate::mpv_player::compute_frame_delta_bgra(orig, enc, delta_gain, viz_mode);
-            (Some(d_img), Some(mae), Some(psnr))
-        } else {
-            (
-                b.delta_data_url
-                    .as_deref()
-                    .and_then(decode_data_url_to_render_image),
-                b.mae_pct,
-                b.psnr_db,
-            )
-        }
-    } else {
-        (None, b.mae_pct, b.psnr_db)
-    };
-    DecodedComparisonFrames {
+    let mut frames = DecodedComparisonFrames {
         info: b.info,
         matched_ts_secs: b.matched_ts_secs,
         orig_bgra,
         enc_bgra,
         orig_image,
         enc_image,
-        delta_image,
-        mae_pct,
-        psnr_db,
+        delta_image: None,
+        mae_pct: None,
+        psnr_db: None,
+    };
+    if include_delta {
+        frames.recompute_delta(delta_gain, viz_mode);
     }
+    frames
 }
 
 fn decode_base64_str(input: &str) -> Result<Vec<u8>, ()> {
@@ -998,7 +989,7 @@ impl Backend {
             Some(session_id),
             Some(request_id),
             ts_secs,
-            include_delta,
+            false, // avoid a redundant RGB JPEG round-trip before rendering the native delta
             delta_gain,
         )?;
         Ok(build_frames_from_live_bundle(
@@ -1026,11 +1017,9 @@ impl Backend {
             );
         }
 
-        let b = self
-            .scheduler
-            .previews
-            .get_live_comparison_bundle(include_delta, delta_gain);
-        build_frames_from_live_bundle(b, include_delta, delta_gain, viz_mode)
+        build_frames_from_live_bytes(
+            self.scheduler.previews.live_frame_bytes(), include_delta, delta_gain, viz_mode,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1961,6 +1950,68 @@ mod tests {
     impl Drop for TestTempDir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn seed_live_frames(backend: &Backend, width: u32) {
+        let frame = |seed: u8| {
+            let pixels = image::RgbImage::from_fn(width, width * 9 / 16, |x, y| {
+                image::Rgb([(x ^ y) as u8, (x / 5) as u8, (y as u8).wrapping_add(seed)])
+            });
+            let mut bytes = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 88)
+                .encode_image(&pixels).unwrap();
+            Some((17, 2.75, bytes))
+        };
+        let previews = &backend.scheduler.previews;
+        *previews.latest_live_orig_jpeg.lock().unwrap() = frame(0);
+        *previews.latest_live_jpeg.lock().unwrap() = frame(12);
+    }
+
+    #[test]
+    fn native_live_pair_matches_ipc_frames_and_metrics_and_never_reuses_missing_frames() {
+        use crate::mpv_player::DeltaVizMode;
+        let dir = TestTempDir::new();
+        let backend = Backend::new_for_test(dir.path().to_owned()).unwrap();
+        seed_live_frames(&backend, 96);
+        let previews = &backend.scheduler.previews;
+        for (mode, enabled) in [(DeltaVizMode::Rgb, true), (DeltaVizMode::Heatmap, true),
+            (DeltaVizMode::Rgb, false)] {
+            let bundle = previews.get_live_comparison_bundle(enabled, 8.0);
+            assert_eq!(bundle.delta_data_url.is_some(), enabled);
+            let ipc = build_frames_from_live_bundle(bundle, enabled, 8.0, mode);
+            let native = backend.get_live_comparison_bundle(enabled, 8.0, mode);
+            assert_eq!(native.orig_bgra, ipc.orig_bgra);
+            assert_eq!(native.enc_bgra, ipc.enc_bgra);
+            assert_eq!((native.mae_pct, native.psnr_db), (ipc.mae_pct, ipc.psnr_db));
+            assert_eq!(native.delta_image.is_some(), enabled);
+            assert_eq!(native.matched_ts_secs, Some(2.75));
+            assert!(native.orig_image.is_some() && native.enc_image.is_some());
+        }
+        *previews.latest_live_jpeg.lock().unwrap() = Some((18, 3.25, Vec::new()));
+        let empty = backend.get_live_comparison_bundle(true, 8.0, DeltaVizMode::Heatmap);
+        assert!(empty.orig_image.is_some());
+        assert!(empty.enc_image.is_none() && empty.matched_ts_secs.is_none());
+        assert!(empty.delta_image.is_none() && empty.mae_pct.is_none() && empty.psnr_db.is_none());
+    }
+
+    #[test]
+    #[ignore = "release microbenchmark: acquisition, decode, render buffers and heatmap"]
+    fn benchmark_native_live_pair() {
+        use crate::mpv_player::DeltaVizMode::Heatmap;
+        let dir = TestTempDir::new();
+        let backend = Backend::new_for_test(dir.path().to_owned()).unwrap();
+        seed_live_frames(&backend, 1280);
+        for _ in 0..5 {
+            let start = std::time::Instant::now();
+            let ipc = backend.scheduler.previews.get_live_comparison_bundle(true, 4.0);
+            let ipc = build_frames_from_live_bundle(ipc, true, 4.0, Heatmap);
+            let old = start.elapsed();
+            let start = std::time::Instant::now();
+            let native = backend.get_live_comparison_bundle(true, 4.0, Heatmap);
+            let new = start.elapsed();
+            assert_eq!((ipc.mae_pct, ipc.psnr_db), (native.mae_pct, native.psnr_db));
+            eprintln!("1280x720 live JPEG fallback, IPC {old:?}, direct {new:?}");
         }
     }
 

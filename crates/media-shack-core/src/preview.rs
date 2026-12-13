@@ -10,6 +10,15 @@ use std::time::{Duration, Instant};
 
 pub type LiveJpegSlot = Arc<Mutex<Option<(u64, f64, Vec<u8>)>>>;
 
+/// Owned snapshot of the two compressed frames, without an IPC encoding.
+/// Consumers do their decoding and delta math after releasing the slot locks.
+pub struct LiveFrameBytes {
+    pub info: Option<LivePreviewInfo>,
+    pub matched_ts_secs: Option<f64>,
+    pub original: Option<Vec<u8>>,
+    pub encoded: Option<Vec<u8>>,
+}
+
 /// Manages both the 15-second pre-encode sample comparison and the on-demand live mid-encode preview worker.
 #[derive(Clone)]
 pub struct PreviewManager {
@@ -1036,11 +1045,7 @@ impl PreviewManager {
         self.stop_live_preview_locked();
     }
 
-    pub fn get_live_comparison_bundle(
-        &self,
-        include_delta: bool,
-        delta_gain: f64,
-    ) -> LiveComparisonBundle {
+    pub fn live_frame_bytes(&self) -> LiveFrameBytes {
         self.touch_live_read();
         let info = self.live_info.lock().ok().and_then(|g| g.clone());
         let enc_opt = self.latest_live_jpeg.lock().ok().and_then(|g| g.clone());
@@ -1050,18 +1055,24 @@ impl PreviewManager {
             .ok()
             .and_then(|g| g.clone());
 
-        let (matched_ts_secs, enc_data_url, enc_bytes_opt) = match enc_opt {
-            Some((_, ts, bytes)) if !bytes.is_empty() => {
-                (Some(ts), Some(jpeg_data_url(&bytes)), Some(bytes))
-            }
-            _ => (info.as_ref().map(|i| i.media_time_secs), None, None),
+        let (matched_ts_secs, encoded) = match enc_opt {
+            Some((_, ts, bytes)) if !bytes.is_empty() => (Some(ts), Some(bytes)),
+            _ => (info.as_ref().map(|i| i.media_time_secs), None),
         };
-        let (orig_data_url, orig_bytes_opt) = match orig_opt {
-            Some((_, _, bytes)) if !bytes.is_empty() => (Some(jpeg_data_url(&bytes)), Some(bytes)),
-            _ => (None, None),
-        };
+        let original = orig_opt.and_then(|(_, _, bytes)| (!bytes.is_empty()).then_some(bytes));
+        LiveFrameBytes { info, matched_ts_secs, original, encoded }
+    }
+
+    pub fn get_live_comparison_bundle(
+        &self,
+        include_delta: bool,
+        delta_gain: f64,
+    ) -> LiveComparisonBundle {
+        let LiveFrameBytes { info, matched_ts_secs, original, encoded } = self.live_frame_bytes();
+        let orig_data_url = original.as_deref().map(jpeg_data_url);
+        let enc_data_url = encoded.as_deref().map(jpeg_data_url);
         let (delta_data_url, mae_pct, psnr_db) =
-            match (include_delta, orig_bytes_opt, enc_bytes_opt) {
+            match (include_delta, original, encoded) {
                 (true, Some(ob), Some(eb)) => {
                     match compute_frame_delta_jpeg(&ob, &eb, delta_gain) {
                         Ok((dj, mae, psnr)) => (Some(jpeg_data_url(&dj)), Some(mae), Some(psnr)),
