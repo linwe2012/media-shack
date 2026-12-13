@@ -90,3 +90,10 @@ exercised, as were hiding/reopening panes and detaching media after close.
 The 30 fps test supplied 30 fps source clips; it does not assert that every
 frame was displayed. Installed WebView2, WebKit, native GPUI playback and
 different GPUs are not covered by this renderer benchmark.
+
+The GPUI 720p live-JPEG fallback microbenchmark ran five alternated pairs
+on the M4. Median CPU processing for the raw pair was 10.08 ms instead of
+23.21 ms through the old data-URL and extra-delta path. It preserves decoded
+frames, timestamps, and MAE/PSNR, and does not reuse a missing frame; it does
+not measure a whole GPUI paint or native libmpv transport. Reproduce with
+`cargo test --release -p media-shack-gpui benchmark_native_live_pair -- --ignored --nocapture`.
