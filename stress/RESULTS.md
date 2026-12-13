@@ -97,3 +97,13 @@ on the M4. Median CPU processing for the raw pair was 10.08 ms instead of
 frames, timestamps, and MAE/PSNR, and does not reuse a missing frame; it does
 not measure a whole GPUI paint or native libmpv transport. Reproduce with
 `cargo test --release -p media-shack-gpui benchmark_native_live_pair -- --ignored --nocapture`.
+
+Mounted Sample Preview, finished-output fallback, and persistent live
+preview with a simulated 110 ms decoder delay. Sending 60 slider positions
+in one event-loop turn now issues one pair request at the final position,
+rather than a burst of up to 60. When events are spread 8 ms apart, each
+route issued six requests at peak concurrency one and reached the last
+position; closing mid-scrub ran no queued seek and left no active request
+or decoder lease after the active one settled. Heatmap gain changes used
+the current pair without further decoder calls. The decoder and timings
+in this test are synthetic; they are not production seek-latency guarantees.
