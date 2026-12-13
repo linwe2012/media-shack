@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import type { OutputConfig } from '../app-domain';
   import type { QueueSettingsPatch } from './setup-types';
   import { applyCodecDefaults, defaultCompatOverrides, normalizeCompatOverrides } from './recipe';
@@ -19,32 +20,35 @@
   const preflight = $derived(rawPreflight?.queueId === queue?.id ? rawPreflight : null);
   const diskPercent = $derived(space?.total_bytes ? Math.min(100, Math.max(4, Math.round(100 * (space.total_bytes - space.free_bytes) / space.total_bytes))) : 0);
   let applying = $state(false);
-  const debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const queueId = $derived(queue?.id);
+  type Edit = (patch: QueueSettingsPatch) => void;
+  const buffered = new Map<string, { timer: ReturnType<typeof setTimeout>; save: () => void }>();
 
-  function debouncedCommit(key: string, fn: () => void, delayMs = 280) {
-    const prev = debounceTimers.get(key);
-    if (prev !== undefined) clearTimeout(prev);
-    debounceTimers.set(key, setTimeout(() => {
-      debounceTimers.delete(key);
-      fn();
-    }, delayMs));
+  // Bind delayed edits to the original queue. New snapshot objects for the
+  // same queue must not cancel typing or redirect it to another tab.
+  function debouncedCommit(key: string, change: Edit, immediate = false) {
+    const target = setup;
+    if (!target) return;
+    const previous = buffered.get(key);
+    if (previous) clearTimeout(previous.timer);
+    const save = () => {
+      buffered.delete(key);
+      void run(() => target.update(change));
+    };
+    if (immediate) save();
+    else buffered.set(key, { timer: setTimeout(save, 280), save });
   }
 
-  function flushCommit(key: string, fn: () => void) {
-    const prev = debounceTimers.get(key);
-    if (prev !== undefined) {
-      clearTimeout(prev);
-      debounceTimers.delete(key);
+  function flushDrafts() {
+    for (const { timer, save } of buffered.values()) {
+      clearTimeout(timer);
+      save();
     }
-    fn();
   }
 
   $effect(() => {
-    void queue?.id;
-    return () => {
-      for (const t of debounceTimers.values()) clearTimeout(t);
-      debounceTimers.clear();
-    };
+    void queueId;
+    return flushDrafts;
   });
   let advanced = $state(false);
   let commandOpen = $state(false);
@@ -166,18 +170,21 @@
   );
 
   const recipeKey = $derived(JSON.stringify(recipe ?? null));
+  const previewJobId = $derived(setup?.selectedJobId ?? null);
 
   $effect(() => {
     const open = commandOpen;
-    const qid = queue?.id;
-    const jid = setup?.selectedJobId ?? null;
-    const rKey = recipeKey;
-    if (!open || !qid) return;
-    void rKey;
+    const qid = queueId;
+    const jid = previewJobId;
+    void recipeKey;
     const reqVer = ++previewCmdReqVersion;
+    const target = untrack(() => setup);
+    if (!open || !qid || !target) return;
     previewCommandLoading = true;
-    window.__TAURI__.core
-      .invoke<string>('preview_ffmpeg_command', { queueId: qid, jobId: jid })
+    target.waitForSettings()
+      .then(() => reqVer === previewCmdReqVersion
+        ? window.__TAURI__.core.invoke<string>('preview_ffmpeg_command', { queueId: qid, jobId: jid })
+        : '')
       .then((cmd) => {
         if (reqVer === previewCmdReqVersion) {
           previewCommand = cmd;
@@ -253,7 +260,8 @@
   }
 
   async function applyWaiting() {
-    if (applying || !setup?.waitingLabel) return;
+    if (applying || !setup?.canApplyWaiting) return;
+    flushDrafts();
     applying = true;
     try {
       await run(setup.applyWaiting);
@@ -283,9 +291,9 @@
         <option value={profile.id}>{profile.name}</option>
       {/each}
     </select>
-    <div class="setup-row-between">
-      <span id="lbl-apply-waiting-hint" class="muted" style="font-size:11px;">{setup?.waitingLabel ? "Updates already-queued waiting items" : "Used automatically when adding to Queue"}</span>
-      <button id="btn-apply-waiting" class="accent-pill-btn" class:hidden={!setup?.waitingLabel} disabled={applying || !setup?.waitingLabel} type="button" onclick={applyWaiting}>{applying ? "Applying…" : setup?.waitingLabel}</button>
+    <div class="setup-row-between" style="flex-wrap:wrap;gap:6px;">
+      <span id="lbl-apply-waiting-hint" class="muted" style="font-size:11px;">{setup?.waitingLabel && !setup.canApplyWaiting ? "Select a waiting job or clear your selection." : "Recipe edits apply to new jobs only."}</span>
+      <button id="btn-apply-waiting" class="accent-pill-btn" class:hidden={!setup?.waitingLabel} disabled={applying || !setup?.canApplyWaiting} type="button" onclick={applyWaiting}>{applying ? "Applying…" : setup?.waitingLabel}</button>
     </div>
   </div>
 
@@ -432,7 +440,7 @@
             <button type="button" class="btn-link" style="font-size:10.5px;" onclick={() => void setOutput('path_template', null)}>Reset default</button>
           {/if}
         </div>
-        <input id="inp-out-template" oninput={(event) => { const val = event.currentTarget.value.trim() || null; debouncedCommit('path_template', () => void setOutput('path_template', val)); }} onchange={(event) => { const val = event.currentTarget.value.trim() || null; flushCommit('path_template', () => void setOutput('path_template', val)); }} type="text" value={output?.path_template ?? ""} class="full-input mono" style="font-size:11px;" placeholder="&#36;&#123;stem&#125;.&#36;&#123;tag&#125;.&#36;&#123;ext&#125;" />
+        <input id="inp-out-template" oninput={(event) => { const val = event.currentTarget.value.trim() || null; debouncedCommit('path_template', (patch) => { patch.output_config.path_template = val; }); }} onchange={(event) => { const val = event.currentTarget.value.trim() || null; debouncedCommit('path_template', (patch) => { patch.output_config.path_template = val; }, true); }} type="text" value={output?.path_template ?? ""} class="full-input mono" style="font-size:11px;" placeholder="&#36;&#123;stem&#125;.&#36;&#123;tag&#125;.&#36;&#123;ext&#125;" />
         <div class="out-token-row">
           <span class="muted" style="font-size:10.5px;">Insert:</span>
           {#each TOKEN_CHIPS as item (item.token)}
@@ -462,11 +470,11 @@
           <div class="out-regex-fields">
             <div class="field-block" style="gap:4px;">
               <label class="field-label" for="inp-out-regex-find">Find on filename stem (regex)</label>
-              <input id="inp-out-regex-find" oninput={(event) => { const value = event.currentTarget.value; debouncedCommit('regex_find', () => void setOutput('regex_find', value.trim() ? value : null)); }} onchange={(event) => { const value = event.currentTarget.value; flushCommit('regex_find', () => void setOutput('regex_find', value.trim() ? value : null)); }} type="text" value={output?.regex_find ?? ""} class="full-input mono" style="font-size:11px;" placeholder="e.g. _RAW$ or \s+" />
+              <input id="inp-out-regex-find" oninput={(event) => { const value = event.currentTarget.value; debouncedCommit('regex_find', (patch) => { patch.output_config.regex_find = value.trim() ? value : null; }); }} onchange={(event) => { const value = event.currentTarget.value; debouncedCommit('regex_find', (patch) => { patch.output_config.regex_find = value.trim() ? value : null; }, true); }} type="text" value={output?.regex_find ?? ""} class="full-input mono" style="font-size:11px;" placeholder="e.g. _RAW$ or \s+" />
             </div>
             <div class="field-block" style="gap:4px;">
               <label class="field-label" for="inp-out-regex-replace">Replace with</label>
-              <input id="inp-out-regex-replace" oninput={(event) => { const val = event.currentTarget.value || null; debouncedCommit('regex_replace', () => void setOutput('regex_replace', val)); }} onchange={(event) => { const val = event.currentTarget.value || null; flushCommit('regex_replace', () => void setOutput('regex_replace', val)); }} type="text" value={output?.regex_replace ?? ""} class="full-input mono" style="font-size:11px;" placeholder="Leave blank to remove match" />
+              <input id="inp-out-regex-replace" oninput={(event) => { const val = event.currentTarget.value || null; debouncedCommit('regex_replace', (patch) => { patch.output_config.regex_replace = val; }); }} onchange={(event) => { const val = event.currentTarget.value || null; debouncedCommit('regex_replace', (patch) => { patch.output_config.regex_replace = val; }, true); }} type="text" value={output?.regex_replace ?? ""} class="full-input mono" style="font-size:11px;" placeholder="Leave blank to remove match" />
             </div>
           </div>
         {/if}
@@ -506,7 +514,7 @@
 
   <div class="setup-card">
     <div class="setup-card-head">
-      <span class="setup-kicker">Originals &amp; Decide Later</span>
+      <span class="setup-kicker">Originals &amp; Verification</span>
     </div>
 
     <div id="wrap-cleanup-policy" class="field-block" class:hidden={replacing}>
@@ -534,7 +542,7 @@
         onchange={(value) => { void update((patch) => { patch.min_savings_enabled = value; }); }}
       >
         {#snippet subtitleContent()}
-          Keep original if &lt; <input id="inp-min-savings-pct" oninput={(event) => { const value = Math.max(0, Math.min(95, Number(event.currentTarget.value) || 0)); debouncedCommit('min_savings_pct', () => void update((patch) => { patch.min_savings_pct = value; })); }} onchange={(event) => { const value = Math.max(0, Math.min(95, Number(event.currentTarget.value) || 0)); flushCommit('min_savings_pct', () => void update((patch) => { patch.min_savings_pct = value; })); }} type="number" min="0" max="95" step="1" value={queue?.min_savings_pct ?? 5} class="pct-inline-inp" />% or &lt; <input id="inp-min-savings-mb" oninput={(event) => { const value = Math.max(0, Number(event.currentTarget.value) || 0); debouncedCommit('min_savings_mb', () => void update((patch) => { patch.min_savings_mb = value; })); }} onchange={(event) => { const value = Math.max(0, Number(event.currentTarget.value) || 0); flushCommit('min_savings_mb', () => void update((patch) => { patch.min_savings_mb = value; })); }} type="number" min="0" max="50000" step="1" value={queue?.min_savings_mb ?? 0} class="pct-inline-inp" style="width:48px;" /> MB
+          Keep original if &lt; <input id="inp-min-savings-pct" oninput={(event) => { const value = Math.max(0, Math.min(95, Number(event.currentTarget.value) || 0)); debouncedCommit('min_savings_pct', (patch) => { patch.min_savings_pct = value; }); }} onchange={(event) => { const value = Math.max(0, Math.min(95, Number(event.currentTarget.value) || 0)); debouncedCommit('min_savings_pct', (patch) => { patch.min_savings_pct = value; }, true); }} type="number" min="0" max="95" step="1" value={queue?.min_savings_pct ?? 5} class="pct-inline-inp" />% or &lt; <input id="inp-min-savings-mb" oninput={(event) => { const value = Math.max(0, Number(event.currentTarget.value) || 0); debouncedCommit('min_savings_mb', (patch) => { patch.min_savings_mb = value; }); }} onchange={(event) => { const value = Math.max(0, Number(event.currentTarget.value) || 0); debouncedCommit('min_savings_mb', (patch) => { patch.min_savings_mb = value; }, true); }} type="number" min="0" max="50000" step="1" value={queue?.min_savings_mb ?? 0} class="pct-inline-inp" style="width:48px;" /> MB
         {/snippet}
       </SwitchRow>
       <div class="out-preset-chips">
@@ -551,14 +559,14 @@
         onchange={(value) => { void setOutput("early_abort_enabled", value); }}
       >
         {#snippet subtitleContent()}
-          At <input id="inp-early-abort-check" oninput={(event) => { const v = Math.max(1, Math.min(90, Math.round(Number(event.currentTarget.value) || 10))); debouncedCommit('early_abort_check', () => void setOutput('early_abort_check_pct', v)); }} onchange={(event) => { const v = Math.max(1, Math.min(90, Math.round(Number(event.currentTarget.value) || 10))); flushCommit('early_abort_check', () => void setOutput('early_abort_check_pct', v)); }} type="number" min="1" max="90" step="1" value={output?.early_abort_check_pct ?? 10} class="pct-inline-inp" />% done, cancel &amp; skip if est. &lt; <input id="inp-early-abort-min" oninput={(event) => { const v = Math.max(0, Math.min(95, Math.round(Number(event.currentTarget.value) || 0))); debouncedCommit('early_abort_min', () => void setOutput('early_abort_min_savings_pct', v)); }} onchange={(event) => { const v = Math.max(0, Math.min(95, Math.round(Number(event.currentTarget.value) || 0))); flushCommit('early_abort_min', () => void setOutput('early_abort_min_savings_pct', v)); }} type="number" min="0" max="95" step="1" value={output?.early_abort_min_savings_pct ?? 10} class="pct-inline-inp" />% smaller
+          At <input id="inp-early-abort-check" oninput={(event) => { const v = Math.max(1, Math.min(90, Math.round(Number(event.currentTarget.value) || 10))); debouncedCommit('early_abort_check', (patch) => { patch.output_config.early_abort_check_pct = v; }); }} onchange={(event) => { const v = Math.max(1, Math.min(90, Math.round(Number(event.currentTarget.value) || 10))); debouncedCommit('early_abort_check', (patch) => { patch.output_config.early_abort_check_pct = v; }, true); }} type="number" min="1" max="90" step="1" value={output?.early_abort_check_pct ?? 10} class="pct-inline-inp" />% done, cancel &amp; skip if est. &lt; <input id="inp-early-abort-min" oninput={(event) => { const v = Math.max(0, Math.min(95, Math.round(Number(event.currentTarget.value) || 0))); debouncedCommit('early_abort_min', (patch) => { patch.output_config.early_abort_min_savings_pct = v; }); }} onchange={(event) => { const v = Math.max(0, Math.min(95, Math.round(Number(event.currentTarget.value) || 0))); debouncedCommit('early_abort_min', (patch) => { patch.output_config.early_abort_min_savings_pct = v; }, true); }} type="number" min="0" max="95" step="1" value={output?.early_abort_min_savings_pct ?? 10} class="pct-inline-inp" />% smaller
         {/snippet}
       </SwitchRow>
     </div>
 
     <div class="inline-row" style="gap:6px;flex-wrap:wrap;margin-top:2px;">
       <button type="button" id="btn-side-review-originals" onclick={() => run(() => setup?.reviewOriginals())} class="btn btn-sm btn-secondary" style="flex:1;" disabled={!setup?.completedCount} title={!setup?.completedCount ? 'Complete at least one encode to manage original and encoded output files' : 'Manage original files and encoded outputs'}>{`Manage Files (${setup?.keptCompletedCount || setup?.completedCount || 0})…`}</button>
-      <button type="button" id="btn-side-resolve-staged" onclick={() => setup?.compareStaged()} class="btn btn-sm btn-primary" class:hidden={!setup?.stagedCount} style="flex:1;">{`Compare Staged (${setup?.stagedCount ?? 0})…`}</button>
+      <button type="button" id="btn-side-resolve-staged" onclick={() => setup?.compareStaged()} class="btn btn-sm btn-secondary" class:hidden={!setup?.stagedCount} style="flex:1;">{`Compare Staged (${setup?.stagedCount ?? 0})…`}</button>
     </div>
   </div>
 

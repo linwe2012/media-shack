@@ -13,6 +13,8 @@ export interface QueueSetupView {
   profiles: Profile[];
   presets: NamedPreset[];
   waitingLabel: string | null;
+  canApplyWaiting: boolean;
+  waitForSettings: () => Promise<void>;
   completedCount: number;
   keptCompletedCount: number;
   stagedCount: number;

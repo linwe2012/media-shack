@@ -92,6 +92,9 @@ pub fn candidate_libmpv_paths() -> Vec<PathBuf> {
             paths.extend([
                 dir.join("libmpv-2.dll"),
                 dir.join("mpv-2.dll"),
+                // NSIS preserves the Tauri resource path relative to the EXE.
+                dir.join("binaries/libmpv/libmpv-2.dll"),
+                dir.join("binaries/libmpv/mpv-2.dll"),
                 dir.join("resources/binaries/libmpv/libmpv-2.dll"),
                 dir.join("resources/binaries/libmpv/mpv-2.dll"),
                 dir.join("resources/libmpv-2.dll"),

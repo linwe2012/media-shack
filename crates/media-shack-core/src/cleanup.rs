@@ -199,6 +199,12 @@ fn fingerprint_content_matches_or_refresh(
     stored: &SourceFingerprint,
     live: &SourceFingerprint,
 ) -> Option<SourceFingerprint> {
+    // A remount can change the volume and all file IDs. On the same volume,
+    // however, a new ID means a different file, even if it is a byte-for-byte
+    // copy with the original timestamps. Never refresh that replacement silently.
+    if stored.volume_id == live.volume_id && stored.file_id != live.file_id {
+        return None;
+    }
     let content_ok = live.size_bytes == stored.size_bytes
         && live.mtime_ns == stored.mtime_ns
         && live.head_hash == stored.head_hash
@@ -701,7 +707,7 @@ pub fn execute_cleanup_for_job_with_options(
         }
     };
 
-    // Recheck source content at the saved path (ignores historical volume/file_id changes)
+    // Recheck source content and same-volume identity at the authorized path.
     let live_src_fp = capture_matching_identity(&src_path, Some(&stored_src_fp)).map_err(|e| {
         let msg = format!("Source file missing or unreadable before cleanup: {e}");
         job.cleanup_outcome = CleanupOutcome::Failed;
@@ -2504,6 +2510,41 @@ mod tests {
         changed.volume_id = format!("dev:{dev}");
         changed.file_id = format!("dev:{dev}:ino:{ino}");
         changed
+    }
+
+    #[test]
+    fn same_volume_replacement_does_not_inherit_cleanup_consent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::open(dir.path()).expect("open db");
+        let q = make_queue("q-same-volume", 0);
+        db.upsert_queue(&q).unwrap();
+        let src = dir.path().join("source.mp4");
+        let out = dir.path().join("encoded.mp4");
+        std::fs::write(&src, b"original").unwrap();
+        std::fs::write(&out, b"encoded").unwrap();
+        let live_src = capture_file_identity_with_blake3(&src).unwrap();
+        let live_out = capture_file_identity_with_blake3(&out).unwrap();
+        for replace_source in [true, false] {
+            let mut saved_src = live_src.clone();
+            let mut saved_out = live_out.clone();
+            let replaced = if replace_source { &mut saved_src } else { &mut saved_out };
+            replaced.file_id.push_str("-previous");
+            let mut job = make_completed_job(
+                "swapped-id", &q.id, 1, &src, &out, Some(saved_src), Some(saved_out),
+            );
+            job.output_bytes = Some(live_out.size_bytes);
+            job.cleanup_policy = CleanupPolicy::TrashAfterEachFile;
+            job.batch_id = "batch-swap".to_string();
+            db.upsert_job(&job).unwrap();
+            record_batch_cleanup_consent(&db, &q.id, &job.batch_id, &[job.id.clone()]).unwrap();
+            for unattended in [false, true] {
+                let err = execute_cleanup_for_job_with_options(
+                    &db, None, &job.id, unattended, false,
+                ).unwrap_err();
+                assert!(err.contains("identity"), "{err}");
+                assert!(src.is_file() && out.is_file());
+            }
+        }
     }
 
     #[test]

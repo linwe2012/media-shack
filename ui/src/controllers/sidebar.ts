@@ -38,6 +38,7 @@ export interface SidebarController {
   renderModeInspectPanel: (q: QueueTab, mode: WorkspaceMode, jobs: JobRecord[]) => void;
   patchActiveQueueSettings: (mutator: (patch: QueueSettingsPatch) => void, queueId?: string) => Promise<void>;
   reconcilePendingQueueSettings: (snap: AppSnapshot, startedSeq: number) => void;
+  waitForQueueSettings: (queueId: string) => Promise<void>;
   syncRunningEncodes: () => void;
   syncFooterTasks: () => void;
   renderFooter: () => void;
@@ -54,6 +55,22 @@ export function createSidebarController(ctx: AppContext): SidebarController {
   const settingsWrites = new Map<string, Promise<void>>();
   const pendingQueueSettings = new Map<string, PendingQueueSettings>();
   let nextEncodeRunSeq = 1;
+
+  // Any operation that reads the saved queue (Apply, enqueue, command preview)
+  // must see edits made while the previous write was still outstanding.
+  async function waitForQueueSettings(id: string) {
+    for (;;) {
+      const write = settingsWrites.get(id);
+      if (!write) return;
+      try {
+        await write;
+      } catch (error) {
+        const latest = settingsWrites.get(id);
+        if (!latest || latest === write) throw error;
+      }
+      if (settingsWrites.get(id) === write) return;
+    }
+  }
 
   function renderSidebar() {
     const sp = ctx.$("side-panel");
@@ -101,25 +118,22 @@ export function createSidebarController(ctx: AppContext): SidebarController {
       tabJob.classList.toggle("active", sidebarMode === "job");
     }
 
-    ctx.$("panel-queue-setup")?.classList.add("hidden");
-    ctx.$("side-panel-content")?.classList.add("hidden");
-    ctx.$("panel-mode-config")?.classList.add("hidden");
-    ctx.$("panel-mode-inspect")?.classList.add("hidden");
+    // Do not hide and then redisplay the focused panel on every snapshot.
+    ctx.$("panel-queue-setup")?.classList.toggle("hidden", sidebarMode !== "setup" || mode !== "encode");
+    ctx.$("side-panel-content")?.classList.toggle("hidden", sidebarMode === "setup" || mode !== "encode");
+    ctx.$("panel-mode-config")?.classList.toggle("hidden", sidebarMode !== "setup" || mode === "encode");
+    ctx.$("panel-mode-inspect")?.classList.toggle("hidden", sidebarMode === "setup" || mode === "encode");
 
     if (sidebarMode === "setup") {
       if (mode === "encode") {
-        ctx.$("panel-queue-setup")?.classList.remove("hidden");
         renderQueueSetupPanel(q, jobs);
       } else {
-        ctx.$("panel-mode-config")?.classList.remove("hidden");
         renderModeConfigPanel(q, mode, jobs);
       }
     } else {
       if (mode === "encode") {
-        ctx.$("side-panel-content")?.classList.remove("hidden");
         renderEncodeJobDetailsPanel(jobs);
       } else {
-        ctx.$("panel-mode-inspect")?.classList.remove("hidden");
         renderModeInspectPanel(q, mode, jobs);
       }
     }
@@ -130,7 +144,8 @@ export function createSidebarController(ctx: AppContext): SidebarController {
     if (!snapshot) return;
     const editable = ["queued", "ready", "needs_attention", "interrupted", "failed", "canceled"];
     const waiting = ctx.activeEncodeSubView(q) === "queue" ? jobs.filter((job) => editable.includes(job.status)) : [];
-    const selectedWaiting = waiting.filter((job) => ctx.queueCheckedIds.has(job.id)).length;
+    const hasSelection = ctx.queueCheckedIds.size > 0;
+    const targetIds = waiting.filter((job) => !hasSelection || ctx.queueCheckedIds.has(job.id)).map((job) => job.id);
     const completed = jobs.filter((job) => job.status === "completed");
     const presets = snapshot.named_presets.filter((p) => !p.playground_only);
     const selectedJob = ctx.findJobById(ctx.getSelectedJobId(), q, jobs);
@@ -138,9 +153,11 @@ export function createSidebarController(ctx: AppContext): SidebarController {
       queue: q,
       profiles: snapshot.profiles,
       presets,
-      waitingLabel: !waiting.length ? null : selectedWaiting > 0
-        ? `Apply to ${selectedWaiting} selected in queue`
-        : `Apply to ${waiting.length} in queue`,
+      waitingLabel: !waiting.length ? null : hasSelection
+        ? (targetIds.length ? 'Apply to selected (' + targetIds.length + ')' : 'No editable selection')
+        : 'Apply to waiting (' + targetIds.length + ')',
+      canApplyWaiting: targetIds.length > 0,
+      waitForSettings: () => waitForQueueSettings(q.id),
       completedCount: completed.length,
       keptCompletedCount: completed.filter((job) => job.cleanup_outcome !== "trashed").length,
       stagedCount: jobs.filter(isPublishRecoverableJob).length,
@@ -148,7 +165,7 @@ export function createSidebarController(ctx: AppContext): SidebarController {
       volume: ctx.findQueueVolumeInfo(q) || null,
       selectedJobId: selectedJob?.id ?? null,
       selectedJobName: selectedJob ? jobFileName(selectedJob) : null,
-      update: (mutator) => patchActiveQueueSettings(mutator, q.id),
+      update: (mutator) => patchQueueSettings(q.id, mutator),
       setParallelLimit: async (limit) => {
         await ctx.invoke("set_parallel_encode_limit", { limit });
         await ctx.refreshSnapshot();
@@ -156,9 +173,9 @@ export function createSidebarController(ctx: AppContext): SidebarController {
       selectProfile: (profileId) => selectProfileForQueue(q.id, profileId || null),
       manageProfiles: ctx.openProfilesModal,
       applyWaiting: async () => {
-        const selected = waiting.filter((job) => ctx.queueCheckedIds.has(job.id));
-        const targetIds = (selected.length ? selected : waiting).map((job) => job.id);
-        if (!targetIds.length || ctx.activeQueue()?.id !== q.id || ctx.activeEncodeSubView(q) !== "queue") return;
+        if (!targetIds.length) return;
+        await waitForQueueSettings(q.id);
+        if (ctx.activeQueue()?.id !== q.id || ctx.activeEncodeSubView(q) !== "queue") return;
         const updated = await ctx.invoke<number>("apply_queue_settings_to_waiting", { queueId: q.id, jobIds: targetIds });
         showToast(`Updated target recipe on ${updated} queued item${updated === 1 ? "" : "s"}.`, "success");
         renderSidebar();
@@ -253,7 +270,7 @@ export function createSidebarController(ctx: AppContext): SidebarController {
       },
       choosePreset: (id) => {
         const preset = presets.find((entry) => entry.id === id);
-        if (preset) void patchActiveQueueSettings((patch) => { patch.recipe = { ...preset.recipe }; }, q.id).catch((error) => showToast(String(error), "warn"));
+        if (preset) void patchActiveQueueSettings((patch) => { patch.recipe = { ...preset.recipe, preset_name: preset.name }; }, q.id).catch((error) => showToast(String(error), "warn"));
       },
       deletePreset: async (id) => {
         const target = presets.find((entry) => entry.id === id);
@@ -686,16 +703,33 @@ export function createSidebarController(ctx: AppContext): SidebarController {
     };
   }
 
+  function mergeQueueSettings(live: QueueTab, draft: QueueTab): QueueTab {
+    // Keep server-owned metadata (title, running/paused, mode, tab order).
+    return {
+      ...live,
+      recipe: draft.recipe,
+      priority: draft.priority,
+      recursive_import: draft.recursive_import,
+      destination_root: draft.destination_root,
+      output_config: draft.output_config,
+      keep_awake: draft.keep_awake,
+      error_policy: draft.error_policy,
+      min_savings_enabled: draft.min_savings_enabled,
+      min_savings_pct: draft.min_savings_pct,
+      min_savings_mb: draft.min_savings_mb,
+      cleanup_policy: draft.cleanup_policy,
+      full_decode_verify: draft.full_decode_verify,
+      profile_id: draft.profile_id,
+      profile_name: draft.profile_name,
+    };
+  }
+
   function applyQueueToSnapshot(id: string, nextQueue: QueueTab): void {
     const latestSnap = ctx.getSnapshot();
     if (!latestSnap) return;
     const index = latestSnap.queues.findIndex((entry) => entry.id === id);
     if (index < 0) return;
-    // Never let an encode-settings write clobber a concurrent mode switch (e.g. Encode -> Playground).
-    latestSnap.queues[index] = {
-      ...nextQueue,
-      tab_type: latestSnap.queues[index].tab_type,
-    };
+    latestSnap.queues[index] = mergeQueueSettings(latestSnap.queues[index], nextQueue);
     if (ctx.activeQueue()?.id === id) renderSidebar();
   }
 
@@ -708,10 +742,7 @@ export function createSidebarController(ctx: AppContext): SidebarController {
         continue;
       }
       if (entry.inFlight > 0 || startedSeq < entry.minSnapshotSeq) {
-        snap.queues[index] = {
-          ...entry.queue,
-          tab_type: snap.queues[index].tab_type,
-        };
+        snap.queues[index] = mergeQueueSettings(snap.queues[index], entry.queue);
       } else {
         pendingQueueSettings.delete(qid);
       }
@@ -725,10 +756,13 @@ export function createSidebarController(ctx: AppContext): SidebarController {
     const prevPending = pendingQueueSettings.get(id);
     const myVersion = (prevPending?.version ?? 0) + 1;
     const profile = profileId ? snapshot?.profiles.find((p) => p.id === profileId) ?? null : null;
+    if (profileId && !profile) return Promise.reject(new Error("Workflow profile no longer exists."));
+    // Mirror AppService::apply_profile_to_queue, not just the label. Otherwise a
+    // quick edit queued behind this request writes the previous recipe back.
     const optimistic: QueueTab = {
-      ...baseQueue,
+      ...(profile ? buildOptimisticQueue(baseQueue, profile) : baseQueue),
       profile_id: profileId,
-      profile_name: profile?.name ?? (profileId ? baseQueue.profile_name : null),
+      profile_name: profile?.name ?? null,
     };
     pendingQueueSettings.set(id, {
       queue: optimistic,
@@ -774,7 +808,10 @@ export function createSidebarController(ctx: AppContext): SidebarController {
   function patchActiveQueueSettings(mutator: (patch: QueueSettingsPatch) => void, queueId?: string): Promise<void> {
     const active = ctx.activeQueue();
     if (!active || (queueId && active.id !== queueId)) return Promise.resolve();
-    const id = active.id;
+    return patchQueueSettings(active.id, mutator);
+  }
+
+  function patchQueueSettings(id: string, mutator: (patch: QueueSettingsPatch) => void): Promise<void> {
     const snapshot = ctx.getSnapshot();
     const baseQueue = pendingQueueSettings.get(id)?.queue ?? snapshot?.queues.find((entry) => entry.id === id);
     if (!baseQueue) return Promise.resolve();
@@ -800,6 +837,10 @@ export function createSidebarController(ctx: AppContext): SidebarController {
     patch.recipe.is_custom = isCustomRecipe(patch.recipe);
 
     const optimistic = buildOptimisticQueue(baseQueue, patch);
+    // A change event after a completed debounced write is a no-op.
+    if (JSON.stringify(optimistic) === JSON.stringify(baseQueue)) {
+      return settingsWrites.get(id) ?? Promise.resolve();
+    }
     const prevPending = pendingQueueSettings.get(id);
     const myVersion = (prevPending?.version ?? 0) + 1;
     pendingQueueSettings.set(id, {
@@ -1084,6 +1125,7 @@ export function createSidebarController(ctx: AppContext): SidebarController {
     renderModeInspectPanel,
     patchActiveQueueSettings,
     reconcilePendingQueueSettings,
+    waitForQueueSettings,
     syncRunningEncodes,
     syncFooterTasks,
     renderFooter,

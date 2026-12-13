@@ -838,6 +838,7 @@ export function createModalsController(ctx: AppContext): ModalsController {
   async function requeueJobsWithCurrentSetup(q: QueueTab, jobIds: string[]) {
     if (!jobIds.length) return;
     try {
+      await ctx.waitForQueueSettings(q.id);
       const resp = await ctx.invoke<StartQueueResponse>("enqueue_jobs", {
         queueId: q.id,
         jobIds,

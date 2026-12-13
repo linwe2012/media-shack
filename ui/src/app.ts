@@ -2443,6 +2443,7 @@ export function startApp() {
     replaceOriginalWithCompletedJob: (job) => modalsCtrl.replaceOriginalWithCompletedJob(job),
     requeueJobsWithCurrentSetup: (q, jobIds) => modalsCtrl.requeueJobsWithCurrentSetup(q, jobIds),
     releaseActiveVideoHandles: () => modalsCtrl.releaseActiveVideoHandles(),
+    waitForQueueSettings: (id) => sidebarCtrl.waitForQueueSettings(id),
     patchActiveQueueSettings: (mutator, queueId) => sidebarCtrl.patchActiveQueueSettings(mutator, queueId),
     jobPosterUrl: (jobId) => previewCtrl.jobPosterUrl(jobId),
     bumpJobPoster: (jobId) => previewCtrl.bumpJobPoster(jobId),

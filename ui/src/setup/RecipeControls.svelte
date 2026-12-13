@@ -61,9 +61,13 @@
   const matchedPreset = $derived.by(() => {
     if (!presets.length) return null;
     const effective: EncodeRecipe = { ...recipe, compat_overrides: compat };
-    const matches = presets.filter((preset) => recipesMatchExactly(effective, preset.recipe));
-    if (matches.length === 0) return null;
-    return matches.find((preset) => preset.name === recipe.preset_name) ?? matches[0];
+    // Do not silently switch presets (or deletion targets) when an edit
+    // happens to match a different saved recipe.
+    if (recipe.preset_name) {
+      const source = presets.find((preset) => preset.name === recipe.preset_name);
+      return source && recipesMatchExactly(effective, source.recipe) ? source : null;
+    }
+    return presets.find((preset) => recipesMatchExactly(effective, preset.recipe)) ?? null;
   });
   const selectedNamedPreset = $derived(matchedPreset?.id ?? '');
 
@@ -1240,6 +1244,35 @@
     {/if}
   </div>
 {:else}
+  {#if onChoosePreset}
+    <div class="field-block">
+      <span class="field-label">Saved Presets</span>
+      <div class="preset-actions">
+        <select
+          id={id('sel-named-preset')}
+          class="full-input"
+          aria-label="Saved preset"
+          value={selectedNamedPreset}
+          onchange={(event) => {
+            const chosenId = event.currentTarget.value;
+            if (chosenId) onChoosePreset(chosenId);
+          }}
+        >
+          <option value="" disabled>{recipe.preset_name ? presetsSummary : 'Load saved preset…'}</option>
+          {#each presets as preset (preset.id)}
+            <option value={preset.id}>{preset.name}</option>
+          {/each}
+        </select>
+        {#if onSavePreset}
+          <button id={id('btn-save-named-preset')} onclick={onSavePreset} class="btn btn-ghost btn-sm" type="button">Save…</button>
+        {/if}
+        {#if onDeletePreset}
+          <button id={id('btn-delete-named-preset')} class="btn btn-ghost btn-sm" style:visibility={selectedNamedPreset ? "visible" : "hidden"} disabled={!selectedNamedPreset} onclick={() => onDeletePreset(selectedNamedPreset)} type="button" title="Delete saved preset" aria-label="Delete saved preset">×</button>
+        {/if}
+      </div>
+    </div>
+  {/if}
+
   <!-- Default stacked narrow sidebar layout (unchanged) -->
   <div class="field-block">
     <span class="field-label">Mode</span>
@@ -1721,42 +1754,18 @@
     {@render compatHelpBox()}
   </div>
 
-  {#if onChoosePreset}
-    <div class="field-block">
-      <span class="field-label">Saved Presets</span>
-      <div class="inline-row">
-        <select
-          id={id('sel-named-preset')}
-          class="full-input"
-          aria-label="Saved preset"
-          value={selectedNamedPreset}
-          onchange={(event) => {
-            const chosenId = event.currentTarget.value;
-            if (chosenId) onChoosePreset(chosenId);
-          }}
-        >
-          <option value="">Load saved preset…</option>
-          {#each presets as preset (preset.id)}
-            <option value={preset.id}>{preset.name}</option>
-          {/each}
-        </select>
-        {#if onSavePreset}
-          <button id={id('btn-save-named-preset')} onclick={onSavePreset} class="btn btn-ghost btn-sm" type="button">Save…</button>
-        {/if}
-        {#if onDeletePreset}
-          <button id={id('btn-delete-named-preset')} class="btn btn-ghost btn-sm" class:hidden={!selectedNamedPreset} onclick={() => onDeletePreset(selectedNamedPreset)} type="button" title="Delete saved preset" aria-label="Delete saved preset">×</button>
-        {/if}
-      </div>
-      {#if matchedPreset}
-        <div class="muted" style="font-size:11px;color:var(--ok);margin-top:4px;">✓ Matches saved preset <strong>{matchedPreset.name}</strong></div>
-      {:else if recipe.preset_name}
-        <div class="muted" style="font-size:11px;margin-top:4px;">Based on preset <strong>{recipe.preset_name}</strong> (modified)</div>
-      {/if}
-    </div>
-  {/if}
+
 {/if}
 
 <style>
+  .preset-actions {
+    display: grid;
+    min-width: 0;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    align-items: center;
+    gap: 4px;
+  }
+  .preset-actions select { min-width: 0; width: 100%; }
   .rc-cards-stack {
     display: flex;
     flex-direction: column;

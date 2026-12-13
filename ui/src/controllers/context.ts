@@ -445,6 +445,7 @@ export interface AppContext {
   replaceOriginalWithCompletedJob: (job: JobRecord) => Promise<void>;
   requeueJobsWithCurrentSetup: (q: QueueTab, jobIds: string[]) => Promise<void>;
   releaseActiveVideoHandles: () => Promise<void>;
+  waitForQueueSettings: (id: string) => Promise<void>;
   patchActiveQueueSettings: (mutator: (patch: QueueSettingsPatch) => void, queueId?: string) => Promise<void>;
   jobPosterUrl: (jobId: string) => string;
   bumpJobPoster: (jobId: string) => void;
