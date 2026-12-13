@@ -68,6 +68,49 @@ pub enum CompareExpandedPane {
     Delta,
 }
 
+// One decoder request can be in flight per comparison surface. Keep only
+// the latest intent; read its current paths, zoom and gain at dispatch time.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum FrameRead {
+    Still,
+    Live(Option<f64>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ReadResult {
+    Discard,
+    Display,
+    Dispatch(FrameRead),
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct FrameReads {
+    running: Option<u64>,
+    queued: Option<FrameRead>,
+}
+
+impl FrameReads {
+    fn start(&mut self, ticket: u64, read: FrameRead) -> bool {
+        if self.running.is_some() {
+            self.queued = Some(read);
+            return false;
+        }
+        self.running = Some(ticket);
+        true
+    }
+
+    fn finish(&mut self, ticket: u64) -> ReadResult {
+        if self.running != Some(ticket) {
+            return ReadResult::Discard;
+        }
+        self.running = None;
+        match self.queued.take() {
+            Some(read) => ReadResult::Dispatch(read),
+            None => ReadResult::Display,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PreviewCompareState {
     pub job_id: Option<String>,
@@ -94,6 +137,7 @@ pub struct PreviewCompareState {
     pub max_duration_secs: f64,
     pub sample_state: Option<SamplePreviewState>,
     pub frames: Option<DecodedComparisonFrames>,
+    reads: FrameReads,
     pub loading: bool,
     pub error: Option<String>,
     pub poll_gen: u64,
@@ -128,6 +172,7 @@ impl Default for PreviewCompareState {
             max_duration_secs: 1.0,
             sample_state: None,
             frames: None,
+            reads: FrameReads::default(),
             loading: false,
             error: None,
             poll_gen: 0,
@@ -153,6 +198,7 @@ pub struct InlinePreviewCompareState {
     pub timestamp_secs: f64,
     pub max_duration_secs: f64,
     pub frames: Option<DecodedComparisonFrames>,
+    reads: FrameReads,
     pub loading: bool,
     pub error: Option<String>,
     pub gen: u64,
@@ -176,6 +222,7 @@ impl Default for InlinePreviewCompareState {
             timestamp_secs: 0.0,
             max_duration_secs: 1.0,
             frames: None,
+            reads: FrameReads::default(),
             loading: false,
             error: None,
             gen: 0,
@@ -251,6 +298,8 @@ impl MediaShackApp {
                 self.backend.release_compare_decoders();
             }
             self.preview.inline_compare.gen = self.preview.inline_compare.gen.wrapping_add(1);
+            self.preview.inline_compare.reads = FrameReads::default();
+            self.preview.inline_compare.loading = false;
             self.preview.inline_compare.job_id = None;
             self.preview.inline_compare.job_status = None;
             self.preview.inline_compare.can_compare = false;
@@ -326,6 +375,7 @@ impl MediaShackApp {
             timestamp_secs: init_ts,
             max_duration_secs: dur_secs.max(1.0),
             frames: None,
+            reads: FrameReads::default(),
             loading: false,
             error: None,
             gen: next_gen,
@@ -351,6 +401,9 @@ impl MediaShackApp {
         self.preview.inline_compare.gen = gen;
         self.preview.inline_compare.loading = true;
         self.preview.inline_compare.error = None;
+        if !self.preview.inline_compare.reads.start(gen, FrameRead::Still) {
+            return;
+        }
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
@@ -362,8 +415,13 @@ impl MediaShackApp {
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                if app.preview.inline_compare.gen != gen {
-                    return;
+                match app.preview.inline_compare.reads.finish(gen) {
+                    ReadResult::Dispatch(_) => {
+                        app.fetch_inline_delta_frames(cx);
+                        return;
+                    }
+                    ReadResult::Display if app.preview.inline_compare.gen == gen => {}
+                    _ => return,
                 }
                 app.preview.inline_compare.loading = false;
                 match res {
@@ -549,6 +607,11 @@ impl MediaShackApp {
                 }),
                 cx.listener(|this, _, _, cx| {
                     this.preview.inline_compare.show_video_player = true;
+                    if this.preview.inline_compare.loading {
+                        this.preview.inline_compare.frames = None;
+                        this.preview.inline_compare.loading = false;
+                        this.preview.inline_compare.reads = FrameReads::default();
+                    }
                     let sid = this.preview.inline_compare.live_session_id;
                     if sid != 0 {
                         this.preview.inline_compare.live_session_id = 0;
@@ -625,6 +688,11 @@ impl MediaShackApp {
                 cx.listener(|_this, _, _, _cx| {}),
                 cx.listener(|this, _, _, cx| {
                     this.preview.inline_compare.show_video_player = true;
+                    if this.preview.inline_compare.loading {
+                        this.preview.inline_compare.frames = None;
+                        this.preview.inline_compare.loading = false;
+                        this.preview.inline_compare.reads = FrameReads::default();
+                    }
                     let sid = this.preview.inline_compare.live_session_id;
                     if sid != 0 {
                         this.preview.inline_compare.live_session_id = 0;
@@ -1028,6 +1096,7 @@ impl MediaShackApp {
             max_duration_secs: dur_secs.max(1.0),
             sample_state: self.backend.get_sample_preview_state(),
             frames: None,
+            reads: FrameReads::default(),
             loading: false,
             error: None,
             poll_gen: self.preview.compare_state.poll_gen.wrapping_add(1),
@@ -1082,6 +1151,8 @@ impl MediaShackApp {
         let play_gen = self.preview.compare_state.play_gen.wrapping_add(1);
         self.preview.compare_state.play_gen = play_gen;
         self.preview.compare_state.playing = true;
+        self.preview.compare_state.reads = FrameReads::default();
+        self.preview.compare_state.loading = false;
         self.preview.compare_state.error = None;
         self.backend.set_compare_pair_playing(true);
 
@@ -1218,6 +1289,8 @@ impl MediaShackApp {
         let jid = job_id.to_string();
         let gen = self.preview.compare_state.poll_gen.wrapping_add(1);
         self.preview.compare_state.poll_gen = gen;
+        self.preview.compare_state.reads = FrameReads::default();
+        self.preview.compare_state.loading = false;
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
             for _ in 0..240 {
@@ -1267,6 +1340,8 @@ impl MediaShackApp {
     pub(super) fn close_preview_compare_modal(&mut self, cx: &mut Context<Self>) {
         self.stop_compare_playback();
         self.preview.preview_compare_open = false;
+        self.preview.compare_state.reads = FrameReads::default();
+        self.preview.compare_state.loading = false;
         self.preview.compare_state.poll_gen = self.preview.compare_state.poll_gen.wrapping_add(1);
         self.preview.compare_state.seek_gen = self.preview.compare_state.seek_gen.wrapping_add(1);
         let sid = self.preview.compare_state.live_session_id;
@@ -1291,26 +1366,30 @@ impl MediaShackApp {
         self.preview.compare_state.live_session_id = session_id;
         let gen = self.preview.compare_state.poll_gen.wrapping_add(1);
         self.preview.compare_state.poll_gen = gen;
+        self.preview.compare_state.reads = FrameReads::default();
+        self.preview.compare_state.loading = false;
         let jid_owned = job_id.to_string();
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
                 .timer(Duration::from_millis(350))
                 .await;
-            let (should_stop, paused_seek, include_delta, delta_gain, viz_mode) = this
+            let (should_stop, paused_seek, include_delta, delta_gain, viz_mode, read_gen) = this
                 .update(cx, |app, _| {
                     (
                         !app.preview.preview_compare_open
                             || !app.preview.compare_state.live_mode
                             || app.preview.compare_state.poll_gen != gen
                             || app.preview.compare_state.live_session_id != session_id,
-                        app.preview.compare_state.live_paused_for_seek,
+                        app.preview.compare_state.live_paused_for_seek
+                            || app.preview.compare_state.loading,
                         app.preview.compare_state.show_delta,
                         app.preview.compare_state.delta_gain,
                         app.preview.compare_state.viz_mode,
+                        app.preview.compare_state.seek_gen,
                     )
                 })
-                .unwrap_or((true, false, false, 4.0, DeltaVizMode::Rgb));
+                .unwrap_or((true, false, false, 4.0, DeltaVizMode::Rgb, 0));
             if should_stop {
                 backend.stop_live_preview_if_session(session_id);
                 break;
@@ -1333,6 +1412,10 @@ impl MediaShackApp {
                         || app.preview.compare_state.live_session_id != session_id
                     {
                         return false;
+                    }
+                    // A seek started while this live poll was decoding.
+                    if read_gen != app.preview.compare_state.seek_gen {
+                        return true;
                     }
                     let inactive = bundle.info.as_ref().map(|i| !i.active).unwrap_or(false);
                     if inactive {
@@ -1367,6 +1450,28 @@ impl MediaShackApp {
         .detach();
     }
 
+    fn finish_compare_read(&mut self, owner: u64, ticket: u64, cx: &mut Context<Self>) -> bool {
+        if !self.preview.preview_compare_open || self.preview.compare_state.poll_gen != owner {
+            return false;
+        }
+        match self.preview.compare_state.reads.finish(ticket) {
+            ReadResult::Discard => false,
+            ReadResult::Display => self.preview.compare_state.seek_gen == ticket,
+            ReadResult::Dispatch(FrameRead::Still) => {
+                self.fetch_sample_comparison_frames(cx);
+                false
+            }
+            ReadResult::Dispatch(FrameRead::Live(ts)) => {
+                if self.preview.compare_state.live_mode {
+                    if let Some(jid) = self.preview.compare_state.job_id.clone() {
+                        self.request_live_seek_async(jid, ts, cx);
+                    }
+                }
+                false
+            }
+        }
+    }
+
     /// Run manual live-preview scrubbing or Resume Live (target_ts = None) off the UI thread.
     /// Discards stale async responses if a newer seek or session superseded this request.
     pub(super) fn request_live_seek_async(
@@ -1382,6 +1487,14 @@ impl MediaShackApp {
         let session_id = self.preview.compare_state.live_session_id;
         let seek_gen = self.preview.compare_state.seek_gen.wrapping_add(1);
         self.preview.compare_state.seek_gen = seek_gen;
+        if !self
+            .preview
+            .compare_state
+            .reads
+            .start(seek_gen, FrameRead::Live(target_ts))
+        {
+            return;
+        }
         let include_delta = self.preview.compare_state.show_delta;
         let delta_gain = self.preview.compare_state.delta_gain;
         let viz_mode = self.preview.compare_state.viz_mode;
@@ -1402,11 +1515,9 @@ impl MediaShackApp {
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                if !app.preview.preview_compare_open
+                if !app.finish_compare_read(poll_gen, seek_gen, cx)
                     || !app.preview.compare_state.live_mode
-                    || app.preview.compare_state.poll_gen != poll_gen
                     || app.preview.compare_state.live_session_id != session_id
-                    || app.preview.compare_state.seek_gen != seek_gen
                 {
                     return;
                 }
@@ -1442,6 +1553,9 @@ impl MediaShackApp {
         let poll_gen = self.preview.compare_state.poll_gen;
         let seek_gen = self.preview.compare_state.seek_gen.wrapping_add(1);
         self.preview.compare_state.seek_gen = seek_gen;
+        if !self.preview.compare_state.reads.start(seek_gen, FrameRead::Still) {
+            return;
+        }
         self.preview.compare_state.loading = true;
         self.preview.compare_state.error = None;
         let backend = self.backend.clone();
@@ -1455,10 +1569,7 @@ impl MediaShackApp {
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                if !app.preview.preview_compare_open
-                    || app.preview.compare_state.poll_gen != poll_gen
-                    || app.preview.compare_state.seek_gen != seek_gen
-                {
+                if !app.finish_compare_read(poll_gen, seek_gen, cx) {
                     return;
                 }
                 app.preview.compare_state.loading = false;
@@ -2458,6 +2569,43 @@ fn inline_delta_pane(
                     )
                 }),
         )
+}
+
+#[cfg(test)]
+mod frame_read_tests {
+    use super::{FrameRead, FrameReads, ReadResult};
+
+    #[test]
+    fn comparison_frame_reads_bound_bursts_and_replay_only_the_latest_intent() {
+        let mut reads = FrameReads::default();
+        assert!(reads.start(1, FrameRead::Still));
+        for n in 2..=60 {
+            assert!(!reads.start(n, FrameRead::Live(Some(n as f64))));
+        }
+        assert_eq!(
+            reads.finish(1),
+            ReadResult::Dispatch(FrameRead::Live(Some(60.0)))
+        );
+        assert!(reads.start(61, FrameRead::Live(Some(60.0))));
+        // A duplicate callback cannot steal the current result or queued resume.
+        assert!(!reads.start(62, FrameRead::Live(None)));
+        assert_eq!(reads.finish(1), ReadResult::Discard);
+        assert_eq!(reads.finish(61), ReadResult::Dispatch(FrameRead::Live(None)));
+        assert!(reads.start(63, FrameRead::Live(None)));
+        assert_eq!(reads.finish(63), ReadResult::Display);
+    }
+
+    #[test]
+    fn comparison_frame_reads_reset_drops_stale_work_and_allows_new_session() {
+        let mut reads = FrameReads::default();
+        assert!(reads.start(1, FrameRead::Still));
+        assert!(!reads.start(2, FrameRead::Still));
+        reads = FrameReads::default();
+        assert_eq!(reads.finish(1), ReadResult::Discard);
+        assert!(reads.start(3, FrameRead::Still));
+        assert_eq!(reads.finish(1), ReadResult::Discard);
+        assert_eq!(reads.finish(3), ReadResult::Display);
+    }
 }
 
 #[cfg(test)]
