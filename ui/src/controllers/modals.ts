@@ -1,3 +1,4 @@
+import { dequeueWithProgress } from "./output-removal";
 import { reportEnqueue } from "./enqueue-result";
 import type {
   JobRecord,
@@ -93,6 +94,7 @@ export function createModalsController(ctx: AppContext): ModalsController {
   }
 
   function closeModal() {
+    if (chromeState.modal?.removalProgress) return;
     chromeState.modal = null;
     chromeState.modalExpanded = false;
   }
@@ -1112,17 +1114,16 @@ export function createModalsController(ctx: AppContext): ModalsController {
     const withOutputs = jobs.filter(jobHasDeletableOutput);
     const runDequeue = async (deleteOutputs: boolean | null) => {
       try {
-        if (deleteOutputs !== null) await releaseActiveVideoHandles();
-        await ctx.invoke("dequeue_jobs", { jobIds: ids, deleteOutputs });
-        ids.forEach((id) => ctx.queueCheckedIds.delete(id));
-        if (deleteOutputs === true) {
-          showToast(`Removed ${ids.length} item(s) from Queue and moved ${withOutputs.length} unused output(s) to Trash.`, "success");
-        } else if (deleteOutputs === false) {
-          showToast(`Removed ${ids.length} item(s) from Queue and permanently deleted ${withOutputs.length} unused output(s).`, "success");
+        const removed = await dequeueWithProgress(ctx, ids, deleteOutputs, withOutputs.length > 0);
+        if (removed === null) return;
+        if (removed === ids.length) {
+          ids.forEach((id) => ctx.queueCheckedIds.delete(id));
+          const result = deleteOutputs === null ? "Files kept on disk." : "Original videos kept.";
+          showToast("Removed " + removed + " item(s) from Queue. " + result, "info");
         } else {
-          showToast(`Removed ${ids.length} item(s) from Queue (files kept on disk).`, "info");
+          showToast("Removed " + removed + " of " + ids.length + " items. Check the remaining jobs.", "warn");
         }
-        onAfter?.(ids.length);
+        onAfter?.(removed);
       } catch (err) {
         showToast(String(err), "warn");
       }
@@ -1150,9 +1151,9 @@ export function createModalsController(ctx: AppContext): ModalsController {
     };
     openModalEl("Remove from Queue", body, [
       { label: "Cancel", cls: "btn", onClick: closeModal },
-      { label: "Keep Files (Queue Only)", cls: "btn btn-secondary", onClick: () => { closeModal(); void runDequeue(null); } },
-      { label: "Delete Permanently", cls: "btn btn-danger", onClick: () => { closeModal(); void runDequeue(false); } },
-      { label: "Move Outputs to Trash", cls: "btn btn-primary", onClick: () => { closeModal(); void runDequeue(true); } },
+      { label: "Keep Files (Queue Only)", cls: "btn btn-secondary", onClick: () => { void runDequeue(null); } },
+      { label: "Delete Permanently", cls: "btn btn-danger", onClick: () => { void runDequeue(false); } },
+      { label: "Move Outputs to Trash", cls: "btn btn-primary", onClick: () => { void runDequeue(true); } },
     ]);
   }
 

@@ -53,6 +53,8 @@ pub struct DeleteSourceModalState {
 
 #[derive(Debug, Clone)]
 pub struct DeleteOutputModalState {
+    pub operation_id: uuid::Uuid,
+    pub progress: Option<crate::queue_ops::OutputRemovalProgress>,
     pub job_ids: Vec<String>,
     pub title: String,
     pub display_name: String,
@@ -88,6 +90,8 @@ pub struct BatchReviewModalState {
 
 #[derive(Debug, Clone)]
 pub struct DequeueJobsModalState {
+    pub operation_id: uuid::Uuid,
+    pub progress: Option<crate::queue_ops::OutputRemovalProgress>,
     pub job_ids: Vec<String>,
     pub deletable_count: usize,
     pub total_output_bytes: u64,

@@ -1,5 +1,11 @@
 use super::{DeleteOutputModalState, DeleteSourceModalState, DequeueJobsModalState, SaveNameKind};
 use crate::models::JobStatus;
+use crate::queue_ops::OutputRemovalProgress;
+use crate::ui::app_shell::format_bytes_pub;
+use crate::ui::components::progress_bar;
+use std::sync::mpsc;
+use std::time::Duration;
+use uuid::Uuid;
 use crate::ui::app_shell::MediaShackApp;
 use crate::ui::components::{lucide_icon, modal_backdrop, modal_btn};
 use crate::ui::queue_view::row_menu::job_has_deletable_output;
@@ -10,7 +16,70 @@ use gpui_kit::component::{Sizable, Size as ComponentSize};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
+fn output_removal_progress(progress: Option<&OutputRemovalProgress>) -> Div {
+    let panel = div().flex().flex_col().gap(px(6.0)).text_xs().text_color(Palette::text());
+    let Some(p) = progress else {
+        return panel.child("Preparing…");
+    };
+    let status = if p.items > 1 && p.item > 0 {
+        format!("{} ({}/{})", p.status, p.item, p.items)
+    } else {
+        p.status.to_string()
+    };
+    let mut panel = panel.child(status);
+    let mut detail = String::new();
+    if let Some(total) = p.pass_total.filter(|n| *n > 0 && p.pass_read <= *n) {
+        panel = panel.child(progress_bar(p.pass_read as f32 / total as f32, 5.0, Palette::accent()));
+        detail = format!("{} / {} this pass · ", format_bytes_pub(p.pass_read), format_bytes_pub(total));
+    }
+    if p.bytes_read > 0 {
+        panel = panel.child(div().text_color(Palette::muted()).child(format!(
+            "{detail}{} read in total", format_bytes_pub(p.bytes_read),
+        )));
+    }
+    panel
+}
+
 impl MediaShackApp {
+    // The background worker owns the sender. Drain bursts at a bounded UI
+    // cadence and never paint an old request into a replacement dialog.
+    fn watch_output_removal(
+        operation_id: Uuid,
+        cx: &mut Context<Self>,
+    ) -> mpsc::Sender<OutputRemovalProgress> {
+        let (tx, rx) = mpsc::channel::<OutputRemovalProgress>();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(80)).await;
+                let first = match rx.try_recv() {
+                    Ok(p) => p,
+                    Err(mpsc::TryRecvError::Empty) => continue,
+                    Err(mpsc::TryRecvError::Disconnected) => break,
+                };
+                let latest = rx.try_iter().last().unwrap_or(first);
+                let keep = this.update(cx, |app, cx| {
+                    if let Some(m) = app.palette.delete_output_modal.as_mut()
+                        .filter(|m| m.operation_id == operation_id && m.busy)
+                    {
+                        m.progress = Some(latest);
+                    } else if let Some(m) = app.palette.dequeue_jobs_modal.as_mut()
+                        .filter(|m| m.operation_id == operation_id && m.busy)
+                    {
+                        m.progress = Some(latest);
+                    } else {
+                        return false;
+                    }
+                    cx.notify();
+                    true
+                });
+                if !keep.unwrap_or(false) {
+                    break;
+                }
+            }
+        }).detach();
+        tx
+    }
+
     pub(in crate::ui) fn open_rename_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.active_tab().cloned() else {
             return;
@@ -669,7 +738,12 @@ impl MediaShackApp {
         } else {
             format!("{} output files", eligible_ids.len())
         };
+        if self.palette.delete_output_modal.as_ref().is_some_and(|m| m.busy) {
+            return;
+        }
         self.palette.delete_output_modal = Some(DeleteOutputModalState {
+            operation_id: Uuid::new_v4(),
+            progress: None,
             job_ids: eligible_ids,
             title,
             display_name,
@@ -696,6 +770,7 @@ impl MediaShackApp {
             return;
         }
         state.busy = true;
+        let operation_id = state.operation_id;
         let job_ids = state.job_ids.clone();
         if !perm_and_remove {
             self.run_batch_reviewable_op(
@@ -708,6 +783,7 @@ impl MediaShackApp {
             return;
         }
         self.release_inline_preview_handles();
+        let tx = Self::watch_output_removal(operation_id, cx);
         cx.notify();
 
         let backend = self.backend.clone();
@@ -715,17 +791,28 @@ impl MediaShackApp {
             let ids_bg = job_ids.clone();
             let res = cx
                 .background_executor()
-                .spawn(async move { backend.dequeue_jobs_with_cleanup(&ids_bg, Some(false)) })
+                .spawn(async move {
+                    backend.dequeue_jobs_with_cleanup(&ids_bg, Some(false), |progress| {
+                        let _ = tx.send(progress.clone());
+                    })
+                })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                app.palette.delete_output_modal = None;
+                if app.palette.delete_output_modal.as_ref().is_some_and(|m| m.operation_id == operation_id) {
+                    app.palette.delete_output_modal = None;
+                }
                 match res {
+                    Ok(0) => app.set_error("No jobs were removed. Refresh the queue and try again."),
+                    Ok(n) if n != job_ids.len() => {
+                        app.set_error(format!("Removed {n} of {} items. Check the remaining jobs.", job_ids.len()));
+                        app.reload_active_queue_data(cx);
+                    }
                     Ok(n) => {
                         for id in &job_ids {
                             app.transcode.queue_checked_ids.remove(id);
                         }
                         app.set_status(format!(
-                            "Permanently deleted output and removed {n} job(s) from Queue."
+                            "Removed {n} job(s) from Queue. Original videos kept."
                         ));
                         app.reload_active_queue_data(cx);
                     }
@@ -796,7 +883,9 @@ impl MediaShackApp {
                         ),
                 )
                 .child(div().text_xs().text_color(Palette::text()).child(body))
-                .child(
+                .child(if busy && perm_and_remove {
+                    output_removal_progress(state.progress.as_ref())
+                } else {
                     div()
                         .flex()
                         .items_center()
@@ -848,8 +937,8 @@ impl MediaShackApp {
                                     this.execute_delete_output_modal(true, cx);
                                 }),
                             ))
-                        }),
-                ),
+                        })
+                }),
         )
         .into_any_element()
     }
@@ -912,7 +1001,12 @@ impl MediaShackApp {
         } else {
             format!("{} jobs", job_ids.len())
         };
+        if self.palette.dequeue_jobs_modal.as_ref().is_some_and(|m| m.busy) {
+            return;
+        }
         self.palette.dequeue_jobs_modal = Some(DequeueJobsModalState {
+            operation_id: Uuid::new_v4(),
+            progress: None,
             job_ids,
             deletable_count,
             total_output_bytes,
@@ -934,8 +1028,10 @@ impl MediaShackApp {
             return;
         }
         state.busy = true;
+        let operation_id = state.operation_id;
         let job_ids = state.job_ids.clone();
         self.release_inline_preview_handles();
+        let tx = Self::watch_output_removal(operation_id, cx);
         cx.notify();
 
         let backend = self.backend.clone();
@@ -943,11 +1039,22 @@ impl MediaShackApp {
             let ids_bg = job_ids.clone();
             let res = cx
                 .background_executor()
-                .spawn(async move { backend.dequeue_jobs_with_cleanup(&ids_bg, delete_outputs) })
+                .spawn(async move {
+                    backend.dequeue_jobs_with_cleanup(&ids_bg, delete_outputs, |progress| {
+                        let _ = tx.send(progress.clone());
+                    })
+                })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                app.palette.dequeue_jobs_modal = None;
+                if app.palette.dequeue_jobs_modal.as_ref().is_some_and(|m| m.operation_id == operation_id) {
+                    app.palette.dequeue_jobs_modal = None;
+                }
                 match res {
+                    Ok(0) => app.set_error("No jobs were removed. Refresh the queue and try again."),
+                    Ok(n) if n != job_ids.len() => {
+                        app.set_error(format!("Removed {n} of {} items. Check the remaining jobs.", job_ids.len()));
+                        app.reload_active_queue_data(cx);
+                    }
                     Ok(n) => {
                         for id in &job_ids {
                             app.transcode.queue_checked_ids.remove(id);
@@ -1038,7 +1145,9 @@ impl MediaShackApp {
                         .text_color(Palette::muted())
                         .child("Original source videos will not be modified."),
                 )
-                .child(
+                .child(if busy {
+                    output_removal_progress(state.progress.as_ref())
+                } else {
                     div()
                         .flex()
                         .items_center()
@@ -1095,8 +1204,8 @@ impl MediaShackApp {
                             cx.listener(|this, _, _, cx| {
                                 this.execute_dequeue_jobs_modal(Some(true), cx);
                             }),
-                        )),
-                ),
+                        ))
+                }),
         )
         .into_any_element()
     }

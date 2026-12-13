@@ -281,6 +281,7 @@ export type ModalBody =
   | { kind: "batchResolve"; state: BatchResolveModalState };
 
 export interface ModalView {
+  removalProgress?: import("../controllers/output-removal").OutputRemovalProgress;
   sessionId?: number;
   title: string;
   body: ModalBody;

@@ -424,9 +424,12 @@ pub fn capture_file_identity_with_sampled_blake3_impl(
     })
 }
 
-pub fn capture_file_identity_with_blake3_impl(path: &Path) -> Result<SourceFingerprint, String> {
+pub fn capture_file_identity_with_blake3_impl(
+    path: &Path,
+    progress: Option<&(dyn Fn(u64, u64) + Sync)>,
+) -> Result<SourceFingerprint, String> {
     let mut fp = capture_file_identity_impl(path)?;
-    let b3 = capture_full_blake3_for_path_impl(path, None, None)?;
+    let b3 = capture_full_blake3_for_path_impl(path, None, progress)?;
     fp.full_blake3 = Some(b3);
     Ok(fp)
 }

@@ -1109,6 +1109,22 @@ impl AppService {
         Ok(removed)
     }
 
+    pub fn dequeue_jobs_with_progress(
+        &self,
+        job_ids: &[String],
+        delete_outputs: Option<bool>,
+        on_progress: impl Fn(&crate::queue_ops::OutputRemovalProgress) + Sync,
+    ) -> Result<usize, String> {
+        let progress = crate::queue_ops::RemovalTracker::new(job_ids.len(), &on_progress);
+        progress.stage("Waiting for file cleanup…");
+        let _guard = self.scheduler.cleanup_lock.lock();
+        let removed = crate::queue_ops::dequeue_jobs_with_progress_in_db(
+            &self.scheduler.db, job_ids, delete_outputs, Some(&progress),
+        )?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(removed)
+    }
+
     pub fn check_rows_drive_status(rows: &[JobRowSummary]) -> TabDriveStatus {
         crate::platform::check_paths_drive_status_iter(rows.iter().map(|r| r.source_path.as_str()))
     }

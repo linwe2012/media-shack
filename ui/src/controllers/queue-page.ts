@@ -1,3 +1,4 @@
+import { dequeueWithProgress } from "./output-removal";
 import { reportEnqueue } from "./enqueue-result";
 import type {
   CompatOverrides,
@@ -2164,11 +2165,11 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
                   cls: "btn btn-danger",
                   onClick: async () => {
                     try {
-                      await ctx.invoke("dequeue_jobs", { jobIds: [job.id], deleteOutputs: false });
+                      const removed = await dequeueWithProgress(ctx, [job.id], false);
+                      if (removed === null) return;
                       ctx.queueCheckedIds.delete(job.id);
-                      ctx.closeModal();
-                      showToast("Permanently deleted output and removed from Queue.", "info");
-                      await ctx.refreshSnapshot();
+                      showToast("Removed from Queue. Original video kept.", "info");
+                      void ctx.refreshSnapshot().catch(() => showToast("Queue changed. Refresh to see the latest state.", "warn"));
                     } catch (error) {
                       showToast(String(error), "warn");
                     }

@@ -548,9 +548,10 @@ impl Backend {
         &self,
         job_ids: &[String],
         delete_outputs: Option<bool>,
+        on_progress: impl Fn(&crate::queue_ops::OutputRemovalProgress) + Sync,
     ) -> Result<usize, String> {
         self.service
-            .dequeue_jobs_with_cleanup(job_ids, delete_outputs)
+            .dequeue_jobs_with_progress(job_ids, delete_outputs, on_progress)
     }
 
     pub fn get_cleanup_candidates(&self, queue_id: &str) -> Result<Vec<CleanupCandidate>, String> {

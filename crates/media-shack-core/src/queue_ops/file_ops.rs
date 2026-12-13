@@ -1,5 +1,6 @@
 use super::{
     ffmpeg_from_scheduler, ffprobe_from_scheduler, BatchResolveItemResult, BatchResolveResult,
+    RemovalTracker,
 };
 use crate::cleanup::{
     execute_cleanup_for_job_with_options, find_blocking_job_reference, is_file_protected,
@@ -11,7 +12,7 @@ use crate::planner::{
     resolve_destination_path_with_config,
 };
 use crate::platform::{
-    capture_file_identity, capture_file_identity_with_blake3,
+    capture_file_identity,
     capture_file_identity_with_sampled_blake3, destination_capabilities,
     fault_tolerant_replace_file, move_to_recoverable_trash_verified, publish_staged_file,
     PublishOutcome,
@@ -1180,10 +1181,18 @@ fn capture_replace_identity(
     path: &Path,
     expected: &SourceFingerprint,
 ) -> Result<SourceFingerprint, String> {
+    capture_replace_identity_with_progress(path, expected, None)
+}
+
+fn capture_replace_identity_with_progress(
+    path: &Path,
+    expected: &SourceFingerprint,
+    progress: Option<&(dyn Fn(u64, u64) + Sync)>,
+) -> Result<SourceFingerprint, String> {
     if expected.full_blake3.is_some() {
-        capture_file_identity_with_blake3(path)
+        crate::platform::capture_file_identity_with_blake3_progress(path, progress)
     } else if expected.sampled_blake3.is_some() {
-        capture_file_identity_with_sampled_blake3(path, None, None)
+        capture_file_identity_with_sampled_blake3(path, None, progress)
     } else {
         capture_file_identity(path)
     }
@@ -1260,6 +1269,7 @@ fn verify_manual_source_and_output_for_removal(
     src_changed_prefix: &str,
     alias_msg: &str,
     review_token: Option<&str>,
+    progress: Option<&RemovalTracker<'_>>,
 ) -> Result<Option<SourceFingerprint>, String> {
     let src_p = Path::new(&job.source_path);
     let dst_p = Path::new(&job.destination_path);
@@ -1272,8 +1282,17 @@ fn verify_manual_source_and_output_for_removal(
         }
     }
 
+    let report = |read, total| {
+        if let Some(p) = progress {
+            p.read(read, total);
+        }
+    };
+    let on_read = progress.map(|_| &report as &(dyn Fn(u64, u64) + Sync));
+    if let Some(p) = progress {
+        p.stage("Verifying original…");
+    }
     let current_src = match job.source_fingerprint.as_ref() {
-        Some(recorded_src) => capture_replace_identity(src_p, recorded_src),
+        Some(recorded_src) => capture_replace_identity_with_progress(src_p, recorded_src, on_read),
         None => capture_file_identity(src_p),
     }
     .map_err(|e| {
@@ -1302,6 +1321,9 @@ fn verify_manual_source_and_output_for_removal(
     }
 
     let mut current_out_opt = None;
+    if let Some(p) = progress {
+        p.stage("Verifying encoded output…");
+    }
     match std::fs::symlink_metadata(dst_p) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
@@ -1312,7 +1334,7 @@ fn verify_manual_source_and_output_for_removal(
         }
         Ok(_) => {
             let current_out = match job.output_fingerprint.as_ref() {
-                Some(recorded_out) => capture_replace_identity(dst_p, recorded_out),
+                Some(recorded_out) => capture_replace_identity_with_progress(dst_p, recorded_out, on_read),
                 None => capture_file_identity(dst_p),
             }
             .map_err(|e| {
@@ -1406,6 +1428,7 @@ pub fn revert_single_job_in_db_with_review(
         "Original source file changed or was replaced since import",
         "Original and encoded file share the same file identity (hardlink/alias); keeping file safely.",
         review_token,
+        None,
     )?;
 
     if current_out_opt.is_some() {
@@ -1443,6 +1466,16 @@ pub fn delete_single_job_output_in_db_with_review(
     move_to_trash: bool,
     review_token: Option<&str>,
 ) -> Result<String, String> {
+    delete_single_job_output_with_progress(db, job_id, move_to_trash, review_token, None)
+}
+
+pub(super) fn delete_single_job_output_with_progress(
+    db: &Database,
+    job_id: &str,
+    move_to_trash: bool,
+    review_token: Option<&str>,
+    progress: Option<&RemovalTracker<'_>>,
+) -> Result<String, String> {
     let mut job = db
         .get_job(job_id)?
         .ok_or_else(|| "Job record not found.".to_string())?;
@@ -1457,6 +1490,9 @@ pub fn delete_single_job_output_in_db_with_review(
     if let Some(staged_str) = job.staged_path.clone().filter(|s| !s.trim().is_empty()) {
         let staged_p = Path::new(&staged_str);
         if staged_p.is_file() {
+            if let Some(p) = progress {
+                p.stage(if move_to_trash { "Moving partial output to Trash…" } else { "Deleting partial output…" });
+            }
             if move_to_trash {
                 let fp = capture_file_identity(staged_p).map_err(|e| {
                     format!("Failed inspecting partial output {}: {e}", staged_p.display())
@@ -1517,9 +1553,13 @@ pub fn delete_single_job_output_in_db_with_review(
         "Source file changed since import/replacement",
         "Source and encoded file share the same file identity; keeping file safely.",
         review_token,
+        progress,
     )?;
 
     if let Some(current_out) = current_out_opt.as_ref() {
+        if let Some(p) = progress {
+            p.stage(if move_to_trash { "Moving encoded output to Trash…" } else { "Deleting encoded output…" });
+        }
         let dst_p = Path::new(&job.destination_path);
         if move_to_trash {
             move_to_recoverable_trash_verified(dst_p, current_out)?;

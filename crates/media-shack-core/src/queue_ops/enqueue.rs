@@ -1,5 +1,5 @@
 use super::{
-    apply_config_and_recipe_to_job, clear_stale_job_attempt_state, delete_single_job_output_in_db,
+    apply_config_and_recipe_to_job, clear_stale_job_attempt_state, RemovalTracker,
     StartQueueResponse,
 };
 use crate::cleanup::record_batch_cleanup_consent;
@@ -758,12 +758,24 @@ pub fn dequeue_jobs_with_cleanup_in_db(
     job_ids: &[String],
     delete_outputs: Option<bool>,
 ) -> Result<usize, String> {
+    dequeue_jobs_with_progress_in_db(db, job_ids, delete_outputs, None)
+}
+
+pub(crate) fn dequeue_jobs_with_progress_in_db(
+    db: &Database,
+    job_ids: &[String],
+    delete_outputs: Option<bool>,
+    progress: Option<&RemovalTracker<'_>>,
+) -> Result<usize, String> {
     let now = Utc::now().timestamp();
     let mut touched_queues = HashSet::new();
     let mut removed = 0usize;
     let mut active_skipped: Vec<String> = Vec::new();
 
-    for jid in job_ids {
+    for (index, jid) in job_ids.iter().enumerate() {
+        if let Some(p) = progress {
+            p.begin_item(index + 1);
+        }
         let Some(mut job) = db.get_job(jid)? else {
             continue;
         };
@@ -786,11 +798,16 @@ pub fn dequeue_jobs_with_cleanup_in_db(
                 .map(|p| !p.trim().is_empty())
                 .unwrap_or(false);
             if has_separate_completed || has_preserved_partial {
-                delete_single_job_output_in_db(db, jid, move_to_trash)?;
+                super::file_ops::delete_single_job_output_with_progress(
+                    db, jid, move_to_trash, None, progress,
+                )?;
                 if let Some(refreshed) = db.get_job(jid)? {
                     job = refreshed;
                 }
             }
+        }
+        if let Some(p) = progress {
+            p.stage("Updating the queue…");
         }
         job.staged_path = None;
         job.staged_bytes = None;
@@ -809,6 +826,9 @@ pub fn dequeue_jobs_with_cleanup_in_db(
         removed += 1;
     }
 
+    if let Some(p) = progress {
+        p.stage("Finishing queue updates…");
+    }
     for qid in touched_queues {
         if let Ok(Some(mut q)) = db.get_queue(&qid) {
             let still_ready = db

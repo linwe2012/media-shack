@@ -144,6 +144,58 @@ fn seed_queue(db: &Database, dir: &Path) -> QueueTab {
 }
 
 #[test]
+fn dequeue_progress_counts_hash_bytes_and_preserves_review_guards() {
+    const MIB: usize = 1024 * 1024;
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::in_memory().unwrap();
+    let q = seed_queue(&db, dir.path());
+    let mut job = seed_job(&db, dir.path(), &q.id, "sample.mp4", JobStatus::Completed);
+    let src = Path::new(&job.source_path);
+    let dst = Path::new(&job.destination_path);
+    std::fs::write(src, vec![b'S'; 8 * MIB]).unwrap();
+    std::fs::write(dst, vec![b'O'; 2 * MIB]).unwrap();
+    let source = crate::platform::capture_file_identity_with_sampled_blake3(src, None, None).unwrap();
+    let output = capture_file_identity_with_blake3(dst).unwrap();
+    job.input_bytes = source.size_bytes;
+    job.output_bytes = Some(output.size_bytes);
+    job.source_fingerprint = Some(source);
+    let mut mismatch = output.clone();
+    mismatch.full_blake3 = Some("0".repeat(64));
+    job.output_fingerprint = Some(mismatch);
+    db.upsert_job(&job).unwrap();
+    let events = std::sync::Mutex::new(Vec::new());
+    let send = |p: &OutputRemovalProgress| events.lock().unwrap().push(p.clone());
+    let run = || {
+        let tracker = RemovalTracker::new(1, &send);
+        dequeue_jobs_with_progress_in_db(
+            &db, std::slice::from_ref(&job.id), Some(false), Some(&tracker),
+        )
+    };
+    assert!(run().unwrap_err().starts_with("REPLACE_REVIEW:"));
+    assert!(events.lock().unwrap().iter().all(|p| p.status != "Deleting encoded output…"));
+    assert!(dst.exists() && src.exists());
+    assert_eq!(db.get_job(&job.id).unwrap().unwrap().status, JobStatus::Completed);
+
+    job.output_fingerprint = Some(output);
+    db.upsert_job(&job).unwrap();
+    events.lock().unwrap().clear();
+    assert_eq!(run().unwrap(), 1);
+    let events = events.lock().unwrap();
+    assert!(events.windows(2).all(|w| w[0].bytes_read <= w[1].bytes_read));
+    // The original is sampled (3 x 2 MiB), not hashed in full. Only the
+    // encoded output is read in full; cumulative callbacks are not deltas.
+    assert!(events.iter().any(|p| p.status == "Verifying original…"
+        && p.pass_read == (6 * MIB) as u64 && p.pass_total == Some(p.pass_read)));
+    assert!(events.iter().any(|p| p.status == "Verifying encoded output…"
+        && p.pass_read == (2 * MIB) as u64 && p.pass_total == Some(p.pass_read)));
+    assert_eq!(events.last().unwrap().bytes_read, (8 * MIB) as u64);
+    assert!(events.last().unwrap().pass_total.is_none());
+    assert!(!dst.exists());
+    assert_eq!(std::fs::read(src).unwrap(), vec![b'S'; 8 * MIB]);
+    assert_eq!(db.get_job(&job.id).unwrap().unwrap().status, JobStatus::Listed);
+}
+
+#[test]
 fn enqueue_and_dequeue_round_trip() {
     let dir = temp_test_dir("enq");
     let db = Database::open(&dir).unwrap();

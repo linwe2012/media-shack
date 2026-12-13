@@ -1,4 +1,7 @@
 <script lang="ts">
+  import ProgressBar from '../components/ProgressBar.svelte';
+  import { formatBytes } from '../format-media';
+  import { removalPassPercent } from '../controllers/output-removal';
   import CommandPalette from './CommandPalette.svelte';
   import Profiles from './Profiles.svelte';
   import TrashPlan from './TrashPlan.svelte';
@@ -78,7 +81,7 @@
     if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
-      activeModal.close();
+      if (!activeModal.removalProgress) activeModal.close();
       return;
     }
     if (event.key === 'Tab' && modalBoxEl) {
@@ -177,7 +180,7 @@
               {/if}
             </button>
           {/if}
-          <button type="button" class="btn btn-ghost btn-sm" aria-label="Close dialog" onclick={modal.close}>×</button>
+          <button type="button" class="btn btn-ghost btn-sm" aria-label="Close dialog" disabled={Boolean(modal.removalProgress)} onclick={modal.close}>×</button>
         </div>
       </div>
       {#key modal.sessionId ?? modal}
@@ -420,6 +423,22 @@
           {/if}
         </div>
       {/key}
+      {#if modal.removalProgress}
+        {@const p = modal.removalProgress}
+        {@const pct = removalPassPercent(p)}
+        <div class="sidebar-panel-stack" style="padding:4px 18px 12px;gap:6px;" aria-busy="true">
+          <strong role="status">{p.status}{p.items > 1 && p.item > 0 ? ' (' + p.item + '/' + p.items + ')' : ''}</strong>
+          <ProgressBar pct={pct ?? 0} indeterminate={pct === null} ariaLabel={p.status} />
+          {#if p.bytes_read > 0}
+            <span class="muted" style="font-variant-numeric:tabular-nums;">
+              {#if pct !== null && p.pass_total}
+                {formatBytes(p.pass_read)} / {formatBytes(p.pass_total)} this pass ·
+              {/if}
+              {formatBytes(p.bytes_read)} read in total
+            </span>
+          {/if}
+        </div>
+      {/if}
       <div class="modal-foot">
         {#key modal.sessionId ?? modal}
           {#each modal.buttons as button, idx (idx)}
@@ -427,7 +446,7 @@
             <button
               type="button"
               class={button.getCls?.() ?? button.cls ?? 'btn'}
-              disabled={button.getDisabled?.() ?? button.disabled}
+              disabled={Boolean(modal.removalProgress) || (button.getDisabled?.() ?? button.disabled)}
               autofocus={button.autofocus}
               onclick={button.onClick}
             >

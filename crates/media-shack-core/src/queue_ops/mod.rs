@@ -1,6 +1,10 @@
 mod enqueue;
 mod file_ops;
 mod mutations;
+mod removal_progress;
+pub use removal_progress::OutputRemovalProgress;
+pub(crate) use enqueue::dequeue_jobs_with_progress_in_db;
+pub(crate) use removal_progress::RemovalTracker;
 #[cfg(test)]
 mod tests;
 

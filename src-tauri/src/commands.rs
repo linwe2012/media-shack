@@ -712,14 +712,25 @@ pub fn enqueue_jobs(
 /// optionally moving unused encoded outputs / canceled partials to Trash (`Some(true)`)
 /// or deleting them permanently (`Some(false)`).
 #[tauri::command]
-pub fn dequeue_jobs(
+pub async fn dequeue_jobs(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     job_ids: Vec<String>,
     delete_outputs: Option<bool>,
+    progress_request_id: Option<String>,
 ) -> Result<usize, String> {
-    state
-        .service
-        .dequeue_jobs_with_cleanup(&job_ids, delete_outputs)
+    let svc = state.service.clone();
+    tokio::task::spawn_blocking(move || {
+        if let Some(request_id) = progress_request_id {
+            svc.dequeue_jobs_with_progress(&job_ids, delete_outputs, |progress| {
+                let _ = app.emit("output_removal_progress", (request_id.as_str(), progress));
+            })
+        } else {
+            svc.dequeue_jobs_with_cleanup(&job_ids, delete_outputs)
+        }
+    })
+    .await
+    .map_err(|e| format!("dequeue_jobs task failed: {e}"))?
 }
 
 /// Resume processing for tabs that are paused with waiting/interrupted items in the Encode Queue.

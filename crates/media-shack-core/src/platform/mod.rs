@@ -137,7 +137,14 @@ pub fn capture_file_stat_identity(path: &Path) -> Result<common::FileStatIdentit
 }
 
 pub fn capture_file_identity_with_blake3(path: &Path) -> Result<SourceFingerprint, String> {
-    common::capture_file_identity_with_blake3_impl(path)
+    common::capture_file_identity_with_blake3_impl(path, None)
+}
+
+pub(crate) fn capture_file_identity_with_blake3_progress(
+    path: &Path,
+    progress: Option<&(dyn Fn(u64, u64) + Sync)>,
+) -> Result<SourceFingerprint, String> {
+    common::capture_file_identity_with_blake3_impl(path, progress)
 }
 
 pub fn capture_full_blake3_for_path(

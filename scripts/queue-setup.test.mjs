@@ -217,3 +217,82 @@ test('column filters stay inside the viewport when the panel grows or resizes', 
   assert.deepEqual(fitFilterPopover(anchor, 250, 650, 220, 300), { left: 8, top: 8 });
   assert.deepEqual(fitFilterPopover({ anchorLeft: -40, anchorBottom: 20 }, 250, 180, 820, 580), { left: 8, top: 26 });
 });
+
+const { dequeueWithProgress, removalPassPercent } =
+  await server.ssrLoadModule('/src/controllers/output-removal.ts');
+
+test('output removal tracks only its own verification and waits for actual completion', async () => {
+  let emit, finish, sent, calls = 0, closed = 0, detached = 0;
+  const ctx = {
+    event: { listen: async (name, cb) => {
+      assert.equal(name, 'output_removal_progress');
+      emit = (id, p) => cb({ payload: [id, p] });
+      return () => detached++;
+    } },
+    invoke: (name, args) => {
+      assert.equal(name, 'dequeue_jobs');
+      sent = args;
+      calls++;
+      return new Promise(resolve => { finish = resolve; });
+    },
+    releaseActiveVideoHandles: async () => {},
+    closeModal: () => { closed++; chromeState.modal = null; },
+  };
+  chromeState.modal = { sessionId: 123 };
+  const first = dequeueWithProgress(ctx, ['job'], false);
+  assert.equal(await dequeueWithProgress(ctx, ['job'], false), null);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 1);
+  assert.equal(sent.deleteOutputs, false);
+  const p = { item: 1, items: 1, status: 'Verifying encoded output…',
+    bytes_read: 700, pass_read: 200, pass_total: 400 };
+  emit('not-this-action', p);
+  assert.equal(chromeState.modal.removalProgress.bytes_read, 0);
+  emit(sent.progressRequestId, p);
+  assert.equal(chromeState.modal.removalProgress.bytes_read, 700);
+  assert.equal(removalPassPercent(chromeState.modal.removalProgress), 50);
+  assert.equal(removalPassPercent({ ...p, pass_total: null }), null);
+  assert.equal(removalPassPercent({ ...p, pass_total: 0 }), null);
+  assert.equal(removalPassPercent({ ...p, pass_total: 100 }), null);
+  emit(sent.progressRequestId, { ...p, pass_read: 400 });
+  assert.equal(closed, 0);
+  finish(1);
+  assert.equal(await first, 1);
+  assert.equal(closed, 1);
+  assert.equal(detached, 1);
+  chromeState.modal = { sessionId: 124 };
+  emit(sent.progressRequestId, p);
+  assert.equal(chromeState.modal.removalProgress, undefined);
+
+  const stale = dequeueWithProgress(ctx, ['job'], true);
+  await new Promise(resolve => setImmediate(resolve));
+  chromeState.modal = { sessionId: 125 };
+  emit(sent.progressRequestId, p);
+  finish(1);
+  assert.equal(await stale, 1);
+  assert.equal(chromeState.modal.sessionId, 125);
+  assert.equal(chromeState.modal.removalProgress, undefined);
+  assert.equal(closed, 1);
+  assert.equal(detached, 2);
+  chromeState.modal = null;
+});
+
+test('dequeue verifier failures and zero removed never report success or lock out retry', async () => {
+  let calls = 0;
+  const ctx = {
+    event: { listen: async () => () => {} },
+    releaseActiveVideoHandles: async () => {},
+    closeModal: () => assert.fail('closed on failure'),
+    invoke: async () => {
+      if (++calls === 1) throw new Error('REPLACE_REVIEW:changed');
+      return 0;
+    },
+  };
+  chromeState.modal = { sessionId: 126 };
+  await assert.rejects(dequeueWithProgress(ctx, ['job'], false), /REPLACE_REVIEW/);
+  assert.equal(chromeState.modal.removalProgress, undefined);
+  await assert.rejects(dequeueWithProgress(ctx, ['job'], false), /No jobs/);
+  assert.equal(chromeState.modal.removalProgress, undefined);
+  assert.equal(calls, 2);
+  chromeState.modal = null;
+});
