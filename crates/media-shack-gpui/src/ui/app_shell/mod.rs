@@ -891,6 +891,7 @@ impl MediaShackApp {
                 preflight_report: None,
                 preflight_in_flight: false,
                 queue_launch_in_flight: false,
+                preparing_removal: false,
                 applying_waiting: false,
                 job_edit_id: None,
                 job_edit_dest_input,

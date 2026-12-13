@@ -36,14 +36,18 @@ impl<'a> RemovalTracker<'a> {
     }
 
     pub(crate) fn begin_item(&self, item: usize) {
-        self.transition("Checking queue item…", Some(item));
+        self.transition("Checking queue item…", Some(item), false);
     }
 
     pub(crate) fn stage(&self, status: &'static str) {
-        self.transition(status, None);
+        self.transition(status, None, false);
     }
 
-    fn transition(&self, status: &'static str, item: Option<usize>) {
+    pub(crate) fn finishing(&self, status: &'static str) {
+        self.transition(status, None, true);
+    }
+
+    fn transition(&self, status: &'static str, item: Option<usize>, force: bool) {
         let Ok(mut state) = self.state.lock() else { return };
         let (p, last) = &mut *state;
         p.status = status;
@@ -52,7 +56,16 @@ impl<'a> RemovalTracker<'a> {
         }
         p.pass_read = 0;
         p.pass_total = None;
-        *last = None;
+        // A 10k-row queue-only action should not emit 20k IPC events.
+        // Always retain the newest counts internally and publish the final
+        // transition even if the whole batch finishes inside one interval.
+        let now = Instant::now();
+        if p.item > 1 && !force
+            && last.is_some_and(|t| now.duration_since(t) < Duration::from_millis(120))
+        {
+            return;
+        }
+        *last = (p.items > 1 && p.item > 0).then_some(now);
         let event = p.clone();
         drop(state);
         (self.send)(&event);
@@ -67,12 +80,39 @@ impl<'a> RemovalTracker<'a> {
         p.pass_read = read;
         p.pass_total = (total > 0 && read <= total).then_some(total);
         let now = Instant::now();
-        if read != total && last.is_some_and(|t| now.duration_since(t) < Duration::from_millis(120)) {
+        if (read != total || p.item > 1)
+            && last.is_some_and(|t| now.duration_since(t) < Duration::from_millis(120))
+        {
             return;
         }
         *last = Some(now);
         let event = p.clone();
         drop(state);
         (self.send)(&event);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn removal_progress_throttles_bulk_events_without_losing_totals() {
+        let events = Mutex::new(Vec::new());
+        let send = |p: &OutputRemovalProgress| events.lock().unwrap().push(p.clone());
+        let tracker = RemovalTracker::new(10_000, &send);
+        for i in 1..=10_000 {
+            tracker.begin_item(i);
+            tracker.stage("Verifying…");
+            tracker.read(256, 512);
+            tracker.read(512, 512);
+        }
+        tracker.finishing("Finishing…");
+        let events = events.lock().unwrap();
+        let last = events.last().unwrap();
+        assert_eq!((last.item, last.bytes_read), (10_000, 5_120_000));
+        assert_eq!(last.pass_total, None);
+        assert!(events.len() < 10_000, "one or more events per item defeats throttling");
+        eprintln!("10,000 simulated transfers: {} events", events.len());
     }
 }

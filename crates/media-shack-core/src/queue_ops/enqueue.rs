@@ -836,7 +836,7 @@ pub(crate) fn dequeue_jobs_with_progress_in_db(
     }
 
     if let Some(p) = progress {
-        p.stage("Finishing queue updates…");
+        p.finishing("Finishing queue updates…");
     }
     for qid in touched_queues {
         if let Ok(Some(mut q)) = db.get_queue(&qid) {

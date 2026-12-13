@@ -762,11 +762,7 @@ impl MediaShackApp {
                     "Dequeue",
                     false,
                     cx.listener(move |this, _, _, cx| {
-                        let _ = this.backend.dequeue_jobs(std::slice::from_ref(&jid));
-                        this.transcode.detail_job_id = None;
-                        this.reload_meta_only(cx);
-                        let qid = this.active_queue_id();
-                        this.ensure_tab_rows_loaded(&qid, true, cx);
+                        this.dequeue_and_keep_files(vec![jid.clone()], cx);
                     }),
                 )
                 .into_any_element(),

@@ -1997,17 +1997,7 @@ impl MediaShackApp {
                                         let ids: Vec<String> =
                                             this.selected_ids.iter().cloned().collect();
                                         this.transcode.enc_actions_menu_open = false;
-                                        match this.backend.dequeue_jobs(&ids) {
-                                            Ok(n) => {
-                                                this.set_status(format!(
-                                                    "Moved {n} job(s) back to Listed."
-                                                ));
-                                                let qid = this.active_queue_id();
-                                                this.reload_meta_only(cx);
-                                                this.ensure_tab_rows_loaded(&qid, true, cx);
-                                            }
-                                            Err(e) => this.set_error(e),
-                                        }
+                                        this.dequeue_and_keep_files(ids, cx);
                                         cx.notify();
                                     }))
                                     .child("Dequeue Checked"),

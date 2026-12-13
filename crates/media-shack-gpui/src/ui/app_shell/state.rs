@@ -288,6 +288,7 @@ pub(in crate::ui) struct TranscodeState {
     pub(in crate::ui) preflight_report: Option<QueuePreflightReport>,
     pub(in crate::ui) preflight_in_flight: bool,
     pub(in crate::ui) queue_launch_in_flight: bool,
+    pub(in crate::ui) preparing_removal: bool,
     pub(in crate::ui) applying_waiting: bool,
     pub(in crate::ui) job_edit_id: Option<String>,
     pub(in crate::ui) job_edit_dest_input: Entity<InputState>,

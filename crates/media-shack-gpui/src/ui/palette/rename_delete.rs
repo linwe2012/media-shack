@@ -1,5 +1,6 @@
 use super::{DeleteOutputModalState, DeleteSourceModalState, DequeueJobsModalState, SaveNameKind};
-use crate::models::JobStatus;
+use crate::models::{JobRecord, JobStatus};
+use std::collections::{HashMap, HashSet};
 use crate::queue_ops::OutputRemovalProgress;
 use crate::ui::app_shell::format_bytes_pub;
 use crate::ui::components::progress_bar;
@@ -15,6 +16,98 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::{Sizable, Size as ComponentSize};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+
+enum RemovalDialog {
+    Source,
+    Output { title: String, perm_and_remove: bool },
+    Queue,
+}
+
+struct RemovalRow {
+    source_path: String,
+    status: JobStatus,
+    source_bytes: u64,
+    output: Option<(String, u64)>,
+}
+
+impl RemovalRow {
+    fn from_job(job: &JobRecord) -> Self {
+        Self {
+            source_path: job.source_path.clone(),
+            status: job.status,
+            source_bytes: job.input_bytes,
+            output: job_has_deletable_output(job).then(|| {
+                let path = if !job.destination_path.is_empty() && job.destination_path != job.source_path {
+                    &job.destination_path
+                } else {
+                    job.staged_path.as_ref().unwrap_or(&job.source_path)
+                };
+                (path.clone(), job.output_bytes.or(job.staged_bytes).unwrap_or(0))
+            }),
+        }
+    }
+}
+
+struct RemovalSelection {
+    ids: Vec<String>,
+    bytes: u64,
+    outputs: usize,
+    first_name: String,
+}
+
+// O(rows + selected), in selection order. Keep the cached full probes/plans
+// behind their Arc and copy only the few fields used in the confirmation.
+fn summarize_removal(
+    dialog: &RemovalDialog,
+    ids: Vec<String>,
+    mut rows: HashMap<String, RemovalRow>,
+) -> Result<RemovalSelection, String> {
+    let mut out = RemovalSelection {
+        ids: Vec::new(), bytes: 0, outputs: 0, first_name: String::new(),
+    };
+    let mut skipped_active = false;
+    for id in ids {
+        let Some(row) = rows.remove(&id) else { continue };
+        let name = match dialog {
+            RemovalDialog::Source => {
+                if row.source_path.starts_with("mock://") {
+                    continue;
+                }
+                if matches!(row.status, JobStatus::Probing | JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing) {
+                    skipped_active = true;
+                    continue;
+                }
+                out.bytes = out.bytes.saturating_add(row.source_bytes);
+                row.source_path
+            }
+            RemovalDialog::Output { .. } | RemovalDialog::Queue => {
+                if let Some((output, bytes)) = row.output {
+                    out.outputs += 1;
+                    out.bytes = out.bytes.saturating_add(bytes);
+                    if matches!(dialog, RemovalDialog::Queue) { row.source_path } else { output }
+                } else if matches!(dialog, RemovalDialog::Queue) {
+                    row.source_path
+                } else {
+                    continue;
+                }
+            }
+        };
+        if out.ids.is_empty() {
+            out.first_name = std::path::Path::new(&name)
+                .file_name().and_then(|n| n.to_str()).unwrap_or(&name).to_owned();
+        }
+        out.ids.push(id);
+    }
+    if out.ids.is_empty() {
+        return Err(match dialog {
+            RemovalDialog::Source if skipped_active => "Cannot delete a video while it is actively processing.",
+            RemovalDialog::Source => "No deletable source video selected.",
+            RemovalDialog::Output { .. } => "No deletable output file found.",
+            RemovalDialog::Queue => "No matching jobs. Refresh the queue and try again.",
+        }.to_string());
+    }
+    Ok(out)
+}
 
 fn output_removal_progress(progress: Option<&OutputRemovalProgress>) -> Div {
     let panel = div().flex().flex_col().gap(px(6.0)).text_xs().text_color(Palette::text());
@@ -225,76 +318,135 @@ impl MediaShackApp {
         job_ids: Vec<String>,
         cx: &mut Context<Self>,
     ) {
-        let mut seen = std::collections::HashSet::new();
-        let mut eligible_ids = Vec::new();
-        let mut total_bytes: u64 = 0;
-        let mut first_name = String::new();
-        let mut skipped_active = 0usize;
+        self.prepare_removal(job_ids, RemovalDialog::Source, cx);
+    }
 
-        for jid in job_ids {
-            if !seen.insert(jid.clone()) {
-                continue;
-            }
-            let info = self
-                .active_rows()
-                .and_then(|rows| rows.iter().find(|r| r.id == jid))
-                .map(|r| (r.source_path.clone(), r.status, r.input_bytes))
-                .or_else(|| {
-                    self.backend
-                        .get_job(&jid)
-                        .ok()
-                        .flatten()
-                        .map(|j| (j.source_path, j.status, j.input_bytes))
-                });
-            let Some((source_path, status, bytes)) = info else {
-                continue;
-            };
-            if source_path.starts_with("mock://") {
-                continue;
-            }
-            if matches!(
-                status,
-                JobStatus::Probing
-                    | JobStatus::Encoding
-                    | JobStatus::Verifying
-                    | JobStatus::Publishing
-            ) {
-                skipped_active += 1;
-                continue;
-            }
-            if first_name.is_empty() {
-                first_name = std::path::Path::new(&source_path)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(&source_path)
-                    .to_string();
-            }
-            total_bytes = total_bytes.saturating_add(bytes);
-            eligible_ids.push(jid);
-        }
-
-        if eligible_ids.is_empty() {
-            if skipped_active > 0 {
-                self.set_error("Cannot delete a video while it is actively processing.");
-            } else {
-                self.set_error("No deletable source video selected.");
-            }
-            cx.notify();
+    fn prepare_removal(
+        &mut self,
+        mut ids: Vec<String>,
+        dialog: RemovalDialog,
+        cx: &mut Context<Self>,
+    ) {
+        if ids.is_empty() || self.transcode.preparing_removal
+            || self.palette.delete_source_modal.is_some()
+            || self.palette.delete_output_modal.is_some()
+            || self.palette.dequeue_jobs_modal.is_some()
+        {
             return;
         }
-
-        let display_name = if eligible_ids.len() == 1 {
-            first_name
-        } else {
-            format!("{} videos", eligible_ids.len())
-        };
-        self.palette.delete_source_modal = Some(DeleteSourceModalState {
-            job_ids: eligible_ids,
-            display_name,
-            total_bytes,
-            busy: false,
-        });
+        let queue_id = self.active_queue_id();
+        let source_rows = self.active_rows().cloned();
+        let queue_rows = self.queue_ui.queued_jobs_cache.get(&queue_id).cloned();
+        self.transcode.preparing_removal = true;
+        self.set_status("Checking selected files…");
         cx.notify();
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let (dialog, result) = cx.background_executor().spawn(async move {
+                let mut seen = HashSet::with_capacity(ids.len());
+                ids.retain(|id| seen.insert(id.clone()));
+                let mut rows = HashMap::with_capacity(ids.len());
+                if matches!(dialog, RemovalDialog::Source) {
+                    if let Some(cached) = source_rows {
+                        for row in cached.iter() {
+                            if seen.remove(&row.id) {
+                                rows.insert(row.id.clone(), RemovalRow {
+                                    source_path: row.source_path.clone(), status: row.status,
+                                    source_bytes: row.input_bytes, output: None,
+                                });
+                                if seen.is_empty() { break; }
+                            }
+                        }
+                    }
+                } else if let Some(cached) = queue_rows {
+                    for job in cached.iter() {
+                        if seen.remove(&job.id) {
+                            rows.insert(job.id.clone(), RemovalRow::from_job(job));
+                            if seen.is_empty() { break; }
+                        }
+                    }
+                }
+                // A cache miss must not cause a synchronous get_job + file
+                // metadata lookup on the UI thread for every selected ID.
+                let missing: Vec<_> = seen.into_iter().collect();
+                for chunk in missing.chunks(400) {
+                    match backend.get_selected_jobs(chunk) {
+                        Ok(jobs) => {
+                            for job in jobs {
+                                rows.insert(job.id.clone(), RemovalRow::from_job(&job));
+                            }
+                        }
+                        Err(e) => return (dialog, Err(e)),
+                    }
+                }
+                if rows.len() != ids.len() {
+                    return (dialog, Err("Selection changed. Refresh and try again.".to_string()));
+                }
+                let result = summarize_removal(&dialog, ids, rows);
+                (dialog, result)
+            }).await;
+            let _ = this.update(cx, |app, cx| {
+                app.transcode.preparing_removal = false;
+                if app.active_queue_id() != queue_id {
+                    app.set_status("Selection changed. Nothing removed.");
+                } else {
+                    match result {
+                        Ok(summary) => app.show_removal_dialog(dialog, summary, cx),
+                        Err(err) => app.set_error(err),
+                    }
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    fn show_removal_dialog(
+        &mut self,
+        dialog: RemovalDialog,
+        summary: RemovalSelection,
+        cx: &mut Context<Self>,
+    ) {
+        let RemovalSelection { ids, bytes, outputs, first_name } = summary;
+        let count = ids.len();
+        self.set_status("Review selected files.");
+        match dialog {
+            RemovalDialog::Source => {
+                self.palette.delete_source_modal = Some(DeleteSourceModalState {
+                    job_ids: ids,
+                    display_name: if count == 1 { first_name } else { format!("{count} videos") },
+                    total_bytes: bytes,
+                    busy: false,
+                });
+            }
+            RemovalDialog::Output { title, perm_and_remove } => {
+                self.palette.delete_output_modal = Some(DeleteOutputModalState {
+                    operation_id: Uuid::new_v4(),
+                    progress: None,
+                    job_ids: ids,
+                    title,
+                    display_name: if count == 1 { first_name } else { format!("{count} output files") },
+                    total_bytes: bytes,
+                    perm_and_remove,
+                    busy: false,
+                });
+            }
+            RemovalDialog::Queue => {
+                self.palette.dequeue_jobs_modal = Some(DequeueJobsModalState {
+                    operation_id: Uuid::new_v4(),
+                    progress: None,
+                    job_ids: ids,
+                    deletable_count: outputs,
+                    total_output_bytes: bytes,
+                    display_name: if count == 1 { first_name } else { format!("{count} jobs") },
+                    busy: false,
+                });
+                if outputs == 0 {
+                    // No file cleanup was requested. Keep the previous
+                    // one-click behavior without waiting for the mutex here.
+                    self.execute_dequeue_jobs_modal(None, cx);
+                }
+            }
+        }
     }
 
     pub(in crate::ui) fn execute_delete_source_modal(
@@ -564,7 +716,7 @@ impl MediaShackApp {
     }
 
     pub(super) fn render_delete_source_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(state) = self.palette.delete_source_modal.clone() else {
+        let Some(state) = self.palette.delete_source_modal.as_ref() else {
             return div().into_any_element();
         };
         let count = state.job_ids.len();
@@ -688,70 +840,7 @@ impl MediaShackApp {
         perm_and_remove: bool,
         cx: &mut Context<Self>,
     ) {
-        let qid = self.active_queue_id();
-        let mut seen = std::collections::HashSet::new();
-        let mut eligible_ids = Vec::new();
-        let mut total_bytes: u64 = 0;
-        let mut first_name = String::new();
-
-        for jid in job_ids {
-            if !seen.insert(jid.clone()) {
-                continue;
-            }
-            let job_opt = self
-                .queue_ui
-                .queued_jobs_cache
-                .get(&qid)
-                .and_then(|jobs| jobs.iter().find(|j| j.id == jid).cloned())
-                .or_else(|| self.backend.get_job(&jid).ok().flatten());
-            let Some(job) = job_opt else {
-                continue;
-            };
-            if !job_has_deletable_output(&job) {
-                continue;
-            }
-            if first_name.is_empty() {
-                let p = if !job.destination_path.is_empty() && job.destination_path != job.source_path {
-                    job.destination_path.as_str()
-                } else {
-                    job.staged_path.as_deref().unwrap_or(job.source_path.as_str())
-                };
-                first_name = std::path::Path::new(p)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(p)
-                    .to_string();
-            }
-            total_bytes = total_bytes
-                .saturating_add(job.output_bytes.or(job.staged_bytes).unwrap_or(0));
-            eligible_ids.push(jid);
-        }
-
-        if eligible_ids.is_empty() {
-            self.set_error("No deletable output file found.");
-            cx.notify();
-            return;
-        }
-
-        let display_name = if eligible_ids.len() == 1 {
-            first_name
-        } else {
-            format!("{} output files", eligible_ids.len())
-        };
-        if self.palette.delete_output_modal.as_ref().is_some_and(|m| m.busy) {
-            return;
-        }
-        self.palette.delete_output_modal = Some(DeleteOutputModalState {
-            operation_id: Uuid::new_v4(),
-            progress: None,
-            job_ids: eligible_ids,
-            title,
-            display_name,
-            total_bytes,
-            perm_and_remove,
-            busy: false,
-        });
-        cx.notify();
+        self.prepare_removal(job_ids, RemovalDialog::Output { title, perm_and_remove }, cx);
     }
 
     pub(in crate::ui) fn execute_delete_output_modal(
@@ -825,7 +914,7 @@ impl MediaShackApp {
     }
 
     pub(super) fn render_delete_output_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(state) = self.palette.delete_output_modal.clone() else {
+        let Some(state) = self.palette.delete_output_modal.as_ref() else {
             return div().into_any_element();
         };
         let count = state.job_ids.len();
@@ -879,7 +968,7 @@ impl MediaShackApp {
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(Palette::text())
-                                .child(state.title),
+                                .child(state.title.clone()),
                         ),
                 )
                 .child(div().text_xs().text_color(Palette::text()).child(body))
@@ -943,77 +1032,34 @@ impl MediaShackApp {
         .into_any_element()
     }
 
-    pub(in crate::ui) fn open_dequeue_jobs_modal(
-        &mut self,
-        job_ids: Vec<String>,
-        cx: &mut Context<Self>,
-    ) {
-        if job_ids.is_empty() {
-            return;
-        }
-        let qid = self.active_queue_id();
-        let mut deletable_count = 0usize;
-        let mut total_output_bytes = 0u64;
-        let mut first_name = String::new();
-
-        for jid in &job_ids {
-            let job_opt = self
-                .queue_ui
-                .queued_jobs_cache
-                .get(&qid)
-                .and_then(|jobs| jobs.iter().find(|j| &j.id == jid).cloned())
-                .or_else(|| self.backend.get_job(jid).ok().flatten());
-            if let Some(job) = job_opt {
-                if first_name.is_empty() {
-                    first_name = std::path::Path::new(&job.source_path)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or(&job.source_path)
-                        .to_string();
-                }
-                if job_has_deletable_output(&job) {
-                    deletable_count += 1;
-                    total_output_bytes = total_output_bytes
-                        .saturating_add(job.output_bytes.or(job.staged_bytes).unwrap_or(0));
-                }
-            }
-        }
-
-        if deletable_count == 0 {
-            match self.backend.dequeue_jobs(&job_ids) {
-                Ok(n) => {
-                    for id in &job_ids {
-                        self.transcode.queue_checked_ids.remove(id);
-                    }
-                    self.set_status(format!(
-                        "Removed {n} item(s) from Queue (still in Video List)."
-                    ));
-                    self.reload_active_queue_data(cx);
-                }
-                Err(e) => self.set_error(e),
-            }
-            cx.notify();
-            return;
-        }
-
-        let display_name = if job_ids.len() == 1 {
-            first_name
-        } else {
-            format!("{} jobs", job_ids.len())
-        };
-        if self.palette.dequeue_jobs_modal.as_ref().is_some_and(|m| m.busy) {
+    /// Already-requested queue-only actions never acquire the cleanup lock
+    /// on the UI thread, and never gain permission to touch media.
+    pub(in crate::ui) fn dequeue_and_keep_files(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
+        if ids.is_empty() || self.transcode.preparing_removal
+            || self.palette.delete_output_modal.is_some()
+            || self.palette.delete_source_modal.is_some()
+            || self.palette.dequeue_jobs_modal.is_some()
+        {
             return;
         }
         self.palette.dequeue_jobs_modal = Some(DequeueJobsModalState {
             operation_id: Uuid::new_v4(),
             progress: None,
-            job_ids,
-            deletable_count,
-            total_output_bytes,
-            display_name,
+            job_ids: ids,
+            deletable_count: 0,
+            total_output_bytes: 0,
+            display_name: String::new(),
             busy: false,
         });
-        cx.notify();
+        self.execute_dequeue_jobs_modal(None, cx);
+    }
+
+    pub(in crate::ui) fn open_dequeue_jobs_modal(
+        &mut self,
+        job_ids: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.prepare_removal(job_ids, RemovalDialog::Queue, cx);
     }
 
     pub(in crate::ui) fn execute_dequeue_jobs_modal(
@@ -1030,7 +1076,9 @@ impl MediaShackApp {
         state.busy = true;
         let operation_id = state.operation_id;
         let job_ids = state.job_ids.clone();
-        self.release_inline_preview_handles();
+        if delete_outputs.is_some() {
+            self.release_inline_preview_handles();
+        }
         let tx = Self::watch_output_removal(operation_id, cx);
         cx.notify();
 
@@ -1059,6 +1107,9 @@ impl MediaShackApp {
                         for id in &job_ids {
                             app.transcode.queue_checked_ids.remove(id);
                         }
+                        if app.transcode.detail_job_id.as_ref().is_some_and(|id| job_ids.contains(id)) {
+                            app.transcode.detail_job_id = None;
+                        }
                         let msg = match delete_outputs {
                             Some(true) => format!(
                                 "Removed {n} job(s) from Queue and moved output(s) to Trash."
@@ -1082,18 +1133,22 @@ impl MediaShackApp {
     }
 
     pub(super) fn render_dequeue_jobs_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(state) = self.palette.dequeue_jobs_modal.clone() else {
+        let Some(state) = self.palette.dequeue_jobs_modal.as_ref() else {
             return div().into_any_element();
         };
         let count = state.job_ids.len();
         let size_str = crate::ui::app_shell::format_bytes_pub(state.total_output_bytes);
         let busy = state.busy;
-        let title = if count == 1 {
+        let title = if state.deletable_count == 0 {
+            "Removing from Queue…".to_owned()
+        } else if count == 1 {
             "Remove from Queue?".to_string()
         } else {
             format!("Remove {count} Jobs from Queue?")
         };
-        let body = if count == 1 {
+        let body = if state.deletable_count == 0 {
+            "Keeping all files on disk.".to_owned()
+        } else if count == 1 {
             format!(
                 "\"{}\" has an encoded or partial output file on disk ({size_str}). Choose what to do with the output file when removing from the queue:",
                 state.display_name
@@ -1376,4 +1431,56 @@ impl MediaShackApp {
         )
     }
 
+}
+
+#[cfg(test)]
+mod removal_selection_tests {
+    use super::*;
+
+    fn rows() -> HashMap<String, RemovalRow> {
+        [
+            ("a".to_string(), RemovalRow {
+                source_path: "a.mp4".to_string(), status: JobStatus::Completed,
+                source_bytes: 6, output: Some(("encoded.mkv".to_string(), 4)),
+            }),
+            ("b".to_string(), RemovalRow {
+                source_path: "b.mp4".to_string(), status: JobStatus::Encoding,
+                source_bytes: 3, output: None,
+            }),
+        ].into_iter().collect()
+    }
+
+    #[test]
+    #[ignore = "synthetic selection lookup only; run release --ignored --nocapture"]
+    fn benchmark_removal_selection_lookup() {
+        let ids: Vec<_> = (0..10_000).map(|i| format!("job-{i:05}")).collect();
+        for _ in 0..3 {
+            let start = std::time::Instant::now();
+            let old = ids.iter().filter(|id| ids.iter().any(|row| row == *id)).count();
+            let old_time = start.elapsed();
+            let start = std::time::Instant::now();
+            let mut seen: HashSet<_> = ids.iter().cloned().collect();
+            let new = ids.iter().filter(|row| seen.remove(*row)).count();
+            let new_time = start.elapsed();
+            assert_eq!((old, new), (10_000, 10_000));
+            eprintln!("10,000 selected IDs: nested {old_time:?}, indexed {new_time:?}");
+        }
+    }
+
+    #[test]
+    fn removal_selection_preserves_order_excludes_active_sources_and_never_recounts() {
+        let ids = vec!["b".to_string(), "a".to_string(), "a".to_string()];
+        let source = summarize_removal(&RemovalDialog::Source, ids.clone(), rows()).unwrap();
+        assert_eq!(source.ids, vec!["a"]);
+        assert_eq!(source.bytes, 6);
+        let output = summarize_removal(&RemovalDialog::Output {
+            title: String::new(), perm_and_remove: false,
+        }, ids.clone(), rows()).unwrap();
+        assert_eq!(output.ids, vec!["a"]);
+        assert_eq!(output.first_name, "encoded.mkv");
+        assert_eq!(output.bytes, 4);
+        let queue = summarize_removal(&RemovalDialog::Queue, ids, rows()).unwrap();
+        assert_eq!(queue.ids, vec!["b", "a"]);
+        assert_eq!((queue.outputs, queue.bytes), (1, 4));
+    }
 }

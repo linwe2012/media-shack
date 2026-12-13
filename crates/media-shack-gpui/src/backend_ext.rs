@@ -259,8 +259,8 @@ impl Backend {
             .enqueue_jobs(queue_id, job_ids, reviewed_batch)
     }
 
-    pub fn dequeue_jobs(&self, job_ids: &[String]) -> Result<usize, String> {
-        self.service.dequeue_jobs(job_ids)
+    pub fn get_selected_jobs(&self, job_ids: &[String]) -> Result<Vec<JobRecord>, String> {
+        self.scheduler.db.list_jobs_by_ids(job_ids)
     }
 
     pub fn check_rows_drive_status(

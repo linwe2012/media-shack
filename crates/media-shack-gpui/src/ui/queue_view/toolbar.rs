@@ -2035,18 +2035,7 @@ impl MediaShackApp {
                                             .hover(|s| s.bg(Palette::hover_bg()))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                             this.queue_ui.more_menu_open = false;
-                                            match this.backend.dequeue_jobs(&ids) {
-                                                Ok(n) => {
-                                                    for id in &ids {
-                                                        this.transcode.queue_checked_ids.remove(id);
-                                                    }
-                                                    this.set_status(format!(
-                                                        "Cleared {n} finished item(s) from Queue."
-                                                    ));
-                                                    this.reload_active_queue_data(cx);
-                                                }
-                                                Err(e) => this.set_error(e),
-                                            }
+                                            this.dequeue_and_keep_files(ids.clone(), cx);
                                             cx.notify();
                                         }))
                                     })
