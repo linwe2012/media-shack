@@ -907,23 +907,36 @@ pub async fn get_replace_original_capabilities(
         .map_err(|e| format!("get_replace_original_capabilities task failed: {e}"))?
 }
 
+fn emit_file_verification(
+    app: &tauri::AppHandle,
+    request_id: Option<&str>,
+    progress: &crate::queue_ops::OutputRemovalProgress,
+) {
+    if let Some(id) = request_id {
+        let _ = app.emit("output_removal_progress", (id, progress));
+    }
+}
+
 #[tauri::command]
 pub async fn replace_original_with_completed_output(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     job_id: String,
     permanent_delete: Option<bool>,
     keep_backup: Option<bool>,
     review_token: Option<String>,
+    progress_request_id: Option<String>,
 ) -> Result<JobRecord, String> {
     let svc = state.service.clone();
     let perm = permanent_delete.unwrap_or(false);
     let backup = keep_backup.unwrap_or(false);
     tokio::task::spawn_blocking(move || {
-        svc.replace_original_with_completed_output_review(
+        svc.replace_original_with_verification(
             &job_id,
             perm,
             backup,
             review_token.as_deref(),
+            |p| emit_file_verification(&app, progress_request_id.as_deref(), p),
         )
     })
     .await
@@ -937,6 +950,7 @@ pub async fn trash_selected_originals(
     job_ids: Vec<String>,
     allow_permanent_delete: Option<bool>,
     review_tokens: Option<HashMap<String, String>>,
+    progress_request_id: Option<String>,
 ) -> Result<Vec<(String, Result<String, String>)>, String> {
     let svc = state.service.clone();
     let allow_perm = allow_permanent_delete.unwrap_or(false);
@@ -946,7 +960,11 @@ pub async fn trash_selected_originals(
             allow_perm,
             review_tokens.as_ref(),
             |ev| {
-                let _ = app.emit("review_originals_progress", ev);
+                if let Some(id) = progress_request_id.as_deref() {
+                    let _ = app.emit("review_originals_progress", (id, ev));
+                } else {
+                    let _ = app.emit("review_originals_progress", ev);
+                }
             },
         )
     })
@@ -2501,15 +2519,21 @@ pub async fn revert_jobs_to_original(
     state: State<'_, AppState>,
     job_ids: Vec<String>,
     review_tokens: Option<HashMap<String, String>>,
+    progress_request_id: Option<String>,
 ) -> Result<Vec<(String, Result<String, String>)>, String> {
     let svc = state.service.clone();
     tokio::task::spawn_blocking(move || {
-        svc.revert_jobs_to_original_review_with_progress(
+        svc.revert_jobs_to_original_with_verification(
             &job_ids,
             review_tokens.as_ref(),
             |ev| {
-                let _ = app.emit("review_originals_progress", ev);
+                if let Some(id) = progress_request_id.as_deref() {
+                    let _ = app.emit("review_originals_progress", (id, ev));
+                } else {
+                    let _ = app.emit("review_originals_progress", ev);
+                }
             },
+            |p| emit_file_verification(&app, progress_request_id.as_deref(), p),
         )
     })
     .await
@@ -2523,16 +2547,21 @@ pub async fn delete_job_outputs(
     job_ids: Vec<String>,
     move_to_trash: bool,
     review_tokens: Option<HashMap<String, String>>,
+    progress_request_id: Option<String>,
 ) -> Result<Vec<(String, Result<String, String>)>, String> {
     let svc = state.service.clone();
     tokio::task::spawn_blocking(move || {
-        svc.delete_job_outputs_review_with_progress(
+        svc.delete_job_outputs_with_verification(
             &job_ids,
             move_to_trash,
             review_tokens.as_ref(),
             |ev| {
-                let _ = app.emit("review_originals_progress", ev);
+                // Scoped delete uses the rate-limited verification stream only.
+                if progress_request_id.is_none() {
+                    let _ = app.emit("review_originals_progress", ev);
+                }
             },
+            |p| emit_file_verification(&app, progress_request_id.as_deref(), p),
         )
     })
     .await

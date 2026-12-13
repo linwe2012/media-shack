@@ -734,6 +734,20 @@ pub fn replace_original_with_completed_output_in_db_with_review(
     keep_backup: bool,
     review_token: Option<&str>,
 ) -> Result<JobRecord, String> {
+    replace_original_with_progress(
+        db, job_id, ffprobe_path, permanent_delete, keep_backup, review_token, None,
+    )
+}
+
+pub(crate) fn replace_original_with_progress(
+    db: &Database,
+    job_id: &str,
+    ffprobe_path: Option<&Path>,
+    permanent_delete: bool,
+    keep_backup: bool,
+    review_token: Option<&str>,
+    progress: Option<&RemovalTracker<'_>>,
+) -> Result<JobRecord, String> {
     let mut job = db
         .get_job(job_id)?
         .ok_or_else(|| "Job not found.".to_string())?;
@@ -746,10 +760,9 @@ pub fn replace_original_with_completed_output_in_db_with_review(
         return Err("This output has already replaced the original file.".to_string());
     }
     let old_src_fp = job.source_fingerprint.clone();
-    let live_src_fp = match job.source_fingerprint.as_ref() {
-        Some(expected) => capture_replace_identity(&src_p, expected),
-        None => capture_file_identity(&src_p),
-    }
+    let live_src_fp = capture_review_identity(
+        &src_p, job.source_fingerprint.as_ref(), "Verifying original…", progress,
+    )
     .map_err(|e| {
         format!(
             "Failed inspecting original source '{}': {e}",
@@ -757,10 +770,9 @@ pub fn replace_original_with_completed_output_in_db_with_review(
         )
     })?;
 
-    let live_out_fp = match job.output_fingerprint.as_ref() {
-        Some(expected) => capture_replace_identity(&cur_out_p, expected),
-        None => capture_file_identity(&cur_out_p),
-    }
+    let live_out_fp = capture_review_identity(
+        &cur_out_p, job.output_fingerprint.as_ref(), "Verifying encoded output…", progress,
+    )
     .map_err(|e| {
         format!(
             "Failed inspecting completed output '{}': {e}",
@@ -768,6 +780,9 @@ pub fn replace_original_with_completed_output_in_db_with_review(
         )
     })?;
 
+    if let Some(p) = progress {
+        p.stage("Checking other jobs and destination…");
+    }
     // Hard non-overridable guards: same physical file, active siblings, and unrelated target conflict.
     if !live_src_fp.volume_id.is_empty()
         && !live_src_fp.file_id.is_empty()
@@ -856,6 +871,9 @@ pub fn replace_original_with_completed_output_in_db_with_review(
     // Pass the freshly verified live source fingerprint so the final replace and Trash
     // guards match remounted/retimestamped/re-inoded sources while still rejecting concurrent mutations.
     let src_fp_for_replace = Some(live_src_fp.clone());
+    if let Some(p) = progress {
+        p.stage("Replacing original…");
+    }
     let preserved_source_backup = fault_tolerant_replace_file(
         &cur_out_p,
         &src_p,
@@ -867,6 +885,9 @@ pub fn replace_original_with_completed_output_in_db_with_review(
     )?;
 
     let now = Utc::now().timestamp();
+    if let Some(p) = progress {
+        p.stage("Refreshing media information…");
+    }
     let new_dest_str = replace_dest.to_string_lossy().to_string();
     let mut new_out_fp = capture_file_identity(&replace_dest).ok();
     if let Some(actual) = new_out_fp.as_mut() {
@@ -1172,6 +1193,27 @@ fn replace_identity_metadata_matches(expected: &SourceFingerprint, actual: &Sour
             || expected.file_id == actual.file_id)
 }
 
+fn capture_review_identity(
+    path: &Path,
+    expected: Option<&SourceFingerprint>,
+    status: &'static str,
+    progress: Option<&RemovalTracker<'_>>,
+) -> Result<SourceFingerprint, String> {
+    if let Some(p) = progress {
+        p.stage(status);
+    }
+    let report = |read, total| {
+        if let Some(p) = progress {
+            p.read(read, total);
+        }
+    };
+    let on_read = progress.map(|_| &report as &(dyn Fn(u64, u64) + Sync));
+    match expected {
+        Some(fp) => capture_replace_identity_with_progress(path, fp, on_read),
+        None => capture_file_identity(path),
+    }
+}
+
 fn capture_replace_identity(
     path: &Path,
     expected: &SourceFingerprint,
@@ -1277,19 +1319,9 @@ fn verify_manual_source_and_output_for_removal(
         }
     }
 
-    let report = |read, total| {
-        if let Some(p) = progress {
-            p.read(read, total);
-        }
-    };
-    let on_read = progress.map(|_| &report as &(dyn Fn(u64, u64) + Sync));
-    if let Some(p) = progress {
-        p.stage("Verifying original…");
-    }
-    let current_src = match job.source_fingerprint.as_ref() {
-        Some(recorded_src) => capture_replace_identity_with_progress(src_p, recorded_src, on_read),
-        None => capture_file_identity(src_p),
-    }
+    let current_src = capture_review_identity(
+        src_p, job.source_fingerprint.as_ref(), "Verifying original…", progress,
+    )
     .map_err(|e| {
         format!(
             "Failed verifying original source identity for '{}' ({e}); keeping encoded output safely.",
@@ -1317,7 +1349,7 @@ fn verify_manual_source_and_output_for_removal(
 
     let mut current_out_opt = None;
     if let Some(p) = progress {
-        p.stage("Verifying encoded output…");
+        p.stage("Checking encoded output…");
     }
     match std::fs::symlink_metadata(dst_p) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1328,10 +1360,9 @@ fn verify_manual_source_and_output_for_removal(
             ));
         }
         Ok(_) => {
-            let current_out = match job.output_fingerprint.as_ref() {
-                Some(recorded_out) => capture_replace_identity_with_progress(dst_p, recorded_out, on_read),
-                None => capture_file_identity(dst_p),
-            }
+            let current_out = capture_review_identity(
+                dst_p, job.output_fingerprint.as_ref(), "Verifying encoded output…", progress,
+            )
             .map_err(|e| {
                 format!(
                     "Failed verifying encoded output identity for '{}' ({e}); refusing to remove destination file.",
@@ -1408,6 +1439,17 @@ pub fn revert_single_job_in_db_with_review(
     job_id: &str,
     review_token: Option<&str>,
 ) -> Result<String, String> {
+    revert_single_job_with_progress(
+        db, job_id, review_token, None,
+    )
+}
+
+pub(crate) fn revert_single_job_with_progress(
+    db: &Database,
+    job_id: &str,
+    review_token: Option<&str>,
+    progress: Option<&RemovalTracker<'_>>,
+) -> Result<String, String> {
     let mut job = db
         .get_job(job_id)?
         .ok_or_else(|| "Job record not found.".to_string())?;
@@ -1423,10 +1465,13 @@ pub fn revert_single_job_in_db_with_review(
         "Original source file changed or was replaced since import",
         "Original and encoded file share the same file identity (hardlink/alias); keeping file safely.",
         review_token,
-        None,
+        progress,
     )?;
 
     if current_out_opt.is_some() {
+        if let Some(p) = progress {
+            p.stage("Removing encoded output…");
+        }
         let dst_p = Path::new(&job.destination_path);
         std::fs::remove_file(dst_p)
             .map_err(|e| format!("Failed removing encoded output {}: {e}", dst_p.display()))?;
@@ -1464,7 +1509,7 @@ pub fn delete_single_job_output_in_db_with_review(
     delete_single_job_output_with_progress(db, job_id, move_to_trash, review_token, None)
 }
 
-pub(super) fn delete_single_job_output_with_progress(
+pub(crate) fn delete_single_job_output_with_progress(
     db: &Database,
     job_id: &str,
     move_to_trash: bool,

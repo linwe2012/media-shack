@@ -891,6 +891,7 @@ impl MediaShackApp {
                 preflight_report: None,
                 preflight_in_flight: false,
                 queue_launch_in_flight: false,
+                file_verifications: Default::default(),
                 preparing_removal: false,
                 applying_waiting: false,
                 job_edit_id: None,
@@ -2284,6 +2285,9 @@ impl Render for MediaShackApp {
                     .child(self.render_tab_bar(window, cx))
                     .when(!self.settings.settings_open && !self.library_view_active, |el| {
                         el.child(self.render_action_bar(cx))
+                    })
+                    .when(!self.transcode.file_verifications.is_empty(), |el| {
+                        el.child(self.render_file_verification())
                     })
                     .when(self.status_message.is_some(), |el| {
                         el.child(self.render_status_banner(cx))

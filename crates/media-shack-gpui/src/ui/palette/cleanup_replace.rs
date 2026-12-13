@@ -286,6 +286,11 @@ impl MediaShackApp {
         let jid_ui = jid.clone();
         let name = src_name.to_string();
         let review_token_bg = review_token;
+        let progress_id = uuid::Uuid::new_v4();
+        self.transcode.file_verifications.insert(
+            progress_id, (format!("Replacing {src_name}"), None),
+        );
+        let tx = Self::watch_output_removal(progress_id, cx);
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
@@ -295,10 +300,12 @@ impl MediaShackApp {
                         permanent_delete,
                         keep_backup,
                         review_token_bg.as_deref(),
+                        |p| { let _ = tx.send(p.clone()); },
                     )
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
+                app.transcode.file_verifications.remove(&progress_id);
                 app.transcode.replace_in_flight_sources.remove(&lock_key);
                 match res {
                     Ok(updated_job) => {
@@ -1332,16 +1339,35 @@ impl MediaShackApp {
         let backend = self.backend.clone();
         let ids_bg = job_ids.clone();
         let tokens_bg = tokens;
+        let modal_id = self.palette.delete_output_modal.as_ref()
+            .filter(|m| matches!(action, BatchReviewAction::DeleteOutputs { .. })
+                && m.busy && !m.perm_and_remove && m.job_ids == job_ids)
+            .map(|m| m.operation_id);
+        let progress_id = modal_id.unwrap_or_else(uuid::Uuid::new_v4);
+        let tx = (!matches!(action, BatchReviewAction::TrashOriginals { .. })).then(|| {
+            if modal_id.is_none() {
+                let label = if matches!(action, BatchReviewAction::RevertToOriginal) {
+                    "Reverting to original"
+                } else {
+                    "Deleting encoded output"
+                };
+                self.transcode.file_verifications.insert(progress_id, (label.into(), None));
+            }
+            Self::watch_output_removal(progress_id, cx)
+        });
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
+                    let verify = |p: &crate::queue_ops::OutputRemovalProgress| {
+                        if let Some(tx) = &tx { let _ = tx.send(p.clone()); }
+                    };
                     match action {
                         BatchReviewAction::DeleteOutputs { move_to_trash } => {
-                            backend.delete_job_outputs_review(&ids_bg, move_to_trash, &tokens_bg)
+                            backend.delete_job_outputs_review(&ids_bg, move_to_trash, &tokens_bg, verify)
                         }
                         BatchReviewAction::RevertToOriginal => {
-                            backend.revert_jobs_to_original_review(&ids_bg, &tokens_bg)
+                            backend.revert_jobs_to_original_review(&ids_bg, &tokens_bg, verify)
                         }
                         BatchReviewAction::TrashOriginals {
                             allow_permanent_delete,
@@ -1355,7 +1381,8 @@ impl MediaShackApp {
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.transcode.batch_review_in_flight = false;
-                if matches!(action, BatchReviewAction::DeleteOutputs { .. }) {
+                app.transcode.file_verifications.remove(&progress_id);
+                if app.palette.delete_output_modal.as_ref().is_some_and(|m| Some(m.operation_id) == modal_id) {
                     app.palette.delete_output_modal = None;
                 }
                 if close_batch_resolve {

@@ -459,12 +459,14 @@ impl Backend {
         permanent_delete: bool,
         keep_backup: bool,
         review_token: Option<&str>,
+        verify: impl Fn(&crate::queue_ops::OutputRemovalProgress) + Sync,
     ) -> Result<JobRecord, String> {
-        self.service.replace_original_with_completed_output_review(
+        self.service.replace_original_with_verification(
             job_id,
             permanent_delete,
             keep_backup,
             review_token,
+            verify,
         )
     }
 
@@ -510,8 +512,9 @@ impl Backend {
         &self,
         ids: &[String],
         tokens: &HashMap<String, String>,
+        verify: impl Fn(&crate::queue_ops::OutputRemovalProgress) + Sync,
     ) -> Result<BatchJobOutcomes, String> {
-        self.service.revert_jobs_to_original_review(ids, tokens)
+        self.service.revert_jobs_to_original_with_verification(ids, Some(tokens), |_| {}, verify)
     }
 
     pub fn delete_job_outputs(
@@ -527,9 +530,10 @@ impl Backend {
         ids: &[String],
         move_to_trash: bool,
         tokens: &HashMap<String, String>,
+        verify: impl Fn(&crate::queue_ops::OutputRemovalProgress) + Sync,
     ) -> Result<BatchJobOutcomes, String> {
         self.service
-            .delete_job_outputs_review(ids, move_to_trash, tokens)
+            .delete_job_outputs_with_verification(ids, move_to_trash, Some(tokens), |_| {}, verify)
     }
 
     pub fn rename_job_source(&self, job_id: &str, new_name: &str) -> Result<JobRecord, String> {

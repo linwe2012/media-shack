@@ -429,6 +429,10 @@ interface ChromeState {
   replacingOriginalJobIds: string[];
   replacingOriginalSourcePaths: string[];
   queueLaunch: string | null;
+  fileVerifications: Record<string, {
+    label: string;
+    progress: import("../controllers/output-removal").OutputRemovalProgress;
+  }>;
   footerTasks: FooterTaskItem[];
   posterWarm: { queue_id: string; done: number; total: number; current_file: string; active: boolean; job_files: [string, string][]; completed_job_id?: string | null; error_job_id?: string | null; error_message?: string | null; error_jobs?: [string, string][]; done_job_ids?: string[] } | null;
   bgLastRunAt: Record<string, number>;
@@ -473,6 +477,7 @@ export const chromeState: ChromeState = $state({
   replacingOriginalJobIds: [],
   replacingOriginalSourcePaths: [],
   queueLaunch: null,
+  fileVerifications: {},
   footerTasks: [],
   posterWarm: null,
   bgLastRunAt: {},

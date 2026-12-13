@@ -14,7 +14,6 @@ use crate::queue_ops::{
     enqueue_jobs_in_db, execute_single_job_resolution, rename_job_source_in_scheduler,
     replace_original_with_completed_output_in_db_with_options,
     replace_original_with_completed_output_in_db_with_backup_options,
-    replace_original_with_completed_output_in_db_with_review,
     requeue_job_with_recipe_in_scheduler, resume_job_in_scheduler,
     retry_job_with_preset_in_scheduler, retry_jobs_in_scheduler, retry_jobs_tolerant_in_scheduler,
     revert_jobs_to_original_in_scheduler, start_all_ready_queues_in_scheduler,
@@ -1776,15 +1775,30 @@ impl AppService {
         keep_backup: bool,
         review_token: Option<&str>,
     ) -> Result<JobRecord, String> {
+        self.replace_original_with_verification(job_id, permanent_delete, keep_backup, review_token, |_| {})
+    }
+
+    pub fn replace_original_with_verification(
+        &self,
+        job_id: &str,
+        permanent_delete: bool,
+        keep_backup: bool,
+        review_token: Option<&str>,
+        verify: impl Fn(&crate::queue_ops::OutputRemovalProgress) + Sync,
+    ) -> Result<JobRecord, String> {
+        let tracker = crate::queue_ops::RemovalTracker::new(1, &verify);
+        tracker.stage("Waiting for file cleanup…");
         let _guard = self.scheduler.cleanup_lock.lock();
+        tracker.begin_item(1);
         let (_, ffprobe_opt) = self.tool_paths();
-        let job = replace_original_with_completed_output_in_db_with_review(
+        let job = crate::queue_ops::replace_original_with_progress(
             &self.scheduler.db,
             job_id,
             ffprobe_opt.as_deref(),
             permanent_delete,
             keep_backup,
             review_token,
+            Some(&tracker),
         )?;
         self.scheduler.emit_snapshot_changed();
         Ok(job)
@@ -1794,8 +1808,12 @@ impl AppService {
         &self,
         job_ids: &[String],
         mut on_progress: impl FnMut(&ReviewOriginalsProgress),
+        verification: Option<&crate::queue_ops::RemovalTracker<'_>>,
         mut op: impl FnMut(&str) -> Result<String, String>,
     ) -> Result<BatchJobOutcomes, String> {
+        if let Some(p) = verification {
+            p.stage("Waiting for file cleanup…");
+        }
         let _guard = self.scheduler.cleanup_lock.lock();
         // Drop before releasing cleanup_lock, including query errors or a
         // future early-return/cancel after any per-item write.
@@ -1810,6 +1828,9 @@ impl AppService {
         let mut failed = 0usize;
 
         for (idx, jid) in job_ids.iter().enumerate() {
+            if let Some(p) = verification {
+                p.begin_item(idx + 1);
+            }
             let Some(current_file) = self.scheduler.db.job_progress_label(jid)? else {
                 failed += 1;
                 results.push((jid.clone(), Err("Job record not found.".to_string())));
@@ -1844,6 +1865,9 @@ impl AppService {
                 failed,
                 current_file,
             });
+        }
+        if let Some(p) = verification {
+            p.finishing("Finishing queue updates…");
         }
         Ok(results)
     }
@@ -1892,7 +1916,7 @@ impl AppService {
         on_progress: impl FnMut(&ReviewOriginalsProgress),
     ) -> Result<BatchJobOutcomes, String> {
         let (ffmpeg_opt, _) = self.tool_paths();
-        self.run_review_batch_with_progress(job_ids, on_progress, |jid| {
+        self.run_review_batch_with_progress(job_ids, on_progress, None, |jid| {
             let review_token = review_tokens.and_then(|m| m.get(jid).map(String::as_str));
             crate::cleanup::execute_cleanup_for_job_with_review(
                 &self.scheduler.db,
@@ -1932,12 +1956,24 @@ impl AppService {
         review_tokens: Option<&HashMap<String, String>>,
         on_progress: impl FnMut(&ReviewOriginalsProgress),
     ) -> Result<BatchJobOutcomes, String> {
-        self.run_review_batch_with_progress(job_ids, on_progress, |jid| {
+        self.revert_jobs_to_original_with_verification(job_ids, review_tokens, on_progress, |_| {})
+    }
+
+    pub fn revert_jobs_to_original_with_verification(
+        &self,
+        job_ids: &[String],
+        review_tokens: Option<&HashMap<String, String>>,
+        on_progress: impl FnMut(&ReviewOriginalsProgress),
+        verify: impl Fn(&crate::queue_ops::OutputRemovalProgress) + Sync,
+    ) -> Result<BatchJobOutcomes, String> {
+        let tracker = crate::queue_ops::RemovalTracker::new(job_ids.len(), &verify);
+        self.run_review_batch_with_progress(job_ids, on_progress, Some(&tracker), |jid| {
             let review_token = review_tokens.and_then(|m| m.get(jid).map(String::as_str));
-            crate::queue_ops::revert_single_job_in_db_with_review(
+            crate::queue_ops::revert_single_job_with_progress(
                 &self.scheduler.db,
                 jid,
                 review_token,
+                Some(&tracker),
             )
         })
     }
@@ -1966,13 +2002,26 @@ impl AppService {
         review_tokens: Option<&HashMap<String, String>>,
         on_progress: impl FnMut(&ReviewOriginalsProgress),
     ) -> Result<BatchJobOutcomes, String> {
-        self.run_review_batch_with_progress(job_ids, on_progress, |jid| {
+        self.delete_job_outputs_with_verification(job_ids, move_to_trash, review_tokens, on_progress, |_| {})
+    }
+
+    pub fn delete_job_outputs_with_verification(
+        &self,
+        job_ids: &[String],
+        move_to_trash: bool,
+        review_tokens: Option<&HashMap<String, String>>,
+        on_progress: impl FnMut(&ReviewOriginalsProgress),
+        verify: impl Fn(&crate::queue_ops::OutputRemovalProgress) + Sync,
+    ) -> Result<BatchJobOutcomes, String> {
+        let tracker = crate::queue_ops::RemovalTracker::new(job_ids.len(), &verify);
+        self.run_review_batch_with_progress(job_ids, on_progress, Some(&tracker), |jid| {
             let review_token = review_tokens.and_then(|m| m.get(jid).map(String::as_str));
-            crate::queue_ops::delete_single_job_output_in_db_with_review(
+            crate::queue_ops::delete_single_job_output_with_progress(
                 &self.scheduler.db,
                 jid,
                 move_to_trash,
                 review_token,
+                Some(&tracker),
             )
         })
     }

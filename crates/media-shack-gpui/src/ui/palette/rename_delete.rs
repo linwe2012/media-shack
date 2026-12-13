@@ -127,16 +127,44 @@ fn output_removal_progress(progress: Option<&OutputRemovalProgress>) -> Div {
     }
     if p.bytes_read > 0 {
         panel = panel.child(div().text_color(Palette::muted()).child(format!(
-            "{detail}{} read in total", format_bytes_pub(p.bytes_read),
+            "{detail}{} in hash reads", format_bytes_pub(p.bytes_read),
         )));
     }
     panel
 }
 
 impl MediaShackApp {
+    // Cleanup is serialized by the service. Show the active request, not a
+    // newer request waiting for the lock. Never overwrite unrelated errors.
+    pub(in crate::ui) fn render_file_verification(&self) -> Div {
+        let pending = &self.transcode.file_verifications;
+        let Some((label, latest)) = pending.values()
+            .max_by_key(|(_, p)| p.as_ref().is_some_and(|p| p.item > 0))
+        else { return div() };
+        let mut text = label.clone();
+        if pending.len() > 1 {
+            text.push_str(&format!(" (+{} pending)", pending.len() - 1));
+        }
+        if let Some(p) = latest {
+            text.push_str(&format!(" · {}", p.status));
+            if p.items > 1 && p.item > 0 {
+                text.push_str(&format!(" ({}/{})", p.item, p.items));
+            }
+            if let Some(total) = p.pass_total.filter(|n| *n > 0 && p.pass_read <= *n) {
+                text.push_str(&format!(" · {} / {} this pass",
+                    format_bytes_pub(p.pass_read), format_bytes_pub(total)));
+            }
+            if p.bytes_read > 0 {
+                text.push_str(&format!(" · {} in hash reads", format_bytes_pub(p.bytes_read)));
+            }
+        }
+        div().w_full().px(px(12.0)).py(px(6.0)).text_xs()
+            .text_color(Palette::accent_text()).bg(Palette::accent_soft()).child(text)
+    }
+
     // The background worker owns the sender. Drain bursts at a bounded UI
     // cadence and never paint an old request into a replacement dialog.
-    fn watch_output_removal(
+    pub(super) fn watch_output_removal(
         operation_id: Uuid,
         cx: &mut Context<Self>,
     ) -> mpsc::Sender<OutputRemovalProgress> {
@@ -159,6 +187,10 @@ impl MediaShackApp {
                         .filter(|m| m.operation_id == operation_id && m.busy)
                     {
                         m.progress = Some(latest);
+                    } else if let Some((_, progress)) =
+                        app.transcode.file_verifications.get_mut(&operation_id)
+                    {
+                        *progress = Some(latest);
                     } else {
                         return false;
                     }
@@ -972,7 +1004,7 @@ impl MediaShackApp {
                         ),
                 )
                 .child(div().text_xs().text_color(Palette::text()).child(body))
-                .child(if busy && perm_and_remove {
+                .child(if busy {
                     output_removal_progress(state.progress.as_ref())
                 } else {
                     div()

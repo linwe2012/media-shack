@@ -1,4 +1,4 @@
-import { dequeueWithProgress } from "./output-removal";
+import { dequeueWithProgress, newFileRequestId, withFileVerification } from "./output-removal";
 import { reportEnqueue, withQueueLaunch } from "./enqueue-result";
 import type {
   JobRecord,
@@ -329,16 +329,19 @@ export function createModalsController(ctx: AppContext): ModalsController {
         ? `Delete ${selectedDeletable.length} Original(s) (${fmtBytes(totalDeleteOrigBytes)}; ${nonTrashCount} perm)`
         : `Trash ${selectedDeletable.length} Original(s) (${fmtBytes(totalDeleteOrigBytes)})`;
 
-      const runWithProgress = async (titlePrefix: string, fn: () => Promise<void>) => {
+      const runWithProgress = async (titlePrefix: string, fn: (requestId: string) => Promise<void>) => {
         if (isRunning) return;
         isRunning = true;
         progressState = { title: titlePrefix, pct: 0, detail: "Preparing…" };
         draw();
+        const requestId = newFileRequestId();
+        const session = chromeState.modal;
         let unlisten: (() => void) | null = null;
+        let active = true;
         try {
-          unlisten = await ctx.event.listen<FileBatchProgress>("review_originals_progress", (ev) => {
-            const p = ev.payload;
-            if (!p) return;
+          unlisten = await ctx.event.listen<[string, FileBatchProgress]>("review_originals_progress", (ev) => {
+            if (!active || chromeState.modal !== session || ev.payload[0] !== requestId) return;
+            const p = ev.payload[1];
             const tot = Math.max(1, p.total || selectedIds.size);
             const done = Math.min(tot, p.done || 0);
             const pct = Math.round((done / tot) * 100);
@@ -352,14 +355,16 @@ export function createModalsController(ctx: AppContext): ModalsController {
               modalBody.state.progress = progressState;
             }
           });
-          await fn();
+          if (chromeState.modal !== session) return;
+          await fn(requestId);
         } catch (err) {
           isRunning = false;
           progressState = null;
           showToast(String(err), "warn");
           draw();
         } finally {
-          if (unlisten) unlisten();
+          active = false;
+          try { unlisten?.(); } catch { /* already detached */ }
         }
       };
 
@@ -451,17 +456,21 @@ export function createModalsController(ctx: AppContext): ModalsController {
                   label: "Delete Encoded & Keep Original",
                   cls: "btn btn-danger",
                   onClick: async () => {
-                    await runWithProgress("Switching back to original", async () => {
+                    await runWithProgress("Switching back to original", async (requestId) => {
                       const targetIds = selectedRevertable.map((c) => c.job_id);
                       const fileMap = new Map(selectedRevertable.map((c) => [c.job_id, c.source_path.split(/[\\/]/).pop() || c.source_path]));
-                      const res = await ctx.invoke<ReviewResult[]>("revert_jobs_to_original", { jobIds: targetIds });
+                      const res = await withFileVerification(ctx, targetIds, progressRequestId =>
+                        ctx.invoke<ReviewResult[]>("revert_jobs_to_original", { jobIds: targetIds, progressRequestId }),
+                        { requestId, modal: chromeState.modal });
                       await handleBatchReviewOutcome(res, {
                         actionLabel: "Delete outputs anyway",
                         consequenceText: "Delete encoded output(s) and keep original source file(s).",
                         danger: true,
                         fileNameForId: (id) => fileMap.get(id) || id,
                         invokeBatch: (jobIds, reviewTokens) =>
-                          ctx.invoke<ReviewResult[]>("revert_jobs_to_original", { jobIds, ...(reviewTokens ? { reviewTokens } : {}) }),
+                          withFileVerification(ctx, jobIds, progressRequestId =>
+                            ctx.invoke<ReviewResult[]>("revert_jobs_to_original", { jobIds, reviewTokens, progressRequestId }),
+                            { label: "Reverting to original" }),
                         onComplete: async (okIds, failCount) => {
                           await ctx.refreshSnapshot();
                           if (failCount === 0 && okIds.length > 0) {
@@ -482,12 +491,13 @@ export function createModalsController(ctx: AppContext): ModalsController {
             disabled: isRunning || selectedDeletable.length === 0,
             onClick: async () => {
               const runDelete = async () => {
-                await runWithProgress("Deleting originals", async () => {
+                await runWithProgress("Deleting originals", async (progressRequestId) => {
                   const targetIds = selectedDeletable.map((c) => c.job_id);
                   const allowPerm = nonTrashCount > 0;
                   const fileMap = new Map(selectedDeletable.map((c) => [c.job_id, c.source_path.split(/[\\/]/).pop() || c.source_path]));
                   const res = await ctx.invoke<ReviewResult[]>("trash_selected_originals", {
                     jobIds: targetIds,
+                    progressRequestId,
                     allowPermanentDelete: allowPerm,
                   });
                   await handleBatchReviewOutcome(res, {
@@ -938,11 +948,14 @@ export function createModalsController(ctx: AppContext): ModalsController {
       const targetIds = targets.map((j) => j.id);
       const fileMap = new Map(targets.map((j) => [j.id, jobFileName(j)]));
       try {
-        await releaseActiveVideoHandles();
-        const res = await ctx.invoke<ReviewResult[]>("delete_job_outputs", {
-          jobIds: targetIds,
-          moveToTrash,
-        });
+        const invokeDelete = (jobIds: string[], reviewTokens?: Record<string, string>) =>
+          withFileVerification(ctx, jobIds, async progressRequestId => {
+            await releaseActiveVideoHandles();
+            return ctx.invoke<ReviewResult[]>("delete_job_outputs", {
+              jobIds, moveToTrash, reviewTokens, progressRequestId,
+            });
+          }, { label: "Deleting encoded output" });
+        const res = await invokeDelete(targetIds);
         await handleBatchReviewOutcome(res, {
           actionLabel: moveToTrash ? "Move outputs to Trash anyway" : "Delete outputs permanently anyway",
           consequenceText: moveToTrash
@@ -950,12 +963,7 @@ export function createModalsController(ctx: AppContext): ModalsController {
             : "Permanently delete selected encoded output(s).",
           danger: !moveToTrash,
           fileNameForId: (id) => fileMap.get(id) || id,
-          invokeBatch: (jobIds, reviewTokens) =>
-            ctx.invoke<ReviewResult[]>("delete_job_outputs", {
-              jobIds,
-              moveToTrash,
-              ...(reviewTokens ? { reviewTokens } : {}),
-            }),
+          invokeBatch: invokeDelete,
           onComplete: async (okIds, failCount) => {
             if (failCount === 0 && okIds.length > 0) {
               showToast(
@@ -1350,13 +1358,12 @@ export function createModalsController(ctx: AppContext): ModalsController {
     reviewToken: string | null = null,
   ): Promise<boolean> {
     try {
-      await releaseActiveVideoHandles();
-      await ctx.invoke("replace_original_with_completed_output", {
-        jobId: job.id,
-        permanentDelete,
-        keepBackup,
-        reviewToken,
-      });
+      await withFileVerification(ctx, [job.id], async progressRequestId => {
+        await releaseActiveVideoHandles();
+        return ctx.invoke("replace_original_with_completed_output", {
+          jobId: job.id, permanentDelete, keepBackup, reviewToken, progressRequestId,
+        });
+      }, { label: "Replacing " + srcName });
       ctx.bumpJobPoster(job.id);
       ctx.setEncodeRowsCache(null);
       ctx.bgBuffersByQueue.delete(job.queue_id);

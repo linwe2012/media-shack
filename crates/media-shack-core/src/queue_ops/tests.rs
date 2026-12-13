@@ -279,6 +279,56 @@ fn cleanup_job(db: &Database, dir: &Path, queue: &QueueTab, name: &str, status: 
 }
 
 #[test]
+fn review_progress_reports_real_bytes_without_weakening_direct_action_guards() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = crate::app_service::AppService::new_for_test(dir.path().to_owned()).unwrap();
+    let db = &svc.scheduler.db;
+    let queue = seed_queue(db, dir.path());
+    let mut job = cleanup_job(db, dir.path(), &queue, "clip.mp4", JobStatus::Completed);
+    let src = Path::new(&job.source_path);
+    let dst = Path::new(&job.destination_path);
+    let src_bytes = vec![b'S'; 1024 * 1024];
+    let out_bytes = vec![b'O'; 512 * 1024];
+    std::fs::write(src, &src_bytes).unwrap();
+    std::fs::write(dst, &out_bytes).unwrap();
+    job.input_bytes = src_bytes.len() as u64;
+    job.output_bytes = Some(out_bytes.len() as u64);
+    job.source_fingerprint = Some(capture_file_identity_with_blake3(src).unwrap());
+    let mut stale = capture_file_identity_with_blake3(dst).unwrap();
+    stale.full_blake3 = Some("0".repeat(64));
+    job.output_fingerprint = Some(stale);
+    db.upsert_job(&job).unwrap();
+    let ids = std::slice::from_ref(&job.id);
+    let events = std::sync::Mutex::new(Vec::new());
+    let send = |p: &OutputRemovalProgress| events.lock().unwrap().push(p.clone());
+    for action in ["delete", "revert", "replace"] {
+        events.lock().unwrap().clear();
+        let err = match action {
+            "delete" => svc.delete_job_outputs_with_verification(ids, false, None, |_| {}, send)
+                .unwrap().pop().unwrap().1.unwrap_err(),
+            "revert" => svc.revert_jobs_to_original_with_verification(ids, None, |_| {}, send)
+                .unwrap().pop().unwrap().1.unwrap_err(),
+            _ => svc.replace_original_with_verification(&job.id, true, false, None, send).unwrap_err(),
+        };
+        assert!(err.starts_with("REPLACE_REVIEW:"), "{action}: {err}");
+        let log = events.lock().unwrap();
+        assert_eq!(log.first().unwrap().status, "Waiting for file cleanup…");
+        assert!(log.windows(2).all(|w| w[0].bytes_read <= w[1].bytes_read));
+        for (stage, size) in [
+            ("Verifying original…", src_bytes.len() as u64),
+            ("Verifying encoded output…", out_bytes.len() as u64),
+        ] {
+            assert!(log.iter().any(|p| p.status == stage && p.pass_read == size
+                && p.pass_total == Some(size)), "{action}: {stage}");
+        }
+        assert_eq!(log.last().unwrap().bytes_read, (src_bytes.len() + out_bytes.len()) as u64);
+        assert_eq!(std::fs::read(src).unwrap(), src_bytes);
+        assert_eq!(std::fs::read(dst).unwrap(), out_bytes);
+        assert_eq!(db.get_job(&job.id).unwrap().unwrap().status, JobStatus::Completed);
+    }
+}
+
+#[test]
 fn review_snapshot_flushes_after_last_update_and_early_query_error() {
     let dir = tempfile::tempdir().unwrap();
     let service = crate::app_service::AppService::new_for_test(dir.path().to_owned()).unwrap();

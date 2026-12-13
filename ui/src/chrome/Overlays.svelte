@@ -1,7 +1,5 @@
 <script lang="ts">
-  import ProgressBar from '../components/ProgressBar.svelte';
-  import { formatBytes } from '../format-media';
-  import { removalPassPercent } from '../controllers/output-removal';
+  import FileVerification from './FileVerification.svelte';
   import CommandPalette from './CommandPalette.svelte';
   import Profiles from './Profiles.svelte';
   import TrashPlan from './TrashPlan.svelte';
@@ -113,6 +111,14 @@
 </script>
 
 <div id="toast-container" class="toast-container" aria-live="polite" aria-relevant="additions text">
+  {#each Object.entries(chromeState.fileVerifications) as [id, entry] (id)}
+    <div class="toast-item info">
+      <div class="toast-msg" style="width:100%;min-width:0;">
+        <strong>{entry.label}</strong>
+        <FileVerification p={entry.progress} />
+      </div>
+    </div>
+  {/each}
   {#if chromeState.queueLaunch}
     <div class="toast-item info" role="status" aria-busy="true">
       <span class="toast-msg">{chromeState.queueLaunch}</span>
@@ -429,20 +435,7 @@
         </div>
       {/key}
       {#if modal.removalProgress}
-        {@const p = modal.removalProgress}
-        {@const pct = removalPassPercent(p)}
-        <div class="sidebar-panel-stack" style="padding:4px 18px 12px;gap:6px;" aria-busy="true">
-          <strong role="status">{p.status}{p.items > 1 && p.item > 0 ? ' (' + p.item + '/' + p.items + ')' : ''}</strong>
-          <ProgressBar pct={pct ?? 0} indeterminate={pct === null} ariaLabel={p.status} />
-          {#if p.bytes_read > 0}
-            <span class="muted" style="font-variant-numeric:tabular-nums;">
-              {#if pct !== null && p.pass_total}
-                {formatBytes(p.pass_read)} / {formatBytes(p.pass_total)} this pass ·
-              {/if}
-              {formatBytes(p.bytes_read)} read in total
-            </span>
-          {/if}
-        </div>
+        <div style="padding:4px 18px 12px;"><FileVerification p={modal.removalProgress} /></div>
       {/if}
       <div class="modal-foot">
         {#key modal.sessionId ?? modal}

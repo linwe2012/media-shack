@@ -1,3 +1,4 @@
+import { dequeueWithProgress } from "./controllers/output-removal";
 import { withQueueLaunch } from "./controllers/enqueue-result";
 import { createLatestWrite } from "./controllers/latest-write";
 import { isCustomRecipe } from "./setup/recipe";
@@ -3146,7 +3147,7 @@ export function startApp() {
   };
   $<HTMLButtonElement>("btn-clear-completed").onclick = () => {
     const ids = activeQueueJobs().filter((j) => ["completed", "below_savings_target", "canceled"].includes(j.status)).map((j) => j.id);
-    if (ids.length > 0) invoke("dequeue_jobs", { jobIds: ids }).catch((error) => showToast(String(error), "warn"));
+    if (ids.length > 0) dequeueWithProgress(ctx, ids, null, false).catch((error) => showToast(String(error), "warn"));
   };
 
   // Drag & Drop into active Resource Tab

@@ -218,7 +218,7 @@ test('column filters stay inside the viewport when the panel grows or resizes', 
   assert.deepEqual(fitFilterPopover({ anchorLeft: -40, anchorBottom: 20 }, 250, 180, 820, 580), { left: 8, top: 26 });
 });
 
-const { dequeueWithProgress, removalPassPercent } =
+const { dequeueWithProgress, removalPassPercent, withFileVerification } =
   await server.ssrLoadModule('/src/controllers/output-removal.ts');
 
 test('output removal tracks only its own verification and waits for actual completion', async () => {
@@ -294,6 +294,61 @@ test('dequeue verifier failures and zero removed never report success or lock ou
   await assert.rejects(dequeueWithProgress(ctx, ['job'], false), /No jobs/);
   assert.equal(chromeState.modal.removalProgress, undefined);
   assert.equal(calls, 2);
+  chromeState.modal = null;
+});
+
+test('direct file actions isolate concurrent progress, reject overlap and clean up after errors', async () => {
+  const listeners = [], detached = [];
+  const ctx = { event: { listen: async (name, fn) => {
+    assert.equal(name, 'output_removal_progress');
+    listeners.push(fn);
+    return () => { detached.push(fn); };
+  } } };
+  const emit = (id, count) => {
+    for (const fn of listeners) fn({ payload: [id, {
+      item: 1, items: 2, status: 'Checking', pass_total: null, pass_read: 0, bytes_read: count,
+    }] });
+  };
+  let idA, idB, resolveA, rejectB;
+  const a = withFileVerification(ctx, ['a', 'c'], id => {
+    idA = id;
+    return new Promise(resolve => { resolveA = resolve; });
+  }, { label: 'Reverting' });
+  const b = withFileVerification(ctx, ['b'], id => {
+    idB = id;
+    return new Promise((_, reject) => { rejectB = reject; });
+  }, { label: 'Deleting' });
+  await assert.rejects(withFileVerification(ctx, ['c'], () => assert.fail('dispatched twice')), /already in progress/);
+  assert.notEqual(idA, idB);
+  emit(idA, 400);
+  emit(idB, 500);
+  emit('unrelated', 1000);
+  assert.equal(chromeState.fileVerifications[idA].progress.bytes_read, 400);
+  assert.equal(chromeState.fileVerifications[idB].progress.bytes_read, 500);
+  assert.equal(removalPassPercent(chromeState.fileVerifications[idB].progress), null);
+  resolveA(2);
+  assert.equal(await a, 2);
+  emit(idA, 900);
+  assert.deepEqual(Object.keys(chromeState.fileVerifications), [idB]);
+  rejectB(new Error('REPLACE_REVIEW:changed'));
+  await assert.rejects(b, /REPLACE_REVIEW/);
+  emit(idB, 800);
+  assert.equal(detached.length, 2);
+  assert.deepEqual(Object.keys(chromeState.fileVerifications), []);
+  assert.equal(await withFileVerification(ctx, ['b'], async () => 1), 1, 'retry after failure');
+});
+
+test('stale confirmation during listener setup never dispatches the file action', async () => {
+  let connect, detached = 0;
+  const ctx = { event: { listen: () => new Promise(resolve => { connect = resolve; }) } };
+  const modal = chromeState.modal = { sessionId: 127 };
+  const result = withFileVerification(ctx, ['job'], () => assert.fail('stale action'), { modal });
+  chromeState.modal = { sessionId: 128 };
+  connect(() => detached++);
+  await assert.rejects(result, /no longer open/);
+  assert.equal(detached, 1);
+  assert.equal(chromeState.modal.removalProgress, undefined);
+  assert.equal(modal.removalProgress, undefined);
   chromeState.modal = null;
 });
 

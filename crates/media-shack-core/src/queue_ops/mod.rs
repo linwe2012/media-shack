@@ -5,6 +5,10 @@ mod removal_progress;
 pub use removal_progress::OutputRemovalProgress;
 pub(crate) use enqueue::dequeue_jobs_with_progress_in_db;
 pub(crate) use removal_progress::RemovalTracker;
+pub(crate) use file_ops::{
+    delete_single_job_output_with_progress, replace_original_with_progress,
+    revert_single_job_with_progress,
+};
 #[cfg(test)]
 mod tests;
 
