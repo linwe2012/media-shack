@@ -244,7 +244,7 @@ fn test_tags_collections_batch_rename_cycles_move_and_undo() {
     let undo_res = undo_operation(&db, &exec_cycle.operation_id).unwrap();
     assert_eq!(undo_res.succeeded, 2);
 
-    // Reserved Windows name validation in preview_batch_rename
+    // Reserved device names are invalid on Windows, not on macOS or Linux.
     let bad_prev = preview_batch_rename(
         &db,
         &[keys[0].clone()],
@@ -254,7 +254,39 @@ fn test_tags_collections_batch_rename_cycles_move_and_undo() {
         },
     )
     .unwrap();
-    assert!(bad_prev.error_count == 1);
+    assert_eq!(bad_prev.items.len(), 1);
+    if cfg!(target_os = "windows") {
+        assert_eq!(bad_prev.error_count, 1);
+        assert_eq!(
+            bad_prev.items[0].validation_error.as_deref(),
+            Some("Reserved Windows device name: CON"),
+        );
+    } else {
+        assert_eq!(bad_prev.valid_count, 1);
+        assert_eq!(bad_prev.error_count, 0);
+    }
+
+    // An unrelated file occupying the destination must still be rejected
+    // on every platform. Create it after scanning so it cannot be a source.
+    let occupied = src_dir.join("occupied.mp4");
+    std::fs::write(&occupied, b"untouched destination").unwrap();
+    let collision = preview_batch_rename(
+        &db,
+        &[keys[0].clone()],
+        &RenameOptions {
+            template: "occupied.{extension}".to_string(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(collision.items.len(), 1);
+    assert_eq!(collision.error_count, 1);
+    assert_eq!(collision.collision_count, 1);
+    assert_eq!(
+        collision.items[0].validation_error.as_deref(),
+        Some("Destination file already exists on disk."),
+    );
+    assert_eq!(std::fs::read(&occupied).unwrap(), b"untouched destination");
 
     // Template move + undo
     let mv_prev = preview_batch_move_or_copy(
