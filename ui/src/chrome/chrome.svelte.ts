@@ -281,6 +281,7 @@ export type ModalBody =
   | { kind: "batchResolve"; state: BatchResolveModalState };
 
 export interface ModalView {
+  sessionId?: number;
   title: string;
   body: ModalBody;
   buttons: readonly ModalButton[];

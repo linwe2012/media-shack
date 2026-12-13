@@ -82,10 +82,13 @@ export function createModalsController(ctx: AppContext): ModalsController {
     ctx.renderAll();
   };
 
-  function openModalEl(title: string, bodyEl: ModalBody, buttons: readonly ModalButton[], opts: { wide?: boolean; onClose?: () => void } = {}) {
+  let nextModalSessionId = 1;
+
+  function openModalEl(title: string, bodyEl: ModalBody, buttons: readonly ModalButton[], opts: { wide?: boolean; onClose?: () => void; preserveSession?: boolean } = {}) {
     const wide = Boolean(opts.wide);
+    const sessionId = opts.preserveSession && chromeState.modal ? chromeState.modal.sessionId : nextModalSessionId++;
     chromeState.modalExpanded = Boolean(wide && chromeState.modal?.wide && chromeState.modalExpanded);
-    chromeState.modal = { title, body: bodyEl, buttons, wide, close: () => { opts.onClose?.(); closeModal(); } };
+    chromeState.modal = { sessionId, title, body: bodyEl, buttons, wide, close: () => { opts.onClose?.(); closeModal(); } };
   }
 
   function closeModal() {
@@ -235,7 +238,7 @@ export function createModalsController(ctx: AppContext): ModalsController {
         },
       },
       { label: "Done", cls: caps ? "btn btn-primary" : "btn", onClick: closeModal },
-    ]);
+    ], { preserveSession: chromeState.modal?.body.kind === "tools" });
   }
 
   function openProfilesModal() {
@@ -759,7 +762,7 @@ export function createModalsController(ctx: AppContext): ModalsController {
         batchState.progress = { title: "Starting batch resolve…", pct: 0, detail: "Preparing…" };
         openModalEl(`Batch Resolve ${jobs.length} Files`, { kind: "batchResolve", state: batchState }, [
           { label: "Close", cls: "btn", disabled: true, onClick: closeModal },
-        ]);
+        ], { preserveSession: chromeState.modal?.body.kind === "batchResolve" });
 
         let unlisten: (() => void) | null = null;
         try {
@@ -802,7 +805,7 @@ export function createModalsController(ctx: AppContext): ModalsController {
           batchState.progress = null;
           openModalEl(`Batch Resolve ${jobs.length} Files`, { kind: "batchResolve", state: batchState }, [
             { label: "Close", cls: "btn", onClick: closeModal },
-          ]);
+          ], { preserveSession: chromeState.modal?.body.kind === "batchResolve" });
         } finally {
           if (unlisten) unlisten();
           batchState.running = false;

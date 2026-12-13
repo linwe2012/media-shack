@@ -7,7 +7,7 @@ use crate::ui::components::{lucide_icon, modal_backdrop, modal_btn, toggle_chip}
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
-use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::scroll::{ScrollableElement, Scrollbar, ScrollbarAxis};
 use gpui_kit::component::{Sizable, Size as ComponentSize};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -573,15 +573,20 @@ impl MediaShackApp {
                 // Continuous scrollable cards
                 .child(
                     div()
-                        .id("job-edit-scroll")
-                        .track_scroll(&self.transcode.job_edit_scroll_handle)
-                        .flex()
-                        .flex_col()
+                        .relative()
                         .flex_1()
                         .min_h_0()
-                        .gap(px(10.0))
-                        .pr(px(4.0))
-                        .overflow_y_scrollbar()
+                        .w_full()
+                        .child(
+                            div()
+                                .id("job-edit-scroll")
+                                .size_full()
+                                .overflow_y_scroll()
+                                .track_scroll(&self.transcode.job_edit_scroll_handle)
+                                .flex()
+                                .flex_col()
+                                .gap(px(10.0))
+                                .pr(px(10.0))
                         // Card 1: Saved Presets (when non-empty)
                         .when(has_presets, |body| {
                             body.child(
@@ -1532,6 +1537,11 @@ impl MediaShackApp {
                                             ),
                                     )
                                 }),
+                        ),
+                        )
+                        .child(
+                            Scrollbar::new(&self.transcode.job_edit_scroll_handle)
+                                .axis(ScrollbarAxis::Vertical),
                         ),
                 )
                 // Fixed footer

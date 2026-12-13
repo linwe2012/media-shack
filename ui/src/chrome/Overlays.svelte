@@ -48,8 +48,8 @@
   }
 
   $effect(() => {
-    const activeModal = modal;
-    if (activeModal) {
+    const activeModalKey = modal ? (modal.sessionId ?? modal) : null;
+    if (activeModalKey !== null) {
       const current = document.activeElement;
       if (current instanceof HTMLElement && (!modalBoxEl || !modalBoxEl.contains(current))) {
         previousFocus = current;
@@ -180,7 +180,7 @@
           <button type="button" class="btn btn-ghost btn-sm" aria-label="Close dialog" onclick={modal.close}>×</button>
         </div>
       </div>
-      {#key modal}
+      {#key modal.sessionId ?? modal}
         <div class="modal-body">
           {#if modal.body.kind === "sample"}
             <SamplePreview jobId={modal.body.jobId} sourcePath={modal.body.sourcePath} duration={modal.body.duration} initialSample={modal.body.initialSample} />
@@ -421,7 +421,7 @@
         </div>
       {/key}
       <div class="modal-foot">
-        {#key modal}
+        {#key modal.sessionId ?? modal}
           {#each modal.buttons as button, idx (idx)}
             <!-- svelte-ignore a11y_autofocus (existing explicit action for dialogs) -->
             <button

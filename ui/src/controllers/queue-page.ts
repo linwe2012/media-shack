@@ -788,6 +788,12 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
     const origDest = job.destination_path || "";
     const presets = (ctx.getSnapshot()?.named_presets || []).filter((p) => !p.playground_only);
 
+    const getLiveModalState = (): JobRecipeModalState => {
+      const body = chromeState.modal?.body;
+      if (body && body.kind === "jobRecipe") return body.state;
+      return modalState;
+    };
+
     const modalState: JobRecipeModalState = {
       fileName: jobFileName(job),
       statusLabel: statusLabel(job.status),
@@ -800,33 +806,41 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
       destinationPath: origDest,
       originalDestinationPath: origDest,
       onUpdateRecipe: (patch) => {
-        modalState.recipe = {
-          ...modalState.recipe,
+        const live = getLiveModalState();
+        const nextRecipe: EncodeRecipe = {
+          ...live.recipe,
           ...patch,
-          compat_overrides: { ...modalState.compatOverrides },
+          compat_overrides: { ...live.compatOverrides },
         };
-        renderModal();
+        live.recipe = nextRecipe;
+        modalState.recipe = nextRecipe;
       },
       onUpdateCompat: (patch) => {
-        modalState.compatOverrides = {
-          ...modalState.compatOverrides,
+        const live = getLiveModalState();
+        const nextCompat: CompatOverrides = {
+          ...live.compatOverrides,
           ...patch,
         };
-        modalState.recipe = {
-          ...modalState.recipe,
-          compat_overrides: { ...modalState.compatOverrides },
+        const nextRecipe: EncodeRecipe = {
+          ...live.recipe,
+          compat_overrides: { ...nextCompat },
         };
-        renderModal();
+        live.compatOverrides = nextCompat;
+        live.recipe = nextRecipe;
+        modalState.compatOverrides = nextCompat;
+        modalState.recipe = nextRecipe;
       },
       onChoosePreset: (presetId) => {
         const found = presets.find((p) => p.id === presetId);
         if (!found) return;
+        const live = getLiveModalState();
         const nextRecipe: EncodeRecipe = structuredClone(found.recipe);
         nextRecipe.preset_name = found.name;
         const nextCompat: CompatOverrides = normalizeCompatOverrides(nextRecipe.compat_overrides);
+        live.recipe = nextRecipe;
+        live.compatOverrides = nextCompat;
         modalState.recipe = nextRecipe;
         modalState.compatOverrides = nextCompat;
-        renderModal();
       },
     };
 
@@ -838,12 +852,13 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
         label: "Re-queue with Recipe",
         cls: isEditable ? "btn btn-secondary" : "btn btn-primary",
         onClick: async () => {
-          const finalCompat = { ...modalState.compatOverrides };
+          const live = getLiveModalState();
+          const finalCompat = { ...live.compatOverrides };
           const finalRecipe: EncodeRecipe = {
-            ...modalState.recipe,
+            ...live.recipe,
             compat_overrides: finalCompat,
           };
-          const trimmedDest = modalState.destinationPath.trim();
+          const trimmedDest = live.destinationPath.trim();
           try {
             await ctx.invoke("requeue_job_with_recipe", {
               jobId: job.id,
@@ -865,12 +880,13 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
         label: "Apply Job Changes",
         cls: "btn btn-primary",
         onClick: async () => {
-          const finalCompat = { ...modalState.compatOverrides };
+          const live = getLiveModalState();
+          const finalCompat = { ...live.compatOverrides };
           const finalRecipe: EncodeRecipe = {
-            ...modalState.recipe,
+            ...live.recipe,
             compat_overrides: finalCompat,
           };
-          const trimmedDest = modalState.destinationPath.trim();
+          const trimmedDest = live.destinationPath.trim();
           try {
             await ctx.invoke("update_pending_job", {
               jobId: job.id,
@@ -891,10 +907,7 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
     }
 
     const title = isEditable ? "Edit Job Recipe & Destination" : "Job Recipe Details & Re-queue";
-    const renderModal = () => {
-      ctx.openModalEl(title, { kind: "jobRecipe", state: modalState }, actions);
-    };
-    renderModal();
+    ctx.openModalEl(title, { kind: "jobRecipe", state: modalState }, actions);
   }
 
   function openEnqueueConsentModal(q: QueueTab, resp: StartQueueResponse, jobIds: string[]) {
