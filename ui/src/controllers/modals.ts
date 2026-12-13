@@ -1,5 +1,5 @@
 import { dequeueWithProgress } from "./output-removal";
-import { reportEnqueue } from "./enqueue-result";
+import { reportEnqueue, withQueueLaunch } from "./enqueue-result";
 import type {
   JobRecord,
   OutputConfig,
@@ -868,22 +868,19 @@ export function createModalsController(ctx: AppContext): ModalsController {
 
   async function requeueJobsWithCurrentSetup(q: QueueTab, jobIds: string[]) {
     if (!jobIds.length) return;
-    try {
+    const ids = [...jobIds];
+    await withQueueLaunch("Checking " + ids.length + " selected video(s) and output paths…", async () => {
       await ctx.waitForQueueSettings(q.id);
       const resp = await ctx.invoke<StartQueueResponse>("enqueue_jobs", {
-        queueId: q.id,
-        jobIds,
-        startNow: true,
-        consentConfirmed: null,
+        queueId: q.id, jobIds: ids, startNow: true, consentConfirmed: null,
       });
-      if (resp && resp.requires_cleanup_consent) {
-        ctx.openEnqueueConsentModal(q, resp, jobIds);
+      if (resp?.requires_cleanup_consent) {
+        if (chromeState.modal) throw new Error("Cleanup approval needed. Return to the queue to review it.");
+        ctx.openEnqueueConsentModal(q, resp, ids);
       } else {
         reportEnqueue(ctx, resp);
       }
-    } catch (err) {
-      showToast(String(err), "warn");
-    }
+    });
   }
 
   async function releaseActiveVideoHandles() {

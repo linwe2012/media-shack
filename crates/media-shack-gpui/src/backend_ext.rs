@@ -253,10 +253,10 @@ impl Backend {
         &self,
         queue_id: &str,
         job_ids: &[String],
-        consent_confirmed: Option<bool>,
+        reviewed_batch: Option<&str>,
     ) -> Result<StartQueueResponse, String> {
         self.service
-            .enqueue_jobs(queue_id, job_ids, consent_confirmed)
+            .enqueue_jobs(queue_id, job_ids, reviewed_batch)
     }
 
     pub fn dequeue_jobs(&self, job_ids: &[String]) -> Result<usize, String> {
@@ -2169,7 +2169,7 @@ mod tests {
 
         let selected = vec!["job-0010".to_string(), "job-0450".to_string()];
         let (resp, updated) =
-            enqueue_jobs_in_db(&db, None, &q.id, &selected, Some(true)).expect("enqueue");
+            enqueue_jobs_in_db(&db, None, &q.id, &selected, None).expect("enqueue");
         assert!(resp.started);
         assert_eq!(updated.len(), 2);
 
@@ -2308,7 +2308,7 @@ mod tests {
             .clone();
 
         let resp = backend
-            .enqueue_jobs(&q.id, std::slice::from_ref(&selected_id), Some(true))
+            .enqueue_jobs(&q.id, std::slice::from_ref(&selected_id), None)
             .expect("enqueue only selected video");
         assert!(resp.started);
 

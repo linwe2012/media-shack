@@ -681,31 +681,49 @@ pub fn remove_pending_jobs(state: State<'_, AppState>, job_ids: Vec<String>) -> 
 }
 
 #[tauri::command]
-pub fn start_queue(
+pub async fn start_queue(
     state: State<'_, AppState>,
     queue_id: String,
     consent_confirmed: Option<bool>,
+    consent_batch_id: Option<String>,
     selected_job_ids: Option<Vec<String>>,
 ) -> Result<crate::queue_ops::StartQueueResponse, String> {
-    state
-        .service
-        .start_queue(&queue_id, consent_confirmed, selected_job_ids)
+    let svc = state.service.clone();
+    tokio::task::spawn_blocking(move || {
+        let reviewed = if consent_confirmed == Some(true) {
+            Some(consent_batch_id.as_deref().ok_or("Cleanup approval expired. Review the queue again.")?)
+        } else {
+            None
+        };
+        svc.start_queue(&queue_id, reviewed, selected_job_ids)
+    })
+    .await
+    .map_err(|e| format!("start_queue task failed: {e}"))?
 }
 
 /// Enqueue only the explicitly checked items from the tab's Video List using the tab's active Queue Setup.
 /// Unselected items stay untouched in the Video List (`JobStatus::Listed`).
 #[tauri::command]
-pub fn enqueue_jobs(
+pub async fn enqueue_jobs(
     state: State<'_, AppState>,
     queue_id: String,
     job_ids: Vec<String>,
     start_now: Option<bool>,
     consent_confirmed: Option<bool>,
+    consent_batch_id: Option<String>,
 ) -> Result<StartQueueResponse, String> {
-    let _ = start_now; // Queue is always an ongoing process; adding items starts processing automatically.
-    state
-        .service
-        .enqueue_jobs(&queue_id, &job_ids, consent_confirmed)
+    let _ = start_now; // Adding items starts processing automatically.
+    let svc = state.service.clone();
+    tokio::task::spawn_blocking(move || {
+        let reviewed = if consent_confirmed == Some(true) {
+            Some(consent_batch_id.as_deref().ok_or("Cleanup approval expired. Review the queue again.")?)
+        } else {
+            None
+        };
+        svc.enqueue_jobs(&queue_id, &job_ids, reviewed)
+    })
+    .await
+    .map_err(|e| format!("enqueue_jobs task failed: {e}"))?
 }
 
 /// Remove items from the Encode Queue back to their tab's Video List (`JobStatus::Listed`),

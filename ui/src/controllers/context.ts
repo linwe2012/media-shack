@@ -437,7 +437,7 @@ export interface AppContext {
   openBatchResolveModal: (jobIds: string[]) => void;
   openReviewOriginalsModal: (queueId: string) => Promise<void>;
   openEnqueueConsentModal: (q: QueueTab, resp: StartQueueResponse, jobIds: string[]) => void;
-  openResumeQueueConsentModal: (resp: StartQueueResponse) => void;
+  openResumeQueueConsentModal: (queueId: string, resp: StartQueueResponse) => void;
   openTrashReviewModal: (plan: TrashPreviewPlan, onConfirm: () => Promise<void>) => void;
   openRenameSourceVideoModal: (job: JobRecord) => void;
   confirmAndDeleteJobSources: (jobs: JobRecord[]) => void;

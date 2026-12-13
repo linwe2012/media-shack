@@ -158,16 +158,28 @@ pub(super) fn repair_aliased_template_destinations(
     q: &QueueTab,
     jobs: &mut [JobRecord],
 ) -> Result<bool, String> {
+    let changed = plan_aliased_template_destinations(db, q, jobs)?;
+    for j in jobs.iter().filter(|j| changed.contains(&j.id)) {
+        db.upsert_job(j)?;
+    }
+    Ok(!changed.is_empty())
+}
+
+pub(super) fn plan_aliased_template_destinations(
+    db: &Database,
+    q: &QueueTab,
+    jobs: &mut [JobRecord],
+) -> Result<HashSet<String>, String> {
     let needs_repair = jobs.iter().any(|j| {
         matches!(j.status, JobStatus::Ready | JobStatus::Queued)
             && j.output_mode == OutputMode::TemplateFolder
             && Path::new(&j.destination_path) == Path::new(&j.source_path)
     });
     if !needs_repair {
-        return Ok(false);
+        return Ok(HashSet::new());
     }
     let mut reserved = db.list_all_destination_paths()?;
-    let mut changed = false;
+    let mut changed = HashSet::new();
     let now = Utc::now().timestamp();
     for j in jobs.iter_mut() {
         if !matches!(j.status, JobStatus::Ready | JobStatus::Queued)
@@ -180,8 +192,7 @@ pub(super) fn repair_aliased_template_destinations(
             j.output_mode = OutputMode::ReplaceOriginal;
             j.replace_behavior = q.output_config.replace_behavior;
             j.updated_at = now;
-            db.upsert_job(j)?;
-            changed = true;
+            changed.insert(j.id.clone());
             continue;
         }
         let src = Path::new(&j.source_path);
@@ -233,8 +244,7 @@ pub(super) fn repair_aliased_template_destinations(
                     }
                 }
                 j.updated_at = now;
-                db.upsert_job(j)?;
-                changed = true;
+                changed.insert(j.id.clone());
             }
         }
     }
@@ -420,9 +430,9 @@ pub fn enqueue_jobs_in_db(
     ffprobe_opt: Option<&PathBuf>,
     queue_id: &str,
     job_ids: &[String],
-    consent_confirmed: Option<bool>,
+    reviewed_batch: Option<&str>,
 ) -> Result<(StartQueueResponse, Vec<String>), String> {
-    let mut q = db
+    let q = db
         .get_queue(queue_id)?
         .ok_or_else(|| "Tab not found".to_string())?;
     if job_ids.is_empty() {
@@ -605,6 +615,7 @@ pub fn enqueue_jobs_in_db(
     let mut variant_jobs: Vec<JobRecord> = variants_by_id.into_values().collect();
     let variant_changes =
         keep_pending_variants_for_comparison(&q, &mut variant_jobs, &mut reserved);
+    let mut changed_siblings = HashSet::new();
     for updated in variant_jobs {
         if !variant_changes.contains(&updated.id) {
             continue;
@@ -615,7 +626,7 @@ pub fn enqueue_jobs_in_db(
         {
             *candidate = updated;
         } else {
-            db.upsert_job(&updated)?;
+            changed_siblings.insert(updated.id.clone());
             if let Some(existing) = jobs.iter_mut().find(|job| job.id == updated.id) {
                 *existing = updated;
             }
@@ -641,33 +652,32 @@ pub fn enqueue_jobs_in_db(
         }));
     }
 
-    if q.cleanup_policy == CleanupPolicy::TrashAfterEachFile && consent_confirmed != Some(true) {
-        let mut unconsented: Vec<(String, JobRecord)> = staged_candidates
-            .iter()
-            .filter(|(_, j)| j.consent_id.is_none())
-            .cloned()
-            .chain(
-                jobs.iter()
-                    .filter(|j| {
-                        matches!(j.status, JobStatus::Ready | JobStatus::Queued)
-                            && j.consent_id.is_none()
-                    })
-                    .map(|j| (j.id.clone(), j.clone())),
-            )
+    if q.cleanup_policy == CleanupPolicy::TrashAfterEachFile || reviewed_batch.is_some() {
+        // Staged jobs always get a fresh consent_id below. Do not count a
+        // waiting row twice when it is replaced by that same staged job.
+        let staged_ids: HashSet<&str> = staged_candidates.iter().map(|(_, j)| j.id.as_str()).collect();
+        let mut unconsented: Vec<(&str, &JobRecord)> = staged_candidates.iter()
+            .map(|(id, j)| (id.as_str(), j))
+            .chain(jobs.iter().filter(|j| {
+                matches!(j.status, JobStatus::Ready | JobStatus::Queued)
+                    && j.consent_id.is_none() && !staged_ids.contains(j.id.as_str())
+            }).map(|j| (j.id.as_str(), j)))
             .collect();
-        if !unconsented.is_empty() {
+        if let Some(token) = super::cleanup_review_token(
+            "enqueue", &q, unconsented.iter().copied(), reviewed_batch,
+        )? {
             let order: HashMap<&str, usize> = job_ids.iter().enumerate()
                 .map(|(i, id)| (id.as_str(), i)).collect();
             unconsented.sort_by_key(|(orig_id, _)| {
-                order.get(orig_id.as_str()).copied().unwrap_or(usize::MAX)
+                order.get(orig_id).copied().unwrap_or(usize::MAX)
             });
-            let consent_jobs: Vec<JobRecord> = unconsented.into_iter().map(|(_, j)| j).collect();
+            let consent_jobs: Vec<JobRecord> = unconsented.into_iter().map(|(_, j)| j.clone()).collect();
             let total_bytes = consent_jobs.iter().map(|j| j.input_bytes).sum();
             return Ok((
                 StartQueueResponse {
                     started: false,
                     requires_cleanup_consent: true,
-                    consent_batch_id: Some(Uuid::new_v4().to_string()),
+                    consent_batch_id: Some(token),
                     consent_jobs,
                     consent_total_bytes: total_bytes,
                     destination_root: q.destination_root,
@@ -678,6 +688,9 @@ pub fn enqueue_jobs_in_db(
                 Vec::new(),
             ));
         }
+    }
+    for sibling in jobs.iter().filter(|j| changed_siblings.contains(&j.id)) {
+        db.upsert_job(sibling)?;
     }
 
     let start_pos = db.next_job_position(queue_id)?;
@@ -709,7 +722,7 @@ pub fn enqueue_jobs_in_db(
         }
     }
 
-    if q.cleanup_policy == CleanupPolicy::TrashAfterEachFile && consent_confirmed == Some(true) {
+    if q.cleanup_policy == CleanupPolicy::TrashAfterEachFile && reviewed_batch.is_some() {
         let unconsented_ids: Vec<String> = jobs
             .iter()
             .filter(|j| {
@@ -723,11 +736,7 @@ pub fn enqueue_jobs_in_db(
         }
     }
 
-    q.is_running = true;
-    q.is_paused = false;
-    q.pause_after_current = false;
-    q.waiting_reason = None;
-    db.upsert_queue(&q)?;
+    db.mark_queue_started(&q.id)?;
 
     Ok((
         StartQueueResponse {

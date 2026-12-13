@@ -355,3 +355,65 @@ test('preflight coalesces identical renders, runs only the newest queued scan an
   await Promise.resolve();
   assert.equal(chromeState.preflight, null);
 });
+
+test('resume confirmation remains scoped to its reviewed queue and cancel never dispatches', async () => {
+  const { createQueuePageController } = await server.ssrLoadModule('/src/controllers/queue-page.ts');
+  const calls = [];
+  let active = 'a', buttons, finish;
+  const ctx = {
+    activeQueue: () => ({ id: active }),
+    openModalEl: (_title, _body, controls) => { buttons = controls; },
+    closeModal: () => { chromeState.modal = null; },
+    invoke: (cmd, args) => {
+      calls.push({ cmd, args });
+      return new Promise(resolve => { finish = resolve; });
+    },
+  };
+  const controller = createQueuePageController(ctx);
+  const preview = { consent_jobs: [{ id: 'one' }], consent_total_bytes: 42, consent_batch_id: 'reviewed' };
+  controller.openResumeQueueConsentModal('a', preview);
+  await buttons[0].onClick();
+  assert.equal(calls.length, 0);
+  controller.openResumeQueueConsentModal('a', preview);
+  active = 'b';
+  const launch = buttons[1].onClick();
+  assert.match(chromeState.queueLaunch, /Rechecking/);
+  await buttons[1].onClick();
+  assert.deepEqual(calls, [{ cmd: 'start_queue', args: {
+    queueId: 'a', consentConfirmed: true, consentBatchId: 'reviewed',
+  } }]);
+  finish({ started: true });
+  await launch;
+  assert.equal(chromeState.queueLaunch, null);
+});
+
+test('multiple enqueue clicks while settings or probes are pending submit one immutable selection', async () => {
+  const { createModalsController } = await server.ssrLoadModule('/src/controllers/modals.ts');
+  let release, finish, consent;
+  const delayed = new Promise(resolve => { release = resolve; });
+  const calls = [];
+  const ctx = {
+    waitForQueueSettings: () => delayed,
+    invoke: (cmd, args) => {
+      calls.push({ cmd, args });
+      return new Promise(resolve => { finish = resolve; });
+    },
+    openEnqueueConsentModal: (q, resp, ids) => { consent = { queue: q.id, token: resp.consent_batch_id, ids }; },
+  };
+  const q = { id: 'original' };
+  const { requeueJobsWithCurrentSetup: enqueue } = createModalsController(ctx);
+  const jobs = ['checked'];
+  const first = enqueue(q, jobs);
+  jobs.push('not-reviewed');
+  await enqueue(q, jobs);
+  assert.equal(calls.length, 0);
+  release();
+  await Promise.resolve();
+  await enqueue(q, jobs);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].args.jobIds, ['checked']);
+  finish({ requires_cleanup_consent: true, consent_batch_id: 'unchanged' });
+  await first;
+  assert.deepEqual(consent, { queue: 'original', token: 'unchanged', ids: ['checked'] });
+  assert.equal(chromeState.queueLaunch, null);
+});

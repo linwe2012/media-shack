@@ -268,6 +268,117 @@ fn benchmark_queue_readiness_and_reservation_queries() {
     }
 }
 
+fn cleanup_job(db: &Database, dir: &Path, queue: &QueueTab, name: &str, status: JobStatus) -> JobRecord {
+    let mut job = seed_job(db, dir, &queue.id, name, status);
+    let fp = capture_file_identity(Path::new(&job.source_path)).unwrap();
+    job.input_bytes = fp.size_bytes;
+    job.source_fingerprint = Some(fp);
+    job.cleanup_policy = queue.cleanup_policy;
+    db.upsert_job(&job).unwrap();
+    job
+}
+
+#[test]
+fn queue_review_resume_binds_waiting_set_before_any_repair_or_consent() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = crate::app_service::AppService::new_for_test(dir.path().to_owned()).unwrap();
+    let db = &service.scheduler.db;
+    let mut q = seed_queue(db, dir.path());
+    q.cleanup_policy = CleanupPolicy::TrashAfterEachFile;
+    q.is_paused = true;
+    db.upsert_queue(&q).unwrap();
+    let mut a = cleanup_job(db, dir.path(), &q, "a.mp4", JobStatus::Ready);
+    a.destination_path = a.source_path.clone();
+    db.upsert_job(&a).unwrap();
+    let preview = service.start_queue(&q.id, None, None).unwrap();
+    assert!(preview.requires_cleanup_consent && !preview.started);
+    let token = preview.consent_batch_id.as_deref().unwrap();
+    let b = cleanup_job(db, dir.path(), &q, "b.mp4", JobStatus::Queued);
+    let err = service.start_queue(&q.id, Some(token), None).unwrap_err();
+    assert!(err.contains("Review automatic cleanup"));
+    let persisted = db.get_job(&a.id).unwrap().unwrap();
+    assert_eq!(persisted.destination_path, a.source_path);
+    assert!(persisted.consent_id.is_none());
+    assert!(db.get_job(&b.id).unwrap().unwrap().consent_id.is_none());
+    assert!(!db.get_queue(&q.id).unwrap().unwrap().is_running);
+
+    let other = seed_queue(db, dir.path());
+    let unrelated = cleanup_job(db, dir.path(), &other, "other.mp4", JobStatus::Ready);
+    let fresh = service.start_queue(&q.id, None, None).unwrap();
+    let reviewed = fresh.consent_batch_id.as_deref().unwrap();
+    assert_ne!(token, reviewed);
+    assert!(service.start_queue(&q.id, Some(reviewed), None).unwrap().started);
+    for id in [&a.id, &b.id] {
+        assert!(db.get_job(id).unwrap().unwrap().consent_id.is_some());
+    }
+    assert!(db.get_job(&unrelated.id).unwrap().unwrap().consent_id.is_none());
+    assert!(!db.get_queue(&other.id).unwrap().unwrap().is_running);
+}
+
+#[test]
+fn queue_review_enqueue_matches_logical_clone_but_rejects_source_or_recipe_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::in_memory().unwrap();
+    let mut q = seed_queue(&db, dir.path());
+    q.cleanup_policy = CleanupPolicy::TrashAfterEachFile;
+    db.upsert_queue(&q).unwrap();
+    let completed = cleanup_job(&db, dir.path(), &q, "done.mp4", JobStatus::Completed);
+    let input = std::slice::from_ref(&completed.id);
+    let (preview, ids) = enqueue_jobs_in_db(&db, None, &q.id, input, None).unwrap();
+    assert!(preview.requires_cleanup_consent && ids.is_empty());
+    let token = preview.consent_batch_id.as_deref().unwrap();
+    let mut other_setup = q.clone();
+    other_setup.recipe.crf += 1;
+    db.upsert_queue(&other_setup).unwrap();
+    assert!(enqueue_jobs_in_db(&db, None, &q.id, input, Some(token))
+        .unwrap_err().contains("Review automatic cleanup"));
+    db.upsert_queue(&q).unwrap();
+    let mut changed = completed.clone();
+    let different = dir.path().join("different.mp4");
+    std::fs::write(&different, b"different input").unwrap();
+    changed.source_path = different.to_string_lossy().into_owned();
+    changed.source_fingerprint = Some(capture_file_identity(&different).unwrap());
+    db.upsert_job(&changed).unwrap();
+    assert!(enqueue_jobs_in_db(&db, None, &q.id, input, Some(token))
+        .unwrap_err().contains("Review automatic cleanup"));
+    assert_eq!(db.list_jobs_for_queue(&q.id).unwrap().len(), 1);
+    assert!(!db.get_queue(&q.id).unwrap().unwrap().is_running);
+    db.upsert_job(&completed).unwrap();
+    let (done, ids) = enqueue_jobs_in_db(&db, None, &q.id, input, Some(token)).unwrap();
+    assert!(done.started && !done.requires_cleanup_consent);
+    assert_eq!(ids.len(), 1);
+    assert_ne!(ids[0], preview.consent_jobs[0].id);
+    assert!(db.get_job(&ids[0]).unwrap().unwrap().consent_id.is_some());
+    assert!(db.get_job(&completed.id).unwrap().unwrap().consent_id.is_none());
+}
+
+#[test]
+fn queue_review_token_is_order_independent_and_runtime_write_preserves_newer_setup() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::in_memory().unwrap();
+    let old = seed_queue(&db, dir.path());
+    let a = seed_job(&db, dir.path(), &old.id, "a.mp4", JobStatus::Ready);
+    let b = seed_job(&db, dir.path(), &old.id, "b.mp4", JobStatus::Queued);
+    let inputs = [(a.id.as_str(), &a), (b.id.as_str(), &b)];
+    let token = cleanup_review_token("resume", &old, inputs.iter().copied(), None).unwrap().unwrap();
+    assert!(cleanup_review_token("resume", &old, inputs.iter().rev().copied(), Some(&token)).unwrap().is_none());
+    assert!(cleanup_review_token("enqueue", &old, inputs.iter().copied(), Some(&token)).is_err());
+    let mut newer = old.clone();
+    newer.name = "new tab name".to_string();
+    newer.recipe.crf += 2;
+    newer.is_paused = true;
+    newer.pause_after_current = true;
+    newer.waiting_reason = Some("old wait".to_string());
+    db.upsert_queue(&newer).unwrap();
+    db.mark_queue_started(&old.id).unwrap();
+    let live = db.get_queue(&old.id).unwrap().unwrap();
+    assert_eq!(live.name, newer.name);
+    assert_eq!(live.recipe, newer.recipe);
+    assert!(live.is_running && !live.is_paused && !live.pause_after_current);
+    assert!(live.waiting_reason.is_none());
+    assert!(db.mark_queue_started("not-a-real-queue").is_err());
+}
+
 #[test]
 fn enqueue_and_dequeue_round_trip() {
     let dir = temp_test_dir("enq");
@@ -523,7 +634,7 @@ fn enqueue_selected_job_not_blocked_by_unselected_aliased_ready_job() {
         None,
         &q.id,
         std::slice::from_ref(&selected.id),
-        Some(true),
+        None,
     )
     .expect("enqueue of selected job must not be blocked by unselected aliased job");
     assert!(resp.started);
@@ -598,7 +709,7 @@ fn enqueue_clones_running_and_reconfigured_queued_jobs_without_disturbing_origin
         None,
         &q.id,
         &[running.id.clone(), queued.id.clone()],
-        Some(true),
+        None,
     )
     .expect("running and reconfigured queued jobs must be clone-enqueued");
     assert!(resp.started);
@@ -654,7 +765,7 @@ fn enqueue_allows_readding_interrupted_job_with_stale_artifacts_and_different_re
         None,
         &q.id,
         std::slice::from_ref(&interrupted.id),
-        Some(true),
+        None,
     )
     .expect("interrupted video must always be re-addable to Queue");
     assert!(resp.started);
@@ -693,7 +804,7 @@ fn interlaced_video_stays_ready_on_requeue_and_with_queue_level_allow_deinterlac
     db.upsert_queue(&q).unwrap();
 
     let (resp, ids) =
-        enqueue_jobs_in_db(&db, None, &q.id, std::slice::from_ref(&job.id), Some(true))
+        enqueue_jobs_in_db(&db, None, &q.id, std::slice::from_ref(&job.id), None)
             .expect("interlaced job with prior allow_deinterlace must enqueue cleanly");
     assert!(resp.started);
     assert_eq!(ids, vec![job.id.clone()]);
@@ -709,7 +820,7 @@ fn interlaced_video_stays_ready_on_requeue_and_with_queue_level_allow_deinterlac
     db.upsert_job(&job2).unwrap();
 
     let (resp2, ids2) =
-        enqueue_jobs_in_db(&db, None, &q.id, std::slice::from_ref(&job2.id), Some(true))
+        enqueue_jobs_in_db(&db, None, &q.id, std::slice::from_ref(&job2.id), None)
             .expect("interlaced job must enqueue cleanly when Queue Setup allows deinterlace");
     assert!(resp2.started);
     assert_eq!(ids2, vec![job2.id.clone()]);

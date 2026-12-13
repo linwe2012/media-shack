@@ -428,6 +428,7 @@ interface ChromeState {
   runningEncodes: RunningEncodeItem[];
   replacingOriginalJobIds: string[];
   replacingOriginalSourcePaths: string[];
+  queueLaunch: string | null;
   footerTasks: FooterTaskItem[];
   posterWarm: { queue_id: string; done: number; total: number; current_file: string; active: boolean; job_files: [string, string][]; completed_job_id?: string | null; error_job_id?: string | null; error_message?: string | null; error_jobs?: [string, string][]; done_job_ids?: string[] } | null;
   bgLastRunAt: Record<string, number>;
@@ -471,6 +472,7 @@ export const chromeState: ChromeState = $state({
   runningEncodes: [],
   replacingOriginalJobIds: [],
   replacingOriginalSourcePaths: [],
+  queueLaunch: null,
   footerTasks: [],
   posterWarm: null,
   bgLastRunAt: {},

@@ -113,6 +113,11 @@
 </script>
 
 <div id="toast-container" class="toast-container" aria-live="polite" aria-relevant="additions text">
+  {#if chromeState.queueLaunch}
+    <div class="toast-item info" role="status" aria-busy="true">
+      <span class="toast-msg">{chromeState.queueLaunch}</span>
+    </div>
+  {/if}
   {#each chromeState.toasts as toast (toast.id)}
     {@const action = toast.action}
     <div class={`toast-item ${toast.tone}`} role="status" aria-atomic="true">

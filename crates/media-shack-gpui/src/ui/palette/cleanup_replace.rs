@@ -219,11 +219,12 @@ impl MediaShackApp {
                             cx.listener(move |this, _, _, cx| {
                                 let p = pending.clone();
                                 this.transcode.pending_cleanup_consent = None;
+                                let reviewed = p.response.consent_batch_id.clone();
                                 match p.queue_id {
                                     Some(qid) if p.job_ids.is_empty() => {
-                                        this.run_start_queue_with_consent(&qid, Some(true), cx)
+                                        this.run_start_queue_with_consent(&qid, reviewed, cx)
                                     }
-                                    Some(qid) => this.run_enqueue_with_consent(&qid, &p.job_ids, Some(true), cx),
+                                    Some(qid) => this.run_enqueue_with_consent(&qid, &p.job_ids, reviewed, cx),
                                     None => this.run_start_all_ready_queues(Some(true), cx),
                                 }
                             }),

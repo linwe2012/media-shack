@@ -70,6 +70,46 @@ pub struct StartQueueResponse {
     pub skipped_errors: Vec<String>,
 }
 
+/// Bind a cleanup prompt to exactly the proposed inputs, not to whatever
+/// happens to be waiting after the user clicks Confirm. A cloned variant gets
+/// a different UUID on every planning pass, so bind its original selection ID
+/// and source identity instead. The database still creates a fresh consent UUID.
+fn cleanup_review_token<'a>(
+    action: &str,
+    queue: &QueueTab,
+    inputs: impl Iterator<Item = (&'a str, &'a JobRecord)>,
+    reviewed: Option<&str>,
+) -> Result<Option<String>, String> {
+    let mut entries = Vec::new();
+    for (input_id, job) in inputs {
+        let bytes = serde_json::to_vec(&(
+            input_id, input_id != job.id, &job.queue_id, &job.source_path,
+            &job.source_fingerprint, job.input_bytes, &job.recipe, &job.compat_overrides,
+            job.output_mode, job.replace_behavior,
+        )).map_err(|e| e.to_string())?;
+        entries.push(*blake3::hash(&bytes).as_bytes());
+    }
+    if entries.is_empty() && reviewed.is_none() {
+        return Ok(None);
+    }
+    entries.sort_unstable();
+    let scope = serde_json::to_vec(&(
+        "queue-cleanup-v1", action, &queue.id, &queue.destination_root,
+        &queue.output_config, queue.cleanup_policy, queue.full_decode_verify,
+    )).map_err(|e| e.to_string())?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&scope);
+    for entry in &entries {
+        hasher.update(entry);
+    }
+    let token = hasher.finalize().to_hex().to_string();
+    match reviewed {
+        None => Ok(Some(token)),
+        Some(prior) if !entries.is_empty() && token == prior => Ok(None),
+        Some(_) => Err("Queue or source files changed. Review automatic cleanup again.".to_string()),
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct BatchResolveItemResult {
     pub job_id: String,

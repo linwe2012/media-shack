@@ -1070,7 +1070,7 @@ impl AppService {
         &self,
         queue_id: &str,
         job_ids: &[String],
-        consent_confirmed: Option<bool>,
+        reviewed_batch: Option<&str>,
     ) -> Result<StartQueueResponse, String> {
         let _guard = self.scheduler.cleanup_lock.lock();
         let (_, ffprobe_opt) = self.tool_paths();
@@ -1079,7 +1079,7 @@ impl AppService {
             ffprobe_opt.as_ref(),
             queue_id,
             job_ids,
-            consent_confirmed,
+            reviewed_batch,
         )?;
         for id in &updated_ids {
             self.scheduler.previews.mark_sample_stale_if_matching(id);
@@ -1137,10 +1137,10 @@ impl AppService {
     pub fn start_queue(
         &self,
         queue_id: &str,
-        consent_confirmed: Option<bool>,
+        reviewed_batch: Option<&str>,
         selected_job_ids: Option<Vec<String>>,
     ) -> Result<StartQueueResponse, String> {
-        start_queue_in_scheduler(&self.scheduler, queue_id, consent_confirmed, selected_job_ids)
+        start_queue_in_scheduler(&self.scheduler, queue_id, reviewed_batch, selected_job_ids)
     }
 
     pub fn start_all_ready_queues(

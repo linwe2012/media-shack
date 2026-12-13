@@ -67,6 +67,20 @@ impl Database {
         Ok(self.list_queues()?.into_iter().find(|q| q.id == queue_id))
     }
 
+    /// Launch may spend seconds probing files. Never write its old settings
+    /// snapshot back over a user's newer tab, profile or recipe edits.
+    pub(crate) fn mark_queue_started(&self, queue_id: &str) -> Result<(), String> {
+        let changed = self.lock_conn()?.execute(
+            "UPDATE queues SET is_running = 1, is_paused = 0,
+             pause_after_current = 0, waiting_reason = NULL WHERE id = ?1",
+            params![queue_id],
+        ).map_err(|e| e.to_string())?;
+        if changed != 1 {
+            return Err("Queue no longer exists. Refresh and try again.".to_string());
+        }
+        Ok(())
+    }
+
     pub fn upsert_queue(&self, q: &QueueTab) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let rjson = serde_json::to_string(&q.recipe).map_err(|e| e.to_string())?;

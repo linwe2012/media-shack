@@ -1,3 +1,4 @@
+import { withQueueLaunch } from "./controllers/enqueue-result";
 import { createLatestWrite } from "./controllers/latest-write";
 import { isCustomRecipe } from "./setup/recipe";
 import type { QueueSettingsPatch } from "./setup/setup-types";
@@ -1073,12 +1074,14 @@ export function startApp() {
   }
 
   async function resumeQueueWithConsent(q: QueueTab) {
-    try {
-      const resp = await invoke<StartQueueResponse>("start_queue", { queueId: q.id, consentConfirmed: null });
-      if (resp && resp.requires_cleanup_consent) openResumeQueueConsentModal(resp);
-    } catch (err) {
-      showToast(String(err), "warn");
-    }
+    const queueId = q.id;
+    await withQueueLaunch("Checking waiting jobs and output paths…", async () => {
+      const resp = await invoke<StartQueueResponse>("start_queue", { queueId, consentConfirmed: null });
+      if (resp?.requires_cleanup_consent) {
+        if (chromeState.modal) throw new Error("Cleanup approval needed. Return to the queue to review it.");
+        openResumeQueueConsentModal(queueId, resp);
+      }
+    });
   }
   const encodeSubViewByTab = new Map<string, "list" | "stats" | "queue">();
   let exploreViewMode: "list" | "gallery" | "stats" = localStorage.getItem("ms_explore_view_mode") === "gallery" ? "gallery" : "list";
@@ -2456,7 +2459,7 @@ export function startApp() {
     openBatchResolveModal: (jobIds) => modalsCtrl.openBatchResolveModal(jobIds),
     openReviewOriginalsModal: (queueId) => modalsCtrl.openReviewOriginalsModal(queueId),
     openEnqueueConsentModal: (q, resp, jobIds) => queuePageCtrl.openEnqueueConsentModal(q, resp, jobIds),
-    openResumeQueueConsentModal: (resp) => queuePageCtrl.openResumeQueueConsentModal(resp),
+    openResumeQueueConsentModal: (queueId, resp) => queuePageCtrl.openResumeQueueConsentModal(queueId, resp),
     openTrashReviewModal: (plan, onConfirm) => modalsCtrl.openTrashReviewModal(plan, onConfirm),
     openRenameSourceVideoModal: (job) => modalsCtrl.openRenameSourceVideoModal(job),
     confirmAndDeleteJobSources: (jobs) => modalsCtrl.confirmAndDeleteJobSources(jobs),

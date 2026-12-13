@@ -140,9 +140,9 @@ impl Backend {
     pub fn start_queue(
         &self,
         queue_id: &str,
-        consent_confirmed: Option<bool>,
+        reviewed_batch: Option<&str>,
     ) -> Result<crate::queue_ops::StartQueueResponse, String> {
-        self.service.start_queue(queue_id, consent_confirmed, None)
+        self.service.start_queue(queue_id, reviewed_batch, None)
     }
 
     /// Creates a synthetic mock tab (up to 250,000 videos, default 100,000) in the isolated

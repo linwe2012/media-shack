@@ -482,72 +482,94 @@ impl MediaShackApp {
         &mut self,
         queue_id: &str,
         job_ids: &[String],
-        consent_confirmed: Option<bool>,
+        reviewed_batch: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        if !self.flush_active_tab_setup_sync(Some(queue_id), cx) {
-            return;
+        if !job_ids.is_empty() {
+            self.launch_queue(queue_id, job_ids, reviewed_batch, cx);
         }
-        match self
-            .backend
-            .enqueue_jobs(queue_id, job_ids, consent_confirmed)
-        {
-            Ok(resp) => {
-                if resp.requires_cleanup_consent {
-                    self.transcode.pending_cleanup_consent = Some(PendingCleanupConsent {
-                        response: resp,
-                        queue_id: Some(queue_id.to_string()),
-                        job_ids: job_ids.to_vec(),
-                    });
-                } else {
-                    if self.active_queue_id() == queue_id {
-                        for id in &resp.accepted_input_ids {
-                            self.transcode.queue_checked_ids.remove(id);
-                            self.selected_ids.remove(id);
-                        }
-                        self.persist_selected_ids();
-                    }
-                    let accepted = resp.accepted_input_ids.len();
-                    if let Some(reason) = resp.skipped_errors.first() {
-                        self.set_error(format!(
-                            "Queued {accepted}, skipped {}. {reason}", resp.skipped_input_ids.len()
-                        ));
-                    } else {
-                        self.set_status(format!("Queued {accepted} job(s)."));
-                    }
-                    self.reload_meta_only(cx);
-                    self.ensure_tab_rows_loaded(queue_id, true, cx);
-                }
-            }
-            Err(err) => self.set_error(err),
-        }
-        cx.notify();
     }
 
     pub(super) fn run_start_queue_with_consent(
         &mut self,
         queue_id: &str,
-        consent_confirmed: Option<bool>,
+        reviewed_batch: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.launch_queue(queue_id, &[], reviewed_batch, cx);
+    }
+
+    fn launch_queue(
+        &mut self,
+        queue_id: &str,
+        job_ids: &[String],
+        reviewed_batch: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.transcode.queue_launch_in_flight || self.transcode.pending_cleanup_consent.is_some() {
+            return;
+        }
         if !self.flush_active_tab_setup_sync(Some(queue_id), cx) {
             return;
         }
-        match self.backend.start_queue(queue_id, consent_confirmed) {
-            Ok(resp) => {
-                if resp.requires_cleanup_consent {
-                    self.transcode.pending_cleanup_consent = Some(PendingCleanupConsent {
-                        response: resp,
-                        queue_id: Some(queue_id.to_string()),
-                        job_ids: Vec::new(),
-                    });
-                } else {
-                    self.reload_meta_only(cx);
-                }
-            }
-            Err(err) => self.set_error(err),
-        }
+        let queue_id = queue_id.to_owned();
+        let job_ids = job_ids.to_vec();
+        self.transcode.queue_launch_in_flight = true;
+        self.set_status(if job_ids.is_empty() {
+            "Checking waiting jobs and output paths…"
+        } else {
+            "Checking selected videos and output paths…"
+        });
         cx.notify();
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let (queue_id, job_ids, result) = cx.background_executor().spawn(async move {
+                let result = if job_ids.is_empty() {
+                    backend.start_queue(&queue_id, reviewed_batch.as_deref())
+                } else {
+                    backend.enqueue_jobs(&queue_id, &job_ids, reviewed_batch.as_deref())
+                };
+                (queue_id, job_ids, result)
+            }).await;
+            let _ = this.update(cx, |app, cx| {
+                app.transcode.queue_launch_in_flight = false;
+                match result {
+                    Ok(resp) if resp.requires_cleanup_consent => {
+                        app.set_status("Review automatic cleanup to continue.");
+                        app.transcode.pending_cleanup_consent = Some(PendingCleanupConsent {
+                            response: Arc::new(resp),
+                            queue_id: Some(queue_id),
+                            job_ids,
+                        });
+                    }
+                    Ok(_) if job_ids.is_empty() => {
+                        app.set_status("Queue started.");
+                        app.reload_meta_only(cx);
+                    }
+                    Ok(resp) => {
+                        if app.active_queue_id() == queue_id {
+                            for id in &resp.accepted_input_ids {
+                                app.transcode.queue_checked_ids.remove(id);
+                                app.selected_ids.remove(id);
+                            }
+                            app.persist_selected_ids();
+                        }
+                        let accepted = resp.accepted_input_ids.len();
+                        if let Some(reason) = resp.skipped_errors.first() {
+                            app.set_error(format!(
+                                "Queued {accepted}, skipped {}. {reason}", resp.skipped_input_ids.len()
+                            ));
+                        } else {
+                            app.set_status(format!("Queued {accepted} job(s)."));
+                        }
+                        app.reload_meta_only(cx);
+                        app.ensure_tab_rows_loaded(&queue_id, true, cx);
+                    }
+                    Err(err) => app.set_error(err),
+                }
+                cx.notify();
+            });
+        }).detach();
     }
 
     pub(super) fn run_start_all_ready_queues(
@@ -562,7 +584,7 @@ impl MediaShackApp {
             Ok(resp) => {
                 if resp.requires_cleanup_consent {
                     self.transcode.pending_cleanup_consent = Some(PendingCleanupConsent {
-                        response: resp,
+                        response: Arc::new(resp),
                         queue_id: None,
                         job_ids: Vec::new(),
                     });

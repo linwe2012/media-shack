@@ -1,5 +1,5 @@
 import { dequeueWithProgress } from "./output-removal";
-import { reportEnqueue } from "./enqueue-result";
+import { reportEnqueue, withQueueLaunch } from "./enqueue-result";
 import type {
   CompatOverrides,
   EncodeRecipe,
@@ -88,7 +88,7 @@ export interface QueuePageController {
   updateEncodeProgressDom: (progress: JobProgressEvent | null) => void;
   updateQueuePageProgressDom: (progress: JobProgressEvent | null) => void;
   openEnqueueConsentModal: (q: QueueTab, resp: StartQueueResponse, jobIds: string[]) => void;
-  openResumeQueueConsentModal: (resp: StartQueueResponse) => void;
+  openResumeQueueConsentModal: (queueId: string, resp: StartQueueResponse) => void;
   renderTabQueueView: (q: QueueTab | null, tabJobs: JobRecord[]) => void;
 }
 
@@ -935,32 +935,35 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
         {
           label: "Keep originals (recommended)",
           cls: "btn btn-primary",
-          onClick: async () => {
+          onClick: () => withQueueLaunch("Applying Keep Originals and checking video paths…", async () => {
             if (ctx.activeQueue()?.id !== q.id) throw new Error("Queue changed. Re-open the confirmation.");
             await ctx.patchActiveQueueSettings((patch) => { patch.cleanup_policy = "keep_originals"; }, q.id);
             ctx.closeModal();
             const result = await ctx.invoke<StartQueueResponse>("enqueue_jobs", {
               queueId: q.id, jobIds, startNow: true, consentConfirmed: false,
             });
+            if (result.requires_cleanup_consent) throw new Error("Queue changed. Review cleanup again.");
             reportEnqueue(ctx, result);
-          },
+          }),
         },
         {
           label: `Trash ${resp.consent_jobs.length} verified originals`,
           cls: "btn btn-danger",
-          onClick: async () => {
+          onClick: () => withQueueLaunch("Rechecking selected videos and cleanup approval…", async () => {
             ctx.closeModal();
             const result = await ctx.invoke<StartQueueResponse>("enqueue_jobs", {
               queueId: q.id, jobIds, startNow: true, consentConfirmed: true,
+              consentBatchId: resp.consent_batch_id,
             });
+            if (result.requires_cleanup_consent) throw new Error("Queue changed. Review cleanup again.");
             reportEnqueue(ctx, result);
-          },
+          }),
         },
       ]
     );
   }
 
-  function openResumeQueueConsentModal(resp: StartQueueResponse) {
+  function openResumeQueueConsentModal(queueId: string, resp: StartQueueResponse) {
     ctx.openModalEl(
       "Confirm Automatic Cleanup to Resume Queue",
       {
@@ -983,10 +986,13 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
         {
           label: "Confirm & Resume Queue",
           cls: "btn btn-danger",
-          onClick: async () => {
+          onClick: () => withQueueLaunch("Rechecking this queue and cleanup approval…", async () => {
             ctx.closeModal();
-            await ctx.invoke("start_all_ready_queues", { consentConfirmed: true });
-          },
+            const result = await ctx.invoke<StartQueueResponse>("start_queue", {
+              queueId, consentConfirmed: true, consentBatchId: resp.consent_batch_id,
+            });
+            if (!result.started) throw new Error("Queue changed. Review cleanup again.");
+          }),
         },
       ]
     );

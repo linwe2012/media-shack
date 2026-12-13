@@ -17,7 +17,7 @@ pub enum SaveNameKind {
 
 #[derive(Debug, Clone)]
 pub struct PendingCleanupConsent {
-    pub response: StartQueueResponse,
+    pub response: std::sync::Arc<StartQueueResponse>,
     /// When `Some(qid)`, single-tab enqueue for `job_ids`; when `None`, `start_all_ready_queues`.
     pub queue_id: Option<String>,
     pub job_ids: Vec<String>,

@@ -1,5 +1,5 @@
 use super::enqueue::{
-    keep_pending_variants_for_comparison, refresh_cloned_source_metadata,
+    keep_pending_variants_for_comparison, plan_aliased_template_destinations, refresh_cloned_source_metadata,
     repair_aliased_template_destinations, resolve_requeue_source_for_job,
     safe_queue_for_only_good_copy, validate_preflight_before_run,
 };
@@ -24,21 +24,25 @@ use uuid::Uuid;
 pub fn start_queue_in_scheduler(
     sched: &Scheduler,
     queue_id: &str,
-    consent_confirmed: Option<bool>,
+    reviewed_batch: Option<&str>,
     selected_job_ids: Option<Vec<String>>,
 ) -> Result<StartQueueResponse, String> {
     let _guard = sched.cleanup_lock.lock();
-    let mut q = sched
+    let q = sched
         .db
         .get_queue(queue_id)?
         .ok_or_else(|| "Queue not found".to_string())?;
-    let mut jobs = sched.db.list_jobs_for_queue(queue_id)?;
+    let mut jobs = if selected_job_ids.is_some() {
+        sched.db.list_jobs_for_queue(queue_id)?
+    } else {
+        sched.db.list_enqueue_context(queue_id)?
+    };
+    let mut pending_writes = HashSet::new();
 
     let ffprobe_opt = ffprobe_from_scheduler(sched);
     let mut reserved = sched.db.list_all_destination_paths()?;
     if let Some(sel_ids) = selected_job_ids {
         let sel_set: HashSet<String> = sel_ids.into_iter().collect();
-        let mut changed = false;
         let mut next_pos = sched.db.next_job_position(queue_id)?;
         for j in &mut jobs {
             if sel_set.contains(&j.id)
@@ -67,13 +71,9 @@ pub fn start_queue_in_scheduler(
                     j.position = next_pos;
                     next_pos += 1;
                     j.updated_at = Utc::now().timestamp();
-                    sched.db.upsert_job(j)?;
-                    changed = true;
+                    pending_writes.insert(j.id.clone());
                 }
             }
-        }
-        if changed {
-            sched.emit_snapshot_changed();
         }
         let selected_ready: Vec<JobRecord> = jobs
             .iter()
@@ -87,55 +87,43 @@ pub fn start_queue_in_scheduler(
         }
     }
 
-    if repair_aliased_template_destinations(&sched.db, &q, &mut jobs)? {
-        sched.emit_snapshot_changed();
-    }
+    pending_writes.extend(plan_aliased_template_destinations(&sched.db, &q, &mut jobs)?);
+    pending_writes.extend(keep_pending_variants_for_comparison(&q, &mut jobs, &mut reserved));
 
-    let variant_changes = keep_pending_variants_for_comparison(&q, &mut jobs, &mut reserved);
-    for job in jobs.iter().filter(|job| variant_changes.contains(&job.id)) {
+    let ready_jobs: Vec<&JobRecord> = jobs.iter()
+        .filter(|j| matches!(j.status, JobStatus::Ready | JobStatus::Queued))
+        .collect();
+    validate_preflight_before_run(&q, &ready_jobs)?;
+
+    let unconsented: Vec<_> = ready_jobs.into_iter()
+        .filter(|j| q.cleanup_policy == CleanupPolicy::TrashAfterEachFile && j.consent_id.is_none())
+        .collect();
+    if let Some(token) = super::cleanup_review_token(
+        "resume", &q, unconsented.iter().map(|j| (j.id.as_str(), *j)), reviewed_batch,
+    )? {
+        let total_bytes = unconsented.iter().map(|j| j.input_bytes).sum();
+        return Ok(StartQueueResponse {
+            started: false,
+            requires_cleanup_consent: true,
+            consent_batch_id: Some(token),
+            consent_jobs: unconsented.into_iter().cloned().collect(),
+            consent_total_bytes: total_bytes,
+            destination_root: q.destination_root.clone(),
+            accepted_input_ids: Vec::new(),
+            skipped_input_ids: Vec::new(),
+            skipped_errors: Vec::new(),
+        });
+    }
+    for job in jobs.iter().filter(|job| pending_writes.contains(&job.id)) {
         sched.db.upsert_job(job)?;
     }
-
-    let ready_jobs: Vec<JobRecord> = jobs
-        .iter()
-        .filter(|j| matches!(j.status, JobStatus::Ready | JobStatus::Queued))
-        .cloned()
-        .collect();
-    let ready_refs: Vec<&JobRecord> = ready_jobs.iter().collect();
-    validate_preflight_before_run(&q, &ready_refs)?;
-
-    if q.cleanup_policy == CleanupPolicy::TrashAfterEachFile && !ready_jobs.is_empty() {
-        let unconsented: Vec<JobRecord> = ready_jobs
-            .iter()
-            .filter(|j| j.consent_id.is_none())
-            .cloned()
-            .collect();
-        if !unconsented.is_empty() && consent_confirmed != Some(true) {
-            let total_bytes = unconsented.iter().map(|j| j.input_bytes).sum();
-            return Ok(StartQueueResponse {
-                started: false,
-                requires_cleanup_consent: true,
-                consent_batch_id: Some(Uuid::new_v4().to_string()),
-                consent_jobs: unconsented,
-                consent_total_bytes: total_bytes,
-                destination_root: q.destination_root.clone(),
-                accepted_input_ids: Vec::new(),
-                skipped_input_ids: Vec::new(),
-                skipped_errors: Vec::new(),
-            });
-        }
-        if !unconsented.is_empty() && consent_confirmed == Some(true) {
-            let batch_id = Uuid::new_v4().to_string();
-            let ids: Vec<String> = unconsented.iter().map(|j| j.id.clone()).collect();
-            let _ = record_batch_cleanup_consent(&sched.db, queue_id, &batch_id, &ids)?;
-        }
+    if !unconsented.is_empty() {
+        let batch_id = Uuid::new_v4().to_string();
+        let ids: Vec<String> = unconsented.iter().map(|j| j.id.clone()).collect();
+        record_batch_cleanup_consent(&sched.db, queue_id, &batch_id, &ids)?;
     }
 
-    q.is_running = true;
-    q.is_paused = false;
-    q.pause_after_current = false;
-    q.waiting_reason = None;
-    sched.db.upsert_queue(&q)?;
+    sched.db.mark_queue_started(&q.id)?;
     sched.wake_scheduler();
     sched.emit_snapshot_changed();
 
@@ -473,7 +461,7 @@ pub fn start_all_ready_queues_in_scheduler(
         });
     }
 
-    for (mut q, q_ready) in candidate_queues {
+    for (q, q_ready) in candidate_queues {
         if q.cleanup_policy == CleanupPolicy::TrashAfterEachFile && consent_confirmed == Some(true)
         {
             let ids: Vec<String> = q_ready
@@ -486,11 +474,7 @@ pub fn start_all_ready_queues_in_scheduler(
                 let _ = record_batch_cleanup_consent(&sched.db, &q.id, &batch_id, &ids)?;
             }
         }
-        q.is_running = true;
-        q.is_paused = false;
-        q.pause_after_current = false;
-        q.waiting_reason = None;
-        sched.db.upsert_queue(&q)?;
+        sched.db.mark_queue_started(&q.id)?;
     }
 
     sched.wake_scheduler();
