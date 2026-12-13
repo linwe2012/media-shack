@@ -1435,7 +1435,9 @@ impl MediaShackApp {
 
 #[cfg(test)]
 mod removal_selection_tests {
-    use super::*;
+    use super::{summarize_removal, RemovalDialog, RemovalRow};
+    use crate::models::JobStatus;
+    use std::collections::{HashMap, HashSet};
 
     fn rows() -> HashMap<String, RemovalRow> {
         [
