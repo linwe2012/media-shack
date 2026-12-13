@@ -54,6 +54,9 @@ impl Database {
             ],
         )
         .map_err(|e| e.to_string())?;
+        if let Ok(mut cached) = self.hash_cache_stats.lock() {
+            *cached = None;
+        }
         Ok(())
     }
 
@@ -162,6 +165,17 @@ impl Database {
 
     pub fn get_hash_cache_stats(&self) -> Result<HashCacheStats, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        // data_version detects commits from the other app (Tauri / GPUI); local
+        // writes invalidate explicitly before releasing this same connection.
+        let version: i64 = conn
+            .pragma_query_value(None, "data_version", |row| row.get(0))
+            .map_err(|e| e.to_string())?;
+        let mut cache = self.hash_cache_stats.lock().ok();
+        if let Some(Some((cached_version, stats))) = cache.as_deref() {
+            if *cached_version == version {
+                return Ok(stats.clone());
+            }
+        }
         let (cnt, sum_bytes, est_cache): (i64, i64, i64) = conn
             .query_row(
                 "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0),
@@ -171,11 +185,15 @@ impl Database {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .map_err(|e| e.to_string())?;
-        Ok(HashCacheStats {
+        let stats = HashCacheStats {
             entry_count: cnt.max(0) as usize,
             total_hashed_bytes: sum_bytes.max(0) as u64,
             cache_bytes_estimate: est_cache.max(0) as u64,
-        })
+        };
+        if let Some(cache) = cache.as_deref_mut() {
+            *cache = Some((version, stats.clone()));
+        }
+        Ok(stats)
     }
 
     pub fn clear_hash_cache(&self) -> Result<usize, String> {
@@ -183,6 +201,9 @@ impl Database {
         let deleted = conn
             .execute("DELETE FROM tab_hash_cache", [])
             .map_err(|e| e.to_string())?;
+        if let Ok(mut cached) = self.hash_cache_stats.lock() {
+            *cached = None;
+        }
         let _ = conn.execute("DELETE FROM file_content_hash_cache", []);
         let _ = conn.execute("DELETE FROM fingerprints", []);
         Ok(deleted)
@@ -329,7 +350,6 @@ impl Database {
         Ok(())
     }
 
-
     pub fn get_dir_scan_cache(
         &self,
         queue_id: &str,
@@ -378,5 +398,80 @@ impl Database {
             }
         }
         tx.commit().map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod hash_stats_tests {
+    use super::*;
+
+    #[test]
+    fn hash_stats_refresh_on_local_and_other_connection_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let clone = db.clone();
+        let other = Database::open(dir.path()).unwrap();
+        assert_eq!(db.get_hash_cache_stats().unwrap().entry_count, 0);
+
+        clone
+            .upsert_cached_file_hash("a", 10, 1, "abc", Some("12345"), None)
+            .unwrap();
+        let stats = db.get_hash_cache_stats().unwrap();
+        assert_eq!(stats.entry_count, 1);
+        assert_eq!(stats.total_hashed_bytes, 10);
+        assert_eq!(stats.cache_bytes_estimate, 73);
+        assert_eq!(other.get_hash_cache_stats().unwrap().total_hashed_bytes, 10);
+
+        other
+            .upsert_cached_file_hash("a", 25, 2, "def", None, Some("{}"))
+            .unwrap();
+        let stats = db.get_hash_cache_stats().unwrap();
+        assert_eq!(stats.entry_count, 1);
+        assert_eq!(stats.total_hashed_bytes, 25);
+        assert_eq!(stats.cache_bytes_estimate, 75);
+
+        clone.clear_hash_cache().unwrap();
+        assert_eq!(db.get_hash_cache_stats().unwrap().entry_count, 0);
+        assert_eq!(other.get_hash_cache_stats().unwrap().entry_count, 0);
+    }
+
+    #[test]
+    #[ignore = "manual synthetic 50000-entry cache benchmark"]
+    fn benchmark_hash_cache_stats() {
+        use std::time::Instant;
+        let db = Database::in_memory().unwrap();
+        db.lock_conn()
+            .unwrap()
+            .execute(
+                "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<50000)
+             INSERT INTO tab_hash_cache
+             (path,size_bytes,mtime_ns,blake3_hex,sha256_hex,perceptual_json,updated_at)
+             SELECT '/media/long-folders/show/season/' || i || '.mp4',
+                    4000000000, 1, hex(zeroblob(32)), hex(zeroblob(32)),
+                    '{\"frames\":[1,2,3,4,5]}', 1 FROM n",
+                [],
+            )
+            .unwrap();
+        let mut cold = Vec::new();
+        let mut warm = Vec::new();
+        for _ in 0..11 {
+            *db.hash_cache_stats.lock().unwrap() = None;
+            let start = Instant::now();
+            let expected = db.get_hash_cache_stats().unwrap();
+            cold.push(start.elapsed());
+            let start = Instant::now();
+            let actual = db.get_hash_cache_stats().unwrap();
+            warm.push(start.elapsed());
+            assert_eq!(expected.entry_count, 50_000);
+            assert_eq!(actual.total_hashed_bytes, expected.total_hashed_bytes);
+            assert_eq!(actual.cache_bytes_estimate, expected.cache_bytes_estimate);
+        }
+        cold.sort_unstable();
+        warm.sort_unstable();
+        eprintln!(
+            "50000 hash entries, median: aggregate {:.4} ms, cached stats {:.4} ms",
+            cold[5].as_secs_f64() * 1000.0,
+            warm[5].as_secs_f64() * 1000.0
+        );
     }
 }

@@ -2,7 +2,7 @@ import type { JobRecord, QueueTab } from "../app-domain";
 import { chromeState, showToast } from "../chrome/chrome.svelte";
 import { MODES as MODE_META, type WorkspaceMode } from "../chrome/modes";
 import { encodeState } from "../encode/encode-state.svelte";
-import type { ImportScanResult } from "../file-commands";
+import { importProgressView, type ImportScanResult } from "../file-commands";
 import { formatBytes as fmtBytes } from "../format-media";
 import { settingsView } from "../settings-view.svelte";
 import type { AppContext, TabDriveStatus } from "./context";
@@ -40,18 +40,16 @@ export function createImportController(ctx: AppContext): ImportController {
       return;
     }
     const p = st.progress;
-    const done = p ? (p.probed || p.discovered || 0) : 0;
-    const total = p?.total ?? 0;
-    const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+    const { done, total, phase, percent } = importProgressView(p);
     chromeState.importScan = {
       queueName: st.queueName,
       label: total > 0
-        ? `Scanning media into "${st.queueName}" (${done.toLocaleString()} / ${total.toLocaleString()})`
+        ? `${phase} media for "${st.queueName}" (${done.toLocaleString()} / ${total.toLocaleString()})`
         : done > 0
           ? `Scanning media into "${st.queueName}" (${done.toLocaleString()} found)…`
           : `Scanning folder into "${st.queueName}"…`,
       file: p?.current_file ? `· ${p.current_file}` : "",
-      percent: pct,
+      percent: percent ?? 0,
       cancel: () => { void ctx.invoke("cancel_import_scan"); },
     };
   }

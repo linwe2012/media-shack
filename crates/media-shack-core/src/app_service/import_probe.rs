@@ -1,6 +1,9 @@
 use super::{build_mock_job, AppService};
 use crate::models::*;
-use crate::planner::{build_track_plan, probe_file, probe_file_with_cancel, resolve_destination_path_with_config};
+use crate::planner::{
+    build_track_plan, probe_file, probe_file_with_cancel, resolve_destination_path_with_config,
+    resolve_destination_path_with_reserved_prefix,
+};
 use crate::platform::disk_space_for_path;
 use crate::scanner::{scan_import_paths_with_progress, ImportScanProgress};
 use crate::scheduler::Scheduler;
@@ -774,11 +777,8 @@ impl AppService {
             self.scheduler.db.upsert_queue(&queue)?;
         }
 
-        let all_jobs = self.scheduler.db.list_all_jobs()?;
-        let mut reserved: HashSet<String> = all_jobs
-            .iter()
-            .map(|j| j.destination_path.to_ascii_lowercase())
-            .collect();
+        let mut reserved = self.scheduler.db.list_all_destination_paths()?;
+        let mut reserved_prefixes = HashMap::new();
         let mut next_pos = self.scheduler.db.next_job_position(queue_id)?;
         let batch_id = Uuid::new_v4().to_string();
         let now = Utc::now().timestamp();
@@ -793,13 +793,14 @@ impl AppService {
                 None,
                 None,
             )?);
-            let final_dest = resolve_destination_path_with_config(
+            let final_dest = resolve_destination_path_with_reserved_prefix(
                 &src_path,
                 Path::new(&it.source_rel_path),
                 &dest_root_path,
                 &recipe,
                 &queue.output_config,
                 &mut reserved,
+                Some(&mut reserved_prefixes),
             )?;
             let dest_vol_id = disk_space_for_path(final_dest.parent().unwrap_or(&dest_root_path))
                 .ok()

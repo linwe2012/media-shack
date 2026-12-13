@@ -151,6 +151,47 @@ fn load_all_online_entries_paged(
     Ok(all)
 }
 
+struct ExactScanEntry {
+    file_key: String,
+    path: String,
+    volume_id: String,
+    os_file_id: String,
+    size_bytes: u64,
+    mtime_ns: i64,
+    head_hash: String,
+    blake3_hash: Option<String>,
+    is_online: bool,
+}
+
+/// Use the same current online locations as the catalog, without its counts,
+/// presentation fields, or per-row tag queries. Read in one SQLite statement so
+/// a concurrent catalog update cannot shift rows between offset-based pages.
+fn load_exact_scan_entries(db: &Database, only_hashed: bool) -> Result<Vec<ExactScanEntry>, String> {
+    let conn = db.lock_conn()?;
+    let predicate = if only_hashed { " AND mf.blake3_hash IS NOT NULL" } else { "" };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT mf.file_key, fl.path, mf.volume_id, mf.os_file_id,
+                mf.size_bytes, mf.mtime_ns, mf.head_hash, mf.blake3_hash
+         FROM file_locations fl
+         JOIN media_files mf ON mf.file_key = fl.file_key
+         JOIN media_assets ma ON ma.asset_id = mf.asset_id
+         WHERE fl.is_current = 1 AND mf.is_online = 1{predicate}
+         ORDER BY fl.filename ASC"
+    )).map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([], |r| Ok(ExactScanEntry {
+        file_key: r.get(0)?,
+        path: r.get(1)?,
+        volume_id: r.get(2)?,
+        os_file_id: r.get(3)?,
+        size_bytes: r.get::<_, i64>(4)?.max(0) as u64,
+        mtime_ns: r.get(5)?,
+        head_hash: r.get(6)?,
+        blake3_hash: r.get(7)?,
+        is_online: true,
+    })).map_err(|e| e.to_string())?;
+    rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
+}
+
 pub fn detect_exact_duplicates_with_progress(
     db: &Database,
     also_sha256: bool,
@@ -176,12 +217,12 @@ pub fn detect_exact_duplicates_with_progress_controlled(
     pause_flag: Option<&Arc<AtomicBool>>,
     progress_cb: Option<&DuplicateProgressCb>,
 ) -> Result<(usize, u64), String> {
-    let mut entries = load_all_online_entries_paged(db, None)?;
+    let mut entries = load_exact_scan_entries(db, false)?;
     refresh_changed_duplicate_signatures(db, &mut entries, cancel_flag)?;
     entries.retain(|entry| entry.is_online);
 
     // Step 1 & 3: group by (size_bytes, head_hash)
-    let mut buckets: HashMap<(u64, String), Vec<CatalogEntry>> = HashMap::new();
+    let mut buckets: HashMap<(u64, String), Vec<ExactScanEntry>> = HashMap::new();
     for e in entries {
         if e.size_bytes == 0 {
             continue;
@@ -195,7 +236,6 @@ pub fn detect_exact_duplicates_with_progress_controlled(
     // Collect candidate files needing full BLAKE3 hash (avoiding redundant reads of hard links)
     let mut to_hash: Vec<(String, String, String, String)> = Vec::new(); // (file_key, path, vol, os_id)
     let mut seen_physical_ids: HashSet<(String, String)> = HashSet::new();
-    let mut candidate_groups: Vec<Vec<CatalogEntry>> = Vec::new();
 
     for (_, grp) in buckets {
         if grp.len() < 2 {
@@ -213,7 +253,6 @@ pub fn detect_exact_duplicates_with_progress_controlled(
                 ));
             }
         }
-        candidate_groups.push(grp);
     }
 
     let total_to_hash = to_hash.len();
@@ -268,27 +307,28 @@ pub fn detect_exact_duplicates_with_progress_controlled(
 
     // Persist computed hashes across all hard-linked siblings sharing (volume_id, os_file_id)
     let now = Utc::now().timestamp();
-    {
+    if !hashed_results.is_empty() {
         let mut conn = db.lock_conn()?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
-        for (_fkey, vol, oid, b3, s2) in &hashed_results {
-            tx.execute(
+        {
+            let mut update = tx.prepare(
                 "UPDATE media_files SET
                     blake3_hash = ?1,
                     sha256_hash = COALESCE(?2, sha256_hash),
                     analysis_level = MAX(analysis_level, 3),
                     updated_at = ?3
                  WHERE volume_id = ?4 AND os_file_id = ?5",
-                params![b3, s2, now, vol, oid],
-            )
-            .map_err(|e| e.to_string())?;
+            ).map_err(|e| e.to_string())?;
+            for (_fkey, vol, oid, b3, s2) in &hashed_results {
+                update.execute(params![b3, s2, now, vol, oid]).map_err(|e| e.to_string())?;
+            }
         }
         tx.commit().map_err(|e| e.to_string())?;
     }
 
-    // Re-query online files across all pages and group by blake3_hash
-    let refreshed = load_all_online_entries_paged(db, None)?;
-    let mut by_b3: HashMap<String, Vec<CatalogEntry>> = HashMap::new();
+    // Re-read after persisting to include cached hashes and hard-link updates.
+    let refreshed = load_exact_scan_entries(db, true)?;
+    let mut by_b3: HashMap<String, Vec<ExactScanEntry>> = HashMap::new();
     for e in refreshed {
         if let Some(ref b3) = e.blake3_hash {
             by_b3.entry(b3.clone()).or_default().push(e);
@@ -298,30 +338,34 @@ pub fn detect_exact_duplicates_with_progress_controlled(
     let mut exact_groups = 0usize;
     let mut conn = db.lock_conn()?;
     let tx = conn.transaction().map_err(|e| e.to_string())?;
-    for (b3, grp) in by_b3 {
-        if grp.len() < 2 {
-            continue;
-        }
-        exact_groups += 1;
-        let anchor = &grp[0].file_key;
-        for other in &grp[1..] {
-            let (a, b) = ordered_pair(anchor, &other.file_key);
-            let same_physical =
-                grp[0].volume_id == other.volume_id && grp[0].os_file_id == other.os_file_id;
-            let details = serde_json::json!({
-                "blake3": b3,
-                "hard_linked": same_physical
-            })
-            .to_string();
-            tx.execute(
-                "INSERT INTO similarity_edges (
-                    id, file_key_a, file_key_b, match_kind, confidence, details_json, review_status, created_at
-                 ) VALUES (?1, ?2, ?3, 'exact', 1.0, ?4, 'pending', ?5)
-                 ON CONFLICT(file_key_a, file_key_b, match_kind) DO UPDATE SET
-                    confidence = 1.0, details_json = excluded.details_json",
-                params![Uuid::new_v4().to_string(), a, b, details, now],
-            )
-            .map_err(|e| e.to_string())?;
+    {
+        let mut upsert_edge = tx.prepare(
+            "INSERT INTO similarity_edges (
+                id, file_key_a, file_key_b, match_kind, confidence, details_json, review_status, created_at
+             ) VALUES (?1, ?2, ?3, 'exact', 1.0, ?4, 'pending', ?5)
+             ON CONFLICT(file_key_a, file_key_b, match_kind) DO UPDATE SET
+                confidence = 1.0, details_json = excluded.details_json
+             WHERE similarity_edges.confidence IS NOT excluded.confidence
+                OR similarity_edges.details_json IS NOT excluded.details_json",
+        ).map_err(|e| e.to_string())?;
+        for (b3, grp) in by_b3 {
+            if grp.len() < 2 {
+                continue;
+            }
+            exact_groups += 1;
+            let anchor = &grp[0].file_key;
+            for other in &grp[1..] {
+                let (a, b) = ordered_pair(anchor, &other.file_key);
+                let same_physical =
+                    grp[0].volume_id == other.volume_id && grp[0].os_file_id == other.os_file_id;
+                let details = serde_json::json!({
+                    "blake3": b3,
+                    "hard_linked": same_physical
+                })
+                .to_string();
+                upsert_edge.execute(params![Uuid::new_v4().to_string(), a, b, details, now])
+                    .map_err(|e| e.to_string())?;
+            }
         }
     }
     tx.commit().map_err(|e| e.to_string())?;
@@ -333,7 +377,7 @@ pub fn detect_exact_duplicates_with_progress_controlled(
 /// cheap head/tail signature and invalidate byte-derived duplicate caches/edges.
 fn refresh_changed_duplicate_signatures(
     db: &Database,
-    entries: &mut [CatalogEntry],
+    entries: &mut [ExactScanEntry],
     cancel_flag: &Arc<AtomicBool>,
 ) -> Result<(), String> {
     let mut changed = Vec::new();
@@ -359,10 +403,8 @@ fn refresh_changed_duplicate_signatures(
                 entry.size_bytes = fingerprint.size_bytes;
                 entry.mtime_ns = fingerprint.mtime_ns;
                 entry.head_hash = fingerprint.head_hash.clone();
-                entry.link_count = fingerprint.link_count;
                 if content_changed {
                     entry.blake3_hash = None;
-                    entry.sha256_hash = None;
                 }
                 changed.push((entry.file_key.clone(), fingerprint, content_changed));
             }
@@ -2416,6 +2458,72 @@ mod tests {
     use super::*;
 
     #[test]
+    fn repeat_exact_scan_reuses_hashes_and_does_not_rewrite_reviewed_edges() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        for filename in ["b.mp4", "a.mp4"] {
+            let path = dir.path().join(filename);
+            std::fs::write(&path, vec![0x41; 8192]).unwrap();
+            crate::catalog::ensure_path_in_catalog(&db, &path, None).unwrap();
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        assert_eq!(detect_exact_duplicates(&db, false, 2, &cancel).unwrap(), (1, 16_384));
+        db.lock_conn().unwrap().execute(
+            "UPDATE similarity_edges SET review_status = 'dismissed' WHERE match_kind = 'exact'", [],
+        ).unwrap();
+        let snapshot = || {
+            let conn = db.lock_conn().unwrap();
+            let (id, status): (String, String) = conn.query_row(
+                "SELECT id, review_status FROM similarity_edges WHERE match_kind = 'exact'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            ).unwrap();
+            let changes: i64 = conn.query_row("SELECT total_changes()", [], |r| r.get(0)).unwrap();
+            (id, status, changes)
+        };
+        let before = snapshot();
+        assert_eq!(before.1, "dismissed");
+        assert_eq!(detect_exact_duplicates(&db, false, 2, &cancel).unwrap(), (1, 0));
+        assert_eq!(snapshot(), before, "an unchanged scan must preserve review state and avoid writes");
+    }
+
+    #[test]
+    #[ignore = "manual synthetic catalog benchmark"]
+    fn benchmark_exact_scan_projection() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let media = dir.path().join("media");
+        std::fs::create_dir(&media).unwrap();
+        for i in 0..5_000u32 {
+            std::fs::write(media.join(format!("clip-{i:04}.mp4")), (i / 2).to_le_bytes()).unwrap();
+        }
+        let root = crate::catalog::add_library_root(&db, &media, None, true, vec![], false, 0).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let report = crate::catalog::scan_library_root(&db, &root.id, None, Some(0), &cancel, None).unwrap();
+        assert_eq!(report.discovered_files, 5_000);
+        assert_eq!(detect_exact_duplicates(&db, false, 4, &cancel).unwrap().0, 2_500);
+        let mut display_times = Vec::new();
+        let mut projection_times = Vec::new();
+        for _ in 0..7 {
+            let start = std::time::Instant::now();
+            let display = load_all_online_entries_paged(&db, None).unwrap();
+            display_times.push(start.elapsed());
+            let start = std::time::Instant::now();
+            let projection = load_exact_scan_entries(&db, true).unwrap();
+            projection_times.push(start.elapsed());
+            assert_eq!(projection.len(), 5_000);
+            assert!(display.iter().zip(&projection).all(|(before, after)| {
+                before.file_key == after.file_key && before.blake3_hash == after.blake3_hash
+            }));
+        }
+        display_times.sort_unstable();
+        projection_times.sort_unstable();
+        eprintln!("5000 catalog rows, median: full display query {:.3} ms, exact scan projection {:.3} ms",
+            display_times[3].as_secs_f64() * 1000.0,
+            projection_times[3].as_secs_f64() * 1000.0);
+    }
+
+    #[test]
     fn perceptual_similarity_chain_stays_pairwise_not_transitive() {
         let dir = std::env::temp_dir().join(format!("ms_dup_pairwise_{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2520,10 +2628,7 @@ mod tests {
         let path = dir.path().join("visual-cache.mp4");
         std::fs::write(&path, vec![0x41u8; 4096]).unwrap();
         let (file_key, _) = crate::catalog::ensure_path_in_catalog(&db, &path, None).unwrap();
-        let mut entries = crate::catalog::query_catalog(
-            &db,
-            &crate::catalog::CatalogFilter { online_only: Some(true), ..Default::default() },
-        ).unwrap().items;
+        let mut entries = load_exact_scan_entries(&db, false).unwrap();
         assert_eq!(entries.len(), 1);
 
         {

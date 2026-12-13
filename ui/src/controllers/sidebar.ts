@@ -7,6 +7,7 @@ import type {
 } from "../app-domain";
 import { chromeState, showToast } from "../chrome/chrome.svelte";
 import type { WorkspaceMode } from "../chrome/modes";
+import { importProgressView } from "../file-commands";
 import { encodingProgressPct, formatBytes as fmtBytes, formatDuration as fmtDuration } from "../format-media";
 import { settingsView } from "../settings-view.svelte";
 import { isCustomRecipe } from "../setup/recipe";
@@ -951,14 +952,12 @@ export function createSidebarController(ctx: AppContext): SidebarController {
     const tasks: typeof chromeState.footerTasks = [];
     for (const [qid, st] of ctx.importScanByQueue.entries()) {
       const p = st.progress;
-      const done = p ? (p.probed || p.discovered || 0) : 0;
-      const total = p?.total ?? 0;
-      const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : null;
+      const { done, total, phase, percent } = importProgressView(p);
       tasks.push({
         id: `import-${qid}`,
-        label: total > 0 ? `Importing ${done.toLocaleString()}/${total.toLocaleString()}` : `Scanning ${st.queueName}…`,
+        label: total > 0 ? `${phase} ${done.toLocaleString()}/${total.toLocaleString()}` : `Scanning ${st.queueName}…`,
         detail: p?.current_file || st.queueName,
-        percent: pct,
+        percent,
         tone: "accent",
       });
     }

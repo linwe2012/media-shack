@@ -8,6 +8,16 @@ export interface ImportProgress {
   current_file: string;
 }
 
+export function importProgressView(progress: ImportProgress | null) {
+  const total = progress?.total ?? 0;
+  const done = total > 0 ? progress?.probed ?? 0 : progress?.discovered ?? 0;
+  const phase = progress?.phase === "preparing" ? "Preparing"
+    : progress?.phase === "probing" ? "Inspecting"
+    : progress?.phase === "loading" ? "Loading" : "Scanning";
+  const percent = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : null;
+  return { done, total, phase, percent };
+}
+
 interface ImportItem {
   source_path: string;
   source_rel_path: string;

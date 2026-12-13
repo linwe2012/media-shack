@@ -472,3 +472,16 @@ test('multiple enqueue clicks while settings or probes are pending submit one im
   assert.deepEqual(consent, { queue: 'original', token: 'unchanged', ids: ['checked'] });
   assert.equal(chromeState.queueLaunch, null);
 });
+
+test('import counters start at zero after discovery and show the current phase', async () => {
+  const { importProgressView } = await server.ssrLoadModule('/src/file-commands.ts');
+  const progress = { phase: 'discovering', total: 0, probed: 0, discovered: 10000, current_file: '' };
+  assert.deepEqual(importProgressView(progress),
+    { done: 10000, total: 0, phase: 'Scanning', percent: null });
+  assert.deepEqual(importProgressView({ ...progress, phase: 'preparing', total: 10000 }),
+    { done: 0, total: 10000, phase: 'Preparing', percent: 0 });
+  assert.deepEqual(importProgressView({ ...progress, phase: 'probing', total: 9000, probed: 4500 }),
+    { done: 4500, total: 9000, phase: 'Inspecting', percent: 50 });
+  assert.deepEqual(importProgressView({ ...progress, phase: 'loading', total: 9000, probed: 9000 }),
+    { done: 9000, total: 9000, phase: 'Loading', percent: 100 });
+});

@@ -24,6 +24,8 @@ pub struct PendingJobCandidate {
 pub struct Database {
     pub(crate) conn: Arc<Mutex<Connection>>,
     pub app_data_dir: PathBuf,
+    // Lock in connection -> stats order. Clones share the cached aggregate.
+    hash_cache_stats: Arc<Mutex<Option<(i64, HashCacheStats)>>>,
 }
 
 /// Narrow queue rescan mutation; this deliberately excludes scheduler state, metrics,
@@ -81,6 +83,7 @@ impl Database {
 
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
+            hash_cache_stats: Arc::new(Mutex::new(None)),
             app_data_dir: app_data_dir.to_path_buf(),
         };
         db.migrate()?;
@@ -95,6 +98,7 @@ impl Database {
             .map_err(|e| format!("Pragma error: {e}"))?;
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
+            hash_cache_stats: Arc::new(Mutex::new(None)),
             app_data_dir: std::env::temp_dir().join("media-shack-test"),
         };
         db.migrate()?;

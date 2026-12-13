@@ -1780,6 +1780,22 @@ pub fn resolve_destination_path_with_config(
     output_config: &OutputConfig,
     reserved_ci: &mut HashSet<String>,
 ) -> Result<PathBuf, String> {
+    resolve_destination_path_with_reserved_prefix(
+        input_path, source_rel_path, dest_root, recipe, output_config, reserved_ci, None,
+    )
+}
+
+/// Use within one batch whose reservation set only grows. Files encountered on
+/// disk are NOT memoized: an earlier suffix may become available after a removal.
+pub(crate) fn resolve_destination_path_with_reserved_prefix(
+    input_path: &Path,
+    source_rel_path: &Path,
+    dest_root: &Path,
+    recipe: &EncodeRecipe,
+    output_config: &OutputConfig,
+    reserved_ci: &mut HashSet<String>,
+    reserved_prefixes: Option<&mut std::collections::HashMap<String, u32>>,
+) -> Result<PathBuf, String> {
     let (target_dir, mut base_name, ext) = evaluate_output_target(
         input_path,
         source_rel_path,
@@ -1805,7 +1821,19 @@ pub fn resolve_destination_path_with_config(
 
     let input_canon = input_path.canonicalize().ok();
 
-    for n in 0u32..10_000 {
+    let base_key = reserved_prefixes.as_ref().map(|_| {
+        target_dir
+            .join(format!("{base_name}.{ext}"))
+            .to_string_lossy()
+            .to_ascii_lowercase()
+    });
+    let mut contiguous = reserved_prefixes
+        .as_ref()
+        .zip(base_key.as_ref())
+        .and_then(|(prefixes, key)| prefixes.get(key))
+        .copied()
+        .unwrap_or(0);
+    for n in contiguous..10_000 {
         let file_name = if n == 0 {
             format!("{base_name}.{ext}")
         } else {
@@ -1814,6 +1842,9 @@ pub fn resolve_destination_path_with_config(
         let candidate = target_dir.join(&file_name);
         let ci_key = candidate.to_string_lossy().to_ascii_lowercase();
         if reserved_ci.contains(&ci_key) {
+            if n == contiguous {
+                contiguous += 1;
+            }
             continue;
         }
         if candidate.exists() {
@@ -1829,9 +1860,23 @@ pub fn resolve_destination_path_with_config(
             }
         }
         reserved_ci.insert(ci_key);
+        if n == contiguous {
+            contiguous += 1;
+        }
+        // Avoid an entry for every unique target (the common case).
+        if contiguous >= 4 {
+            if let Some((prefixes, key)) = reserved_prefixes.zip(base_key) {
+                prefixes.insert(key, contiguous);
+            }
+        }
         return Ok(candidate);
     }
 
+    if contiguous >= 4 {
+        if let Some((prefixes, key)) = reserved_prefixes.zip(base_key) {
+            prefixes.insert(key, contiguous);
+        }
+    }
     let fallback = target_dir.join(format!("{base_name}.{}.{ext}", uuid::Uuid::new_v4()));
     reserved_ci.insert(fallback.to_string_lossy().to_ascii_lowercase());
     Ok(fallback)
@@ -1901,6 +1946,78 @@ pub fn sanitize_path_segment(seg: &str) -> String {
         format!("_{cleaned}")
     } else {
         cleaned
+    }
+}
+
+#[cfg(test)]
+mod batch_destination_tests {
+    use super::*;
+
+    #[test]
+    fn reservation_prefix_matches_sequential_resolution_and_rechecks_disk_gaps() {
+        let root = tempfile::tempdir().unwrap();
+        let input = root.path().join("input.mp4");
+        let relative = Path::new("input.mp4");
+        let dest = root.path().join("dest");
+        std::fs::create_dir(&dest).unwrap();
+        let recipe = EncodeRecipe::archive_balanced_default();
+        let config = OutputConfig::default();
+        let mut original = HashSet::new();
+        let mut batched = HashSet::new();
+        let mut prefixes = Default::default();
+        let n0 = resolve_destination_path_with_config(
+            &input, relative, &dest, &recipe, &config, &mut HashSet::new(),
+        ).unwrap();
+        std::fs::write(&n0, b"existing output").unwrap();
+        for i in 0..32 {
+            if i == 10 {
+                std::fs::remove_file(&n0).unwrap();
+            }
+            let expected = resolve_destination_path_with_config(
+                &input, relative, &dest, &recipe, &config, &mut original,
+            ).unwrap();
+            let actual = resolve_destination_path_with_reserved_prefix(
+                &input, relative, &dest, &recipe, &config, &mut batched, Some(&mut prefixes),
+            ).unwrap();
+            assert_eq!(expected, actual);
+            if i < 10 {
+                assert_ne!(actual, n0);
+            } else if i == 10 {
+                assert_eq!(actual, n0, "a slot occupied only on disk can become available");
+            }
+        }
+        assert_eq!(original, batched);
+        assert_eq!(prefixes.values().copied().collect::<Vec<_>>(), [32]);
+    }
+
+    #[test]
+    #[ignore = "manual same-basename destination benchmark"]
+    fn benchmark_same_basename_reservations() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("same.mp4");
+        std::fs::write(&source, b"input").unwrap();
+        let dest = dir.path().join("dest");
+        std::fs::create_dir(&dest).unwrap();
+        let recipe = EncodeRecipe::archive_balanced_default();
+        let config = OutputConfig::default();
+        let run = |batched: bool| {
+            let mut reserved = HashSet::new();
+            let mut prefixes = Default::default();
+            let start = std::time::Instant::now();
+            for _ in 0..1_500 {
+                resolve_destination_path_with_reserved_prefix(
+                    &source, Path::new("same.mp4"), &dest, &recipe, &config, &mut reserved,
+                    batched.then_some(&mut prefixes),
+                ).unwrap();
+            }
+            (reserved, start.elapsed())
+        };
+        let (baseline, before) = run(false);
+        let (candidate, after) = run(true);
+        assert_eq!(baseline.len(), 1_500);
+        assert_eq!(baseline, candidate);
+        eprintln!("1500 same-basename reservations: {:.2} -> {:.2} ms",
+            before.as_secs_f64() * 1000.0, after.as_secs_f64() * 1000.0);
     }
 }
 

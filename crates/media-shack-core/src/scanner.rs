@@ -1,7 +1,7 @@
 use crate::models::*;
 use crate::planner::{
     build_track_plan, derive_destination_root_from_job, is_blocked_input_path, is_video_hint_ext,
-    probe_file, resolve_destination_path_with_config,
+    probe_file, resolve_destination_path_with_reserved_prefix,
 };
 use crate::platform::capture_file_identity;
 use std::collections::HashSet;
@@ -27,6 +27,46 @@ pub struct ImportScanProgress {
     pub probed: usize,
     pub total: usize,
     pub current_file: String,
+}
+
+// Import progress crosses the UI bridge and renders a banner. Fast scans
+// should not queue thousands of updates ahead of their own completion.
+struct ScanProgressRelay<F> {
+    emit: F,
+    last_sent: Option<(std::time::Instant, String)>,
+    pending: Option<ImportScanProgress>,
+}
+
+impl<F: FnMut(ImportScanProgress)> ScanProgressRelay<F> {
+    const INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
+    fn push_at(&mut self, update: ImportScanProgress, now: std::time::Instant) {
+        let phase_changed = self
+            .last_sent
+            .as_ref()
+            .is_none_or(|(_, phase)| *phase != update.phase);
+        if phase_changed {
+            self.flush();
+        }
+        if phase_changed
+            || self
+                .last_sent
+                .as_ref()
+                .is_some_and(|(sent, _)| now.duration_since(*sent) >= Self::INTERVAL)
+        {
+            self.pending = None;
+            self.last_sent = Some((now, update.phase.clone()));
+            (self.emit)(update);
+        } else {
+            self.pending = Some(update);
+        }
+    }
+
+    fn flush(&mut self) {
+        if let Some(update) = self.pending.take() {
+            (self.emit)(update);
+        }
+    }
 }
 
 pub fn scan_import_paths(
@@ -61,11 +101,17 @@ pub fn scan_import_paths_with_progress<F>(
     destination_root_override: Option<&str>,
     cancel_flag: &Arc<AtomicBool>,
     defer_probe: bool,
-    mut on_progress: F,
+    on_progress: F,
 ) -> ImportScanResult
 where
     F: FnMut(ImportScanProgress),
 {
+    let mut relay = ScanProgressRelay {
+        emit: on_progress,
+        last_sent: None,
+        pending: None,
+    };
+    let mut on_progress = |update| relay.push_at(update, std::time::Instant::now());
     let scan_id = Uuid::new_v4().to_string();
     let dest_root_str = destination_root_override
         .map(str::to_string)
@@ -148,6 +194,7 @@ where
     // Build local-to-queue duplicate map: (file_id, recipe_json, destination_root)
     let mut existing_keys: HashSet<String> = HashSet::new();
     let mut reserved_dests: HashSet<String> = HashSet::new();
+    let mut reserved_prefixes = std::collections::HashMap::new();
     for j in existing_queue_jobs {
         reserved_dests.insert(j.destination_path.to_ascii_lowercase());
         let existing_root = derive_destination_root_from_job(
@@ -180,13 +227,14 @@ where
     let mut items = Vec::new();
     let mut unreadable_count = 0usize;
 
-    on_progress(ImportScanProgress {
-        phase: if defer_probe { "loading" } else { "probing" }.to_string(),
+    let preparation = |probed, current_file| ImportScanProgress {
+        phase: "preparing".to_string(),
         discovered: total_discovered,
-        probed: 0,
+        probed,
         total: total_discovered,
-        current_file: String::new(),
-    });
+        current_file,
+    };
+    on_progress(preparation(0, String::new()));
 
     struct PreparedScanItem {
         abs_path: PathBuf,
@@ -199,10 +247,11 @@ where
     }
     let mut prepared: Vec<PreparedScanItem> = Vec::with_capacity(total_discovered);
 
-    for (abs_path, rel_path, source_root) in discovered {
+    for (index, (abs_path, rel_path, source_root)) in discovered.into_iter().enumerate() {
         if cancel_flag.load(Ordering::Relaxed) {
             break;
         }
+        on_progress(preparation(index, rel_path.to_string_lossy().into_owned()));
         if let Some(blocked) = is_blocked_input_path(&abs_path) {
             unreadable_count += 1;
             items.push(StagedImportItem {
@@ -253,13 +302,14 @@ where
                 queue.recipe.container.ext()
             ))
         };
-        let dest_path = resolve_destination_path_with_config(
+        let dest_path = resolve_destination_path_with_reserved_prefix(
             &abs_path,
             &rel_path,
             &dest_root_path,
             &queue.recipe,
             &queue.output_config,
             &mut reserved_dests,
+            Some(&mut reserved_prefixes),
         )
         .unwrap_or_else(|_| initial_dest.clone());
         let would_collide = if queue.output_config.mode == OutputMode::ReplaceOriginal {
@@ -280,7 +330,17 @@ where
         });
     }
 
+    if !cancel_flag.load(Ordering::Relaxed) {
+        on_progress(preparation(total_discovered, String::new()));
+    }
     let prepared_len = prepared.len();
+    on_progress(ImportScanProgress {
+        phase: if defer_probe { "loading" } else { "probing" }.to_string(),
+        discovered: total_discovered,
+        probed: 0,
+        total: prepared_len,
+        current_file: String::new(),
+    });
     let probe_results: Vec<(Option<ProbeResult>, Option<TrackPlan>, Option<String>)> =
         if defer_probe || prepared.is_empty() {
             (0..prepared_len).map(|_| (None, None, None)).collect()
@@ -336,7 +396,7 @@ where
                         phase: "probing".to_string(),
                         discovered: total_discovered,
                         probed: idx + 1,
-                        total: total_discovered,
+                        total: prepared_len,
                         current_file: rel_display,
                     });
                 }
@@ -360,20 +420,18 @@ where
                 .collect()
         };
 
-    for (idx, item) in prepared.into_iter().enumerate() {
-        let (probe, plan, unreadable_error) = probe_results
-            .get(idx)
-            .cloned()
-            .unwrap_or((None, None, None));
+    for (idx, (item, (probe, plan, unreadable_error))) in
+        prepared.into_iter().zip(probe_results).enumerate()
+    {
         if unreadable_error.is_some() {
             unreadable_count += 1;
         }
-        if defer_probe && (idx == 0 || (idx + 1) % 3 == 0) {
+        if defer_probe && (idx == 0 || (idx + 1) % 3 == 0 || idx + 1 == prepared_len) {
             on_progress(ImportScanProgress {
                 phase: "loading".to_string(),
                 discovered: total_discovered,
                 probed: idx + 1,
-                total: total_discovered,
+                total: prepared_len,
                 current_file: item.rel_path.to_string_lossy().to_string(),
             });
         }
@@ -407,6 +465,7 @@ where
         });
     }
 
+    relay.flush();
     ImportScanResult {
         scan_id,
         queue_id: queue.id.clone(),
@@ -532,4 +591,98 @@ pub fn default_destination_root_for(input_paths: &[PathBuf]) -> String {
         .join("Media Shack Output")
         .to_string_lossy()
         .to_string()
+}
+
+#[cfg(test)]
+mod perf_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn scan_progress_coalesces_burst_and_keeps_phase_edges_and_final_count() {
+        let mut events = Vec::new();
+        let start = Instant::now();
+        let mut relay = ScanProgressRelay {
+            emit: |p: ImportScanProgress| events.push((p.phase, p.discovered, p.probed)),
+            last_sent: None,
+            pending: None,
+        };
+        for i in 1..=10_000 {
+            relay.push_at(
+                ImportScanProgress {
+                    phase: "discovering".into(),
+                    discovered: i,
+                    probed: 0,
+                    total: 0,
+                    current_file: String::new(),
+                },
+                start + Duration::from_micros(i as u64),
+            );
+        }
+        for (i, millis) in [(0, 11), (1, 60), (9_999, 120), (10_000, 130)] {
+            relay.push_at(
+                ImportScanProgress {
+                    phase: "loading".into(),
+                    discovered: 10_000,
+                    probed: i,
+                    total: 10_000,
+                    current_file: String::new(),
+                },
+                start + Duration::from_millis(millis),
+            );
+        }
+        relay.flush();
+        assert_eq!(
+            events,
+            [
+                ("discovering".into(), 1, 0),
+                ("discovering".into(), 10_000, 0),
+                ("loading".into(), 10_000, 0),
+                ("loading".into(), 10_000, 9_999),
+                ("loading".into(), 10_000, 10_000),
+            ]
+        );
+    }
+
+    #[test]
+    fn deferred_import_delivers_the_last_row_progress_through_the_scanner() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("input");
+        std::fs::create_dir(&input).unwrap();
+        for i in 0..7 {
+            std::fs::write(input.join(format!("file-{i}.mp4")), [i]).unwrap();
+        }
+        let output = dir.path().join("output");
+        let db = crate::db::Database::in_memory().unwrap();
+        let queue = db
+            .list_queues()
+            .unwrap()
+            .into_iter()
+            .find(|q| q.tab_type == TabType::Encode)
+            .unwrap();
+        let mut events = Vec::new();
+        let result = scan_import_paths_with_progress(
+            None,
+            &queue,
+            &[],
+            &[input],
+            false,
+            output.to_str(),
+            &Arc::new(AtomicBool::new(false)),
+            true,
+            |update| events.push(update),
+        );
+        assert!(!result.canceled);
+        assert_eq!(result.items.len(), 7);
+        assert!(events
+            .iter()
+            .any(|event| { event.phase == "preparing" && event.probed == 0 && event.total == 7 }));
+        assert!(events
+            .iter()
+            .any(|event| { event.phase == "preparing" && event.probed == 7 && event.total == 7 }));
+        let last = events.last().unwrap();
+        assert_eq!(last.phase, "loading");
+        assert_eq!(last.probed, 7);
+        assert_eq!(last.total, 7);
+    }
 }
