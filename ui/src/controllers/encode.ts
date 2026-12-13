@@ -18,6 +18,7 @@ import {
   errorGroupKey,
   fmtEncodeTime,
   fmtRatio,
+  fmtSizeChange,
   formatBitrateFilterLabel,
   formatDurFilterLabel,
   formatMinSizeLabel,
@@ -2223,8 +2224,8 @@ export function createEncodeController(ctx: AppContext) {
     return orderedJobs.map((job) => {
       const videoVariants = variantsBySource.get(job.source_path) || [];
       const variantIndex = videoVariants.findIndex((candidate) => candidate.id === job.id);
-      const variantPrefix = videoVariants.length > 1 && variantIndex >= 0
-        ? `#${runOrderByJobId.get(job.id) ?? "—"} · Variant ${variantIndex + 1}/${videoVariants.length} · `
+      const variantLabel = videoVariants.length > 1 && variantIndex >= 0
+        ? `#${runOrderByJobId.get(job.id) ?? "—"} · Variant ${variantIndex + 1}/${videoVariants.length}`
         : "";
       const info = jobVideoInfo(job);
       const knownOut = knownJobOutputBytes(job);
@@ -2244,24 +2245,29 @@ export function createEncodeController(ctx: AppContext) {
       const isChecked = ctx.checkedJobIds.has(job.id);
       const isSelectable = isEncodeSelectableJob(job);
       const isSelectedStatus = job.status === "listed" || (job.status === "canceled" && job.status_reason === "Not selected");
-      let status = `${variantPrefix}${statusLabel(job.status)}`;
+      let status = statusLabel(job.status);
+      let statusSummary: string | undefined;
+      let statusDetail = variantLabel;
       let statusClass = "";
-      if (progressEvent) status = `${variantPrefix}Encoding`;
+      if (progressEvent) status = "Encoding";
       else if (isReplaced) {
-        status = `${variantPrefix}Replaced`;
+        status = "Replaced";
         statusClass = "ok";
       } else if (job.status === "completed" && knownOut > 0) {
         const timeStr = fmtEncodeTime(job);
-        status = `${variantPrefix}Done ${fmtRatio(job.input_bytes, knownOut)} · ${fmtBytes(knownOut)}${timeStr ? ` · ${timeStr}` : ""}`;
+        status = `Done ${fmtRatio(job.input_bytes, knownOut)} · ${fmtBytes(knownOut)}${timeStr ? ` · ${timeStr}` : ""}`;
+        statusSummary = job.input_bytes ? `Done ${fmtSizeChange(job.input_bytes, knownOut)}` : "Done";
+        statusDetail ||= fmtBytes(knownOut) + (timeStr ? ` · ${timeStr}` : "");
         statusClass = "ok";
       } else if (["verifying", "publishing", "ready", "queued"].includes(job.status)) {
         statusClass = "active";
-        if (["ready", "queued"].includes(job.status)) status = compact ? "In Queue" : "In Queue";
+        if (["ready", "queued"].includes(job.status)) status = "In Queue";
       } else if (info.isPendingStats) status = "Computing stats…";
       else if (isSelectedStatus) {
         status = isChecked ? "Selected" : "Ready";
         statusClass = isChecked ? "active" : "";
       } else if (knownOut > 0 && (job.status === "completed" || job.status === "below_savings_target")) {
+        statusSummary = job.status === "below_savings_target" ? "Kept original" : status;
         status = `${status} · ${fmtRatio(job.input_bytes, knownOut)} · ${fmtBytes(knownOut)}`;
       } else {
         const cls = statusBadgeClass(job.status);
@@ -2279,7 +2285,9 @@ export function createEncodeController(ctx: AppContext) {
         actions.push({ id: "live", label: "Delta", title: "Open Delta Window (Original, Encoded & Delta)", className: "btn btn-sm btn-secondary" });
       }
       if (job.status === "completed") {
-        actions.push({ id: "show", label: "Show", title: "Open output in Finder", className: "btn btn-sm btn-secondary" });
+        if (job.destination_path) {
+          actions.push({ id: "show", label: "Show", title: isReplaced && job.destination_path === job.source_path ? "Show replaced file in file manager" : "Show output in file manager", className: "btn btn-sm btn-secondary" });
+        }
         const canReplaceOrig = job.cleanup_outcome !== "trashed" && Boolean(job.destination_path) && job.destination_path !== job.source_path;
         if (canReplaceOrig) {
           const largerThanOrig = isJobOutputLargerThanOriginal(job);
@@ -2298,6 +2306,7 @@ export function createEncodeController(ctx: AppContext) {
                 : pendingSiblingCount > 0
                   ? "Replace after variants finish"
                   : "Replace",
+            shortLabel: anyReplacing ? "Replacing…" : "Replace",
             title: selfReplacing
               ? "Replacing original with the completed output…"
               : siblingReplacing
@@ -2314,7 +2323,7 @@ export function createEncodeController(ctx: AppContext) {
                 : "btn btn-sm btn-replace-active",
             disabled: pendingSiblingCount > 0 || anyReplacing,
           });
-        } else {
+        } else if (!isReplaced || job.destination_path !== job.source_path) {
           const isReplacedOrig = job.output_mode === "replace_original" || job.destination_path === job.source_path;
           actions.push({ id: "replace-orig", label: "Replaced", title: isReplacedOrig ? "Original file has already been replaced" : "Original file already moved to Trash", className: "btn btn-sm btn-replace-done", disabled: true });
         }
@@ -2327,7 +2336,10 @@ export function createEncodeController(ctx: AppContext) {
         overflowActions.push({ id: "requeue", label: "Add to Queue with current setup", title: "Add another queue job for this file using current Queue Setup", className: "btn btn-sm btn-secondary" });
       }
       if (job.source_path && !job.source_path.startsWith("mock://")) {
-        actions.push({ id: "reveal-source", label: "Reveal Original", title: "Reveal original source file in file manager", className: "btn btn-ghost btn-sm row-finder-btn" });
+        // Show and Reveal Original open different targets except after an in-place replacement.
+        if (job.status !== "completed" || job.destination_path !== job.source_path) {
+          actions.push({ id: "reveal-source", label: "Reveal Original", title: "Reveal original source file in file manager", className: "btn btn-ghost btn-sm row-finder-btn" });
+        }
         if (!["probing", "encoding", "verifying", "publishing"].includes(job.status)) {
           overflowActions.push({ id: "reload-probe", label: "Reload ffprobe data", title: "Clear cached probe metadata and re-run ffprobe for this file", className: "btn btn-sm btn-secondary" });
           overflowActions.push({ id: "rename-source", label: "Rename Video on Disk…", title: "Rename the source video file on disk (F2)", className: "btn btn-sm btn-secondary" });
@@ -2418,7 +2430,9 @@ export function createEncodeController(ctx: AppContext) {
         expanded: ctx.expandedJobIds.has(job.id),
         visible: visibleIds.has(job.id),
         progress: progressEvent ? { percent, summary: progressParts.join(" · ") } : null,
-        status,
+        status: variantLabel ? `${variantLabel} · ${status}` : status,
+        statusSummary: statusSummary ?? status,
+        statusDetail,
         statusClass,
         selectionBadge: isSelectedStatus && !isReplaced && !info.isPendingStats,
         actions,

@@ -3,6 +3,7 @@
   import { flushSync, untrack } from 'svelte';
   import { showToast } from './chrome/chrome.svelte';
   import ProgressBar from './components/ProgressBar.svelte';
+  import { planVideoActions } from './encode/video-actions';
   import type { EncodeQueueRow, EncodeQueueSurfaceState, EncodeViewMode, MetricBarMode, TableColumnsConfig } from './encode-queue-types';
 
   type Props = EncodeQueueSurfaceState & {
@@ -85,6 +86,8 @@
   let ctxMenu = $state<{ x: number; y: number; rowId: string; batchIds: string[] } | null>(null);
   let masterInput: HTMLInputElement | undefined = $state();
   let tableElement: HTMLTableElement | undefined = $state();
+  // One observed header, not one layout read or observer per media row.
+  let actionWidth = $state(300);
   let hasVisibleRows = $derived(rows.some((row) => row.visible));
   let hasSelectableVisible = $derived(rows.some((row) => row.data.selectable && row.visible));
 
@@ -358,11 +361,17 @@
 
   function positionMenu(node: HTMLElement): void {
     positionElementBelowTrigger(node, openMenuTriggerEl);
+    if (document.activeElement === openMenuTriggerEl) {
+      node.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus({ preventScroll: true });
+    }
   }
 
   $effect(() => {
     if (!openMenuRowId && !ctxMenu) return;
-    const onScrollOrResize = () => closeMenu();
+    const onScrollOrResize = (event: Event) => {
+      if (event.target instanceof Element && event.target.closest('.qp-row-menu')) return;
+      closeMenu();
+    };
     window.addEventListener('scroll', onScrollOrResize, true);
     window.addEventListener('resize', onScrollOrResize);
     return () => {
@@ -379,7 +388,22 @@
   }
 
   function handleWindowKeydown(event: KeyboardEvent): void {
-    if (event.key === 'Escape' && (openMenuRowId || ctxMenu)) closeMenu();
+    if (!openMenuRowId && !ctxMenu) return;
+    if (event.key === 'Escape') {
+      const trigger = openMenuTriggerEl;
+      closeMenu();
+      trigger?.focus({ preventScroll: true });
+      return;
+    }
+    if (!(event.target instanceof HTMLButtonElement)) return;
+    const menu = event.target.closest('.qp-row-menu');
+    if (!menu || !['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
+    const items = Array.from(menu.querySelectorAll<HTMLButtonElement>('button:not(:disabled)'));
+    const step = event.key === 'ArrowUp' ? -1 : 1;
+    const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1
+      : (items.indexOf(event.target) + items.length + step) % items.length;
+    event.preventDefault();
+    items[next]?.focus();
   }
 </script>
 
@@ -557,7 +581,7 @@
           {#if !compact}<span class="col-resize-handle" data-resize-col={key} title="Drag to resize · Double-click to reset widths"></span>{/if}
         </th>
       {/each}
-      {#if compact}<th>Actions</th>{:else}<th class="col-th" style="text-align:right;">Actions<span class="col-resize-handle" data-resize-col="actions" title="Drag to resize · Double-click to reset widths"></span></th>{/if}
+      {#if compact}<th>Actions</th>{:else}<th class="col-th" style="text-align:right;" bind:offsetWidth={actionWidth}>Actions<span class="col-resize-handle" data-resize-col="actions" title="Drag to resize · Double-click to reset widths"></span></th>{/if}
     </tr>
   </thead>
   {#if virtualTopPx > 0}
@@ -673,13 +697,18 @@
             </div>
           {:else}
             {@const badgeLabel = row.selectionBadge ? (state.checked ? 'Selected' : 'Ready') : row.status}
-            <span class="badge"
-              class:badge-active={row.selectionBadge ? state.checked : row.statusClass === 'active'}
-              class:badge-ok={row.statusClass === 'ok'}
-              class:badge-warn={row.statusClass === 'warn'}
-              class:badge-err={row.statusClass === 'err'}
-              title={badgeLabel}
-            >{badgeLabel}</span>
+            <div class="tc-video-status" title={badgeLabel}>
+              <span class="badge"
+                class:badge-active={row.selectionBadge ? state.checked : row.statusClass === 'active'}
+                class:badge-ok={row.statusClass === 'ok'}
+                class:badge-warn={row.statusClass === 'warn'}
+                class:badge-err={row.statusClass === 'err'}
+                title={badgeLabel}
+              >{compact || row.selectionBadge ? badgeLabel : (row.statusSummary ?? badgeLabel)}</span>
+              {#if !compact && row.statusDetail}
+                <span class="tc-video-status-detail muted tabular-nums">{row.statusDetail}</span>
+              {/if}
+            </div>
           {/if}
         </td>{/if}
         <td data-col="actions" class:col-actions={!compact} class:tc-compact-actions={compact} style="text-align:right;">
@@ -692,31 +721,30 @@
               </button>
             {/each}
           {:else}
-            <div class="inline-row" style="justify-content:flex-end;gap:4px;flex-wrap:nowrap;min-width:0;">
-              <div class="row-actions-slot inline-row" style="justify-content:flex-end;gap:4px;flex-wrap:nowrap;flex:1;min-width:0;overflow:hidden;">
-                {#each row.actions.filter((a) => a.id !== 'remove') as action (action.id)}
-                  <button type="button" class={action.className} style="flex-shrink:0;" title={action.title} aria-label={action.title} disabled={Boolean(action.disabled)} data-row-action={action.id}>
-                    {#if action.id === 'reveal-source'}
-                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" /></svg>
-                    {:else}{action.label}{/if}
-                  </button>
-                {/each}
-              </div>
-              {#if row.overflowActions && row.overflowActions.length > 0}
-                <div class="qp-row-menu-wrap" style="flex-shrink:0;">
+            {@const plan = planVideoActions(row, actionWidth)}
+            <div class="tc-video-actions">
+              {#each plan.inline as { action, width } (action.id)}
+                <button type="button" class={action.className} style:width={`${width}px`} title={action.title} aria-label={action.title} disabled={Boolean(action.disabled)} data-row-action={action.id}>
+                  {#if action.id === 'reveal-source'}
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" /></svg>
+                  {:else}{action.shortLabel ?? action.label}{/if}
+                </button>
+              {/each}
+              {#if plan.overflow.length > 0}
+                <div class="qp-row-menu-wrap">
                   <button type="button" class="btn btn-sm btn-ghost qp-row-menu-trigger" aria-haspopup="menu" aria-expanded={openMenuRowId === row.id} aria-label={`More actions for ${row.name}`} title="More actions" onclick={(event) => { event.stopPropagation(); toggleRowMenu(row.id, event.currentTarget); }}>⋯</button>
                   {#if openMenuRowId === row.id}
                     <div class="qp-row-menu is-fixed" role="menu" use:positionMenu>
-                      {#each row.overflowActions as action (action.id)}
-                        <button type="button" role="menuitem" class="qp-row-menu-item" class:is-danger={action.id === 'remove'} title={action.title} data-row-action={action.id}>{action.label}</button>
+                      {#each plan.overflow as action (action.id)}
+                        <button type="button" role="menuitem" class="qp-row-menu-item" class:is-danger={action.id === 'delete-source'} title={action.title} disabled={Boolean(action.disabled)} data-row-action={action.id}>{action.label}</button>
                       {/each}
                     </div>
                   {/if}
                 </div>
               {/if}
-              {#each row.actions.filter((a) => a.id === 'remove') as action (action.id)}
-                <button type="button" class={action.className} style="flex-shrink:0;" title={action.title} aria-label={action.title} data-row-action={action.id}>{action.label}</button>
-              {/each}
+              {#if plan.remove}
+                <button type="button" class={plan.remove.className} title={plan.remove.title} aria-label={plan.remove.title} disabled={Boolean(plan.remove.disabled)} data-row-action={plan.remove.id}>{plan.remove.label}</button>
+              {/if}
             </div>
           {/if}
         </td>

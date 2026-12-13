@@ -28,9 +28,11 @@ export type EncodeQueueRow = {
   expanded: boolean;
   progress: { percent: number; summary: string } | null;
   status: string;
+  statusSummary?: string;
+  statusDetail?: string;
   statusClass: string;
   selectionBadge: boolean;
-  actions: { id: string; label: string; title: string; className: string; disabled?: boolean }[];
+  actions: { id: string; label: string; shortLabel?: string; title: string; className: string; disabled?: boolean }[];
   overflowActions: { id: string; label: string; title: string; className: string; disabled?: boolean }[];
   error: {
     message: string;

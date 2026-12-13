@@ -68,11 +68,15 @@ export function toByteArray(value: unknown): Uint8Array<ArrayBuffer> {
   return new Uint8Array(0);
 }
 
+export function fmtSizeChange(inp: number, out: number): string {
+  if (!inp || !out) return "—";
+  const pct = (1 - out / inp) * 100;
+  return `${pct >= 0 ? "-" : "+"}${Math.abs(pct).toFixed(0)}%`;
+}
+
 export function fmtRatio(inp: number, out: number): string {
   if (!inp || !out) return "—";
-  const r = inp / out;
-  const pct = ((1 - out / inp) * 100);
-  return `${r.toFixed(2)}:1 (${pct >= 0 ? "-" : "+"}${Math.abs(pct).toFixed(0)}%)`;
+  return `${(inp / out).toFixed(2)}:1 (${fmtSizeChange(inp, out)})`;
 }
 
 export function fmtEncodeTime(job: JobRecord): string {

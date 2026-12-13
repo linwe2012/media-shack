@@ -618,3 +618,30 @@ test('video presentation callbacks stop on teardown, and older WebViews skip unc
     else delete globalThis.cancelAnimationFrame;
   }
 });
+
+const { planVideoActions } = await server.ssrLoadModule('/src/encode/video-actions.ts');
+
+test('Videos actions fit at every saved column width and never silently lose a command', () => {
+  const action = id => ({ id, label: id, title: id, className: '', disabled: id === 'replace-orig' });
+  const ids = ['live', 'show', 'replace-orig', 'reveal-source', 'remove'];
+  const row = { actions: ids.map(action), overflowActions: ['requeue', 'delete-source'].map(action) };
+  for (let width = 116; width <= 820; width++) {
+    const { inline, overflow, remove } = planVideoActions(row, width);
+    const sizes = [...inline.map(a => a.width), 28, 28];
+    assert.ok(sizes.reduce((a, b) => a + b) + (sizes.length - 1) * 4 + 16 <= width);
+    const all = [...inline.map(a => a.action), ...overflow, remove];
+    assert.deepEqual(all.map(a => a.id).sort(), [...ids, 'requeue', 'delete-source'].sort());
+    assert.equal(all.find(a => a.id === 'replace-orig'), row.actions[2]);
+    assert.equal(remove.id, 'remove');
+  }
+  assert.deepEqual(planVideoActions(row, 300).inline.map(a => a.action.id), ids.slice(0, -1));
+  assert.deepEqual(planVideoActions(row, 116).overflow.map(a => a.id), ['live', 'show', 'replace-orig', 'requeue', 'delete-source']);
+});
+
+test('Videos reserve no destructive action for an active job and keep unfamiliar actions accessible', () => {
+  const row = { actions: [{ id: 'live' }, { id: 'future-action' }], overflowActions: [] };
+  const { inline, overflow, remove } = planVideoActions(row, 116);
+  assert.deepEqual(inline.map(a => a.action.id), ['live']);
+  assert.deepEqual(overflow, [row.actions[1]]);
+  assert.equal(remove, undefined);
+});
