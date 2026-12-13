@@ -55,6 +55,13 @@ pub struct StartQueueResponse {
     pub consent_jobs: Vec<JobRecord>,
     pub consent_total_bytes: u64,
     pub destination_root: Option<String>,
+    /// IDs from the request, not the newly-created IDs of cloned variants.
+    /// Empty until the user has confirmed any required cleanup consent.
+    #[serde(default)]
+    pub accepted_input_ids: Vec<String>,
+    /// Aligned one-to-one with skipped_errors, including preflight failures.
+    #[serde(default)]
+    pub skipped_input_ids: Vec<String>,
     #[serde(default)]
     pub skipped_errors: Vec<String>,
 }

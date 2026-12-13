@@ -1,3 +1,4 @@
+import { reportEnqueue } from "./enqueue-result";
 import type {
   CompatOverrides,
   EncodeRecipe,
@@ -934,14 +935,13 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
           label: "Keep originals (recommended)",
           cls: "btn btn-primary",
           onClick: async () => {
-            await ctx.invoke("update_queue_settings", {
-              queueId: q.id,
-              patch: { ...q, cleanup_policy: "keep_originals" },
-            });
+            if (ctx.activeQueue()?.id !== q.id) throw new Error("Queue changed. Re-open the confirmation.");
+            await ctx.patchActiveQueueSettings((patch) => { patch.cleanup_policy = "keep_originals"; }, q.id);
             ctx.closeModal();
-            await ctx.invoke("enqueue_jobs", { queueId: q.id, jobIds, startNow: true, consentConfirmed: false });
-            jobIds.forEach((id) => ctx.checkedJobIds.delete(id));
-            showToast(`Added ${jobIds.length} video${jobIds.length === 1 ? "" : "s"} to the Encode Queue — processing started.`, "success");
+            const result = await ctx.invoke<StartQueueResponse>("enqueue_jobs", {
+              queueId: q.id, jobIds, startNow: true, consentConfirmed: false,
+            });
+            reportEnqueue(ctx, result);
           },
         },
         {
@@ -949,9 +949,10 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
           cls: "btn btn-danger",
           onClick: async () => {
             ctx.closeModal();
-            await ctx.invoke("enqueue_jobs", { queueId: q.id, jobIds, startNow: true, consentConfirmed: true });
-            jobIds.forEach((id) => ctx.checkedJobIds.delete(id));
-            showToast(`Added ${jobIds.length} video${jobIds.length === 1 ? "" : "s"} to the Encode Queue — processing started.`, "success");
+            const result = await ctx.invoke<StartQueueResponse>("enqueue_jobs", {
+              queueId: q.id, jobIds, startNow: true, consentConfirmed: true,
+            });
+            reportEnqueue(ctx, result);
           },
         },
       ]

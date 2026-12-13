@@ -782,23 +782,18 @@ impl AppService {
             .ok_or_else(|| "Queue not found".to_string())?;
         apply_output_regex_to_stem("check", &q.output_config)?;
         let (_, ffprobe_opt) = self.tool_paths();
-        let all_jobs = self.scheduler.db.list_all_jobs()?;
-        let mut reserved: HashSet<String> = all_jobs
-            .iter()
-            .map(|j| j.destination_path.to_ascii_lowercase())
-            .collect();
-        let id_filter: Option<HashSet<&str>> =
-            job_ids.map(|v| v.iter().map(|s| s.as_str()).collect());
+        let mut reserved = self.scheduler.db.list_all_destination_paths()?;
+        let mut jobs = match job_ids {
+            Some(ids) => self.scheduler.db.list_jobs_by_ids(ids)?,
+            None => self.scheduler.db.list_jobs_for_queue(queue_id)?,
+        };
+        // The chunked ID query is unordered; retain deterministic suffix allocation.
+        jobs.sort_by(|a, b| a.position.cmp(&b.position).then_with(|| a.id.cmp(&b.id)));
+        jobs.dedup_by(|a, b| a.id == b.id);
         let mut updated = 0usize;
-
-        for mut job in self.scheduler.db.list_jobs_for_queue(queue_id)? {
-            if job.status == JobStatus::Listed || !job.status.is_pending_editable() {
+        for mut job in jobs {
+            if job.queue_id != queue_id || !job.status.accepts_waiting_settings() {
                 continue;
-            }
-            if let Some(ref set) = id_filter {
-                if !set.contains(job.id.as_str()) {
-                    continue;
-                }
             }
             apply_queue_config_to_job(
                 &q,

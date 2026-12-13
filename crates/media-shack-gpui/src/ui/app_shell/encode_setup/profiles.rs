@@ -6,8 +6,54 @@ use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use std::sync::Arc;
 
 impl MediaShackApp {
+    fn apply_waiting_ids(
+        &mut self,
+        queue_id: String,
+        ids: Arc<Vec<String>>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.transcode.applying_waiting || self.active_queue_id() != queue_id {
+            return;
+        }
+        if ids.is_empty() {
+            self.set_error("Select a waiting job or clear your selection.");
+            cx.notify();
+            return;
+        }
+        if !self.flush_active_tab_setup_sync(Some(&queue_id), cx) {
+            return;
+        }
+        self.transcode.applying_waiting = true;
+        self.set_status(format!("Applying settings to {} waiting job(s)…", ids.len()));
+        cx.notify();
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let target = queue_id.clone();
+            let result = cx.background_executor().spawn(async move {
+                backend.apply_queue_settings_to_waiting(&target, Some(ids.as_slice()))
+            }).await;
+            let _ = this.update(cx, |app, cx| {
+                app.transcode.applying_waiting = false;
+                match result {
+                    Ok(n) => app.set_status(format!("Applied queue settings to {n} waiting job(s).")),
+                    Err(e) => app.set_error(e),
+                }
+                app.reload_meta_only(cx);
+                app.ensure_tab_rows_loaded(&queue_id, true, cx);
+                app.ensure_queue_jobs_loaded(&queue_id, true, cx);
+                if app.active_queue_id() == queue_id {
+                    if let Some(id) = app.transcode.detail_job_id.clone() {
+                        app.reload_detail_job(&id, cx);
+                    }
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
     pub(super) fn render_encode_setup_profile_card(
         &self,
         tab: &QueueTab,
@@ -18,7 +64,24 @@ impl MediaShackApp {
             .as_ref()
             .map(|m| m.profiles.clone())
             .unwrap_or_default();
-        let waiting_count = self.filter.cached_ready_count;
+        // The label and the click share the same immutable set. Never expand
+        // a selection containing only completed/active jobs to the whole queue.
+        let checked = &self.transcode.queue_checked_ids;
+        let waiting = &self.filter.cached_waiting_ids;
+        let targets = if checked.is_empty() {
+            waiting.clone()
+        } else {
+            Arc::new(waiting.iter().filter(|id| checked.contains(*id)).cloned().collect())
+        };
+        let apply_label = if self.transcode.applying_waiting {
+            "Applying…".to_string()
+        } else if checked.is_empty() {
+            format!("Apply to Waiting ({})", targets.len())
+        } else if targets.is_empty() {
+            "No editable selection".to_string()
+        } else {
+            format!("Apply to Selected ({})", targets.len())
+        };
         let qid_apply_waiting = tab.id.clone();
         let qid_cycle_profile = tab.id.clone();
         let current_pid = tab.profile_id.clone();
@@ -58,7 +121,7 @@ impl MediaShackApp {
                             .items_center()
                             .min_w_0()
                             .gap(px(4.0))
-                            .when(waiting_count > 0, |row| {
+                            .when(self.transcode.queue_view_active && !waiting.is_empty(), |row| {
                                 row.child(
                                     div()
                                         .id("btn-apply-waiting")
@@ -73,42 +136,11 @@ impl MediaShackApp {
                                         .text_color(Palette::accent_text())
                                         .font_weight(FontWeight::MEDIUM)
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.flush_active_tab_setup_sync(
-                                                Some(&qid_apply_waiting),
-                                                cx,
+                                            this.apply_waiting_ids(
+                                                qid_apply_waiting.clone(), targets.clone(), cx,
                                             );
-                                            match this
-                                                .backend
-                                                .apply_recipe_to_waiting_jobs(&qid_apply_waiting)
-                                            {
-                                                Ok(n) => {
-                                                    this.set_status(format!(
-                                                        "Applied queue settings to {n} waiting item(s)."
-                                                    ));
-                                                    this.reload_meta_only(cx);
-                                                    this.ensure_tab_rows_loaded(
-                                                        &qid_apply_waiting,
-                                                        true,
-                                                        cx,
-                                                    );
-                                                    this.ensure_queue_jobs_loaded(
-                                                        &qid_apply_waiting,
-                                                        true,
-                                                        cx,
-                                                    );
-                                                    if let Some(did) =
-                                                        this.transcode.detail_job_id.clone()
-                                                    {
-                                                        this.reload_detail_job(&did, cx);
-                                                    }
-                                                }
-                                                Err(e) => {
-                                                    this.set_error(e);
-                                                    cx.notify();
-                                                }
-                                            }
                                         }))
-                                        .child(format!("Apply to Waiting ({waiting_count})")),
+                                        .child(apply_label),
                                 )
                             })
                             .child(

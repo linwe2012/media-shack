@@ -1,3 +1,4 @@
+import { reportEnqueue } from "./enqueue-result";
 import type {
   JobRecord,
   OutputConfig,
@@ -848,14 +849,7 @@ export function createModalsController(ctx: AppContext): ModalsController {
       if (resp && resp.requires_cleanup_consent) {
         ctx.openEnqueueConsentModal(q, resp, jobIds);
       } else {
-        jobIds.forEach((id) => {
-          ctx.checkedJobIds.delete(id);
-          ctx.queueCheckedIds.delete(id);
-        });
-        showToast(
-          `Added ${jobIds.length} video${jobIds.length === 1 ? "" : "s"} to the Encode Queue with current setup.`,
-          "success"
-        );
+        reportEnqueue(ctx, resp);
       }
     } catch (err) {
       showToast(String(err), "warn");

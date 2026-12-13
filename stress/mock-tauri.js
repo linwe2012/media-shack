@@ -459,7 +459,10 @@
         snapshot.tab_job_summaries["queue-main"] = buildTabSummary("queue-main", mainJobs);
       }
       fire("snapshot_changed");
-      return { started: true, needs_consent: false, enqueued_count: ids.length };
+      return {
+        started: true, requires_cleanup_consent: false, accepted_input_ids: Array.from(idSet),
+        skipped_input_ids: [], skipped_errors: [], enqueued_count: idSet.size,
+      };
     }
     if (command === "start_queue" || command === "resume_queue") {
       const q = queues.find((x) => x.id === args.queueId);

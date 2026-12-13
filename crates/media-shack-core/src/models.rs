@@ -730,6 +730,11 @@ impl JobStatus {
         )
     }
 
+    /// Existing waiting jobs only. Listed imports use setup on their next enqueue.
+    pub fn accepts_waiting_settings(self) -> bool {
+        self != Self::Listed && self.is_pending_editable()
+    }
+
     pub fn is_retryable(self) -> bool {
         matches!(
             self,

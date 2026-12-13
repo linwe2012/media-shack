@@ -270,6 +270,7 @@ impl MediaShackApp {
         self.filter.cached_filtered_indices.clear();
         self.filter.cached_active_count = 0;
         self.filter.cached_ready_count = 0;
+        self.filter.cached_waiting_ids = Default::default();
         self.filter.cached_explore_counts = (0, 0, 0, 0, 0);
         self.filter.cached_total_bytes = 0;
         self.filter.cached_max_bytes = 1;
@@ -331,6 +332,7 @@ impl MediaShackApp {
         let include_any = self.filter.text_include_match == TextIncludeMatch::Any;
         let mut indices = Vec::with_capacity(rows.len());
         let mut ready_count = 0usize;
+        let mut waiting_ids = Vec::new();
         let mut modern_count = 0usize;
         let (mut c_all, mut c_unrev, mut c_comp, mut c_prot, mut c_rep) = (0, 0, 0, 0, 0);
         let (mut cc_h264, mut cc_av1, mut cc_hevc, mut cc_prores) = (0, 0, 0, 0);
@@ -344,6 +346,9 @@ impl MediaShackApp {
         for (ix, j) in rows.iter().enumerate() {
             if sel_id == Some(j.id.as_str()) {
                 self.selected_job_index = Some(ix);
+            }
+            if j.status.accepts_waiting_settings() {
+                waiting_ids.push(j.id.clone());
             }
             if matches!(j.status, JobStatus::Ready | JobStatus::Queued) {
                 ready_count += 1;
@@ -637,6 +642,7 @@ impl MediaShackApp {
         self.filter.cached_filtered_indices = indices;
         self.filter.cached_active_count = rows.len();
         self.filter.cached_ready_count = ready_count;
+        self.filter.cached_waiting_ids = std::sync::Arc::new(waiting_ids);
         self.filter.cached_modern_count = modern_count;
         self.filter.cached_explore_counts = (c_all, c_unrev, c_comp, c_prot, c_rep);
         self.filter.cached_codec_counts = (cc_h264, cc_av1, cc_hevc, cc_prores);

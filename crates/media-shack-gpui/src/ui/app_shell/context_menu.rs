@@ -829,7 +829,9 @@ impl MediaShackApp {
                     false,
                     move |this, _, cx| {
                         let qid = this.active_queue_id();
-                        this.flush_active_tab_setup_sync(Some(&qid), cx);
+                        if !this.flush_active_tab_setup_sync(Some(&qid), cx) {
+                            return;
+                        }
                         match this.backend.transcode_enqueue_from_catalog(&qid, &k_send) {
                             Ok(n) => {
                                 this.set_status(format!(
@@ -898,7 +900,9 @@ impl MediaShackApp {
             false,
             move |this, _, cx| {
                 let qid = this.active_queue_id();
-                this.flush_active_tab_setup_sync(Some(&qid), cx);
+                if !this.flush_active_tab_setup_sync(Some(&qid), cx) {
+                    return;
+                }
                 match this
                     .backend
                     .transcode_enqueue_from_catalog(&qid, std::slice::from_ref(&fk_send))

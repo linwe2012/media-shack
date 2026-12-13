@@ -41,6 +41,9 @@ export interface ImportScanResult {
 export interface StartQueueResponse {
   started: boolean;
   requires_cleanup_consent: boolean;
+  accepted_input_ids: string[];
+  skipped_input_ids: string[];
+  skipped_errors: string[];
   consent_batch_id: string | null;
   consent_jobs: JobRecord[];
   consent_total_bytes: number;

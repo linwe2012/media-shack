@@ -425,8 +425,7 @@ pub fn enqueue_jobs_in_db(
     let mut q = db
         .get_queue(queue_id)?
         .ok_or_else(|| "Tab not found".to_string())?;
-    let sel_set: HashSet<String> = job_ids.iter().cloned().collect();
-    if sel_set.is_empty() {
+    if job_ids.is_empty() {
         return Err("Select at least one video to add to the Queue.".to_string());
     }
 
@@ -491,8 +490,13 @@ pub fn enqueue_jobs_in_db(
     }
     let mut staged_candidates: Vec<(String, JobRecord)> = Vec::new();
     let mut blocked_reasons: Vec<String> = Vec::new();
+    let mut skipped_input_ids = Vec::new();
+    let mut processed = HashSet::with_capacity(job_ids.len());
 
     for jid in job_ids {
+        if !processed.insert(jid.as_str()) {
+            continue;
+        }
         let Some(existing) = selected_map.get(jid) else {
             continue;
         };
@@ -522,6 +526,8 @@ pub fn enqueue_jobs_in_db(
                     | JobStatus::NeedsAttention
             )
         {
+            skipped_input_ids.push(jid.clone());
+            blocked_reasons.push(format!("{}: not eligible to enqueue", existing.source_rel_path));
             continue;
         }
         let mut updated = existing.clone();
@@ -547,6 +553,7 @@ pub fn enqueue_jobs_in_db(
             let resolved = match resolve_requeue_source_for_job(existing) {
                 Ok(r) => r,
                 Err(msg) => {
+                    skipped_input_ids.push(jid.clone());
                     blocked_reasons.push(msg);
                     continue;
                 }
@@ -579,13 +586,12 @@ pub fn enqueue_jobs_in_db(
             && updated.plan.as_ref().map(|p| p.is_ready).unwrap_or(false)
         {
             staged_candidates.push((jid.clone(), updated));
-        } else if let Some(reason) = updated.error_message.or_else(|| {
-            updated
-                .plan
-                .as_ref()
-                .and_then(|p| p.issues.first().map(|i| i.summary.clone()))
-        }) {
-            blocked_reasons.push(reason);
+        } else {
+            let reason = updated.error_message.or_else(|| {
+                updated.plan.as_ref()?.issues.first().map(|i| i.summary.clone())
+            }).unwrap_or_else(|| "No ready stream plan. Check media and retry.".to_string());
+            skipped_input_ids.push(jid.clone());
+            blocked_reasons.push(format!("{}: {reason}", updated.source_rel_path));
         }
     }
 
@@ -616,26 +622,20 @@ pub fn enqueue_jobs_in_db(
         }
     }
 
-    apply_output_regex_to_stem("check", &q.output_config)?;
     let mut seen_dirs: HashMap<PathBuf, DestinationCapabilities> = HashMap::new();
     let mut valid_candidates: Vec<(String, JobRecord)> = Vec::with_capacity(staged_candidates.len());
     for (orig_id, candidate) in staged_candidates {
         match validate_single_job_preflight(&candidate, &mut seen_dirs) {
             Ok(()) => valid_candidates.push((orig_id, candidate)),
-            Err(reason) => blocked_reasons.push(reason),
+            Err(reason) => {
+                skipped_input_ids.push(orig_id);
+                blocked_reasons.push(reason);
+            }
         }
     }
     let staged_candidates = valid_candidates;
 
-    let candidate_ids: Vec<String> = staged_candidates
-        .iter()
-        .map(|(_, j)| j.id.clone())
-        .collect();
-    if candidate_ids.is_empty()
-        && !jobs.iter().any(|j| {
-            sel_set.contains(&j.id) && matches!(j.status, JobStatus::Ready | JobStatus::Queued)
-        })
-    {
+    if staged_candidates.is_empty() {
         return Err(blocked_reasons.into_iter().next().unwrap_or_else(|| {
             "No checked ready videos could be added to the Queue.".to_string()
         }));
@@ -656,11 +656,10 @@ pub fn enqueue_jobs_in_db(
             )
             .collect();
         if !unconsented.is_empty() {
+            let order: HashMap<&str, usize> = job_ids.iter().enumerate()
+                .map(|(i, id)| (id.as_str(), i)).collect();
             unconsented.sort_by_key(|(orig_id, _)| {
-                job_ids
-                    .iter()
-                    .position(|id| id == orig_id)
-                    .unwrap_or(usize::MAX)
+                order.get(orig_id.as_str()).copied().unwrap_or(usize::MAX)
             });
             let consent_jobs: Vec<JobRecord> = unconsented.into_iter().map(|(_, j)| j).collect();
             let total_bytes = consent_jobs.iter().map(|j| j.input_bytes).sum();
@@ -672,6 +671,8 @@ pub fn enqueue_jobs_in_db(
                     consent_jobs,
                     consent_total_bytes: total_bytes,
                     destination_root: q.destination_root,
+                    accepted_input_ids: Vec::new(),
+                    skipped_input_ids,
                     skipped_errors: blocked_reasons,
                 },
                 Vec::new(),
@@ -683,7 +684,10 @@ pub fn enqueue_jobs_in_db(
     let _ = repair_aliased_template_destinations(db, &q, &mut jobs)?;
 
     let mut updated_ids = Vec::with_capacity(staged_candidates.len());
-    for (next_pos, (_, mut updated)) in (start_pos..).zip(staged_candidates) {
+    let mut accepted_input_ids = Vec::with_capacity(staged_candidates.len());
+    let mut job_indexes: HashMap<String, usize> = jobs.iter().enumerate()
+        .map(|(index, job)| (job.id.clone(), index)).collect();
+    for (next_pos, (input_id, mut updated)) in (start_pos..).zip(staged_candidates) {
         updated.status = JobStatus::Ready;
         updated.status_reason = None;
         updated.error_stage = None;
@@ -696,9 +700,11 @@ pub fn enqueue_jobs_in_db(
         updated.updated_at = now;
         db.upsert_job(&updated)?;
         updated_ids.push(updated.id.clone());
-        if let Some(slot) = jobs.iter_mut().find(|x| x.id == updated.id) {
-            *slot = updated;
+        accepted_input_ids.push(input_id);
+        if let Some(&index) = job_indexes.get(&updated.id) {
+            jobs[index] = updated;
         } else {
+            job_indexes.insert(updated.id.clone(), jobs.len());
             jobs.push(updated);
         }
     }
@@ -731,6 +737,8 @@ pub fn enqueue_jobs_in_db(
             consent_jobs: Vec::new(),
             consent_total_bytes: 0,
             destination_root: q.destination_root,
+            accepted_input_ids,
+            skipped_input_ids,
             skipped_errors: blocked_reasons,
         },
         updated_ids,

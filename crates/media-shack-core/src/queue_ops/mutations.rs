@@ -119,6 +119,8 @@ pub fn start_queue_in_scheduler(
                 consent_jobs: unconsented,
                 consent_total_bytes: total_bytes,
                 destination_root: q.destination_root.clone(),
+                accepted_input_ids: Vec::new(),
+                skipped_input_ids: Vec::new(),
                 skipped_errors: Vec::new(),
             });
         }
@@ -144,6 +146,8 @@ pub fn start_queue_in_scheduler(
         consent_jobs: Vec::new(),
         consent_total_bytes: 0,
         destination_root: q.destination_root,
+        accepted_input_ids: Vec::new(),
+        skipped_input_ids: Vec::new(),
         skipped_errors: Vec::new(),
     })
 }
@@ -463,6 +467,8 @@ pub fn start_all_ready_queues_in_scheduler(
             destination_root: candidate_queues
                 .first()
                 .and_then(|(q, _)| q.destination_root.clone()),
+            accepted_input_ids: Vec::new(),
+            skipped_input_ids: Vec::new(),
             skipped_errors: Vec::new(),
         });
     }
@@ -496,6 +502,8 @@ pub fn start_all_ready_queues_in_scheduler(
         consent_jobs: Vec::new(),
         consent_total_bytes: 0,
         destination_root: None,
+        accepted_input_ids: Vec::new(),
+        skipped_input_ids: Vec::new(),
         skipped_errors: Vec::new(),
     })
 }

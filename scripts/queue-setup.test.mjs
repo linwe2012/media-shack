@@ -139,3 +139,14 @@ test('Apply does not broaden an ineligible selection to other jobs', async () =>
   assert.equal(f.persisted.queues[0].recipe.crf, 23);
 });
 
+test('partial enqueue clears accepted inputs only; skipped rows remain checked', async () => {
+  const { reportEnqueue } = await server.ssrLoadModule('/src/controllers/enqueue-result.ts');
+  const ctx = { checkedJobIds: new Set(['a', 'b']), queueCheckedIds: new Set(['a', 'b']) };
+  reportEnqueue(ctx, {
+    started: true, accepted_input_ids: ['a'], skipped_input_ids: ['b'], skipped_errors: ['Needs a stream'],
+  });
+  assert.deepEqual([...ctx.checkedJobIds], ['b']);
+  assert.deepEqual([...ctx.queueCheckedIds], ['b']);
+  assert.equal(chromeState.toasts.at(-1).tone, 'warn');
+  assert.match(chromeState.toasts.at(-1).message, /Queued 1, skipped 1.*Needs a stream/);
+});

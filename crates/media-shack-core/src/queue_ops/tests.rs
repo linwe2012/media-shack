@@ -214,6 +214,26 @@ fn check_preflight_catches_invalid_regex() {
 }
 
 #[test]
+fn enqueue_mixed_inputs_reports_real_counts_and_preserves_skips() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path()).unwrap();
+    let q = seed_queue(&db, dir.path());
+    let valid = seed_job(&db, dir.path(), &q.id, "ready.mp4", JobStatus::Listed);
+    let mut blocked = seed_job(&db, dir.path(), &q.id, "blocked.mp4", JobStatus::Listed);
+    blocked.probe = None;
+    blocked.plan = None;
+    db.upsert_job(&blocked).unwrap();
+    let ids = vec![valid.id.clone(), blocked.id.clone(), valid.id.clone()];
+    let (resp, updated) = enqueue_jobs_in_db(&db, None, &q.id, &ids, None).unwrap();
+    assert!(resp.started);
+    assert_eq!(updated, vec![valid.id.clone()]);
+    assert_eq!(resp.accepted_input_ids, vec![valid.id]);
+    assert_eq!(resp.skipped_input_ids, vec![blocked.id.clone()]);
+    assert_eq!(resp.skipped_errors.len(), 1);
+    assert_eq!(db.get_job(&blocked.id).unwrap().unwrap().status, JobStatus::Listed);
+}
+
+#[test]
 fn enqueue_skips_unprobed_job_without_plan() {
     let dir = temp_test_dir("no_plan");
     let db = Database::open(&dir).unwrap();

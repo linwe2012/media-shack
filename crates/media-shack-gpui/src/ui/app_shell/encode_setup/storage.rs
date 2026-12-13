@@ -353,7 +353,11 @@ impl MediaShackApp {
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.run_active_preflight_check(cx);
                                             }))
-                                            .child("Check Preflight"),
+                                            .child(if self.transcode.preflight_in_flight {
+                                                "Checking…"
+                                            } else {
+                                                "Check Preflight"
+                                            }),
                                     )
                             })
                             .when_some(self.transcode.preflight_report.as_ref(), |d, rep| {

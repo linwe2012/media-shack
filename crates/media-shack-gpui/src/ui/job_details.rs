@@ -2,7 +2,7 @@ use super::app_shell::{format_bytes_pub, format_duration_pub, MediaShackApp};
 use crate::db::JobRowSummary;
 use crate::models::{
     CleanupOutcome, CompatIssue, CompatIssueKind, CompatOverrides, ContainerFormat, EncodeRecipe,
-    JobRecord, JobStatus, PresetFamily, TrackAction,
+    JobRecord, JobStatus, OutputConfig, PresetFamily, TrackAction,
 };
 use crate::queue_ops::PendingJobPatch;
 use crate::ui::components::{detail_pill_btn, lucide_icon};
@@ -473,7 +473,9 @@ impl MediaShackApp {
         consent_confirmed: Option<bool>,
         cx: &mut Context<Self>,
     ) {
-        self.flush_active_tab_setup_sync(Some(queue_id), cx);
+        if !self.flush_active_tab_setup_sync(Some(queue_id), cx) {
+            return;
+        }
         match self
             .backend
             .enqueue_jobs(queue_id, job_ids, consent_confirmed)
@@ -486,10 +488,21 @@ impl MediaShackApp {
                         job_ids: job_ids.to_vec(),
                     });
                 } else {
-                    self.set_status(format!(
-                        "Queued {} job(s) and started encoding.",
-                        job_ids.len()
-                    ));
+                    if self.active_queue_id() == queue_id {
+                        for id in &resp.accepted_input_ids {
+                            self.transcode.queue_checked_ids.remove(id);
+                            self.selected_ids.remove(id);
+                        }
+                        self.persist_selected_ids();
+                    }
+                    let accepted = resp.accepted_input_ids.len();
+                    if let Some(reason) = resp.skipped_errors.first() {
+                        self.set_error(format!(
+                            "Queued {accepted}, skipped {}. {reason}", resp.skipped_input_ids.len()
+                        ));
+                    } else {
+                        self.set_status(format!("Queued {accepted} job(s)."));
+                    }
                     self.reload_meta_only(cx);
                     self.ensure_tab_rows_loaded(queue_id, true, cx);
                 }
@@ -505,7 +518,9 @@ impl MediaShackApp {
         consent_confirmed: Option<bool>,
         cx: &mut Context<Self>,
     ) {
-        self.flush_active_tab_setup_sync(Some(queue_id), cx);
+        if !self.flush_active_tab_setup_sync(Some(queue_id), cx) {
+            return;
+        }
         match self.backend.start_queue(queue_id, consent_confirmed) {
             Ok(resp) => {
                 if resp.requires_cleanup_consent {
@@ -528,7 +543,9 @@ impl MediaShackApp {
         consent_confirmed: Option<bool>,
         cx: &mut Context<Self>,
     ) {
-        self.flush_active_tab_setup_sync(None, cx);
+        if !self.flush_active_tab_setup_sync(None, cx) {
+            return;
+        }
         match self.backend.start_all_ready_queues(consent_confirmed) {
             Ok(resp) => {
                 if resp.requires_cleanup_consent {
@@ -547,10 +564,11 @@ impl MediaShackApp {
         cx.notify();
     }
 
-    pub(super) fn run_active_preflight_check(&mut self, cx: &mut Context<Self>) {
-        let Some(tab) = self.active_tab().cloned() else {
-            return;
-        };
+    fn current_preflight_inputs(
+        &self,
+        cx: &Context<Self>,
+    ) -> Option<(String, OutputConfig, Option<String>)> {
+        let tab = self.active_tab()?;
         let tmpl = self.transcode.output_tmpl_input.read(cx).value().trim().to_string();
         let rx_f = self.transcode.regex_find_input.read(cx).value().trim().to_string();
         let rx_r = self.transcode.regex_replace_input.read(cx).value().to_string();
@@ -558,31 +576,53 @@ impl MediaShackApp {
         cfg.path_template = if tmpl.is_empty() { None } else { Some(tmpl) };
         cfg.regex_find = if rx_f.is_empty() { None } else { Some(rx_f) };
         cfg.regex_replace = if rx_r.is_empty() { None } else { Some(rx_r) };
-        match self
-            .backend
-            .check_queue_preflight(&tab.id, Some(cfg), tab.destination_root.clone())
-        {
-            Ok(report) => {
-                if report.ok {
-                    self.set_status(format!(
-                        "Preflight passed ({} preview item(s), {} warning(s)).",
-                        report.previews.len(),
-                        report.warnings.len()
-                    ));
-                } else {
-                    self.set_error(
-                        report
-                            .blocking_errors
-                            .first()
-                            .cloned()
-                            .unwrap_or_else(|| "Preflight check failed.".to_string()),
-                    );
-                }
-                self.transcode.preflight_report = Some(report);
-            }
-            Err(err) => self.set_error(err),
+        Some((tab.id.clone(), cfg, tab.destination_root.clone()))
+    }
+
+    pub(super) fn run_active_preflight_check(&mut self, cx: &mut Context<Self>) {
+        if self.transcode.preflight_in_flight {
+            return;
         }
+        let Some(inputs) = self.current_preflight_inputs(cx) else {
+            return;
+        };
+        self.transcode.preflight_report = None;
+        self.transcode.preflight_in_flight = true;
+        self.set_status("Checking output paths…");
         cx.notify();
+        let backend = self.backend.clone();
+        let (queue_id, cfg, root) = inputs.clone();
+        let sequence = self.transcode.tab_commit_seq;
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move {
+                backend.check_queue_preflight(&queue_id, Some(cfg), root)
+            }).await;
+            let _ = this.update(cx, |app, cx| {
+                app.transcode.preflight_in_flight = false;
+                if app.transcode.tab_commit_seq != sequence
+                    || app.current_preflight_inputs(cx).as_ref() != Some(&inputs)
+                {
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(report) => {
+                        if report.ok {
+                            app.set_status(format!(
+                                "Preflight passed ({} preview item(s), {} warning(s)).",
+                                report.previews.len(), report.warnings.len()
+                            ));
+                        } else {
+                            app.set_error(report.blocking_errors.first().cloned()
+                                .unwrap_or_else(|| "Preflight check failed.".to_string()));
+                        }
+                        app.transcode.preflight_report = Some(report);
+                    }
+                    Err(err) => app.set_error(err),
+                }
+                cx.notify();
+            });
+        }).detach();
     }
 
     pub(super) fn render_job_record_detail_sections(

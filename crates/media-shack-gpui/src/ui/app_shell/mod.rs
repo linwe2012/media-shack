@@ -824,6 +824,7 @@ impl MediaShackApp {
                 cached_filtered_indices: Vec::new(),
                 cached_active_count: 0,
                 cached_ready_count: 0,
+                cached_waiting_ids: Arc::new(Vec::new()),
                 cached_modern_count: 0,
                 cached_explore_counts: (0, 0, 0, 0, 0),
                 cached_codec_counts: (0, 0, 0, 0),
@@ -888,6 +889,8 @@ impl MediaShackApp {
                 queue_checked_ids: HashSet::new(),
                 queue_checked_anchor: None,
                 preflight_report: None,
+                preflight_in_flight: false,
+                applying_waiting: false,
                 job_edit_id: None,
                 job_edit_dest_input,
                 job_edit_custom_flags_input,
@@ -1766,7 +1769,7 @@ impl MediaShackApp {
         &mut self,
         queue_id: Option<&str>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let active_qid = self.active_queue_id();
         let target_is_active = queue_id.is_none_or(|qid| qid == active_qid);
         if target_is_active && !active_qid.is_empty() {
@@ -1828,10 +1831,14 @@ impl MediaShackApp {
                     }
                 }
                 Err(err) => {
+                    self.transcode.pending_tab_update = Some((tab_to_flush.id.clone(), tab_to_flush));
                     self.set_error(err);
+                    cx.notify();
+                    return false;
                 }
             }
         }
+        true
     }
 
     pub(in crate::ui) fn sync_crf_slider_from_active_tab(&mut self, cx: &mut Context<Self>) {
