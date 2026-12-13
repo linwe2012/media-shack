@@ -166,7 +166,7 @@ pub(in crate::ui) fn compat_quick_fixes_for_issue_with_recipe(
             }
             if !eff.allow_hdr_encode
                 && !eff.tonemap_hdr_to_sdr
-                && iss.details.contains("HDR")
+                && iss.summary.contains("HDR")
             {
                 out.push(CompatQuickFix::TonemapHdrToSdr);
                 out.push(CompatQuickFix::AllowHdrEncode);

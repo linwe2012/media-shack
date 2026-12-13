@@ -911,7 +911,7 @@
               <div><strong>{iss.summary}</strong> — {iss.details}</div>
               {#if editable.includes(job.status)}
                 <div class="inline-row" style="gap:6px;flex-wrap:wrap;">
-                  {#if iss.kind === 'unsupported_video_feature' && iss.details.includes('HDR') && !ov.allow_hdr_encode && !ov.tonemap_hdr_to_sdr}
+                  {#if iss.kind === 'unsupported_video_feature' && iss.summary.includes('HDR') && !ov.allow_hdr_encode && !ov.tonemap_hdr_to_sdr}
                     <button
                       type="button"
                       class="btn btn-sm btn-secondary"
