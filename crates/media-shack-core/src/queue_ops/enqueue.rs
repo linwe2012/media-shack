@@ -443,7 +443,7 @@ pub fn enqueue_jobs_in_db(
         }
     }
 
-    let mut jobs = db.list_jobs_for_queue(queue_id)?;
+    let mut jobs = db.list_enqueue_context(queue_id)?;
     apply_output_regex_to_stem("check", &q.output_config)?;
     let mut reserved = db.list_all_destination_paths()?;
 
@@ -875,18 +875,10 @@ pub fn check_queue_preflight_in_db(
         });
     }
 
-    let queue_jobs = db.list_jobs_for_queue(queue_id)?;
-    let pending: Vec<JobRecord> = queue_jobs
-        .into_iter()
-        .filter(|j| {
-            !matches!(
-                j.status,
-                JobStatus::Completed | JobStatus::BelowSavingsTarget
-            )
-        })
-        .collect();
+    let pending = db.list_preflight_inputs(queue_id)?;
     let mut reserved: HashSet<String> = HashSet::new();
     let mut blocking_errors = Vec::new();
+    let mut seen_errors = HashSet::new();
     let mut warnings_set: HashSet<String> = HashSet::new();
     let mut previews = Vec::new();
     let mut dir_caps: HashMap<PathBuf, Result<DestinationCapabilities, String>> = HashMap::new();
@@ -903,11 +895,16 @@ pub fn check_queue_preflight_in_db(
                     .unwrap_or_else(|| Path::new("."))
                     .to_path_buf()
             });
+        // Match collect_jobs' fallback, but decode only the needed field
+        // after releasing the database lock. Check ALL rows, not only the 25
+        // rendered examples: later errors must still block an unsafe target.
+        let recipe: EncodeRecipe = serde_json::from_str(&j.recipe_json)
+            .unwrap_or_else(|_| EncodeRecipe::archive_balanced_default());
         let resolved_res = resolve_destination_path_with_config(
             src_path,
             Path::new(&j.source_rel_path),
             &root,
-            &j.recipe,
+            &recipe,
             &cfg,
             &mut reserved,
         );
@@ -918,7 +915,7 @@ pub fn check_queue_preflight_in_db(
             Ok(p) => p,
             Err(e) => {
                 item_error = Some(e.clone());
-                if !blocking_errors.contains(&e) {
+                if seen_errors.insert(e.clone()) {
                     blocking_errors.push(e);
                 }
                 PathBuf::from(&j.destination_path)
@@ -929,7 +926,7 @@ pub fn check_queue_preflight_in_db(
         if collides_with_source {
             let msg = "Output path matches source path in Folder/Template mode.".to_string();
             item_error = Some(msg.clone());
-            if !blocking_errors.contains(&msg) {
+            if seen_errors.insert(msg.clone()) {
                 blocking_errors.push(msg);
             }
         }
@@ -941,7 +938,7 @@ pub fn check_queue_preflight_in_db(
                     dest_path.display()
                 );
                 item_error = Some(msg.clone());
-                if !blocking_errors.contains(&msg) {
+                if seen_errors.insert(msg.clone()) {
                     blocking_errors.push(msg);
                 }
             } else {
@@ -968,7 +965,7 @@ pub fn check_queue_preflight_in_db(
                         c.fs_type
                     );
                     item_error = Some(msg.clone());
-                    if !blocking_errors.contains(&msg) {
+                    if seen_errors.insert(msg.clone()) {
                         blocking_errors.push(msg);
                     }
                 }

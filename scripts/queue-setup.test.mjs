@@ -296,3 +296,62 @@ test('dequeue verifier failures and zero removed never report success or lock ou
   assert.equal(calls, 2);
   chromeState.modal = null;
 });
+
+test('preflight coalesces identical renders, runs only the newest queued scan and rejects stale replies', async (t) => {
+  const { createModalsController } = await server.ssrLoadModule('/src/controllers/modals.ts');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const q = { id: 'a', tab_type: 'encode', output_config: defaultOutputConfig() };
+  const snapshot = { jobs: [], jobs_revision: 1 };
+  const scans = [];
+  let lastKey = '', lastReport = null, timer = null;
+  const { schedulePreflightPreview: schedule } = createModalsController({
+    activeQueue: () => q, getSnapshot: () => snapshot,
+    getPreflightTimer: () => timer, setPreflightTimer: v => { timer = v; },
+    getLastPreflightKey: () => lastKey, setLastPreflightKey: v => { lastKey = v; },
+    getLastPreflightReport: () => lastReport, setLastPreflightReport: v => { lastReport = v; },
+    invoke: (cmd, args) => {
+      assert.equal(cmd, 'check_queue_preflight');
+      return new Promise((resolve, reject) => scans.push({ resolve, reject, args }));
+    },
+  });
+  const pass = { ok: true, warnings: [], previews: [], blocking_errors: [] };
+  schedule(q);
+  t.mock.timers.tick(100);
+  schedule(q);
+  t.mock.timers.tick(80);
+  assert.equal(scans.length, 1, 'background renders must not starve preview');
+  for (let i = 0; i < 40; i++) {
+    schedule(q);
+    t.mock.timers.tick(200);
+  }
+  for (const name of ['old', 'new']) {
+    q.destination_root = name;
+    schedule(q);
+    t.mock.timers.tick(200);
+  }
+  assert.equal(scans.length, 1);
+  scans[0].resolve({ ...pass, ok: false, blocking_errors: ['stale error'] });
+  await Promise.resolve();
+  assert.equal(scans.length, 2);
+  assert.equal(scans[1].args.destinationRootOverride, 'new');
+  assert.equal(chromeState.preflight.tone, 'pending');
+  scans[1].resolve(pass);
+  await Promise.resolve();
+  assert.equal(chromeState.preflight.tone, 'ok');
+  q.destination_root = 'other';
+  schedule(q);
+  t.mock.timers.tick(200);
+  q.destination_root = 'new';
+  schedule(q);
+  scans[2].reject(new Error('late'));
+  await Promise.resolve();
+  assert.equal(chromeState.preflight.tone, 'ok', 'a cached key invalidates an older request too');
+  snapshot.jobs_revision++;
+  schedule(q);
+  t.mock.timers.tick(200);
+  assert.equal(scans.length, 4);
+  schedule(null);
+  scans[3].resolve(pass);
+  await Promise.resolve();
+  assert.equal(chromeState.preflight, null);
+});

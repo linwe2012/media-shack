@@ -4,11 +4,59 @@ use chrono::Utc;
 use rusqlite::params;
 use std::collections::HashSet;
 
+pub(crate) struct PreflightInput {
+    pub id: String,
+    pub source_path: String,
+    pub source_rel_path: String,
+    pub destination_path: String,
+    pub recipe_json: String,
+}
+
 impl Database {
+    /// No plan/probe decoding, publish-intent subqueries or staged-file stat
+    /// under the database mutex. Keep the same ordering as list_jobs_for_queue.
+    pub(crate) fn list_preflight_inputs(&self, queue_id: &str) -> Result<Vec<PreflightInput>, String> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, source_path, source_rel_path, destination_path, recipe_json
+             FROM jobs WHERE queue_id = ?1 AND status NOT IN ('completed', 'below_savings_target')
+             ORDER BY position ASC, created_at ASC, id ASC",
+        ).map_err(|e| e.to_string())?;
+        let rows = stmt.query_map(params![queue_id], |r| {
+            Ok(PreflightInput {
+                id: r.get(0)?,
+                source_path: r.get(1)?,
+                source_rel_path: r.get(2)?,
+                destination_path: r.get(3)?,
+                recipe_json: r.get(4)?,
+            })
+        }).map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
     pub fn list_jobs_for_queue(&self, queue_id: &str) -> Result<Vec<JobRecord>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let mut stmt = conn
-            .prepare(
+        self.load_queue_jobs(queue_id, false)
+    }
+
+    /// Selected inputs are fetched separately. Existing waiting rows are
+    /// needed for repairs and consent; completed variants prevent an unsafe
+    /// replace-in-place. Other rows cannot affect this pass.
+    pub(crate) fn list_enqueue_context(&self, queue_id: &str) -> Result<Vec<JobRecord>, String> {
+        self.load_queue_jobs(queue_id, true)
+    }
+
+    fn load_queue_jobs(
+        &self,
+        queue_id: &str,
+        enqueue_context_only: bool,
+    ) -> Result<Vec<JobRecord>, String> {
+        let conn = self.lock_conn()?;
+        let filter = if enqueue_context_only {
+            "AND status IN ('ready', 'queued', 'completed')"
+        } else {
+            ""
+        };
+        let sql = format!(
                 "SELECT id, queue_id, batch_id, position, source_path, source_rel_path,
                         source_root, source_fingerprint_json, destination_path, dest_volume_id,
                         recipe_json, compat_overrides_json, status, status_reason,
@@ -33,9 +81,9 @@ impl Database {
                          ORDER BY pi.updated_at DESC LIMIT 1) AS active_staged_size,
                         min_savings_mb,
                         encode_elapsed_secs
-                 FROM jobs WHERE queue_id = ?1 ORDER BY position ASC, created_at ASC, id ASC",
-            )
-            .map_err(|e| e.to_string())?;
+                 FROM jobs WHERE queue_id = ?1 {filter} ORDER BY position ASC, created_at ASC, id ASC"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
         Self::collect_jobs(&mut stmt, params![queue_id])
     }
 

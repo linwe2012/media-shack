@@ -253,7 +253,18 @@ fn benchmark_queue_readiness_and_reservation_queries() {
         let new = db.list_all_destination_paths().unwrap();
         let new_paths = t.elapsed();
         assert_eq!(old, new);
-        eprintln!("5,001 rows: waiting {old_time:?} -> {new_time:?}, paths {old_paths:?} -> {new_paths:?}");
+        let t = Instant::now();
+        let inputs = db.list_preflight_inputs(&q.id).unwrap();
+        for row in &inputs {
+            let recipe: EncodeRecipe = serde_json::from_str(&row.recipe_json).unwrap();
+            std::hint::black_box(recipe);
+        }
+        let preflight = t.elapsed();
+        assert_eq!(inputs.len(), 5001);
+        let t = Instant::now();
+        assert!(db.list_enqueue_context(&q.id).unwrap().is_empty());
+        let context = t.elapsed();
+        eprintln!("5,001 rows: waiting {old_time:?} -> {new_time:?}, paths {old_paths:?} -> {new_paths:?}, preflight inputs {preflight:?}, enqueue context {context:?}");
     }
 }
 
@@ -311,6 +322,48 @@ fn dequeue_removes_needs_attention_preflight_and_continues_past_active_jobs() {
         .expect_err("all-active dequeue must report error");
     assert!(err.contains("actively processing"));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn preflight_checks_conflicts_after_preview_limit_and_preserves_variant_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::in_memory().unwrap();
+    let q = seed_queue(&db, dir.path());
+    let mut expected = Vec::new();
+    let mut context_ids = HashSet::new();
+    let mut conflict = PathBuf::new();
+    for i in 0..28 {
+        let status = match i {
+            0 => JobStatus::BelowSavingsTarget,
+            1 => JobStatus::Completed,
+            2 => JobStatus::Ready,
+            3 => JobStatus::Queued,
+            _ => JobStatus::Listed,
+        };
+        let name = format!("clip-{i}.custom");
+        let mut job = seed_job(&db, dir.path(), &q.id, &name, status);
+        job.position = i;
+        db.upsert_job(&job).unwrap();
+        if i >= 2 && i < 27 {
+            expected.push(job.id.clone());
+        }
+        if (1..=3).contains(&i) {
+            context_ids.insert(job.id.clone());
+        }
+        if i == 27 {
+            conflict = Path::new(&job.source_path).with_extension(job.recipe.container.ext());
+            std::fs::write(&conflict, b"unrelated file").unwrap();
+        }
+    }
+    let context = db.list_enqueue_context(&q.id).unwrap();
+    assert_eq!(context.into_iter().map(|job| job.id).collect::<HashSet<_>>(), context_ids);
+    let mut cfg = q.output_config.clone();
+    cfg.mode = OutputMode::ReplaceOriginal;
+    let report = check_queue_preflight_in_db(&db, &q.id, Some(cfg), None).unwrap();
+    assert_eq!(report.previews.into_iter().map(|x| x.job_id).collect::<Vec<_>>(), expected);
+    assert!(!report.ok);
+    assert!(report.blocking_errors.iter().any(|e| e.contains("clip-27.")));
+    assert_eq!(std::fs::read(&conflict).unwrap(), b"unrelated file");
 }
 
 #[test]

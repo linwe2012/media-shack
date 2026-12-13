@@ -55,7 +55,9 @@ export interface ModalsController {
 }
 
 export function createModalsController(ctx: AppContext): ModalsController {
-  let preflightSeq = 0;
+  let wantedPreflight = "";
+  let checkingPreflight = "";
+  let queuedPreflight: (() => void) | null = null;
   const replacingJobIds = new Set<string>();
   const replacingSourcePaths = new Set<string>();
   const setReplaceJobInFlight = (job: JobRecord, active: boolean) => {
@@ -553,7 +555,7 @@ export function createModalsController(ctx: AppContext): ModalsController {
         queueId: q.id,
         tone: "pending",
         badgeText: "Preflight pending",
-        sampleText: "Add files to preview resolved paths",
+        sampleText: "Checking output paths…",
       };
       return;
     }
@@ -587,41 +589,67 @@ export function createModalsController(ctx: AppContext): ModalsController {
   }
 
   function schedulePreflightPreview(q: QueueTab | null, overrideCfg?: OutputConfig | null) {
+    const timer = ctx.getPreflightTimer();
     if (!q || q.tab_type !== "encode") {
-      if (!q) chromeState.preflight = null;
+      if (timer !== null) clearTimeout(timer);
+      ctx.setPreflightTimer(null);
+      wantedPreflight = "";
+      queuedPreflight = null;
+      chromeState.preflight = null;
       return;
     }
     const snapshot = ctx.getSnapshot();
     const cfg = overrideCfg || q.output_config || defaultOutputConfig();
-    const jobsCount = (snapshot?.jobs || []).filter((j) => j.queue_id === q.id && !["completed", "below_savings_target"].includes(j.status)).length;
+    let jobsCount = 0;
+    for (const j of snapshot?.jobs || []) {
+      if (j.queue_id === q.id && j.status !== "completed" && j.status !== "below_savings_target") jobsCount++;
+    }
     const key = JSON.stringify([q.id, q.destination_root || "", q.recipe?.container, q.recipe?.codec, q.recipe?.crf, q.cleanup_policy, cfg, jobsCount, snapshot?.jobs_revision ?? 0]);
+    // Snapshot renders must neither postpone an unchanged debounce forever nor
+    // fan out multiple full filesystem scans. One running + only the latest.
+    if (key === wantedPreflight && (timer !== null || checkingPreflight === key || queuedPreflight)) return;
+    wantedPreflight = key;
+    queuedPreflight = null;
+    if (timer !== null) clearTimeout(timer);
+    ctx.setPreflightTimer(null);
     const lastReport = ctx.getLastPreflightReport();
     if (key === ctx.getLastPreflightKey() && lastReport) {
       renderPreflightBox(lastReport, q);
       return;
     }
-    const existingTimer = ctx.getPreflightTimer();
-    if (existingTimer !== null) clearTimeout(existingTimer);
-    const seq = ++preflightSeq;
+    renderPreflightBox(null, q);
+    if (checkingPreflight === key) return;
     const targetQueueId = q.id;
-    ctx.setPreflightTimer(setTimeout(async () => {
-      if (seq !== preflightSeq || ctx.activeQueue()?.id !== targetQueueId) return;
+    const isCurrent = () => wantedPreflight === key && ctx.activeQueue()?.id === targetQueueId;
+    const run = async () => {
+      if (!isCurrent()) return;
+      checkingPreflight = key;
       try {
         const rep = await ctx.invoke<PreflightReport>("check_queue_preflight", {
           queueId: targetQueueId,
           outputConfigOverride: cfg,
           destinationRootOverride: q.destination_root || null,
         });
-        if (seq !== preflightSeq || ctx.activeQueue()?.id !== targetQueueId) return;
+        if (!isCurrent()) return;
         ctx.setLastPreflightKey(key);
         ctx.setLastPreflightReport(rep);
         renderPreflightBox(rep, q);
       } catch (err) {
-        if (seq !== preflightSeq || ctx.activeQueue()?.id !== targetQueueId) return;
-        const errRep: PreflightReport = { ok: false, regex_error: String(err), blocking_errors: [String(err)], warnings: [], previews: [] };
-        ctx.setLastPreflightReport(errRep);
-        renderPreflightBox(errRep, q);
+        if (!isCurrent()) return;
+        // Never pair this failure with a different key's prior success.
+        renderPreflightBox({ ok: false, regex_error: String(err), blocking_errors: [String(err)], warnings: [], previews: [] }, q);
+      } finally {
+        checkingPreflight = "";
+        const next = queuedPreflight;
+        queuedPreflight = null;
+        next?.();
       }
+    };
+    ctx.setPreflightTimer(setTimeout(() => {
+      ctx.setPreflightTimer(null);
+      if (!isCurrent()) return;
+      if (checkingPreflight) queuedPreflight = run;
+      else void run();
     }, 180));
   }
 
