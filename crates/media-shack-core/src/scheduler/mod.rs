@@ -1,4 +1,5 @@
 mod dispatch;
+mod indeo;
 mod progress;
 #[cfg(test)]
 mod tests;
@@ -403,6 +404,21 @@ impl Scheduler {
             let final_p = Path::new(&intent.final_path);
             let staged_p = Path::new(&intent.staged_path);
             let mut handled = false;
+
+            // A pre-upgrade pending intent may have passed only the former
+            // audio/container duration check. Never publish it on startup.
+            if let Some(mut job) = self.db.get_job(&intent.job_id)? {
+                if crate::verify::needs_coverage(&job) {
+                    self.db.update_publish_intent_state(&intent.intent_id, "needs_attention", None)?;
+                    job.status = JobStatus::NeedsAttention;
+                    job.error_stage = Some("publishing".into());
+                    job.error_message = Some("Verify actual moving-video coverage before finalizing this interrupted tolerant encode.".into());
+                    job.full_decode_verified = false;
+                    job.updated_at = Utc::now().timestamp();
+                    self.db.upsert_job(&job)?;
+                    continue;
+                }
+            }
 
             if final_p.exists() {
                 if let Ok(fp) = capture_file_identity(final_p) {

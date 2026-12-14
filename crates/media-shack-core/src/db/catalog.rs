@@ -384,13 +384,33 @@ impl Database {
         final_path: &str,
         staged_head_hash: Option<&str>,
     ) -> Result<(), String> {
+        self.save_encode_intent(intent_id, job_id, attempt_id, staged_path, staged_volume_id,
+            staged_file_id, staged_size, final_path, staged_head_hash, false)
+    }
+
+    // Insert review-only stages as non-pending in a single transaction. Even
+    // a crash before upserting the job must never authorize auto-publication.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn save_encode_intent(
+        &self,
+        intent_id: &str,
+        job_id: &str,
+        attempt_id: &str,
+        staged_path: &str,
+        staged_volume_id: &str,
+        staged_file_id: &str,
+        staged_size: u64,
+        final_path: &str,
+        staged_head_hash: Option<&str>,
+        review_only: bool,
+    ) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let now = Utc::now().timestamp();
         conn.execute(
             "INSERT OR REPLACE INTO publish_intents (
                 intent_id, job_id, attempt_id, staged_path, staged_volume_id,
                 staged_file_id, staged_size, final_path, state, staged_head_hash, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9, ?10, ?10)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?11, ?9, ?10, ?10)",
             params![
                 intent_id,
                 job_id,
@@ -401,7 +421,8 @@ impl Database {
                 staged_size as i64,
                 final_path,
                 staged_head_hash,
-                now
+                now,
+                if review_only { "needs_attention" } else { "pending" }
             ],
         )
         .map_err(|e| e.to_string())?;

@@ -659,6 +659,35 @@ impl MediaShackApp {
         }).detach();
     }
 
+    fn resolve_video_review(&mut self, id: String, action: &'static str, cx: &mut Context<Self>) {
+        if !self.transcode.video_reviews_in_flight.insert(id.clone()) {
+            return;
+        }
+        self.release_inline_preview_handles();
+        let backend = self.backend.clone();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let job_id = id.clone();
+            let result = cx.background_executor().spawn(async move {
+                backend.resolve_staged_publish(&job_id, action, None, true)
+            }).await;
+            let _ = this.update(cx, |app, cx| {
+                app.transcode.video_reviews_in_flight.remove(&id);
+                match result {
+                    Ok(job) => {
+                        if app.transcode.detail_job_id.as_ref() == Some(&id) {
+                            app.reload_detail_job(&id, cx);
+                        }
+                        app.set_status(job.status_reason.unwrap_or_else(|| "Original kept.".into()));
+                        app.reload_meta_only(cx);
+                    }
+                    Err(e) => app.set_error(e),
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
     pub(super) fn render_job_record_detail_sections(
         &self,
         row: &JobRowSummary,
@@ -993,7 +1022,27 @@ impl MediaShackApp {
 
         let mut output_staging_btns: Vec<AnyElement> = Vec::new();
         if has_staged {
-            if staged_confirm_replace {
+            if let Some(job) = full_job.filter(|j| j.error_stage.as_deref() == Some("video_gap_review")) {
+                output_staging_btns.push(
+                    div().w_full().text_xs().text_color(Palette::muted())
+                        .child(job.error_message.clone().unwrap_or_else(|| "Review recovered video. Original kept.".into()))
+                        .into_any_element(),
+                );
+                if self.transcode.video_reviews_in_flight.contains(&job_id) {
+                    output_staging_btns.push(div().text_xs().child("Resolving reviewed output…").into_any_element());
+                } else {
+                    let keep = job_id.clone();
+                    let discard = job_id.clone();
+                    output_staging_btns.push(detail_pill_btn(
+                        "jd-video-keep", IconName::Layers, "Keep Both", true,
+                        cx.listener(move |this, _, _, cx| this.resolve_video_review(keep.clone(), "keep_both", cx)),
+                    ).into_any_element());
+                    output_staging_btns.push(detail_pill_btn(
+                        "jd-video-discard", IconName::Trash, "Discard Staged", false,
+                        cx.listener(move |this, _, _, cx| this.resolve_video_review(discard.clone(), "discard_staged", cx)),
+                    ).into_any_element());
+                }
+            } else if staged_confirm_replace {
                 let jid_replace = job_id.clone();
                 let jid_keep = job_id.clone();
                 output_staging_btns.push(

@@ -286,6 +286,7 @@ pub(in crate::ui) struct TranscodeState {
     pub(in crate::ui) queue_checked_anchor: Option<String>,
     pub(in crate::ui) preflight_report: Option<QueuePreflightReport>,
     pub(in crate::ui) preflight_in_flight: bool,
+    pub(in crate::ui) video_reviews_in_flight: HashSet<String>,
     pub(in crate::ui) queue_launch_in_flight: bool,
     pub(in crate::ui) file_verifications: std::collections::HashMap<
         uuid::Uuid, (String, Option<crate::queue_ops::OutputRemovalProgress>),

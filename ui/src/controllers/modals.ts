@@ -728,6 +728,7 @@ export function createModalsController(ctx: AppContext): ModalsController {
           stagedBytesLabel: fmtBytes(info.staged_bytes),
           capTxt,
           isConfirmSideBySide,
+          videoReview: info.error_stage === "video_gap_review",
           onCompare: () => { void ctx.openStagedCompareModal(info); },
           onOpenStaged: () => { void ctx.invoke("reveal_staged_file", { jobId }).catch((e) => showToast(String(e), "warn")); },
           onOpenDest: () => { void ctx.invoke("reveal_folder", { path: info.destination_path }).catch((e) => showToast(String(e), "warn")); },
@@ -767,6 +768,12 @@ export function createModalsController(ctx: AppContext): ModalsController {
       return;
     }
 
+    const review = jobs.find((job) => job.error_stage === "video_gap_review");
+    if (review) {
+      if (jobs.length > 1) showToast("Review recovered video individually. No batch changes were made.", "info");
+      void openResolveStagedModal(review.id);
+      return;
+    }
     const totalIn = jobs.reduce((a, b) => a + (b.input_bytes || 0), 0);
     const totalOut = jobs.reduce((a, b) => a + knownJobOutputBytes(b), 0);
     const withStagedCount = jobs.filter((j) => Boolean(j.staged_path)).length;

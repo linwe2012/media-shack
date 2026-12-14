@@ -629,6 +629,15 @@ pub fn execute_cleanup_for_job(
     execute_cleanup_for_job_with_options(db, ffmpeg_path, job_id, is_unattended, false)
 }
 
+fn guard_legacy_video(db: &Database, ffmpeg: Option<&Path>, job: &JobRecord) -> Result<(), String> {
+    if !crate::verify::needs_coverage(job) { return Ok(()); }
+    let explicit = db.get_setting::<String>("ffprobe_path")?;
+    let probe = explicit.map(std::path::PathBuf::from).or_else(|| ffmpeg.map(|path| {
+        path.with_file_name(if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" })
+    }));
+    crate::verify::require_existing_coverage(job, probe.as_deref(), Path::new(&job.destination_path))
+}
+
 pub fn execute_cleanup_for_job_with_options(
     db: &Database,
     ffmpeg_path: Option<&Path>,
@@ -645,6 +654,9 @@ pub fn execute_cleanup_for_job_with_options(
 
     if job.cleanup_outcome == CleanupOutcome::Trashed {
         return Ok(job);
+    }
+    if let Err(e) = guard_legacy_video(db, ffmpeg_path, &job) {
+        return Err(record_cleanup_abort(db, &mut job, CleanupOutcome::Skipped, e));
     }
 
     // Fail-closed Protected ★ verification (applies to BOTH manual and unattended cleanup)
@@ -1029,6 +1041,9 @@ pub fn execute_cleanup_for_job_with_review(
 
     if job.cleanup_outcome == CleanupOutcome::Trashed {
         return Ok(job);
+    }
+    if let Err(e) = guard_legacy_video(db, ffmpeg_path, &job) {
+        return Err(record_cleanup_abort(db, &mut job, CleanupOutcome::Skipped, e));
     }
     if job.status != JobStatus::Completed {
         let msg = format!(

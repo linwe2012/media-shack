@@ -16,7 +16,7 @@ use crate::runner::{
     run_ffmpeg_attempt_with_pid, EarlyAbortPolicy, EncodeRunOutcome, PreviewPacketBuffer,
     RunEncodeParams,
 };
-use crate::verify::verify_staged_output;
+use crate::verify::{needs_coverage, verify_with_cancel};
 use chrono::Utc;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -805,46 +805,16 @@ impl Scheduler {
         );
 
         self.previews.clear_active_encode_source_for_job(&job.id);
-        if let Ok(mut flags) = self.active_cancel_flags.lock() {
-            flags.remove(&job.id);
-        }
-        if let Ok(mut flags) = self.active_suspend_flags.lock() {
-            flags.remove(&job.id);
-        }
-        if let Ok(mut cf) = self.active_cancel_flag.lock() {
-            if cf.as_ref().map(|(id, _)| id == &job.id).unwrap_or(false) {
-                *cf = self
-                    .active_cancel_flags
-                    .lock()
-                    .ok()
-                    .and_then(|flags| flags.iter().next().map(|(k, v)| (k.clone(), v.clone())));
-            }
+        // Verification and any bounded recovery still belong to this job.
+        if !matches!(outcome, EncodeRunOutcome::Finished { .. }) {
+            self.unregister_job_controls(&job.id);
         }
         let last_progress = self
             .active_progresses
             .lock()
             .ok()
             .and_then(|m| m.get(&job.id).cloned());
-        if let Ok(mut map) = self.active_progresses.lock() {
-            map.remove(&job.id);
-        }
-        if let Ok(mut ap) = self.active_progress.lock() {
-            if ap.as_ref().map(|p| p.job_id == job.id).unwrap_or(true) {
-                *ap = self
-                    .active_progresses
-                    .lock()
-                    .ok()
-                    .and_then(|m| m.values().next().cloned());
-            }
-        }
-        if let Ok(mut map) = self.active_speed_histories.lock() {
-            map.remove(&job.id);
-        }
-        if !self.has_active_encode() {
-            if let Ok(mut sh) = self.active_speed_history.lock() {
-                sh.clear();
-            }
-        }
+        self.clear_job_progress(&job.id);
 
         let attempt_elapsed_secs = encode_started.elapsed().as_secs_f64();
         match outcome {
@@ -962,6 +932,8 @@ impl Scheduler {
                     &vol_stats.volume_id,
                     reserve_bytes,
                     &diagnostics,
+                    &cancel_flag,
+                    &suspend_flag,
                 );
             }
         }
@@ -979,6 +951,48 @@ impl Scheduler {
         self.emit_snapshot_changed();
     }
 
+    pub(super) fn clear_job_progress(&self, job_id: &str) {
+        if let Ok(mut map) = self.active_progresses.lock() {
+            map.remove(job_id);
+        }
+        if let Ok(mut ap) = self.active_progress.lock() {
+            if ap.as_ref().map(|p| p.job_id == job_id).unwrap_or(true) {
+                *ap = self
+                    .active_progresses
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.values().next().cloned());
+            }
+        }
+        if let Ok(mut map) = self.active_speed_histories.lock() {
+            map.remove(job_id);
+        }
+        if !self.has_active_encode() {
+            if let Ok(mut sh) = self.active_speed_history.lock() {
+                sh.clear();
+            }
+        }
+
+    }
+
+    fn unregister_job_controls(&self, job_id: &str) {
+        if let Ok(mut flags) = self.active_cancel_flags.lock() {
+            flags.remove(job_id);
+        }
+        if let Ok(mut flags) = self.active_suspend_flags.lock() {
+            flags.remove(job_id);
+        }
+        if let Ok(mut cf) = self.active_cancel_flag.lock() {
+            if cf.as_ref().map(|(id, _)| id == job_id).unwrap_or(false) {
+                *cf = self
+                    .active_cancel_flags
+                    .lock()
+                    .ok()
+                    .and_then(|flags| flags.iter().next().map(|(k, v)| (k.clone(), v.clone())));
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn verify_and_publish(
         &self,
@@ -992,13 +1006,19 @@ impl Scheduler {
         _dest_volume_id: &str,
         reserve_bytes: u64,
         diagnostics: &str,
+        cancel_flag: &Arc<AtomicBool>,
+        suspend_flag: &Arc<AtomicBool>,
     ) {
         job.status = JobStatus::Verifying;
+        if needs_coverage(job) {
+            job.status_reason = Some("Checking actual video timestamps against the source…".into());
+        }
         job.updated_at = Utc::now().timestamp();
         let _ = self.db.upsert_job(job);
         self.emit_snapshot_changed();
 
         let Some(ref src_probe) = job.probe else {
+            self.unregister_job_controls(&job.id);
             let _ = std::fs::remove_file(partial_path);
             let _ = std::fs::remove_dir_all(staging_dir);
             self.mark_job_failed(
@@ -1011,6 +1031,7 @@ impl Scheduler {
             return;
         };
         let Some(ref plan) = job.plan else {
+            self.unregister_job_controls(&job.id);
             let _ = std::fs::remove_file(partial_path);
             let _ = std::fs::remove_dir_all(staging_dir);
             self.mark_job_failed(queue, job, "verifying", "Missing track plan", diagnostics);
@@ -1020,7 +1041,8 @@ impl Scheduler {
         let require_full_decode =
             queue.full_decode_verify || job.cleanup_policy == CleanupPolicy::TrashAfterEachFile;
 
-        let report = verify_staged_output(
+        let mut gap = None;
+        let mut report = verify_with_cancel(
             ffprobe_path,
             ffmpeg_path,
             Path::new(&job.source_path),
@@ -1029,9 +1051,41 @@ impl Scheduler {
             &job.recipe,
             plan,
             require_full_decode,
+            Some(cancel_flag),
+            &mut gap,
         );
 
-        if !report.passed {
+        let mut details = diagnostics.to_string();
+        let mut review = None;
+        if let Some(interruption) = gap {
+            match self.handle_video_interruption(queue, job, ffmpeg_path, ffprobe_path, staging_dir,
+                partial_path, attempt_id, reserve_bytes, cancel_flag, suspend_flag, interruption,
+                &mut report, &mut details) {
+                Ok(reason) => review = reason,
+                Err(e) => {
+                    report.passed = false;
+                    report.details.push_str(&format!("\nRecovery stopped: {e}"));
+                }
+            }
+        }
+        let diagnostics = details.as_str();
+        self.unregister_job_controls(&job.id);
+        if cancel_flag.load(Ordering::Relaxed) {
+            let _ = std::fs::remove_file(partial_path);
+            let _ = std::fs::remove_dir(staging_dir);
+            job.status = JobStatus::Canceled;
+            job.status_reason = Some("Canceled before publication · original kept".into());
+            job.full_decode_verified = false;
+            job.cleanup_outcome = CleanupOutcome::Kept;
+            job.updated_at = Utc::now().timestamp();
+            let _ = self.db.upsert_job(job);
+            return;
+        }
+
+        if !report.passed && review.is_none() {
+            job.status_reason = None;
+            job.full_decode_verified = false;
+            job.cleanup_outcome = CleanupOutcome::Kept;
             let _ = std::fs::remove_file(partial_path);
             let _ = std::fs::remove_dir_all(staging_dir);
             self.mark_job_failed(
@@ -1095,7 +1149,7 @@ impl Scheduler {
 
         let intent_id = Uuid::new_v4().to_string();
         let mut final_dest = PathBuf::from(&job.destination_path);
-        if let Err(e) = self.db.save_publish_intent_with_hash(
+        if let Err(e) = self.db.save_encode_intent(
             &intent_id,
             &job.id,
             attempt_id,
@@ -1105,7 +1159,14 @@ impl Scheduler {
             report.output_bytes,
             &final_dest.to_string_lossy(),
             Some(&staged_fp.head_hash),
+            review.is_some(),
         ) {
+            if review.is_some() {
+                let _ = std::fs::remove_file(partial_path);
+                let _ = std::fs::remove_dir(staging_dir);
+                self.mark_job_failed(queue, job, "verifying", &format!("Could not safely stage video for review: {e}"), diagnostics);
+                return;
+            }
             let reason = format!(
                 "Failed recording durable publish intent before publication ({e}); verified staged output preserved for retry."
             );
@@ -1116,6 +1177,26 @@ impl Scheduler {
             job.error_stage = Some("publishing".to_string());
             job.error_message = Some(reason);
             job.diagnostics = Some(diagnostics.to_string());
+            job.updated_at = Utc::now().timestamp();
+            let _ = self.db.upsert_job(job);
+            self.emit_snapshot_changed();
+            return;
+        }
+
+        if let Some(reason) = review {
+            let message = format!("{reason} Original kept. Review the staged output and choose Keep Both or Discard.");
+            job.status = JobStatus::NeedsAttention;
+            job.cleanup_policy = CleanupPolicy::KeepOriginals;
+            job.cleanup_outcome = CleanupOutcome::Kept;
+            job.consent_id = None;
+            job.full_decode_verified = false;
+            job.staged_path = Some(partial_path.to_string_lossy().into_owned());
+            job.staged_bytes = Some(report.output_bytes);
+            job.output_bytes = Some(report.output_bytes);
+            job.status_reason = Some(message.clone());
+            job.error_message = Some(message);
+            job.error_stage = Some("video_gap_review".into());
+            job.diagnostics = Some(diagnostics.into());
             job.updated_at = Utc::now().timestamp();
             let _ = self.db.upsert_job(job);
             self.emit_snapshot_changed();
@@ -1826,6 +1907,10 @@ impl Scheduler {
         ffprobe_path: Option<&Path>,
         ffmpeg_path: Option<&Path>,
     ) -> bool {
+        // Historical tolerant encodes may predate packet timeline checks.
+        if needs_coverage(job) {
+            return false;
+        }
         let Ok(completed_jobs) = self.db.list_completed_jobs_for_queue(&queue.id) else {
             return false;
         };
@@ -1833,6 +1918,7 @@ impl Scheduler {
             .into_iter()
             .filter(|c| {
                 c.id != job.id
+                    && !needs_coverage(c)
                     && quick_source_content_may_match(job, c)
                     && jobs_share_encode_settings(job, c)
                     && Path::new(&c.destination_path).is_file()
@@ -1910,7 +1996,7 @@ impl Scheduler {
         ffprobe_path: Option<&Path>,
         ffmpeg_path: Option<&Path>,
     ) {
-        if !encoded_file.is_file() {
+        if needs_coverage(primary) || !encoded_file.is_file() {
             return;
         }
         let Ok(candidates) = self.db.list_ready_or_queued_jobs_for_queue(&queue.id) else {
@@ -1936,6 +2022,7 @@ impl Scheduler {
         let mut any_fanned_out = false;
         for mut cand in candidates {
             if cand.id == primary.id
+                || needs_coverage(&cand)
                 || in_flight_jobs.contains(&cand.id)
                 || !cand.plan.as_ref().map(|p| p.is_ready).unwrap_or(false)
                 || !quick_source_content_may_match(primary, &cand)
@@ -2298,6 +2385,83 @@ mod duplicate_reuse_tests {
             created_at: now,
             updated_at: now,
             completed_at: None,
+        }
+    }
+
+    // Generated by scripts/test-indeo-coverage.py, never the user's media or DB.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires local FFmpeg Indeo5 fixture and libx265"]
+    fn indeo5_real_queue_entry() {
+        let dir = PathBuf::from(std::env::var_os("MEDIA_SHACK_INDEO_TEST_DIR").unwrap());
+        let db = Database::open(&dir.join("db")).unwrap();
+        let ffmpeg = dir.join("tools/ffmpeg");
+        let ffprobe = dir.join("tools/ffprobe");
+        db.set_setting("ffmpeg_path", &ffmpeg.to_string_lossy()).unwrap();
+        db.set_setting("ffprobe_path", &ffprobe.to_string_lossy()).unwrap();
+        let sched = Scheduler::new(db.clone());
+        let mut queue = db.list_queues().unwrap().remove(0);
+        queue.destination_root = Some(dir.to_string_lossy().to_string());
+        queue.output_config.early_abort_enabled = false;
+        queue.is_running = true;
+        queue.is_paused = false;
+        db.upsert_queue(&queue).unwrap();
+        for (i, label) in ["input", "runout", "rewind", "slice"].iter().enumerate() {
+            let src = dir.join(format!("{label}.avi"));
+            let dest = dir.join(format!("{label}.mkv"));
+            let before = capture_file_identity_with_blake3(&src).unwrap();
+            let mut job = make_job(&queue.id, label, i as i64, &src, &dest, OutputMode::TemplateFolder, JobStatus::Ready);
+            job.recipe.effort = "ultrafast".into();
+            job.compat_overrides.allow_pix_fmt_convert = true;
+            let probe = probe_file(&ffprobe, &src).unwrap();
+            let plan = build_track_plan(&src, &probe, &job.recipe, &job.compat_overrides);
+            assert!(plan.is_ready, "{:?}", plan.issues);
+            assert!(plan.argv.iter().any(|a| a == "-max_error_rate"));
+            job.plan = Some(plan);
+            job.probe = Some(probe);
+            db.upsert_job(&job).unwrap();
+            sched.execute_job(queue.clone(), job);
+            let saved = db.get_job(label).unwrap().unwrap();
+            let summary = saved.status_reason.clone().unwrap_or_default();
+            eprintln!("{label} = {:?}: {} {:?} {:?}", saved.status, summary, saved.error_message, saved.tool_versions);
+            assert_eq!(capture_file_identity_with_blake3(&src).unwrap().full_blake3, before.full_blake3);
+            assert!(db.list_pending_publish_intents().unwrap().is_empty());
+            assert!(!sched.active_cancel_flags.lock().unwrap().contains_key(*label));
+            match *label {
+                "input" => {
+                    assert_eq!(saved.status, JobStatus::Completed);
+                    assert!(dest.is_file());
+                }
+                "runout" => {
+                    assert_eq!(saved.status, JobStatus::Failed);
+                    assert!(saved.error_message.unwrap().contains("62 of 870"));
+                    assert!(!dest.exists());
+                }
+                "rewind" => {
+                    assert_eq!(saved.status, JobStatus::Completed);
+                    assert!(dest.is_file() && saved.full_decode_verified);
+                    assert!(summary.contains("Indeo5"));
+                }
+                "slice" => {
+                    assert_eq!(saved.status, JobStatus::NeedsAttention);
+                    assert!(!dest.exists() && !saved.full_decode_verified);
+                    assert!(saved.staged_path.as_deref().is_some_and(|p| Path::new(p).is_file()));
+                    assert_eq!(saved.cleanup_policy, CleanupPolicy::KeepOriginals);
+                    assert_eq!(saved.error_stage.as_deref(), Some("video_gap_review"));
+                    sched.reconcile_on_launch().unwrap();
+                    assert!(!dest.exists());
+                    for action in ["fault_tolerant_replace", "confirm_delete_original", "mark_completed_manual", "publish_no_replace"] {
+                        assert!(crate::queue_ops::execute_single_job_resolution(&sched, label, action, None, false).is_err());
+                    }
+                    let kept = crate::queue_ops::execute_single_job_resolution(&sched, label, "keep_both", None, false).unwrap();
+                    assert!(dest.is_file());
+                    assert!(kept.status_reason.as_deref().unwrap().contains("Missing video"));
+                    assert!(crate::queue_ops::replace_original_with_completed_output_in_db_with_probe(&db, label, Some(&ffprobe)).is_err());
+                    assert!(crate::cleanup::execute_cleanup_for_job(&db, Some(&ffmpeg), label, true).is_err());
+                    assert_eq!(capture_file_identity_with_blake3(&src).unwrap().full_blake3, before.full_blake3);
+                }
+                _ => unreachable!(),
+            }
         }
     }
 

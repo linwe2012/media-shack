@@ -231,6 +231,7 @@ export interface ResolveStagedModalState {
   stagedBytesLabel: string;
   capTxt: string;
   isConfirmSideBySide: boolean;
+  videoReview: boolean;
   onCompare: () => void;
   onOpenStaged: () => void;
   onOpenDest: () => void;

@@ -883,6 +883,7 @@ impl MediaShackApp {
                 queue_checked_anchor: None,
                 preflight_report: None,
                 preflight_in_flight: false,
+                video_reviews_in_flight: Default::default(),
                 queue_launch_in_flight: false,
                 file_verifications: Default::default(),
                 preparing_removal: false,
@@ -2047,6 +2048,25 @@ impl MediaShackApp {
         job_ids: Vec<String>,
         cx: &mut Context<Self>,
     ) {
+        // A gap requires an individual decision. Do not show batch replace
+        // actions or queue a cleanup for the recovered copy.
+        let review = self.queue_ui.queued_jobs_cache.get(&self.active_queue_id())
+            .and_then(|rows| rows.iter().find(|j| {
+                j.error_stage.as_deref() == Some("video_gap_review") && job_ids.contains(&j.id)
+            })).map(|j| j.id.clone());
+        if let Some(id) = review {
+            self.selected_job_id = Some(id.clone());
+            self.selected_job_index = self.active_rows().and_then(|rows| rows.iter().position(|row| row.id == id));
+            self.sidebar_tab = SidebarTab::JobDetails;
+            self.sidebar_open = true;
+            self.ensure_detail_job_loaded(&id, cx);
+            self.sync_inline_preview_for_selected(cx);
+            if job_ids.len() > 1 {
+                self.set_status("Review recovered video individually. No batch changes were made.");
+            }
+            cx.notify();
+            return;
+        }
         self.transcode.batch_resolve_job_ids = job_ids;
         self.transcode.batch_resolve_confirm_perm_delete = false;
         self.transcode.batch_resolve_open = true;

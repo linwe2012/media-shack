@@ -1,5 +1,7 @@
 use crate::models::*;
-use crate::planner::{parse_rational, probe_file};
+use crate::planner::{parse_rational, probe_file, probe_file_with_cancel};
+use std::sync::atomic::AtomicBool;
+pub(crate) mod coverage;
 use std::path::Path;
 use std::process::Command;
 
@@ -23,6 +25,34 @@ pub fn verify_staged_output(
     plan: &TrackPlan,
     require_full_decode: bool,
 ) -> VerificationReport {
+    verify_with_cancel(
+        ffprobe_path,
+        ffmpeg_path,
+        source_path,
+        source_probe,
+        staged_path,
+        recipe,
+        plan,
+        require_full_decode,
+        None,
+        &mut None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_with_cancel(
+    ffprobe_path: &Path,
+    ffmpeg_path: &Path,
+    source_path: &Path,
+    source_probe: &ProbeResult,
+    staged_path: &Path,
+    recipe: &EncodeRecipe,
+    plan: &TrackPlan,
+    require_full_decode: bool,
+    cancel: Option<&AtomicBool>,
+    interruption: &mut Option<coverage::Interruption>,
+) -> VerificationReport {
+    *interruption = None;
     let meta = match std::fs::metadata(staged_path) {
         Ok(m) => m,
         Err(e) => {
@@ -46,7 +76,7 @@ pub fn verify_staged_output(
         };
     }
 
-    let out_probe = match probe_file(ffprobe_path, staged_path) {
+    let out_probe = match probe_file_with_cancel(ffprobe_path, staged_path, cancel) {
         Ok(p) => p,
         Err(e) => {
             return VerificationReport {
@@ -181,6 +211,24 @@ pub fn verify_staged_output(
                 mismatches.push("Tolerant decode produced 0s output duration".to_string());
             }
         }
+        if mismatches.is_empty() && recipe.family == PresetFamily::Archive {
+            match coverage::inspect(
+                ffprobe_path,
+                source_path,
+                source_probe,
+                staged_path,
+                &out_probe,
+                plan,
+                cancel,
+            ) {
+                Ok(None) => {}
+                Ok(Some(gap)) => {
+                    mismatches.push(gap.message.clone());
+                    *interruption = Some(gap);
+                }
+                Err(e) => mismatches.push(format!("Video coverage check failed: {e}")),
+            }
+        }
     } else {
         match (
             source_probe.format.duration_secs,
@@ -233,7 +281,16 @@ pub fn verify_staged_output(
 
     let mut full_decode_ok = false;
     if require_full_decode {
-        match run_full_decode_check(ffmpeg_path, staged_path) {
+        let result = match cancel {
+            Some(flag) => crate::integrity::run_full_decode_check_cancellable(
+                ffmpeg_path,
+                staged_path,
+                flag,
+                true,
+            ),
+            None => run_full_decode_check(ffmpeg_path, staged_path),
+        };
+        match result {
             Ok(()) => full_decode_ok = true,
             Err(e) => {
                 return VerificationReport {
@@ -253,7 +310,7 @@ pub fn verify_staged_output(
         full_decode_verified: full_decode_ok,
         summary: if full_decode_ok {
             if tolerant_decode {
-                "Verified structure and full A/V decode (tolerant decode)".to_string()
+                "Verified structure, timing and full A/V decode (tolerant decode)".to_string()
             } else {
                 "Verified structure, timing, and full A/V decode".to_string()
             }
@@ -372,4 +429,55 @@ pub fn run_full_decode_check(ffmpeg_path: &Path, media_path: &Path) -> Result<()
         });
     }
     Ok(())
+}
+
+/// A previous release could accept an audio-length container even after video
+/// stopped. A successful decode of that shortened file is NOT proof of coverage.
+pub(crate) fn needs_coverage(job: &JobRecord) -> bool {
+    job.recipe.family == PresetFamily::Archive
+        && (job.recipe.tolerant_decode
+            || job.probe.as_ref().is_some_and(|p| {
+                crate::planner::requires_tolerant_decode(Path::new(&job.source_path), p)
+            })
+            || job
+                .plan
+                .as_ref()
+                .is_some_and(|p| p.argv.iter().any(|a| a == "-max_error_rate")))
+}
+
+pub(crate) fn require_existing_coverage(
+    job: &JobRecord,
+    ffprobe: Option<&Path>,
+    output: &Path,
+) -> Result<(), String> {
+    if !needs_coverage(job) {
+        return Ok(());
+    }
+    let ffprobe =
+        ffprobe.ok_or("ffprobe is required to verify legacy video coverage; original kept")?;
+    let source = Path::new(&job.source_path);
+    let source_probe = job
+        .probe
+        .as_ref()
+        .ok_or("Missing source probe; cannot verify video coverage")?;
+    let plan = job
+        .plan
+        .as_ref()
+        .ok_or("Missing track plan; cannot verify video coverage")?;
+    let output_probe = probe_file(ffprobe, output)?;
+    match coverage::inspect(
+        ffprobe,
+        source,
+        source_probe,
+        output,
+        &output_probe,
+        plan,
+        None,
+    )? {
+        None => Ok(()),
+        Some(gap) => Err(format!(
+            "{} Original kept. Re-encode from the original.",
+            gap.message
+        )),
+    }
 }

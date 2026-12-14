@@ -302,7 +302,7 @@ pub fn verify_file_integrity_with_cancel(
             }
             if let Some(ff) = ffmpeg_path {
                 let decode_res = if let Some(c) = cancel {
-                    run_full_decode_check_cancellable(ff, p, c)
+                    run_full_decode_check_cancellable(ff, p, c, false)
                 } else {
                     run_full_decode_check(ff, p)
                 };
@@ -396,10 +396,11 @@ fn compute_file_hashes_cancellable(
     Ok((b3_hex, s2_hex))
 }
 
-fn run_full_decode_check_cancellable(
+pub(crate) fn run_full_decode_check_cancellable(
     ffmpeg_path: &Path,
     media_path: &Path,
-    cancel: &Arc<AtomicBool>,
+    cancel: &AtomicBool,
+    map_all: bool,
 ) -> Result<(), String> {
     let mut cmd = Command::new(ffmpeg_path);
     cmd.args([
@@ -411,8 +412,11 @@ fn run_full_decode_check_cancellable(
         "file,pipe",
         "-i",
     ])
-    .arg(to_long_fs_path(media_path))
-    .args(["-f", "null", "-"])
+    .arg(to_long_fs_path(media_path));
+    if map_all {
+        cmd.args(["-map", "0"]);
+    }
+    cmd.args(["-f", "null", "-"])
     .stdin(Stdio::null())
     .stdout(Stdio::null())
     .stderr(Stdio::piped());

@@ -99,6 +99,45 @@ pub fn execute_single_job_resolution(
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(&job.destination_path));
     let full_decode_verified = job.full_decode_verified;
+    let video_review = job.error_stage.as_deref() == Some("video_gap_review");
+    let mut review_summary = None;
+    if video_review && action != "discard_staged" {
+        if action != "keep_both" || job.status != JobStatus::NeedsAttention {
+            return Err("This video recovery requires review. Choose Keep Both or Discard; the original cannot be replaced or removed.".into());
+        }
+        let stage = staged_str.as_deref().map(Path::new).ok_or("Missing video review stage")?;
+        let expected = intent.as_ref().ok_or("Missing video review record")?;
+        let fp = capture_file_identity(stage)?;
+        if expected.state != "needs_attention" || stage != Path::new(&expected.staged_path)
+            || expected.staged_file_id != fp.file_id || expected.staged_volume_id != fp.volume_id
+            || expected.staged_size != fp.size_bytes || expected.staged_head_hash.as_ref() != Some(&fp.head_hash)
+            || job.current_attempt_id.as_ref() != Some(&expected.attempt_id)
+        {
+            return Err("Staged recovery changed since review. Nothing was published.".into());
+        }
+        let probe = ffprobe_opt.as_deref().ok_or("ffprobe is required for video review")?;
+        let ffmpeg = ffmpeg_opt.as_deref().ok_or("FFmpeg is required for video review")?;
+        let mut gap = None;
+        let report = crate::verify::verify_with_cancel(probe, ffmpeg, Path::new(&job.source_path),
+            job.probe.as_ref().ok_or("Missing source probe")?, stage, &job.recipe,
+            job.plan.as_ref().ok_or("Missing track plan")?, true, None, &mut gap);
+        review_summary = Some(if let Some(g) = gap.filter(|g| g.review_only) {
+            crate::verify::run_full_decode_check(ffmpeg, stage)?;
+            format!("Saved reviewed copy · {} Original kept.", g.message)
+        } else if report.passed {
+            "Saved reviewed recovery · original kept".into()
+        } else {
+            return Err(format!("Video recovery could not be reverified: {}", report.details));
+        });
+        job.cleanup_policy = CleanupPolicy::KeepOriginals;
+        job.consent_id = None;
+    } else if crate::verify::needs_coverage(&job) && action != "discard_staged" {
+        let output = match action {
+            "confirm_delete_original" | "mark_completed_manual" => &final_dest,
+            _ => staged_str.as_deref().map(Path::new).filter(|p| p.is_file()).unwrap_or(&final_dest),
+        };
+        crate::verify::require_existing_coverage(&job, ffprobe_opt.as_deref(), output)?;
+    }
 
     match action {
         "publish_no_replace" => {
@@ -397,7 +436,11 @@ pub fn execute_single_job_resolution(
                 let staged_p = Path::new(sp_str);
                 if staged_p.is_file() {
                     let out_bytes = std::fs::metadata(staged_p).map(|m| m.len()).unwrap_or(0);
-                    let mut chosen = final_dest.clone();
+                    let mut chosen = if video_review {
+                        final_dest.with_extension(job.recipe.container.ext())
+                    } else {
+                        final_dest.clone()
+                    };
                     if chosen == Path::new(&job.source_path) || chosen.exists() {
                         let parent = chosen
                             .parent()
@@ -440,7 +483,7 @@ pub fn execute_single_job_resolution(
                                 &chosen,
                                 out_bytes,
                                 full_decode_verified,
-                                "Saved encoded copy alongside original".to_string(),
+                                review_summary.unwrap_or_else(|| "Saved encoded copy alongside original".to_string()),
                                 "",
                                 false,
                             );
@@ -453,6 +496,9 @@ pub fn execute_single_job_resolution(
                         PublishOutcome::Error(e) => return Err(e),
                     }
                 }
+            }
+            if video_review {
+                return Err("Staged video recovery is missing. Nothing was published.".into());
             }
             if final_dest.is_file() {
                 let out_bytes = std::fs::metadata(&final_dest).map(|m| m.len()).unwrap_or(0);
@@ -584,6 +630,16 @@ pub fn batch_resolve_staged_publish_in_scheduler(
             continue;
         };
 
+        if job.error_stage.as_deref() == Some("video_gap_review") {
+            failed += 1;
+            results.push(BatchResolveItemResult {
+                job_id: jid.clone(),
+                ok: false,
+                destination_path: None,
+                error: Some("Review this recovered video individually. No changes made.".into()),
+            });
+            continue;
+        }
         reserved.remove(&job.destination_path.to_ascii_lowercase());
         let computed_target =
             if custom_tmpl.is_some() || custom_regex_find.is_some() || target_dir.is_some() {
@@ -758,6 +814,12 @@ pub(crate) fn replace_original_with_progress(
     let cur_out_p = PathBuf::from(&job.destination_path);
     if src_p == cur_out_p {
         return Err("This output has already replaced the original file.".to_string());
+    }
+    if crate::verify::needs_coverage(&job) {
+        if let Some(p) = progress {
+            p.stage("Checking moving-video coverage…");
+        }
+        crate::verify::require_existing_coverage(&job, ffprobe_path, &cur_out_p)?;
     }
     let old_src_fp = job.source_fingerprint.clone();
     let live_src_fp = capture_review_identity(
