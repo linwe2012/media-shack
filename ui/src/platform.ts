@@ -756,7 +756,6 @@ export function startPlatform() {
         try {
           await invoke("collections_delete", { id });
           if (state.activeCollectionId === id) state.activeCollectionId = null;
-          showToast(`Deleted collection "${col?.name || id}".`, "info");
           refreshLibrary();
         } catch (err) {
           showToast(`Failed to delete collection: ${String(err)}`, "warn");
@@ -1184,7 +1183,6 @@ export function startPlatform() {
     const name = await promptInAppModal("Save Virtual Collection", "Virtual collection name:", "", "Save");
     if (!name) return;
     await invoke("collections_save", { id: null, name, description: null, filter: state.filter });
-    showToast(`Saved virtual collection "${name}".`, "success");
     refreshLibrary();
   };
   $("btn-lib-view-mode").onclick = () => {
@@ -1950,7 +1948,6 @@ export function startPlatform() {
   onAppEvent("ms-tasks-save-budgets", async ({ budgets }) => {
     try {
       await invoke("tasks_save_budgets", { budgets });
-      showToast("Saved resource budgets.", "success");
       refreshTasksView();
     } catch (err) {
       showToast(String(err), "warn");
@@ -2599,7 +2596,6 @@ export function startPlatform() {
     updateSettingsView({ llmSaving: true });
     try {
       await invoke("llm_save_config", { config });
-      showToast(config.enabled ? "Saved Local LLM configuration." : "Local LLM Assistant disabled (settings kept).", "success");
     } catch (err) {
       showToast(`Failed to save LLM config: ${String(err)}`, "warn");
     } finally {
@@ -2645,7 +2641,6 @@ export function startPlatform() {
     updateSettingsView({ ocrReviewBusy: true });
     try {
       await invoke("ocr_review_batch", { detectionIds: [id], approve, tagPrefix: approve ? "creator" : null });
-      showToast(approve ? "Approved OCR detection." : "Rejected OCR detection.", "info");
       await refreshSettingsView();
     } catch (err) {
       showToast(`Failed to review OCR detection: ${String(err)}`, "warn");

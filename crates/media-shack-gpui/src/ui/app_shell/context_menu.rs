@@ -558,7 +558,6 @@ impl MediaShackApp {
                 move |this, _, cx| {
                     match this.backend.retry_jobs(std::slice::from_ref(&id_ret)) {
                         Ok(_) => {
-                            this.set_status("Queued job for retry.");
                             this.reload_active_queue_data(cx);
                         }
                         Err(e) => this.set_error(e),

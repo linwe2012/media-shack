@@ -117,8 +117,6 @@ impl SettingsView {
                                             };
                                             if let Err(e) = this.backend.llm_save_config(&cfg) {
                                                 this.settings.set_error_banner(format!("Failed to disable Local LLM: {e}"));
-                                            } else {
-                                                this.settings.set_banner("Local LLM Assistant disabled (previous settings kept).");
                                             }
                                         }
                                     }))
@@ -247,16 +245,8 @@ impl SettingsView {
                                                             model_name: this.settings.ui_settings.llm_model.clone(),
                                                             api_key: if key_raw.is_empty() { None } else { Some(key_raw) },
                                                         };
-                                                        match this.backend.llm_save_config(&cfg) {
-                                                            Ok(_) => {
-                                                                this.settings.set_banner(format!(
-                                                                    "Saved Local LLM config ({}).",
-                                                                    this.settings.ui_settings.llm_provider
-                                                                ));
-                                                            }
-                                                            Err(e) => {
-                                                                this.settings.set_error_banner(format!("Failed to save Local LLM config: {e}"));
-                                                            }
+                                                        if let Err(e) = this.backend.llm_save_config(&cfg) {
+                                                            this.settings.set_error_banner(format!("Failed to save Local LLM config: {e}"));
                                                         }
                                                                     }))
                                                     .child("Save LLM Config"),
@@ -335,7 +325,6 @@ impl SettingsView {
                                                             match this.backend.vision_set_engine_mode(m) {
                                                                 Ok(st) => {
                                                                     this.settings.vision_engine = Some(st);
-                                                                    this.settings.set_banner(format!("Vision engine set to {lbl}."));
                                                                 }
                                                                 Err(e) => {
                                                                     this.settings.set_error_banner(e);
@@ -427,7 +416,6 @@ impl SettingsView {
                                                             match this.backend.faces_set_engine_mode(m) {
                                                                 Ok(st) => {
                                                                     this.settings.face_engine = Some(st);
-                                                                    this.settings.set_banner(format!("Face engine set to {lbl}."));
                                                                 }
                                                                 Err(e) => {
                                                                     this.settings.set_error_banner(e);
@@ -606,7 +594,6 @@ impl SettingsView {
                                                         this.persist_settings();
                                                         this.settings.ocr_alias_from_input.update(cx, |s, cx| s.set_value("", window, cx));
                                                         this.settings.ocr_alias_to_input.update(cx, |s, cx| s.set_value("", window, cx));
-                                                        this.settings.set_banner(format!("Saved OCR alias {from} → {to}."));
                                                     }
                                                     Err(e) => {
                                                         this.settings.set_error_banner(format!("Failed to save OCR alias: {e}"));
@@ -741,9 +728,11 @@ impl SettingsView {
                                                                     "Approve",
                                                                     false,
                                                                     self.app_listener_local(cx, move |this, _, _, _cx| {
-                                                                        if let Ok(n) = this.backend.ocr_review_batch(std::slice::from_ref(&did_app), true, Some("creator")) {
-                                                                            this.settings.set_banner(format!("Approved {n} OCR detection."));
-                                                                            this.settings.ocr_pending_count = this.backend.ocr_list_detections(Some("pending")).map(|v| v.len()).unwrap_or(0);
+                                                                        match this.backend.ocr_review_batch(std::slice::from_ref(&did_app), true, Some("creator")) {
+                                                                            Ok(_) => {
+                                                                                this.settings.ocr_pending_count = this.backend.ocr_list_detections(Some("pending")).map(|v| v.len()).unwrap_or(0);
+                                                                            }
+                                                                            Err(e) => this.settings.set_error_banner(format!("Failed to review OCR detection: {e}")),
                                                                         }
                                                                                             }),
                                                                 ))
@@ -752,9 +741,11 @@ impl SettingsView {
                                                                     "Reject",
                                                                     false,
                                                                     self.app_listener_local(cx, move |this, _, _, _cx| {
-                                                                        if let Ok(n) = this.backend.ocr_review_batch(std::slice::from_ref(&did_rej), false, None) {
-                                                                            this.settings.set_banner(format!("Rejected {n} OCR detection."));
-                                                                            this.settings.ocr_pending_count = this.backend.ocr_list_detections(Some("pending")).map(|v| v.len()).unwrap_or(0);
+                                                                        match this.backend.ocr_review_batch(std::slice::from_ref(&did_rej), false, None) {
+                                                                            Ok(_) => {
+                                                                                this.settings.ocr_pending_count = this.backend.ocr_list_detections(Some("pending")).map(|v| v.len()).unwrap_or(0);
+                                                                            }
+                                                                            Err(e) => this.settings.set_error_banner(format!("Failed to review OCR detection: {e}")),
                                                                         }
                                                                                             }),
                                                                 )),

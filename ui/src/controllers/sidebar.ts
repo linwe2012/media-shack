@@ -236,10 +236,8 @@ export function createSidebarController(ctx: AppContext): SidebarController {
           ctx.closeModal();
           try {
             await ctx.invoke("save_named_preset", { name: trimmed, recipe: q.recipe });
-            showToast(
-              isOverwrite ? `Overwrote preset "${trimmed}".` : `Saved preset "${trimmed}".`,
-              "success",
-            );
+            // A new preset appears in the list. Same-name replacement does not.
+            if (isOverwrite) showToast(`Overwrote preset "${trimmed}".`, "success");
           } catch (error) {
             showToast(String(error), "warn");
           }
@@ -298,7 +296,6 @@ export function createSidebarController(ctx: AppContext): SidebarController {
                 ctx.closeModal();
                 try {
                   await ctx.invoke("delete_named_preset", { id });
-                  showToast(`Deleted preset "${target.name}".`, "info");
                 } catch (error) {
                   showToast(String(error), "warn");
                 }

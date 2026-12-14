@@ -194,7 +194,6 @@
       editRecipe = null;
       editOverrides = null;
       editInitialSnapshot = null;
-      showToast('Updated pending job settings.', 'ok');
     } catch (error) {
       showToast(String(error), 'warn');
     } finally {

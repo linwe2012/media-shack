@@ -326,7 +326,6 @@ impl MediaShackApp {
                                                 let tmpl = this.transcode.output_tmpl_input.read(cx).value().trim().to_string();
                                                 let rxf = this.transcode.regex_find_input.read(cx).value().trim().to_string();
                                                 let rxr = this.transcode.regex_replace_input.read(cx).value().to_string();
-                                                this.set_status("Saved output template & regex rule.");
                                                 this.mutate_active_tab_async(false, cx, |next| {
                                                     next.output_config.path_template =
                                                         if tmpl.is_empty() { None } else { Some(tmpl) };

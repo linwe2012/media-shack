@@ -2029,11 +2029,6 @@ impl MediaShackApp {
             Ok(saved) => {
                 self.settings.ui_settings.faces_enabled = saved;
                 self.persist_settings();
-                self.set_status(if saved {
-                    "Anonymous face grouping enabled."
-                } else {
-                    "Anonymous face grouping disabled."
-                });
             }
             Err((authoritative, err)) => {
                 self.settings.ui_settings.faces_enabled = authoritative;

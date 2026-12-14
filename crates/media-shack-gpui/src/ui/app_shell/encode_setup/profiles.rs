@@ -187,7 +187,6 @@ impl MediaShackApp {
                                                 this.set_error(err);
                                                 cx.notify();
                                             } else {
-                                                this.set_status("Deleted workflow profile.");
                                                 this.reload_meta_only(cx);
                                             }
                                         }))

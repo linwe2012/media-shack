@@ -319,10 +319,6 @@
   function confirmVideoPicker(): void {
     if (pickerSelected.length === 0) return;
     addPlaygroundSources(pickerSelected, true);
-    showToast(
-      `Added ${pickerSelected.length} video${pickerSelected.length === 1 ? "" : "s"} to Playground.`,
-      "info"
-    );
     pickerOpen = false;
     pickerSelected = [];
   }
@@ -467,10 +463,6 @@
       await hooks.refreshSnapshot?.();
       autoSelectNamedPreset(saved.id);
       presetModalOpen = false;
-      showToast(
-        presetEditId ? `Updated preset "${saved.name}".` : `Created preset "${saved.name}".`,
-        "success"
-      );
     } catch (err) {
       presetError = String(err);
     } finally {
@@ -494,7 +486,6 @@
       });
       await hooks.refreshSnapshot?.();
       autoSelectNamedPreset(saved.id);
-      showToast(`Duplicated preset as "${saved.name}".`, "info");
     } catch (err) {
       showToast(String(err), "warn");
     }
@@ -509,12 +500,6 @@
         playgroundOnly: next,
       });
       await hooks.refreshSnapshot?.();
-      showToast(
-        next
-          ? `"${np.name}" is now Playground-only (hidden from Transcode).`
-          : `"${np.name}" is now visible in Transcode and Playground.`,
-        "info"
-      );
     } catch (err) {
       showToast(String(err), "warn");
     }
@@ -526,7 +511,6 @@
       await hooks.invoke("delete_named_preset", { id: np.id });
       selectedPresetIds = selectedPresetIds.filter((id) => id !== `named-${np.id}`);
       await hooks.refreshSnapshot?.();
-      showToast(`Deleted preset "${np.name}".`, "info");
     } catch (err) {
       showToast(String(err), "warn");
     }

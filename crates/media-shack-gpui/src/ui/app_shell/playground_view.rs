@@ -521,10 +521,6 @@ impl MediaShackApp {
         }
         self.playground_add_sources(paths, true, cx);
         self.switch_active_tab_mode(TabType::Playground, cx);
-        self.set_status(format!(
-            "Added {count} video{} to Playground.",
-            if count == 1 { "" } else { "s" }
-        ));
         cx.notify();
     }
 
@@ -689,7 +685,6 @@ impl MediaShackApp {
                     .sessions_by_source
                     .insert(session.source_path.clone(), session.clone());
                 self.playground_ui.session = Some(session);
-                self.set_status("Transcode Playground started.");
                 self.playground_start_session_poll(cx);
             }
             Err(err) => {
@@ -3084,13 +3079,8 @@ impl MediaShackApp {
                                                     .picker_selected
                                                     .drain()
                                                     .collect();
-                                                let n = chosen.len();
                                                 this.playground_ui.picker_open = false;
                                                 this.playground_add_sources(chosen, true, cx);
-                                                this.set_status(format!(
-                                                    "Added {n} video{} to Playground.",
-                                                    if n == 1 { "" } else { "s" }
-                                                ));
                                                 cx.notify();
                                             }))
                                             .child(format!("Add to Playground ({selected_count})")),
@@ -3280,11 +3270,6 @@ impl MediaShackApp {
                 self.playground_ui
                     .selected_preset_ids
                     .insert(format!("named-{}", saved.id));
-                self.set_status(if edit_id.is_some() {
-                    format!("Updated preset \"{}\".", saved.name)
-                } else {
-                    format!("Created preset \"{}\".", saved.name)
-                });
                 self.reload_meta_only(cx);
             }
             Err(err) => {
@@ -3313,7 +3298,6 @@ impl MediaShackApp {
                 self.playground_ui
                     .selected_preset_ids
                     .insert(format!("named-{}", saved.id));
-                self.set_status(format!("Duplicated preset as \"{}\".", saved.name));
                 self.reload_meta_only(cx);
             }
             Err(err) => self.set_error(err),
@@ -3332,11 +3316,6 @@ impl MediaShackApp {
             .set_named_preset_playground_only(&preset.id, next)
         {
             Ok(_) => {
-                self.set_status(if next {
-                    format!("\"{}\" is now Playground-only (hidden from Transcode).", preset.name)
-                } else {
-                    format!("\"{}\" is now visible in Transcode and Playground.", preset.name)
-                });
                 self.reload_meta_only(cx);
             }
             Err(err) => self.set_error(err),
@@ -3354,7 +3333,6 @@ impl MediaShackApp {
                 self.playground_ui
                     .selected_preset_ids
                     .remove(&format!("named-{}", preset.id));
-                self.set_status(format!("Deleted preset \"{}\".", preset.name));
                 self.reload_meta_only(cx);
             }
             Err(err) => self.set_error(err),

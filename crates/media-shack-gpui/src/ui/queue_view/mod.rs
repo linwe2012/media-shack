@@ -571,7 +571,6 @@ impl MediaShackApp {
         job_id: &str,
         preset_id: &str,
         preset_kind: Option<&str>,
-        preset_name: &str,
         cx: &mut Context<Self>,
     ) {
         match self
@@ -580,7 +579,6 @@ impl MediaShackApp {
         {
             Ok(_) => {
                 self.transcode.queue_checked_ids.remove(job_id);
-                self.set_status(format!("Retrying with saved preset \"{preset_name}\"."));
                 self.reload_active_queue_data(cx);
             }
             Err(e) => self.set_error(e),
@@ -600,24 +598,7 @@ impl MediaShackApp {
             let kind = parts.next();
             let pid = parts.next().unwrap_or("");
             if !pid.is_empty() {
-                let pname = self
-                    .meta
-                    .as_ref()
-                    .and_then(|m| {
-                        m.named_presets
-                            .iter()
-                            .find(|p| p.id == pid)
-                            .map(|p| p.name.as_str())
-                            .or_else(|| {
-                                m.profiles
-                                    .iter()
-                                    .find(|p| p.id == pid)
-                                    .map(|p| p.name.as_str())
-                            })
-                    })
-                    .unwrap_or("Preset")
-                    .to_string();
-                self.retry_job_with_saved_preset(&job.id, pid, kind, &pname, cx);
+                self.retry_job_with_saved_preset(&job.id, pid, kind, cx);
             }
             return;
         }

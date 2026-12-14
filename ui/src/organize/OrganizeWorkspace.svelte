@@ -87,7 +87,6 @@
         },
       });
       similario = saved;
-      showToast("Saved perceptual similarity tuning.", "ok");
     } catch (err) {
       showToast(`Failed to save similarity settings: ${String(err)}`, "warn");
     } finally {
@@ -95,7 +94,7 @@
     }
   }
 
-  async function persistCustomVocab(nextTags: string[], message: string) {
+  async function persistCustomVocab(nextTags: string[]) {
     if (customVocabSaving) return;
     customVocabSaving = true;
     try {
@@ -103,7 +102,6 @@
         tags: nextTags,
       });
       customVocab = saved;
-      showToast(message, "ok");
     } catch (err) {
       showToast(`Failed to update custom tag vocabulary: ${String(err)}`, "warn");
     } finally {
@@ -125,13 +123,13 @@
         merged.push(tag);
       }
     }
-    await persistCustomVocab(merged, `Saved ${merged.length} custom visual tag${merged.length === 1 ? "" : "s"}.`);
+    await persistCustomVocab(merged);
     customVocabDraft = "";
   }
 
   async function handleRemoveCustomVocab(tag: string) {
     const next = customVocab.filter((t) => t !== tag);
-    await persistCustomVocab(next, `Removed "${tag}" from custom vocabulary.`);
+    await persistCustomVocab(next);
   }
 
   let lastCheckShift = false;
@@ -752,7 +750,7 @@
               id="org-custom-vocab-clear"
               class="btn btn-sm btn-ghost"
               disabled={customVocabSaving}
-              onclick={() => persistCustomVocab([], "Cleared custom visual tag vocabulary.")}
+              onclick={() => persistCustomVocab([])}
             >Clear</button>
           {/if}
         </div>

@@ -253,7 +253,6 @@
         recipe.aq_mode = 3;
         if (recipe.crf > 21) recipe.crf = 19;
       });
-      showToast('Applied Anime 10-bit HEVC tuning.', 'success');
     } catch (error) {
       showToast(String(error), 'warn');
     }

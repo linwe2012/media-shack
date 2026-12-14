@@ -86,9 +86,9 @@ impl MediaShackApp {
                             let qid_p = qid_pr.clone();
                             let pid = pr.id.clone();
                             let pid_del = pr.id.clone();
-                            let pname_status = pr.name.clone();
                             div()
                                 .id(SharedString::from(format!("preset-{}", pr.id)))
+                                .debug_selector(|| format!("preset-{}", pr.id))
                                 .flex()
                                 .items_center()
                                 .gap(px(4.0))
@@ -119,9 +119,6 @@ impl MediaShackApp {
                                             this.invalidate_pending_tab_update(Some(&qid_p));
                                             this.reload_meta_only(cx);
                                             this.sync_active_tab_setup_controls(window, cx);
-                                            this.set_status(format!(
-                                                "Applied preset \"{pname_status}\"."
-                                            ));
                                         }
                                         Err(e) => {
                                             this.set_error(e);

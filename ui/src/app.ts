@@ -1829,7 +1829,6 @@ export function startApp() {
             closeModal();
             try {
               await deleteQueueTab({ queueId: q.id });
-              showToast(`Deleted tab "${q.name}"`, "info");
             } catch (err) {
               showToast(String(err), "warn");
             }
@@ -2102,10 +2101,9 @@ export function startApp() {
           if (!res) return null;
           return Array.isArray(res) ? (res[0] ?? null) : res;
         },
-        applyRecipeToQueue: async (recipe, label) => {
+        applyRecipeToQueue: async (recipe) => {
           await patchActiveQueueSettings((patch) => { patch.recipe = { ...recipe }; }, q.id);
           await switchQueueModeOptimistic(q, "encode");
-          showToast(`Applied "${label}" recipe to Transcode queue.`, "success");
         },
         getJobPosterUrl: (jobId) => jobPosterUrl(jobId),
         refreshSnapshot: async () => {
@@ -2473,10 +2471,6 @@ export function startApp() {
       if (q) {
         void switchQueueModeOptimistic(q, "playground");
       }
-      showToast(
-        `Added ${paths.length} video${paths.length === 1 ? "" : "s"} to Playground.`,
-        "info"
-      );
     },
     openLivePreviewModal: (jobId) => previewCtrl.openLivePreviewModal(jobId),
     openSamplePreviewModal: (job) => previewCtrl.openSamplePreviewModal(job),
@@ -3123,7 +3117,7 @@ export function startApp() {
       syncEncodeSelectionUi();
       renderActionBar();
       renderSidebar();
-      showToast(`Selected ${candidates.length.toLocaleString()} non-HEVC/AV1 file${candidates.length === 1 ? "" : "s"}.`, "info");
+      if (!candidates.length) showToast("No selectable non-HEVC/AV1 videos found.", "info");
     } catch (err) {
       showToast(String(err), "warn");
     } finally {

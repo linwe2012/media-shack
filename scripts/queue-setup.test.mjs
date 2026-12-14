@@ -17,7 +17,7 @@ const { defaultOutputConfig } = await server.ssrLoadModule('/src/controllers/hel
 const { defaultCompatOverrides } = await server.ssrLoadModule('/src/setup/recipe.ts');
 const setup = () => chromeState.queueSetup;
 
-function fixture() {
+function fixture({ rejectWrite = false } = {}) {
   const recipe = {
     family: 'archive', variant: 'balanced', codec: 'hevc', container: 'mkv',
     effort: 'slow', crf: 20, ten_bit: true, compat_overrides: defaultCompatOverrides(),
@@ -39,6 +39,7 @@ function fixture() {
   const delay = new Promise(resolve => { release = resolve; });
   const ctx = {
     getSnapshot: () => snapshot, getSnapshotSeq: () => seq,
+    refreshSnapshot: async () => {},
     activeQueue: () => snapshot.queues.find(x => x.id === snapshot.active_queue_id),
     activeQueueJobs: () => jobs, getSidebarOpen: () => true, getSidebarMode: () => 'setup',
     activeEncodeSubView: () => 'queue', queueCheckedIds: checked,
@@ -48,6 +49,7 @@ function fixture() {
     invoke: async (command, args) => {
       calls.push({ command, args });
       if (calls.length === 1) await delay;
+      if (rejectWrite) throw new Error('Storage rejected preset');
       const target = persisted.queues.find(x => x.id === args.queueId);
       if (command === 'select_profile_for_queue') {
         Object.assign(target, { profile_id: profile.id, profile_name: profile.name,
@@ -118,6 +120,27 @@ for (const kind of ['preset', 'profile']) {
     assert.ok(!f.calls.some(c => c.command.includes('waiting')));
   });
 }
+
+test('choosing a preset is quiet, but a failed write stays visible in both feedback surfaces', async () => {
+  const count = chromeState.messages.length;
+  const toasts = chromeState.toasts.length;
+  for (const rejectWrite of [false, true]) {
+    const f = fixture({ rejectWrite });
+    setup().choosePreset('p');
+    f.release();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.calls[0].command, 'update_queue_settings');
+    if (!rejectWrite) {
+      assert.equal(f.persisted.queues[0].recipe.preset_name, 'Small');
+      assert.equal(chromeState.messages.length, count);
+      assert.equal(chromeState.toasts.length, toasts);
+    } else {
+      assert.match(chromeState.messages[0].message, /Storage rejected preset/);
+      assert.equal(chromeState.toasts.at(-1).tone, 'warn');
+      assert.equal(chromeState.toasts.length, toasts + 1);
+    }
+  }
+});
 
 test('Apply does not broaden an ineligible selection to other jobs', async () => {
   const f = fixture();

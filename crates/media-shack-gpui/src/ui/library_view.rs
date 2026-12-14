@@ -441,9 +441,8 @@ impl MediaShackApp {
                                         filter.search_text = Some(q);
                                     }
                                     match this.backend.collections_save(None, &name, None, &filter) {
-                                        Ok(c) => {
+                                        Ok(_) => {
                                             this.library_ui.collection_name_input.update(cx, |s, cx| s.set_value("", window, cx));
-                                            this.set_status(format!("Saved smart collection '{}'.", c.name));
                                             this.refresh_library_data(cx);
                                         }
                                         Err(e) => this.set_error(e),
@@ -658,7 +657,6 @@ impl MediaShackApp {
                                     };
                                     match this.backend.organize_preview_rename(&k_ren, &opts) {
                                         Ok(prev) => {
-                                            this.set_status(format!("Rename preview: {} valid, {} collision(s).", prev.valid_count, prev.collision_count));
                                             this.library_ui.batch_preview = Some(prev);
                                         }
                                         Err(e) => this.set_error(e),
@@ -674,7 +672,6 @@ impl MediaShackApp {
                                     let dest = this.library_ui.move_dest_input.read(cx).value().to_string();
                                     match this.backend.organize_preview_move_copy(&k_mv, &dest, None, false) {
                                         Ok(prev) => {
-                                            this.set_status(format!("Move preview: {} valid.", prev.valid_count));
                                             this.library_ui.batch_preview = Some(prev);
                                         }
                                         Err(e) => this.set_error(e),

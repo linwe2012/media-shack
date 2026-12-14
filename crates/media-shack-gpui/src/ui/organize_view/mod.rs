@@ -519,11 +519,6 @@ impl MediaShackApp {
                                                 {
                                                     op.paused = next;
                                                 }
-                                                this.set_status(if next {
-                                                    format!("Paused {op_noun}.")
-                                                } else {
-                                                    format!("Resumed {op_noun}.")
-                                                });
                                                 cx.notify();
                                             }
                                         }))

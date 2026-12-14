@@ -899,7 +899,6 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
               },
             });
             ctx.closeModal();
-            showToast("Updated pending job settings.", "success");
             await ctx.refreshSnapshot();
           } catch (error) {
             showToast(String(error), "warn");
@@ -1608,15 +1607,12 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
         void (async () => {
           await ctx.invoke("set_parallel_encode_limit", { limit });
           await ctx.refreshSnapshot();
-          showToast(limit === 1 ? "Parallel encodes set to 1." : `Parallel encodes set to ${limit}.`, "success");
-        })();
+        })().catch((error) => showToast(String(error), "warn"));
       },
       onSelectPriority: (nextPrio) => {
         void (async () => {
           await ctx.patchActiveQueueSettings((p) => { p.priority = nextPrio; });
-          const labels: Record<string, string> = { background: "Low CPU (Background)", below_normal: "Quiet CPU (Below Normal)", normal: "Normal CPU (Full Speed)" };
-          showToast(`Queue CPU priority set to ${labels[nextPrio] || nextPrio}.`, "info");
-        })();
+        })().catch((error) => showToast(String(error), "warn"));
       },
       onToggleCol: (key) => {
         const cur = ctx.getQueueTableCols();
@@ -2057,7 +2053,6 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
             if (presetId) {
               ctx.queueCheckedIds.delete(id);
               await ctx.invoke("retry_job_with_preset", { jobId: id, presetId, presetKind: presetKind || null })
-                .then(() => showToast("Retrying with saved preset", "ok"))
                 .catch((error) => showToast(String(error), "warn"));
             }
             return;
@@ -2107,7 +2102,6 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
                     if (!pid) return;
                     ctx.queueCheckedIds.delete(id);
                     await ctx.invoke("retry_job_with_preset", { jobId: id, presetId: pid, presetKind: kind || null })
-                      .then(() => showToast("Retrying with saved preset", "ok"))
                       .catch((error) => showToast(String(error), "warn"));
                   },
                 },

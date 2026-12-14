@@ -1684,7 +1684,6 @@ impl MediaShackApp {
                                                 this.ensure_tab_rows_loaded(&qid, true, cx);
                                                 this.ensure_queue_jobs_loaded(&qid, true, cx);
                                             }
-                                            this.set_status("Updated pending job settings.");
                                         }
                                         Err(err) => this.set_error(err),
                                     }

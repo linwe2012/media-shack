@@ -287,7 +287,6 @@
     orderedIds = [...orderedClips]
       .sort((a, b) => naturalCompareStrings(a.source_path, b.source_path))
       .map((j) => j.id);
-    showToast("Sorted clips in natural numeric order.", "info");
   }
 
   function moveClip(index: number, delta: -1 | 1): void {

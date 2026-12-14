@@ -1538,12 +1538,6 @@ impl MediaShackApp {
                                         };
                                         match res {
                                             Ok(prev) => {
-                                                this.set_status(format!(
-                                                    "Batch preview: {} valid, {} collision(s), {} error(s).",
-                                                    prev.valid_count,
-                                                    prev.collision_count,
-                                                    prev.error_count
-                                                ));
                                                 this.organize_ui.batch_preview = Some(prev);
                                             }
                                             Err(e) => this.set_error(e),

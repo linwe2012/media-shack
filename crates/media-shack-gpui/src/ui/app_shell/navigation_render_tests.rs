@@ -497,3 +497,69 @@ fn tall_modal_controls_remain_reachable_when_resized() {
     drop(view);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn queue_preset_activation_is_quiet_and_failed_apply_remains_actionable() {
+    let _guard = crate::ui::theme::PALETTE_TEST_LOCK.lock().unwrap();
+    let dir = std::env::temp_dir().join(format!("media-shack-preset-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let backend = Arc::new(Backend::new_for_test(dir.clone()).unwrap());
+    let queue = backend.create_mock_stress_tab(8, false).unwrap();
+    backend.select_queue_tab(&queue.id).unwrap();
+    let mut recipe = queue.recipe.clone();
+    recipe.crf = 27;
+    let preset = backend.save_named_preset("Quiet", &recipe).unwrap();
+    let stale = backend.save_named_preset("Missing", &recipe).unwrap();
+    let mut context = TestAppContext::build(TestDispatcher::new(0), None);
+    context.update(|cx| {
+        gpui_kit::init(cx);
+        crate::ui::theme::apply_warm_charcoal_theme(cx);
+    });
+    let mut mounted = None;
+    let (_, cx) = context.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MediaShackApp::new(backend.clone(), window, cx));
+        mounted = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = mounted.unwrap();
+    cx.simulate_resize(size(px(1400.), px(1150.)));
+    view.update(cx, |app, cx| {
+        app.sidebar_open = true;
+        app.sidebar_tab = super::SidebarTab::Setup;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let click = |cx: &mut gpui_kit::VisualTestContext, id: &str| {
+        let key: &'static str = Box::leak(format!("preset-{id}").into_boxed_str());
+        let bounds = cx
+            .debug_bounds(key)
+            .unwrap_or_else(|| panic!("missing {key}"));
+        cx.simulate_click(bounds.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    let before = view.update(cx, |app, _| app.message_history.len());
+    click(cx, &preset.id);
+    view.update(cx, |app, _| {
+        let applied = &app.active_tab().unwrap().recipe;
+        assert_eq!(applied.preset_name.as_deref(), Some("Quiet"));
+        assert_eq!(applied.crf, 27);
+        assert_eq!(app.message_history.len(), before);
+        assert!(app.status_message.is_none());
+    });
+    // Simulate a preset disappearing between drawing the chip and activating it.
+    backend.delete_named_preset(&stale.id).unwrap();
+    click(cx, &stale.id);
+    view.update(cx, |app, _| {
+        assert!(app.status_is_error && app.status_message.is_some());
+        assert_eq!(app.message_history.len(), before + 1);
+        assert!(app.message_history[0].is_error);
+        assert_eq!(
+            app.active_tab().unwrap().recipe.preset_name.as_deref(),
+            Some("Quiet")
+        );
+    });
+    drop(view);
+    let _ = std::fs::remove_dir_all(dir);
+}

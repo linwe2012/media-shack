@@ -1876,8 +1876,6 @@ impl MediaShackApp {
                                         }
                                         match this.backend.set_parallel_encode_limit(count) {
                                             Ok(_) => {
-                                                let msg = format!("Parallel encodes set to {count}.");
-                                                this.set_status(msg);
                                                 this.reload_meta_only(cx);
                                             }
                                             Err(err) => this.set_error(err),
@@ -1935,9 +1933,6 @@ impl MediaShackApp {
                                             match this.backend.update_queue_tab(&tab) {
                                                 Ok(_) => {
                                                     this.invalidate_pending_tab_update(Some(&tab.id));
-                                                    this.set_status(format!(
-                                                        "Queue CPU priority set to {lbl}."
-                                                    ));
                                                     this.reload_meta_only(cx);
                                                 }
                                                 Err(e) => this.set_error(e),

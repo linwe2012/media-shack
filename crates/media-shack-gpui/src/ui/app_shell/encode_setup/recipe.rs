@@ -736,9 +736,6 @@ impl MediaShackApp {
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .on_click(cx.listener(
                                                     move |this, _, _, cx| {
-                                                        this.set_status(
-                                                            "Applied Anime 10-bit HEVC tuning.",
-                                                        );
                                                         this.mutate_active_tab_async(
                                                             true,
                                                             cx,
