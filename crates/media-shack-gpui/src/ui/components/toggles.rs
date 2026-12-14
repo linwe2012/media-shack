@@ -105,8 +105,10 @@ pub fn choice_pill(
     active: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    let id = id.into();
     div()
-        .id(id)
+        .id(id.clone())
+        .debug_selector(|| id.to_string())
         .px(px(10.0))
         .py(px(4.0))
         .rounded(px(9.0))

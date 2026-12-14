@@ -66,6 +66,16 @@ fn check_encode(ffmpeg: &Path, ffprobe: &Path, output: &Path) {
 #[test]
 #[ignore = "isolated FFmpeg/GPUI system test; run alone: cargo test -p media-shack-gpui --features queue-benchmark native_real_encode -- --ignored --nocapture --test-threads=1"]
 fn native_real_encode_review_inspect_and_requeue() {
+    run_workflow(false);
+}
+
+#[test]
+#[ignore = "isolated FFmpeg/GPUI system test; run alone: cargo test -p media-shack-gpui --features queue-benchmark native_real_playground -- --ignored --nocapture --test-threads=1"]
+fn native_real_playground_forward_pick_sweep_and_compare() {
+    run_workflow(true);
+}
+
+fn run_workflow(playground: bool) {
     let _guard = crate::ui::theme::PALETTE_TEST_LOCK.lock().unwrap();
     let dir = std::env::temp_dir().join(format!("media-shack-workflow-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&dir).unwrap();
@@ -111,6 +121,25 @@ fn native_real_encode_review_inspect_and_requeue() {
         String::from_utf8_lossy(&output.stderr)
     );
     let source_bytes = std::fs::read(&source).unwrap();
+    let mut inputs = vec![source.clone()];
+    if playground {
+        for (name, color) in [("B", "green"), ("C", "blue")] {
+            let file = input_dir.join(format!("Synthetic {name}.mp4"));
+            let status = Command::new(&ffmpeg)
+                .args(["-v", "error", "-nostdin", "-f", "lavfi", "-i"])
+                .arg(format!("color={color}:size=320x192:rate=20:duration=2"))
+                .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+                .arg(&file)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            inputs.push(file);
+        }
+    }
+    let originals: Vec<_> = inputs
+        .iter()
+        .map(|path| std::fs::read(path).unwrap())
+        .collect();
     let lock = crate::platform::acquire_instance_lock(&app_dir).unwrap();
     let backend = Backend::start_with_lock(app_dir, lock).unwrap();
     backend
@@ -132,6 +161,10 @@ fn native_real_encode_review_inspect_and_requeue() {
     backend.scheduler.db.upsert_queue(&q).unwrap();
     let mut alt = q.recipe.clone();
     alt.crf = 30;
+    if playground {
+        alt.max_height = Some(720);
+        alt.aq_mode = Some(3);
+    }
     let preset = backend.save_named_preset("Second run", &alt).unwrap();
 
     let mut context = TestAppContext::build(TestDispatcher::new(0), None);
@@ -164,13 +197,7 @@ fn native_real_encode_review_inspect_and_requeue() {
     };
     draw(cx);
     view.update(cx, |app, cx| {
-        app.start_real_import(
-            q.id.clone(),
-            vec![source.clone()],
-            "Synthetic".into(),
-            false,
-            cx,
-        )
+        app.start_real_import(q.id.clone(), inputs.clone(), "Synthetic".into(), false, cx)
     });
     draw(cx);
     let jobs = || backend.scheduler.db.list_jobs_for_queue(&q.id).unwrap();
@@ -204,6 +231,239 @@ fn native_real_encode_review_inspect_and_requeue() {
         }
         tick(cx);
     };
+    if playground {
+        use media_shack_core::playground::{
+            PlaygroundAxisKind, PlaygroundRunMode, PlaygroundVariantStatus,
+        };
+        wait(cx, 3, false);
+        let initial_tab_count = view.update(cx, |app, _| app.meta.as_ref().unwrap().queues.len());
+        let rows = backend.load_tab_rows(&q.id).unwrap();
+        let sources: Vec<_> = rows.iter().map(|r| r.source_path.clone()).collect();
+        let key = |id: String| -> &'static str { Box::leak(id.into_boxed_str()) };
+        let check = key(format!("chk-{}", rows[1].id));
+        click(cx, check);
+        click(cx, "btn-forward-tab");
+        assert!(cx.debug_bounds("forward-modal").is_some());
+        click(cx, "fwd-Open in Playground");
+        tick(cx);
+        view.update(cx, |app, _| {
+            assert_eq!(app.active_tab().unwrap().tab_type, TabType::Playground);
+            assert_eq!(app.meta.as_ref().unwrap().queues.len(), initial_tab_count);
+            assert_eq!(app.active_queue_id(), q.id);
+            assert_eq!(app.playground_ui.source_path, sources[1]);
+            assert_eq!(app.playground_ui.source_paths, [sources[1].clone()]);
+            assert!(!app.playground_ui.picker_open);
+        });
+        eprintln!("PASS: toolbar Forward modal activated the checked source, same queue, no second picker");
+        click(cx, "pg-pick-list-btn");
+        assert!(cx.debug_bounds("pg-picker-modal").is_some());
+        assert!(cx.debug_bounds("pg-picker-card-2").is_some());
+        click(cx, "pg-picker-card-0");
+        click(cx, "pg-picker-confirm");
+        tick(cx);
+        let working = vec![sources[1].clone(), sources[0].clone()];
+        view.update(cx, |app, _| {
+            assert_eq!(app.playground_ui.source_paths, working);
+            assert_eq!(app.playground_ui.source_path, sources[0]);
+            assert_eq!(app.playground_ui.run_mode, PlaygroundRunMode::Presets);
+        });
+        cx.simulate_resize(size(px(1760.), px(1460.)));
+        draw(cx);
+        click(cx, "pg-mode-matrix");
+        click(cx, key(format!("pg-base-named-{}", preset.id)));
+        click(cx, "pg-add-axis");
+        click(cx, "pg-add-axis");
+        click(cx, "pg-run-all-clips");
+        assert!(
+            backend.playground_get_session().is_none(),
+            "24 variants must not run"
+        );
+        click(cx, "pg-axis-A-value-30");
+        click(cx, "pg-axis-C-value-medium");
+        click(cx, "pg-axis-C-value-slow");
+        view.update(cx, |app, _| {
+            let pg = &app.playground_ui;
+            assert_eq!(pg.base_recipe.max_height, Some(720));
+            assert_eq!(pg.base_recipe.aq_mode, Some(3));
+            assert_eq!(pg.axes.len(), 3);
+            assert_eq!(pg.axes[0].values, ["18", "22", "26"]);
+            assert_eq!(pg.axes[2].values, ["fast"]);
+        });
+        eprintln!("PASS: preset base, over-limit blocked, three axes and three CRFs selected by actual GPUI controls");
+        cx.simulate_resize(size(px(820.), px(520.)));
+        draw(cx);
+        for id in ["pg-mode-matrix", "pg-run-all-clips", "pg-start-run"] {
+            let bounds = cx.debug_bounds(id).unwrap();
+            eprintln!("{id} at 820 x 520: {bounds:?}");
+            assert!(bounds.left() >= px(0.) && bounds.right() <= px(820.));
+            assert!(bounds.top() >= px(0.) && bounds.bottom() <= px(520.));
+        }
+        cx.simulate_resize(size(px(1760.), px(1460.)));
+        draw(cx);
+        click(cx, "pg-run-all-clips");
+        assert!(
+            cx.debug_bounds("pg-stop-run").is_some(),
+            "run was not started"
+        );
+        // Change the controls *and* the displayed clip while the first job is running.
+        click(cx, "pg-axis-A-value-18");
+        click(cx, "pg-clip-sel-1");
+        let await_count = |cx: &mut gpui_kit::VisualTestContext, count, codec, clips: &[String]| {
+            let start = Instant::now();
+            loop {
+                tick(cx);
+                let result = view.update(cx, |app, _| {
+                    let sessions = &app.playground_ui.sessions_by_source;
+                    for session in sessions.values() {
+                        assert!(session.error.is_none(), "{:?}", session.error);
+                        for v in &session.variants {
+                            assert_ne!(v.status, PlaygroundVariantStatus::Failed, "{:?}", v.error);
+                        }
+                    }
+                    clips.iter().all(|path| {
+                        sessions.get(path).is_some_and(|s| {
+                            !s.running
+                                && s.variants.len() == count
+                                && s.variants.iter().all(|v| {
+                                    v.status == PlaygroundVariantStatus::Ready
+                                        && v.recipe.codec == codec
+                                })
+                        })
+                    })
+                });
+                if result {
+                    break;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(120),
+                    "batch timeout: {:?}; {:?}",
+                    backend.playground_get_session(),
+                    view.update(cx, |app, _| app.status_message.clone())
+                );
+                std::thread::sleep(Duration::from_millis(60));
+            }
+        };
+        await_count(cx, 6, VideoCodec::Hevc, &working);
+        let verify_video = |path: &str, codec: &str| {
+            assert!(
+                Path::new(path).starts_with(&dir),
+                "unexpected cache root: {path}"
+            );
+            let probe = Command::new(&ffprobe)
+                .args([
+                    "-v",
+                    "error",
+                    "-count_frames",
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "stream=codec_name,nb_read_frames",
+                    "-of",
+                    "json",
+                ])
+                .arg(path)
+                .output()
+                .unwrap();
+            let info: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+            assert_eq!(info["streams"][0]["codec_name"], codec);
+            assert_eq!(info["streams"][0]["nb_read_frames"], "40");
+        };
+        let compared = view.update(cx, |app, _| {
+            assert_eq!(app.playground_ui.source_path, sources[0]);
+            app.playground_ui.sessions_by_source.clone()
+        });
+        for clip in &working {
+            let session = &compared[clip];
+            assert_eq!(session.source_path, *clip);
+            assert_eq!(
+                session
+                    .variants
+                    .iter()
+                    .map(|v| v.recipe.crf)
+                    .collect::<Vec<_>>(),
+                [18, 18, 22, 22, 26, 26]
+            );
+            for variant in &session.variants {
+                assert_eq!(variant.recipe.max_height, Some(720));
+                assert_eq!(variant.recipe.container, ContainerFormat::Mkv);
+                assert_eq!(variant.recipe.effort, "fast");
+                assert_eq!(variant.recipe.aq_mode, Some(3));
+                verify_video(variant.output_path.as_deref().unwrap(), "hevc");
+            }
+        }
+        eprintln!("PASS: 12 real HEVC files, each 40 decoded frames, two independently grouped results, same saved unswept settings despite edits");
+        click(cx, "mode-Transcode");
+        tick(cx);
+        click(cx, "btn-forward-tab");
+        click(cx, "fwd-Open in Playground");
+        tick(cx);
+        view.update(cx, |app, _| {
+            assert_eq!(app.playground_ui.source_path, sources[1]);
+            assert_eq!(app.playground_ui.source_paths, working);
+            assert_eq!(
+                app.playground_ui.session.as_ref().unwrap().session_id,
+                compared[&sources[1]].session_id
+            );
+        });
+        click(cx, "mode-Transcode");
+        tick(cx);
+        click(cx, check);
+        click(cx, key(format!("chk-{}", rows[2].id)));
+        click(cx, "btn-forward-tab");
+        click(cx, "fwd-Open in Playground");
+        tick(cx);
+        view.update(cx, |app, _| {
+            assert_eq!(app.playground_ui.source_path, sources[2]);
+            assert_eq!(app.playground_ui.source_paths.len(), 3);
+            assert!(app.playground_ui.session.is_none());
+        });
+        eprintln!("PASS: forwarding a previous or new video preserved the explicit working set and activated the exact source");
+        click(cx, "pg-remove-C");
+        click(cx, "pg-remove-B");
+        click(cx, "pg-base-codec-AV1");
+        click(cx, "pg-base-effort-8");
+        click(cx, "pg-axis-A-FilmGrain");
+        click(cx, "pg-axis-A-value-0");
+        click(cx, "pg-axis-A-value-4");
+        view.update(cx, |app, _| {
+            assert_eq!(
+                app.playground_ui.axes[0].kind,
+                PlaygroundAxisKind::FilmGrain
+            );
+            assert_eq!(app.playground_ui.axes[0].values, ["8"]);
+        });
+        click(cx, "pg-start-run");
+        await_count(cx, 1, VideoCodec::Av1, &sources[2..3]);
+        let session = backend.playground_get_session().unwrap();
+        verify_video(session.variants[0].output_path.as_deref().unwrap(), "av1");
+        assert_eq!(session.variants[0].recipe.film_grain, Some(8));
+        assert_eq!(session.variants[0].recipe.max_height, Some(720));
+        eprintln!("PASS: AV1 Film Grain, actual SVT-AV1 output decoded 40 frames");
+        click(cx, "pg-run-all-clips");
+        click(cx, "pg-stop-run");
+        for _ in 0..80 {
+            tick(cx);
+            if cx.debug_bounds("pg-run-all-clips").is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        tick(cx);
+        assert!(cx.debug_bounds("pg-run-all-clips").is_some());
+        let stopped = backend.playground_get_session().unwrap();
+        assert_eq!(stopped.source_path, sources[1]);
+        assert!(stopped.canceled);
+        for (path, expected) in inputs.iter().zip(&originals) {
+            assert_eq!(std::fs::read(path).unwrap(), *expected);
+        }
+        assert_eq!(jobs().len(), 3);
+        eprintln!("PASS: Stop cancels the active clip, no later clip launched; original bytes and queue unchanged");
+        drop(context);
+        drop(backend);
+        let _ = std::fs::remove_dir_all(dir);
+        return;
+    }
+
     wait(cx, 1, false);
     let listed = jobs().remove(0);
     eprintln!("imported and probed a synthetic input through the picker completion handler");

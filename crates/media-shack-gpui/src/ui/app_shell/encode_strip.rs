@@ -1608,7 +1608,7 @@ impl MediaShackApp {
                                         this.selected_ids.clear();
                                         this.last_checked_anchor = None;
                                         this.persist_selected_ids();
-                                        this.forward_menu_open = false;
+                                        this.forward_targets = None;
                                         this.transcode.enc_actions_menu_open = false;
                                         cx.notify();
                                     }))

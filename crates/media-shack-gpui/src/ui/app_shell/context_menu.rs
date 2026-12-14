@@ -102,7 +102,7 @@ impl MediaShackApp {
         self.queue_ui.priority_menu_open = false;
         self.queue_ui.cols_menu_open = false;
         self.queue_ui.more_menu_open = false;
-        self.forward_menu_open = false;
+        self.forward_targets = None;
         self.transcode.enc_actions_menu_open = false;
         self.transcode.metric_bar_menu_open = false;
         self.transcode.tune_menu_open = false;
@@ -402,9 +402,7 @@ impl MediaShackApp {
                     format!("Forward {count} to Tab…"),
                     false,
                     move |this, _, cx| {
-                        this.selected_ids = ids_fwd.iter().cloned().collect();
-                        this.persist_selected_ids();
-                        this.forward_menu_open = true;
+                        this.forward_targets = Some(ids_fwd.clone());
                         cx.notify();
                     },
                 ),
@@ -413,22 +411,7 @@ impl MediaShackApp {
                     format!("Send {count} to Playground"),
                     false,
                     move |this, _, cx| {
-                        let paths: Vec<String> = this
-                            .active_rows()
-                            .map(|rows| {
-                                let id_set: std::collections::HashSet<&str> =
-                                    ids_pg.iter().map(|s| s.as_str()).collect();
-                                rows.iter()
-                                    .filter(|r| {
-                                        id_set.contains(r.id.as_str())
-                                            && !r.source_path.is_empty()
-                                            && !r.source_path.starts_with("mock://")
-                                    })
-                                    .map(|r| r.source_path.clone())
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        this.playground_add_sources_and_open(paths, cx);
+                        this.playground_open_job_ids(&ids_pg, cx);
                     },
                 ),
                 CtxEntry::action("batch-clear", "Clear Selection", false, |this, _, cx| {
@@ -623,21 +606,19 @@ impl MediaShackApp {
             "Forward to Tab…",
             false,
             move |this, _, cx| {
-                this.selected_ids.insert(id_fwd.clone());
-                this.persist_selected_ids();
-                this.forward_menu_open = true;
+                this.forward_targets = Some(vec![id_fwd.clone()]);
                 cx.notify();
             },
         ));
 
         if !is_mock {
-            let sp_pg = row.source_path.clone();
+            let id_pg = row.id.clone();
             entries.push(CtxEntry::action(
                 "send-playground",
                 "Send to Playground",
                 false,
                 move |this, _, cx| {
-                    this.playground_add_sources_and_open(vec![sp_pg.clone()], cx);
+                    this.playground_open_job_ids(std::slice::from_ref(&id_pg), cx);
                 },
             ));
         }

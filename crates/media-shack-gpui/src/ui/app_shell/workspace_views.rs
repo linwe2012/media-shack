@@ -2523,10 +2523,6 @@ impl MediaShackApp {
             }
         }
 
-        if self.forward_menu_open && !self.selected_ids.is_empty() {
-            container = container.child(self.render_forward_bar(cx));
-        }
-
         let in_queue_view =
             active_mode == TabType::Encode && self.transcode.queue_view_active && !self.transcode.stats_view_active;
         if !self.settings.ui_settings.show_status_bar

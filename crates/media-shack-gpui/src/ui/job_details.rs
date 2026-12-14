@@ -888,9 +888,7 @@ impl MediaShackApp {
                     "Forward →",
                     false,
                     cx.listener(move |this, _, _, cx| {
-                        this.selected_ids.insert(jid.clone());
-                        this.persist_selected_ids();
-                        this.forward_menu_open = true;
+                        this.forward_targets = Some(vec![jid.clone()]);
                         cx.notify();
                     }),
                 )

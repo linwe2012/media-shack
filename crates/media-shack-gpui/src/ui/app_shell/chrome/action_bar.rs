@@ -134,6 +134,7 @@ impl MediaShackApp {
                     .child(
                         div()
                             .id("btn-forward-tab")
+                            .debug_selector(|| "btn-forward-tab".into())
                             .flex()
                             .items_center()
                             .justify_center()
@@ -159,7 +160,7 @@ impl MediaShackApp {
                             })
                             .tooltip(shell_tooltip(if sel_count > 0 {
                                 format!(
-                                    "Forward {sel_count} selected item{} to another tab",
+                                    "Open {sel_count} selected item{} in Playground or forward to another tab",
                                     if sel_count == 1 { "" } else { "s" }
                                 )
                             } else {
@@ -167,7 +168,7 @@ impl MediaShackApp {
                             }))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if !this.selected_ids.is_empty() {
-                                    this.forward_menu_open = !this.forward_menu_open;
+                                    this.forward_selected();
                                     cx.notify();
                                 }
                             }))

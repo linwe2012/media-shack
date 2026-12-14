@@ -109,7 +109,7 @@ pub struct MediaShackApp {
     pub(super) tab_drive_status_queue_id: Option<String>,
     pub(super) tab_drive_checking: bool,
     _slider_subs: Vec<Subscription>,
-    pub(in crate::ui) forward_menu_open: bool,
+    pub(in crate::ui) forward_targets: Option<Vec<String>>,
     pub(super) reloading_ffprobe_tab: bool,
     pub(super) import_progress: Option<crate::backend::ImportProgressSnapshot>,
     pub(super) import_cancel: Option<Arc<AtomicBool>>,
@@ -770,7 +770,7 @@ impl MediaShackApp {
                 sub_lib_search,
                 sub_custom_flags,
             ],
-            forward_menu_open: false,
+            forward_targets: None,
             reloading_ffprobe_tab: false,
             import_progress: None,
             import_cancel: None,
@@ -1825,12 +1825,16 @@ impl MediaShackApp {
     ) {
         self.stop_inline_preview();
         self.switch_table(window, cx);
+        self.playground_bind_queue(cx);
+        if self.active_tab().is_some_and(|t| t.tab_type == TabType::Playground) {
+            self.playground_ensure_default_source(cx);
+        }
         self.transcode.detail_job_id = None;
         self.transcode.detail_job_record = None;
         self.transcode.preflight_report = None;
         self.transcode.tab_writer_debounce_until = None;
         self.tab_drive_status = None;
-        self.forward_menu_open = false;
+        self.forward_targets = None;
         self.transcode.enc_actions_menu_open = false;
         self.lineage_popover_open = false;
         self.transcode.running_encodes_popover_open = false;
@@ -1913,6 +1917,9 @@ impl MediaShackApp {
                             app.rebuild_filtered_cache();
                             app.refresh_tab_drive_status(&qid, cx);
                             app.ensure_posters_warmed_for_active_tab(cx);
+                            if app.active_tab().is_some_and(|t| t.tab_type == TabType::Playground) {
+                                app.playground_ensure_default_source(cx);
+                            }
                         }
                     }
                     Err(err) => {
@@ -2285,6 +2292,9 @@ impl Render for MediaShackApp {
             })
             .when(self.tasks_modal_open, |el| {
                 el.child(self.render_tasks_modal(cx))
+            })
+            .when_some(self.forward_targets.as_ref(), |el, ids| {
+                el.child(self.render_forward_modal(ids, cx))
             })
             .when(self.playground_ui.picker_open, |el| {
                 el.child(self.render_playground_picker_modal(cx))

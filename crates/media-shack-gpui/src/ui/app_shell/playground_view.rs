@@ -1,6 +1,8 @@
 use super::helpers::*;
 use super::MediaShackApp;
-use crate::models::{ContainerFormat, DenoiseFilter, EncodeRecipe, NamedPreset, TabType, VideoCodec};
+use crate::models::{
+    ContainerFormat, DenoiseFilter, EncodeRecipe, NamedPreset, TabType, VideoCodec,
+};
 use crate::mpv_player::{
     composite_wipe_bgra, compute_frame_delta_bgra, render_image_from_bgra, DeltaVizMode,
 };
@@ -14,9 +16,10 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use media_shack_core::mpv_decoder::MpvFrameDecoder;
 use media_shack_core::playground::{
-    expand_playground_variants, normalize_recipe_for_codec, PlaygroundAxis, PlaygroundAxisKind,
-    PlaygroundPresetItem, PlaygroundRunMode, PlaygroundRunRequest, PlaygroundSession,
-    PlaygroundSourceInfo, PlaygroundVariant, PlaygroundVariantStatus,
+    expand_playground_variants, normalize_recipe_for_codec, validate_playground_size,
+    PlaygroundAxis, PlaygroundAxisKind, PlaygroundPresetItem, PlaygroundRunMode,
+    PlaygroundRunRequest, PlaygroundSession, PlaygroundSourceInfo, PlaygroundVariant,
+    PlaygroundVariantStatus, MAX_PLAYGROUND_AXES, MAX_PLAYGROUND_CLIPS,
 };
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -101,6 +104,18 @@ const BUILTIN_PRESETS: [BuiltinPgPreset; 6] = [
     },
 ];
 
+impl BuiltinPgPreset {
+    fn recipe(&self) -> EncodeRecipe {
+        let mut r = EncodeRecipe::archive_balanced_default();
+        r.codec = self.codec;
+        r.crf = self.crf;
+        r.effort = self.effort.to_owned();
+        r.ten_bit = self.ten_bit;
+        normalize_recipe_for_codec(&mut r);
+        r
+    }
+}
+
 fn axis_label(kind: PlaygroundAxisKind) -> &'static str {
     kind.display_name()
 }
@@ -119,16 +134,25 @@ fn axis_choices(
             ("24", "CRF 24"),
             ("26", "CRF 26"),
             ("28", "CRF 28"),
+            ("30", "CRF 30"),
             ("32", "CRF 32"),
             ("36", "CRF 36"),
         ],
         PlaygroundAxisKind::Effort => match base_codec {
-            VideoCodec::Hevc => &[("fast", "Fast"), ("medium", "Medium"), ("slow", "Slow")],
+            VideoCodec::Hevc => &[
+                ("fast", "Fast"),
+                ("medium", "Medium"),
+                ("slow", "Slow"),
+                ("slower", "Slower"),
+                ("veryslow", "Very slow"),
+            ],
             VideoCodec::Av1 => &[
                 ("8", "Fast (8)"),
+                ("7", "7"),
                 ("6", "Medium (6)"),
                 ("5", "Slow (5)"),
                 ("4", "Very Slow (4)"),
+                ("3", "3"),
             ],
         },
         PlaygroundAxisKind::MaxHeight => &[
@@ -149,16 +173,33 @@ fn axis_choices(
             ("4", "Grain 4"),
             ("8", "Grain 8"),
             ("12", "Grain 12"),
+            ("16", "Grain 16"),
+            ("24", "Grain 24"),
         ],
         PlaygroundAxisKind::HevcDenoise => &[
             ("0", "NR 0"),
             ("100", "NR 100"),
             ("250", "NR 250"),
             ("400", "NR 400"),
+            ("700", "NR 700"),
         ],
-        PlaygroundAxisKind::HevcAq => &[("0", "Off"), ("1", "AQ 1"), ("2", "AQ 2"), ("3", "AQ 3"), ("4", "AQ 4")],
-        PlaygroundAxisKind::HevcTune => &[("off","Off"), ("grain","Grain"), ("animation","Animation"), ("psnr","PSNR"), ("ssim","SSIM"), ("fastdecode","Fast decode"), ("zerolatency","Zero latency")],
-        PlaygroundAxisKind::GrainDenoise => &[("off","Off"), ("on","On")],
+        PlaygroundAxisKind::HevcAq => &[
+            ("0", "Off"),
+            ("1", "AQ 1"),
+            ("2", "AQ 2"),
+            ("3", "AQ 3"),
+            ("4", "AQ 4"),
+        ],
+        PlaygroundAxisKind::HevcTune => &[
+            ("off", "Off"),
+            ("grain", "Grain"),
+            ("animation", "Animation"),
+            ("psnr", "PSNR"),
+            ("ssim", "SSIM"),
+            ("fastdecode", "Fast decode"),
+            ("zerolatency", "Zero latency"),
+        ],
+        PlaygroundAxisKind::GrainDenoise => &[("off", "Off"), ("on", "On")],
         PlaygroundAxisKind::Container => &[("mp4", "MP4"), ("mkv", "MKV")],
     }
 }
@@ -178,22 +219,28 @@ fn axis_default_values(kind: PlaygroundAxisKind, base_codec: VideoCodec) -> Vec<
         PlaygroundAxisKind::TenBit => vec!["false".into(), "true".into()],
         PlaygroundAxisKind::FilmGrain => vec!["0".into(), "4".into(), "8".into()],
         PlaygroundAxisKind::HevcDenoise => vec!["0".into(), "100".into(), "250".into()],
-        PlaygroundAxisKind::HevcAq => vec!["2".into(),"3".into()],
-        PlaygroundAxisKind::HevcTune => vec!["off".into(),"grain".into()],
-        PlaygroundAxisKind::GrainDenoise => vec!["off".into(),"on".into()],
+        PlaygroundAxisKind::HevcAq => vec!["2".into(), "3".into()],
+        PlaygroundAxisKind::HevcTune => vec!["off".into(), "grain".into()],
+        PlaygroundAxisKind::GrainDenoise => vec!["off".into(), "on".into()],
         PlaygroundAxisKind::Container => vec!["mp4".into(), "mkv".into()],
     }
 }
 
-fn all_axis_kinds() -> [PlaygroundAxisKind; 6] {
-    [
-        PlaygroundAxisKind::Crf,
-        PlaygroundAxisKind::Codec,
-        PlaygroundAxisKind::Effort,
-        PlaygroundAxisKind::MaxHeight,
-        PlaygroundAxisKind::DenoiseFilter,
-        PlaygroundAxisKind::TenBit,
-    ]
+fn axis_supported(kind: PlaygroundAxisKind, codec: VideoCodec, compare_codecs: bool) -> bool {
+    use PlaygroundAxisKind::*;
+    match kind {
+        HevcDenoise | HevcAq | HevcTune => !compare_codecs && codec == VideoCodec::Hevc,
+        FilmGrain | GrainDenoise => !compare_codecs && codec == VideoCodec::Av1,
+        Effort => !compare_codecs,
+        _ => true,
+    }
+}
+
+fn new_axis(kind: PlaygroundAxisKind, codec: VideoCodec) -> PlaygroundAxis {
+    PlaygroundAxis {
+        kind,
+        values: axis_default_values(kind, codec),
+    }
 }
 
 fn format_time_short(secs: f64) -> String {
@@ -207,7 +254,17 @@ pub(in crate::ui) struct PlaygroundUiState {
     pub(in crate::ui) source_paths: Vec<String>,
     pub(in crate::ui) source_path: String,
     pub(in crate::ui) sessions_by_source: HashMap<String, PlaygroundSession>,
-    pub(in crate::ui) run_all_queue: Vec<String>,
+    run_all_queue: Vec<PlaygroundRunRequest>,
+    owner_id: String,
+    parked_sources: HashMap<String, (Vec<String>, String)>,
+    run_owner: String,
+    run_focus: String,
+    starting_run: bool,
+    stop_requested: bool,
+    latest_session: Option<PlaygroundSession>,
+    session_order: Vec<String>,
+    probe_gen: u64,
+    source_error: Option<String>,
     pub(in crate::ui) picker_open: bool,
     pub(in crate::ui) picker_search_input: Entity<InputState>,
     pub(in crate::ui) picker_selected: HashSet<String>,
@@ -231,14 +288,9 @@ pub(in crate::ui) struct PlaygroundUiState {
     pub(in crate::ui) clip_secs: f64,
     pub(in crate::ui) run_mode: PlaygroundRunMode,
     pub(in crate::ui) selected_preset_ids: HashSet<String>,
-    pub(in crate::ui) base_codec: VideoCodec,
-    pub(in crate::ui) base_crf: u32,
-    pub(in crate::ui) base_effort: String,
-    pub(in crate::ui) axis_a_kind: PlaygroundAxisKind,
-    pub(in crate::ui) axis_a_values: Vec<String>,
-    pub(in crate::ui) axis_b_enabled: bool,
-    pub(in crate::ui) axis_b_kind: PlaygroundAxisKind,
-    pub(in crate::ui) axis_b_values: Vec<String>,
+    pub(in crate::ui) base_recipe: EncodeRecipe,
+    base_id: String,
+    pub(in crate::ui) axes: Vec<PlaygroundAxis>,
     pub(in crate::ui) session: Option<PlaygroundSession>,
     pub(in crate::ui) polling_session: bool,
     pub(in crate::ui) playing: bool,
@@ -283,6 +335,16 @@ impl PlaygroundUiState {
             source_path: String::new(),
             sessions_by_source: HashMap::new(),
             run_all_queue: Vec::new(),
+            owner_id: String::new(),
+            parked_sources: HashMap::new(),
+            run_owner: String::new(),
+            run_focus: String::new(),
+            starting_run: false,
+            stop_requested: false,
+            latest_session: None,
+            session_order: Vec::new(),
+            probe_gen: 0,
+            source_error: None,
             picker_open: false,
             picker_search_input,
             picker_selected: HashSet::new(),
@@ -306,14 +368,9 @@ impl PlaygroundUiState {
             clip_secs: 5.0,
             run_mode: PlaygroundRunMode::Presets,
             selected_preset_ids,
-            base_codec,
-            base_crf: 20,
-            base_effort: "slow".to_string(),
-            axis_a_kind: PlaygroundAxisKind::Crf,
-            axis_a_values: axis_default_values(PlaygroundAxisKind::Crf, base_codec),
-            axis_b_enabled: false,
-            axis_b_kind: PlaygroundAxisKind::Effort,
-            axis_b_values: axis_default_values(PlaygroundAxisKind::Effort, base_codec),
+            base_recipe: EncodeRecipe::archive_balanced_default(),
+            base_id: "default".to_string(),
+            axes: vec![new_axis(PlaygroundAxisKind::Crf, base_codec)],
             session: None,
             polling_session: false,
             playing: false,
@@ -340,82 +397,129 @@ impl PlaygroundUiState {
         }
     }
 
-    pub(in crate::ui) fn build_request(&self, named_presets: &[NamedPreset]) -> PlaygroundRunRequest {
-        let mut base_recipe = EncodeRecipe::archive_balanced_default();
-        base_recipe.codec = self.base_codec;
-        base_recipe.crf = self.base_crf;
-        base_recipe.effort = self.base_effort.clone();
-        normalize_recipe_for_codec(&mut base_recipe);
+    fn busy(&self) -> bool {
+        self.starting_run || self.polling_session
+    }
 
-        let mut presets: Vec<PlaygroundPresetItem> = BUILTIN_PRESETS
-            .iter()
-            .filter(|p| self.selected_preset_ids.contains(p.id))
-            .map(|p| {
-                let mut r = EncodeRecipe::archive_balanced_default();
-                r.codec = p.codec;
-                r.crf = p.crf;
-                r.effort = p.effort.to_string();
-                r.ten_bit = p.ten_bit;
-                normalize_recipe_for_codec(&mut r);
-                PlaygroundPresetItem {
-                    id: p.id.to_string(),
-                    label: p.label.to_string(),
-                    recipe: r,
+    fn available_axes(&self, index: usize) -> Vec<PlaygroundAxisKind> {
+        use PlaygroundAxisKind::*;
+        let others = || {
+            self.axes
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != index)
+                .map(|(_, a)| a.kind)
+        };
+        let codec = self.base_recipe.codec;
+        let mixed = others().any(|k| k == Codec);
+        [
+            Crf,
+            TenBit,
+            Effort,
+            Codec,
+            MaxHeight,
+            DenoiseFilter,
+            Container,
+            FilmGrain,
+            GrainDenoise,
+            HevcDenoise,
+            HevcAq,
+            HevcTune,
+        ]
+        .into_iter()
+        .filter(|kind| {
+            !others().any(|k| k == *kind)
+                && axis_supported(*kind, codec, mixed)
+                && (*kind != Codec || others().all(|k| axis_supported(k, codec, true)))
+        })
+        .collect()
+    }
+
+    fn set_base(&mut self, id: String, recipe: EncodeRecipe) {
+        if self.base_recipe.codec != recipe.codec {
+            self.axes
+                .retain(|a| axis_supported(a.kind, recipe.codec, false));
+            for axis in &mut self.axes {
+                if axis.kind == PlaygroundAxisKind::Effort {
+                    *axis = new_axis(axis.kind, recipe.codec);
                 }
-            })
-            .collect();
-
-        for np in named_presets {
-            let key = format!("named-{}", np.id);
-            if self.selected_preset_ids.contains(&key) {
-                presets.push(PlaygroundPresetItem {
-                    id: key,
-                    label: np.name.clone(),
-                    recipe: np.recipe.clone(),
-                });
+            }
+            if self.axes.is_empty() {
+                self.axes
+                    .push(new_axis(PlaygroundAxisKind::Crf, recipe.codec));
             }
         }
+        self.base_id = id;
+        self.base_recipe = recipe;
+    }
 
-        let axis_a =
-            if self.run_mode == PlaygroundRunMode::Matrix && !self.axis_a_values.is_empty() {
-                Some(PlaygroundAxis {
-                    kind: self.axis_a_kind,
-                    values: self.axis_a_values.clone(),
-                })
-            } else {
-                None
-            };
-        let axis_b = if self.run_mode == PlaygroundRunMode::Matrix
-            && self.axis_b_enabled
-            && self.axis_b_kind != self.axis_a_kind
-            && !self.axis_b_values.is_empty()
-        {
-            Some(PlaygroundAxis {
-                kind: self.axis_b_kind,
-                values: self.axis_b_values.clone(),
-            })
-        } else {
-            None
-        };
-
+    pub(in crate::ui) fn build_request(
+        &self,
+        named_presets: &[NamedPreset],
+    ) -> PlaygroundRunRequest {
+        let mut presets = Vec::new();
+        let mut axes = self.axes.iter().cloned();
+        if self.run_mode == PlaygroundRunMode::Presets {
+            presets.extend(
+                BUILTIN_PRESETS
+                    .iter()
+                    .filter(|p| self.selected_preset_ids.contains(p.id))
+                    .map(|p| PlaygroundPresetItem {
+                        id: p.id.into(),
+                        label: p.label.into(),
+                        recipe: p.recipe(),
+                    }),
+            );
+            for np in named_presets {
+                let id = format!("named-{}", np.id);
+                if self.selected_preset_ids.contains(&id) {
+                    presets.push(PlaygroundPresetItem {
+                        id,
+                        label: np.name.clone(),
+                        recipe: np.recipe.clone(),
+                    });
+                }
+            }
+        }
+        let matrix = self.run_mode == PlaygroundRunMode::Matrix;
         PlaygroundRunRequest {
             source_path: self.source_path.clone(),
             start_secs: Some(self.start_secs),
             duration_secs: Some(self.clip_secs),
             mode: self.run_mode,
             presets,
-            base_recipe,
-            batch_source_paths: vec![],
-            extra_axes: vec![],
-            axis_a,
-            axis_b,
+            base_recipe: self.base_recipe.clone(),
+            batch_source_paths: vec![self.source_path.clone()],
+            axis_a: if matrix { axes.next() } else { None },
+            axis_b: if matrix { axes.next() } else { None },
+            extra_axes: if matrix { axes.collect() } else { Vec::new() },
         }
     }
 
-    pub(in crate::ui) fn planned_count(&self, named_presets: &[NamedPreset]) -> usize {
-        expand_playground_variants(&self.build_request(named_presets))
-            .map(|v| v.len())
-            .unwrap_or(0)
+    fn planned_count(&self, named_presets: &[NamedPreset]) -> usize {
+        if self.run_mode == PlaygroundRunMode::Presets {
+            self.build_request(named_presets).presets.len()
+        } else {
+            self.axes
+                .iter()
+                .fold(1usize, |n, a| n.saturating_mul(a.values.len()))
+        }
+    }
+
+    fn validate(&self, named: &[NamedPreset], clips: usize) -> Result<(), String> {
+        if let Some(error) = &self.source_error {
+            return Err(error.clone());
+        }
+        let request = self.build_request(named);
+        if self.run_mode == PlaygroundRunMode::Presets
+            && request.presets.len() != self.selected_preset_ids.len()
+        {
+            return Err("A preset is no longer available. Select presets again.".into());
+        }
+        let count = self.planned_count(named);
+        validate_playground_size(count, clips)?;
+        expand_playground_variants(&request)?;
+        Ok(())
     }
 
     pub(in crate::ui) fn recompute_derived_images(&mut self) {
@@ -438,17 +542,16 @@ impl PlaygroundUiState {
         if let (Some(ref pa), Some(ref pb)) = (self.pin_a.clone(), self.pin_b.clone()) {
             if let (Some(fa), Some(fb)) = (self.decoded_bgra.get(pa), self.decoded_bgra.get(pb)) {
                 self.compare_wipe_image = Some(composite_wipe_bgra(fa, fb, self.wipe_ratio));
-                self.compare_delta_image = Some(compute_frame_delta_bgra(
-                    fa,
-                    fb,
-                    self.delta_gain,
-                    mode,
-                ));
+                self.compare_delta_image =
+                    Some(compute_frame_delta_bgra(fa, fb, self.delta_gain, mode));
             }
         }
     }
 
     pub(in crate::ui) fn clear_decoded_cache(&mut self) {
+        // Output keys (v-0, v-1, …) repeat between clips. Invalidate a
+        // previous decode even if the destination clip has no output yet.
+        self.decode_gen = self.decode_gen.wrapping_add(1);
         self.decoded_bgra.clear();
         self.output_images.clear();
         self.delta_images.clear();
@@ -463,7 +566,32 @@ impl PlaygroundUiState {
 }
 
 impl MediaShackApp {
+    pub(in crate::ui) fn playground_bind_queue(&mut self, cx: &mut Context<Self>) {
+        let id = self.active_queue_id();
+        if id == self.playground_ui.owner_id {
+            return;
+        }
+        let pg = &mut self.playground_ui;
+        pg.picker_open = false;
+        pg.picker_selected.clear();
+        if !pg.owner_id.is_empty() {
+            pg.parked_sources.insert(
+                pg.owner_id.clone(),
+                (std::mem::take(&mut pg.source_paths), pg.source_path.clone()),
+            );
+        }
+        if let Some(meta) = &self.meta {
+            pg.parked_sources
+                .retain(|qid, _| meta.queues.iter().any(|q| &q.id == qid));
+        }
+        let (paths, selected) = pg.parked_sources.remove(&id).unwrap_or_default();
+        pg.owner_id = id;
+        pg.source_paths = paths;
+        self.playground_switch_active_source(selected, cx);
+    }
+
     pub(in crate::ui) fn playground_ensure_default_source(&mut self, cx: &mut Context<Self>) {
+        self.playground_bind_queue(cx);
         if !self.playground_ui.source_paths.is_empty() {
             if self.playground_ui.source_path.is_empty() {
                 let first = self.playground_ui.source_paths[0].clone();
@@ -489,8 +617,8 @@ impl MediaShackApp {
     ) {
         let mut valid = Vec::new();
         for raw in paths {
-            let p = raw.trim().to_string();
-            if p.is_empty() || p.starts_with("mock://") {
+            let p = raw;
+            if p.trim().is_empty() || p.starts_with("mock://") {
                 continue;
             }
             if !valid.contains(&p) {
@@ -513,29 +641,66 @@ impl MediaShackApp {
         }
     }
 
+    pub(in crate::ui) fn playground_open_job_ids(
+        &mut self,
+        ids: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        let mut wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let mut by_id = HashMap::new();
+        if let Some(rows) = self.active_rows() {
+            for row in rows.iter() {
+                if wanted.remove(row.id.as_str()) {
+                    by_id.insert(&row.id, row.source_path.clone());
+                    if wanted.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+        if !wanted.is_empty() {
+            self.set_error("The selection changed. Choose local videos in this tab.");
+            cx.notify();
+            return;
+        }
+        let paths = ids.iter().filter_map(|id| by_id.remove(id)).collect();
+        self.playground_add_sources_and_open(paths, cx);
+    }
+
     pub(in crate::ui) fn playground_add_sources_and_open(
         &mut self,
         paths: Vec<String>,
         cx: &mut Context<Self>,
     ) {
-        let count = paths
-            .iter()
-            .filter(|p| !p.trim().is_empty() && !p.starts_with("mock://"))
-            .count();
-        if count == 0 {
-            self.set_error("No local video files found in selection for Playground.");
+        if paths.is_empty()
+            || paths
+                .iter()
+                .any(|p| p.trim().is_empty() || p.starts_with("mock://"))
+        {
+            self.set_error("The selection is unavailable. Choose local videos in this tab.");
             cx.notify();
             return;
         }
+        self.playground_bind_queue(cx);
+        // A single suggestion follows the latest activation. An established
+        // multi-clip experiment keeps its working set and cached outputs.
+        if self.playground_ui.source_paths.len() < 2 {
+            self.playground_ui.source_paths.clear();
+        }
+        self.playground_ui.picker_open = false;
+        self.forward_targets = None;
         self.playground_add_sources(paths, true, cx);
         self.switch_active_tab_mode(TabType::Playground, cx);
         cx.notify();
     }
 
     pub(in crate::ui) fn playground_remove_source(&mut self, path: &str, cx: &mut Context<Self>) {
+        if self.playground_ui.busy() {
+            return;
+        }
         self.playground_ui.source_paths.retain(|p| p != path);
         self.playground_ui.sessions_by_source.remove(path);
-        self.playground_ui.run_all_queue.retain(|p| p != path);
+        self.playground_ui.session_order.retain(|key| key != path);
         if self.playground_ui.source_path == path {
             let fallback = self
                 .playground_ui
@@ -584,13 +749,12 @@ impl MediaShackApp {
         cx.notify();
     }
 
-    pub(in crate::ui) fn playground_select_source(
-        &mut self,
-        path: String,
-        cx: &mut Context<Self>,
-    ) {
+    pub(in crate::ui) fn playground_select_source(&mut self, path: String, cx: &mut Context<Self>) {
         self.playground_ui.source_path = path.clone();
         self.playground_ui.source_info = None;
+        self.playground_ui.source_error = None;
+        self.playground_ui.probe_gen = self.playground_ui.probe_gen.wrapping_add(1);
+        let generation = self.playground_ui.probe_gen;
         if path.is_empty() {
             cx.notify();
             return;
@@ -602,6 +766,9 @@ impl MediaShackApp {
                 .spawn(async move { backend.playground_probe_source(&path) })
                 .await;
             let _ = this.update(cx, |app, cx| {
+                if app.playground_ui.probe_gen != generation {
+                    return;
+                }
                 if let Ok(info) = res {
                     if let Some(dur) = info.duration_secs {
                         if dur > 0.0 && app.playground_ui.start_secs >= dur {
@@ -612,14 +779,17 @@ impl MediaShackApp {
                         }
                     }
                     app.playground_ui.source_info = Some(info);
-                    cx.notify();
+                } else if let Err(err) = res {
+                    app.playground_ui.source_error = Some(err);
                 }
+                cx.notify();
             });
         })
         .detach();
     }
 
     pub(in crate::ui) fn playground_browse_source(&mut self, cx: &mut Context<Self>) {
+        let owner = self.active_queue_id();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -638,6 +808,9 @@ impl MediaShackApp {
                 return;
             }
             let _ = this.update(cx, |app, cx| {
+                if app.active_queue_id() != owner {
+                    return;
+                }
                 app.playground_add_sources(picked, true, cx);
                 cx.notify();
             });
@@ -646,78 +819,159 @@ impl MediaShackApp {
     }
 
     pub(in crate::ui) fn playground_start_run(&mut self, cx: &mut Context<Self>) {
-        let target = self.playground_ui.source_path.clone();
-        self.playground_start_run_for_path(target, cx);
+        self.playground_begin(vec![self.playground_ui.source_path.clone()], cx);
     }
 
     pub(in crate::ui) fn playground_start_run_all(&mut self, cx: &mut Context<Self>) {
-        if self.playground_ui.source_paths.is_empty() {
-            self.set_error("Add at least one video clip first.");
-            cx.notify();
-            return;
-        }
-        let first = self.playground_ui.source_paths[0].clone();
-        self.playground_ui.run_all_queue = self.playground_ui.source_paths[1..].to_vec();
-        self.playground_start_run_for_path(first, cx);
+        self.playground_begin(self.playground_ui.source_paths.clone(), cx);
     }
 
-    fn playground_start_run_for_path(&mut self, path: String, cx: &mut Context<Self>) {
-        if path.trim().is_empty() {
-            self.set_error("Choose a source video first.");
+    fn playground_begin(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
+        let pg = &self.playground_ui;
+        if pg.busy() {
+            return;
+        }
+        if paths.is_empty() || paths.iter().any(|p| p.trim().is_empty()) {
+            self.set_error("Choose local video clips first.");
             cx.notify();
             return;
         }
-        if !self.playground_ui.source_paths.contains(&path) {
-            self.playground_ui.source_paths.push(path.clone());
-        }
-        self.playground_ui.source_path = path.clone();
-        self.playground_stop_playback();
-        self.playground_ui.clear_decoded_cache();
-        self.playground_ui.current_time = 0.0;
-        self.playground_ui.pin_a = None;
-        self.playground_ui.pin_b = None;
-        let named_presets = self
+        let named = self
             .meta
             .as_ref()
             .map(|m| m.named_presets.as_slice())
             .unwrap_or(&[]);
-        let req = self.playground_ui.build_request(named_presets);
-        let backend = self.backend.clone();
-        match backend.playground_start_run(req, |_| {}) {
-            Ok(session) => {
-                self.playground_ui.duration = session.duration_secs.max(1.0);
-                self.playground_ui.seek_slider.update(cx, |s, cx| {
-                    s.set_range_and_value(0.0, session.duration_secs.max(1.0) as f32, 0.0, cx);
-                });
-                self.playground_ui
-                    .sessions_by_source
-                    .insert(session.source_path.clone(), session.clone());
-                self.playground_ui.session = Some(session);
-                self.playground_start_session_poll(cx);
+        if let Err(err) = pg.validate(named, paths.len()) {
+            self.set_error(err);
+            cx.notify();
+            return;
+        }
+        // Snapshot the entire experiment once; changing presets, source tabs or
+        // parameter values mid-run must never change the remaining requests.
+        let mut first = pg.build_request(named);
+        first.source_path = paths[0].clone();
+        first.batch_source_paths = paths.clone();
+        let pg = &mut self.playground_ui;
+        pg.run_owner = pg.owner_id.clone();
+        pg.run_focus = pg.source_path.clone();
+        pg.stop_requested = false;
+        pg.run_all_queue = paths
+            .into_iter()
+            .skip(1)
+            .map(|source_path| PlaygroundRunRequest {
+                source_path,
+                ..first.clone()
+            })
+            .collect();
+        self.playground_launch_clip(first, cx);
+    }
+
+    fn playground_launch_clip(&mut self, req: PlaygroundRunRequest, cx: &mut Context<Self>) {
+        let pg = &self.playground_ui;
+        if pg.run_owner == pg.owner_id
+            && pg.source_path == pg.run_focus
+            && pg.source_paths.contains(&req.source_path)
+        {
+            self.playground_ui.run_focus = req.source_path.clone();
+            if self.playground_ui.source_path != req.source_path {
+                self.playground_select_source(req.source_path.clone(), cx);
             }
-            Err(err) => {
-                self.playground_ui.run_all_queue.clear();
-                self.set_error(err);
+            self.playground_stop_playback();
+            self.playground_ui.clear_decoded_cache();
+            self.playground_ui.session = None;
+            self.playground_ui.current_time = 0.;
+            self.playground_ui.pin_a = None;
+            self.playground_ui.pin_b = None;
+        }
+        self.playground_ui.starting_run = true;
+        self.playground_ui.latest_session = None;
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.playground_start_run(req, |_| {}) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.playground_ui.starting_run = false;
+                match result {
+                    Ok(session) => {
+                        if app.playground_ui.stop_requested {
+                            app.backend.playground_cancel_run();
+                        }
+                        let id = session.session_id.clone();
+                        app.playground_record_session(session, true, cx);
+                        app.playground_start_session_poll(id, cx);
+                    }
+                    Err(err) => {
+                        app.playground_ui.run_all_queue.clear();
+                        app.playground_ui.stop_requested = false;
+                        app.set_error(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn playground_record_session(
+        &mut self,
+        session: PlaygroundSession,
+        first: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let pg = &mut self.playground_ui;
+        if first
+            && !pg.sessions_by_source.contains_key(&session.source_path)
+            && pg.sessions_by_source.len() >= MAX_PLAYGROUND_CLIPS
+        {
+            // Match the bounded per-source result history.
+            if let Some(old) = pg.session_order.first().cloned() {
+                pg.sessions_by_source.remove(&old);
             }
         }
-        cx.notify();
+        if first {
+            pg.session_order
+                .retain(|k| k != &session.source_path && pg.sessions_by_source.contains_key(k));
+            pg.session_order.push(session.source_path.clone());
+        }
+        pg.sessions_by_source
+            .insert(session.source_path.clone(), session.clone());
+        if pg.source_path == session.source_path {
+            pg.duration = session.duration_secs.max(1.);
+            if first {
+                pg.seek_slider.update(cx, |s, cx| {
+                    s.set_range_and_value(0., session.duration_secs.max(1.) as f32, 0., cx)
+                });
+            }
+            pg.session = Some(session.clone());
+        }
+        pg.latest_session = Some(session);
     }
 
     pub(in crate::ui) fn playground_cancel_run(&mut self, cx: &mut Context<Self>) {
         self.playground_ui.run_all_queue.clear();
-        self.backend.playground_cancel_run();
-        self.set_status("Stopping Playground run…");
+        self.playground_ui.stop_requested = true;
+        if !self.playground_ui.starting_run {
+            self.backend.playground_cancel_run();
+        }
         cx.notify();
     }
 
     pub(in crate::ui) fn playground_clear_cache(&mut self, cx: &mut Context<Self>) {
+        if self.playground_ui.busy() {
+            return;
+        }
         self.playground_ui.run_all_queue.clear();
         self.playground_stop_playback();
         self.playground_ui.clear_decoded_cache();
         match self.backend.playground_clear_cache() {
             Ok(bytes) => {
                 self.playground_ui.session = None;
+                self.playground_ui.latest_session = None;
                 self.playground_ui.sessions_by_source.clear();
+                self.playground_ui.session_order.clear();
                 self.playground_ui.pin_a = None;
                 self.playground_ui.pin_b = None;
                 self.set_status(format!(
@@ -730,22 +984,24 @@ impl MediaShackApp {
         cx.notify();
     }
 
-    fn playground_start_session_poll(&mut self, cx: &mut Context<Self>) {
-        if self.playground_ui.polling_session {
-            return;
-        }
+    fn playground_start_session_poll(&mut self, id: String, cx: &mut Context<Self>) {
         self.playground_ui.polling_session = true;
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
-            let mut prev_ready_count = 0usize;
+            let mut prev_ready_count = 0;
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(220))
                     .await;
                 let snap = backend.playground_get_session();
                 let keep_going = this.update(cx, |app, cx| {
-                    let Some(sess) = snap else {
+                    let Some(sess) = snap.filter(|s| s.session_id == id) else {
                         app.playground_ui.polling_session = false;
+                        app.playground_ui.run_all_queue.clear();
+                        app.set_error(
+                            "Playground session changed. Remaining clips were not started.",
+                        );
+                        cx.notify();
                         return false;
                     };
                     let ready_count = sess
@@ -753,34 +1009,50 @@ impl MediaShackApp {
                         .iter()
                         .filter(|v| v.status == PlaygroundVariantStatus::Ready)
                         .count();
-                    let still_running = sess.running;
-                    let was_canceled = sess.canceled;
-                    let orig_ready = sess.original_sample_path.is_some();
-                    app.playground_ui.duration = sess.duration_secs.max(1.0);
-                    app.playground_ui
-                        .sessions_by_source
-                        .insert(sess.source_path.clone(), sess.clone());
-                    app.playground_ui.session = Some(sess);
-                    if orig_ready && (ready_count != prev_ready_count || !still_running) {
+                    let running = sess.running;
+                    let failed = sess.error.is_some()
+                        || sess
+                            .variants
+                            .iter()
+                            .any(|v| v.status == PlaygroundVariantStatus::Failed);
+                    let canceled = sess.canceled || app.playground_ui.stop_requested;
+                    let should_decode = app.playground_ui.source_path == sess.source_path
+                        && sess.original_sample_path.is_some()
+                        && (ready_count != prev_ready_count || !running);
+                    let error = sess
+                        .error
+                        .clone()
+                        .or_else(|| sess.variants.iter().find_map(|v| v.error.clone()));
+                    app.playground_record_session(sess, false, cx);
+                    if should_decode {
                         prev_ready_count = ready_count;
                         app.playground_decode_all_at(app.playground_ui.current_time, cx);
                     }
-                    cx.notify();
-                    if !still_running {
+                    if !running {
                         app.playground_ui.polling_session = false;
-                        if was_canceled {
+                        app.playground_ui.stop_requested = false;
+                        if canceled || failed {
+                            let pending = !app.playground_ui.run_all_queue.is_empty();
                             app.playground_ui.run_all_queue.clear();
+                            if failed && !canceled {
+                                let details =
+                                    error.unwrap_or_else(|| "A comparison failed.".into());
+                                app.set_error(if pending {
+                                    format!("{details} Remaining clips were not started.")
+                                } else {
+                                    details
+                                });
+                            }
                         } else if !app.playground_ui.run_all_queue.is_empty() {
                             let next = app.playground_ui.run_all_queue.remove(0);
-                            app.playground_start_run_for_path(next, cx);
+                            app.playground_launch_clip(next, cx);
                         }
-                        return false;
                     }
-                    true
+                    cx.notify();
+                    running
                 });
-                match keep_going {
-                    Ok(true) => continue,
-                    _ => break,
+                if !matches!(keep_going, Ok(true)) {
+                    break;
                 }
             }
         })
@@ -1001,7 +1273,7 @@ impl MediaShackApp {
                         .text_xs()
                         .text_color(Palette::muted())
                         .child(format!(
-                            "Compare presets or an A × B parameter sweep on a short sample clip ({variant_count} variants)."
+                            "Compare presets or sweep up to four parameters on short samples from up to eight clips ({variant_count} variants per clip)."
                         )),
                 )
                 .child(
@@ -1019,14 +1291,19 @@ impl MediaShackApp {
     ) -> impl IntoElement {
         let pg = &self.playground_ui;
         let sess = pg.session.as_ref();
-        let is_running = sess.is_some_and(|s| s.running);
+        let is_running = pg.busy();
         let named_presets: &[NamedPreset] = self
             .meta
             .as_ref()
             .map(|m| m.named_presets.as_slice())
             .unwrap_or(&[]);
         let planned_count = pg.planned_count(named_presets);
-        let can_run = !pg.source_path.is_empty() && planned_count > 0 && !is_running;
+        let per_clip_error = pg.validate(named_presets, 1).err();
+        let batch_error = validate_playground_size(planned_count, pg.source_paths.len()).err();
+        let can_run = !pg.source_path.is_empty() && per_clip_error.is_none() && !is_running;
+        let can_run_all = can_run && batch_error.is_none();
+        let selection_error = per_clip_error.or(batch_error);
+        let output_count = planned_count.saturating_mul(pg.source_paths.len());
         let ready_variants = sess
             .map(|s| {
                 s.variants
@@ -1035,22 +1312,18 @@ impl MediaShackApp {
                     .count()
             })
             .unwrap_or(0);
-        let total_variants = sess.map(|s| s.variants.len()).unwrap_or(0);
-        let completed_variants = sess
-            .map(|s| {
-                s.variants
-                    .iter()
-                    .filter(|v| {
-                        matches!(
-                            v.status,
-                            PlaygroundVariantStatus::Ready
-                                | PlaygroundVariantStatus::Failed
-                                | PlaygroundVariantStatus::Canceled
-                        )
-                    })
-                    .count()
-            })
-            .unwrap_or(0);
+        let stop_label = if pg.stop_requested {
+            "Stopping…".to_string()
+        } else if let Some(active) = &pg.latest_session {
+            format!(
+                "Stop ({}/{} · {} queued)",
+                active.completed_count,
+                active.total_count,
+                pg.run_all_queue.len()
+            )
+        } else {
+            "Stop (starting…)".to_string()
+        };
 
         let has_tab_clips = self.active_rows().is_some_and(|rows| {
             rows.iter()
@@ -1151,6 +1424,7 @@ impl MediaShackApp {
                                                 d.child(
                                                     div()
                                                         .id("pg-pick-list-btn")
+                                                        .debug_selector(|| "pg-pick-list-btn".into())
                                                         .px(px(9.0))
                                                         .py(px(4.0))
                                                         .rounded(px(7.0))
@@ -1320,9 +1594,8 @@ impl MediaShackApp {
                                                     })
                                                     .child(
                                                         div()
-                                                            .id(SharedString::from(format!(
-                                                                "pg-clip-sel-{i}"
-                                                            )))
+                                                            .id(SharedString::from(format!("pg-clip-sel-{i}")))
+                                                            .debug_selector(|| format!("pg-clip-sel-{i}"))
                                                             .flex()
                                                             .items_center()
                                                             .gap(px(5.0))
@@ -1362,7 +1635,8 @@ impl MediaShackApp {
                                                             .py(px(3.0))
                                                             .border_l_1()
                                                             .border_color(Palette::border())
-                                                            .cursor_pointer()
+                                                            .when(!is_running, |el| el.cursor_pointer())
+                                                            .when(is_running, |el| el.opacity(0.45))
                                                             .text_size(px(11.0))
                                                             .text_color(Palette::muted())
                                                             .hover(|s| {
@@ -1395,6 +1669,7 @@ impl MediaShackApp {
                                             .child(
                                                 div()
                                                     .id("pg-mode-presets")
+                                                    .debug_selector(|| "pg-mode-presets".into())
                                                     .px(px(10.0))
                                                     .py(px(4.0))
                                                     .rounded(px(5.0))
@@ -1421,6 +1696,7 @@ impl MediaShackApp {
                                             .child(
                                                 div()
                                                     .id("pg-mode-matrix")
+                                                    .debug_selector(|| "pg-mode-matrix".into())
                                                     .px(px(10.0))
                                                     .py(px(4.0))
                                                     .rounded(px(5.0))
@@ -1442,7 +1718,7 @@ impl MediaShackApp {
                                                             PlaygroundRunMode::Matrix;
                                                         cx.notify();
                                                     }))
-                                                    .child("Parameterize (A × B)"),
+                                                    .child("Parameterize"),
                                             ),
                                     )
                                     .child(
@@ -1450,15 +1726,7 @@ impl MediaShackApp {
                                             .flex()
                                             .items_center()
                                             .gap(px(8.0))
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(Palette::muted())
-                                                    .child(format!(
-                                                        "{planned_count} variant{}",
-                                                        if planned_count == 1 { "" } else { "s" }
-                                                    )),
-                                            )
+                                            .flex_wrap()
                                             .when(sess.is_some() && !is_running, |d| {
                                                 d.child(
                                                     div()
@@ -1483,6 +1751,7 @@ impl MediaShackApp {
                                                 d.child(
                                                     div()
                                                         .id("pg-stop-run")
+                                                        .debug_selector(|| "pg-stop-run".into())
                                                         .px(px(12.0))
                                                         .py(px(5.0))
                                                         .rounded(px(7.0))
@@ -1496,20 +1765,19 @@ impl MediaShackApp {
                                                         .on_click(cx.listener(|this, _, _, cx| {
                                                             this.playground_cancel_run(cx);
                                                         }))
-                                                        .child(format!(
-                                                            "Stop ({completed_variants}/{total_variants})"
-                                                        )),
+                                                        .child(stop_label),
                                                 )
                                             })
                                             .when(!is_running && source_clips_count > 1, |d| {
                                                 d.child(
                                                     div()
                                                         .id("pg-run-all-clips")
+                                                        .debug_selector(|| "pg-run-all-clips".into())
                                                         .px(px(10.0))
                                                         .py(px(5.0))
                                                         .rounded(px(7.0))
-                                                        .when(planned_count > 0, |b| b.cursor_pointer())
-                                                        .when(planned_count == 0, |b| b.opacity(0.45))
+                                                        .when(can_run_all, |b| b.cursor_pointer())
+                                                        .when(!can_run_all, |b| b.opacity(0.45))
                                                         .bg(Palette::surface_elevated())
                                                         .border_1()
                                                         .border_color(Palette::border_strong())
@@ -1518,7 +1786,7 @@ impl MediaShackApp {
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_color(Palette::text())
                                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                                            if planned_count > 0 {
+                                                            if can_run_all {
                                                                 this.playground_start_run_all(cx);
                                                             }
                                                         }))
@@ -1531,6 +1799,7 @@ impl MediaShackApp {
                                                 d.child(
                                                     div()
                                                         .id("pg-start-run")
+                                                        .debug_selector(|| "pg-start-run".into())
                                                         .px(px(12.0))
                                                         .py(px(5.0))
                                                         .rounded(px(7.0))
@@ -1552,7 +1821,10 @@ impl MediaShackApp {
                                             }),
                                     ),
                             )
-                            // Mode-Specific Controls: Presets OR Parameterize (A x B)
+                            .child(div().text_xs().text_color(Palette::muted())
+                                .child(format!("{planned_count} variants × {source_clips_count} clips = {output_count} outputs")))
+                            .when_some(selection_error, |el, reason| el.child(div().text_xs().text_color(Palette::danger()).child(reason)))
+                            // Mode-Specific Controls: Presets or parameter sweep
                             .when(pg.run_mode == PlaygroundRunMode::Presets, |d| {
                                 d.child(self.render_playground_presets_panel(named_presets, cx))
                             })
@@ -1597,7 +1869,7 @@ impl MediaShackApp {
                                     div()
                                         .text_xs()
                                         .text_color(Palette::muted())
-                                        .child("Pick a video, select presets or an A × B parameter sweep, and click Run Playground."),
+                                        .child("Pick videos, choose presets or parameters, and run this clip or all selected clips."),
                                 ),
                         )
                     })
@@ -1607,239 +1879,237 @@ impl MediaShackApp {
 
     fn render_playground_sweep_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let pg = &self.playground_ui;
-        let base_codec = pg.base_codec;
+        let codec = pg.base_recipe.codec;
+        let mut bases = vec![(
+            "default".to_owned(),
+            "Custom".to_owned(),
+            EncodeRecipe::archive_balanced_default(),
+        )];
+        bases.extend(
+            BUILTIN_PRESETS
+                .iter()
+                .map(|p| (p.id.to_owned(), p.label.to_owned(), p.recipe())),
+        );
+        if let Some(meta) = &self.meta {
+            for np in &meta.named_presets {
+                if np.recipe.family != crate::models::PresetFamily::Remux {
+                    bases.push((
+                        format!("named-{}", np.id),
+                        format!("Preset: {}", np.name),
+                        np.recipe.clone(),
+                    ));
+                }
+            }
+            for profile in &meta.profiles {
+                if profile.recipe.family != crate::models::PresetFamily::Remux {
+                    bases.push((
+                        format!("profile-{}", profile.id),
+                        format!("Profile: {}", profile.name),
+                        profile.recipe.clone(),
+                    ));
+                }
+            }
+        }
+        let group = || {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(4.))
+                .text_xs()
+                .min_w_0()
+        };
+        let mut crfs = vec![18u32, 20, 22, 26, 30, pg.base_recipe.crf];
+        crfs.sort_unstable();
+        crfs.dedup();
         div()
             .flex()
             .flex_col()
-            .gap(px(8.0))
-            .pt(px(4.0))
-            .border_t_1()
-            .border_color(Palette::border())
-            // Base recipe row
+            .gap(px(8.))
+            .min_w_0()
             .child(
+                group()
+                    .child(div().text_color(Palette::muted()).child("Base preset:"))
+                    .children(bases.into_iter().map(|(id, label, recipe)| {
+                        choice_pill(
+                            SharedString::from(format!("pg-base-{id}")),
+                            label,
+                            pg.base_id == id,
+                            cx.listener(move |this, _, _, cx| {
+                                this.playground_ui.set_base(id.clone(), recipe.clone());
+                                cx.notify();
+                            }),
+                        )
+                    })),
+            )
+            .child(
+                group()
+                    .child(div().text_color(Palette::muted()).child("Codec:"))
+                    .children(
+                        [(VideoCodec::Hevc, "HEVC"), (VideoCodec::Av1, "AV1")]
+                            .into_iter()
+                            .map(|(c, label)| {
+                                choice_pill(
+                                    SharedString::from(format!("pg-base-codec-{label}")),
+                                    label,
+                                    codec == c,
+                                    cx.listener(move |this, _, _, cx| {
+                                        let pg = &mut this.playground_ui;
+                                        if pg.base_recipe.codec != c {
+                                            let mut next = pg.base_recipe.clone();
+                                            next.codec = c;
+                                            next.effort =
+                                                if c == VideoCodec::Hevc { "slow" } else { "5" }
+                                                    .to_string();
+                                            next.aq_mode = (c == VideoCodec::Hevc).then_some(2);
+                                            next.tune = None;
+                                            next.hevc_denoise = None;
+                                            next.film_grain = None;
+                                            next.film_grain_denoise = false;
+                                            next.is_custom = true;
+                                            pg.set_base(pg.base_id.clone(), next);
+                                            cx.notify();
+                                        }
+                                    }),
+                                )
+                            }),
+                    )
+                    .child(div().text_color(Palette::muted()).child("CRF:"))
+                    .children(crfs.into_iter().map(|crf| {
+                        choice_pill(
+                            SharedString::from(format!("pg-base-crf-{crf}")),
+                            crf.to_string(),
+                            pg.base_recipe.crf == crf,
+                            cx.listener(move |this, _, _, cx| {
+                                this.playground_ui.base_recipe.crf = crf;
+                                cx.notify();
+                            }),
+                        )
+                    })),
+            )
+            .child(
+                group()
+                    .child(div().text_color(Palette::muted()).child("Effort:"))
+                    .children(axis_choices(PlaygroundAxisKind::Effort, codec).iter().map(
+                        |&(value, label)| {
+                            choice_pill(
+                                SharedString::from(format!("pg-base-effort-{value}")),
+                                label,
+                                pg.base_recipe.effort == value,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.playground_ui.base_recipe.effort = value.into();
+                                    cx.notify();
+                                }),
+                            )
+                        },
+                    ))
+                    .child(div().text_color(Palette::muted()).child("Depth:"))
+                    .children([(false, "8-bit"), (true, "10-bit")].into_iter().map(
+                        |(value, label)| {
+                            choice_pill(
+                                SharedString::from(format!("pg-base-depth-{value}")),
+                                label,
+                                pg.base_recipe.ten_bit == value,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.playground_ui.base_recipe.ten_bit = value;
+                                    cx.notify();
+                                }),
+                            )
+                        },
+                    )),
+            )
+            .children(pg.axes.iter().enumerate().map(|(index, axis)| {
+                let letter = ["A", "B", "C", "D"][index];
                 div()
                     .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(6.0))
-                    .text_xs()
-                    .child(div().text_color(Palette::muted()).child("Base:"))
-                    .children([(VideoCodec::Hevc, "HEVC"), (VideoCodec::Av1, "AV1")].into_iter().map(
-                        |(c, lbl)| {
-                            choice_pill(
-                                SharedString::from(format!("pg-base-codec-{lbl}")),
-                                lbl,
-                                pg.base_codec == c,
-                                cx.listener(move |this, _, _, cx| {
-                                    if this.playground_ui.base_codec != c {
-                                        this.playground_ui.base_codec = c;
-                                        this.playground_ui.base_effort = match c {
-                                            VideoCodec::Hevc => "slow".to_string(),
-                                            VideoCodec::Av1 => "5".to_string(),
-                                        };
-                                        if this.playground_ui.axis_a_kind
-                                            == PlaygroundAxisKind::Effort
+                    .flex_col()
+                    .gap(px(4.))
+                    .p(px(8.))
+                    .rounded(px(8.))
+                    .bg(Palette::canvas())
+                    .child(
+                        group()
+                            .child(
+                                div()
+                                    .text_color(Palette::text())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(format!("Axis {letter}:")),
+                            )
+                            .children(pg.available_axes(index).into_iter().map(|kind| {
+                                choice_pill(
+                                    SharedString::from(format!("pg-axis-{letter}-{kind:?}")),
+                                    axis_label(kind),
+                                    axis.kind == kind,
+                                    cx.listener(move |this, _, _, cx| {
+                                        let pg = &mut this.playground_ui;
+                                        if pg.axes.get(index).is_some_and(|a| a.kind != kind)
+                                            && pg.available_axes(index).contains(&kind)
                                         {
-                                            this.playground_ui.axis_a_values =
-                                                axis_default_values(PlaygroundAxisKind::Effort, c);
+                                            pg.axes[index] = new_axis(kind, pg.base_recipe.codec);
+                                            cx.notify();
                                         }
-                                        if this.playground_ui.axis_b_kind
-                                            == PlaygroundAxisKind::Effort
+                                    }),
+                                )
+                            }))
+                            .when(pg.axes.len() > 1, |el| {
+                                el.child(choice_pill(
+                                    SharedString::from(format!("pg-remove-{letter}")),
+                                    format!("Remove {letter}"),
+                                    false,
+                                    cx.listener(move |this, _, _, cx| {
+                                        let axes = &mut this.playground_ui.axes;
+                                        if axes.len() > 1 && index < axes.len() {
+                                            axes.remove(index);
+                                            cx.notify();
+                                        }
+                                    }),
+                                ))
+                            }),
+                    )
+                    .child(group().children(axis_choices(axis.kind, codec).iter().map(
+                        |&(value, label)| {
+                            let kind = axis.kind;
+                            choice_pill(
+                                SharedString::from(format!("pg-axis-{letter}-value-{value}")),
+                                label,
+                                axis.values.iter().any(|v| v == value),
+                                cx.listener(move |this, _, _, cx| {
+                                    if let Some(axis) = this
+                                        .playground_ui
+                                        .axes
+                                        .get_mut(index)
+                                        .filter(|a| a.kind == kind)
+                                    {
+                                        if let Some(i) = axis.values.iter().position(|v| v == value)
                                         {
-                                            this.playground_ui.axis_b_values =
-                                                axis_default_values(PlaygroundAxisKind::Effort, c);
+                                            axis.values.remove(i);
+                                        } else {
+                                            axis.values.push(value.into());
                                         }
                                         cx.notify();
                                     }
                                 }),
                             )
                         },
-                    ))
-                    .child(div().text_color(Palette::muted()).child("· CRF:"))
-                    .children([18u32, 22, 26, 30].into_iter().map(|crf| {
-                        choice_pill(
-                            SharedString::from(format!("pg-base-crf-{crf}")),
-                            format!("{crf}"),
-                            pg.base_crf == crf,
-                            cx.listener(move |this, _, _, cx| {
-                                this.playground_ui.base_crf = crf;
+                    )))
+            }))
+            .when(pg.axes.len() < MAX_PLAYGROUND_AXES, |el| {
+                el.child(group().child(choice_pill(
+                    "pg-add-axis",
+                    "+ Add parameter",
+                    false,
+                    cx.listener(|this, _, _, cx| {
+                        let pg = &mut this.playground_ui;
+                        let available = pg.available_axes(pg.axes.len());
+                        if pg.axes.len() < MAX_PLAYGROUND_AXES {
+                            if let Some(kind) = available.first() {
+                                pg.axes.push(new_axis(*kind, pg.base_recipe.codec));
                                 cx.notify();
-                            }),
-                        )
-                    })),
-            )
-            // Axis A
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(5.0))
-                    .p(px(8.0))
-                    .rounded(px(8.0))
-                    .bg(Palette::canvas())
-                    .border_1()
-                    .border_color(Palette::border())
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(5.0))
-                            .text_xs()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(Palette::text())
-                                    .child("Axis A:"),
-                            )
-                            .children(all_axis_kinds().into_iter().map(|k| {
-                                choice_pill(
-                                    SharedString::from(format!("pg-ax-a-{k:?}")),
-                                    axis_label(k),
-                                    pg.axis_a_kind == k,
-                                    cx.listener(move |this, _, _, cx| {
-                                        if this.playground_ui.axis_a_kind != k {
-                                            let c = this.playground_ui.base_codec;
-                                            this.playground_ui.axis_a_kind = k;
-                                            this.playground_ui.axis_a_values =
-                                                axis_default_values(k, c);
-                                            if this.playground_ui.axis_b_kind == k {
-                                                let alt = all_axis_kinds()
-                                                    .into_iter()
-                                                    .find(|&o| o != k)
-                                                    .unwrap_or(PlaygroundAxisKind::Effort);
-                                                this.playground_ui.axis_b_kind = alt;
-                                                this.playground_ui.axis_b_values =
-                                                    axis_default_values(alt, c);
-                                            }
-                                            cx.notify();
-                                        }
-                                    }),
-                                )
-                            })),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(5.0))
-                            .children(axis_choices(pg.axis_a_kind, base_codec).iter().map(
-                                |&(val, lbl)| {
-                                    let on = pg.axis_a_values.iter().any(|v| v == val);
-                                    let val_s = val.to_string();
-                                    choice_pill(
-                                        SharedString::from(format!("pg-ax-a-v-{val}")),
-                                        lbl,
-                                        on,
-                                        cx.listener(move |this, _, _, cx| {
-                                            if let Some(pos) = this
-                                                .playground_ui
-                                                .axis_a_values
-                                                .iter()
-                                                .position(|v| v == &val_s)
-                                            {
-                                                this.playground_ui.axis_a_values.remove(pos);
-                                            } else {
-                                                this.playground_ui.axis_a_values.push(val_s.clone());
-                                            }
-                                            cx.notify();
-                                        }),
-                                    )
-                                },
-                            )),
-                    ),
-            )
-            // Axis B (optional 2D A x B)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(5.0))
-                    .p(px(8.0))
-                    .rounded(px(8.0))
-                    .bg(Palette::canvas())
-                    .border_1()
-                    .border_color(Palette::border())
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(5.0))
-                            .text_xs()
-                            .child(choice_pill(
-                                "pg-ax-b-toggle",
-                                if pg.axis_b_enabled {
-                                    "✓ Axis B (2D A × B)"
-                                } else {
-                                    "+ Add Axis B (2D A × B)"
-                                },
-                                pg.axis_b_enabled,
-                                cx.listener(|this, _, _, cx| {
-                                    this.playground_ui.axis_b_enabled =
-                                        !this.playground_ui.axis_b_enabled;
-                                    cx.notify();
-                                }),
-                            ))
-                            .when(pg.axis_b_enabled, |d| {
-                                d.children(
-                                    all_axis_kinds()
-                                        .into_iter()
-                                        .filter(|&k| k != pg.axis_a_kind)
-                                        .map(|k| {
-                                            choice_pill(
-                                                SharedString::from(format!("pg-ax-b-{k:?}")),
-                                                axis_label(k),
-                                                pg.axis_b_kind == k,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    if this.playground_ui.axis_b_kind != k {
-                                                        let c = this.playground_ui.base_codec;
-                                                        this.playground_ui.axis_b_kind = k;
-                                                        this.playground_ui.axis_b_values =
-                                                            axis_default_values(k, c);
-                                                        cx.notify();
-                                                    }
-                                                }),
-                                            )
-                                        }),
-                                )
-                            }),
-                    )
-                    .when(pg.axis_b_enabled, |d| {
-                        d.child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap(px(5.0))
-                                .children(axis_choices(pg.axis_b_kind, base_codec).iter().map(
-                                    |&(val, lbl)| {
-                                        let on = pg.axis_b_values.iter().any(|v| v == val);
-                                        let val_s = val.to_string();
-                                        choice_pill(
-                                            SharedString::from(format!("pg-ax-b-v-{val}")),
-                                            lbl,
-                                            on,
-                                            cx.listener(move |this, _, _, cx| {
-                                                if let Some(pos) = this
-                                                    .playground_ui
-                                                    .axis_b_values
-                                                    .iter()
-                                                    .position(|v| v == &val_s)
-                                                {
-                                                    this.playground_ui.axis_b_values.remove(pos);
-                                                } else {
-                                                    this.playground_ui
-                                                        .axis_b_values
-                                                        .push(val_s.clone());
-                                                }
-                                                cx.notify();
-                                            }),
-                                        )
-                                    },
-                                )),
-                        )
+                            }
+                        }
                     }),
-            )
+                )))
+            })
     }
 
     fn render_playground_transport_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2737,12 +3007,16 @@ impl MediaShackApp {
             .value()
             .trim()
             .to_lowercase();
+        let mut unique = HashSet::new();
         let rows: Vec<_> = self
             .active_rows()
             .map(|list| {
                 list.iter()
                     .filter(|r| {
-                        if r.source_path.is_empty() || r.source_path.starts_with("mock://") {
+                        if r.source_path.trim().is_empty()
+                            || r.source_path.starts_with("mock://")
+                            || !unique.insert(r.source_path.clone())
+                        {
                             return false;
                         }
                         if query.is_empty() {
@@ -2789,6 +3063,7 @@ impl MediaShackApp {
 
                 div()
                     .id(SharedString::from(format!("pg-picker-card-{idx}")))
+                    .debug_selector(|| format!("pg-picker-card-{idx}"))
                     .flex()
                     .flex_col()
                     .w(px(195.0))
@@ -2901,6 +3176,7 @@ impl MediaShackApp {
 
         div()
             .id("pg-picker-backdrop")
+            .occlude()
             .absolute()
             .inset_0()
             .bg(rgba(0x00000099))
@@ -2915,7 +3191,9 @@ impl MediaShackApp {
             .child(
                 div()
                     .id("pg-picker-modal")
+                    .debug_selector(|| "pg-picker-modal".into())
                     .w(px(840.0))
+                    .h(relative(0.84))
                     .max_w(relative(0.92))
                     .max_h(relative(0.84))
                     .flex()
@@ -3003,11 +3281,12 @@ impl MediaShackApp {
                     .child(
                         div()
                             .flex_1()
-                            .min_h(px(180.0))
+                            .min_h_0()
                             .overflow_hidden()
                             .child(
                                 div()
                                     .id("pg-picker-grid-scroll")
+                                    .debug_selector(|| "pg-picker-grid-scroll".into())
                                     .size_full()
                                     .flex()
                                     .flex_wrap()
@@ -3053,6 +3332,7 @@ impl MediaShackApp {
                                     .child(
                                         div()
                                             .id("pg-picker-cancel")
+                                            .debug_selector(|| "pg-picker-cancel".into())
                                             .px(px(10.0))
                                             .py(px(5.0))
                                             .rounded(px(7.0))
@@ -3069,6 +3349,7 @@ impl MediaShackApp {
                                     .child(
                                         div()
                                             .id("pg-picker-confirm")
+                                            .debug_selector(|| "pg-picker-confirm".into())
                                             .px(px(12.0))
                                             .py(px(5.0))
                                             .rounded(px(7.0))
@@ -3082,11 +3363,17 @@ impl MediaShackApp {
                                                 if this.playground_ui.picker_selected.is_empty() {
                                                     return;
                                                 }
-                                                let chosen: Vec<String> = this
-                                                    .playground_ui
-                                                    .picker_selected
-                                                    .drain()
-                                                    .collect();
+                                                let mut selection = std::mem::take(&mut this.playground_ui.picker_selected);
+                                                let chosen = this.active_rows().into_iter()
+                                                    .flat_map(|rows| rows.iter())
+                                                    .filter(|row| selection.remove(&row.source_path))
+                                                    .map(|row| row.source_path.clone()).collect::<Vec<_>>();
+                                                if !selection.is_empty() {
+                                                    this.set_error("The video list changed. Pick videos again.");
+                                                    this.playground_ui.picker_open = false;
+                                                    cx.notify();
+                                                    return;
+                                                }
                                                 this.playground_ui.picker_open = false;
                                                 this.playground_add_sources(chosen, true, cx);
                                                 cx.notify();

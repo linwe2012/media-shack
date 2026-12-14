@@ -88,7 +88,7 @@ impl MediaShackApp {
                                     true,
                                     cx.listener(|this, _, _, cx| {
                                         this.persist_selected_ids();
-                                        this.forward_menu_open = true;
+                                        this.forward_selected();
                                         cx.notify();
                                     }),
                                 ))

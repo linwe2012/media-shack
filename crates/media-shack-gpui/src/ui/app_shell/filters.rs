@@ -666,9 +666,6 @@ impl MediaShackApp {
         self.filter.cached_max_duration = max_duration;
         self.filter.last_filter_ms = started.elapsed().as_secs_f64() * 1000.0;
         if pruned_selection {
-            if self.selected_ids.is_empty() {
-                self.forward_menu_open = false;
-            }
             self.persist_selected_ids();
         }
     }
@@ -719,6 +716,17 @@ impl MediaShackApp {
         cx: &mut Context<Self>,
     ) {
         let key = ev.keystroke.key.as_str();
+        if self.forward_targets.is_some() || self.playground_ui.picker_open {
+            if key == "escape" {
+                self.forward_targets = None;
+                self.playground_ui.picker_open = false;
+                cx.stop_propagation();
+                cx.notify();
+            }
+            // Let the picker search field handle text, never dispatch table
+            // shortcuts behind these two modal surfaces.
+            return;
+        }
         if (ev.keystroke.modifiers.platform || ev.keystroke.modifiers.control) && key == "p" {
             if self.palette.palette_open {
                 self.palette.palette_open = false;
@@ -863,10 +871,6 @@ impl MediaShackApp {
                     }
                     if self.transcode.batch_resolve_open {
                         self.transcode.batch_resolve_open = false;
-                        changed = true;
-                    }
-                    if self.forward_menu_open {
-                        self.forward_menu_open = false;
                         changed = true;
                     }
                     if self.transcode.enc_actions_menu_open {
@@ -2910,94 +2914,96 @@ impl MediaShackApp {
             )
     }
 
-    pub(in crate::ui) fn render_forward_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(in crate::ui) fn forward_selected(&mut self) {
+        // Snapshot the visible order at invocation. An unrelated checked row
+        // must not leak into a single-row Forward command or a late popup.
+        let Some(rows) = self.active_rows() else {
+            return;
+        };
+        let ids: Vec<_> = self
+            .filter
+            .cached_filtered_indices
+            .iter()
+            .filter_map(|&ix| rows.get(ix))
+            .filter(|row| self.selected_ids.contains(&row.id))
+            .map(|row| row.id.clone())
+            .collect();
+        if !ids.is_empty() && ids.len() == self.selected_ids.len() {
+            self.forward_targets = Some(ids);
+        } else {
+            self.set_error("The selection changed. Choose videos in this tab again.");
+        }
+    }
+
+    pub(in crate::ui) fn render_forward_modal(
+        &self,
+        ids: &[String],
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let from_qid = self.active_queue_id();
+        let count = ids.len();
         let targets = [
+            (
+                TabType::Playground,
+                "Open in Playground",
+                IconName::FlaskConical,
+            ),
             (TabType::Encode, "New Transcode Tab", IconName::Zap),
-            (TabType::Playground, "New Playground Tab", IconName::FlaskConical),
             (TabType::Edit, "New Edit Tab", IconName::Scissors),
             (TabType::Explore, "New Explore Tab", IconName::Search),
             (TabType::Organize, "New Organize Tab", IconName::FolderOpen),
             (TabType::Repair, "New Repair Tab", IconName::Wrench),
         ];
-
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .px(px(12.0))
-            .py(px(8.0))
-            .rounded(px(10.0))
-            .bg(Palette::accent_soft())
-            .border_1()
-            .border_color(Palette::accent_border())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(Palette::accent_text())
-                    .child(lucide_icon(IconName::Send, 13.0, Palette::accent_text()))
-                    .child(format!(
-                        "Forward {} selected item(s) to:",
-                        self.selected_ids.len()
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .children(targets.into_iter().map(|(mode, label, icon)| {
-                        let qid = from_qid.clone();
-                        div()
-                            .id(SharedString::from(format!("fwd-{label}")))
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .px(px(9.0))
-                            .py(px(4.0))
-                            .rounded(px(7.0))
-                            .cursor_pointer()
-                            .bg(Palette::surface())
-                            .border_1()
-                            .border_color(Palette::border_strong())
-                            .text_xs()
-                            .text_color(Palette::text())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let ids: Vec<String> = this.selected_ids.iter().cloned().collect();
-                                match this
-                                    .backend
-                                    .forward_resources_to_tab(&qid, None, mode, &ids)
-                                {
+        div().id("forward-modal-backdrop").absolute().inset_0().bg(rgba(0x00000099))
+            .flex().items_center().justify_center().occlude()
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.forward_targets = None;
+                cx.stop_propagation();
+                cx.notify();
+            }))
+            .child(div().id("forward-modal").debug_selector(|| "forward-modal".into()).w(px(484.)).max_w(relative(0.92))
+                .flex().flex_col().p(px(16.)).gap(px(12.)).rounded(px(12.))
+                .bg(Palette::surface()).border_1().border_color(Palette::border_strong()).shadow_lg()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(Palette::text())
+                    .child(format!("Forward {count} selected item{}", if count == 1 { "" } else { "s" })))
+                .child(div().text_xs().text_color(Palette::muted())
+                    .child("Playground opens the selected source in this tab. Other actions create a new tab."))
+                .child(div().flex().flex_wrap().gap(px(8.)).children(targets.into_iter().map(|(mode, label, icon)| {
+                    let qid = from_qid.clone();
+                    div().id(SharedString::from(format!("fwd-{label}"))).debug_selector(|| format!("fwd-{label}")).flex().items_center().gap(px(5.))
+                        .px(px(9.)).py(px(6.)).rounded(px(7.)).cursor_pointer().bg(Palette::surface_elevated())
+                        .hover(|s| s.bg(Palette::hover_bg())).text_xs().text_color(Palette::text())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let Some(ids) = this.forward_targets.take() else { return; };
+                            if this.active_queue_id() != qid {
+                                this.set_error("That selection belongs to a different tab.");
+                            } else if mode == TabType::Playground {
+                                this.playground_open_job_ids(&ids, cx);
+                            } else {
+                                match this.backend.forward_resources_to_tab(&qid, None, mode, &ids) {
                                     Ok(dest) => {
                                         let dest_id = dest.id.clone();
-                                        this.set_status(format!(
-                                            "Forwarded {} item(s) to \"{}\".",
-                                            ids.len(),
-                                            dest.name
-                                        ));
+                                        this.set_status(format!("Forwarded {} item(s) to \"{}\".", ids.len(), dest.name));
                                         this.selected_ids.clear();
                                         this.persist_selected_ids();
-                                        this.forward_menu_open = false;
                                         this.reload_meta_only(cx);
-                                        this.selected_ids =
-                                            this.backend.load_checked_jobs(&dest_id);
+                                        this.selected_ids = this.backend.load_checked_jobs(&dest_id);
                                         this.ensure_tab_rows_loaded(&dest_id, true, cx);
                                     }
-                                    Err(err) => {
-                                        this.set_error(err);
-                                        cx.notify();
-                                    }
+                                    Err(err) => this.set_error(err),
                                 }
-                            }))
-                            .child(lucide_icon(icon, 12.0, Palette::accent_text()))
-                            .child(label)
-                    })),
-            )
+                            }
+                            cx.notify();
+                        }))
+                        .child(lucide_icon(icon, 12., Palette::accent_text())).child(label)
+                })))
+                .child(div().flex().justify_end().child(modal_btn("forward-cancel", "Cancel", false,
+                    cx.listener(|this, _, _, cx| {
+                        this.forward_targets = None;
+                        cx.notify();
+                    })))))
     }
 
     pub(in crate::ui) fn open_col_filter(&self) -> Option<ColFilterColumn> {
