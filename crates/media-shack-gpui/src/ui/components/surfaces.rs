@@ -1,6 +1,7 @@
 use super::buttons::lucide_icon;
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarAxis};
 use gpui_kit::*;
 
 /// Shared single-layer sidebar card matching Transcode's `Queue Setup` cards (`Palette::surface()`).
@@ -17,6 +18,27 @@ pub fn sidebar_card() -> Div {
         .bg(Palette::surface())
         .border_1()
         .border_color(Palette::border())
+}
+
+/// Single scroll owner between fixed dialog chrome. An intrinsically sized flex
+/// child can take the full height of the cards and report zero scroll range even
+/// when the dialog clips them. The absolute viewport instead follows this slot.
+pub fn modal_scroll_region(handle: &ScrollHandle, contents: Stateful<Div>) -> Div {
+    div()
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .overflow_hidden()
+        .child(
+            contents
+                .absolute()
+                .inset_0()
+                .overflow_y_scroll()
+                .track_scroll(handle)
+                .pr(px(10.0)),
+        )
+        .child(Scrollbar::new(handle).axis(ScrollbarAxis::Vertical))
 }
 
 /// Shared modal overlay backdrop that centers its child and dismisses on backdrop click.

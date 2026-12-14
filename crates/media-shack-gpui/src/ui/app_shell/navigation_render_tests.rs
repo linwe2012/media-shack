@@ -297,3 +297,203 @@ fn verify_titlebar(
         );
     }
 }
+
+#[test]
+fn tall_modal_controls_remain_reachable_when_resized() {
+    use crate::models::{CleanupCandidate, CleanupOutcome};
+    use crate::ui::palette::{BatchReviewAction, BatchReviewItem, BatchReviewModalState};
+    use gpui_kit::{point, ScrollDelta, ScrollEvent, VisualTestContext};
+    let _guard = crate::ui::theme::PALETTE_TEST_LOCK.lock().unwrap();
+    let dir = std::env::temp_dir().join(format!("media-shack-modals-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let backend = Arc::new(Backend::new_for_test(dir.clone()).unwrap());
+    let tab = backend.create_mock_stress_tab(10, true).unwrap();
+    backend.select_queue_tab(&tab.id).unwrap();
+    let mut context = TestAppContext::build(TestDispatcher::new(0), None);
+    context.update(|cx| {
+        gpui_kit::init(cx);
+        crate::ui::theme::apply_warm_charcoal_theme(cx);
+    });
+    let mut mounted = None;
+    let (_, cx) = context.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MediaShackApp::new(backend.clone(), window, cx));
+        mounted = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = mounted.unwrap();
+    let draw = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    let wheel = |cx: &mut VisualTestContext, position| {
+        cx.simulate_event(ScrollEvent {
+            position,
+            delta: ScrollDelta::Pixels(point(px(0.), px(-5000.))),
+            ..Default::default()
+        });
+        draw(cx);
+    };
+    draw(cx);
+    let id = view.update(cx, |app, _| app.active_rows().unwrap()[0].id.clone());
+    cx.update(|window, cx| {
+        view.update(cx, |app, cx| {
+            app.open_job_recipe_modal(&id, None, window, cx);
+            app.transcode.job_edit_can_apply = false;
+            app.transcode.job_edit_can_requeue = true;
+            app.transcode.job_edit_file_name = "Long video title ".repeat(32);
+            app.transcode.job_edit_recipe.container = crate::models::ContainerFormat::Mp4;
+        })
+    });
+    let sizes = [(1320., 900.), (820., 520.), (680., 410.), (520., 360.)];
+    let check_bounds = |w,
+                        h,
+                        panel: gpui_kit::Bounds<gpui_kit::Pixels>,
+                        body: gpui_kit::Bounds<gpui_kit::Pixels>,
+                        footer: gpui_kit::Bounds<gpui_kit::Pixels>| {
+        assert!(panel.left() >= px(0.) && panel.top() >= px(0.));
+        assert!(panel.right() <= px(w) && panel.bottom() <= px(h));
+        assert!(
+            body.size.height > px(74.),
+            "no usable scroll region: {body:?}"
+        );
+        assert!(body.top() > panel.top() && body.bottom() <= footer.top());
+        assert!(footer.bottom() <= panel.bottom() && footer.right() <= panel.right());
+    };
+    for (w, h) in sizes {
+        cx.simulate_resize(size(px(w), px(h)));
+        draw(cx);
+        draw(cx);
+        let handle = view.update(cx, |app, _| app.transcode.job_edit_scroll_handle.clone());
+        let bounds = handle.bounds();
+        check_bounds(
+            w,
+            h,
+            cx.debug_bounds("recipe-panel").unwrap(),
+            bounds,
+            cx.debug_bounds("recipe-footer").unwrap(),
+        );
+        cx.simulate_keystrokes("home");
+        draw(cx);
+        assert_eq!(handle.offset().y, px(0.));
+        cx.simulate_keystrokes("pagedown");
+        draw(cx);
+        assert!(handle.offset().y < px(0.));
+        cx.simulate_keystrokes("home");
+        draw(cx);
+        wheel(cx, bounds.center());
+        let end = cx.debug_bounds("recipe-destination").unwrap();
+        assert!(handle.max_offset().y > px(0.));
+        assert_eq!(handle.offset().y, -handle.max_offset().y);
+        assert!(
+            end.bottom() <= bounds.bottom() + px(1.) && end.top() >= bounds.top() - px(1.),
+            "destination {end:?} is outside {bounds:?}"
+        );
+        view.update(cx, |app, cx| {
+            app.transcode.job_edit_recipe.crf = 22;
+            cx.notify();
+        });
+        draw(cx);
+        assert_eq!(
+            handle.offset().y,
+            -handle.max_offset().y,
+            "ordinary redraw reset recipe"
+        );
+        eprintln!(
+            "Recipe {w}x{h}: range={:?}, viewport={:?}, destination={end:?}",
+            handle.max_offset().y,
+            bounds
+        );
+    }
+    view.update(cx, |app, cx| {
+        app.transcode.job_edit_id = None;
+        app.transcode.batch_resolve_open = true;
+        app.transcode.batch_resolve_confirm_perm_delete = true;
+        app.transcode.batch_resolve_candidates = (0..80)
+            .map(|i| CleanupCandidate {
+                job_id: format!("synthetic-{i}"),
+                queue_id: tab.id.clone(),
+                source_path: format!("mock://long-{i}.avi"),
+                output_path: format!("mock://long-{i}.mkv"),
+                input_bytes: 1234,
+                output_bytes: 940,
+                source_volume_id: "synthetic".into(),
+                codec_label: "AV1".into(),
+                eligible: true,
+                full_decode_verified: true,
+                has_approved_conversions: false,
+                ineligibility_reason: None,
+                cleanup_outcome: CleanupOutcome::Pending,
+                trash_supported: false,
+                trash_note: Some("Mock volume".into()),
+            })
+            .collect();
+        cx.notify();
+    });
+    for (w, h) in sizes {
+        cx.simulate_resize(size(px(w), px(h)));
+        draw(cx);
+        draw(cx);
+        let panel = cx.debug_bounds("review-panel").unwrap();
+        let footer = cx.debug_bounds("review-footer").unwrap();
+        let handle = view.update(cx, |app, _| {
+            app.transcode.batch_resolve_scroll_handle.clone()
+        });
+        cx.simulate_keystrokes("home");
+        draw(cx);
+        cx.simulate_keystrokes("pagedown");
+        draw(cx);
+        let page = handle.offset();
+        wheel(cx, handle.bounds().center());
+        wheel(cx, handle.bounds().center());
+        let actions = cx.debug_bounds("review-actions").unwrap();
+        check_bounds(w, h, panel, handle.bounds(), footer);
+        assert!(page.y < px(0.));
+        assert!(
+            actions.top() >= handle.bounds().top() - px(1.)
+                && actions.bottom() <= handle.bounds().bottom() + px(1.)
+        );
+        assert_eq!(handle.offset().y, -handle.max_offset().y);
+        eprintln!("Review {w}x{h}: panel={panel:?}, footer={footer:?}, viewport={:?}, max={:?}, key={page:?}, wheel={:?}, actions={actions:?}",handle.bounds(),handle.max_offset(),handle.offset());
+    }
+    view.update(cx, |app, cx| {
+        app.transcode.batch_resolve_open = false;
+        app.transcode.batch_review_modal = Some(BatchReviewModalState {
+            action: BatchReviewAction::DeleteOutputs {
+                move_to_trash: false,
+            },
+            prev_ok: 2,
+            prev_total: 42,
+            other_errors: vec!["A long failure message. ".repeat(24)],
+            busy: false,
+            items: (0..40)
+                .map(|i| BatchReviewItem {
+                    job_id: i.to_string(),
+                    label: format!("Output {i}"),
+                    reason: "Changed since the review.".repeat(4),
+                    token: "fixture".into(),
+                })
+                .collect(),
+        });
+        cx.notify();
+    });
+    for (w, h) in sizes {
+        cx.simulate_resize(size(px(w), px(h)));
+        draw(cx);
+        draw(cx);
+        let panel = cx.debug_bounds("review-confirm-panel").unwrap();
+        let footer = cx.debug_bounds("review-confirm-footer").unwrap();
+        let handle = view.update(cx, |app, _| {
+            app.transcode.batch_review_scroll_handle.clone()
+        });
+        cx.simulate_keystrokes("home");
+        draw(cx);
+        cx.simulate_keystrokes("end");
+        draw(cx);
+        check_bounds(w, h, panel, handle.bounds(), footer);
+        assert!(handle.max_offset().y > px(0.));
+        assert_eq!(handle.offset().y, -handle.max_offset().y);
+        eprintln!("Confirmation {w}x{h}: panel={panel:?}, footer={footer:?}, viewport={:?}, max={:?}, offset={:?}",handle.bounds(),handle.max_offset(),handle.offset());
+    }
+    drop(view);
+    let _ = std::fs::remove_dir_all(dir);
+}

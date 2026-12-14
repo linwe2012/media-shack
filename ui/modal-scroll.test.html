@@ -1,0 +1,108 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>Mounted Recipe and Review dialog regressions</title>
+<p id="result" role="status">Checking dialogs…</p>
+<div id="fixture"></div>
+<script type="module">
+  // Vite dev-only entry. Run at desktop and compact sizes (e.g. 820×520).
+  // The actual Review controller is used; only synthetic candidate reads are allowed.
+  import { mount, tick, unmount } from 'svelte';
+  import Overlays from '/src/chrome/Overlays.svelte';
+  import { chromeState } from '/src/chrome/chrome.svelte';
+  import { createModalsController } from '/src/controllers/modals';
+  import { defaultCompatOverrides } from '/src/setup/recipe';
+  import '/src/styles.css';
+
+  const result = document.querySelector('#result');
+  const find = selector => document.querySelector('#fixture ' + selector);
+  const assert = (ok, why) => { if (!ok) throw Error(why); };
+  const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+  const noop = () => {};
+  const visible = el => {
+    const b = el.getBoundingClientRect();
+    return el.contains(document.elementFromPoint(b.x + b.width / 2, b.y + b.height / 2));
+  };
+  const path = '/synthetic/' + 'longname'.repeat(32) + '.avi';
+  const candidates = Array.from({ length: 40 }, (_, i) => ({
+    job_id: String(i), source_path: path + i, output_path: path + i + '.mkv',
+    eligible: true, cleanup_outcome: 'pending', input_bytes: 62e9,
+    output_bytes: 31e9, codec_label: 'HEVC', trash_supported: false,
+    full_decode_verified: true, has_approved_conversions: false,
+  }));
+  const controller = createModalsController({
+    invoke: async name => {
+      assert(name === 'get_cleanup_candidates', 'Unexpected side effect: ' + name);
+      return candidates;
+    },
+    getSnapshot: () => ({ queues: [{ id: 'test' }] }),
+    isProtectedSource: () => false,
+  });
+  const recipe = {
+    family: 'archive', variant: 'balanced', codec: 'hevc', container: 'mp4',
+    effort: 'slow', crf: 20, ten_bit: true, compat_overrides: defaultCompatOverrides(),
+    custom_flags: '-metadata title=' + 'metadata'.repeat(100),
+  };
+  const recipeState = {
+    fileName: path, statusLabel: 'Completed', isEditable: false, canRequeue: true,
+    requeueBlockedReason: null, originalDestinationPath: path, destinationPath: path,
+    recipe, compatOverrides: defaultCompatOverrides(),
+    presets: candidates.map(c => ({ id: c.job_id, name: 'Profile ' + c.job_id, recipe })),
+    onUpdateRecipe: noop, onUpdateCompat: noop, onChoosePreset: noop,
+  };
+  function press(key) {
+    document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+  }
+  async function check(last, long = true) {
+    await tick();
+    await frame();
+    const body = find('.modal-body');
+    const panel = find('.modal-box').getBoundingClientRect();
+    assert(panel.top >= 0 && panel.bottom <= innerHeight + 1, 'Panel exceeds window');
+    assert(body.scrollWidth <= body.clientWidth + 1, 'Content overflows horizontally');
+    const footer = find('.modal-foot');
+    assert([...footer.querySelectorAll('button')].every(visible), 'Footer actions clipped');
+    find('.modal-head button').focus();
+    press('Home');
+    assert(body.scrollTop === 0, 'Could not return to start');
+    press('PageDown');
+    if (long) assert(body.scrollTop > 0, 'Page Down did not reach the scroll region');
+    press('End');
+    await frame();
+    if (last) assert(visible(find(last)), 'Last control clipped: ' + last);
+  }
+  async function run() {
+    const overlays = mount(Overlays, { target: document.querySelector('#fixture') });
+    controller.openModalEl('Job Recipe Details & Re-queue', { kind: 'jobRecipe', state: recipeState },
+      [{ label: 'Cancel', cls: 'btn', onClick: noop }, { label: 'Re-queue with Recipe', cls: 'btn', onClick: noop }]);
+    await check('#jrm-destination-path');
+    const body = find('.modal-body');
+    const input = find('#jrm-destination-path');
+    input.focus();
+    const atEnd = body.scrollTop;
+    press('Home');
+    assert(body.scrollTop === atEnd, 'Intercepted native input Home key');
+    controller.closeModal();
+    await tick();
+    await controller.openReviewOriginalsModal('test');
+    chromeState.modal.body.state.onSelectAll();
+    await check('.table-simple tr:last-child input');
+    const last = find('.table-simple tr:last-child input');
+    last.focus();
+    const position = find('.modal-body').scrollTop;
+    last.click();
+    await tick();
+    assert(!last.checked && chromeState.modal.body.state.selectedCount === 39, 'Selection was lost');
+    assert(document.activeElement === last && find('.modal-body').scrollTop === position, 'Row update reset focus or scroll');
+    controller.closeModal();
+    await tick();
+    candidates.splice(1);
+    await controller.openReviewOriginalsModal('test');
+    await tick();
+    assert(find('.modal-body').scrollTop === 0, 'A new review inherited the old scroll offset');
+    await check('.table-simple tr:last-child input', false);
+    controller.closeModal();
+    await unmount(overlays);
+  }
+  run().then(() => { result.textContent = 'PASS: Recipe and Review paging, safe hit targets and stable row edits'; })
+    .catch(error => { result.textContent = 'FAIL: ' + error; throw error; });
+</script>

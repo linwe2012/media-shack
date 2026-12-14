@@ -901,6 +901,9 @@ impl MediaShackApp {
                 job_edit_requeue_block_reason: None,
                 job_edit_collapsed_sections: HashSet::new(),
                 job_edit_scroll_handle: ScrollHandle::new(),
+                batch_resolve_scroll_handle: ScrollHandle::new(),
+                batch_review_scroll_handle: ScrollHandle::new(),
+                modal_scroll_focus_pending: false,
                 batch_compat_fixing: false,
                 detail_job_id: None,
                 detail_job_record: None,
@@ -2069,6 +2072,8 @@ impl MediaShackApp {
         }
         self.transcode.batch_resolve_job_ids = job_ids;
         self.transcode.batch_resolve_confirm_perm_delete = false;
+        self.transcode.batch_resolve_scroll_handle = ScrollHandle::new();
+        self.transcode.modal_scroll_focus_pending = true;
         self.transcode.batch_resolve_open = true;
         self.refresh_batch_resolve_candidates(cx);
     }
@@ -2222,6 +2227,10 @@ impl Render for MediaShackApp {
         #[cfg(all(test, feature = "queue-benchmark"))]
         if self.force_queue_render_for_benchmark {
             return self.render_queue_view(cx).into_any_element();
+        }
+        // Give the dialog keyboard paging on open, not on subsequent edits.
+        if std::mem::take(&mut self.transcode.modal_scroll_focus_pending) {
+            window.focus(&self.filter.filter_focus_handle, cx);
         }
         self.sync_taskbar_progress(window);
         div()

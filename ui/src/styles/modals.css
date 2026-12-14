@@ -20,6 +20,46 @@
   max-width: 700px;
 }
 
+/* These dialogs have one scroll owner. Constrain the body, not the cards
+   inside it, so wheel/Tab/jump links reach the last control above the footer. */
+.modal-box:is(.modal-recipe, .modal-review) .modal-body {
+  min-height: 0;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.modal-box:is(.modal-recipe, .modal-review) :is(.modal-head, .modal-foot) {
+  flex-shrink: 0;
+}
+
+.modal-box:is(.modal-recipe, .modal-review) .modal-foot {
+  flex-wrap: wrap;
+}
+
+.modal-box:is(.modal-recipe, .modal-review) .modal-foot .btn {
+  min-height: 32px;
+  height: auto;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.25;
+  padding-block: 6px;
+}
+
+.modal-box.modal-preview.modal-review:not(.modal-expanded) {
+  min-width: min(560px, 100vw - 32px);
+  min-height: min(420px, 100vh - 32px);
+  max-width: min(94vw, 100vw - 32px);
+  max-height: min(94vh, 100vh - 32px);
+}
+
+.modal-review :is(.resolve-card, .banner-card) {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .modal-box.modal-expanded {
   width: 98vw !important;
   max-width: 98vw !important;

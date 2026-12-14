@@ -1,9 +1,8 @@
 use super::{BatchReviewAction, BatchReviewItem, BatchReviewModalState};
 use crate::ui::app_shell::MediaShackApp;
-use crate::ui::components::{lucide_icon, modal_backdrop, modal_btn};
+use crate::ui::components::{lucide_icon, modal_backdrop, modal_btn, modal_scroll_region};
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::collections::HashMap;
@@ -1418,6 +1417,8 @@ impl MediaShackApp {
                                     reason,
                                 })
                                 .collect();
+                            app.transcode.batch_review_scroll_handle = ScrollHandle::new();
+                            app.transcode.modal_scroll_focus_pending = true;
                             app.transcode.batch_review_modal = Some(BatchReviewModalState {
                                 action,
                                 items,
@@ -1584,8 +1585,13 @@ impl MediaShackApp {
                 }
             }),
             div()
-                .w(px(520.0))
+                .debug_selector(|| "review-confirm-panel".into())
+                .w(relative(0.94))
+                .max_w(px(520.0))
+                .h(relative(0.94))
                 .max_h(px(580.0))
+                .min_h_0()
+                .overflow_hidden()
                 .p(px(18.0))
                 .flex()
                 .flex_col()
@@ -1601,6 +1607,7 @@ impl MediaShackApp {
                         .flex()
                         .items_center()
                         .gap(px(8.0))
+                        .flex_shrink_0()
                         .child(lucide_icon(IconName::TriangleAlert, 16.0, border_col))
                         .child(
                             div()
@@ -1610,65 +1617,75 @@ impl MediaShackApp {
                                 .child(title),
                         ),
                 )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(Palette::muted())
-                        .child(consequence),
-                )
-                .when_some(summary_note, |d, note| {
-                    d.child(
+                .child(modal_scroll_region(
+                    &self.transcode.batch_review_scroll_handle,
+                    div().id("batch-confirm-scroll").child(
                         div()
-                            .px(px(10.0))
-                            .py(px(6.0))
-                            .rounded(px(7.0))
-                            .bg(Palette::surface_elevated())
-                            .border_1()
-                            .border_color(Palette::border())
-                            .text_xs()
-                            .text_color(Palette::muted())
-                            .child(note),
-                    )
-                })
+                            .flex()
+                            .flex_col()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(Palette::muted())
+                                    .child(consequence),
+                            )
+                            .when_some(summary_note, |d, note| {
+                                d.child(
+                                    div()
+                                        .px(px(10.0))
+                                        .py(px(6.0))
+                                        .rounded(px(7.0))
+                                        .bg(Palette::surface_elevated())
+                                        .border_1()
+                                        .border_color(Palette::border())
+                                        .text_xs()
+                                        .text_color(Palette::muted())
+                                        .child(note),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("batch-review-list")
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .pr(px(4.0))
+                                    .children(state.items.iter().enumerate().map(|(i, item)| {
+                                        div()
+                                            .id(SharedString::from(format!("batch-review-item-{i}")))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .px(px(10.0))
+                                            .py(px(7.0))
+                                            .rounded(px(8.0))
+                                            .bg(Palette::warn().opacity(0.10))
+                                            .border_1()
+                                            .border_color(Palette::warn().opacity(0.38))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(Palette::text())
+                                                    .truncate()
+                                                    .child(item.label.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(Palette::warn())
+                                                    .child(item.reason.clone()),
+                                            )
+                                    })),
+                            )
+                    ),
+                ))
                 .child(
                     div()
-                        .id("batch-review-list")
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.0))
-                        .max_h(px(240.0))
-                        .pr(px(4.0))
-                        .overflow_y_scrollbar()
-                        .children(state.items.iter().enumerate().map(|(i, item)| {
-                            div()
-                                .id(SharedString::from(format!("batch-review-item-{i}")))
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .px(px(10.0))
-                                .py(px(7.0))
-                                .rounded(px(8.0))
-                                .bg(Palette::warn().opacity(0.10))
-                                .border_1()
-                                .border_color(Palette::warn().opacity(0.38))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(Palette::text())
-                                        .truncate()
-                                        .child(item.label.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(Palette::warn())
-                                        .child(item.reason.clone()),
-                                )
-                        })),
-                )
-                .child(
-                    div()
+                        .debug_selector(|| "review-confirm-footer".into())
+                        .flex_shrink_0()
+                        .flex_wrap()
                         .flex()
                         .items_center()
                         .justify_end()

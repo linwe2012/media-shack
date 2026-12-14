@@ -9,7 +9,6 @@
   let { state: modal }: Props = $props();
 
   let collapsed = $state<Record<string, boolean>>({});
-  let scrollEl: HTMLDivElement | null = $state(null);
 
   const hasPresets = $derived(modal.presets.length > 0);
   const isEncode = $derived(modal.recipe.family !== "remux");
@@ -93,70 +92,68 @@
     </div>
   </nav>
 
-  <div class="job-recipe-scroll" bind:this={scrollEl}>
-    <div class="jrm-scroll-stack">
-      <RecipeControls
-        layout="settings-cards"
-        collapsedSections={collapsed}
-        onToggleSection={toggleSection}
-        recipe={modal.recipe}
-        compatOverrides={modal.compatOverrides}
-        presets={modal.presets}
-        idPrefix="jrm-"
-        onUpdateRecipe={modal.onUpdateRecipe}
-        onUpdateCompat={modal.onUpdateCompat}
-        onChoosePreset={modal.onChoosePreset}
-      />
+  <div class="jrm-scroll-stack">
+    <RecipeControls
+      layout="settings-cards"
+      collapsedSections={collapsed}
+      onToggleSection={toggleSection}
+      recipe={modal.recipe}
+      compatOverrides={modal.compatOverrides}
+      presets={modal.presets}
+      idPrefix="jrm-"
+      onUpdateRecipe={modal.onUpdateRecipe}
+      onUpdateCompat={modal.onUpdateCompat}
+      onChoosePreset={modal.onChoosePreset}
+    />
 
-      <section id="jrm-sec-destination" class="jrm-dest-card">
-        <button
-          type="button"
-          class="jrm-dest-head"
-          aria-expanded={!collapsed["destination"]}
-          onclick={() => toggleSection("destination")}
-        >
-          <span class="jrm-dest-head-left">
-            <svg
-              class="jrm-chevron"
-              class:collapsed={Boolean(collapsed["destination"])}
-              width="14"
-              height="14"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              aria-hidden="true"
-            ><polyline points="6 9 12 15 18 9"/></svg>
-            <span class="jrm-dest-title">Destination</span>
-          </span>
-          <span class="jrm-dest-summary mono" title={modal.destinationPath}>{destSummary}</span>
-        </button>
-        {#if !collapsed["destination"]}
-          <div class="jrm-dest-body">
-            <div class="field-block" style="gap:5px;">
-              <label class="field-label" for="jrm-destination-path">
-                {modal.isEditable ? "Destination Path" : "Destination Path (optional for re-queue)"}
-              </label>
-              <input
-                id="jrm-destination-path"
-                type="text"
-                class="full-input mono"
-                style="font-size:11.5px;"
-                bind:value={modal.destinationPath}
-                placeholder="Leave unchanged to auto-generate a non-colliding output path"
-              />
-              {#if !modal.isEditable}
-                <span class="muted" style="font-size:11px;">
-                  Leave unchanged to automatically pick a new non-colliding filename for the re-queued copy.
-                </span>
-              {/if}
-            </div>
+    <section id="jrm-sec-destination" class="jrm-dest-card">
+      <button
+        type="button"
+        class="jrm-dest-head"
+        aria-expanded={!collapsed["destination"]}
+        onclick={() => toggleSection("destination")}
+      >
+        <span class="jrm-dest-head-left">
+          <svg
+            class="jrm-chevron"
+            class:collapsed={Boolean(collapsed["destination"])}
+            width="14"
+            height="14"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          ><polyline points="6 9 12 15 18 9"/></svg>
+          <span class="jrm-dest-title">Destination</span>
+        </span>
+        <span class="jrm-dest-summary mono" title={modal.destinationPath}>{destSummary}</span>
+      </button>
+      {#if !collapsed["destination"]}
+        <div class="jrm-dest-body">
+          <div class="field-block" style="gap:5px;">
+            <label class="field-label" for="jrm-destination-path">
+              {modal.isEditable ? "Destination Path" : "Destination Path (optional for re-queue)"}
+            </label>
+            <input
+              id="jrm-destination-path"
+              type="text"
+              class="full-input mono"
+              style="font-size:11.5px;"
+              bind:value={modal.destinationPath}
+              placeholder="Leave unchanged to auto-generate a non-colliding output path"
+            />
+            {#if !modal.isEditable}
+              <span class="muted" style="font-size:11px;">
+                Leave unchanged to automatically pick a new non-colliding filename for the re-queued copy.
+              </span>
+            {/if}
           </div>
-        {/if}
-      </section>
-    </div>
+        </div>
+      {/if}
+    </section>
   </div>
 </div>
 
@@ -223,12 +220,6 @@
   .jrm-jump-pill.is-folded {
     color: var(--muted);
     border-style: dashed;
-  }
-  .job-recipe-scroll {
-    max-height: 60vh;
-    overflow-y: auto;
-    padding-right: 4px;
-    scroll-behavior: smooth;
   }
   .jrm-scroll-stack {
     display: flex;

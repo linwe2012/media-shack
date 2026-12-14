@@ -27,7 +27,7 @@ pub use segmented::{
     toolbar_seg_group,
 };
 pub use surfaces::{
-    dismissible_pill, metric_pill, modal_backdrop, pill_badge, popover_backdrop, sidebar_card,
+    dismissible_pill, metric_pill, modal_backdrop, modal_scroll_region, pill_badge, popover_backdrop, sidebar_card,
     status_badge, status_dot, status_row,
 };
 pub use toggles::{

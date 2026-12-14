@@ -747,6 +747,40 @@ impl MediaShackApp {
             }
             return;
         }
+        // When text fields have focus, keep native caret/selection behavior.
+        if self.filter.filter_focus_handle.is_focused(window)
+            && ev.keystroke.modifiers == Modifiers::default()
+            && matches!(key, "pagedown" | "pageup" | "home" | "end")
+            && !self.preview.preview_popup_open
+            && !self.preview.preview_compare_open
+            && !self.settings.tools_modal_open
+            && !self.tasks_modal_open
+            && !self.confirm_quit_open
+        {
+            let handle = if self.transcode.batch_resolve_open {
+                Some(&self.transcode.batch_resolve_scroll_handle)
+            } else if self.transcode.job_edit_id.is_some() {
+                Some(&self.transcode.job_edit_scroll_handle)
+            } else if self.transcode.batch_review_modal.is_some() {
+                Some(&self.transcode.batch_review_scroll_handle)
+            } else {
+                None
+            };
+            if let Some(handle) = handle {
+                let page = (handle.bounds().size.height - px(24.)).max(px(1.));
+                let bottom = -handle.max_offset().y;
+                let y = match key {
+                    "pagedown" => handle.offset().y - page,
+                    "pageup" => handle.offset().y + page,
+                    "end" => bottom,
+                    _ => px(0.),
+                };
+                handle.set_offset(point(px(0.), y.clamp(bottom, px(0.))));
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+        }
         let Some(field) = self.filter.active_filter_input else {
             match key {
                 "escape" => {

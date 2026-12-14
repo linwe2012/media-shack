@@ -82,6 +82,23 @@
       if (!activeModal.removalProgress) activeModal.close();
       return;
     }
+    // Paging must work from the fixed header and footer as well as inside the body.
+    // Leave native text editing, range/select navigation and shortcuts alone.
+    if (modalBoxEl?.matches('.modal-recipe, .modal-review') &&
+        !event.defaultPrevented && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey &&
+        ['PageUp', 'PageDown', 'Home', 'End'].includes(event.key) &&
+        !(event.target instanceof Element && event.target.closest('input, textarea, select, [contenteditable]'))) {
+      const body = modalBoxEl.querySelector<HTMLElement>('.modal-body');
+      if (body) {
+        event.preventDefault();
+        event.stopPropagation();
+        const page = Math.max(1, body.clientHeight - 24);
+        if (event.key === 'Home') body.scrollTop = 0;
+        else if (event.key === 'End') body.scrollTop = body.scrollHeight;
+        else body.scrollTop += event.key === 'PageUp' ? -page : page;
+        return;
+      }
+    }
     if (event.key === 'Tab' && modalBoxEl) {
       const focusables = getFocusableElements(modalBoxEl);
       if (focusables.length === 0) {
@@ -174,6 +191,7 @@
     class="modal-box"
     class:modal-preview={modal?.wide}
     class:modal-recipe={modal?.body.kind === "jobRecipe"}
+    class:modal-review={modal?.body.kind === "reviewOriginals" || modal?.body.kind === "resolveStaged" || modal?.body.kind === "batchResolve"}
     class:modal-expanded={chromeState.modalExpanded}
   >
     {#if modal}

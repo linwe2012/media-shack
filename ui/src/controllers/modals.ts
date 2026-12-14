@@ -313,6 +313,7 @@ export function createModalsController(ctx: AppContext): ModalsController {
     };
 
     let progressState: { title: string; pct: number; detail: string } | null = null;
+    let reviewSessionId: number | undefined;
     const draw = () => {
       const selectableIds = candidates.filter(isRowSelectable).map((c) => c.job_id);
       const winnerIds = candidates.filter((c) => isRowDeletable(c) && candStats(c).passes).map((c) => c.job_id);
@@ -549,8 +550,16 @@ export function createModalsController(ctx: AppContext): ModalsController {
             },
           },
         ],
-        { wide: true }
+        {
+          wide: true,
+          // Updating a row or rule is not a new dialog. Preserve the same keyed
+          // list (scroll + focus), but never inherit another review or progress run.
+          preserveSession: !isRunning && reviewSessionId !== undefined &&
+            chromeState.modal?.sessionId === reviewSessionId &&
+            chromeState.modal.body.kind === "reviewOriginals",
+        }
       );
+      reviewSessionId = chromeState.modal?.sessionId;
     };
     draw();
   }

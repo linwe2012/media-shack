@@ -3,11 +3,10 @@ use crate::models::{
     VideoTransform,
 };
 use crate::ui::app_shell::MediaShackApp;
-use crate::ui::components::{lucide_icon, modal_backdrop, modal_btn, toggle_chip};
+use crate::ui::components::{lucide_icon, modal_backdrop, modal_btn, modal_scroll_region, toggle_chip};
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
-use gpui_kit::component::scroll::{ScrollableElement, Scrollbar, ScrollbarAxis};
 use gpui_kit::component::{Sizable, Size as ComponentSize};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -384,8 +383,13 @@ impl MediaShackApp {
                 cx.notify();
             }),
             div()
-                .w(px(680.0))
+                .debug_selector(|| "recipe-panel".into())
+                .w(relative(0.94))
+                .max_w(px(680.0))
+                .h(relative(0.94))
                 .max_h(px(720.0))
+                .min_h_0()
+                .overflow_hidden()
                 .p(px(18.0))
                 .flex()
                 .flex_col()
@@ -399,6 +403,7 @@ impl MediaShackApp {
                 // Header
                 .child(
                     div()
+                        .flex_shrink_0()
                         .flex()
                         .flex_col()
                         .gap(px(6.0))
@@ -447,152 +452,153 @@ impl MediaShackApp {
                                         .when(preset_badge.1, |b| {
                                             b.child(lucide_icon(IconName::Check, 10.5, Palette::ok()))
                                         })
-                                        .child(preset_badge.0),
+                                        .min_w_0()
+                                        .child(div().min_w_0().truncate().child(preset_badge.0)),
                                 ),
                         )
-                        .when(!file_name.is_empty(), |hdr| {
-                            hdr.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(8.0))
-                                    .text_xs()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(Palette::text())
-                                            .child(file_name),
-                                    )
-                                    .when(!status_label.is_empty(), |row| {
-                                        row.child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .px(px(7.0))
-                                                .py(px(1.5))
-                                                .rounded_full()
-                                                .bg(Palette::surface_elevated())
-                                                .border_1()
-                                                .border_color(Palette::border())
-                                                .text_size(px(10.5))
-                                                .text_color(Palette::muted())
-                                                .child(status_label),
-                                        )
-                                    }),
-                            )
-                        })
-                        .when(!can_apply && can_requeue, |hdr| {
-                            hdr.child(
-                                div()
-                                    .px(px(9.0))
-                                    .py(px(6.0))
-                                    .rounded(px(7.0))
-                                    .bg(Palette::accent_soft())
-                                    .border_1()
-                                    .border_color(Palette::accent_border())
-                                    .text_xs()
-                                    .text_color(Palette::accent_text())
-                                    .child("Editing recipe settings here will not modify this job. Click \"Re-queue with Recipe\" to queue a new copy with your changes."),
-                            )
-                        })
-                        .when_some(requeue_block_reason, |hdr, reason| {
-                            hdr.child(
-                                div()
-                                    .px(px(9.0))
-                                    .py(px(6.0))
-                                    .rounded(px(7.0))
-                                    .bg(Palette::warn_soft())
-                                    .border_1()
-                                    .border_color(Palette::warn())
-                                    .text_xs()
-                                    .text_color(Palette::warn())
-                                    .child(reason),
-                            )
-                        })
-                        // Jump Helper strip
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .flex_wrap()
-                                .gap(px(6.0))
-                                .px(px(8.0))
-                                .py(px(5.0))
-                                .rounded(px(8.0))
-                                .bg(Palette::surface_elevated())
-                                .border_1()
-                                .border_color(Palette::border())
-                                .child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(Palette::muted())
-                                        .child("Jump to"),
-                                )
-                                .children(jump_sections.into_iter().enumerate().map(
-                                    |(idx, (key, label))| {
-                                        let is_folded = collapsed_set.contains(key);
-                                        div()
-                                            .id(SharedString::from(format!("je-jump-{key}")))
-                                            .px(px(8.0))
-                                            .py(px(2.5))
-                                            .rounded_full()
-                                            .cursor_pointer()
-                                            .text_size(px(11.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .bg(Palette::surface())
-                                            .border_1()
-                                            .border_color(Palette::border())
-                                            .text_color(if is_folded {
-                                                Palette::muted()
-                                            } else {
-                                                Palette::text()
-                                            })
-                                            .hover(|s| {
-                                                s.bg(Palette::accent_soft())
-                                                    .border_color(Palette::accent_border())
-                                                    .text_color(Palette::accent_text())
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.transcode
-                                                    .job_edit_collapsed_sections
-                                                    .remove(key);
-                                                this.transcode
-                                                    .job_edit_scroll_handle
-                                                    .scroll_to_item(idx);
-                                                cx.notify();
-                                            }))
-                                            .child(label)
-                                    },
-                                )),
-                        ),
                 )
-                // Continuous scrollable cards
-                .child(
+                // Keep cards as direct, uncompressed scroll items for Jump to.
+                .child(modal_scroll_region(
+                    &self.transcode.job_edit_scroll_handle,
                     div()
-                        .relative()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
+                        .id("job-edit-scroll")
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        // The variable-height notices and jump strip are item 0.
                         .child(
                             div()
-                                .id("job-edit-scroll")
-                                .size_full()
-                                .overflow_y_scroll()
-                                .track_scroll(&self.transcode.job_edit_scroll_handle)
+                                .flex_shrink_0()
                                 .flex()
                                 .flex_col()
-                                .gap(px(10.0))
-                                .pr(px(10.0))
+                                .gap(px(6.0))
+                                .when(!file_name.is_empty(), |hdr| {
+                                    hdr.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.0))
+                                            .text_xs()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(Palette::text())
+                                                    .child(file_name),
+                                            )
+                                            .when(!status_label.is_empty(), |row| {
+                                                row.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .px(px(7.0))
+                                                        .py(px(1.5))
+                                                        .rounded_full()
+                                                        .bg(Palette::surface_elevated())
+                                                        .border_1()
+                                                        .border_color(Palette::border())
+                                                        .text_size(px(10.5))
+                                                        .text_color(Palette::muted())
+                                                        .child(status_label),
+                                                )
+                                            }),
+                                    )
+                                })
+                                .when(!can_apply && can_requeue, |hdr| {
+                                    hdr.child(
+                                        div()
+                                            .px(px(9.0))
+                                            .py(px(6.0))
+                                            .rounded(px(7.0))
+                                            .bg(Palette::accent_soft())
+                                            .border_1()
+                                            .border_color(Palette::accent_border())
+                                            .text_xs()
+                                            .text_color(Palette::accent_text())
+                                            .child("Editing recipe settings here will not modify this job. Click \"Re-queue with Recipe\" to queue a new copy with your changes."),
+                                    )
+                                })
+                                .when_some(requeue_block_reason, |hdr, reason| {
+                                    hdr.child(
+                                        div()
+                                            .px(px(9.0))
+                                            .py(px(6.0))
+                                            .rounded(px(7.0))
+                                            .bg(Palette::warn_soft())
+                                            .border_1()
+                                            .border_color(Palette::warn())
+                                            .text_xs()
+                                            .text_color(Palette::warn())
+                                            .child(reason),
+                                    )
+                                })
+                                // Jump Helper strip
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .gap(px(6.0))
+                                        .px(px(8.0))
+                                        .py(px(5.0))
+                                        .rounded(px(8.0))
+                                        .bg(Palette::surface_elevated())
+                                        .border_1()
+                                        .border_color(Palette::border())
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(Palette::muted())
+                                                .child("Jump to"),
+                                        )
+                                        .children(jump_sections.into_iter().enumerate().map(
+                                            |(idx, (key, label))| {
+                                                let is_folded = collapsed_set.contains(key);
+                                                div()
+                                                    .id(SharedString::from(format!("je-jump-{key}")))
+                                                    .px(px(8.0))
+                                                    .py(px(2.5))
+                                                    .rounded_full()
+                                                    .cursor_pointer()
+                                                    .text_size(px(11.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .bg(Palette::surface())
+                                                    .border_1()
+                                                    .border_color(Palette::border())
+                                                    .text_color(if is_folded {
+                                                        Palette::muted()
+                                                    } else {
+                                                        Palette::text()
+                                                    })
+                                                    .hover(|s| {
+                                                        s.bg(Palette::accent_soft())
+                                                            .border_color(Palette::accent_border())
+                                                            .text_color(Palette::accent_text())
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.transcode
+                                                            .job_edit_collapsed_sections
+                                                            .remove(key);
+                                                        this.transcode
+                                                            .job_edit_scroll_handle
+                                                            .scroll_to_item(idx + 1);
+                                                        cx.notify();
+                                                    }))
+                                                    .child(label)
+                                            },
+                                        )),
+                                ),
+                        )
                         // Card 1: Saved Presets (when non-empty)
                         .when(has_presets, |body| {
                             body.child(
                                 div()
                                     .flex()
                                     .flex_col()
+                                    .flex_shrink_0()
                                     .rounded(px(9.0))
                                     .bg(Palette::surface_elevated())
                                     .border_1()
@@ -694,6 +700,7 @@ impl MediaShackApp {
                             div()
                                 .flex()
                                 .flex_col()
+                                .flex_shrink_0()
                                 .rounded(px(9.0))
                                 .bg(Palette::surface_elevated())
                                 .border_1()
@@ -987,6 +994,7 @@ impl MediaShackApp {
                                 div()
                                     .flex()
                                     .flex_col()
+                                    .flex_shrink_0()
                                     .rounded(px(9.0))
                                     .bg(Palette::surface_elevated())
                                     .border_1()
@@ -1255,6 +1263,7 @@ impl MediaShackApp {
                                 div()
                                     .flex()
                                     .flex_col()
+                                    .flex_shrink_0()
                                     .rounded(px(9.0))
                                     .bg(Palette::surface_elevated())
                                     .border_1()
@@ -1495,8 +1504,10 @@ impl MediaShackApp {
                         // Card 5: Destination
                         .child(
                             div()
+                                .debug_selector(|| "recipe-destination".into())
                                 .flex()
                                 .flex_col()
+                                .flex_shrink_0()
                                 .rounded(px(9.0))
                                 .bg(Palette::surface_elevated())
                                 .border_1()
@@ -1538,16 +1549,14 @@ impl MediaShackApp {
                                     )
                                 }),
                         ),
-                        )
-                        .child(
-                            Scrollbar::new(&self.transcode.job_edit_scroll_handle)
-                                .axis(ScrollbarAxis::Vertical),
-                        ),
-                )
+                ))
                 // Fixed footer
                 .child(
                     div()
+                        .debug_selector(|| "recipe-footer".into())
+                        .flex_shrink_0()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_end()
                         .gap(px(8.0))
@@ -1713,8 +1722,13 @@ impl MediaShackApp {
                 cx.notify();
             }),
             div()
-                .w(px(560.0))
+                .debug_selector(|| "review-panel".into())
+                .w(relative(0.94))
+                .max_w(px(560.0))
+                .h(relative(0.94))
                 .max_h(px(620.0))
+                .min_h_0()
+                .overflow_hidden()
                 .p(px(18.0))
                 .flex()
                 .flex_col()
@@ -1730,182 +1744,275 @@ impl MediaShackApp {
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(Palette::text())
+                        .flex_shrink_0()
                         .child(format!("Review & Resolve Outputs ({count} selected)")),
                 )
-                .when(self.transcode.batch_resolve_loading, |d| {
-                    d.child(
-                        div()
-                            .p(px(10.0))
-                            .rounded(px(8.0))
-                            .bg(Palette::surface_elevated())
-                            .border_1()
-                            .border_color(Palette::border())
-                            .text_xs()
-                            .text_color(Palette::muted())
-                            .child("Loading cleanup eligibility & volume trash support…"),
-                    )
-                })
-                .when_some(self.transcode.batch_resolve_error.as_ref(), |d, err| {
-                    d.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .p(px(10.0))
-                            .rounded(px(8.0))
-                            .bg(Palette::danger_soft())
-                            .border_1()
-                            .border_color(Palette::danger())
-                            .text_xs()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_color(Palette::danger())
-                                    .child(format!("Failed to load cleanup candidates: {err}")),
-                            )
-                            .child(modal_btn(
-                                "br-retry-cands",
-                                "Retry",
-                                false,
-                                cx.listener(|this, _, _, cx| {
-                                    this.refresh_batch_resolve_candidates(cx);
-                                    cx.notify();
-                                }),
-                            )),
-                    )
-                })
-                .when(!self.transcode.batch_resolve_loading && self.transcode.batch_resolve_error.is_none() && !candidates.is_empty(), |d| {
-                    d.child(
+                .child(modal_scroll_region(
+                    &self.transcode.batch_resolve_scroll_handle,
+                    div().id("batch-resolve-scroll").child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(6.0))
-                            .p(px(10.0))
-                            .rounded(px(8.0))
-                            .bg(Palette::surface_elevated())
-                            .border_1()
-                            .border_color(if any_trash_unsupported {
-                                Palette::warn()
-                            } else {
-                                Palette::border()
+                            .gap(px(12.0))
+                            .when(self.transcode.batch_resolve_loading, |d| {
+                                d.child(
+                                    div()
+                                        .p(px(10.0))
+                                        .rounded(px(8.0))
+                                        .bg(Palette::surface_elevated())
+                                        .border_1()
+                                        .border_color(Palette::border())
+                                        .text_xs()
+                                        .text_color(Palette::muted())
+                                        .child("Loading cleanup eligibility & volume trash support…"),
+                                )
                             })
-                            .text_xs()
+                            .when_some(self.transcode.batch_resolve_error.as_ref(), |d, err| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .p(px(10.0))
+                                        .rounded(px(8.0))
+                                        .bg(Palette::danger_soft())
+                                        .border_1()
+                                        .border_color(Palette::danger())
+                                        .text_xs()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .text_color(Palette::danger())
+                                                .child(format!("Failed to load cleanup candidates: {err}")),
+                                        )
+                                        .child(modal_btn(
+                                            "br-retry-cands",
+                                            "Retry",
+                                            false,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.refresh_batch_resolve_candidates(cx);
+                                                cx.notify();
+                                            }),
+                                        )),
+                                )
+                            })
+                            .when(!self.transcode.batch_resolve_loading && self.transcode.batch_resolve_error.is_none() && !candidates.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(6.0))
+                                        .p(px(10.0))
+                                        .rounded(px(8.0))
+                                        .bg(Palette::surface_elevated())
+                                        .border_1()
+                                        .border_color(if any_trash_unsupported {
+                                            Palette::warn()
+                                        } else {
+                                            Palette::border()
+                                        })
+                                        .text_xs()
+                                        .child(
+                                            div()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(Palette::text())
+                                                .child(format!(
+                                                    "Original Cleanup Candidates: {eligible_count} / {} eligible · Reclaim {}",
+                                                    candidates.len(),
+                                                    crate::ui::app_shell::format_bytes_pub(reclaim_bytes)
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("br-cleanup-list")
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(3.0))
+                                                .children(candidates.iter().enumerate().map(|(i, c)| {
+                                                    let saved = c.input_bytes.saturating_sub(c.output_bytes);
+                                                    div()
+                                                        .id(SharedString::from(format!("br-cand-{i}")))
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(2.0))
+                                                        .px(px(8.0))
+                                                        .py(px(4.0))
+                                                        .rounded(px(6.0))
+                                                        .bg(Palette::canvas())
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .gap(px(6.0))
+                                                                .child(
+                                                                    div()
+                                                                        .text_color(Palette::text())
+                                                                        .truncate()
+                                                                        .child(c.source_path.clone()),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .flex_shrink_0()
+                                                                        .text_color(if c.eligible {
+                                                                            if c.trash_supported {
+                                                                                Palette::ok()
+                                                                            } else {
+                                                                                Palette::warn()
+                                                                            }
+                                                                        } else {
+                                                                            Palette::muted()
+                                                                        })
+                                                                        .child(if !c.eligible {
+                                                                            "Ineligible".to_string()
+                                                                        } else if !c.trash_supported {
+                                                                            format!(
+                                                                                "No OS Trash · −{}",
+                                                                                crate::ui::app_shell::format_bytes_pub(saved)
+                                                                            )
+                                                                        } else {
+                                                                            format!(
+                                                                                "Eligible · −{}",
+                                                                                crate::ui::app_shell::format_bytes_pub(saved)
+                                                                            )
+                                                                        }),
+                                                                ),
+                                                        )
+                                                        .when_some(c.ineligibility_reason.as_ref(), |b, reason| {
+                                                            b.child(div().text_color(Palette::muted()).child(reason.clone()))
+                                                        })
+                                                        .when_some(c.trash_note.as_ref().filter(|_| !c.trash_supported), |b, note| {
+                                                            b.child(div().text_color(Palette::warn()).child(note.clone()))
+                                                        })
+                                                })),
+                                        ),
+                                )
+                            })
+                            .when(self.transcode.batch_resolve_confirm_perm_delete, |d| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(6.0))
+                                        .p(px(10.0))
+                                        .rounded(px(8.0))
+                                        .bg(Palette::danger_soft())
+                                        .border_1()
+                                        .border_color(Palette::danger())
+                                        .text_xs()
+                                        .child(
+                                            div()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(Palette::danger())
+                                                .child("OS Trash Unsupported on One or More Volumes"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_color(Palette::text())
+                                                .child("Confirming will permanently delete originals where OS Trash is unavailable. Declining keeps all originals untouched."),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .gap(px(6.0))
+                                                .child(modal_btn(
+                                                    "br-perm-confirm",
+                                                    "Permanently Delete Originals",
+                                                    true,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.run_batch_reviewable_op(
+                                                            super::BatchReviewAction::TrashOriginals {
+                                                                allow_permanent_delete: true,
+                                                            },
+                                                            ids_tr_perm.clone(),
+                                                            true,
+                                                            false,
+                                                            cx,
+                                                        );
+                                                    }),
+                                                ))
+                                                .child(modal_btn(
+                                                    "br-perm-decline",
+                                                    "Keep All Originals",
+                                                    false,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.transcode.batch_resolve_confirm_perm_delete = false;
+                                                        this.set_status("Kept all originals untouched.");
+                                                        cx.notify();
+                                                    }),
+                                                )),
+                                        ),
+                                )
+                            })
                             .child(
                                 div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(Palette::text())
-                                    .child(format!(
-                                        "Original Cleanup Candidates: {eligible_count} / {} eligible · Reclaim {}",
-                                        candidates.len(),
-                                        crate::ui::app_shell::format_bytes_pub(reclaim_bytes)
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .id("br-cleanup-list")
                                     .flex()
                                     .flex_col()
-                                    .gap(px(3.0))
-                                    .max_h(px(160.0))
-                                    .children(candidates.iter().enumerate().map(|(i, c)| {
-                                        let saved = c.input_bytes.saturating_sub(c.output_bytes);
-                                        div()
-                                            .id(SharedString::from(format!("br-cand-{i}")))
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(2.0))
-                                            .px(px(8.0))
-                                            .py(px(4.0))
-                                            .rounded(px(6.0))
-                                            .bg(Palette::canvas())
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .gap(px(6.0))
-                                                    .child(
-                                                        div()
-                                                            .text_color(Palette::text())
-                                                            .truncate()
-                                                            .child(c.source_path.clone()),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .flex_shrink_0()
-                                                            .text_color(if c.eligible {
-                                                                if c.trash_supported {
-                                                                    Palette::ok()
-                                                                } else {
-                                                                    Palette::warn()
-                                                                }
-                                                            } else {
-                                                                Palette::muted()
-                                                            })
-                                                            .child(if !c.eligible {
-                                                                "Ineligible".to_string()
-                                                            } else if !c.trash_supported {
-                                                                format!(
-                                                                    "No OS Trash · −{}",
-                                                                    crate::ui::app_shell::format_bytes_pub(saved)
-                                                                )
-                                                            } else {
-                                                                format!(
-                                                                    "Eligible · −{}",
-                                                                    crate::ui::app_shell::format_bytes_pub(saved)
-                                                                )
-                                                            }),
-                                                    ),
-                                            )
-                                            .when_some(c.ineligibility_reason.as_ref(), |b, reason| {
-                                                b.child(div().text_color(Palette::muted()).child(reason.clone()))
-                                            })
-                                            .when_some(c.trash_note.as_ref().filter(|_| !c.trash_supported), |b, note| {
-                                                b.child(div().text_color(Palette::warn()).child(note.clone()))
-                                            })
-                                    }))
-                                    .overflow_y_scrollbar(),
-                            ),
-                    )
-                })
-                .when(self.transcode.batch_resolve_confirm_perm_delete, |d| {
-                    d.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0))
-                            .p(px(10.0))
-                            .rounded(px(8.0))
-                            .bg(Palette::danger_soft())
-                            .border_1()
-                            .border_color(Palette::danger())
-                            .text_xs()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(Palette::danger())
-                                    .child("OS Trash Unsupported on One or More Volumes"),
-                            )
-                            .child(
-                                div()
-                                    .text_color(Palette::text())
-                                    .child("Confirming will permanently delete originals where OS Trash is unavailable. Declining keeps all originals untouched."),
+                                    .gap(px(4.0))
+                                    .child(div().text_xs().text_color(Palette::muted()).child("Optional Target Folder Override"))
+                                    .child(Input::new(&self.transcode.batch_resolve_dest_input).with_size(ComponentSize::Small)),
                             )
                             .child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
+                                    .debug_selector(|| "review-actions".into())
                                     .gap(px(6.0))
                                     .child(modal_btn(
-                                        "br-perm-confirm",
-                                        "Permanently Delete Originals",
+                                        "br-publish",
+                                        "Publish Staged (No Replace)",
                                         true,
                                         cx.listener(move |this, _, _, cx| {
+                                            let dir = this.transcode.batch_resolve_dest_input.read(cx).value().to_string();
+                                            let dir_opt = if dir.trim().is_empty() { None } else { Some(dir.as_str()) };
+                                            match this.backend.batch_resolve_staged_publish(
+                                                &ids_pub, "publish_no_replace", dir_opt, None, None, None, false,
+                                            ) {
+                                                Ok(res) => {
+                                                    this.transcode.batch_resolve_open = false;
+                                                    this.set_status(format!("Published {} / {} job(s).", res.succeeded, res.total));
+                                                    this.reload_meta_only(cx);
+                                                }
+                                                Err(e) => this.set_error(e),
+                                            }
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(modal_btn(
+                                        "br-replace",
+                                        "Fault-Tolerant Replace",
+                                        false,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.release_inline_preview_handles();
+                                            match this.backend.batch_resolve_staged_publish(
+                                                &ids_rep, "fault_tolerant_replace", None, None, None, None, false,
+                                            ) {
+                                                Ok(res) => {
+                                                    this.transcode.batch_resolve_open = false;
+                                                    this.set_status(format!("Replaced {} / {} job(s).", res.succeeded, res.total));
+                                                    this.reload_meta_only(cx);
+                                                }
+                                                Err(e) => this.set_error(e),
+                                            }
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(modal_btn(
+                                        "br-trash-orig",
+                                        "Trash Completed Originals",
+                                        false,
+                                        cx.listener(move |this, _, _, cx| {
+                                            if any_trash_unsupported {
+                                                this.transcode.batch_resolve_confirm_perm_delete = true;
+                                                cx.notify();
+                                                return;
+                                            }
                                             this.run_batch_reviewable_op(
                                                 super::BatchReviewAction::TrashOriginals {
-                                                    allow_permanent_delete: true,
+                                                    allow_permanent_delete: false,
                                                 },
-                                                ids_tr_perm.clone(),
+                                                ids_tr.clone(),
                                                 true,
                                                 false,
                                                 cx,
@@ -1913,109 +2020,27 @@ impl MediaShackApp {
                                         }),
                                     ))
                                     .child(modal_btn(
-                                        "br-perm-decline",
-                                        "Keep All Originals",
+                                        "br-revert",
+                                        "Revert to Originals",
                                         false,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.transcode.batch_resolve_confirm_perm_delete = false;
-                                            this.set_status("Kept all originals untouched.");
-                                            cx.notify();
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.run_batch_reviewable_op(
+                                                super::BatchReviewAction::RevertToOriginal,
+                                                ids_rev.clone(),
+                                                true,
+                                                false,
+                                                cx,
+                                            );
                                         }),
                                     )),
-                            ),
-                    )
-                })
+                            )
+                    ),
+                ))
                 .child(
                     div()
                         .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .child(div().text_xs().text_color(Palette::muted()).child("Optional Target Folder Override"))
-                        .child(Input::new(&self.transcode.batch_resolve_dest_input).with_size(ComponentSize::Small)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap(px(6.0))
-                        .child(modal_btn(
-                            "br-publish",
-                            "Publish Staged (No Replace)",
-                            true,
-                            cx.listener(move |this, _, _, cx| {
-                                let dir = this.transcode.batch_resolve_dest_input.read(cx).value().to_string();
-                                let dir_opt = if dir.trim().is_empty() { None } else { Some(dir.as_str()) };
-                                match this.backend.batch_resolve_staged_publish(
-                                    &ids_pub, "publish_no_replace", dir_opt, None, None, None, false,
-                                ) {
-                                    Ok(res) => {
-                                        this.transcode.batch_resolve_open = false;
-                                        this.set_status(format!("Published {} / {} job(s).", res.succeeded, res.total));
-                                        this.reload_meta_only(cx);
-                                    }
-                                    Err(e) => this.set_error(e),
-                                }
-                                cx.notify();
-                            }),
-                        ))
-                        .child(modal_btn(
-                            "br-replace",
-                            "Fault-Tolerant Replace",
-                            false,
-                            cx.listener(move |this, _, _, cx| {
-                                this.release_inline_preview_handles();
-                                match this.backend.batch_resolve_staged_publish(
-                                    &ids_rep, "fault_tolerant_replace", None, None, None, None, false,
-                                ) {
-                                    Ok(res) => {
-                                        this.transcode.batch_resolve_open = false;
-                                        this.set_status(format!("Replaced {} / {} job(s).", res.succeeded, res.total));
-                                        this.reload_meta_only(cx);
-                                    }
-                                    Err(e) => this.set_error(e),
-                                }
-                                cx.notify();
-                            }),
-                        ))
-                        .child(modal_btn(
-                            "br-trash-orig",
-                            "Trash Completed Originals",
-                            false,
-                            cx.listener(move |this, _, _, cx| {
-                                if any_trash_unsupported {
-                                    this.transcode.batch_resolve_confirm_perm_delete = true;
-                                    cx.notify();
-                                    return;
-                                }
-                                this.run_batch_reviewable_op(
-                                    super::BatchReviewAction::TrashOriginals {
-                                        allow_permanent_delete: false,
-                                    },
-                                    ids_tr.clone(),
-                                    true,
-                                    false,
-                                    cx,
-                                );
-                            }),
-                        ))
-                        .child(modal_btn(
-                            "br-revert",
-                            "Revert to Originals",
-                            false,
-                            cx.listener(move |this, _, _, cx| {
-                                this.run_batch_reviewable_op(
-                                    super::BatchReviewAction::RevertToOriginal,
-                                    ids_rev.clone(),
-                                    true,
-                                    false,
-                                    cx,
-                                );
-                            }),
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
+                        .debug_selector(|| "review-footer".into())
+                        .flex_shrink_0()
                         .justify_end()
                         .child(modal_btn(
                             "br-close",
