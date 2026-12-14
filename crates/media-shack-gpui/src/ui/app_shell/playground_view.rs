@@ -156,6 +156,9 @@ fn axis_choices(
             ("250", "NR 250"),
             ("400", "NR 400"),
         ],
+        PlaygroundAxisKind::HevcAq => &[("0", "Off"), ("1", "AQ 1"), ("2", "AQ 2"), ("3", "AQ 3"), ("4", "AQ 4")],
+        PlaygroundAxisKind::HevcTune => &[("off","Off"), ("grain","Grain"), ("animation","Animation"), ("psnr","PSNR"), ("ssim","SSIM"), ("fastdecode","Fast decode"), ("zerolatency","Zero latency")],
+        PlaygroundAxisKind::GrainDenoise => &[("off","Off"), ("on","On")],
         PlaygroundAxisKind::Container => &[("mp4", "MP4"), ("mkv", "MKV")],
     }
 }
@@ -175,6 +178,9 @@ fn axis_default_values(kind: PlaygroundAxisKind, base_codec: VideoCodec) -> Vec<
         PlaygroundAxisKind::TenBit => vec!["false".into(), "true".into()],
         PlaygroundAxisKind::FilmGrain => vec!["0".into(), "4".into(), "8".into()],
         PlaygroundAxisKind::HevcDenoise => vec!["0".into(), "100".into(), "250".into()],
+        PlaygroundAxisKind::HevcAq => vec!["2".into(),"3".into()],
+        PlaygroundAxisKind::HevcTune => vec!["off".into(),"grain".into()],
+        PlaygroundAxisKind::GrainDenoise => vec!["off".into(),"on".into()],
         PlaygroundAxisKind::Container => vec!["mp4".into(), "mkv".into()],
     }
 }
@@ -399,6 +405,8 @@ impl PlaygroundUiState {
             mode: self.run_mode,
             presets,
             base_recipe,
+            batch_source_paths: vec![],
+            extra_axes: vec![],
             axis_a,
             axis_b,
         }

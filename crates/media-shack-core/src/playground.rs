@@ -1,4 +1,4 @@
-//! Transcode Playground: preset shootouts & 1D / 2D (A × B) parameter sweeps
+//! Transcode Playground: preset shootouts & bounded Cartesian parameter sweeps
 //! on a short sample clip for synchronized gallery playback, live delta inspection,
 //! and 2-video comparison.
 
@@ -19,6 +19,18 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 pub const MAX_PLAYGROUND_VARIANTS: usize = 16;
+pub const MAX_PLAYGROUND_AXES: usize = 4;
+pub const MAX_PLAYGROUND_CLIPS: usize = 8;
+pub const MAX_PLAYGROUND_OUTPUTS: usize = 64;
+
+/// The Playground already offered x265 fast and SVT 8. Preserve their actual
+/// encoder values rather than converting these comparisons to slow or 5.
+pub fn playground_efforts(codec: VideoCodec) -> &'static [&'static str] {
+    match codec {
+        VideoCodec::Hevc => &["fast", "medium", "slow", "slower", "veryslow"],
+        VideoCodec::Av1 => &["3", "4", "5", "6", "7", "8"],
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -37,6 +49,9 @@ pub enum PlaygroundAxisKind {
     TenBit,
     FilmGrain,
     HevcDenoise,
+    HevcAq,
+    HevcTune,
+    GrainDenoise,
     DenoiseFilter,
     MaxHeight,
     Container,
@@ -51,6 +66,9 @@ impl PlaygroundAxisKind {
             Self::TenBit => "Bit Depth",
             Self::FilmGrain => "AV1 Film Grain",
             Self::HevcDenoise => "HEVC Denoise",
+            Self::HevcAq => "HEVC AQ mode",
+            Self::HevcTune => "HEVC Tune",
+            Self::GrainDenoise => "AV1 Grain Denoise",
             Self::DenoiseFilter => "Denoise Filter",
             Self::MaxHeight => "Max Height",
             Self::Container => "Container",
@@ -87,6 +105,13 @@ pub struct PlaygroundRunRequest {
     pub axis_a: Option<PlaygroundAxis>,
     #[serde(default)]
     pub axis_b: Option<PlaygroundAxis>,
+    /// Keep A/B compatible with existing messages. Extras continue in visual order.
+    #[serde(default)]
+    pub extra_axes: Vec<PlaygroundAxis>,
+    /// Immutable ordered source set, shared by every clip in one experiment.
+    /// Empty means a legacy/single-clip request.
+    #[serde(default)]
+    pub batch_source_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,7 +193,7 @@ pub fn normalize_recipe_for_codec(recipe: &mut EncodeRecipe) {
     let (min_crf, max_crf) = recipe.codec.crf_range();
     recipe.crf = recipe.crf.clamp(min_crf, max_crf);
 
-    let valid_efforts = recipe.codec.valid_efforts();
+    let valid_efforts = playground_efforts(recipe.codec);
     if !valid_efforts
         .iter()
         .any(|e| e.eq_ignore_ascii_case(recipe.effort.trim()))
@@ -202,14 +227,35 @@ pub fn apply_axis_value(
     if val.is_empty() {
         return Err(format!("Empty value for axis {}", kind.display_name()));
     }
-    recipe.family = PresetFamily::Archive;
+    if recipe.family == PresetFamily::Remux {
+        return Err("Choose an encoding preset as the parameter base, not stream copy.".into());
+    }
+    match (kind, recipe.codec) {
+        (PlaygroundAxisKind::FilmGrain | PlaygroundAxisKind::GrainDenoise, VideoCodec::Hevc) => {
+            return Err(format!(
+                "{} requires AV1. Select AV1 or remove this axis.",
+                kind.display_name()
+            ))
+        }
+        (
+            PlaygroundAxisKind::HevcDenoise
+            | PlaygroundAxisKind::HevcAq
+            | PlaygroundAxisKind::HevcTune,
+            VideoCodec::Av1,
+        ) => {
+            return Err(format!(
+                "{} requires HEVC. Select HEVC or remove this axis.",
+                kind.display_name()
+            ))
+        }
+        _ => {}
+    }
     let label = match kind {
         PlaygroundAxisKind::Codec => match val.to_ascii_lowercase().as_str() {
             "hevc" | "h265" | "x265" | "libx265" => {
                 let prev = recipe.codec;
                 recipe.codec = VideoCodec::Hevc;
                 if prev != VideoCodec::Hevc {
-                    recipe.crf = 20;
                     recipe.effort = "slow".to_string();
                 }
                 "HEVC".to_string()
@@ -218,7 +264,6 @@ pub fn apply_axis_value(
                 let prev = recipe.codec;
                 recipe.codec = VideoCodec::Av1;
                 if prev != VideoCodec::Av1 {
-                    recipe.crf = 27;
                     recipe.effort = "5".to_string();
                 }
                 "AV1".to_string()
@@ -230,20 +275,23 @@ pub fn apply_axis_value(
                 .parse()
                 .map_err(|_| format!("Invalid CRF value: {val}"))?;
             let (min_crf, max_crf) = recipe.codec.crf_range();
-            let clamped = parsed.clamp(min_crf, max_crf);
-            recipe.crf = clamped;
-            format!("CRF {clamped}")
+            if !(min_crf..=max_crf).contains(&parsed) {
+                return Err(format!(
+                    "{} CRF must be {min_crf}–{max_crf}; got {parsed}.",
+                    recipe.codec.short_tag()
+                ));
+            }
+            recipe.crf = parsed;
+            format!("CRF {parsed}")
         }
         PlaygroundAxisKind::Effort => {
             let lower = val.to_ascii_lowercase();
-            let valid = recipe.codec.valid_efforts();
+            let valid = playground_efforts(recipe.codec);
             if let Some(matched) = valid.iter().find(|e| **e == lower) {
                 recipe.effort = (*matched).to_string();
                 format!("Effort {matched}")
             } else {
-                // Allow numeric AV1 effort or named HEVC preset even if codec is set later.
-                recipe.effort = lower.clone();
-                format!("Effort {lower}")
+                return Err(format!("Invalid {} effort: {val}. Choose {}. Use CRF or bit depth instead of effort when comparing codecs.", recipe.codec.short_tag(), valid.join(", ")));
             }
         }
         PlaygroundAxisKind::TenBit => match val.to_ascii_lowercase().as_str() {
@@ -264,12 +312,14 @@ pub fn apply_axis_value(
                 val.parse()
                     .map_err(|_| format!("Invalid film grain value: {val}"))?
             };
-            let clamped = parsed.min(50);
-            recipe.film_grain = if clamped == 0 { None } else { Some(clamped) };
-            if clamped == 0 {
+            if parsed > 50 {
+                return Err("AV1 film grain must be 0–50.".into());
+            }
+            recipe.film_grain = (parsed > 0).then_some(parsed);
+            if parsed == 0 {
                 "Grain Off".to_string()
             } else {
-                format!("Grain {clamped}")
+                format!("Grain {parsed}")
             }
         }
         PlaygroundAxisKind::HevcDenoise => {
@@ -279,13 +329,50 @@ pub fn apply_axis_value(
                 val.parse()
                     .map_err(|_| format!("Invalid HEVC denoise value: {val}"))?
             };
-            let clamped = parsed.min(2000);
-            recipe.hevc_denoise = if clamped == 0 { None } else { Some(clamped) };
-            if clamped == 0 {
+            if parsed > 2000 {
+                return Err("HEVC denoise must be 0–2000.".into());
+            }
+            recipe.hevc_denoise = (parsed > 0).then_some(parsed);
+            if parsed == 0 {
                 "NR Off".to_string()
             } else {
-                format!("NR {clamped}")
+                format!("NR {parsed}")
             }
+        }
+        PlaygroundAxisKind::HevcAq => {
+            let aq = val
+                .parse::<u8>()
+                .ok()
+                .filter(|v| *v <= 4)
+                .ok_or_else(|| format!("Invalid HEVC AQ mode: {val}. Choose 0–4."))?;
+            recipe.aq_mode = Some(aq);
+            format!("AQ {aq}")
+        }
+        PlaygroundAxisKind::HevcTune => {
+            let tune = val.to_ascii_lowercase();
+            recipe.tune = match tune.as_str() {
+                "off" | "none" => None,
+                "psnr" | "ssim" | "grain" | "animation" | "fastdecode" | "zerolatency" => {
+                    Some(tune)
+                }
+                _ => return Err(format!("Invalid HEVC tune: {val}.")),
+            };
+            format!("Tune {}", recipe.tune.as_deref().unwrap_or("off"))
+        }
+        PlaygroundAxisKind::GrainDenoise => {
+            recipe.film_grain_denoise = match val.to_ascii_lowercase().as_str() {
+                "on" | "true" | "1" => true,
+                "off" | "false" | "0" => false,
+                _ => return Err(format!("Invalid AV1 grain denoise: {val}. Choose on/off.")),
+            };
+            format!(
+                "Grain denoise {}",
+                if recipe.film_grain_denoise {
+                    "on"
+                } else {
+                    "off"
+                }
+            )
         }
         PlaygroundAxisKind::DenoiseFilter => match val.to_ascii_lowercase().as_str() {
             "off" | "none" => {
@@ -316,9 +403,11 @@ pub fn apply_axis_value(
                 let h: u32 = clean
                     .parse()
                     .map_err(|_| format!("Invalid max height value: {val}"))?;
-                let clamped = h.clamp(240, 4320);
-                recipe.max_height = Some(clamped);
-                format!("{clamped}p")
+                if !(240..=4320).contains(&h) {
+                    return Err("Choose Original or a height between 240 and 4320.".into());
+                }
+                recipe.max_height = Some(h);
+                format!("{h}p")
             }
         }
         PlaygroundAxisKind::Container => match val.to_ascii_lowercase().as_str() {
@@ -333,189 +422,225 @@ pub fn apply_axis_value(
             _ => return Err(format!("Invalid container value: {val}")),
         },
     };
-    normalize_recipe_for_codec(recipe);
+    if kind == PlaygroundAxisKind::Codec {
+        // Valid CRF values and all encoder-independent settings carry over;
+        // an out-of-range request must never be silently relabeled.
+        let requested_crf = recipe.crf;
+        normalize_recipe_for_codec(recipe);
+        recipe.crf = requested_crf;
+    }
+    recipe.is_custom = !recipe.matches_builtin_defaults();
     Ok(label)
 }
 
-/// Expand a `PlaygroundRunRequest` into concrete `PlaygroundVariant` items,
-/// supporting Presets shootouts, 1D sweeps, and 2D A × B Cartesian matrices.
-/// Deduplicates identical combinations and caps at `MAX_PLAYGROUND_VARIANTS` (16).
+/// Reject the whole experiment before calling FFmpeg. A displayed count
+/// must describe all its runs, never a silently truncated prefix.
+pub fn validate_playground_size(variants: usize, clips: usize) -> Result<usize, String> {
+    let total = variants.saturating_mul(clips);
+    if clips == 0 || clips > MAX_PLAYGROUND_CLIPS {
+        return Err(format!(
+            "Choose 1–{MAX_PLAYGROUND_CLIPS} clips per run; selected {clips}."
+        ));
+    }
+    if variants == 0 || variants > MAX_PLAYGROUND_VARIANTS || total > MAX_PLAYGROUND_OUTPUTS {
+        return Err(format!("{variants} variants × {clips} clips = {total} outputs. Limit: {MAX_PLAYGROUND_VARIANTS} per clip, {MAX_PLAYGROUND_OUTPUTS} total. Reduce the selection."));
+    }
+    Ok(total)
+}
+
+fn validate_experiment_recipe(
+    recipe: &EncodeRecipe,
+    kinds: &[PlaygroundAxisKind],
+) -> Result<(), String> {
+    if recipe.family == PresetFamily::Remux {
+        return if kinds.is_empty() {
+            Ok(())
+        } else {
+            Err("Choose an encoding base preset.".into())
+        };
+    }
+    let (low, high) = recipe.codec.crf_range();
+    if !(low..=high).contains(&recipe.crf) {
+        return Err(format!(
+            "{} CRF must be {low}–{high}.",
+            recipe.codec.short_tag()
+        ));
+    }
+    if !playground_efforts(recipe.codec)
+        .iter()
+        .any(|v| v.eq_ignore_ascii_case(recipe.effort.trim()))
+    {
+        return Err(format!(
+            "{} does not support effort {}.",
+            recipe.codec.short_tag(),
+            recipe.effort
+        ));
+    }
+    if kinds.contains(&PlaygroundAxisKind::GrainDenoise)
+        && (recipe.film_grain.unwrap_or_default() == 0 || recipe.denoise_filter.is_active())
+    {
+        return Err(
+            "AV1 Grain Denoise needs nonzero film grain and the separate denoise filter off."
+                .into(),
+        );
+    }
+    // FFmpeg uses its final option for duplicate encoder flags. Don't label
+    // an output with a sweep that a saved custom argument would override.
+    for flag in recipe.parsed_custom_flags() {
+        let key = flag.split([':', '=']).next().unwrap_or_default();
+        let conflict = match key {
+            "-crf" | "-qp" => kinds.contains(&PlaygroundAxisKind::Crf),
+            "-preset" => kinds.contains(&PlaygroundAxisKind::Effort),
+            "-pix_fmt" => kinds.contains(&PlaygroundAxisKind::TenBit),
+            "-tune" => kinds.contains(&PlaygroundAxisKind::HevcTune),
+            "-x265-params" => kinds.iter().any(|k| {
+                matches!(
+                    k,
+                    PlaygroundAxisKind::HevcDenoise
+                        | PlaygroundAxisKind::HevcAq
+                        | PlaygroundAxisKind::Crf
+                        | PlaygroundAxisKind::Effort
+                        | PlaygroundAxisKind::Codec
+                )
+            }),
+            "-svtav1-params" => kinds.iter().any(|k| {
+                matches!(
+                    k,
+                    PlaygroundAxisKind::FilmGrain
+                        | PlaygroundAxisKind::GrainDenoise
+                        | PlaygroundAxisKind::Crf
+                        | PlaygroundAxisKind::Effort
+                        | PlaygroundAxisKind::Codec
+                )
+            }),
+            "-vf" | "-filter" => kinds.iter().any(|k| {
+                matches!(
+                    k,
+                    PlaygroundAxisKind::MaxHeight | PlaygroundAxisKind::DenoiseFilter
+                )
+            }),
+            "-vcodec" | "-codec" | "-c" => {
+                !kinds.is_empty() && !flag.starts_with("-c:a") && !flag.starts_with("-codec:a")
+            }
+            _ => false,
+        };
+        if conflict {
+            return Err(format!("Custom option {flag} can override this sweep. Remove it from the base or choose another preset."));
+        }
+    }
+    Ok(())
+}
+
+fn queued_variant(index: usize, recipe: EncodeRecipe, labels: Vec<String>) -> PlaygroundVariant {
+    PlaygroundVariant {
+        id: format!("v-{index}"),
+        index,
+        label: labels.join(" × "),
+        axis_a_label: labels.first().cloned(),
+        axis_b_label: labels.get(1).cloned(),
+        recipe,
+        status: PlaygroundVariantStatus::Queued,
+        output_path: None,
+        output_rel_path: None,
+        playback_rel_path: None,
+        measured_bytes: None,
+        elapsed_secs: None,
+        projected_bytes: None,
+        projected_secs: None,
+        bitrate_kbps: None,
+        size_ratio_pct: None,
+        error: None,
+    }
+}
+
+/// A/B remain the first two axes. Extra axes extend the Cartesian product;
+/// the last one changes fastest, regardless of where Codec appears.
 pub fn expand_playground_variants(
     req: &PlaygroundRunRequest,
 ) -> Result<Vec<PlaygroundVariant>, String> {
+    let clip_count = req.batch_source_paths.len().max(1);
     let mut out = Vec::new();
-    let mut seen_keys: HashSet<String> = HashSet::new();
-
-    match req.mode {
-        PlaygroundRunMode::Presets => {
-            if req.presets.is_empty() {
-                return Err("Select at least one preset to run in Playground.".to_string());
-            }
-            for item in &req.presets {
-                if out.len() >= MAX_PLAYGROUND_VARIANTS {
-                    break;
-                }
-                let mut recipe = item.recipe.clone();
-                normalize_recipe_for_codec(&mut recipe);
-                let label = if item.label.trim().is_empty() {
-                    format!(
-                        "{} CRF {}",
-                        recipe.codec.short_tag().to_uppercase(),
-                        recipe.crf
-                    )
-                } else {
-                    item.label.trim().to_string()
-                };
-                let dedupe_key = format!(
-                    "{}|{}",
-                    label.to_ascii_lowercase(),
-                    serde_json::to_string(&recipe).unwrap_or_default()
-                );
-                if !seen_keys.insert(dedupe_key) {
-                    continue;
-                }
-                let idx = out.len();
-                out.push(PlaygroundVariant {
-                    id: format!("v-{idx}"),
-                    index: idx,
-                    label: label.clone(),
-                    axis_a_label: Some(label),
-                    axis_b_label: None,
-                    recipe,
-                    status: PlaygroundVariantStatus::Queued,
-                    output_path: None,
-                    output_rel_path: None,
-                    playback_rel_path: None,
-                    measured_bytes: None,
-                    elapsed_secs: None,
-                    projected_bytes: None,
-                    projected_secs: None,
-                    bitrate_kbps: None,
-                    size_ratio_pct: None,
-                    error: None,
-                });
-            }
+    if req.mode == PlaygroundRunMode::Presets {
+        if req.presets.is_empty() {
+            return Err("Select at least one preset to run in Playground.".into());
         }
-        PlaygroundRunMode::Matrix => {
-            let axis_a = req
-                .axis_a
-                .as_ref()
-                .filter(|a| !a.values.is_empty())
-                .ok_or_else(|| "Choose at least one value for Axis A.".to_string())?;
-            let axis_b = req
-                .axis_b
-                .as_ref()
-                .filter(|b| !b.values.is_empty() && b.kind != axis_a.kind);
-
-            let a_vals: Vec<String> = axis_a
-                .values
-                .iter()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            if a_vals.is_empty() {
-                return Err("Axis A needs at least one non-empty value.".to_string());
-            }
-
-            if let Some(b_axis) = axis_b {
-                let b_vals: Vec<String> = b_axis
-                    .values
-                    .iter()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                for av in &a_vals {
-                    for bv in &b_vals {
-                        if out.len() >= MAX_PLAYGROUND_VARIANTS {
-                            break;
-                        }
-                        let mut recipe = req.base_recipe.clone();
-                        // Apply Codec first if either axis is Codec so CRF/Effort rules match the target codec.
-                        let (a_lbl, b_lbl) = if b_axis.kind == PlaygroundAxisKind::Codec {
-                            let bl = apply_axis_value(&mut recipe, b_axis.kind, bv)?;
-                            let al = apply_axis_value(&mut recipe, axis_a.kind, av)?;
-                            (al, bl)
-                        } else {
-                            let al = apply_axis_value(&mut recipe, axis_a.kind, av)?;
-                            let bl = apply_axis_value(&mut recipe, b_axis.kind, bv)?;
-                            (al, bl)
-                        };
-                        let label = format!("{a_lbl} × {b_lbl}");
-                        let dedupe_key = format!(
-                            "{}|{}",
-                            label.to_ascii_lowercase(),
-                            serde_json::to_string(&recipe).unwrap_or_default()
-                        );
-                        if !seen_keys.insert(dedupe_key) {
-                            continue;
-                        }
-                        let idx = out.len();
-                        out.push(PlaygroundVariant {
-                            id: format!("v-{idx}"),
-                            index: idx,
-                            label,
-                            axis_a_label: Some(a_lbl),
-                            axis_b_label: Some(b_lbl),
-                            recipe,
-                            status: PlaygroundVariantStatus::Queued,
-                            output_path: None,
-                            output_rel_path: None,
-                            playback_rel_path: None,
-                            measured_bytes: None,
-                            elapsed_secs: None,
-                            projected_bytes: None,
-                            projected_secs: None,
-                            bitrate_kbps: None,
-                            size_ratio_pct: None,
-                            error: None,
-                        });
-                    }
-                    if out.len() >= MAX_PLAYGROUND_VARIANTS {
-                        break;
-                    }
-                }
+        validate_playground_size(req.presets.len(), clip_count)?;
+        for item in &req.presets {
+            let mut recipe = item.recipe.clone();
+            validate_experiment_recipe(&recipe, &[])?;
+            normalize_recipe_for_codec(&mut recipe);
+            let label = if item.label.trim().is_empty() {
+                format!(
+                    "{} CRF {}",
+                    recipe.codec.short_tag().to_uppercase(),
+                    recipe.crf
+                )
             } else {
-                for av in &a_vals {
-                    if out.len() >= MAX_PLAYGROUND_VARIANTS {
-                        break;
-                    }
-                    let mut recipe = req.base_recipe.clone();
-                    let a_lbl = apply_axis_value(&mut recipe, axis_a.kind, av)?;
-                    let dedupe_key = format!(
-                        "{}|{}",
-                        a_lbl.to_ascii_lowercase(),
-                        serde_json::to_string(&recipe).unwrap_or_default()
-                    );
-                    if !seen_keys.insert(dedupe_key) {
-                        continue;
-                    }
-                    let idx = out.len();
-                    out.push(PlaygroundVariant {
-                        id: format!("v-{idx}"),
-                        index: idx,
-                        label: a_lbl.clone(),
-                        axis_a_label: Some(a_lbl),
-                        axis_b_label: None,
-                        recipe,
-                        status: PlaygroundVariantStatus::Queued,
-                        output_path: None,
-                        output_rel_path: None,
-                        playback_rel_path: None,
-                        measured_bytes: None,
-                        elapsed_secs: None,
-                        projected_bytes: None,
-                        projected_secs: None,
-                        bitrate_kbps: None,
-                        size_ratio_pct: None,
-                        error: None,
-                    });
+                item.label.trim().to_string()
+            };
+            out.push(queued_variant(out.len(), recipe, vec![label]));
+        }
+        return Ok(out);
+    }
+    if req.axis_a.is_none() || (req.axis_b.is_none() && !req.extra_axes.is_empty()) {
+        return Err("Choose axes in order, starting with Axis A.".into());
+    }
+    if req.extra_axes.len() > MAX_PLAYGROUND_AXES - 2 {
+        return Err(format!("Choose at most {MAX_PLAYGROUND_AXES} axes."));
+    }
+    let mut kinds = Vec::new();
+    let mut values = Vec::new();
+    let mut count: usize = 1;
+    for axis in req.axis_a.iter().chain(&req.axis_b).chain(&req.extra_axes) {
+        if kinds.contains(&axis.kind) {
+            return Err(format!(
+                "{} is already selected. Use each axis once.",
+                axis.kind.display_name()
+            ));
+        }
+        kinds.push(axis.kind);
+        let mut seen = HashSet::new();
+        let distinct: Vec<_> = axis
+            .values
+            .iter()
+            .map(|value| value.trim())
+            .filter(|v| !v.is_empty() && seen.insert(v.to_ascii_lowercase()))
+            .collect();
+        if distinct.is_empty() {
+            return Err(format!(
+                "Choose at least one {} value.",
+                axis.kind.display_name()
+            ));
+        }
+        count = count.saturating_mul(distinct.len());
+        values.push(distinct);
+    }
+    validate_playground_size(count, clip_count)?;
+    let mut labels_seen = HashSet::new();
+    for n in 0..count {
+        let mut recipe = req.base_recipe.clone();
+        let mut remainder = n;
+        let mut chosen = vec![""; kinds.len()];
+        for i in (0..kinds.len()).rev() {
+            chosen[i] = values[i][remainder % values[i].len()];
+            remainder /= values[i].len();
+        }
+        let mut labels = vec![String::new(); kinds.len()];
+        for codec_first in [true, false] {
+            for (i, &kind) in kinds.iter().enumerate() {
+                if (kind == PlaygroundAxisKind::Codec) == codec_first {
+                    labels[i] = apply_axis_value(&mut recipe, kind, chosen[i])?;
                 }
             }
         }
-    }
-
-    if out.is_empty() {
-        return Err("No valid Playground combinations were produced.".to_string());
+        validate_experiment_recipe(&recipe, &kinds)?;
+        if !labels_seen.insert(labels.clone()) {
+            return Err(format!(
+                "Duplicate combination: {}. Remove equivalent axis values.",
+                labels.join(" × ")
+            ));
+        }
+        out.push(queued_variant(n, recipe, labels));
     }
     Ok(out)
 }
@@ -597,12 +722,19 @@ impl PlaygroundManager {
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| source_path.to_string());
-        let probe = ffprobe_opt.and_then(|fp| probe_file(fp, p).ok());
+        let probe = ffprobe_opt
+            .map(|fp| probe_file(fp, p).map_err(|err| format!("Cannot inspect {name}: {err}")))
+            .transpose()?;
         let vstream = probe.as_ref().and_then(|pr| {
             pr.streams
                 .iter()
                 .find(|s| s.codec_type == "video" && s.disposition.attached_pic == 0)
         });
+        if probe.is_some() && vstream.is_none() {
+            return Err(format!(
+                "No video stream found in {name}. Choose a video file."
+            ));
+        }
         Ok(PlaygroundSourceInfo {
             path: source_path.to_string(),
             name,
@@ -633,9 +765,26 @@ impl PlaygroundManager {
         }
 
         let variants = expand_playground_variants(&req)?;
+        if !req.batch_source_paths.is_empty() {
+            let unique: HashSet<_> = req.batch_source_paths.iter().collect();
+            if unique.len() != req.batch_source_paths.len() || !unique.contains(&req.source_path) {
+                return Err("Playground needs distinct clips including the current source.".into());
+            }
+            if req.batch_source_paths.first() == Some(&req.source_path) {
+                for path in &req.batch_source_paths {
+                    if !Path::new(path).is_file() || std::fs::File::open(path).is_err() {
+                        return Err(format!("Cannot read Playground source: {path}"));
+                    }
+                }
+            }
+        }
         let probe_res = ffprobe_opt
             .as_deref()
-            .and_then(|fp| probe_file(fp, &src_path).ok());
+            .map(|fp| {
+                probe_file(fp, &src_path)
+                    .map_err(|err| format!("Cannot inspect {}: {err}", req.source_path))
+            })
+            .transpose()?;
         let source_bytes = std::fs::metadata(&src_path).map(|m| m.len()).unwrap_or(0);
         let source_name = src_path
             .file_name()
@@ -662,11 +811,28 @@ impl PlaygroundManager {
             }
             None => (req.start_secs.unwrap_or(0.0).max(0.0), requested_dur),
         };
+        let selected = variants
+            .first()
+            .and_then(|v| v.recipe.compat_overrides.selected_video_stream);
+        if variants
+            .iter()
+            .any(|v| v.recipe.compat_overrides.selected_video_stream != selected)
+        {
+            return Err("All variants must use the same source video stream.".into());
+        }
         let vstream = probe_res.as_ref().and_then(|pr| {
-            pr.streams
-                .iter()
-                .find(|s| s.codec_type == "video" && s.disposition.attached_pic == 0)
+            pr.streams.iter().find(|s| {
+                s.codec_type == "video"
+                    && s.disposition.attached_pic == 0
+                    && selected.is_none_or(|i| i == s.index)
+            })
         });
+        if vstream.is_none() && (selected.is_some() || probe_res.is_some()) {
+            return Err("This clip does not include the selected video stream.".into());
+        }
+        let video_map_spec = vstream
+            .map(|s| format!("0:{}", s.index))
+            .unwrap_or_else(|| "0:v:0".into());
 
         // Cancel any previous Playground run before starting a new one.
         self.cancel_run();
@@ -717,6 +883,7 @@ impl PlaygroundManager {
                 session_id,
                 ffmpeg_path,
                 src_path,
+                video_map_spec,
                 probe_res,
                 start_secs,
                 sample_dur,
@@ -736,6 +903,7 @@ impl PlaygroundManager {
         session_id: String,
         ffmpeg_path: PathBuf,
         src_path: PathBuf,
+        video_map_spec: String,
         probe_res: Option<ProbeResult>,
         start_secs: f64,
         sample_dur: f64,
@@ -745,17 +913,7 @@ impl PlaygroundManager {
     ) {
         let session_dir = self.playground_root().join(&session_id);
         let _ = std::fs::create_dir_all(&session_dir);
-        prune_old_playground_sessions(&self.playground_root(), &session_id, 3);
-
-        let video_map_spec = probe_res
-            .as_ref()
-            .and_then(|p| {
-                p.streams
-                    .iter()
-                    .find(|s| s.codec_type == "video" && s.disposition.attached_pic == 0)
-                    .map(|s| format!("0:{}", s.index))
-            })
-            .unwrap_or_else(|| "0:v:0".to_string());
+        prune_old_playground_sessions(&self.playground_root(), &session_id, MAX_PLAYGROUND_CLIPS);
 
         let orig_clip = session_dir.join("original_sample.mp4");
         let orig_rel = format!("playground/{session_id}/original_sample.mp4");
@@ -808,7 +966,11 @@ impl PlaygroundManager {
                 self.update_session_if_current(my_seq, &on_update, |sess| {
                     sess.running = false;
                     sess.canceled = was_canceled;
-                    sess.error = if was_canceled { None } else { Some(err.clone()) };
+                    sess.error = if was_canceled {
+                        None
+                    } else {
+                        Some(err.clone())
+                    };
                     sess.status_message = if was_canceled {
                         "Playground run stopped.".to_string()
                     } else {
@@ -973,7 +1135,11 @@ impl PlaygroundManager {
                                 PlaygroundVariantStatus::Failed
                             };
                             v.elapsed_secs = Some(elapsed_secs);
-                            v.error = if was_canceled { None } else { Some(err.clone()) };
+                            v.error = if was_canceled {
+                                None
+                            } else {
+                                Some(err.clone())
+                            };
                         }
                     });
                 }
@@ -1016,6 +1182,10 @@ impl PlaygroundManager {
             let Ok(mut guard) = self.session.lock() else {
                 return;
             };
+            // A new clip may have replaced the session while this worker waited.
+            if self.run_seq.load(Ordering::SeqCst) != expected_seq {
+                return;
+            }
             let Some(ref mut sess) = *guard else {
                 return;
             };
@@ -1053,6 +1223,20 @@ fn build_playground_encode_args(
         "-c:a".to_string(),
         "aac".to_string(),
     ];
+
+    if recipe.tolerant_decode {
+        // Keep this diagnostic sample non-destructive. Do not promote a
+        // preview to a verified library output or relax the error-rate limit.
+        args.splice(
+            4..4,
+            [
+                "-err_detect".into(),
+                "ignore_err".into(),
+                "-fflags".into(),
+                "+genpts".into(),
+            ],
+        );
+    }
 
     if recipe.family == PresetFamily::Remux {
         args.extend(["-c:v:0".to_string(), "copy".to_string()]);
@@ -1103,9 +1287,14 @@ fn build_playground_encode_args(
         }
 
         let selected_video_stream = probe.and_then(|p| {
-            p.streams
-                .iter()
-                .find(|s| s.codec_type == "video" && s.disposition.attached_pic == 0)
+            p.streams.iter().find(|s| {
+                s.codec_type == "video"
+                    && s.disposition.attached_pic == 0
+                    && recipe
+                        .compat_overrides
+                        .selected_video_stream
+                        .is_none_or(|i| i == s.index)
+            })
         });
         let is_hdr = selected_video_stream.is_some_and(stream_is_hdr);
         let apply_deinterlace = (recipe.compat_overrides.allow_deinterlace
@@ -1136,7 +1325,14 @@ fn build_playground_encode_args(
             "yuv420p".to_string()
         });
         args.push("-fps_mode:v:0".to_string());
-        args.push("passthrough".to_string());
+        args.push(
+            if recipe.tolerant_decode {
+                "vfr"
+            } else {
+                "passthrough"
+            }
+            .to_string(),
+        );
     }
 
     let extra_flags = recipe.parsed_custom_flags();
@@ -1336,6 +1532,8 @@ mod tests {
     fn expands_2d_crf_by_effort_matrix() {
         let req = PlaygroundRunRequest {
             source_path: "/tmp/clip.mp4".to_string(),
+            extra_axes: vec![],
+            batch_source_paths: vec![],
             start_secs: Some(5.0),
             duration_secs: Some(10.0),
             mode: PlaygroundRunMode::Matrix,
@@ -1364,6 +1562,8 @@ mod tests {
     fn expands_1d_sweep_and_deduplicates_values() {
         let req = PlaygroundRunRequest {
             source_path: "/tmp/clip.mp4".to_string(),
+            extra_axes: vec![],
+            batch_source_paths: vec![],
             start_secs: None,
             duration_secs: None,
             mode: PlaygroundRunMode::Matrix,
@@ -1382,9 +1582,11 @@ mod tests {
     }
 
     #[test]
-    fn codec_axis_normalizes_effort_and_crf_for_each_codec() {
+    fn codec_axis_preserves_explicit_crf_and_uses_matching_effort() {
         let req = PlaygroundRunRequest {
             source_path: "/tmp/clip.mp4".to_string(),
+            extra_axes: vec![],
+            batch_source_paths: vec![],
             start_secs: None,
             duration_secs: None,
             mode: PlaygroundRunMode::Matrix,
@@ -1409,9 +1611,11 @@ mod tests {
     }
 
     #[test]
-    fn caps_combinations_at_max_playground_variants() {
+    fn rejects_over_limit_instead_of_running_a_partial_matrix() {
         let req = PlaygroundRunRequest {
             source_path: "/tmp/clip.mp4".to_string(),
+            extra_axes: vec![],
+            batch_source_paths: vec![],
             start_secs: None,
             duration_secs: None,
             mode: PlaygroundRunMode::Matrix,
@@ -1426,8 +1630,169 @@ mod tests {
                 values: vec!["medium".into(), "slow".into(), "slower".into()],
             }),
         };
-        let variants = expand_playground_variants(&req).expect("expand");
-        assert_eq!(variants.len(), MAX_PLAYGROUND_VARIANTS);
+        let error = expand_playground_variants(&req).unwrap_err();
+        assert!(error.contains("30 outputs"), "{error}");
+    }
+
+    fn experiment() -> PlaygroundRunRequest {
+        let mut base = EncodeRecipe::archive_balanced_default();
+        base.preset_name = Some("My archived film".into());
+        base.container = ContainerFormat::Mkv;
+        base.max_height = Some(720);
+        base.ten_bit = true;
+        base.custom_flags = Some("-metadata title=sample".into());
+        base.effort = "fast".into();
+        PlaygroundRunRequest {
+            source_path: "one.mp4".into(),
+            batch_source_paths: vec!["one.mp4".into(), "two.mp4".into()],
+            start_secs: Some(1.25),
+            duration_secs: Some(4.0),
+            mode: PlaygroundRunMode::Matrix,
+            base_recipe: base,
+            presets: vec![],
+            axis_a: Some(PlaygroundAxis {
+                kind: PlaygroundAxisKind::Crf,
+                values: vec!["18".into(), "22".into(), "24".into()],
+            }),
+            axis_b: Some(PlaygroundAxis {
+                kind: PlaygroundAxisKind::HevcAq,
+                values: vec!["1".into(), "3".into()],
+            }),
+            extra_axes: vec![PlaygroundAxis {
+                kind: PlaygroundAxisKind::HevcDenoise,
+                values: vec!["0".into(), "150".into()],
+            }],
+        }
+    }
+
+    #[test]
+    fn three_axes_keep_saved_recipe_and_emit_the_exact_encoder_parameters() {
+        let request = experiment();
+        let variants = expand_playground_variants(&request).unwrap();
+        assert_eq!(variants.len(), 12);
+        let last = variants.last().unwrap();
+        assert_eq!(last.label, "CRF 24 × AQ 3 × NR 150");
+        let recipe = &last.recipe;
+        assert_eq!(recipe.preset_name, request.base_recipe.preset_name);
+        assert_eq!(recipe.max_height, Some(720));
+        assert_eq!(recipe.container, ContainerFormat::Mkv);
+        assert!(recipe.ten_bit);
+        assert_eq!(recipe.effort, "fast");
+        let args = build_playground_encode_args(
+            Path::new("one.mp4"),
+            None,
+            "0:v:0",
+            recipe,
+            1.25,
+            4.,
+            Path::new("out.mkv"),
+        );
+        for pair in [
+            ["-preset:v:0", "fast"],
+            ["-crf:v:0", "24"],
+            ["-c:v:0", "libx265"],
+            ["-x265-params", "aq-mode=3:nr-inter=150:nr-intra=150"],
+            ["-metadata", "title=sample"],
+            ["-pix_fmt:v:0", "yuv420p10le"],
+        ] {
+            assert!(args.windows(2).any(|w| w == pair), "{pair:?}: {args:?}");
+        }
+    }
+
+    #[test]
+    fn codec_applies_before_all_axes_and_rejects_ignored_or_out_of_range_controls() {
+        let mut req = experiment();
+        req.axis_a.as_mut().unwrap().kind = PlaygroundAxisKind::FilmGrain;
+        req.axis_b = Some(PlaygroundAxis {
+            kind: PlaygroundAxisKind::GrainDenoise,
+            values: vec!["off".into(), "on".into()],
+        });
+        req.extra_axes = vec![
+            PlaygroundAxis {
+                kind: PlaygroundAxisKind::Codec,
+                values: vec!["av1".into()],
+            },
+            PlaygroundAxis {
+                kind: PlaygroundAxisKind::Effort,
+                values: vec!["8".into(), "6".into()],
+            },
+        ];
+        let variants = expand_playground_variants(&req).unwrap();
+        assert_eq!(variants.len(), 12);
+        let v = &variants[0];
+        assert_eq!(v.recipe.codec, VideoCodec::Av1);
+        let args = build_playground_encode_args(
+            Path::new("in"),
+            None,
+            "0:v:0",
+            &v.recipe,
+            0.,
+            3.,
+            Path::new("out"),
+        );
+        for pair in [
+            ["-preset:v:0", "8"],
+            ["-c:v:0", "libsvtav1"],
+            ["-svtav1-params", "film-grain=18:film-grain-denoise=0"],
+        ] {
+            assert!(args.windows(2).any(|w| w == pair), "{args:?}");
+        }
+        req.extra_axes[0].values = vec!["hevc".into()];
+        assert!(expand_playground_variants(&req)
+            .unwrap_err()
+            .contains("requires AV1"));
+        req.extra_axes[0].values = vec!["av1".into()];
+        req.axis_a.as_mut().unwrap().values = vec!["0".into()];
+        assert!(expand_playground_variants(&req)
+            .unwrap_err()
+            .contains("nonzero"));
+        req.axis_a.as_mut().unwrap().values = vec!["90".into()];
+        assert!(expand_playground_variants(&req)
+            .unwrap_err()
+            .contains("0–50"));
+        req.axis_a.as_mut().unwrap().values = vec!["8".into()];
+        req.extra_axes[1].values = vec!["slow".into()];
+        assert!(expand_playground_variants(&req)
+            .unwrap_err()
+            .contains("effort"));
+    }
+
+    #[test]
+    fn legacy_two_axis_wire_payload_keeps_single_clip_behavior() {
+        let mut request = experiment();
+        request.extra_axes.clear();
+        let mut wire = serde_json::to_value(&request).unwrap();
+        wire.as_object_mut().unwrap().remove("extra_axes");
+        wire.as_object_mut().unwrap().remove("batch_source_paths");
+        let restored: PlaygroundRunRequest = serde_json::from_value(wire).unwrap();
+        assert!(restored.extra_axes.is_empty() && restored.batch_source_paths.is_empty());
+        assert_eq!(expand_playground_variants(&restored).unwrap().len(), 6);
+    }
+
+    #[test]
+    fn full_batch_caps_duplicates_and_overrides_reject_before_execution() {
+        let mut req = experiment();
+        assert_eq!(validate_playground_size(16, 4).unwrap(), 64);
+        assert!(validate_playground_size(1, 9).is_err());
+        req.batch_source_paths = (0..6).map(|n| n.to_string()).collect();
+        assert!(expand_playground_variants(&req)
+            .unwrap_err()
+            .contains("72 outputs"));
+        req.batch_source_paths.clear();
+        req.extra_axes[0].kind = PlaygroundAxisKind::Crf;
+        assert!(expand_playground_variants(&req)
+            .unwrap_err()
+            .contains("already selected"));
+        req.extra_axes.clear();
+        req.base_recipe.custom_flags = Some("-crf:v:0 45".into());
+        assert!(expand_playground_variants(&req)
+            .unwrap_err()
+            .contains("can override"));
+        let mut value = serde_json::to_value(experiment()).unwrap();
+        value.as_object_mut().unwrap().remove("extra_axes");
+        value.as_object_mut().unwrap().remove("batch_source_paths");
+        let legacy: PlaygroundRunRequest = serde_json::from_value(value).unwrap();
+        assert_eq!(expand_playground_variants(&legacy).unwrap().len(), 6);
     }
 
     #[test]
@@ -1446,6 +1811,8 @@ mod tests {
         );
         let req = PlaygroundRunRequest {
             source_path: "/tmp/clip.mp4".to_string(),
+            extra_axes: vec![],
+            batch_source_paths: vec![],
             start_secs: None,
             duration_secs: None,
             mode: PlaygroundRunMode::Presets,
