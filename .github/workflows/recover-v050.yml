@@ -1,0 +1,165 @@
+name: Recover Media Shack v0.5.0 (one pinned tag run)
+on:
+  push:
+    branches: [dot/restore-v050-49235919810]
+permissions:
+  actions: read
+  contents: write
+concurrency: media-shack-v050-recovery
+jobs:
+  publish:
+    if: >-
+      github.repository == 'linwe2012/media-shack' && !github.event.deleted && !github.event.forced &&
+      (github.event.created || github.event.before == 'bd698c510fdb932549623c4a946081ca999b5bb9')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Verify original tag, CI artifacts, draft and publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python3 {0}
+        run: |
+          import hashlib, http.client, json, os, shutil, tempfile, urllib.request, zipfile
+          from pathlib import Path
+
+          repo = 'linwe2012/media-shack'
+          tag = 'v0.5.0'
+          sha = 'bd698c510fdb932549623c4a946081ca999b5bb9'
+          tag_oid = 'b55c06b8b2b054249f13cd62f598efa5ab603a75'
+          run = 49235919810
+          prefix = f'/repos/{repo}'
+          artifacts = {
+              16727512675: ('media-shack-macos-arm64', 212604205,
+                  '477628a7cfcc5d384270c8f0d58c63b91ffb1e42bbf11ff17f7ffdc7de4fbcf8', {
+                      'dmg/Media Shack_0.5.0_aarch64.dmg': 'Media-Shack-v0.5.0-macOS-Apple-Silicon-arm64.dmg',
+                      'gpui/Media-Shack-GPUI-v0.5.0-Apple-Silicon-macos-arm64.zip': 'Media-Shack-GPUI-v0.5.0-Apple-Silicon-macos-arm64.zip',
+                  }),
+              16727876040: ('media-shack-windows-x64', 198519684,
+                  '27b530c3df6377dbb4e095ddecd56b490285175b43759cb5e7ef4a0731559599', {
+                      'nsis/Media Shack_0.5.0_x64-setup.exe': 'Media-Shack-v0.5.0-Windows-x64-setup.exe',
+                      'portable/Media-Shack-v0.5.0-Windows-x64-portable.zip': 'Media-Shack-v0.5.0-Windows-x64-portable.zip',
+                      'gpui/Media-Shack-GPUI-v0.5.0-Windows-x64.zip': 'Media-Shack-GPUI-v0.5.0-Windows-x64.zip',
+                  }),
+          }
+
+          def require(ok, reason):
+              if not ok:
+                  raise RuntimeError(reason)
+
+          def api(path, method='GET', data=None, upload=None, download=None):
+              # Only GitHub receives the token. Artifact redirects use a fresh, unauthenticated request.
+              headers = {'User-Agent': 'media-shack-release-recovery', 'Authorization': 'Bearer ' + os.environ['GH_TOKEN']}
+              conn = http.client.HTTPSConnection('uploads.github.com' if upload else 'api.github.com', timeout=300)
+              try:
+                  if upload:
+                      headers.update({'Content-Type': 'application/octet-stream', 'Content-Length': str(upload.stat().st_size)})
+                      with upload.open('rb') as f:
+                          conn.request(method, prefix + path, body=f, headers=headers)
+                  else:
+                      headers['Content-Type'] = 'application/json'
+                      conn.request(method, prefix + path, body=json.dumps(data) if data else None, headers=headers)
+                  res = conn.getresponse()
+                  if download:
+                      url = res.getheader('Location', '')
+                      require(res.status == 302 and url.startswith('https://'), 'Missing signed artifact URL')
+                      with urllib.request.urlopen(url, timeout=300) as src, download.open('xb') as dst:
+                          shutil.copyfileobj(src, dst)
+                      return
+                  require(res.status in (200, 201), f'{method} {path}: HTTP {res.status}')
+                  return json.load(res)
+              finally:
+                  conn.close()
+
+          def verify_tag():
+              ref = api(f'/git/ref/tags/{tag}')
+              require(ref['ref'] == 'refs/tags/' + tag and ref['object']['sha'] == tag_oid, 'Original annotated tag required')
+              obj = api('/git/tags/' + tag_oid)
+              require(obj['tag'] == tag and obj['object']['type'] == 'commit' and obj['object']['sha'] == sha, 'Unexpected target')
+              require(api('/git/ref/heads/main')['object']['sha'] == sha, 'main advanced; review before publishing')
+              return obj['message'].strip()
+
+          def digest(path):
+              with path.open('rb') as f:
+                  return 'sha256:' + hashlib.file_digest(f, 'sha256').hexdigest()
+
+          def prepare(root):
+              commit = api('/commits/' + os.environ['GITHUB_SHA'])
+              require([p['sha'] for p in commit['parents']] == [sha] and
+                      [(f['status'], f['filename']) for f in commit['files']] ==
+                      [('added', '.github/workflows/recover-v050.yml')], 'Only the isolated recovery commit is allowed')
+              source = api(f'/actions/runs/{run}')
+              require(source['repository']['id'] == 205985850 and source['head_repository']['id'] == 205985850
+                      and source['workflow_id'] == 432386727 and source['event'] == 'push'
+                      and source['head_branch'] == tag and source['head_sha'] == sha and source['conclusion'] == 'failure',
+                      'Not the expected release run')
+              jobs = api(f'/actions/runs/{run}/jobs')['jobs']
+              require({j['id']: j['conclusion'] for j in jobs} == {
+                  151470600362: 'success', 151470600643: 'success', 151470637380: 'success',
+                  151470637439: 'success', 151470637365: 'failure', 151528722419: 'skipped',
+              }, 'Expected passing tests, ARM64 and Windows; Intel-only failure')
+              require([s['name'] for j in jobs for s in (j.get('steps') or []) if s['conclusion'] == 'failure']
+                      == ['Install FFmpeg & libmpv (macOS)'], 'Unexpected failure')
+              files = {}
+              for aid, (name, length, checksum, members) in artifacts.items():
+                  path = f'/actions/artifacts/{aid}'
+                  meta = api(path)
+                  require(meta['workflow_run']['id'] == run and meta['workflow_run']['head_sha'] == sha
+                          and meta['name'] == name and not meta['expired'] and meta['digest'] == 'sha256:' + checksum,
+                          f'Artifact metadata mismatch: {name}')
+                  archive = root / (name + '.zip')
+                  api(path + '/zip', download=archive)
+                  require(archive.stat().st_size == length and digest(archive) == meta['digest'], f'Bad archive: {name}')
+                  with zipfile.ZipFile(archive) as z:
+                      entries = [f for f in z.infolist() if not f.is_dir()]
+                      require(sorted(f.filename for f in entries) == sorted(members), f'Bad file set: {name}')
+                      for entry in entries:
+                          target = root / members[entry.filename]  # Never use a ZIP path as a filesystem path.
+                          require(0 < entry.file_size < 512 * 1024 * 1024, 'Unexpected package size')
+                          with z.open(entry) as src, target.open('xb') as dst:
+                              shutil.copyfileobj(src, dst)
+                          require(target.stat().st_size == entry.file_size, 'Truncated package')
+                          if target.suffix == '.zip':
+                              with zipfile.ZipFile(target) as package:
+                                  require(package.namelist() and package.testzip() is None, 'Corrupt portable package')
+                          files[target.name] = (entry.file_size, digest(target))
+                          print(target.name, *files[target.name], flush=True)
+              require(len(files) == 5, 'Missing release packages')
+              return files
+
+          def verify_assets(release, rid, draft, files):
+              require(release['id'] == rid and release['tag_name'] == tag and release['draft'] is draft
+                      and not release['prerelease'] and len(release['assets']) == 5 and
+                      {a['name']: (a['size'], a['digest']) for a in release['assets'] if a['state'] == 'uploaded'} == files,
+                      'Unexpected release or package fingerprints; do not overwrite any assets')
+
+          def recover(root):
+              notes = verify_tag()
+              files = prepare(root)
+              page = 1
+              while True:
+                  prior = api(f'/releases?per_page=100&page={page}')
+                  require(all(r['tag_name'] != tag for r in prior), 'Release or draft already exists; inspect it manually')
+                  if len(prior) < 100:
+                      break
+                  page += 1
+              notes += '\n\n## Downloads\n\nApple Silicon and Windows x64 only. The Intel macOS build failed during dependency installation and is not included.\n\n'
+              notes += '\n'.join(f'- [{name}](https://github.com/{repo}/releases/download/{tag}/{name})' for name in files)
+              notes += f'\n\n[Build and tests](https://github.com/{repo}/actions/runs/{run}) · [Changes](https://github.com/{repo}/compare/v0.4.75...{tag})'
+              verify_tag()
+              draft = api('/releases', 'POST', {'tag_name': tag, 'target_commitish': sha, 'name': 'Media Shack ' + tag,
+                                                'draft': True, 'prerelease': False, 'body': notes})
+              rid = draft['id']
+              require(draft['draft'] and draft['tag_name'] == tag and not draft['assets'], 'Unexpected draft')
+              print('Draft ID:', rid, flush=True)
+              for name in files:
+                  api(f'/releases/{rid}/assets?name={name}', 'POST', upload=root / name)
+              verify_assets(api(f'/releases/{rid}'), rid, True, files)
+              verify_tag()
+              api(f'/releases/{rid}', 'PATCH', {'draft': False, 'make_latest': 'true'})
+              published = api('/releases/tags/' + tag)
+              verify_assets(published, rid, False, files)
+              verify_tag()
+              print('Verified:', published['html_url'])
+
+          with tempfile.TemporaryDirectory() as tmp:
+              recover(Path(tmp))
