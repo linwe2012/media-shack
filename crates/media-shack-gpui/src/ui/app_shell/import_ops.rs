@@ -335,6 +335,7 @@ impl MediaShackApp {
         let prog_bg = progress_shared;
         let cancel_bg = cancel_flag;
         let flight_bg = in_flight;
+        let rows_generation = self.tab_rows_load_gen.get(&qid).copied();
         cx.spawn(async move |this, cx| {
             let qid_bg = qid.clone();
             let res = cx
@@ -359,13 +360,8 @@ impl MediaShackApp {
                 app.record_bg_task_run("probing");
                 match res {
                     Ok((report, meta, rows)) => {
-                        app.transcode.active_progress = meta.active_progress.clone();
-                        app.meta = Some(meta);
-                        app.tab_rows_cache.insert(qid.clone(), Arc::new(rows));
+                        app.finish_table_write(&qid, rows_generation, meta, rows, cx);
                         app.transcode.dismissed_pending_probes_banner_tabs.remove(&qid);
-                        app.last_from_cache = false;
-                        app.rebuild_filtered_cache();
-        app.ensure_posters_warmed_for_active_tab(cx);
                         if report.canceled {
                             app.set_status(format!(
                                 "Import canceled ({} dir(s) scanned).",
@@ -715,6 +711,7 @@ impl MediaShackApp {
         let qid_bg = qid.clone();
         let src_bg = source_path.clone();
         let kind_bg = kind.clone();
+        let rows_generation = self.tab_rows_load_gen.get(&qid).copied();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
@@ -728,15 +725,9 @@ impl MediaShackApp {
             let _ = this.update(cx, |app, cx| {
                 match res {
                     Ok((removed, meta, rows)) => {
-                        let remaining_ids: std::collections::HashSet<String> =
-                            rows.iter().map(|r| r.id.clone()).collect();
-                        app.selected_ids.retain(|id| remaining_ids.contains(id));
-                        app.transcode.active_progress = meta.active_progress.clone();
-                        app.meta = Some(meta);
-                        app.tab_rows_cache.insert(qid.clone(), Arc::new(rows));
-                        app.last_from_cache = false;
-                        app.rebuild_filtered_cache();
-                        app.refresh_organize_overview(&qid);
+                        if app.finish_table_write(&qid, rows_generation, meta, rows, cx) {
+                            app.refresh_organize_overview(&qid);
+                        }
                         app.set_status(if removed > 0 {
                             format!(
                                 "Removed {} ({} {} removed from tab).",
@@ -774,11 +765,7 @@ impl MediaShackApp {
         });
         let cancel = Arc::new(AtomicBool::new(false));
         self.delta_rescan_cancel = Some(cancel.clone());
-        let rows_generation = {
-            let generation = self.tab_rows_load_gen.entry(qid.clone()).or_default();
-            *generation = generation.wrapping_add(1);
-            *generation
-        };
+        let rows_generation = self.tab_rows_load_gen.get(&qid).copied();
         cx.notify();
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
@@ -815,20 +802,15 @@ impl MediaShackApp {
                 app.record_bg_task_run("scan");
                 match res {
                     Ok((report, probe_err, refresh_res)) => {
-                        app.queue_ui
-                            .missing_source_job_ids_by_queue
-                            .insert(qid.clone(), report.preserved_missing_job_ids.clone());
+                        if app.meta.as_ref().is_some_and(|m| m.queues.iter().any(|q| q.id == qid)) {
+                            app.queue_ui
+                                .missing_source_job_ids_by_queue
+                                .insert(qid.clone(), report.preserved_missing_job_ids.clone());
+                        }
                         let refresh_err = match refresh_res {
                             Ok((meta, rows)) => {
-                                app.transcode.active_progress = meta.active_progress.clone();
-                                app.meta = Some(meta);
-                                if app.tab_rows_load_gen.get(&qid).copied() == Some(rows_generation) {
-                                    app.tab_rows_cache.insert(qid.clone(), Arc::new(rows));
-                                }
+                                app.finish_table_write(&qid, rows_generation, meta, rows, cx);
                                 app.transcode.dismissed_pending_probes_banner_tabs.remove(&qid);
-                                app.last_from_cache = false;
-                                app.rebuild_filtered_cache();
-                                app.ensure_posters_warmed_for_active_tab(cx);
                                 None
                             }
                             Err(e) => Some(e),
@@ -1038,6 +1020,7 @@ impl MediaShackApp {
             return;
         };
         let count = items.len();
+        let rows_generation = self.tab_rows_load_gen.get(&qid).copied();
         self.set_status(format!("Importing {} reviewed video(s)…", format_thousands(count)));
         cx.notify();
         let backend = self.backend.clone();
@@ -1056,13 +1039,8 @@ impl MediaShackApp {
                 STAGED_IMPORT_UI.with(|s| *s.borrow_mut() = None);
                 match res {
                     Ok((added_n, meta, rows)) => {
-                        app.transcode.active_progress = meta.active_progress.clone();
-                        app.meta = Some(meta);
-                        app.tab_rows_cache.insert(qid.clone(), Arc::new(rows));
+                        app.finish_table_write(&qid, rows_generation, meta, rows, cx);
                         app.transcode.dismissed_pending_probes_banner_tabs.remove(&qid);
-                        app.last_from_cache = false;
-                        app.rebuild_filtered_cache();
-                        app.ensure_posters_warmed_for_active_tab(cx);
                         app.set_status(format!(
                             "Committed {} reviewed video(s) to tab (background ffprobe started).",
                             format_thousands(added_n)

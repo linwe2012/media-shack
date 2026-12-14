@@ -13,7 +13,6 @@ use gpui_kit::component::Size as ComponentSize;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::collections::HashSet;
-use std::sync::Arc;
 
 impl MediaShackApp {
     pub(in crate::ui) fn has_paused_waiting_jobs(&self) -> bool {
@@ -1671,6 +1670,7 @@ impl MediaShackApp {
                                             "Force-overriding gates on blocked videos…",
                                         );
                                         cx.notify();
+                                        let rows_generation = this.tab_rows_load_gen.get(&qid).copied();
                                         let backend = this.backend.clone();
                                         cx.spawn(async move |this, cx| {
                                             let qid_bg = qid.clone();
@@ -1718,17 +1718,11 @@ impl MediaShackApp {
                                                 app.transcode.batch_compat_fixing = false;
                                                 match res {
                                                     Ok((updated_count, last_err, meta, rows)) => {
-                                                        app.transcode.active_progress =
-                                                            meta.active_progress.clone();
-                                                        app.meta = Some(meta);
-                                                        if !qid.is_empty() {
-                                                            app.tab_rows_cache
-                                                                .insert(qid.clone(), Arc::new(rows));
-                                                        }
-                                                        app.last_from_cache = false;
-                                                        app.rebuild_filtered_cache();
-                                                        if let Some(detail_id) =
-                                                            app.transcode.detail_job_id.clone()
+                                                        let active = app.finish_table_write(
+                                                            &qid, rows_generation, meta, rows, cx,
+                                                        );
+                                                        if let (true, Some(detail_id)) =
+                                                            (active, app.transcode.detail_job_id.clone())
                                                         {
                                                             app.transcode.detail_job_record = app
                                                                 .backend
@@ -1848,6 +1842,7 @@ impl MediaShackApp {
                                     this.status_message =
                                         Some("Reloading ffprobe metadata for tab…".to_string());
                                     cx.notify();
+                                    let rows_generation = this.tab_rows_load_gen.get(&qid).copied();
                                     let backend = this.backend.clone();
                                     cx.spawn(async move |this, cx| {
                                         let qid_bg = qid.clone();
@@ -1866,14 +1861,7 @@ impl MediaShackApp {
                                             app.record_bg_task_run("probing");
                                             match res {
                                                 Ok(((ok, fail), meta, rows)) => {
-                                                    app.transcode.active_progress =
-                                                        meta.active_progress.clone();
-                                                    app.meta = Some(meta);
-                                                    app.tab_rows_cache
-                                                        .insert(qid.clone(), Arc::new(rows));
-                                                    app.last_from_cache = false;
-                                                    app.rebuild_filtered_cache();
-                                                    app.ensure_posters_warmed_for_active_tab(cx);
+                                                    app.finish_table_write(&qid, rows_generation, meta, rows, cx);
                                                     app.set_status(format!(
                                                         "Reloaded ffprobe metadata: {} updated{}.",
                                                         format_thousands(ok),

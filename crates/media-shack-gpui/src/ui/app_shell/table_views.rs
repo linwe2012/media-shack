@@ -1,6 +1,6 @@
 //! Resource tabs own presentation state. Input subscriptions and media/cache
 //! services stay on the app, and row/index data are never copied into a tab.
-use super::{state::*, MediaShackApp};
+use super::{state::*, JobRowSummary, MediaShackApp, UiMetaSnapshot};
 use crate::ui::queue_view::{QueuePageColWidths, QueuePageVisibleCols, TelemetryChartMetric};
 use gpui_kit::component::input::InputState;
 use gpui_kit::*;
@@ -101,6 +101,56 @@ struct TableView {
 }
 
 impl MediaShackApp {
+    /// Background imports, removals and reprobes may finish after a navigation
+    /// write has settled. A snapshot read *before* loading the rows is never
+    /// authority to change the visible tab, its setup, or its checked items.
+    pub(super) fn finish_table_write(
+        &mut self,
+        id: &str,
+        generation: Option<u64>,
+        mut result: UiMetaSnapshot,
+        rows: Vec<JobRowSummary>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(current) = self.meta.as_mut() else { return false };
+        if !current.queues.iter().any(|tab| tab.id == id) {
+            return false; // closed while the operation was running
+        }
+        let active = current.active_queue_id == id && self.table_views.owner == id;
+        if self.tab_rows_load_gen.get(id).copied() != generation
+            || result.jobs_revision < current.jobs_revision
+        {
+            // A newer read may itself predate this mutation. Request the
+            // post-commit state instead of installing either stale row set.
+            self.ensure_tab_rows_loaded(id, true, cx);
+            return false;
+        }
+        if let Some(summary) = result.tab_job_summaries.remove(id) {
+            current.tab_job_summaries.insert(id.to_owned(), summary);
+        } else {
+            current.tab_job_summaries.remove(id);
+        }
+        if let Some(info) = result.tab_meta.remove(id) {
+            current.tab_meta.insert(id.to_owned(), info);
+        } else {
+            current.tab_meta.remove(id);
+        }
+        // Invalidate an older in-flight read and any concurrent writer that
+        // started from this generation. Never prune a different tab’s rows.
+        self.tab_rows_load_gen
+            .insert(id.to_owned(), generation.unwrap_or_default().wrapping_add(1));
+        if self.loading_tab_id.as_deref() == Some(id) {
+            self.loading_tab_id = None;
+        }
+        self.tab_rows_cache.insert(id.to_owned(), Arc::new(rows));
+        if active {
+            self.last_from_cache = false;
+            self.rebuild_filtered_cache();
+            self.ensure_posters_warmed_for_active_tab(cx);
+        }
+        active
+    }
+
     pub(in crate::ui) fn active_table_is_attached(&self) -> bool {
         self.meta
             .as_ref()

@@ -636,6 +636,9 @@ fn tab_tables_follow_stable_ids_across_real_navigation_and_reopen() {
     );
     click(cx, "btn-strip-queue");
     assert!(view.update(cx, |app, _| app.transcode.queue_view_active));
+    let late = backend.ui_meta_snapshot().unwrap();
+    let original_a = backend.load_tab_rows(&a.id).unwrap();
+    let generation = view.update(cx, |app, _| app.tab_rows_load_gen.get(&a.id).copied());
     click(cx, second);
     view.update(cx, |app, cx| {
         assert_eq!(app.active_queue_id(), b.id);
@@ -647,6 +650,14 @@ fn tab_tables_follow_stable_ids_across_real_navigation_and_reopen() {
         assert!(app.queue_ui.open_log_job_ids.is_empty());
         assert!(!app.transcode.queue_view_active);
         assert_eq!(app.transcode.view_display_mode, ViewDisplayMode::List);
+        assert_eq!(app.filter.cached_filtered_indices.len(), 100);
+        // Removal in A reads its snapshot first, then completes after B's
+        // selection write has already left the navigation queue.
+        let selected_b = app.tab_rows_cache[&b.id][0].id.clone();
+        app.selected_ids.insert(selected_b.clone());
+        assert!(!app.finish_table_write(&a.id, generation, late.clone(), original_a, cx));
+        assert_eq!(app.active_queue_id(), b.id);
+        assert!(app.selected_ids.contains(&selected_b));
         assert_eq!(app.filter.cached_filtered_indices.len(), 100);
         app.filter.search_mode = SearchMode::Regex;
         app.filter.sort_by = SortBy::NameDesc;
@@ -687,7 +698,20 @@ fn tab_tables_follow_stable_ids_across_real_navigation_and_reopen() {
     let saved = backend.get_ui_filters().unwrap();
     assert_eq!(saved["gpui"]["tabs"][&a.id]["search_mode"], "path");
     assert_eq!(saved["gpui"]["tabs"][&b.id]["search_mode"], "regex");
+    view.update(cx, |app, cx| {
+        // A→B→A must reject a result from before the latest load even if
+        // the underlying queue ID matches again.
+        let older = app.tab_rows_load_gen.get(&a.id).copied();
+        app.ensure_tab_rows_loaded(&a.id, true, cx);
+        assert!(!app.finish_table_write(&a.id, older, late.clone(), Vec::new(), cx));
+        assert_eq!(app.filter.cached_filtered_indices.len(), 10);
+    });
+    cx.run_until_parked();
     click(cx, key("close", &b.id));
+    view.update(cx, |app, cx| {
+        assert!(!app.finish_table_write(&b.id, None, late, Vec::new(), cx));
+        assert!(!app.tab_rows_cache.contains_key(&b.id));
+    });
     assert!(backend.get_ui_filters().unwrap()["gpui"]["tabs"]
         .get(&b.id)
         .is_none());
