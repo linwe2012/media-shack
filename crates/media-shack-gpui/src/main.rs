@@ -482,6 +482,9 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(860.0), px(580.0))),
                 window_background: initial_bg,
+                // Only the explicit blank spaces in our custom tab strip drag.
+                // Keep native traffic lights, tiling and window movement enabled.
+                app_owns_titlebar_drag: cfg!(target_os = "macos"),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Media Shack".into()),
                     appears_transparent: true,

@@ -5,6 +5,14 @@ use crate::ui::theme::Palette;
 use gpui_kit::{component::Root, px, size, AppContext, Modifiers, TestAppContext, TestDispatcher};
 use std::sync::Arc;
 
+// GPUI's TestWindow does not implement native moves. Count the handoff after
+// real hit-testing and exercise both caption layouts on either CI host.
+pub(super) struct TitlebarProbe {
+    pub macos: bool,
+    pub moves: std::cell::Cell<usize>,
+}
+impl gpui_kit::Global for TitlebarProbe {}
+
 #[test]
 fn native_workspace_navigation_reaches_both_rails_without_spurious_empty_states() {
     let _guard = crate::ui::theme::PALETTE_TEST_LOCK.lock().unwrap();
@@ -155,8 +163,137 @@ fn native_workspace_navigation_reaches_both_rails_without_spurious_empty_states(
         view.update(cx, |app, _| app.settings.ui_settings.show_cpu_usage),
         cpu_before
     );
+    verify_titlebar(cx, &view, &backend);
     Palette::set_theme_mode("dark", None);
     Palette::set_accent_key("sage", None);
     drop(context);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn verify_titlebar(
+    cx: &mut gpui_kit::VisualTestContext,
+    view: &gpui_kit::Entity<MediaShackApp>,
+    backend: &Backend,
+) {
+    use gpui_kit::{point, MouseButton, VisualTestContext};
+    let draw = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    let drag = |cx: &mut VisualTestContext, id| {
+        let pos = cx.debug_bounds(id).unwrap().center();
+        cx.simulate_mouse_down(pos, MouseButton::Left, Modifiers::default());
+        let end = point(pos.x + px(4.), pos.y);
+        cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+        draw(cx);
+    };
+    for (macos, width, many, status) in [
+        (true, 1320., false, true),
+        (true, 820., true, false),
+        (false, 820., true, false),
+        (false, 1320., true, true),
+    ] {
+        if many && backend.ui_meta_snapshot().unwrap().queues.len() < 12 {
+            for n in 0..16 {
+                backend
+                    .create_queue_tab(Some(format!("Long queue {n:02}")), Some(TabType::Encode))
+                    .unwrap();
+            }
+        }
+        cx.update(|_, cx| {
+            cx.set_global(TitlebarProbe {
+                macos,
+                moves: Default::default(),
+            });
+        });
+        cx.simulate_resize(size(px(width), px(680.)));
+        view.update(cx, |app, cx| {
+            app.settings.settings_open = false;
+            app.settings.ui_settings.show_status_bar = status;
+            app.reload_meta_only(cx);
+            cx.notify();
+        });
+        draw(cx);
+        // GPUI reports scroll extents after layout.
+        draw(cx);
+        let strip = cx.debug_bounds("titlebar-tab-strip").unwrap();
+        let plus = cx.debug_bounds("btn-new-tab").unwrap();
+        let trailing = cx.debug_bounds("titlebar-drag-trailing").unwrap();
+        let tabs = cx.debug_bounds("tabs-scroll-strip").unwrap();
+        assert_eq!(strip.size, size(px(width), px(40.)));
+        assert_eq!(plus.size, size(px(32.), px(32.)));
+        assert_eq!(plus.center().y, px(22.));
+        assert!(
+            tabs.right() <= plus.left() && tabs.size.width >= px(360.),
+            "{tabs:?}, {plus:?}"
+        );
+        assert!(
+            plus.right() <= trailing.left() && trailing.size.width >= px(48.),
+            "{plus:?}, {trailing:?}"
+        );
+        assert!(trailing.top() >= px(6.) && trailing.bottom() <= strip.bottom());
+        let end = if macos {
+            let leading = cx.debug_bounds("titlebar-drag-leading").unwrap();
+            assert!(
+                leading.left() >= px(78.)
+                    && leading.size.width >= px(28.)
+                    && leading.right() <= tabs.left()
+            );
+            assert!(cx.debug_bounds("btn-win-close").is_none());
+            drag(cx, "titlebar-drag-leading");
+            px(width - 12.)
+        } else {
+            assert!(cx.debug_bounds("titlebar-drag-leading").is_none());
+            let min = cx.debug_bounds("btn-win-minimize").unwrap();
+            let max = cx.debug_bounds("btn-win-maximize").unwrap();
+            let close = cx.debug_bounds("btn-win-close").unwrap();
+            assert_eq!(min.size, size(px(46.), px(40.)));
+            assert_eq!(min.right(), max.left());
+            assert_eq!(max.right(), close.left());
+            assert_eq!(close.right(), strip.right());
+            min.left()
+        };
+        if status {
+            assert_eq!(trailing.right(), end);
+        } else {
+            let settings = cx.debug_bounds("btn-open-settings-tab-top").unwrap();
+            assert!(trailing.right() <= settings.left() && settings.right() <= end);
+        }
+        if many {
+            let left = cx.debug_bounds("btn-tab-scroll-left").unwrap();
+            let right = cx.debug_bounds("btn-tab-scroll-right").unwrap();
+            assert!(
+                left.right() <= tabs.left()
+                    && tabs.right() <= right.left()
+                    && right.right() <= plus.left()
+            );
+            let x = |cx: &mut VisualTestContext| {
+                view.update(cx, |app, _| app.tab_strip_scroll_handle.offset().x)
+            };
+            let before = x(cx);
+            let arrow = if before < px(-1.) { left } else { right };
+            cx.simulate_click(arrow.center(), Modifiers::default());
+            draw(cx);
+            assert_ne!(x(cx), before);
+        }
+        let count = backend.ui_meta_snapshot().unwrap().queues.len();
+        drag(cx, "titlebar-drag-trailing");
+        assert_eq!(backend.ui_meta_snapshot().unwrap().queues.len(), count);
+        // This point is inside the new circle and outside the former 26px hit box.
+        cx.simulate_click(
+            point(plus.right() - px(1.), plus.center().y),
+            Modifiers::default(),
+        );
+        draw(cx);
+        assert_eq!(backend.ui_meta_snapshot().unwrap().queues.len(), count + 1);
+        assert_eq!(
+            cx.update(|_, cx| cx.global::<TitlebarProbe>().moves.get()),
+            if macos { 2 } else { 0 }
+        );
+        eprintln!(
+            "titlebar macos={macos} width={width} tabs={} plus={plus:?} gap={trailing:?}",
+            count
+        );
+    }
 }

@@ -8,8 +8,46 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::sync::Arc;
 
+#[cfg(all(test, feature = "queue-benchmark", debug_assertions))]
+use super::super::navigation_render_tests::TitlebarProbe;
+
+const ADD_TAB_SIZE: f32 = 32.0;
+
+// Keep the native resize edge outside the drag target. Only empty siblings,
+// never a parent of tabs, +, Settings or caption buttons, are drag regions.
+fn titlebar_drag_space(id: &'static str, macos: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .debug_selector(|| id.to_owned())
+        .flex_shrink_0()
+        .h(px(32.0))
+        .mb(px(2.0))
+        .cursor_default()
+        .window_control_area(WindowControlArea::Drag)
+        // Windows handles HTCAPTION in the native hit test. AppKit does not
+        // use GPUI's caption hitboxes; forward the original left-down event.
+        .when(macos, |el| {
+            el.on_mouse_down(MouseButton::Left, |event, window, cx| {
+                cx.stop_propagation();
+                if event.click_count >= 2 {
+                    window.titlebar_double_click();
+                } else if !window.is_fullscreen() {
+                    #[cfg(all(test, feature = "queue-benchmark", debug_assertions))]
+                    if let Some(probe) = cx.try_global::<TitlebarProbe>() {
+                        probe.moves.set(probe.moves.get() + 1);
+                        return;
+                    }
+                    window.start_window_move();
+                }
+            })
+        })
+}
+
 impl MediaShackApp {
     pub(in crate::ui) fn render_tab_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let macos = cfg!(target_os = "macos");
+        #[cfg(all(test, feature = "queue-benchmark", debug_assertions))]
+        let macos = cx.try_global::<TitlebarProbe>().map_or(macos, |p| p.macos);
         let queues = self
             .meta
             .as_ref()
@@ -30,25 +68,20 @@ impl MediaShackApp {
 
         div()
             .id("titlebar-tab-strip")
+            .debug_selector(|| "titlebar-tab-strip".to_owned())
             .flex()
+            .flex_shrink_0()
             .items_end()
             .justify_between()
             .h(px(40.0))
-            .pl(px(if cfg!(target_os = "macos") {
-                78.0
-            } else {
-                10.0
-            }))
-            .pr(px(if cfg!(target_os = "macos") { 12.0 } else { 0.0 }))
+            .pl(px(if macos { 78.0 } else { 10.0 }))
+            .pr(px(if macos { 12.0 } else { 0.0 }))
             .bg(Palette::tab_strip())
             .when(self.library_view_active && !self.settings.settings_open, |el| {
                 el.border_b_1().border_color(Palette::border())
             })
-            .window_control_area(WindowControlArea::Drag)
-            .on_mouse_down(MouseButton::Left, |ev: &MouseDownEvent, window, _cx| {
-                if ev.click_count >= 2 {
-                    window.zoom_window();
-                }
+            .when(macos, |el| {
+                el.child(titlebar_drag_space("titlebar-drag-leading", macos).w(px(28.0)))
             })
             .child(
                 div()
@@ -63,6 +96,7 @@ impl MediaShackApp {
                         el.child(
                             div()
                                 .id("btn-tab-scroll-left")
+                                .debug_selector(|| "btn-tab-scroll-left".to_owned())
                                 .flex_shrink_0()
                                 .mb(px(4.0))
                                 .mr(px(2.0))
@@ -95,6 +129,7 @@ impl MediaShackApp {
                     .child(
                         div()
                             .id("tabs-scroll-strip")
+                            .debug_selector(|| "tabs-scroll-strip".to_owned())
                             .flex()
                             .items_end()
                             .min_w_0()
@@ -435,6 +470,7 @@ impl MediaShackApp {
                         el.child(
                             div()
                                 .id("btn-tab-scroll-right")
+                                .debug_selector(|| "btn-tab-scroll-right".to_owned())
                                 .flex_shrink_0()
                                 .mb(px(4.0))
                                 .ml(px(2.0))
@@ -467,11 +503,12 @@ impl MediaShackApp {
                     .child(
                         div()
                             .id("btn-new-tab")
+                            .debug_selector(|| "btn-new-tab".to_owned())
                             .flex_shrink_0()
-                            .mb(px(4.0))
+                            .mb(px(2.0))
                             .ml(px(4.0))
-                            .w(px(26.0))
-                            .h(px(26.0))
+                            .w(px(ADD_TAB_SIZE))
+                            .h(px(ADD_TAB_SIZE))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -502,6 +539,11 @@ impl MediaShackApp {
                                 this.sync_active_tab_ui_state(window, cx);
                             }))
                             .child(lucide_icon(IconName::Plus, 14.0, Palette::muted())),
+                    )
+                    .child(
+                        titlebar_drag_space("titlebar-drag-trailing", macos)
+                            .min_w(px(48.0))
+                            .flex_grow(1.0),
                     ),
             )
             .when(!self.settings.ui_settings.show_status_bar, |el| {
@@ -516,6 +558,7 @@ impl MediaShackApp {
                         .child(
                             div()
                                 .id("btn-open-settings-tab-top")
+                                .debug_selector(|| "btn-open-settings-tab-top".to_owned())
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -552,7 +595,7 @@ impl MediaShackApp {
                         ),
                 )
             })
-            .when(!cfg!(target_os = "macos"), |el| {
+            .when(!macos, |el| {
                 el.child(self.render_window_controls(window, cx))
             })
     }

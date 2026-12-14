@@ -41,6 +41,7 @@ impl MediaShackApp {
             .child(
                 div()
                     .id("btn-win-minimize")
+                    .debug_selector(|| "btn-win-minimize".to_owned())
                     .window_control_area(WindowControlArea::Min)
                     .flex()
                     .items_center()
@@ -58,6 +59,7 @@ impl MediaShackApp {
             .child(
                 div()
                     .id("btn-win-maximize")
+                    .debug_selector(|| "btn-win-maximize".to_owned())
                     .window_control_area(WindowControlArea::Max)
                     .flex()
                     .items_center()
@@ -121,6 +123,7 @@ impl MediaShackApp {
             .child(
                 div()
                     .id("btn-win-close")
+                    .debug_selector(|| "btn-win-close".to_owned())
                     .window_control_area(WindowControlArea::Close)
                     .flex()
                     .items_center()
