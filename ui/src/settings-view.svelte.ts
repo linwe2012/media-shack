@@ -164,6 +164,7 @@ export interface SettingsViewState {
   theme: ThemeMode;
   accent: 'neutral' | 'amber' | 'sage' | 'custom';
   customHex: string;
+  effectiveAccentHex: string;
   windowMaterial: WindowMaterialMode;
   windowGlassStyle: WindowGlassStyle;
   titlebarTransparency: number;
@@ -231,6 +232,7 @@ export const settingsView = $state<SettingsViewState>({
   theme: 'auto',
   accent: 'sage',
   customHex: '#3B82F6',
+  effectiveAccentHex: '#5FA78E',
   windowMaterial: 'opaque',
   windowGlassStyle: 'regular',
   titlebarTransparency: 65,

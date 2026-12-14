@@ -173,7 +173,8 @@ body {
   transition: transform 120ms ease, box-shadow 120ms ease;
 }
 
-.accent-dot[data-accent-pick="neutral"] { background: #71717A; }
+.accent-dot[data-accent-pick="neutral"] { background: var(--text); }
+.settings-seg .tab-mode-btn.active .accent-dot { background: var(--accent-solid); border-color: currentColor; }
 .accent-dot[data-accent-pick="amber"]   { background: #F59E0B; }
 .accent-dot[data-accent-pick="sage"]    { background: #5FA78E; }
 

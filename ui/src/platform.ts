@@ -328,9 +328,10 @@ export function startPlatform() {
 
   // Keep the thumb white without sacrificing contrast on bright or custom
   // colors. Bound just this track, not button text or the user's saved accent.
-  function applySwitchTrack() {
+  function syncAccentTokens() {
     const root = document.documentElement;
     const color = getComputedStyle(root).getPropertyValue("--accent-solid").trim();
+    updateSettingsView({ effectiveAccentHex: normalizeHex(color) });
     let track = hexToRgb(color);
     const dark = isEffectiveDark();
     for (let i = 0; i < 12; i++) {
@@ -383,7 +384,7 @@ export function startPlatform() {
       clearCustomAccentVars();
       document.documentElement.removeAttribute("data-accent-bright");
     }
-    applySwitchTrack();
+    syncAccentTokens();
     updateSettingsView({ accent: currentAccent, customHex: currentCustomHex });
   }
   applyAccent(currentAccent);
@@ -458,7 +459,7 @@ export function startPlatform() {
     }
     updateSettingsView({ theme: state.theme as ThemeMode, autoUpdateCheck: state.autoUpdateCheck, showStatusBar: state.showStatusBar, showInlinePreview: state.showInlinePreview, previewMuted: state.previewMuted, confirmReplaceOriginal: state.confirmReplaceOriginal, confirmReplaceOriginalSessionMuted: state.confirmReplaceOriginalSessionMuted, confirmReplaceLarger: state.confirmReplaceLarger, confirmReplaceLargerSessionMuted: state.confirmReplaceLargerSessionMuted, replaceOriginalPermanentDelete: state.replaceOriginalPermanentDelete, tableFontSize: state.tableFontSize });
     if (currentAccent === "custom") applyCustomAccentVars(currentCustomHex);
-    applySwitchTrack();
+    syncAccentTokens();
     syncAppIconTheme();
   }
   applyTheme();
@@ -468,7 +469,7 @@ export function startPlatform() {
     window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
       if (currentAccent === "custom") applyCustomAccentVars(currentCustomHex);
       if (state.theme === "auto") {
-        applySwitchTrack();
+        syncAccentTokens();
         syncAppIconTheme();
       }
     });

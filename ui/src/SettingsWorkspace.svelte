@@ -29,9 +29,9 @@
   import { formatBytesBinary as formatBytes } from './format-media';
 
   const accentOptions = [
-    { key: 'neutral', label: 'Neutral', color: '#71717A' },
-    { key: 'amber', label: 'Amber', color: '#F59E0B' },
-    { key: 'sage', label: 'Sage', color: '#5FA78E' },
+    { key: 'neutral', label: 'Neutral' },
+    { key: 'amber', label: 'Amber' },
+    { key: 'sage', label: 'Sage' },
   ] as const;
 
   const windowMaterialOptions = $derived.by(() => {
@@ -127,13 +127,13 @@
         </div>
         <div class="mode-switcher settings-seg" role="group" aria-label="Custom Accent Swatches">
           {#each swatches as hex (hex)}
-            <button type="button" class="settings-swatch-btn" class:active={settingsView.accent === 'custom' && settingsView.customHex === hex} aria-label={`Use ${hex} accent`} title={`Use ${hex}`} onclick={() => emit('ms-settings-accent', { accent: 'custom', hex })}>
+            <button type="button" class="settings-swatch-btn" class:active={settingsView.accent === 'custom' && settingsView.customHex === hex} aria-pressed={settingsView.accent === 'custom' && settingsView.customHex === hex} aria-label={`Use ${hex} accent`} title={`Use ${hex}`} onclick={() => emit('ms-settings-accent', { accent: 'custom', hex })}>
               <span class="settings-swatch-fill" style={`background:${hex};`}></span>
             </button>
           {/each}
           <label class="settings-color-picker-pill" class:active={settingsView.accent === 'custom'} title="Pick any custom accent color">
             <input type="color" value={settingsView.customHex} aria-label="Custom accent color" oninput={(event) => emit('ms-settings-accent', { accent: 'custom', hex: event.currentTarget.value })} />
-            <span class="mono">{settingsView.accent === 'custom' ? settingsView.customHex : accentOptions.find((option) => option.key === settingsView.accent)?.color ?? settingsView.customHex}</span>
+            <span class="mono">{settingsView.effectiveAccentHex}</span>
           </label>
         </div>
       </div>
