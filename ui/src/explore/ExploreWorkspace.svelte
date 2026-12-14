@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import type { JobDecision } from '../app-domain';
   import { chromeState, showToast } from '../chrome/chrome.svelte';
   import EncodeStatsView from '../encode/EncodeStatsView.svelte';
@@ -72,7 +73,8 @@
         syncMetrics();
       });
     };
-    syncMetrics();
+    // Measurement writes its own cache. It is not an effect dependency.
+    untrack(syncMetrics);
     scroller?.addEventListener('scroll', onScroll, { passive: true });
     const ro = new ResizeObserver(() => onScroll());
     ro.observe(wrap);
@@ -144,7 +146,8 @@
         syncMetrics();
       });
     };
-    syncMetrics();
+    // Measurement writes its own cache. It is not an effect dependency.
+    untrack(syncMetrics);
     scroller?.addEventListener('scroll', onScroll, { passive: true });
     const ro = new ResizeObserver(() => onScroll());
     ro.observe(wrap);

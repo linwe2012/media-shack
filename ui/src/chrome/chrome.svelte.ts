@@ -440,6 +440,7 @@ interface ChromeState {
   importScan: { queueName: string; label: string; file: string; percent: number; cancel: () => void } | null;
   actions: ActionBarView;
   emptyWorkspace: EmptyWorkspaceView | null;
+  workspaceLoad: { queueName: string; error: string | null; retry: () => void } | null;
   toasts: Toast[];
   messages: MessageEntry[];
   modal: ModalView | null;
@@ -470,6 +471,7 @@ export const chromeState: ChromeState = $state({
   settings: null,
   actions: defaultActions(),
   emptyWorkspace: null,
+  workspaceLoad: null,
   lineage: null,
   encodeStrip: null,
   probeProgress: null,

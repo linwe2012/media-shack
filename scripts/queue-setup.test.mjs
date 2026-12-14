@@ -661,3 +661,16 @@ test('Queue gives Stop priority at narrow widths and retains the full menu model
     }
   }
 });
+
+test('queue rows require the confirmed tab and a post-write snapshot, even on A→B→A', async () => {
+  const { queueSnapshotDisposition: decide } = await server.ssrLoadModule('/src/controllers/latest-write.ts');
+  const queues = [{ id: 'a' }, { id: 'b' }];
+  const a = { active_queue_id: 'a', queues, jobs: [] };
+  const b = { active_queue_id: 'b', queues, jobs: [{ queue_id: 'a', status: 'encoding' }] };
+  assert.equal(decide('a', 4, 2, a), 'defer');
+  assert.equal(decide('a', 4, 3, b), 'defer');
+  assert.equal(decide('a', 4, 4, b), 'defer');
+  assert.equal(decide('a', 4, 4, a), 'ready');
+  assert.equal(decide('a', 4, 3, { ...b, queues: [{ id: 'b' }] }), 'defer');
+  assert.equal(decide('a', 4, 4, { ...b, queues: [{ id: 'b' }] }), 'removed');
+});

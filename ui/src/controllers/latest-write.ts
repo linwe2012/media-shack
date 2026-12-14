@@ -17,3 +17,16 @@ export function createLatestWrite() {
     }
   };
 }
+
+// A response begun before the final selection write cannot prove that even
+// a matching tab is current (A→B→A). A removed tab needs a real fallback.
+export function queueSnapshotDisposition(
+  queueId: string,
+  minSeq: number,
+  startedSeq: number,
+  snapshot: { active_queue_id: string; queues: { id: string }[] },
+): "ready" | "defer" | "removed" {
+  if (startedSeq < minSeq) return "defer";
+  if (!snapshot.queues.some(q => q.id === queueId)) return "removed";
+  return snapshot.active_queue_id === queueId ? "ready" : "defer";
+}

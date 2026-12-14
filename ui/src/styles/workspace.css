@@ -360,6 +360,19 @@
 }
 
 /* Empty Drop State with 4-Card Mode Picker */
+.workspace-load {
+  flex: 1;
+  min-width: 0;
+  min-height: 72px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  gap: 8px;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
 .empty-drop {
   flex: 1;
   display: flex;

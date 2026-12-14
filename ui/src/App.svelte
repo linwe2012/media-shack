@@ -476,6 +476,19 @@
             />
           </div>
 
+          {#if chromeState.workspaceLoad}
+            {@const load = chromeState.workspaceLoad}
+            {#if load.error}
+              <div id="workspace-load-error" class="workspace-load" role="alert">
+                <strong>Could not load “{load.queueName}”</strong>
+                <span class="muted">{load.error}</span>
+                <button id="workspace-retry" class="btn btn-secondary btn-sm" type="button" onclick={load.retry}>Retry</button>
+              </div>
+            {:else}
+              <div id="workspace-loading" class="workspace-load muted" role="status">Loading “{load.queueName}”…</div>
+            {/if}
+          {/if}
+
           <!-- Empty State Drop Zone -->
           <div id="empty-drop-state" class="empty-drop hidden">
             <div class="empty-card">

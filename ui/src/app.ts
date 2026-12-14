@@ -1,6 +1,6 @@
 import { dequeueWithProgress } from "./controllers/output-removal";
 import { withQueueLaunch } from "./controllers/enqueue-result";
-import { createLatestWrite } from "./controllers/latest-write";
+import { createLatestWrite, queueSnapshotDisposition } from "./controllers/latest-write";
 import { isCustomRecipe } from "./setup/recipe";
 import type { QueueSettingsPatch } from "./setup/setup-types";
 import { asElement, controlChecked, controlValue } from "./dom-controls";
@@ -1276,7 +1276,9 @@ export function startApp() {
 
   function activeQueueJobs(): JobRecord[] {
     const q = activeQueue();
-    if (!q || !snapshot) return [];
+    // A background encoding row is not a loaded queue. Never expose partial rows
+    // (including keyboard delete targets) while selecting another resource tab.
+    if (!q || !snapshot || pendingActiveQueueId === q.id) return [];
     return snapshot.jobs.filter((j) => j.queue_id === q.id);
   }
 
@@ -1360,6 +1362,7 @@ export function startApp() {
   let didStartupProbeResume = false;
   let pendingActiveQueueId: string | null = null;
   let pendingActiveMinSeq = 0;
+  let queueLoadError: string | null = null;
   let navigationVersion = 0;
   const writeSelection = createLatestWrite();
   const writeMode = createLatestWrite();
@@ -1400,20 +1403,24 @@ export function startApp() {
     const startedSeq = ++snapshotSeq;
     const tStart = performance.now();
     try {
-      snapshot = await invoke<AppSnapshot>("get_snapshot");
+      const next = await invoke<AppSnapshot>("get_snapshot");
+      const selecting = pendingActiveQueueId !== null;
+      if (pendingActiveQueueId) {
+        // The Rust snapshot carries rows for its own active queue only. Do not
+        // relabel an old response with a new queue ID, even on a fast A→B→A.
+        const disposition = queueSnapshotDisposition(
+          pendingActiveQueueId, pendingActiveMinSeq, startedSeq, next,
+        );
+        if (disposition === "defer") return;
+        if (disposition === "removed") showToast("The selected tab is no longer available.", "warn");
+        pendingActiveQueueId = null;
+        queueLoadError = null;
+      }
+      snapshot = next;
       sidebarCtrl.reconcilePendingQueueSettings(snapshot, startedSeq);
       const ipcMs = performance.now() - tStart;
       resetPagedCachesForSnapshot();
       const tRenderStart = performance.now();
-      if (pendingActiveQueueId) {
-        if (startedSeq >= pendingActiveMinSeq && snapshot.active_queue_id === pendingActiveQueueId) {
-          pendingActiveQueueId = null;
-        } else if (snapshot.queues.some((q) => q.id === pendingActiveQueueId)) {
-          snapshot.active_queue_id = pendingActiveQueueId;
-        } else {
-          pendingActiveQueueId = null;
-        }
-      }
       if (pendingTabTypeByQueue.size > 0) {
         for (const qItem of snapshot.queues) {
           const expected = pendingTabTypeByQueue.get(qItem.id);
@@ -1473,7 +1480,7 @@ export function startApp() {
           (encodeCtrl as { pruneFilteredOutCheckedJobs?: (q: QueueTab, jobs: JobRecord[]) => void }).pruneFilteredOutCheckedJobs?.(qBeforeRender, jobs);
         }
       }
-      if (isUiInteractionBusy()) {
+      if (!selecting && isUiInteractionBusy()) {
         deferredFullRender = true;
         renderTabs();
         renderActionBar();
@@ -1652,7 +1659,8 @@ export function startApp() {
     const switching = snapshot.active_queue_id !== queueId;
     if (switching || openQueue) saveCurrentSubtabScroll();
     if (openQueue) setActiveEncodeSubView(q, "queue");
-    if (switching) {
+    if (switching || pendingActiveQueueId === queueId) {
+      queueLoadError = null;
       if (checkedJobsLoadedQueueId) persistCheckedJobsForQueue(checkedJobsLoadedQueueId);
       pendingActiveQueueId = queueId;
       pendingActiveMinSeq = Number.MAX_SAFE_INTEGER;
@@ -1660,12 +1668,11 @@ export function startApp() {
       resetPagedCachesForSnapshot();
       updateBgLoadingIndicator();
       rebuildSourceLookups();
-      const tabJobs = snapshot.jobs.filter((j) => j.queue_id === queueId);
-      if (selectedJobId && !tabJobs.some((j) => j.id === selectedJobId)) selectedJobId = null;
+      selectedJobId = null;
+      lastEncodeCheckedId = null;
       applySavedTabFilters(queueId);
-      syncCheckedJobsForQueue(queueId, tabJobs);
+      syncCheckedJobsForQueue(queueId, []);
       renderAll();
-      if (activeMode(q) === "organize") loadOrganizeOverview(queueId, false);
     } else if (openQueue) {
       renderWorkspace();
       renderActionBar();
@@ -1679,6 +1686,9 @@ export function startApp() {
         if (!latest || intent !== navigationVersion) return;
         pendingActiveMinSeq = snapshotSeq + 1;
         await refreshAfterWrite();
+        if (intent === navigationVersion && pendingActiveQueueId === queueId) {
+          throw new Error("The selected tab has not finished loading.");
+        }
       }
       if (!jobId || intent !== navigationVersion || activeQueue()?.id !== queueId) return;
       const target = activeQueue();
@@ -1695,7 +1705,13 @@ export function startApp() {
       renderSidebar();
     } catch (error) {
       if (intent !== navigationVersion) return;
-      if (pendingActiveQueueId === queueId) pendingActiveQueueId = null;
+      if (pendingActiveQueueId === queueId) {
+        // Keep partial/foreign rows inaccessible after a failed write or read.
+        // A successful fresh read, a new selection or Retry may clear this state.
+        queueLoadError = String(error);
+        renderWorkspace();
+        return;
+      }
       showToast(String(error), "warn");
       void refreshAfterWrite().catch(() => {});
     }
@@ -1885,6 +1901,10 @@ export function startApp() {
     const jobs = activeQueueJobs();
     const actions = defaultActions();
     actions.mode = mode;
+    if (pendingActiveQueueId === q.id) {
+      chromeState.actions = actions;
+      return;
+    }
     actions.forwardCount = getDefaultForwardPlan(q, jobs).jobIds.length;
     actions.forwardDisabled = actions.forwardCount === 0;
 
@@ -2009,14 +2029,6 @@ export function startApp() {
     if (!q) return;
     applySavedTabFilters(q.id);
     const mode = activeMode(q);
-    const queueSubView = mode === "encode" && activeEncodeSubView(q) === "queue";
-    const queueBuf = queueSubView ? bgBuffersByQueue.get(q.id) : null;
-    const jobs = queueBuf ? getLoadedJobsFromBuffer(queueBuf) : activeQueueJobs();
-    if (queueSubView && queueBuf && !queueBuf.running && !queueBuf.jobsDone) void startBackgroundPrefetch(queueBuf);
-    triggerBackgroundPosterWarm(q, jobs);
-    renderDriveOfflineBanner(q.id);
-    void refreshTabDriveStatus(q.id);
-
     const views = {
       explore: $("mode-view-explore"),
       encode: $("mode-view-encode"),
@@ -2026,6 +2038,28 @@ export function startApp() {
       repair: $("mode-view-repair"),
     };
     Object.values(views).forEach((el) => el?.classList.add("hidden"));
+    if (pendingActiveQueueId === q.id) {
+      $("empty-drop-state").classList.add("hidden");
+      chromeState.explore = null;
+      chromeState.forwardReady = null;
+      chromeState.emptyWorkspace = null;
+      encodeState.driveOffline = null;
+      chromeState.workspaceLoad = {
+        queueName: q.name,
+        error: queueLoadError,
+        retry: () => { void activateQueueTab(q.id); },
+      };
+      return;
+    }
+    chromeState.workspaceLoad = null;
+    const queueSubView = mode === "encode" && activeEncodeSubView(q) === "queue";
+    const queueBuf = queueSubView ? bgBuffersByQueue.get(q.id) : null;
+    const jobs = queueBuf ? getLoadedJobsFromBuffer(queueBuf) : activeQueueJobs();
+    if (queueSubView && queueBuf && !queueBuf.running && !queueBuf.jobsDone) void startBackgroundPrefetch(queueBuf);
+    triggerBackgroundPosterWarm(q, jobs);
+    renderDriveOfflineBanner(q.id);
+    void refreshTabDriveStatus(q.id);
+
     if (!jobs.length) {
       chromeState.explore = null;
       chromeState.forwardReady = null;
@@ -2066,7 +2100,7 @@ export function startApp() {
         },
         applyRecipeToQueue: async (recipe, label) => {
           await patchActiveQueueSettings((patch) => { patch.recipe = { ...recipe }; }, q.id);
-          await switchQueueModeOptimistic(q, "encode", false);
+          await switchQueueModeOptimistic(q, "encode");
           showToast(`Applied "${label}" recipe to Transcode queue.`, "success");
         },
         getJobPosterUrl: (jobId) => jobPosterUrl(jobId),
@@ -2122,7 +2156,7 @@ export function startApp() {
     restoreSubtabScrollIfChanged(q);
   }
 
-  async function switchQueueModeOptimistic(q: QueueTab, nextMode: WorkspaceMode, showModeToast = false) {
+  async function switchQueueModeOptimistic(q: QueueTab, nextMode: WorkspaceMode) {
     const prevMode = activeMode(q);
     if (prevMode === nextMode) return true;
     saveCurrentSubtabScroll();
@@ -2146,9 +2180,6 @@ export function startApp() {
       if (!latest || pendingTabTypeByQueue.get(q.id) !== intent) return false;
       intent.minSeq = snapshotSeq + 1;
       scheduleRefreshSnapshot();
-      if (showModeToast) {
-        showToast(`Switched "${q.name}" to ${(MODE_META[nextMode] || MODE_META.encode).fullLabel} mode`, "info");
-      }
       console.log("[perf]", {
         op: "switchQueueMode",
         tab: q.name,
@@ -2179,7 +2210,7 @@ export function startApp() {
       queueName: q.name,
       mode,
       select: async (nextMode) => {
-        await switchQueueModeOptimistic(q, nextMode, false);
+        await switchQueueModeOptimistic(q, nextMode);
       },
     };
   }
@@ -2446,7 +2477,7 @@ export function startApp() {
       }
       addPlaygroundSources(paths, true);
       if (q) {
-        void switchQueueModeOptimistic(q, "playground", false);
+        void switchQueueModeOptimistic(q, "playground");
       }
       showToast(
         `Added ${paths.length} video${paths.length === 1 ? "" : "s"} to Playground.`,
@@ -2825,7 +2856,7 @@ export function startApp() {
       if (!q) return;
       const nextMode = btn.getAttribute("data-tab-mode");
       if (!nextMode || !isWorkspaceMode(nextMode) || activeMode(q) === nextMode) return;
-      void switchQueueModeOptimistic(q, nextMode, true);
+      void switchQueueModeOptimistic(q, nextMode);
     });
   });
 
