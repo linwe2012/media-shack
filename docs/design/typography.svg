@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 354" role="img" aria-labelledby="title desc">
+  <title id="title">Typography · recreated reference</title>
+  <desc id="desc">Inter Variable, weights 100 through 900. Body 14 pixels with 1.65 leading for prose, sidebar 13, section labels 11. Aligned numbers and mixed script fallback.</desc>
+  <rect width="840" height="354" rx="18" fill="#191a1d"/>
+  <g font-family="Inter, system-ui, sans-serif" fill="#f4f4f5">
+    <text x="32" y="42" font-size="22" font-weight="600">Typography</text>
+    <text x="808" y="41" font-size="13" fill="#bebfc8" text-anchor="end">Inter Variable · 100–900</text>
+    <path stroke="#393a40" d="M32 65H808 M32 290H808"/>
+    <g fill="#bebfc8" font-size="13">
+      <text x="32" y="103">Section · 11 px</text>
+      <text x="32" y="142">Sidebar · 13 px</text>
+      <text x="32" y="182">Body · 14 px / 1.65</text>
+      <text x="32" y="239">Tabular figures</text>
+    </g>
+    <text x="240" y="103" font-size="11" font-weight="600" letter-spacing="1.2">QUEUE SETUP</text>
+    <text x="240" y="142" font-size="13" font-weight="500">Output settings</text>
+    <g font-size="14">
+      <text x="240" y="182">Preview a short clip before encoding the full file.</text>
+      <text x="240" y="205">Compare the results without changing your source.</text>
+      <g style="font-variant-numeric:tabular-nums">
+        <text x="240" y="239">01:11:12</text><text x="355" y="239">11.7 GB</text>
+        <text x="240" y="261">08:58:03</text><text x="355" y="261">88.3 GB</text>
+      </g>
+    </g>
+    <text x="32" y="326" font-size="13" fill="#bebfc8">cv02 · cv03 · cv04 · cv11 · ss01</text>
+    <text x="808" y="326" font-size="13" text-anchor="end" fill="#bebfc8">Native smoothing · CJK fallback</text>
+  </g>
+</svg>

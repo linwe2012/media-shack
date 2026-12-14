@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 354" role="img" aria-labelledby="title desc">
+  <title id="title">Motion · recreated reference</title>
+  <desc id="desc">Relative durations of menu, button press, notice, sidebar and card feedback. A cubic ease-out starts quickly and settles gently.</desc>
+  <rect width="840" height="354" rx="18" fill="#191a1d"/>
+  <g font-family="Inter, system-ui, sans-serif" fill="#f4f4f5">
+    <text x="32" y="42" font-size="22" font-weight="600">Motion</text>
+    <text x="808" y="41" font-size="13" fill="#bebfc8" text-anchor="end">Ease out · cubic-bezier(0.22, 1, 0.36, 1)</text>
+    <path stroke="#393a40" d="M32 65H808 M32 290H808 M621 92V257H808" fill="none"/>
+    <g font-size="14">
+      <text x="32" y="104">Menu</text><text x="32" y="142">Press</text>
+      <text x="32" y="180">Notice</text><text x="32" y="218">Sidebar</text>
+      <text x="32" y="256">Card</text>
+    </g>
+    <g fill="#bebfc8" text-anchor="end" font-size="13" style="font-variant-numeric:tabular-nums">
+      <text x="210" y="104">110 ms</text><text x="210" y="142">150 ms</text>
+      <text x="210" y="180">180 ms</text><text x="210" y="218">240 ms</text>
+      <text x="210" y="256">up to 340 ms</text>
+    </g>
+    <g stroke="#c4d6d1" stroke-linecap="round" stroke-width="6" fill="none">
+      <path d="M238 99h99 M238 137h135 M238 175h162 M238 213h216 M238 251h306"/>
+      <path d="M621 257C662.14 92 688.32 92 808 92" stroke-width="3"/>
+    </g>
+    <text x="32" y="326" font-size="13" fill="#bebfc8">Immediate input · Stable controls · Respect Reduce Motion</text>
+  </g>
+</svg>
