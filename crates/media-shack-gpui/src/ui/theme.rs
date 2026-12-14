@@ -183,7 +183,11 @@ impl Palette {
         // Must update BOTH `colors.background` and `tokens.background` via `Theme::update`,
         // because `gpui_component::Root` paints `#root` using `cx.theme().tokens.background`
         // (defaulting to opaque `#0a0a0a`), not `cx.theme().colors.background`.
+        let use_inter = crate::ui::typography::available(cx);
         Theme::update(cx, |theme| {
+            if use_inter {
+                theme.font_family = crate::ui::typography::FAMILY.into();
+            }
             theme.colors.background = root_bg;
             theme.tokens.background = root_bg.into();
             theme.colors.slider_bar = accent;
@@ -691,6 +695,7 @@ impl Palette {
 }
 
 pub fn apply_warm_charcoal_theme(cx: &mut App) {
+    crate::ui::typography::install(cx);
     Theme::change(ThemeMode::Dark, None, cx);
     Palette::sync_gpui_theme(cx);
 }

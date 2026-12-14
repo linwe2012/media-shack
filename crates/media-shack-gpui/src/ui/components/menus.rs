@@ -28,7 +28,7 @@ pub fn dropdown_menu_header(title: impl Into<SharedString>) -> Div {
         .px(px(8.0))
         .pt(px(3.0))
         .pb(px(3.0))
-        .text_size(px(10.0))
+        .text_size(px(crate::ui::typography::SECTION))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(Palette::muted())
         .child(title.into())

@@ -109,7 +109,7 @@ impl Render for SettingsView {
                             .gap(px(10.0))
                             .child(
                                 div()
-                                    .text_size(px(13.5))
+                                    .text_size(px(crate::ui::typography::BODY))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(Palette::text())
                                     .child("Settings"),

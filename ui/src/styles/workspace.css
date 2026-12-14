@@ -713,6 +713,7 @@
 }
 
 .sidebar-body {
+  font-size: var(--ui-sidebar);
   flex: 1;
   min-height: 0;
   overflow-y: auto;
@@ -780,8 +781,8 @@
 }
 
 .setup-kicker {
-  font-size: 10.5px;
-  font-weight: 700;
+  font-size: var(--ui-section);
+  font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.06em;
   color: var(--muted);

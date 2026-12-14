@@ -94,6 +94,9 @@ struct CombinedAssets;
 
 impl AssetSource for CombinedAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if path == "fonts/inter/LICENSE.txt" {
+            return Ok(Some(Cow::Borrowed(crate::ui::typography::LICENSE)));
+        }
         if path == "icons/brand-dark.png" {
             return Ok(Some(Cow::Borrowed(include_bytes!(
                 "../assets/icons/brand-dark.png"
