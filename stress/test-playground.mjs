@@ -22,7 +22,7 @@ async function select(name, label) {
   await pgButton(name).click();
   await page.getByRole("listbox").getByRole("option", { name: label, exact: true }).click();
 }
-async function forward(index, viaModal) {
+async function forward(index, viaModal, expectedSize = 1) {
   const row = rows.nth(index);
   const path = await row.locator(".job-name").getAttribute("title");
   await row.click({ button: "right" });
@@ -34,7 +34,7 @@ async function forward(index, viaModal) {
   }
   await pg.waitFor();
   assert.equal(await active.getAttribute("title"), path);
-  assert.equal(await pg.locator(".pg-clip-pill-btn").count(), 1);
+  assert.equal(await pg.locator(".pg-clip-pill-btn").count(), expectedSize);
   assert.equal(await pg.getByRole("dialog").count(), 0);
   return path;
 }
@@ -179,6 +179,15 @@ try {
   console.log("PASS: AV1-specific sweep, stop during startup skips subsequent clips, terminal events preceding invoke resolution");
 
   await page.setViewportSize({ width: 1320, height: 780 });
+  await mode("encode");
+  assert.equal(await forward(1, true, 2), second);
+  await mode("encode");
+  const third = await forward(2, false, 3);
+  assert.deepEqual(await pg.locator(".pg-clip-pill-btn").evaluateAll((els) => els.map((el) => el.title)),
+    [second, first, third]);
+  assert.equal(await pg.locator(".pg-clip-dot.is-ready").count(), 2);
+  console.log("PASS: returning via Forward retains comparison clips and cached results, activates selected existing/new source only");
+
   const effort = pgButton("Base effort");
   await effort.focus();
   await effort.press("ArrowDown");
@@ -193,7 +202,7 @@ try {
 
   await page.evaluate(() => { window.pgAudit.unavailable = true; });
   await mode("encode");
-  await forward(1, false);
+  await forward(1, false, 24);
   await pg.getByRole("alert").filter({ hasText: "Synthetic offline source" }).waitFor();
   assert(await perClip.isDisabled());
   assert.deepEqual(errors, []);

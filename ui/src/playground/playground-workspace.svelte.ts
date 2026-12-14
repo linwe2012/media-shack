@@ -403,8 +403,10 @@ export function activatePlaygroundJobs(queueId: string, jobs: JobRecord[], jobId
   }
   if (!paths.size) return false;
   bindPlaygroundQueue(queueId);
-  playgroundWorkspaceState.sourcePaths = [...paths];
-  setActivePlaygroundSource(playgroundWorkspaceState.sourcePaths[0]);
+  // A lone suggestion follows the newest activation. Once a user has
+  // assembled a comparison, activating a row must not discard those clips.
+  if (playgroundWorkspaceState.sourcePaths.length < 2) playgroundWorkspaceState.sourcePaths = [];
+  addPlaygroundSources([...paths], true);
   return true;
 }
 
