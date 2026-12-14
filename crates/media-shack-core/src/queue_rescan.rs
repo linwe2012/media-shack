@@ -51,7 +51,7 @@ pub struct RescanIdentityProgress {
 }
 
 /// Capture a fast sampled BLAKE3 fingerprint (size + up to three 2 MB windows: head/mid/tail)
-/// gated by `(path, size_bytes, mtime_ns)` in `file_content_hash_cache`.
+/// gated by `(path, volume_id, file_id, size_bytes, mtime_ns)` in `file_content_hash_cache`.
 /// When the stat tuple matches the cache, zero media bytes are read.
 /// On cache miss, the file is opened once and stat-verified again after hashing so a concurrent
 /// replacement cannot be mistaken for the bytes that were read.
@@ -67,7 +67,7 @@ pub fn capture_file_identity_with_hash_cache(
     let before = capture_file_stat_identity(path)?;
     let path_key = crate::catalog::normalize_display_path(path);
     if let Some((head_hash, sampled_blake3, full_blake3)) =
-        db.get_cached_content_hashes(&path_key, before.size_bytes, before.mtime_ns)?
+        db.content_hashes_for_identity(&path_key, &before)?
     {
         if let Some(on_progress) = progress {
             on_progress(before.size_bytes, before.size_bytes);
@@ -99,13 +99,7 @@ pub fn capture_file_identity_with_hash_cache(
             path.display()
         ));
     }
-    db.upsert_cached_sampled_hash(
-        &path_key,
-        fp.size_bytes,
-        fp.mtime_ns,
-        &fp.head_hash,
-        fp.sampled_blake3.as_deref().unwrap_or_default(),
-    )?;
+    db.cache_content_fingerprint(&path_key, &fp)?;
     Ok(fp)
 }
 
@@ -245,6 +239,8 @@ pub fn reconcile_queue_rescan_identities_with_skips(
             .copied()
             .filter(|fp| {
                 (fp.sampled_blake3.is_some() || fp.full_blake3.is_some())
+                    && !stat.volume_id.is_empty()
+                    && !stat.file_id.is_empty()
                     && fp.volume_id == stat.volume_id
                     && fp.file_id == stat.file_id
                     && fp.size_bytes == stat.size_bytes
@@ -260,7 +256,7 @@ pub fn reconcile_queue_rescan_identities_with_skips(
             reused.link_count = stat.link_count;
             (Ok(reused), false)
         } else if let Ok(Some((head_hash, sampled_blake3, full_blake3))) =
-            db.get_cached_content_hashes(&path_key, stat.size_bytes, stat.mtime_ns)
+            db.content_hashes_for_identity(&path_key, &stat)
         {
             let reused = SourceFingerprint {
                 volume_id: stat.volume_id,
@@ -1280,13 +1276,26 @@ fn ensure_full_blake3_for_path(
     if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
         return Err("Canceled while verifying duplicate files.".to_string());
     }
-    if let Ok(Some((_, _, Some(cached_full)))) =
-        db.get_cached_content_hashes(path_key, fp.size_bytes, fp.mtime_ns)
-    {
-        fp.full_blake3 = Some(cached_full);
-        return Ok(true);
-    }
     let path = Path::new(path_key);
+    let before = match capture_file_stat_identity(path) {
+        Ok(s) => s,
+        Err(_) => return Ok(false),
+    };
+    if before.volume_id != fp.volume_id
+        || before.file_id != fp.file_id
+        || before.size_bytes != fp.size_bytes
+        || before.mtime_ns != fp.mtime_ns
+    {
+        return Ok(false);
+    }
+    if let Ok(Some((head, sample, Some(cached_full)))) =
+        db.content_hashes_for_identity(path_key, &before)
+    {
+        if fp.head_hash == head && fp.sampled_blake3.as_deref() == Some(sample.as_str()) {
+            fp.full_blake3 = Some(cached_full);
+            return Ok(true);
+        }
+    }
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -1302,17 +1311,6 @@ fn ensure_full_blake3_for_path(
             hashed_files,
             cached_files,
         });
-    }
-    let before = match capture_file_stat_identity(path) {
-        Ok(s) => s,
-        Err(_) => return Ok(false),
-    };
-    if before.volume_id != fp.volume_id
-        || before.file_id != fp.file_id
-        || before.size_bytes != fp.size_bytes
-        || before.mtime_ns != fp.mtime_ns
-    {
-        return Ok(false);
     }
     let full_hash = match capture_full_blake3_for_path(path, cancel_flag, None) {
         Ok(h) => h,
@@ -1330,15 +1328,8 @@ fn ensure_full_blake3_for_path(
     {
         return Ok(false);
     }
-    let _ = db.upsert_cached_full_hash(
-        path_key,
-        fp.size_bytes,
-        fp.mtime_ns,
-        &fp.head_hash,
-        fp.sampled_blake3.as_deref().unwrap_or_default(),
-        &full_hash,
-    );
     fp.full_blake3 = Some(full_hash);
+    let _ = db.cache_content_fingerprint(path_key, fp);
     Ok(true)
 }
 
@@ -2282,6 +2273,113 @@ mod tests {
     }
 
     #[test]
+    fn changed_file_identity_never_inherits_a_cached_sample_or_full_hash() {
+        let (temp, db, _) = db();
+        let file = temp.path().join("clip.mp4");
+        let replacement = temp.path().join("different.mp4");
+        std::fs::write(&file, b"video-alpha").unwrap();
+        std::fs::write(&replacement, b"video-bravo").unwrap();
+        let mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(mtime))
+            .unwrap();
+        let key = crate::catalog::normalize_display_path(&file);
+        let mut old = capture_file_identity_with_hash_cache(&db, &file, None, None).unwrap();
+        old.full_blake3 = Some(capture_full_blake3_for_path(&file, None, None).unwrap());
+        db.cache_content_fingerprint(&key, &old).unwrap();
+        assert_eq!(
+            db.get_cached_content_hashes(&key, old.size_bytes, old.mtime_ns)
+                .unwrap()
+                .unwrap()
+                .2,
+            old.full_blake3
+        );
+
+        // Keep both physical objects alive to exclude inode-number recycling.
+        std::fs::rename(&file, temp.path().join("original.mp4")).unwrap();
+        std::fs::rename(replacement, &file).unwrap();
+        let live = capture_file_stat_identity(&file).unwrap();
+        assert_eq!(
+            (old.size_bytes, old.mtime_ns),
+            (live.size_bytes, live.mtime_ns)
+        );
+        assert_ne!(live.file_id, old.file_id);
+        assert!(db
+            .content_hashes_for_identity(&key, &live)
+            .unwrap()
+            .is_none());
+        let revised = capture_file_identity_with_hash_cache(&db, &file, None, None).unwrap();
+        assert_ne!(revised.sampled_blake3, old.sampled_blake3);
+        let cached = db
+            .content_hashes_for_identity(&key, &live)
+            .unwrap()
+            .unwrap();
+        assert_eq!(Some(cached.1), revised.sampled_blake3);
+        assert!(
+            cached.2.is_none(),
+            "prior full hash must not survive the sample update"
+        );
+        let other_volume = crate::platform::common::FileStatIdentity {
+            volume_id: "other-volume".into(),
+            ..live
+        };
+        assert!(db
+            .content_hashes_for_identity(&key, &other_volume)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn legacy_cache_rows_miss_until_a_verified_live_capture() {
+        let temp = tempfile::tempdir().unwrap();
+        // Recreate the pre-identity schema, then exercise the actual app migration.
+        let legacy = rusqlite::Connection::open(temp.path().join("media_shack.db")).unwrap();
+        legacy
+            .execute_batch(
+                "CREATE TABLE file_content_hash_cache (
+                 path TEXT PRIMARY KEY,
+                 size_bytes INTEGER NOT NULL,
+                 mtime_ns INTEGER NOT NULL,
+                 head_hash TEXT NOT NULL,
+                 sampled_blake3 TEXT NOT NULL,
+                 full_blake3 TEXT,
+                 updated_at INTEGER NOT NULL
+             );",
+            )
+            .unwrap();
+        let file = temp.path().join("legacy.mp4");
+        std::fs::write(&file, b"current video").unwrap();
+        let key = crate::catalog::normalize_display_path(&file);
+        let live = capture_file_stat_identity(&file).unwrap();
+        legacy
+            .execute(
+                "INSERT INTO file_content_hash_cache
+                (path, size_bytes, mtime_ns, head_hash, sampled_blake3, full_blake3, updated_at)
+             VALUES (?1,?2,?3,'stale head','stale sample','stale full',0)",
+                rusqlite::params![key, live.size_bytes as i64, live.mtime_ns],
+            )
+            .unwrap();
+        drop(legacy);
+        let db = Database::open(temp.path()).unwrap();
+        assert!(db
+            .content_hashes_for_identity(&key, &live)
+            .unwrap()
+            .is_none());
+        let fp = capture_file_identity_with_hash_cache(&db, &file, None, None).unwrap();
+        let hit = db
+            .content_hashes_for_identity(&key, &live)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit.0, fp.head_hash);
+        assert_ne!(hit.0, "stale head");
+        assert_eq!(Some(hit.1), fp.sampled_blake3);
+        assert!(hit.2.is_none());
+    }
+
+    #[test]
     fn hash_cache_reuses_sampled_blake3_when_stat_unchanged() {
         let (_temp, db, _) = db();
         let path = std::env::temp_dir().join(format!("queue-rescan-cache-{}.bin", Uuid::new_v4()));
@@ -2620,9 +2718,25 @@ mod tests {
         let tmp = root.join("tmp.mp4");
         std::fs::write(&a, b"content alpha").unwrap();
         std::fs::write(&b, b"content beta!").unwrap();
+        // Deterministic on coarse and nanosecond-resolution filesystems:
+        // neither path, size nor mtime distinguishes these swapped files.
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_400);
+        for file in [&a, &b] {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(file)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(time))
+                .unwrap();
+        }
         let fp_a = capture_file_identity_with_hash_cache(&db, &a, None, None).unwrap();
         let fp_b = capture_file_identity_with_hash_cache(&db, &b, None, None).unwrap();
 
+        assert_eq!(
+            (fp_a.size_bytes, fp_a.mtime_ns),
+            (fp_b.size_bytes, fp_b.mtime_ns)
+        );
+        assert_ne!(fp_a.file_id, fp_b.file_id);
         let mut job_a = job(&queue_id, &a, fp_a, JobStatus::Completed);
         job_a.status_reason = Some("history A".to_string());
         let mut job_b = job(&queue_id, &b, fp_b, JobStatus::Completed);

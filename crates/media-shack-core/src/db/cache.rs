@@ -77,37 +77,75 @@ impl Database {
         size_bytes: u64,
         mtime_ns: i64,
     ) -> Result<Option<(String, String, Option<String>)>, String> {
+        // Preserve this public convenience lookup, but never return a digest
+        // on metadata alone. Rescan callers already have the live stat below.
+        let Ok(live) = crate::platform::capture_file_stat_identity(std::path::Path::new(path))
+        else {
+            return Ok(None);
+        };
+        if live.size_bytes != size_bytes || live.mtime_ns != mtime_ns {
+            return Ok(None);
+        }
+        self.content_hashes_for_identity(path, &live)
+    }
+
+    pub(crate) fn content_hashes_for_identity(
+        &self,
+        path: &str,
+        live: &crate::platform::common::FileStatIdentity,
+    ) -> Result<Option<(String, String, Option<String>)>, String> {
+        if live.volume_id.is_empty() || live.file_id.is_empty() {
+            return Ok(None);
+        }
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.query_row(
             "SELECT head_hash, sampled_blake3, full_blake3
              FROM file_content_hash_cache
-             WHERE path = ?1 AND size_bytes = ?2 AND mtime_ns = ?3",
-            params![path, size_bytes as i64, mtime_ns],
+             WHERE path = ?1 AND size_bytes = ?2 AND mtime_ns = ?3
+               AND volume_id = ?4 AND file_id = ?5 AND sampled_blake3 <> ''",
+            params![
+                path,
+                live.size_bytes as i64,
+                live.mtime_ns,
+                live.volume_id,
+                live.file_id
+            ],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()
         .map_err(|e| e.to_string())
     }
 
-    pub fn upsert_cached_sampled_hash(
+    pub(crate) fn cache_content_fingerprint(
         &self,
         path: &str,
-        size_bytes: u64,
-        mtime_ns: i64,
-        head_hash: &str,
-        sampled_blake3: &str,
+        fp: &SourceFingerprint,
     ) -> Result<(), String> {
+        let Some(sample) = fp.sampled_blake3.as_deref().filter(|s| !s.is_empty()) else {
+            return Ok(());
+        };
+        if fp.volume_id.is_empty() || fp.file_id.is_empty() {
+            return Ok(());
+        }
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute(
-            "INSERT INTO file_content_hash_cache (path, size_bytes, mtime_ns, head_hash, sampled_blake3, full_blake3, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6)
+            "INSERT INTO file_content_hash_cache
+                (path, size_bytes, mtime_ns, head_hash, sampled_blake3, full_blake3, updated_at, volume_id, file_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(path) DO UPDATE SET
                  full_blake3 = CASE
-                     WHEN file_content_hash_cache.size_bytes = excluded.size_bytes
+                     WHEN excluded.full_blake3 IS NOT NULL THEN excluded.full_blake3
+                     WHEN file_content_hash_cache.volume_id = excluded.volume_id
+                      AND file_content_hash_cache.file_id = excluded.file_id
+                      AND file_content_hash_cache.size_bytes = excluded.size_bytes
                       AND file_content_hash_cache.mtime_ns = excluded.mtime_ns
+                      AND file_content_hash_cache.head_hash = excluded.head_hash
+                      AND file_content_hash_cache.sampled_blake3 = excluded.sampled_blake3
                      THEN file_content_hash_cache.full_blake3
                      ELSE NULL
                  END,
+                 volume_id = excluded.volume_id,
+                 file_id = excluded.file_id,
                  size_bytes = excluded.size_bytes,
                  mtime_ns = excluded.mtime_ns,
                  head_hash = excluded.head_hash,
@@ -115,48 +153,14 @@ impl Database {
                  updated_at = excluded.updated_at",
             params![
                 path,
-                size_bytes as i64,
-                mtime_ns,
-                head_hash,
-                sampled_blake3,
-                Utc::now().timestamp()
-            ],
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(())
-    }
-
-    pub fn upsert_cached_full_hash(
-        &self,
-        path: &str,
-        size_bytes: u64,
-        mtime_ns: i64,
-        head_hash: &str,
-        sampled_blake3: &str,
-        full_blake3: &str,
-    ) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        conn.execute(
-            "INSERT INTO file_content_hash_cache (path, size_bytes, mtime_ns, head_hash, sampled_blake3, full_blake3, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(path) DO UPDATE SET
-                 size_bytes = excluded.size_bytes,
-                 mtime_ns = excluded.mtime_ns,
-                 head_hash = excluded.head_hash,
-                 sampled_blake3 = CASE
-                     WHEN excluded.sampled_blake3 != '' THEN excluded.sampled_blake3
-                     ELSE file_content_hash_cache.sampled_blake3
-                 END,
-                 full_blake3 = excluded.full_blake3,
-                 updated_at = excluded.updated_at",
-            params![
-                path,
-                size_bytes as i64,
-                mtime_ns,
-                head_hash,
-                sampled_blake3,
-                full_blake3,
-                Utc::now().timestamp()
+                fp.size_bytes as i64,
+                fp.mtime_ns,
+                fp.head_hash,
+                sample,
+                fp.full_blake3,
+                Utc::now().timestamp(),
+                fp.volume_id,
+                fp.file_id
             ],
         )
         .map_err(|e| e.to_string())?;

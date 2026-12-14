@@ -736,6 +736,8 @@ impl Database {
              );
              CREATE TABLE IF NOT EXISTS file_content_hash_cache (
                  path TEXT PRIMARY KEY,
+                 volume_id TEXT,
+                 file_id TEXT,
                  size_bytes INTEGER NOT NULL,
                  mtime_ns INTEGER NOT NULL,
                  head_hash TEXT NOT NULL,
@@ -839,6 +841,16 @@ impl Database {
         );
         let _ = conn.execute(
             "ALTER TABLE file_content_hash_cache ADD COLUMN full_blake3 TEXT",
+            [],
+        );
+        // Do not backfill identity from the current path: it may now name
+        // different bytes. Legacy rows miss until a fresh, verified capture.
+        let _ = conn.execute(
+            "ALTER TABLE file_content_hash_cache ADD COLUMN volume_id TEXT",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE file_content_hash_cache ADD COLUMN file_id TEXT",
             [],
         );
         let _ = conn.execute(
