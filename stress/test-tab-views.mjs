@@ -24,6 +24,14 @@ await page.route("**/stress/mock-tauri.js", async (intercept) => {
   const response = await intercept.fetch();
   const call = `
     const audit = window.tabAudit ??= { delay: 0, writes: [], activeWrites: 0, maxWrites: 0 };
+    if (command === "edit_analyze_merge") {
+      // Generic mock acknowledgments are not MergePreflightReport objects.
+      // These paths are synthetic and must never be passed to a disk writer.
+      return { clips: [], all_compatible: false, all_mpeg_ts: false,
+        recommended_mode: "auto", recommended_container: "mkv", suggested_output_path: "",
+        total_duration_secs: 0, total_bytes: 0, warnings: [],
+        blocking_errors: ["Synthetic preview: source clips are not mounted."] };
+    }
     if (command === "get_snapshot") {
       const result = structuredClone(snapshot);
       result.jobs = jobs.filter((j) => j.queue_id === result.active_queue_id);
@@ -132,6 +140,29 @@ try {
   await tab("main");
   assert.equal(await queueRow("stress").getAttribute("data-job-id"), onSecond);
   console.log("PASS: 1,000 queued rows, 500 per page; returning to page two");
+  // A new page load keeps each resource's saved preferences but drops the
+  // transient selection, queue subview, and earlier fixture notifications.
+  await page.goto(route + "&workspaces=1");
+  for (const mode of ["explore", "playground", "edit", "organize", "repair", "encode"]) {
+    const button = '[data-tab-mode="' + mode + '"]';
+    await first(button).click();
+    await first(button + '[aria-selected="true"]').waitFor();
+    if (mode === "edit") {
+      await page.getByText("Synthetic preview: source clips are not mounted.").first().waitFor();
+      assert(await page.getByRole("button", { name: /^Merge [0-9]+ Clips/ }).first().isDisabled());
+    }
+    assert.equal(await page.locator(".toast:visible").count(), 0, mode);
+  }
+  await first("#btn-status-bg-tasks").click();
+  const tasks = first('[aria-label="Background tasks manager"]');
+  await tasks.waitFor();
+  await tasks.press("Escape");
+  await first("#btn-status-messages").click();
+  await page.getByText(/No messages yet/).first().waitFor();
+  await first('[aria-label="Close Message Center"]').click();
+  await first("#btn-open-settings-tab").click();
+  await first('[aria-label="Close Settings tab"]').waitFor();
+  console.log("PASS: all six modes, blocked Edit preflight, Tasks, quiet Message Center and Settings");
   assert.deepEqual(errors, []);
 } finally {
   await browser.close();

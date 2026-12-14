@@ -263,6 +263,26 @@ fn native_real_encode_review_inspect_and_requeue() {
     assert_eq!(std::fs::read(&source).unwrap(), source_bytes);
     assert_eq!(backend.get_job(&done.id).unwrap().unwrap().recipe.crf, 26);
     eprintln!("original and first output unchanged; re-queue produced an independently verified second output");
+    // Render all populated resource modes against the same disposable real
+    // queue. These are navigation checks, not authorizations for other jobs.
+    for (key, mode) in [
+        ("mode-Explore", TabType::Explore),
+        ("mode-Playground", TabType::Playground),
+        ("mode-Edit", TabType::Edit),
+        ("mode-Organize", TabType::Organize),
+        ("mode-Repair", TabType::Repair),
+        ("mode-Transcode", TabType::Encode),
+    ] {
+        click(cx, key);
+        tick(cx);
+        view.update(cx, |app, _| {
+            assert_eq!(app.active_queue_id(), q.id);
+            assert_eq!(app.active_tab().unwrap().tab_type, mode);
+        });
+        assert_eq!(jobs().len(), 2);
+        eprintln!("mounted {key} on the same queue");
+    }
+    assert_eq!(std::fs::read(&source).unwrap(), source_bytes);
     drop(context);
     // This ignored test runs as a dedicated process because the application
     // scheduler owns background threads until process exit.
