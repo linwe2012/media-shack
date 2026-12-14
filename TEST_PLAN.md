@@ -190,6 +190,40 @@ For each requested change report **Implemented**, **Already present** or **Open*
 
 Include the shortest reproduction and exact visible error for failures. For an apparent stall, give two timestamped observations and whether the window accepted another action. Preserve the remaining evidence after an unexpected file mutation and continue independent cases using fresh copies. A source-code trace or a component reproduction can explain a failure. Record a desktop pass only after observing that edition on that build.
 
+### Playground experiments and rescan identity (post-v0.4.75)
+
+Cloud Linux, isolated app data and generated clips only. Playground code:
+`0207a9b`, `f193a09`, `c263ad9`, `d112c52`. Cache correction: `4c0e078`.
+
+| Entry point | Acceptance evidence |
+| --- | --- |
+| Tauri production Svelte in Chromium, **in-memory IPC** | Direct and modal Forward activated the selected source in the same queue; the independent picker could add a second clip. Returning with an existing or new source retained the comparison. Saved preset, three axes, keyboard codec selection, frozen per-clip requests, stale/early events, Stop during startup, unavailable input and excessive selection were exercised. Six Playground and six desktop scenarios passed. This does **not** exercise Tauri's native command transport. |
+| GPUI offscreen controls → SQLite → FFmpeg/ffprobe | Imported three synthetic clips through the file-picker completion callback. Forward activated B, and the queue picker added A. A 24-variant request launched nothing. Three CRFs × two bit depths × one effort × two clips produced 12 actual HEVC files, 40 frames each. Both clip results retained the saved preset's unswept settings despite edits during the run. AV1 Film Grain produced a 40-frame SVT-AV1 file. Run Current and Run All stayed within 820 × 520. Stop did not start the next clip. The source bytes and queue records were unchanged. A separate encode → Review → Inspect → preset → requeue workflow also passed. |
+| Rescan and cleanup | On `741ee8d`, swapping equal-length files could attach history to the old path. Before the fix (`d112c52`), repeated swap checks failed 16/16 across two Linux filesystems. With `4c0e078` the regression forces equal timestamps and passed 16/16. Changing the file or volume identity misses the cache, a stale full hash is not retained, and a real old-schema SQLite row misses until fresh capture. All 32 rescan and 12 cleanup cases passed. No destructive operation was inferred from the old history mismatch. |
+
+The experiment limits are four axes, eight clips, 16 variants per clip and 64
+outputs total. Exceeding a limit must not run a truncated subset. The rescan
+cache now checks volume and file identity in addition to path, size and mtime;
+it is not a new full-file integrity check for in-place edits that restore those
+attributes and does not repair previously misattributed histories.
+
+Reproduction:
+- Build with `npm run build`, start `STRESS_PORT=4494 python3 stress/server.py`,
+  then run `node stress/test-playground.mjs` and `node stress/test-tab-views.mjs`
+  with `playwright-core` resolvable and `CHROME_PATH` set.
+- With FFmpeg (libx264, libx265, libsvtav1) and ffprobe available, run
+  `cargo test -p media-shack-gpui --features queue-benchmark native_real_playground -- --ignored --test-threads=1 --nocapture`
+  and repeat with `native_real_encode` in place of `native_real_playground`.
+  These debug GPUI harnesses use offscreen windows, not a physical desktop.
+- Run `cargo test -p media-shack-core -p media-shack-gpui --features queue-benchmark -- --test-threads=1`.
+  Use disposable directories on the same filesystem for `TMPDIR` and
+  `XDG_DATA_HOME` on Linux so the recoverable Trash fixture can operate.
+  Core: 247 passed, 8 ignored. GPUI: 50 passed, 4 ignored. The two real
+  workflows above were run separately from the default suite.
+
+Physical OS file dialogs, native WebView, installed macOS/Windows builds
+and visual playback quality were not checked in this pass.
+
 ### 0.4.0 queue and comparison checks
 
 | Edition | Fixture and action | Observed |
