@@ -377,6 +377,7 @@ impl MediaShackApp {
                                 el.child(
                                     div()
                                         .id("btn-start-queue")
+                                        .debug_selector(|| "btn-start-queue".into())
                                         .flex()
                                         .items_center()
                                         .gap(px(5.0))

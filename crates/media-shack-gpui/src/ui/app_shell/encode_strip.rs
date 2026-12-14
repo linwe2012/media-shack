@@ -852,6 +852,7 @@ impl MediaShackApp {
                         el.child(
                             div()
                                 .id("btn-strip-review")
+                                .debug_selector(|| "btn-strip-review".into())
                                 .flex()
                                 .items_center()
                                 .gap(px(5.0))

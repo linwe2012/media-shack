@@ -942,6 +942,7 @@ impl MediaShackApp {
                         el.child(
                             div()
                                 .id(SharedString::from(format!("qp-rec-{row_i}")))
+                                .debug_selector(|| format!("recipe-for-{}", job.id))
                                 .w(px(cols.recipe))
                                 .flex_shrink_0()
                                 .overflow_hidden()

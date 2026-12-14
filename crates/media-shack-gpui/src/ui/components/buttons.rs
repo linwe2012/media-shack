@@ -48,8 +48,10 @@ pub fn modal_btn(
     primary: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    let id = id.into();
     div()
-        .id(id.into())
+        .id(id.clone())
+        .debug_selector(|| id.to_string())
         .flex_shrink_0()
         .whitespace_nowrap()
         .px(px(12.0))

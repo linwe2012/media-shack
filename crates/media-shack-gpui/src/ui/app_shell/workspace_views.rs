@@ -821,6 +821,7 @@ impl MediaShackApp {
                                             .child(
                                                 div()
                                                     .id(SharedString::from(format!("chk-{id}")))
+                                                    .debug_selector(|| format!("chk-{id}"))
                                                     .w(px(18.0))
                                                     .h(px(18.0))
                                                     .flex()

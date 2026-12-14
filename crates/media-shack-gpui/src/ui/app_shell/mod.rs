@@ -11,6 +11,8 @@ mod navigation;
 mod table_views;
 #[cfg(all(test, feature = "queue-benchmark", debug_assertions))]
 mod navigation_render_tests;
+#[cfg(all(test, feature = "queue-benchmark", debug_assertions))]
+mod workflow_render_tests;
 mod playground_view;
 mod posters;
 mod settings_view;

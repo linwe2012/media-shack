@@ -632,6 +632,7 @@ impl MediaShackApp {
                                                             "je-preset-{}",
                                                             pr.id
                                                         )))
+                                                        .debug_selector(|| format!("je-preset-{}", pr.id))
                                                         .flex()
                                                         .items_center()
                                                         .gap(px(4.0))
