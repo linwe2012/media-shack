@@ -705,7 +705,8 @@ test('Forward originals opens this Transcode tab, not another queue; explicit de
   const jobs = ['first', 'second'].map(id => ({ id, queue_id: q.id, source_path: '/' + id, input_bytes: 10 }));
   const checkedJobIds = new Set(['first']);
   const calls = [];
-  let selection, footer;
+  let selection, footer, anchor;
+  let cachedChecks = [...checkedJobIds];
   const ctx = {
     getSnapshot: () => ({ queues: [q, other], jobs }),
     activeQueue: () => q, activeQueueJobs: () => jobs,
@@ -722,7 +723,10 @@ test('Forward originals opens this Transcode tab, not another queue; explicit de
     setActiveEncodeSubView: (queue, view) => assert.equal(view, 'list'),
     setSelectedJobId: id => { selection = id; },
     persistCheckedJobsForQueue: id => assert.equal(id, q.id),
-    renderWorkspace() {}, renderActionBar() {}, renderSidebar() {}, setSidebarMode() {},
+    setLastCheckedJobId: id => { anchor = id; },
+    setEncodeRowsCache: cache => { cachedChecks = cache; },
+    renderWorkspace() { cachedChecks ??= [...checkedJobIds]; },
+    renderActionBar() {}, renderSidebar() {}, setSidebarMode() {},
     invoke: async (action, payload) => calls.push({ action, payload }),
   };
   const ctrl = createImportController(ctx);
@@ -731,6 +735,8 @@ test('Forward originals opens this Transcode tab, not another queue; explicit de
   await Promise.all([footer(), footer()]);
   assert.equal(q.tab_type, 'encode');
   assert.equal(selection, 'second');
+  assert.equal(anchor, 'second');
+  assert.deepEqual(cachedChecks, ['second']);
   assert.deepEqual([...checkedJobIds], ['second']);
   assert.equal(calls.length, 0);
   assert.equal(chromeState.modal, null);

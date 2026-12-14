@@ -205,6 +205,31 @@ try {
   await forward(1, false, 24);
   await pg.getByRole("alert").filter({ hasText: "Synthetic offline source" }).waitFor();
   assert(await perClip.isDisabled());
+  // Start with a mounted Transcode table so Forward must also refresh row
+  // flags, not just update the selected-id set and the toolbar count.
+  await page.goto(route);
+  await rows.first().waitFor();
+  const activeQueue = () => page.locator(".tab-item.active").first().getAttribute("data-tab-qid");
+  const before = await activeQueue();
+  await mode("explore");
+  const target = page.locator("#explore-rows-list [data-job-id]:visible").nth(3);
+  await target.click({ position: { x: 3, y: 6 } });
+  const jobId = await target.getAttribute("data-job-id");
+  await page.locator("#btn-forward-tab").click();
+  const forwardModal = page.locator(".modal-box:visible");
+  assert.equal(await forwardModal.getByRole("radio", { name: /This tab/ }).getAttribute("aria-checked"), "true");
+  await forwardModal.getByRole("button", { name: "Forward", exact: true }).click();
+  await forwardModal.waitFor({ state: "hidden" });
+  await rows.first().waitFor();
+  assert.equal(await activeQueue(), before);
+  assert.equal(await page.evaluate(() => window.pgAudit.forwards), 0);
+  const checkedRows = () => rows.evaluateAll(items => items.filter(row =>
+    row.querySelector('input[type="checkbox"]')?.checked).map(row => row.dataset.jobId));
+  assert.deepEqual(await checkedRows(), [jobId]);
+  assert.equal(await page.locator("#queue-rows .tc-row.selected").getAttribute("data-job-id"), jobId);
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.deepEqual(await checkedRows(), [jobId]);
+  console.log("PASS: Explore → Transcode reuses the tab and checks and highlights the exact row on the mounted table");
   assert.deepEqual(errors, []);
   console.log("PASS: unavailable source remains visible, warned and not silently replaced by another file");
 } catch (err) {

@@ -484,6 +484,10 @@ export function createImportController(ctx: AppContext): ImportController {
             jobIds.forEach((id) => ctx.checkedJobIds.add(id));
             ctx.persistCheckedJobsForQueue(q.id);
             ctx.setSelectedJobId(jobIds[0]);
+            ctx.setLastCheckedJobId(jobIds.at(-1) ?? null);
+            // The optimistic mode switch may have mounted rows with the previous
+            // selection. A visibility-only cache hit would keep their old flags.
+            ctx.setEncodeRowsCache(null);
             ctx.setSidebarMode("setup");
             ctx.renderWorkspace();
             ctx.renderActionBar();
