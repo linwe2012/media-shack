@@ -37,6 +37,18 @@ await page.route("**/stress/mock-tauri.js", async (intercept) => {
       result.jobs = jobs.filter((j) => j.queue_id === result.active_queue_id);
       result.tab_job_summaries = Object.fromEntries(queues.map(q => [q.id, buildTabSummary(q.id, jobs.filter(j => j.queue_id === q.id))]));
       result.ui_filters = { tabs: JSON.parse(sessionStorage.getItem("auditFilters") || "{}") };
+
+      if (new URLSearchParams(location.search).has("galleryAudit")) {
+        result.queues[1].name = "Shared source sample with a very long queue name and details";
+        result.jobs = structuredClone(jobs);
+        for (const job of result.jobs.slice(0, 25)) {
+          job.status = "completed";
+          job.completed_at = 1700001000;
+          job.output_bytes = 3333;
+          job.full_decode_verified = true;
+        }
+        result.ui_filters = { tabs: {} };
+      }
       if (audit.delay) await new Promise(resolve => setTimeout(resolve, audit.delay));
       return result;
     }
@@ -163,6 +175,59 @@ try {
   await first("#btn-open-settings-tab").click();
   await first('[aria-label="Close Settings tab"]').waitFor();
   console.log("PASS: all six modes, blocked Edit preflight, Tasks, quiet Message Center and Settings");
+
+  // A 1400px window with an open setup sidebar produces *narrower* cards
+  // than a single-column 820px window. Exercise completed-row actions on both.
+  await page.setViewportSize({ width: 1400, height: 800 });
+  await page.goto(route + "&galleryAudit=1");
+  await first('#btn-enc-view-gallery').click();
+  const card = first('.tc-gallery-card[data-job-id="stress-000001"]');
+  const actions = card.locator('.tc-gallery-actions');
+  const menu = actions.locator('[role=menu]');
+  const more = actions.locator('.qp-row-menu-trigger');
+  const badge = card.locator('.tc-gallery-sub > .badge');
+  await badge.waitFor();
+  assert.match(await badge.getAttribute("title"), /^Shared source sample/);
+  let seenNarrow = false;
+  for (const width of [1400, 820, 1040, 1400]) {
+    await page.setViewportSize({ width, height: 800 });
+    await page.waitForFunction(() => {
+      const track = document.querySelector('.tc-gallery-actions');
+      return track?.querySelector('button[title^="Replace"]') && track.clientWidth > 140;
+    });
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    const bounds = await card.evaluate((article) => {
+      const bar = article.querySelector('.tc-gallery-actions');
+      const rect = bar.getBoundingClientRect();
+      const info = article.querySelector('.tc-gallery-sub');
+      const problems = [...bar.querySelectorAll('button')].filter(b => {
+        const r = b.getBoundingClientRect();
+        return r.left < rect.left - 1 || r.right > rect.right + 1 ||
+          r.width < 24 || r.height < 24 || !b.contains(document.elementFromPoint(r.x+r.width/2, r.y+r.height/2));
+      }).map(b => b.title);
+      return { width: rect.width, problems, overflow: info.scrollWidth - info.clientWidth };
+    });
+    assert.deepEqual(bounds.problems, [], JSON.stringify(bounds));
+    assert.equal(bounds.overflow, 0);
+    seenNarrow ||= bounds.width < 240;
+    await more.focus();
+    await page.keyboard.press('Enter');
+    await menu.waitFor();
+    assert(await menu.evaluate(m => m.contains(document.activeElement)));
+    const all = (await actions.locator('button').allTextContents()).map(t => t.trim());
+    for (const label of ['Delta','Show','Replace']) {
+      assert.equal(all.filter(t => t === label).length, 1, JSON.stringify(all));
+    }
+    assert(await menu.evaluate(m => [...m.querySelectorAll('button')].every(b => {
+      const r = b.getBoundingClientRect();
+      return b.contains(document.elementFromPoint(r.x+r.width/2, r.y+r.height/2));
+    })), "menu item occluded");
+    await page.keyboard.press('End');
+    await page.keyboard.press('Escape');
+    assert(await more.evaluate(trigger => document.activeElement === trigger));
+  }
+  assert(seenNarrow);
+  console.log("PASS: completed Gallery cards, long shared badges, keyboard menu and action hit-testing across resizes");
   assert.deepEqual(errors, []);
 } finally {
   await browser.close();

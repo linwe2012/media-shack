@@ -88,6 +88,14 @@
   let tableElement: HTMLTableElement | undefined = $state();
   // One observed header, not one layout read or observer per media row.
   let actionWidth = $state(300);
+  // Observe the grid once, not every virtual card. Match the auto-fill
+  // fallback (236px cards, 12px gap) and explicit virtual-grid columns.
+  let galleryGridWidth = $state(0);
+  let galleryActionWidth = $derived.by(() => {
+    const cols = galleryCols || Math.max(1, Math.floor((galleryGridWidth + 12) / 248));
+    const card = (galleryGridWidth - (cols - 1) * 12) / cols;
+    return Math.max(0, Math.floor(card) - 22); // card borders + body padding
+  });
   let hasVisibleRows = $derived(rows.some((row) => row.visible));
   let hasSelectableVisible = $derived(rows.some((row) => row.data.selectable && row.visible));
 
@@ -420,7 +428,7 @@
     {#if virtualTopPx > 0}
       <div class="tc-virtual-gallery-spacer" style:height={`${virtualTopPx}px`} aria-hidden="true"></div>
     {/if}
-    <div class="tc-gallery-grid" style:grid-template-columns={galleryCols > 0 ? `repeat(${galleryCols}, minmax(0, 1fr))` : undefined}>
+    <div class="tc-gallery-grid" bind:clientWidth={galleryGridWidth} style:grid-template-columns={galleryCols > 0 ? `repeat(${galleryCols}, minmax(0, 1fr))` : undefined}>
       {#each rows as state (state.id)}
         {@const row = state.data}
         {@const progress = row.progress}
@@ -434,6 +442,7 @@
               </div>
             </div>
           {:else}
+            {@const plan = planVideoActions(row, galleryActionWidth)}
             {@const badgeLabel = row.selectionBadge ? (state.checked ? 'Selected' : 'Ready') : row.status}
             <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
             <article
@@ -452,7 +461,7 @@
                 props.onSelect(row.id);
               }}
               onkeydown={(event) => {
-                if (event.key === 'Enter') props.onSelect(row.id);
+                if (event.key === 'Enter' && event.target === event.currentTarget) props.onSelect(row.id);
               }}
             >
               <div class="tc-gallery-thumb" title={row.posterError ? `Preview unavailable: ${row.posterError}` : undefined}>
@@ -500,7 +509,7 @@
                   <strong>{row.size}</strong>
                   <span>·</span>
                   <span>{row.bitrate}</span>
-                  {#if row.shared}<span class="badge badge-warn" style="margin-left:auto;">{row.shared}</span>{/if}
+                  {#if row.shared}<span class="badge badge-warn" title={row.shared}>{row.shared}</span>{/if}
                 </div>
                 {#if progress}
                   <div class="tabular-nums" style="margin-top:4px;">
@@ -508,29 +517,30 @@
                     <ProgressBar pct={progress.percent} height={4} style="margin-top:2px;" ariaLabel={progress.summary} />
                   </div>
                 {/if}
-                <div class="tc-gallery-actions">
-                  {#each row.actions.filter((a) => a.id !== 'remove') as action (action.id)}
-                    <button type="button" class={action.className} title={action.title} aria-label={action.title} disabled={Boolean(action.disabled)} onclick={() => { if (!action.disabled) runGuardedAction(row.id, action.id); }}>
+                <div class="tc-gallery-actions tc-row-actions">
+                  {#each plan.inline as { action, width } (action.id)}
+                    <button type="button" class={action.className} style:width={width + 'px'} title={action.title} aria-label={action.title} disabled={Boolean(action.disabled)} onclick={() => { if (!action.disabled) runGuardedAction(row.id, action.id); }}>
                       {#if action.id === 'reveal-source'}
                         <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" /></svg>
-                      {:else}{action.label}{/if}
+                      {:else}{action.shortLabel ?? action.label}{/if}
                     </button>
                   {/each}
-                  {#if row.overflowActions && row.overflowActions.length > 0}
+                  {#if plan.overflow.length > 0}
                     <div class="qp-row-menu-wrap">
                       <button type="button" class="btn btn-sm btn-ghost qp-row-menu-trigger" aria-haspopup="menu" aria-expanded={openMenuRowId === row.id} aria-label={`More actions for ${row.name}`} title="More actions" onclick={(event) => { event.stopPropagation(); toggleRowMenu(row.id, event.currentTarget); }}>⋯</button>
                       {#if openMenuRowId === row.id}
                         <div class="qp-row-menu is-fixed" role="menu" use:positionMenu>
-                          {#each row.overflowActions as action (action.id)}
-                            <button type="button" role="menuitem" class="qp-row-menu-item" class:is-danger={action.id === 'remove'} title={action.title} onclick={(event) => { event.stopPropagation(); closeMenu(); runGuardedAction(row.id, action.id); }}>{action.label}</button>
+                          {#each plan.overflow as action (action.id)}
+                            <button type="button" role="menuitem" class="qp-row-menu-item" class:is-danger={action.id === 'delete-source' || action.id === 'remove'} title={action.title} disabled={Boolean(action.disabled)} onclick={(event) => { event.stopPropagation(); closeMenu(); if (!action.disabled) runGuardedAction(row.id, action.id); }}>{action.label}</button>
                           {/each}
                         </div>
                       {/if}
                     </div>
                   {/if}
-                  {#each row.actions.filter((a) => a.id === 'remove') as action (action.id)}
+                  {#if plan.remove}
+                    {@const action = plan.remove}
                     <button type="button" class={action.className} title={action.title} aria-label={action.title} disabled={Boolean(action.disabled)} onclick={() => { if (!action.disabled) runGuardedAction(row.id, action.id); }}>{action.label}</button>
-                  {/each}
+                  {/if}
                 </div>
               </div>
             </article>

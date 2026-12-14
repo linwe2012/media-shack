@@ -491,6 +491,18 @@
   color: var(--text-muted);
 }
 
+.tc-gallery-sub > .badge {
+  display: block;
+  min-width: 0;
+  margin-left: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tc-gallery-sub > :not(.badge) {
+  flex: none;
+}
+
 .tc-gallery-actions {
   display: flex;
   align-items: center;
@@ -502,13 +514,16 @@
   min-width: 0;
 }
 
-.tc-gallery-actions > .btn,
-.tc-gallery-actions .qp-row-menu-trigger {
+.tc-gallery-actions.tc-row-actions .btn.btn-sm {
   height: 24px;
-  padding: 0 6px;
   font-size: 11px;
   white-space: nowrap;
-  flex-shrink: 0;
+}
+
+/* A fixed menu can overlap the next card's thumbnail overlays. */
+.tc-gallery-card:has(.qp-row-menu.is-fixed),
+.tc-gallery-body > .tc-gallery-actions:has(.qp-row-menu.is-fixed) {
+  z-index: 3;
 }
 
 .tc-filter-empty {
