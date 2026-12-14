@@ -1,3 +1,4 @@
+use crate::ui::components::motion::{Entrance, Motion};
 use gpui_kit::component::scroll::ScrollableElement;
 use super::filters::ColFilterColumn;
 use super::helpers::*;
@@ -2269,6 +2270,7 @@ impl MediaShackApp {
                             ),
                     ),
             )
+            .enter("ms-status-notice", Motion::Notice)
             .into_any_element()
     }
 

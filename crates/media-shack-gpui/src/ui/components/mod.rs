@@ -8,6 +8,7 @@
 
 pub mod buttons;
 pub mod menus;
+pub mod motion;
 pub mod progress;
 pub mod segmented;
 pub mod surfaces;

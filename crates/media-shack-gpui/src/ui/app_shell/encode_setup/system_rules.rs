@@ -1,3 +1,4 @@
+use crate::ui::components::motion::{Entrance, Motion};
 use super::super::MediaShackApp;
 use crate::models::{ErrorPolicy, ProcessPriority, QueueTab};
 use crate::ui::components::*;
@@ -426,7 +427,8 @@ impl MediaShackApp {
                                         .child("Full A/V decode verify"),
                                 )
                                 .child(render_toggle_pill(tab.full_decode_verify)),
-                        ),
+                        )
+                        .enter("ms-advanced-drawer", Motion::Sidebar),
                 )
             })
     }

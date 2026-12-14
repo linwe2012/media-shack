@@ -175,7 +175,11 @@ fn run_workflow(playground: bool) {
     let mut context = TestAppContext::build(TestDispatcher::new(0), None);
     context.update(|cx| {
         gpui_kit::init(cx);
+        // Exercise the same mounted controls with the two system preferences.
+        cx.set_reduce_motion(playground);
         crate::ui::theme::apply_warm_charcoal_theme(cx);
+        assert_eq!(cx.reduce_motion(), playground);
+        assert!(crate::ui::typography::available(cx));
     });
     let mut mounted = None;
     let (_, cx) = context.add_window_view(|window, cx| {

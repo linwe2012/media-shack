@@ -22,6 +22,7 @@ pub fn toolbar_control_btn(id: impl Into<ElementId>, active: bool) -> Stateful<D
         .h(px(CTRL_BAR_HEIGHT))
         .rounded(px(CTRL_BAR_RADIUS))
         .cursor_pointer()
+        .active(|s| s.opacity(0.90))
         .border_1()
         .border_color(if active {
             Palette::accent_border()
@@ -49,7 +50,7 @@ pub fn modal_btn(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let id = id.into();
-    div()
+    let button = div()
         .id(id.clone())
         .debug_selector(|| id.to_string())
         .flex_shrink_0()
@@ -77,7 +78,8 @@ pub fn modal_btn(
             Palette::text()
         })
         .on_click(on_click)
-        .child(label.into())
+        .child(label.into());
+    super::motion::PressFeedback(id, button)
 }
 
 /// Compact icon + label pill action button used in inspector / detail headers.
@@ -88,8 +90,9 @@ pub fn detail_pill_btn(
     primary: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    div()
-        .id(id)
+    let id = id.into();
+    let button = div()
+        .id(id.clone())
         .flex()
         .items_center()
         .gap(px(4.0))
@@ -126,7 +129,8 @@ pub fn detail_pill_btn(
                 Palette::muted()
             },
         ))
-        .child(label.into())
+        .child(label.into());
+    super::motion::PressFeedback(id, button)
 }
 
 /// Unified segmented `Files | Folder` add-media control shared by the Action Bar

@@ -1,0 +1,50 @@
+/* Match GPUI components/motion.rs. No transitions on geometry, scroll owners,
+   scrubbers, mode switches or virtualized rows. Motion is decoration only. */
+:root {
+  --motion-menu: 110ms;
+  --motion-press: 150ms;
+  --motion-notice: 180ms;
+  --motion-sidebar: 240ms;
+  --motion-card: 340ms;
+  --motion-ease: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  :is(.ms-dropdown-menu, .qp-row-menu, .status-bar-encode-popover,
+      .status-bg-tasks-popover, .status-message-center-popover, .status-bar-lineage-popover) {
+    animation: ms-menu-in var(--motion-menu) var(--motion-ease);
+  }
+  /* Move ink only, never the menu, button or notification's hit region. */
+  :is(.ms-dropdown-menu, .qp-row-menu) > button > svg {
+    animation: ms-menu-ink var(--motion-menu) var(--motion-ease);
+  }
+  .toast-item {
+    animation: ms-notice-in var(--motion-notice) var(--motion-ease);
+  }
+  .toast-item .toast-msg {
+    animation: ms-notice-ink var(--motion-notice) var(--motion-ease);
+  }
+  .sidebar-body .accordion-body:not(.hidden) {
+    animation: ms-sidebar-in var(--motion-sidebar) var(--motion-ease);
+  }
+  .settings-card {
+    animation: ms-card-in var(--motion-card) var(--motion-ease);
+  }
+  .btn {
+    transition-property: background-color, border-color, color, box-shadow, opacity;
+    transition-duration: var(--motion-press);
+    transition-timing-function: var(--motion-ease);
+  }
+  .btn:active:not(:disabled) { opacity: 0.90; }
+  .btn > svg:only-child {
+    transition: scale var(--motion-press) var(--motion-ease);
+  }
+  .btn:active:not(:disabled) > svg:only-child { scale: 0.96; }
+}
+
+@keyframes ms-menu-in { from { opacity: 0.80; } }
+@keyframes ms-menu-ink { from { scale: 0.97; } }
+@keyframes ms-notice-in { from { opacity: 0.78; } }
+@keyframes ms-notice-ink { from { transform: translateY(2px) scale(0.99); } }
+@keyframes ms-sidebar-in { from { opacity: 0.76; } }
+@keyframes ms-card-in { from { opacity: 0.88; } }

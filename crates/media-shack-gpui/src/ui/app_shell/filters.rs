@@ -1,3 +1,4 @@
+use crate::ui::components::motion::{Entrance, Motion};
 use gpui_kit::component::Sizable;
 use super::helpers::*;
 use super::state::*;
@@ -3582,7 +3583,7 @@ impl MediaShackApp {
             }
         }
 
-        menu.into_any_element()
+        menu.enter("ms-column-filter-menu", Motion::Menu).into_any_element()
     }
 }
 
