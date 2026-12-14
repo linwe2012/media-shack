@@ -11,3 +11,4 @@ pub mod slider;
 pub mod taskbar_progress;
 pub mod tasks_view;
 pub mod theme;
+pub mod typography;

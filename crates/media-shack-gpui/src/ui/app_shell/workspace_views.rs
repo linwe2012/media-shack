@@ -1059,6 +1059,7 @@ impl MediaShackApp {
                                                 .whitespace_nowrap()
                                                 .text_size(cell_fs)
                                                 .text_color(Palette::muted())
+                                                .font_features(crate::ui::typography::numeric())
                                                 .child(dur),
                                         )
                                     })
@@ -1074,6 +1075,7 @@ impl MediaShackApp {
                                                 .text_size(cell_fs)
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(Palette::text())
+                                                .font_features(crate::ui::typography::numeric())
                                                 .child(size_str),
                                         )
                                     })
@@ -1088,6 +1090,7 @@ impl MediaShackApp {
                                                 .whitespace_nowrap()
                                                 .text_size(cell_fs)
                                                 .text_color(Palette::muted())
+                                                .font_features(crate::ui::typography::numeric())
                                                 .child(br),
                                         )
                                     })

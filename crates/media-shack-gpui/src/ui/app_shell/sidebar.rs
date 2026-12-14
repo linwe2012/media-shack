@@ -38,6 +38,7 @@ impl MediaShackApp {
         div()
             .flex()
             .flex_col()
+            .text_size(px(crate::ui::typography::SIDEBAR))
             .w(px(336.0))
             .h_full()
             .bg(Palette::surface())

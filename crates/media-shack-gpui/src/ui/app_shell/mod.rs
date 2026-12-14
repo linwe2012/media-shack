@@ -2215,6 +2215,9 @@ impl Render for MediaShackApp {
         }
         self.sync_taskbar_progress(window);
         div()
+            .when(crate::ui::typography::available(cx), |root| {
+                root.font(crate::ui::typography::interface())
+            })
             .relative()
             .flex()
             .flex_col()

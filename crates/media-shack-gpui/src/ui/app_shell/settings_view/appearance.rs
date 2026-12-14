@@ -165,7 +165,8 @@ impl SettingsView {
                                     )
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_size(px(crate::ui::typography::BODY))
+                                            .line_height(relative(crate::ui::typography::PROSE_LEADING))
                                             .text_color(Palette::muted())
                                             .child("Changes apply immediately and are saved automatically."),
                                     ),

@@ -76,16 +76,16 @@
 
 .settings-card-title {
   margin: 0;
-  font-size: 14px;
-  font-weight: 650;
+  font-size: var(--ui-body);
+  font-weight: 600;
   letter-spacing: -0.01em;
   line-height: 1.3;
 }
 
 .settings-card-sub {
-  font-size: 12px;
+  font-size: var(--ui-body);
   margin-top: 2px;
-  line-height: 1.4;
+  line-height: var(--ui-prose-leading);
 }
 
 .settings-divider {
@@ -137,8 +137,8 @@
 .settings-section-kicker {
   margin-top: 12px;
   margin-bottom: 2px;
-  font-size: 10.5px;
-  font-weight: 700;
+  font-size: var(--ui-section);
+  font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.06em;
   color: var(--muted);
