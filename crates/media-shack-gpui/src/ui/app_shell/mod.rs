@@ -400,11 +400,15 @@ impl MediaShackApp {
             }
             let mut needs_meta = false;
             let mut needs_tasks = false;
+            let mut migration = None;
             let mut latest_progress: Option<JobProgressEvent> = None;
             for ev in events {
                 match ev {
                     BackendEvent::SnapshotChanged => needs_meta = true,
                     BackendEvent::JobProgress(p) => latest_progress = Some(p),
+                    BackendEvent::Other(name, payload) if name == "cache_migration" => {
+                        migration = Some(payload);
+                    }
                     BackendEvent::Other(name, _) => {
                         if name == "task_updated"
                             || name == "tasks_updated"
@@ -536,6 +540,26 @@ impl MediaShackApp {
                     }
                     app.sync_encode_run_order();
                     app.transcode.active_progress = Some(prog);
+                }
+                if let Some(event) = migration {
+                    if app.tasks_modal_open {
+                        if let Ok(tasks) = app.backend.tasks_list() { app.tasks_ui.tasks = tasks; }
+                        needs_tasks = false;
+                    }
+                    let message = event["message"].as_str().unwrap_or_default();
+                    let state = event["state"].as_str().unwrap_or_default();
+                    if state == "failed" {
+                        app.settings.set_error_banner(message);
+                    } else {
+                        app.settings.set_banner(message);
+                    }
+                    if matches!(state, "completed" | "failed" | "canceled") {
+                        app.preview.poster_cache_paths.clear();
+                        app.preview.poster_last_visible_range = 0..0;
+                        app.preview.preview_job_id = None;
+                        app.preview.storyboard_frames = None;
+                    }
+                    app.notify_settings_view(cx);
                 }
                 if needs_tasks && app.tasks_modal_open {
                     app.refresh_tasks_and_cache(cx);
@@ -1910,6 +1934,7 @@ impl MediaShackApp {
                 }
                 match res {
                     Ok(rows) => {
+                        app.invalidate_replaced_posters(&qid, &rows);
                         app.tab_rows_cache.insert(qid.clone(), Arc::new(rows));
                         app.last_load_ms = load_ms;
                         app.last_from_cache = false;
@@ -2378,6 +2403,24 @@ mod app_shell_tests {
         // Simulate successful On -> Off write
         let ok_res = apply_face_consent_toggle(true, false, |_| Ok(()), || Ok(false));
         assert_eq!(ok_res, Ok(false));
+    }
+
+    #[test]
+    fn poster_failure_stops_after_one_delayed_retry_until_explicit_retry() {
+        use super::helpers::poster_attempt_allowed;
+        let mut errors = HashMap::new();
+        let mut deadlines = HashMap::new();
+        let now = Instant::now();
+        let src = "bad.mp4";
+        assert!(poster_attempt_allowed(src, &errors, &deadlines, now));
+        errors.insert(src.to_string(), "Failed to decode".into());
+        deadlines.insert(src.to_string(), now + Duration::from_secs(5));
+        assert!(!poster_attempt_allowed(src, &errors, &deadlines, now));
+        assert!(poster_attempt_allowed(src, &errors, &deadlines, now + Duration::from_secs(6)));
+        deadlines.remove(src);
+        assert!(!poster_attempt_allowed(src, &errors, &deadlines, now + Duration::from_secs(600)));
+        errors.remove(src);
+        assert!(poster_attempt_allowed(src, &errors, &deadlines, now));
     }
 
     #[::core::prelude::v1::test]

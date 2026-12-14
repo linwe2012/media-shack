@@ -62,7 +62,8 @@ impl SettingsView {
                                             .child("All processing stays on your device unless you configure a remote API endpoint."),
                                     ),
                             )
-                            .child(
+                            .child(self.cache_encryption_row(app_entity, "privacy", cx))
+                                .child(
                                 div()
                                     .id("st-faces-toggle")
                                     .flex()

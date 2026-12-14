@@ -21,7 +21,7 @@ export interface PreviewController {
   bumpJobPoster: (jobId: string) => void;
   loadLocalImageUrl: (mediaPath: string) => Promise<string>;
   recordJobPosterError: (jobId: string, errMsg: string) => void;
-  getJobPosterForJob: (jobId: string) => Promise<{ url: string; sizeBytes: number; cached: boolean }>;
+  getJobPosterForJob: (jobId: string, retry?: boolean) => Promise<{ url: string; sizeBytes: number; cached: boolean }>;
   prepareInlinePreviewForJob: (jobId: string) => Promise<{ url: string; sizeBytes: number; cached: boolean }>;
   triggerBackgroundPosterWarm: (q: QueueTab | null, jobs: JobRecord[], showEncodePreviewCol?: boolean) => void;
   syncGroupedPosterWarm: () => void;
@@ -65,27 +65,47 @@ export function createPreviewController(ctx: AppContext): PreviewController {
     return URL.createObjectURL(new Blob([toByteArray(bytes)], { type: imageMimeFromPath(mediaPath) }));
   }
 
+  type Poster = { url: string; sizeBytes: number; cached: boolean };
+  const requests = new Map<string, Promise<Poster>>();
+  const failures = new Map<string, string>();
+
+  function identity(jobId: string): string {
+    const job = ctx.findJobById(jobId);
+    return JSON.stringify([jobId, job?.source_path, job?.input_bytes, job?.source_fingerprint]);
+  }
+
   function recordJobPosterError(jobId: string, errMsg: string): void {
     if (!jobId || !errMsg || errMsg.includes("__POSTER_PREEMPTED__")) return;
+    failures.set(jobId, identity(jobId));
     ctx.posterErrorByJob.set(jobId, errMsg);
     ctx.setEncodeRowsCache(null);
     encodeState.rowsController?.updateRow(jobId, { posterError: errMsg });
   }
 
-  async function getJobPosterForJob(jobId: string): Promise<{ url: string; sizeBytes: number; cached: boolean }> {
-    try {
-      const res = await ctx.invoke<{ rel_path: string; size_bytes: number; cached: boolean }>("get_job_poster_preview", { jobId });
-      ctx.posterErrorByJob.delete(jobId);
-      encodeState.rowsController?.updateRow(jobId, { posterError: null });
-      return {
-        url: previewCacheStreamUrl(res.rel_path),
-        sizeBytes: res.size_bytes,
-        cached: res.cached,
-      };
-    } catch (err) {
-      recordJobPosterError(jobId, String(err));
-      throw err;
-    }
+  // Sidebar rerenders, background completion events and remounts must not
+  // re-launch FFmpeg for a failed file. A Retry or a changed source may.
+  async function getJobPosterForJob(jobId: string, retry = false): Promise<Poster> {
+    const key = identity(jobId);
+    const error = ctx.posterErrorByJob.get(jobId);
+    if (!retry && error && failures.get(jobId) === key) throw new Error(error);
+    const pending = requests.get(key);
+    if (pending) return pending;
+    const request = ctx.invoke<{ rel_path: string; size_bytes: number; cached: boolean }>("get_job_poster_preview", { jobId })
+      .then((res) => {
+        if (identity(jobId) === key) {
+          if (!res.cached || error) bumpJobPoster(jobId);
+          failures.delete(jobId);
+          ctx.posterErrorByJob.delete(jobId);
+        }
+        return { url: previewCacheStreamUrl(res.rel_path), sizeBytes: res.size_bytes, cached: res.cached };
+      })
+      .catch((err) => {
+        if (identity(jobId) === key) recordJobPosterError(jobId, String(err));
+        throw err;
+      })
+      .finally(() => requests.delete(key));
+    requests.set(key, request);
+    return request;
   }
 
   async function prepareInlinePreviewForJob(jobId: string): Promise<{ url: string; sizeBytes: number; cached: boolean }> {

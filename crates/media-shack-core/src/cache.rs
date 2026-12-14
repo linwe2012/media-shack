@@ -71,6 +71,14 @@ pub fn cache_key_hex(parts: &[&str]) -> String {
     hex.as_str()[..24].to_string()
 }
 
+pub fn checked_cache_preferences(db: &Database) -> Result<CachePreferences, String> {
+    let prefs = db.get_setting::<CachePreferences>(CACHE_PREFS_KEY)?.unwrap_or_default();
+    if prefs.encrypt_image_caches && !crate::cache_crypto::has_cache_key(&db.app_data_dir) {
+        return Err("Missing preview encryption key. Restore the original .cache-key.".into());
+    }
+    Ok(prefs)
+}
+
 pub fn get_cache_preferences(db: &Database) -> CachePreferences {
     db.get_setting::<CachePreferences>(CACHE_PREFS_KEY)
         .ok()

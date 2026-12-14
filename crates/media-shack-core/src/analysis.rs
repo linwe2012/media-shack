@@ -45,6 +45,24 @@ pub struct SampledFrame {
     pub path: String,
 }
 
+impl SampledFrame {
+    /// A background migration can complete between sampling and inference.
+    /// Resolve the corresponding sibling only inside the app's frame store.
+    pub(crate) fn load(&self, db: &Database) -> Result<DynamicImage, String> {
+        let path = Path::new(&self.path);
+        let image = crate::cache_crypto::load_cached_image(&db.app_data_dir, path);
+        if image.is_ok() || path.exists() || !path.starts_with(db.app_data_dir.join("analysis_cache")) {
+            return image;
+        }
+        let ext = if crate::cache_crypto::is_encrypted_path(path) {
+            "png"
+        } else {
+            crate::cache_crypto::ENCRYPTED_EXT
+        };
+        crate::cache_crypto::load_cached_image(&db.app_data_dir, &path.with_extension(ext))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BlackFrozenReport {
     pub file_key: String,
@@ -193,7 +211,10 @@ pub fn extract_sampled_frames(
 ) -> Result<Vec<SampledFrame>, String> {
     let sampling_key = serde_json::to_string(mode).unwrap_or_else(|_| "default".to_string());
     let algo_key = sampling_algo_key(mode);
-    let cache_enabled = crate::cache::get_cache_preferences(db).analysis_frames;
+    let writer = crate::cache_crypto::cache_writer(db)?;
+    let cache_prefs = crate::cache::checked_cache_preferences(db)?;
+    let cache_enabled = cache_prefs.analysis_frames;
+    let encrypt_caches = cache_prefs.encrypt_image_caches;
     if cache_enabled {
         let conn = db.lock_conn()?;
         let cached: Option<String> = conn
@@ -207,7 +228,8 @@ pub fn extract_sampled_frames(
             .map_err(|e| e.to_string())?;
         if let Some(json) = cached {
             if let Ok(frames) = serde_json::from_str::<Vec<SampledFrame>>(&json) {
-                if !frames.is_empty() && frames.iter().all(|f| Path::new(&f.path).exists()) {
+                if !frames.is_empty() && frames.iter().all(|f| Path::new(&f.path).exists()
+                    && crate::cache_crypto::is_encrypted_path(Path::new(&f.path)) == encrypt_caches) {
                     return Ok(frames);
                 }
             }
@@ -243,16 +265,25 @@ pub fn extract_sampled_frames(
     }
 
     let cache_subdir = analysis_cache_dir(db).join(file_key);
-    let _ = std::fs::create_dir_all(&cache_subdir);
+    std::fs::create_dir_all(&cache_subdir).map_err(|e| e.to_string())?;
+    // FFmpeg's image-sequence muxer requires paths. Keep temporary decoder
+    // output out of the persistent cache; publish only authenticated envelopes.
+    let staging = encrypt_caches.then(tempfile::tempdir).transpose().map_err(|e| e.to_string())?;
+    let frame_dir = staging.as_ref().map_or(cache_subdir.as_path(), |dir| dir.path());
 
     // Handle static images directly without FFmpeg video decoding
     if media_type == "image" {
-        let out_png = cache_subdir.join("frame_0000.png");
+        let mut out_png = cache_subdir.join("frame_0000.png");
         let img = image::open(&src).map_err(|e| format!("Failed to open image: {e}"))?;
         let thumb = img.thumbnail(640, 640);
-        thumb
-            .save(&out_png)
-            .map_err(|e| format!("Failed to save cached frame: {e}"))?;
+        if encrypt_caches {
+            let mut png = std::io::Cursor::new(Vec::new());
+            thumb.write_to(&mut png, image::ImageFormat::Png).map_err(|e| e.to_string())?;
+            out_png.set_extension(crate::cache_crypto::ENCRYPTED_EXT);
+            crate::cache_crypto::write_cache_file_atomic(&db.app_data_dir, &out_png, png.get_ref(), true)?;
+        } else {
+            thumb.save(&out_png).map_err(|e| format!("Failed to save cached frame: {e}"))?;
+        }
         let frames = vec![SampledFrame {
             index: 0,
             timestamp_secs: 0.0,
@@ -284,7 +315,7 @@ pub fn extract_sampled_frames(
             threshold,
             max_frames,
         } => {
-            let pattern = cache_subdir.join("scene_%04d.png");
+            let pattern = frame_dir.join("scene_%04d.png");
             let vf = format!(
                 "{}select='gt(scene,{threshold:.3})',scale='min(640,iw)':-2",
                 vr_crop.unwrap_or("")
@@ -309,7 +340,7 @@ pub fn extract_sampled_frames(
             .arg(&pattern);
             apply_no_window(&mut cmd);
             let _ = cmd.output();
-            if let Ok(entries) = std::fs::read_dir(&cache_subdir) {
+            if let Ok(entries) = std::fs::read_dir(frame_dir) {
                 let mut found: Vec<PathBuf> = entries
                     .flatten()
                     .map(|e| e.path())
@@ -333,6 +364,7 @@ pub fn extract_sampled_frames(
             }
             if frames.is_empty() {
                 // Fallback to percentage sampling when a video has uniform scenes
+                drop(writer);
                 return extract_sampled_frames(
                     db,
                     ffmpeg_path,
@@ -344,7 +376,7 @@ pub fn extract_sampled_frames(
             }
         }
         SamplingMode::Keyframes { max_frames } => {
-            let pattern = cache_subdir.join("kf_%04d.png");
+            let pattern = frame_dir.join("kf_%04d.png");
             let vf = format!(
                 "{}select='eq(pict_type,I)',scale='min(640,iw)':-2",
                 vr_crop.unwrap_or("")
@@ -371,7 +403,7 @@ pub fn extract_sampled_frames(
             .arg(&pattern);
             apply_no_window(&mut cmd);
             let _ = cmd.output();
-            if let Ok(entries) = std::fs::read_dir(&cache_subdir) {
+            if let Ok(entries) = std::fs::read_dir(frame_dir) {
                 let mut found: Vec<PathBuf> = entries
                     .flatten()
                     .map(|e| e.path())
@@ -397,7 +429,7 @@ pub fn extract_sampled_frames(
         _ => {
             for (idx, ts) in timestamps.iter().enumerate() {
                 let out_png =
-                    cache_subdir.join(format!("f_{}_{idx:04}.png", (ts * 100.0).round() as u64));
+                    frame_dir.join(format!("f_{}_{idx:04}.png", (ts * 100.0).round() as u64));
                 if !out_png.exists() {
                     let vf = format!("{}scale='min(640,iw)':-2", vr_crop.unwrap_or(""));
                     let mut cmd = Command::new(ffmpeg_path);
@@ -428,8 +460,17 @@ pub fn extract_sampled_frames(
     }
 
     if !frames.is_empty() {
-        let cache_prefs = crate::cache::get_cache_preferences(db);
-        let encrypt_caches = cache_prefs.encrypt_image_caches;
+        if encrypt_caches {
+            for frame in &mut frames {
+                let path = Path::new(&frame.path);
+                let dest = cache_subdir.join(path.file_name().ok_or("Missing frame name")?)
+                    .with_extension(crate::cache_crypto::ENCRYPTED_EXT);
+                let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+                crate::cache_crypto::write_cache_file_atomic(&db.app_data_dir, &dest, &bytes, true)?;
+                frame.path = dest.to_string_lossy().into_owned();
+            }
+            drop(staging);
+        }
         let best_frame = select_best_sampled_frame(&frames, |p| {
             crate::cache_crypto::load_cached_image(&db.app_data_dir, p)
                 .ok()
@@ -448,14 +489,8 @@ pub fn extract_sampled_frames(
                 if encrypt_caches {
                     let mut buf = Vec::new();
                     let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 85);
-                    if enc.encode_image(&thumb_img.to_rgb8()).is_ok() {
-                        let _ = crate::cache_crypto::write_cache_file_atomic(
-                            &db.app_data_dir,
-                            &thumb_path,
-                            &buf,
-                            true,
-                        );
-                    }
+                    enc.encode_image(&thumb_img.to_rgb8()).map_err(|e| e.to_string())?;
+                    crate::cache_crypto::write_cache_file_atomic(&db.app_data_dir, &thumb_path, &buf, true)?;
                 } else {
                     let _ = thumb_img.save(&thumb_path);
                 }
@@ -502,7 +537,7 @@ pub fn extract_sampled_frames(
             let mut high_diff = false;
             let mut prev: Option<Vec<u8>> = None;
             for f in &frames {
-                if let Ok(im) = crate::cache_crypto::load_cached_image(&db.app_data_dir, Path::new(&f.path)) {
+                if let Ok(im) = f.load(db) {
                     let g = im
                         .resize_exact(16, 16, image::imageops::FilterType::Triangle)
                         .to_luma8()
@@ -523,6 +558,7 @@ pub fn extract_sampled_frames(
                 }
             }
             if high_diff {
+                drop(writer);
                 return extract_sampled_frames(
                     db,
                     ffmpeg_path,
@@ -576,7 +612,7 @@ fn save_sampled_frames_cache(
             crate::cache::register_cache_entry(
                 db,
                 &cache_key,
-                "analysis_frames",
+                if crate::cache_crypto::is_encrypted_path(p) { "analysis_frames_enc" } else { "analysis_frames" },
                 p,
                 Some("file"),
                 Some(file_key),
@@ -641,7 +677,7 @@ pub fn detect_black_and_frozen_frames(
     let mut prev_luma: Option<(f64, Vec<u8>)> = None;
 
     for f in &frames {
-        let Ok(img) = crate::cache_crypto::load_cached_image(&db.app_data_dir, Path::new(&f.path)) else {
+        let Ok(img) = f.load(db) else {
             continue;
         };
         let small = img
@@ -734,6 +770,41 @@ pub fn image_dimensions(img: &DynamicImage) -> (u32, u32) {
 #[cfg(test)]
 mod analysis_tests {
     use super::*;
+
+    #[test]
+    fn encrypted_samples_survive_reopening_migration_and_offline_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let source = dir.path().join("input.png");
+        image::DynamicImage::new_rgb8(64, 48).save(&source).unwrap();
+        {
+            let conn = db.lock_conn().unwrap();
+            conn.execute_batch("INSERT INTO media_assets(asset_id,media_type,created_at,updated_at)
+                VALUES('a','image',0,0);
+                INSERT INTO media_files(file_key,asset_id,volume_id,os_file_id,size_bytes,mtime_ns,head_hash,last_seen_at,created_at,updated_at)
+                VALUES('f','a','vol','id',1,1,'hash',1,0,0);").unwrap();
+            conn.execute("INSERT INTO file_locations(location_id,file_key,path,filename,parent_dir,first_seen_at,last_seen_at)
+                VALUES('loc','f',?1,'input.png','.',0,0)",[source.to_string_lossy().as_ref()]).unwrap();
+        }
+        let mode = SamplingMode::default();
+        let ffmpeg = Path::new("unused");
+        crate::cache_crypto::get_or_create_cache_key(dir.path()).unwrap();
+        let mut prefs = crate::cache::CachePreferences::default();
+        prefs.encrypt_image_caches = true;
+        crate::cache::save_cache_preferences(&db, &prefs).unwrap();
+        let frames = extract_sampled_frames(&db, ffmpeg, "f", &mode).unwrap();
+        assert!(frames[0].path.ends_with(".msenc"));
+        assert!(!Path::new(&frames[0].path).with_extension("png").exists());
+        let dims = frames[0].load(&db).unwrap().dimensions();
+        std::fs::rename(&source, dir.path().join("offline.png")).unwrap();
+        prefs.encrypt_image_caches = false;
+        crate::cache::save_cache_preferences(&db, &prefs).unwrap();
+        crate::cache_crypto::migrate_image_caches(&db, false, None, |_,_|{}).unwrap();
+        assert_eq!(frames[0].load(&db).unwrap().dimensions(), dims);
+        let recovered = extract_sampled_frames(&db, ffmpeg, "f", &mode).unwrap();
+        assert!(recovered[0].path.ends_with(".png"));
+        assert_eq!(recovered[0].load(&db).unwrap().dimensions(), dims);
+    }
 
     #[test]
     fn select_best_sampled_frame_scores_each_frame_once() {

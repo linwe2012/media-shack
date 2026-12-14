@@ -341,7 +341,7 @@ export function createSidebarController(ctx: AppContext): SidebarController {
         destination_root: ctx.activeQueue()?.destination_root ?? null,
       }),
       openLiveDelta: () => ctx.openLivePreviewModal(job.id),
-      getPoster: () => ctx.getJobPosterForJob(job.id),
+      getPoster: (retry) => ctx.getJobPosterForJob(job.id, retry),
       preparePreview: () => ctx.prepareInlinePreviewForJob(job.id),
       openExternal: () => { void ctx.invoke("open_output_player", { path: job.source_path }).catch((error) => showToast(String(error), "warn")); },
       reloadProbe: () => { void ctx.reloadFfprobeData({ jobIds: [job.id], label: jobFileName(job) }); },
@@ -532,7 +532,7 @@ export function createSidebarController(ctx: AppContext): SidebarController {
         isMock,
         mediaUrl: jobMediaStreamUrl(j.id),
         metaSummary: isImg ? "Image" : `${info.res} · ${info.codec} · ${fmtDuration(info.dur)}`,
-        loadPoster: (jobId) => ctx.getJobPosterForJob(jobId),
+        loadPoster: (jobId, retry) => ctx.getJobPosterForJob(jobId, retry),
         onOpenExternal: () => {
           void ctx.invoke("open_output_player", { path: j.source_path }).catch((err) => showToast(String(err), "warn"));
         },
@@ -561,7 +561,7 @@ export function createSidebarController(ctx: AppContext): SidebarController {
         mediaUrl: jobMediaStreamUrl(j.id),
         metaSummary: isImg ? "Image" : `${info.res} · ${fmtDuration(info.dur)}`,
         tags,
-        loadPoster: (jobId) => ctx.getJobPosterForJob(jobId),
+        loadPoster: (jobId, retry) => ctx.getJobPosterForJob(jobId, retry),
         onOpenExternal: () => {
           void ctx.invoke("open_output_player", { path: j.source_path }).catch((err) => showToast(String(err), "warn"));
         },

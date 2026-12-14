@@ -2521,6 +2521,7 @@ export function startApp() {
     triggerTabDedupeScan: (q) => organizeCtrl.triggerTabDedupeScan(q),
     openForwardModal: (customJobIds, targetMode, customLabel, useOutputFile) =>
       importCtrl.openForwardModal(customJobIds, targetMode, customLabel, useOutputFile),
+    switchQueueModeOptimistic,
     sendJobsToPlayground: (jobIds) => {
       const q = activeQueue();
       if (!q || !activatePlaygroundJobs(q.id, snapshot?.jobs ?? [], jobIds)) {
@@ -2550,7 +2551,7 @@ export function startApp() {
     patchActiveQueueSettings: (mutator, queueId) => sidebarCtrl.patchActiveQueueSettings(mutator, queueId),
     jobPosterUrl: (jobId) => previewCtrl.jobPosterUrl(jobId),
     bumpJobPoster: (jobId) => previewCtrl.bumpJobPoster(jobId),
-    getJobPosterForJob: (jobId) => previewCtrl.getJobPosterForJob(jobId),
+    getJobPosterForJob: (jobId, retry) => previewCtrl.getJobPosterForJob(jobId, retry),
     prepareInlinePreviewForJob: (jobId) => previewCtrl.prepareInlinePreviewForJob(jobId),
     loadLocalImageUrl: (mediaPath) => previewCtrl.loadLocalImageUrl(mediaPath),
     loadRealStoryboardFrames: (job, durSecs, stamps, cacheKey) =>
@@ -3340,9 +3341,8 @@ export function startApp() {
     activePreviewTask = p.active ? p : null;
     chromeState.previewTask = activePreviewTask;
     syncFooterTasks();
-    if (!p.active && p.job_id) {
-      bumpJobPoster(p.job_id);
-    }
+    // Idle signals fire for errors and canceled requests too. Only successful
+    // generation may invalidate a cached image or clear its Retry state.
   });
   onAppEvent("ms-retry-poster", (detail) => {
     const jobId = detail?.jobId;

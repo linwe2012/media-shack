@@ -26,6 +26,7 @@
   let posterUrl = $state<string | null>(null);
   let posterLoading = $state(false);
   let posterError = $state<string | null>(null);
+  let lastPosterSource = "";
   let lastPreviewKey = $state<string | null>(null);
   let editJobOpen = $state(false);
   let editJobId = $state<string | null>(null);
@@ -347,15 +348,35 @@
     }
   });
 
+  async function retryPoster() {
+    const current = detail;
+    if (!current || posterLoading) return;
+    posterLoading = true;
+    try {
+      const res = await current.getPoster(true);
+      if (job?.id === current.job.id) {
+        posterUrl = res.url;
+        posterError = null;
+      }
+    } catch (err) {
+      if (job?.id === current.job.id) posterError = String(err);
+    } finally {
+      if (job?.id === current.job.id) posterLoading = false;
+    }
+  }
+
   // Reset and load poster / comparison availability when selected job or queue context changes
   $effect(() => {
     const jid = job?.id ?? null;
     const jStatus = job?.status ?? '';
     const inQ = Boolean(detail?.inQueueView);
+    const sourceKey = JSON.stringify([job?.source_path, job?.input_bytes, job?.source_fingerprint]);
     const key = jid ? `${jid}:${jStatus}:${inQ ? 'q' : 'l'}:${showPreview ? '1' : '0'}` : null;
-    if (key === lastPreviewKey) return;
+    const identityChanged = sourceKey !== lastPosterSource;
+    lastPosterSource = sourceKey;
+    if (key === lastPreviewKey && !identityChanged) return;
     const prevJobId = lastPreviewKey ? lastPreviewKey.split(':')[0] : null;
-    const sameJob = Boolean(jid && prevJobId === jid && showPreview);
+    const sameJob = Boolean(!identityChanged && jid && prevJobId === jid && showPreview);
     lastPreviewKey = key;
 
     if (!sameJob) {
@@ -385,7 +406,7 @@
     // keep the lightweight video/poster view until the user explicitly opens Original · Encoded · Delta.
     previewTabMode = pinned ?? 'video';
 
-    if (!sameJob || !posterUrl) {
+    if (!sameJob || (!posterUrl && !posterError && !posterLoading)) {
       const fetchPoster = (attempt: number) => {
         posterLoading = true;
         posterError = null;
@@ -664,6 +685,7 @@
                     {:else}
                       <div class="inline-player-fallback">
                         <span>{posterError ? `Preview unavailable: ${posterError}` : "Format isn't natively playable in the embedded player."}</span>
+              {#if posterError}<button type="button" class="btn btn-sm" disabled={posterLoading} onclick={retryPoster}>Retry preview</button>{/if}
                       </div>
                     {/if}
                   {:else}
@@ -712,6 +734,7 @@
               {:else}
                 <div class="inline-player-fallback">
                   <span>{posterError ? `Preview unavailable: ${posterError}` : "This container/codec isn't natively playable in the embedded player."}</span>
+              {#if posterError}<button type="button" class="btn btn-sm" disabled={posterLoading} onclick={retryPoster}>Retry preview</button>{/if}
                   <button type="button" class="btn btn-sm btn-secondary" onclick={detail.openExternal}>Open in Default Player</button>
                 </div>
               {/if}
@@ -753,6 +776,7 @@
             <div class="inline-player-notice" role="status" title={posterError}>
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>
               <span>Poster preview unavailable: {posterError}</span>
+              {#if posterError}<button type="button" class="btn btn-sm" disabled={posterLoading} onclick={retryPoster}>Retry preview</button>{/if}
             </div>
           {/if}
         {/if}

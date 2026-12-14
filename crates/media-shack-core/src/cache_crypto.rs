@@ -16,7 +16,6 @@
 //!   without OS Keychain ACL popups across binaries, while `-dev` / portable installs
 //!   automatically get isolated keys.
 
-use crate::analysis::analysis_cache_dir;
 use crate::cache::posters_dir;
 use crate::db::Database;
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
@@ -40,6 +39,10 @@ const MIN_ENCRYPTED_LEN: usize = HEADER_LEN + TAG_LEN;
 const KEY_FILE_NAME: &str = ".cache-key";
 
 static KEY_CACHE: OnceLock<Mutex<HashMap<PathBuf, [u8; 32]>>> = OnceLock::new();
+
+pub(crate) fn has_cache_key(dir: &Path) -> bool {
+    dir.join(KEY_FILE_NAME).is_file()
+}
 
 fn key_cache() -> &'static Mutex<HashMap<PathBuf, [u8; 32]>> {
     KEY_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -277,7 +280,8 @@ fn write_key_file_atomic(key_path: &Path, wrapped: &[u8]) -> Result<(), String> 
             .map_err(|e| format!("Failed to create temp cache key file: {e}"))?;
         file.write_all(wrapped)
             .map_err(|e| format!("Failed to write temp cache key file: {e}"))?;
-        let _ = file.sync_all();
+        file.sync_all()
+            .map_err(|e| format!("Failed syncing cache key: {e}"))?;
     }
     #[cfg(not(unix))]
     {
@@ -285,11 +289,14 @@ fn write_key_file_atomic(key_path: &Path, wrapped: &[u8]) -> Result<(), String> 
             .map_err(|e| format!("Failed to write temp cache key file: {e}"))?;
     }
 
-    if let Err(e) = std::fs::rename(&tmp, key_path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("Failed to finalize cache key file: {e}"));
+    // Never replace a key another instance may already be using.
+    let result = std::fs::hard_link(&tmp, key_path);
+    let _ = std::fs::remove_file(&tmp);
+    match result {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(format!("Failed to finalize cache key file: {e}")),
     }
-    Ok(())
 }
 
 /// Returns the 256-bit cache encryption master key for `app_data_dir`, creating and
@@ -302,14 +309,17 @@ pub fn get_or_create_cache_key(app_data_dir: &Path) -> Result<[u8; 32], String> 
         .lock()
         .map_err(|_| "Cache key mutex poisoned".to_string())?;
 
-    if let Some(existing) = cache.get(&canonical_dir) {
-        return Ok(*existing);
-    }
-
     let key_path = app_data_dir.join(KEY_FILE_NAME);
+    if let Some(existing) = cache.get(&canonical_dir) {
+        return if key_path.is_file() {
+            Ok(*existing)
+        } else {
+            Err("The cache encryption key is missing. Restore the original key.".into())
+        };
+    }
     if key_path.is_file() {
-        let stored = std::fs::read(&key_path)
-            .map_err(|e| format!("Failed to read cache key file: {e}"))?;
+        let stored =
+            std::fs::read(&key_path).map_err(|e| format!("Failed to read cache key file: {e}"))?;
         let key = unwrap_key_from_disk(&stored)?;
         cache.insert(canonical_dir, key);
         return Ok(key);
@@ -321,6 +331,7 @@ pub fn get_or_create_cache_key(app_data_dir: &Path) -> Result<[u8; 32], String> 
         .map_err(|_| "OS CSPRNG failed while generating cache master key".to_string())?;
     let wrapped = wrap_key_for_disk(&key)?;
     write_key_file_atomic(&key_path, &wrapped)?;
+    let key = unwrap_key_from_disk(&std::fs::read(&key_path).map_err(|e| e.to_string())?)?;
     cache.insert(canonical_dir, key);
     Ok(key)
 }
@@ -331,18 +342,20 @@ pub fn read_cache_file_bytes(app_data_dir: &Path, path: &Path) -> Result<Vec<u8>
     let raw = std::fs::read(path)
         .map_err(|e| format!("Failed to read cached file {}: {e}", path.display()))?;
     if is_encrypted_bytes(&raw) {
+        if !app_data_dir.join(KEY_FILE_NAME).is_file() {
+            return Err("The original preview encryption key is missing.".into());
+        }
         let key = get_or_create_cache_key(app_data_dir)?;
         decrypt_bytes(&key, &raw)
+    } else if is_encrypted_path(path) {
+        Err("Invalid encrypted cache envelope.".into())
     } else {
         Ok(raw)
     }
 }
 
 /// Loads and decodes a cached image (plaintext or encrypted `.msenc`) entirely in memory.
-pub fn load_cached_image(
-    app_data_dir: &Path,
-    path: &Path,
-) -> Result<image::DynamicImage, String> {
+pub fn load_cached_image(app_data_dir: &Path, path: &Path) -> Result<image::DynamicImage, String> {
     let bytes = read_cache_file_bytes(app_data_dir, path)?;
     image::load_from_memory(&bytes)
         .map_err(|e| format!("Failed to decode cached image {}: {e}", path.display()))
@@ -367,28 +380,59 @@ pub fn write_cache_file_atomic(
         plaintext.to_vec()
     };
 
-    let tmp_name = format!(
-        ".{}.tmp.{}",
-        dest.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("cache"),
-        Uuid::new_v4()
-    );
-    let tmp = dest.with_file_name(tmp_name);
-    std::fs::write(&tmp, &data)
-        .map_err(|e| format!("Failed to write temp cache file {}: {e}", tmp.display()))?;
-    #[cfg(target_os = "windows")]
-    if dest.exists() {
-        let _ = std::fs::remove_file(dest);
-    }
-    if let Err(e) = std::fs::rename(&tmp, dest) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!(
-            "Failed to finalize cache file {}: {e}",
-            dest.display()
-        ));
-    }
+    publish_cache_bytes(dest, &data, false)?;
     Ok(data.len() as u64)
+}
+
+fn publish_cache_bytes(dest: &Path, data: &[u8], no_replace: bool) -> Result<(), String> {
+    use std::io::Write;
+    let parent = dest.parent().ok_or("Invalid cache path")?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    tmp.write_all(data).map_err(|e| e.to_string())?;
+    if no_replace {
+        tmp.as_file().sync_all().map_err(|e| e.to_string())?;
+        tmp.persist_noclobber(dest).map_err(|e| e.to_string())?;
+    } else {
+        tmp.persist(dest).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+// Shared across Tauri, GPUI and separate instances. Writers enter BEFORE reading
+// preferences and leave after publishing the file and its index entry.
+pub fn cache_writer(db: &Database) -> Result<std::fs::File, String> {
+    cache_file_lock(db, ".cache-writers", true, false)
+}
+
+pub(crate) fn migration_lease(db: &Database) -> Result<std::fs::File, String> {
+    cache_file_lock(db, ".cache-migration", false, true)
+}
+
+fn cache_file_lock(
+    db: &Database,
+    name: &str,
+    shared: bool,
+    nonblocking: bool,
+) -> Result<std::fs::File, String> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(db.app_data_dir.join(name))
+        .map_err(|e| format!("Cannot open cache lock: {e}"))?;
+    if nonblocking {
+        file.try_lock().map_err(|e| {
+            format!("Another cache operation is in progress or the cache lock is unavailable: {e}")
+        })?;
+    } else if shared {
+        file.lock_shared()
+            .map_err(|e| format!("Cannot lock preview cache: {e}"))?;
+    } else {
+        file.lock()
+            .map_err(|e| format!("Cannot lock preview cache: {e}"))?;
+    }
+    Ok(file)
 }
 
 fn is_plaintext_image_ext(path: &Path) -> bool {
@@ -403,31 +447,54 @@ fn is_plaintext_image_ext(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn collect_migration_files(dir: &Path, encrypt: bool, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
+fn collect_migration_files(
+    dir: &Path,
+    encrypt: bool,
+    proxies: bool,
+    out: &mut Vec<PathBuf>,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), String> {
+    if !dir.try_exists().map_err(|e| e.to_string())? {
+        return Ok(());
+    }
+    if dir.is_symlink() {
+        return Err(format!(
+            "Cannot migrate linked cache directory {}",
+            dir.display()
+        ));
+    }
+    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            break;
+        }
+        let entry = entry.map_err(|e| e.to_string())?;
         let path = entry.path();
-        if path.is_dir() {
-            collect_migration_files(&path, encrypt, out);
-        } else if path.is_file() {
-            let name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or_default();
-            if name.starts_with('.') || name.contains(".tmp.") {
-                continue;
-            }
-            if encrypt {
-                if is_plaintext_image_ext(&path) {
-                    out.push(path);
-                }
-            } else if is_encrypted_path(&path) {
+        let kind = entry.file_type().map_err(|e| e.to_string())?;
+        if kind.is_symlink() {
+            return Err(format!(
+                "Cannot migrate linked cache entry {}",
+                path.display()
+            ));
+        }
+        if kind.is_dir() {
+            collect_migration_files(&path, encrypt, proxies, out, cancel)?;
+        } else if kind.is_file() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let relevant = if proxies {
+                name.starts_with("preview_")
+                    && name.ends_with(if encrypt { "_480p.mp4" } else { "_480p.msenc" })
+            } else if encrypt {
+                is_plaintext_image_ext(&path)
+            } else {
+                is_encrypted_path(&path)
+            };
+            if relevant && !name.contains(".tmp.") {
                 out.push(path);
             }
         }
     }
+    Ok(())
 }
 
 fn map_namespace_for_mode(ns: &str, encrypt: bool) -> String {
@@ -454,7 +521,7 @@ fn update_db_paths_after_migration(
     new_path: &Path,
     new_bytes: u64,
     encrypt: bool,
-) {
+) -> Result<(), String> {
     let old_abs = old_path.to_string_lossy().to_string();
     let new_abs = new_path.to_string_lossy().to_string();
     let old_rel = old_path
@@ -466,145 +533,186 @@ fn update_db_paths_after_migration(
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|_| new_abs.clone());
 
-    if let Ok(conn) = db.lock_conn() {
-        // Update cache_entries row(s) referencing the old path.
-        let matching: Vec<(String, String)> = conn
-            .prepare("SELECT cache_key, namespace FROM cache_entries WHERE rel_path = ?1 OR rel_path = ?2")
-            .ok()
-            .and_then(|mut stmt| {
-                stmt.query_map(params![&old_rel, &old_abs], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })
-                .ok()
-                .map(|it| it.flatten().collect())
+    let mut conn = db.lock_conn()?;
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    {
+        let mut stmt = tx
+            .prepare("SELECT cache_key, namespace FROM cache_entries WHERE rel_path IN (?1,?2)")
+            .map_err(|e| e.to_string())?;
+        let matching = stmt
+            .query_map(params![&old_rel, &old_abs], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             })
-            .unwrap_or_default();
-        for (cache_key, ns) in matching {
-            let next_ns = map_namespace_for_mode(&ns, encrypt);
-            let _ = conn.execute(
-                "UPDATE cache_entries SET rel_path = ?1, namespace = ?2, bytes = ?3 WHERE cache_key = ?4",
-                params![&new_rel, &next_ns, new_bytes as i64, &cache_key],
-            );
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        for (key, ns) in matching {
+            tx.execute(
+                "UPDATE cache_entries SET rel_path=?1,namespace=?2,bytes=?3 WHERE cache_key=?4",
+                params![
+                    &new_rel,
+                    map_namespace_for_mode(&ns, encrypt),
+                    new_bytes as i64,
+                    key
+                ],
+            )
+            .map_err(|e| e.to_string())?;
         }
-        // Update catalog media_files.thumbnail_path if it pointed to this cached file.
-        let _ = conn.execute(
-            "UPDATE media_files SET thumbnail_path = ?1 WHERE thumbnail_path = ?2",
-            params![&new_abs, &old_abs],
-        );
     }
+    tx.execute(
+        "UPDATE media_files SET thumbnail_path=?1 WHERE thumbnail_path=?2",
+        params![&new_abs, &old_abs],
+    )
+    .map_err(|e| e.to_string())?;
+    if old_path.starts_with(db.app_data_dir.join("analysis_cache")) {
+        // Sample lists also store absolute paths inside JSON, not just cache_entries.
+        let key = old_path
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|s| s.to_str())
+            .ok_or("Invalid analysis cache path")?;
+        let mut stmt = tx.prepare("SELECT id,result_json FROM analysis_results WHERE file_key=?1 AND analysis_type='sampled_frames'").map_err(|e| e.to_string())?;
+        let results = stmt
+            .query_map([key], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        for (id, json) in results {
+            let mut frames: Vec<serde_json::Value> =
+                serde_json::from_str(&json).map_err(|e| e.to_string())?;
+            let mut changed = false;
+            for frame in &mut frames {
+                if frame["path"].as_str() == Some(&old_abs) {
+                    frame["path"] = serde_json::Value::String(new_abs.clone());
+                    changed = true;
+                }
+            }
+            if changed {
+                tx.execute(
+                    "UPDATE analysis_results SET result_json=?1 WHERE id=?2",
+                    params![
+                        serde_json::to_string(&frames).map_err(|e| e.to_string())?,
+                        id
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())
 }
 
-/// Migrates existing cached thumbnails, posters, storyboards, and analysis frames
-/// between plaintext and encrypted (`.msenc`) storage in place, updating SQLite
-/// `cache_entries` and `assets.thumbnail_path`.
+/// A migration publishes an authenticated second copy, commits its SQLite
+/// references, then retires the source. Interrupted runs resume from either copy.
 pub fn migrate_image_caches(
     db: &Database,
     encrypt: bool,
     cancel: Option<&AtomicBool>,
     mut on_progress: impl FnMut(usize, usize),
 ) -> Result<CacheMigrationReport, String> {
+    // Wait out pre-toggle writers on the migration worker, never the UI.
+    drop(cache_file_lock(db, ".cache-writers", false, false)?);
     let mut candidates = Vec::new();
-    collect_migration_files(&posters_dir(db), encrypt, &mut candidates);
-    collect_migration_files(
-        &db.app_data_dir.join("previews").join("storyboards"),
-        encrypt,
-        &mut candidates,
-    );
-    collect_migration_files(&analysis_cache_dir(db), encrypt, &mut candidates);
-
-    let total = candidates.len();
+    let previews = db.app_data_dir.join("previews");
+    if previews.is_symlink() {
+        return Err("Cannot migrate a linked preview directory.".into());
+    }
+    let proxies = previews.join("inline_cache");
+    for dir in [
+        posters_dir(db),
+        previews.join("storyboards"),
+        db.app_data_dir.join("analysis_cache"),
+        proxies.clone(),
+    ] {
+        collect_migration_files(&dir, encrypt, dir == proxies, &mut candidates, cancel)?;
+    }
     let mut report = CacheMigrationReport::default();
-    if total == 0 {
-        on_progress(0, 0);
+    let total = candidates.len();
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        report.cancelled = true;
         return Ok(report);
     }
-
-    // Ensure key exists once up front so per-file work hits the in-memory cache.
+    if !encrypt && total > 0 && !db.app_data_dir.join(KEY_FILE_NAME).is_file() {
+        return Err("The original preview encryption key is missing.".into());
+    }
     let key = get_or_create_cache_key(&db.app_data_dir)?;
-
+    // Ensure the actual on-disk key is still usable before removing any originals.
+    let stored = std::fs::read(db.app_data_dir.join(KEY_FILE_NAME)).map_err(|e| e.to_string())?;
+    if unwrap_key_from_disk(&stored)? != key {
+        return Err("The preview encryption key changed.".into());
+    }
     for (idx, src) in candidates.into_iter().enumerate() {
-        if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             report.cancelled = true;
             break;
         }
-        let Ok(raw) = std::fs::read(&src) else {
-            report.skipped += 1;
-            on_progress(idx + 1, total);
-            continue;
-        };
-        if encrypt {
-            if is_encrypted_bytes(&raw) {
-                report.skipped += 1;
-                on_progress(idx + 1, total);
-                continue;
+        {
+            // Conversion and authentication can be slow for large legacy proxies.
+            // Do not hold the publication lock or SQLite mutex during this work.
+            let meta = std::fs::symlink_metadata(&src).map_err(|e| e.to_string())?;
+            if !meta.is_file() || meta.len() > 256 * 1024 * 1024 {
+                return Err(format!(
+                    "Unsafe or oversized preview cache entry: {}",
+                    src.display()
+                ));
             }
-            let dest = src.with_extension(ENCRYPTED_EXT);
-            match encrypt_bytes(&key, &raw) {
-                Ok(enc) => {
-                    let written = write_raw_atomic(&dest, &enc);
-                    match written {
-                        Ok(n) => {
-                            let _ = std::fs::remove_file(&src);
-                            update_db_paths_after_migration(db, &src, &dest, n, true);
-                            report.converted += 1;
-                        }
-                        Err(_) => report.failed += 1,
-                    }
+            let raw = std::fs::read(&src).map_err(|e| e.to_string())?;
+            let dest = if encrypt {
+                if is_encrypted_bytes(&raw) {
+                    return Err("Unexpected encrypted data in plaintext cache".into());
                 }
-                Err(_) => report.failed += 1,
+                src.with_extension(ENCRYPTED_EXT)
+            } else if src.starts_with(&proxies) {
+                src.with_extension("mp4")
+            } else {
+                src.with_extension(sniff_image_ext(&decrypt_bytes(&key, &raw)?))
+            };
+            if dest.is_symlink() {
+                return Err("Refusing linked cache destination.".into());
             }
-        } else {
-            if !is_encrypted_bytes(&raw) {
-                report.skipped += 1;
-                on_progress(idx + 1, total);
-                continue;
+            if !dest.try_exists().map_err(|e| e.to_string())? {
+                let data = if encrypt {
+                    encrypt_bytes(&key, &raw)?
+                } else {
+                    decrypt_bytes(&key, &raw)?
+                };
+                publish_cache_bytes(&dest, &data, true)?;
             }
-            match decrypt_bytes(&key, &raw) {
-                Ok(plain) => {
-                    let ext = sniff_image_ext(&plain);
-                    let dest = src.with_extension(ext);
-                    match write_raw_atomic(&dest, &plain) {
-                        Ok(n) => {
-                            let _ = std::fs::remove_file(&src);
-                            update_db_paths_after_migration(db, &src, &dest, n, false);
-                            report.converted += 1;
-                        }
-                        Err(_) => report.failed += 1,
-                    }
+            let published = std::fs::metadata(&dest).map_err(|e| e.to_string())?;
+            let bytes = published.len();
+            if bytes > 257 * 1024 * 1024 {
+                return Err("Unexpected cache destination size.".into());
+            }
+            let matches = if encrypt {
+                read_cache_file_bytes(&db.app_data_dir, &dest)? == raw
+            } else {
+                std::fs::read(&dest).map_err(|e| e.to_string())? == decrypt_bytes(&key, &raw)?
+            };
+            if !matches {
+                return Err(format!("Conflicting cached preview: {}", dest.display()));
+            }
+            let _exclusive = cache_file_lock(db, ".cache-writers", false, false)?;
+            for (path, before) in [(&src, &meta), (&dest, &published)] {
+                let now = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+                if !now.is_file()
+                    || now.len() != before.len()
+                    || now.modified().ok() != before.modified().ok()
+                {
+                    return Err(
+                        "A preview changed during conversion. Retry the cache operation.".into(),
+                    );
                 }
-                Err(_) => report.failed += 1,
             }
+            update_db_paths_after_migration(db, &src, &dest, bytes, encrypt)?;
+            std::fs::remove_file(&src)
+                .map_err(|e| format!("Could not retire previous cached preview: {e}"))?;
+            report.converted += 1;
         }
         on_progress(idx + 1, total);
     }
-
     Ok(report)
-}
-
-fn write_raw_atomic(dest: &Path, bytes: &[u8]) -> Result<u64, String> {
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create dir {}: {e}", parent.display()))?;
-    }
-    let tmp_name = format!(
-        ".{}.tmp.{}",
-        dest.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("cache"),
-        Uuid::new_v4()
-    );
-    let tmp = dest.with_file_name(tmp_name);
-    std::fs::write(&tmp, bytes)
-        .map_err(|e| format!("Failed to write temp file {}: {e}", tmp.display()))?;
-    #[cfg(target_os = "windows")]
-    if dest.exists() {
-        let _ = std::fs::remove_file(dest);
-    }
-    if let Err(e) = std::fs::rename(&tmp, dest) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("Failed to rename temp file {}: {e}", dest.display()));
-    }
-    Ok(bytes.len() as u64)
 }
 
 #[cfg(test)]
@@ -641,7 +749,10 @@ mod tests {
         let enc1 = encrypt_bytes(&key, &jpeg_sample).unwrap();
         let enc2 = encrypt_bytes(&key, &jpeg_sample).unwrap();
         assert!(is_encrypted_bytes(&enc1));
-        assert_ne!(enc1, enc2, "random salt + nonce must produce unique ciphertexts");
+        assert_ne!(
+            enc1, enc2,
+            "random salt + nonce must produce unique ciphertexts"
+        );
 
         let dec = decrypt_bytes(&key, &enc1).unwrap();
         assert_eq!(dec, jpeg_sample);
@@ -686,7 +797,9 @@ mod tests {
         let p_dir = posters_dir(&db);
         std::fs::create_dir_all(&p_dir).unwrap();
         let jpg_path = p_dir.join("poster_abcdef1234567890abcdef12.jpg");
-        let jpeg_bytes = vec![0xFFu8, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00];
+        let jpeg_bytes = vec![
+            0xFFu8, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00,
+        ];
         std::fs::write(&jpg_path, &jpeg_bytes).unwrap();
         register_cache_entry(
             &db,
@@ -716,5 +829,133 @@ mod tests {
         assert_eq!(std::fs::read(&jpg_path).unwrap(), jpeg_bytes);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disabled_warming_does_not_block_background_encryption_or_cached_preview_hits() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let app = crate::AppService::new_for_test(dir.path().to_owned()).unwrap();
+        let db = &app.scheduler.db;
+        let mut policy = app.tasks_get_policy().unwrap();
+        policy.previews_enabled = false;
+        policy.previews_paused = true;
+        policy.analysis_enabled = false;
+        app.tasks_save_policy(policy).unwrap();
+        let src = dir.path().join("video.mp4");
+        std::fs::write(&src, b"not real media").unwrap();
+        let preview = dir.path().join("previews");
+        let image = image::DynamicImage::new_rgb8(64, 64);
+        let poster = crate::preview::publish_poster_image(&preview, &src, &image, false).unwrap();
+        let original = std::fs::read(&poster.abs_path).unwrap();
+        let board = preview.join("storyboards/old.jpg");
+        let analysis = dir.path().join("analysis_cache/f/thumb.jpg");
+        let proxy = preview.join("inline_cache/preview_abc_480p.mp4");
+        for path in [&board, &analysis, &proxy] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, &original).unwrap();
+        }
+        // Hold a pre-toggle publisher open. Scheduling must return immediately;
+        // the worker must not miss anything published with that old preference.
+        let writer = cache_writer(db).unwrap();
+        let start = Instant::now();
+        assert!(app.set_cache_encryption(true).unwrap().encrypt_image_caches);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(app.set_cache_encryption(false).is_err());
+        let late = posters_dir(db).join("late.jpg");
+        std::fs::write(&late, &original).unwrap();
+        drop(writer);
+        loop {
+            let task = app
+                .tasks_list()
+                .unwrap()
+                .into_iter()
+                .find(|task| task.task_type == "cache_encryption_migration")
+                .unwrap();
+            assert_ne!(task.state, "failed", "{:?}", task.error_message);
+            if task.state == "completed" {
+                assert_eq!(task.progress_pct, 100.);
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "{task:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        for path in [&poster.abs_path, &board, &analysis, &proxy, &late] {
+            assert!(!path.exists());
+            assert_eq!(
+                read_cache_file_bytes(dir.path(), &path.with_extension(ENCRYPTED_EXT)).unwrap(),
+                original
+            );
+        }
+        assert_eq!(
+            app.cached_poster_path(src.to_str().unwrap()),
+            Some(poster.abs_path.with_extension(ENCRYPTED_EXT))
+        );
+        assert!(app.cached_poster_path("no-such-media.mp4").is_none());
+        assert_eq!(std::fs::read(&src).unwrap(), b"not real media");
+        assert!(!app.tasks_get_policy().unwrap().previews_enabled);
+    }
+
+    #[test]
+    fn migration_resumes_after_sql_failure_and_never_clobbers_a_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let src = posters_dir(&db).join("old.jpg");
+        let dest = src.with_extension(ENCRYPTED_EXT);
+        write_cache_file_atomic(dir.path(), &src, b"original", false).unwrap();
+        write_cache_file_atomic(dir.path(), &dest, b"different", true).unwrap();
+        register_cache_entry(&db, "key", "posters", &src, Some("job"), Some("job"), 8);
+        assert!(migrate_image_caches(&db, true, None, |_, _| {}).is_err());
+        assert_eq!(
+            read_cache_file_bytes(dir.path(), &dest).unwrap(),
+            b"different"
+        );
+        assert!(src.exists());
+        std::fs::remove_file(&dest).unwrap();
+        db.lock_conn().unwrap().execute_batch("CREATE TRIGGER fail_update BEFORE UPDATE ON cache_entries BEGIN SELECT RAISE(ABORT, 'forced failure'); END;").unwrap();
+        assert!(migrate_image_caches(&db, true, None, |_, _| {}).is_err());
+        assert!(src.exists() && dest.exists());
+        assert_eq!(
+            read_cache_file_bytes(dir.path(), &dest).unwrap(),
+            b"original"
+        );
+        db.lock_conn()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_update;")
+            .unwrap();
+        let stop = AtomicBool::new(true);
+        assert!(
+            migrate_image_caches(&db, true, Some(&stop), |_, _| {})
+                .unwrap()
+                .cancelled
+        );
+        assert!(src.exists());
+        assert_eq!(
+            migrate_image_caches(&db, true, None, |_, _| {})
+                .unwrap()
+                .converted,
+            1
+        );
+        assert!(!src.exists());
+        let ns: String = db
+            .lock_conn()
+            .unwrap()
+            .query_row(
+                "SELECT namespace FROM cache_entries WHERE cache_key='key'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(ns, "posters_enc");
+        assert_eq!(
+            migrate_image_caches(&db, true, None, |_, _| {})
+                .unwrap()
+                .converted,
+            0
+        );
+        std::fs::remove_file(dir.path().join(KEY_FILE_NAME)).unwrap();
+        assert!(migrate_image_caches(&db, false, None, |_, _| {}).is_err());
+        assert!(dest.exists() && !src.exists());
+        assert!(!dir.path().join(KEY_FILE_NAME).exists());
     }
 }

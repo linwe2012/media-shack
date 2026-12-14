@@ -163,7 +163,8 @@
     { key: 'scan', label: 'Folder Rescan', desc: 'Background folder & catalog scanning', enabledKey: 'scan_enabled', pausedKey: 'scan_paused' },
   ];
 
-  function taskGroupForManagedTask(taskType: string, category: string): 'previews' | 'probing' | 'analysis' | 'ocr' | 'scan' {
+  function taskGroupForManagedTask(taskType: string, category: string): 'cache' | 'previews' | 'probing' | 'analysis' | 'ocr' | 'scan' {
+    if (taskType === "cache_encryption_migration") return "cache";
     const tt = taskType.toLowerCase();
     const cat = category.toLowerCase();
     if (tt.includes('ocr') || cat.includes('ocr')) return 'ocr';

@@ -352,7 +352,7 @@ impl MediaShackApp {
                         let preview_open = self.preview.preview_jobs_popover_open;
                         let inflight = self.preview.poster_inflight_keys.clone();
                         let cached = self.preview.poster_cache_paths.keys().cloned().collect::<HashSet<_>>();
-                        let failed = self.preview.poster_retry_after.keys().cloned().collect::<HashSet<_>>();
+                        let failed = self.preview.poster_error_by_source.keys().cloned().collect::<HashSet<_>>();
                         let failure_reasons = self.preview.poster_error_by_source.clone();
                         let fg = if accent {
                             Palette::accent_text()

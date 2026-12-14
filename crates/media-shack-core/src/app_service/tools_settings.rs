@@ -292,10 +292,12 @@ impl AppService {
     }
 
     pub fn cache_evict(&self, max_bytes: u64) -> Result<u64, String> {
+        let _lease = crate::cache_crypto::migration_lease(&self.scheduler.db)?;
         evict_cache_to_budget(&self.scheduler.db, max_bytes)
     }
 
     pub fn cache_clear(&self) -> Result<u64, String> {
+        let _lease = crate::cache_crypto::migration_lease(&self.scheduler.db)?;
         clear_analysis_cache(&self.scheduler.db)
     }
 
@@ -307,20 +309,27 @@ impl AppService {
         &self,
         prefs: &CachePreferences,
     ) -> Result<CacheOverview, String> {
-        let prev = crate::cache::get_cache_preferences(&self.scheduler.db);
-        save_cache_preferences(&self.scheduler.db, prefs)?;
-        if prev.encrypt_image_caches != prefs.encrypt_image_caches {
-            let _ = self.spawn_cache_encryption_migration(prefs.encrypt_image_caches);
-        }
-        get_cache_overview(&self.scheduler.db)
+        // A stale category toggle must never turn encryption off.
+        let db = &self.scheduler.db;
+        let _lease = crate::cache_crypto::migration_lease(db)?;
+        let mut next = prefs.clone();
+        next.encrypt_image_caches = crate::cache::checked_cache_preferences(db)?.encrypt_image_caches;
+        save_cache_preferences(db, &next)?;
+        get_cache_overview(db)
     }
 
-    pub fn spawn_cache_encryption_migration(&self, encrypt: bool) -> Result<(), String> {
-        let label = if encrypt {
-            "Encrypt cached thumbnails & posters"
-        } else {
-            "Decrypt cached thumbnails & posters"
-        };
+    /// Explicit, repeatable action. Independent of the preview-generation policy.
+    /// Inventory, key loading, crypto and filesystem I/O run on the task worker.
+    pub fn set_cache_encryption(&self, encrypt: bool) -> Result<CachePreferences, String> {
+        let db = self.scheduler.db.clone();
+        let lease = crate::cache_crypto::migration_lease(&db)?;
+        let mut prefs = crate::cache::checked_cache_preferences(&db)?;
+        if prefs.encrypt_image_caches && !crate::cache_crypto::has_cache_key(&db.app_data_dir) {
+            return Err("Preview encryption key missing. Restore the original .cache-key before continuing.".into());
+        }
+        if encrypt { crate::cache_crypto::get_or_create_cache_key(&db.app_data_dir)?; }
+        prefs.encrypt_image_caches = encrypt;
+        let label = if encrypt { "Encrypt preview cache" } else { "Decrypt preview cache" };
         let task = self.task_manager.enqueue_task(
             "cache_encryption_migration",
             "cache",
@@ -329,14 +338,28 @@ impl AppService {
             "disk_io",
             serde_json::json!({ "encrypt": encrypt, "label": label }),
         )?;
-        let (cancel, _pause) = self.task_manager.register_control_flags(&task.id);
-        let db = self.scheduler.db.clone();
+        let (cancel, pause) = self.task_manager.register_control_flags(&task.id);
         let tm = self.task_manager.clone();
         let sched = self.scheduler.clone();
         let tid = task.id.clone();
         let attempt_gen = task.attempt_generation;
+        let fail = |error: String| {
+            let _ = self.task_manager.update_task_progress_for_attempt(
+                &task.id, attempt_gen, "failed", 0.0, None, Some(&error),
+            );
+            self.scheduler.emit_event("task_updated", serde_json::json!({ "task_id": task.id }));
+            error
+        };
+        save_cache_preferences(&db, &prefs).map_err(&fail)?;
         sched.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
-        std::thread::spawn(move || {
+        std::thread::Builder::new().name("preview-cache-migration".into()).spawn(move || {
+            let _lease = lease;
+            let notify = |state: &str, message: &str| {
+                sched.emit_event("cache_migration", serde_json::json!({
+                    "task_id": tid, "state": state, "message": message, "encrypt": encrypt,
+                }));
+                sched.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
+            };
             let Some(_permit) = tm.acquire_resource_permit("disk_io", Some(&cancel)) else {
                 let _ = tm.update_task_progress_for_attempt(
                     &tid,
@@ -346,13 +369,13 @@ impl AppService {
                     Some("Canceled before start"),
                     None,
                 );
-                sched.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
+                notify("canceled", "Cache migration canceled. Run again to resume.");
                 return;
             };
             let start_msg = if encrypt {
-                "Encrypting cached posters & thumbnails…"
+                "Encrypting preview cache…"
             } else {
-                "Decrypting cached posters & thumbnails…"
+                "Decrypting preview cache…"
             };
             let _ = tm.update_task_progress_for_attempt(
                 &tid,
@@ -362,15 +385,18 @@ impl AppService {
                 Some(start_msg),
                 None,
             );
-            sched.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
+            notify("running", start_msg);
             let verb = if encrypt { "Encrypting" } else { "Decrypting" };
             let mut last_pct = 5usize;
             match crate::cache_crypto::migrate_image_caches(&db, encrypt, Some(&cancel), |done, total| {
+                while pause.load(std::sync::atomic::Ordering::Relaxed) && !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
                 if let Some(raw_pct) = (done * 100).checked_div(total) {
                     let pct = raw_pct.clamp(5, 99);
                     if pct >= last_pct + 5 || done == total {
                         last_pct = pct;
-                        let msg = format!("{verb} cached images ({done}/{total})…");
+                        let msg = format!("{verb} cached previews ({done}/{total})…");
                         let _ = tm.update_task_progress_for_attempt(
                             &tid,
                             attempt_gen,
@@ -379,7 +405,7 @@ impl AppService {
                             Some(&msg),
                             None,
                         );
-                        sched.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
+                        notify("running", &msg);
                     }
                 }
             }) {
@@ -387,13 +413,13 @@ impl AppService {
                     let verb_past = if encrypt { "Encrypted" } else { "Decrypted" };
                     let summary = if rep.cancelled {
                         format!(
-                            "Canceled after {verb_past} {} cached image(s)",
+                            "Cache migration stopped after {} preview(s). Run again to resume.",
                             rep.converted
                         )
                     } else if rep.converted == 0 {
-                        "All cached images already match setting".to_string()
+                        "All cached previews already match the setting".to_string()
                     } else {
-                        format!("{verb_past} {} cached image(s)", rep.converted)
+                        format!("{verb_past} {} cached preview(s)", rep.converted)
                     };
                     let st = if rep.cancelled {
                         "canceled"
@@ -408,7 +434,7 @@ impl AppService {
                         Some(&summary),
                         None,
                     );
-                    sched.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
+                    notify(st, &summary);
                     sched.emit_snapshot_changed();
                 }
                 Err(e) => {
@@ -420,20 +446,22 @@ impl AppService {
                         None,
                         Some(&e),
                     );
-                    sched.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
+                    notify("failed", &e);
                 }
             }
-        });
-        Ok(())
+        }).map_err(|e| fail(format!("Could not start cache migration: {e}")))?;
+        Ok(prefs)
     }
 
     pub fn clear_cache_category(&self, category_id: &str) -> Result<CacheClearResult, String> {
+        let _lease = crate::cache_crypto::migration_lease(&self.scheduler.db)?;
         let res = clear_cache_category(&self.scheduler.db, category_id)?;
         self.scheduler.emit_snapshot_changed();
         Ok(res)
     }
 
     pub fn clear_all_caches(&self) -> Result<CacheClearResult, String> {
+        let _lease = crate::cache_crypto::migration_lease(&self.scheduler.db)?;
         let res = clear_all_caches(&self.scheduler.db)?;
         self.scheduler.emit_snapshot_changed();
         Ok(res)

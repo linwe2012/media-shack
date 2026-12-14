@@ -814,6 +814,8 @@ impl Database {
                  created_at INTEGER NOT NULL,
                  PRIMARY KEY (cache_key, owner_kind, owner_id)
              );
+             CREATE INDEX IF NOT EXISTS idx_cache_entries_path ON cache_entries(rel_path);
+             CREATE INDEX IF NOT EXISTS idx_media_files_thumbnail ON media_files(thumbnail_path) WHERE thumbnail_path IS NOT NULL;
              CREATE INDEX IF NOT EXISTS idx_cache_entries_ns_lru ON cache_entries(namespace, last_accessed_at);
              CREATE INDEX IF NOT EXISTS idx_cache_entries_owner ON cache_entries(owner_kind, owner_id);
              CREATE INDEX IF NOT EXISTS idx_cache_entry_owners_owner ON cache_entry_owners(owner_kind, owner_id);

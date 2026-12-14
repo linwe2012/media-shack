@@ -233,3 +233,37 @@ and visual playback quality were not checked in this pass.
 | Shared queue core | Queue two replacement candidates for one source, then exercise replacement with sibling records. | The focused queue tests passed for distinct destinations, source identity and sibling record updates. |
 
 | Tauri on Apple Silicon, filename grouping | Group one source with three variants and a different file interleaved at #2, then turn grouping off. | The grouped source showed #1, #3 and #4. The flat table restored #1, #2, #3, #4. The sidebar copy action confirmed success, and the completed pair opened with both frames and measured delta. |
+
+### Forward and preview-cache regression checks (post-0.5.0)
+
+Use a disposable profile and three synthetic clips. Do not use personal media.
+
+- In Explore, check B while another tab is open. Forward original → Transcode
+  should activate B in this queue without creating a tab, importing a second
+  copy, or changing the other queue. Repeat with explicit New Tab and repaired
+  outputs: these still use the transfer path. Forward to Playground should
+  continue to activate the exact source.
+- Warm A, leave B and C cold, turn background preview generation off, then
+  reopen the table. A displays from disk. Clicking B generates and persists B
+  only. A failure must settle rather than restart on each render; retry by
+  explicit action or after changing the source. Cover both list and gallery.
+- With warming still off, run Encrypt from Cache or Privacy. Both controls
+  start the same background job. Check progress, reject a simultaneous
+  migration, and verify an in-flight writer finishes before the scan. Test
+  posters, storyboards, analysis frames and legacy inline proxies. Verify
+  readable encrypted samples with the source offline. During encryption use
+  direct playback, not creation of a persistent plaintext MP4 proxy.
+- Simulate a conflicting destination, failed SQL update, cancellation and
+  missing key. No loss of the last readable original, no silent plaintext
+  fallback or automatic retry loop. Resolve the error and rerun explicitly.
+
+Cloud Linux checks: run the serial Rust suites and both ignored native workflows
+described above. The offscreen native_real_playground fixture exercises the
+A/B/C scenario and same-tab Forward through real GPUI controls. Core fixtures
+cover a blocked writer, recovery, authenticated readback and offline analysis.
+The serial suites passed (250 core, 51 GPUI; 8 and 4 ignored respectively);
+native_real_encode and native_real_playground also passed separately.
+Run npm run check (27 tests and both Svelte checks), npm run build, and
+python3 scripts/check-ui-parity.py (60 checks). The mounted Svelte Settings
+controls emitted the same action at 640 and 960 px with mocked IPC. These
+checks do not establish installed WebView or physical desktop behavior.

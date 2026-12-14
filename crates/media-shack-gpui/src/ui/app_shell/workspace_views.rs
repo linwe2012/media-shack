@@ -768,6 +768,7 @@ impl MediaShackApp {
 
                                 div()
                                     .id(SharedString::from(format!("vrow-{id}")))
+                                    .debug_selector(|| format!("vrow-{id}"))
                                     .relative()
                                     .flex()
                                     .items_center()
@@ -895,7 +896,7 @@ impl MediaShackApp {
                                                         })
                                                         .when(poster_path.is_none(), |box_el| {
                                                             let failed_poster = !job.source_path.starts_with("mock://")
-                                                                && this.preview.poster_retry_after.contains_key(&job.source_path);
+                                                                && this.preview.poster_error_by_source.contains_key(&job.source_path);
                                                             if failed_poster {
                                                                 let sp_retry = job.source_path.clone();
                                                                 let dur_retry = job.duration_secs;
@@ -2964,11 +2965,6 @@ impl MediaShackApp {
                                     ) {
                                         Ok(dest) => {
                                             let dest_id = dest.id.clone();
-                                            this.set_status(format!(
-                                                "Forwarded {} clip(s) to \"{}\".",
-                                                ids.len(),
-                                                dest.name
-                                            ));
                                             this.reload_meta_only(cx);
                                             this.ensure_tab_rows_loaded(&dest_id, true, cx);
                                         }
@@ -2984,30 +2980,10 @@ impl MediaShackApp {
                             let ids = compress_ids.clone();
                             d.child(modal_btn(
                                 "exp-fwd-ready-encode",
-                                format!("Forward {comp_count} → Transcode Tab"),
+                                format!("Forward {comp_count} → Transcode"),
                                 true,
                                 cx.listener(move |this, _, _, cx| {
-                                    match this.backend.forward_resources_to_tab(
-                                        &qid_enc,
-                                        None,
-                                        TabType::Encode,
-                                        &ids,
-                                    ) {
-                                        Ok(dest) => {
-                                            let dest_id = dest.id.clone();
-                                            this.set_status(format!(
-                                                "Forwarded {} clip(s) to \"{}\".",
-                                                ids.len(),
-                                                dest.name
-                                            ));
-                                            this.reload_meta_only(cx);
-                                            this.ensure_tab_rows_loaded(&dest_id, true, cx);
-                                        }
-                                        Err(e) => {
-                                            this.set_error(e);
-                                            cx.notify();
-                                        }
-                                    }
+                                    this.open_in_transcode(&qid_enc, &ids, cx);
                                 }),
                             ))
                         }),
@@ -3181,7 +3157,7 @@ impl MediaShackApp {
                                                         })
                                                         .when(poster_path.is_none(), |el| {
                                                             let failed_poster = !job.source_path.starts_with("mock://")
-                                                                && this.preview.poster_retry_after.contains_key(&job.source_path);
+                                                                && this.preview.poster_error_by_source.contains_key(&job.source_path);
                                                             let in_flight = this.preview.poster_inflight_keys.contains(&job.source_path);
                                                             if failed_poster && !in_flight {
                                                                 let sp_retry = job.source_path.clone();

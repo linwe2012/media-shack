@@ -103,6 +103,8 @@ impl BackgroundTaskPolicy {
 }
 
 pub fn policy_group_for_task(task_type: &str, category: &str) -> &'static str {
+    // User-requested encryption is independent of both decoder prefetch and AI analysis.
+    if task_type == "cache_encryption_migration" { return "cache"; }
     let tt = task_type.to_ascii_lowercase();
     let cat = category.to_ascii_lowercase();
     if tt.contains("ocr") || cat.contains("ocr") {

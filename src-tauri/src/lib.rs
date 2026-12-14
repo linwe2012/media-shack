@@ -442,6 +442,7 @@ pub fn run() {
             catalog_commands::cache_clear,
             catalog_commands::cache_get_overview,
             catalog_commands::cache_save_preferences,
+            catalog_commands::cache_set_encryption,
             catalog_commands::cache_clear_category,
             catalog_commands::cache_clear_all,
             catalog_commands::ocr_analyze_files,

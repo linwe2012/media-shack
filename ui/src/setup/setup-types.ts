@@ -52,7 +52,7 @@ export interface JobDetailsView {
   inQueueView: boolean;
   queueRecipeKey: string;
   openLiveDelta: () => void;
-  getPoster: () => Promise<{ url: string; sizeBytes: number; cached: boolean }>;
+  getPoster: (retry?: boolean) => Promise<{ url: string; sizeBytes: number; cached: boolean }>;
   preparePreview: () => Promise<{ url: string; sizeBytes: number; cached: boolean }>;
   openExternal: () => void;
   reloadProbe: () => void;

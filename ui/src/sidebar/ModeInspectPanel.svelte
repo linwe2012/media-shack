@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import { settingsView } from "../settings-view.svelte";
   import { emitAppEvent } from "../chrome/events";
   import { sidebarState } from "./sidebar-state.svelte";
@@ -14,8 +15,13 @@
   let posterUrl = $state<string | null>(null);
   let posterErr = $state<string | null>(null);
 
+  // The controller refreshes the surrounding object on every progress event.
+  // Derive a stable selection so refreshes cannot restart the player/decoder.
+  const selected = $derived(v && (v.mode === "organize" || v.mode === "edit")
+    ? JSON.stringify([v.mode, v.jobId, v.sourcePath, v.bytesLabel]) : null);
   $effect(() => {
-    const current = v;
+    if (!selected) return;
+    const current = untrack(() => v);
     if (!current || (current.mode !== "organize" && current.mode !== "edit")) return;
     tagDraft = "";
     videoLoading = true;
@@ -103,6 +109,15 @@
           {:else if videoFailed && posterErr}
             <div class="inline-player-fallback">
               <span>Preview unavailable: {posterErr}</span>
+              <button type="button" class="btn btn-sm" onclick={() => {
+                const current = v;
+                if (!current || (current.mode !== "organize" && current.mode !== "edit")) return;
+                const key = selected;
+                posterErr = null;
+                void current.loadPoster(current.jobId, true)
+                  .then((result) => { if (key === selected) posterUrl = result.url; })
+                  .catch((err) => { if (key === selected) posterErr = String(err); });
+              }}>Retry preview</button>
               <button type="button" id="org-inline-ext" class="btn btn-sm btn-secondary" onclick={() => v.onOpenExternal()}>Open in Default Player</button>
             </div>
           {:else if videoFailed}

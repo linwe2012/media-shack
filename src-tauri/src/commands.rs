@@ -1002,7 +1002,8 @@ pub async fn get_comparison_frame(
         let matched_job = db.find_job_by_media_path(&media_path, job_id.as_deref())?;
 
         let storyboards_dir = previews.preview_dir.join("storyboards");
-        let cache_prefs = crate::cache::get_cache_preferences(&db);
+        let _writer = crate::cache_crypto::cache_writer(&db)?;
+        let cache_prefs = crate::cache::checked_cache_preferences(&db)?;
         let cache_storyboards = cache_prefs.storyboards;
         let encrypt_caches = cache_prefs.encrypt_image_caches;
         let storyboard_ns = if encrypt_caches {
@@ -1095,17 +1096,10 @@ pub async fn get_comparison_frame(
         if let Some((ref key, ref jid, ref cp)) = cache_target {
             if !decoded.is_empty() {
                 let _ = std::fs::create_dir_all(&storyboards_dir);
-                if crate::cache_crypto::write_cache_file_atomic(
-                    &db.app_data_dir,
-                    cp,
-                    &decoded,
-                    encrypt_caches,
-                )
-                .is_ok()
                 {
-                    let disk_len = std::fs::metadata(cp)
-                        .map(|m| m.len())
-                        .unwrap_or(decoded.len() as u64);
+                    let disk_len = crate::cache_crypto::write_cache_file_atomic(
+                        &db.app_data_dir, cp, &decoded, encrypt_caches,
+                    )?;
                     crate::cache::register_cache_entry(
                         &db,
                         key,
@@ -3254,9 +3248,15 @@ pub async fn prepare_inline_video_preview(
     };
     let db = state.scheduler.db.clone();
     let preview_dir = state.scheduler.previews.preview_dir.clone();
-    let cache_inline_enabled = crate::cache::get_cache_preferences(&db).inline_previews;
-
     tokio::task::spawn_blocking(move || -> Result<InlinePreviewResult, String> {
+        let _writer = crate::cache_crypto::cache_writer(&db)?;
+        let prefs = crate::cache::checked_cache_preferences(&db)?;
+        if prefs.encrypt_image_caches {
+            // This legacy proxy generator requires a persistent seekable MP4.
+            // Current inline playback streams the original and never needs this proxy.
+            return Err("Use direct playback while preview cache encryption is on.".into());
+        }
+        let cache_inline_enabled = prefs.inline_previews;
         let meta = std::fs::metadata(&source_path)
             .map_err(|e| format!("Cannot read source metadata: {e}"))?;
         let mtime_secs = meta
@@ -3451,7 +3451,8 @@ fn ensure_job_poster_cached(
         return Err("Mock media has no poster image.".to_string());
     }
     let duration = job.probe.as_ref().and_then(|p| p.format.duration_secs);
-    let encrypt = crate::cache::get_cache_preferences(db).encrypt_image_caches;
+    let _writer = crate::cache_crypto::cache_writer(db)?;
+    let encrypt = crate::cache::checked_cache_preferences(db)?.encrypt_image_caches;
     let info = ensure_smart_poster_cached_with_crypto(
         ffmpeg_path,
         preview_dir,
@@ -3503,7 +3504,7 @@ pub async fn get_job_poster_preview(
         .get_job(&job_id)?
         .ok_or_else(|| "Video job not found.".to_string())?;
     let preview_dir = state.scheduler.previews.preview_dir.clone();
-    let cache_posters_enabled = crate::cache::get_cache_preferences(&db).posters;
+    let cache_posters_enabled = crate::cache::checked_cache_preferences(&db)?.posters;
 
     if cache_posters_enabled {
         if let Some(cached) = try_get_cached_poster(&db, &preview_dir, &job) {

@@ -524,3 +524,12 @@ where
     }
     earliest
 }
+
+pub(super) fn poster_attempt_allowed(
+    src: &str,
+    errors: &std::collections::HashMap<String, String>,
+    deadlines: &std::collections::HashMap<String, std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    !errors.contains_key(src) || deadlines.get(src).is_some_and(|until| now >= *until)
+}

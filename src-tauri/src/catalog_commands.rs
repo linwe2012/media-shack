@@ -1207,11 +1207,25 @@ pub async fn cache_get_overview(
 }
 
 #[tauri::command]
-pub fn cache_save_preferences(
+pub async fn cache_set_encryption(
+    state: State<'_, AppState>,
+    encrypt: bool,
+) -> Result<crate::cache::CachePreferences, String> {
+    let svc = state.service.clone();
+    tokio::task::spawn_blocking(move || svc.set_cache_encryption(encrypt))
+        .await
+        .map_err(|e| format!("Could not schedule preview encryption: {e}"))?
+}
+
+#[tauri::command]
+pub async fn cache_save_preferences(
     state: State<'_, AppState>,
     preferences: crate::cache::CachePreferences,
 ) -> Result<crate::cache::CacheOverview, String> {
-    state.service.save_cache_preferences(&preferences)
+    let svc = state.service.clone();
+    tokio::task::spawn_blocking(move || svc.save_cache_preferences(&preferences))
+        .await
+        .map_err(|e| format!("Could not save cache preferences: {e}"))?
 }
 
 #[tauri::command]

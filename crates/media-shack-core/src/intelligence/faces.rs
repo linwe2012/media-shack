@@ -639,7 +639,7 @@ pub fn run_face_grouping_for_files(
         let mut detections: Vec<FaceDetectionRow> = Vec::new();
         if let (Some(ref det_p), Some(ref rec_p)) = (&yunet_plan, &rec_plan) {
             for f in &frames {
-                if let Ok(img) = image::open(&f.path) {
+                if let Ok(img) = f.load(db) {
                     if let Ok(faces) = detect_faces_with_yunet(det_p, &img) {
                         let rgb = img.to_rgb8();
                         let (iw, ih) = rgb.dimensions();
@@ -683,7 +683,7 @@ pub fn run_face_grouping_for_files(
             // Classical mode: pure-Rust skin-tone detector
             {
                 for f in &frames {
-                    if let Ok(img) = image::open(&f.path) {
+                    if let Ok(img) = f.load(db) {
                         if let Some((bbox, emb, conf, crop_img)) = detect_rust_face_candidate(&img)
                         {
                             let crop_path =

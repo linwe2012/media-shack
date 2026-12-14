@@ -167,6 +167,11 @@ fn run_workflow(playground: bool) {
     }
     let preset = backend.save_named_preset("Second run", &alt).unwrap();
 
+    if playground {
+        let mut policy = backend.tasks_get_policy().unwrap();
+        policy.previews_enabled = false;
+        backend.tasks_save_policy(policy).unwrap();
+    }
     let mut context = TestAppContext::build(TestDispatcher::new(0), None);
     context.update(|cx| {
         gpui_kit::init(cx);
@@ -240,10 +245,47 @@ fn run_workflow(playground: bool) {
         let rows = backend.load_tab_rows(&q.id).unwrap();
         let sources: Vec<_> = rows.iter().map(|r| r.source_path.clone()).collect();
         let key = |id: String| -> &'static str { Box::leak(id.into_boxed_str()) };
+        // A disabled background policy still hydrates the visible cached row.
+        // The selected row can decode; the untouched third row must stay cold.
+        backend.warm_poster_for_source_result(&sources[0], rows[0].duration_secs).unwrap();
+        view.update(cx, |app, cx| {
+            assert!(!app.settings.bg_task_policy.previews_enabled);
+            app.transcode.show_preview_col = true;
+            app.settings.ui_settings.show_inline_preview = true;
+            app.preview.poster_cache_paths.clear();
+            app.schedule_posters_for_filtered_range(0..3, cx);
+        });
+        tick(cx);
+        tick(cx);
+        view.update(cx, |app, _| {
+            assert!(app.preview.poster_cache_paths.contains_key(&sources[0]));
+            assert!(!app.preview.poster_cache_paths.contains_key(&sources[2]));
+        });
+        assert!(backend.cached_poster_path(&sources[1]).is_none());
+        assert!(backend.cached_poster_path(&sources[2]).is_none());
+        click(cx, key(format!("vrow-{}", rows[1].id)));
+        tick(cx);
+        tick(cx);
+        assert!(backend.cached_poster_path(&sources[1]).is_some());
+        assert!(backend.cached_poster_path(&sources[2]).is_none());
+        eprintln!("PASS: background previews off; cache hit displayed, click decoded one row, untouched row not generated");
         let check = key(format!("chk-{}", rows[1].id));
         click(cx, check);
         click(cx, "btn-forward-tab");
         assert!(cx.debug_bounds("forward-modal").is_some());
+        click(cx, "fwd-Open in Transcode");
+        tick(cx);
+        view.update(cx, |app, _| {
+            assert_eq!(app.active_queue_id(), q.id);
+            assert_eq!(app.active_tab().unwrap().tab_type, TabType::Encode);
+            assert_eq!(app.meta.as_ref().unwrap().queues.len(), initial_tab_count);
+            assert_eq!(app.selected_ids.len(), 1);
+            assert_eq!(app.selected_job_id.as_deref(), Some(rows[1].id.as_str()));
+            assert!(app.selected_ids.contains(&rows[1].id));
+            assert!(!app.transcode.queue_view_active);
+        });
+        assert_eq!(backend.load_tab_rows(&q.id).unwrap().len(), rows.len());
+        click(cx, "btn-forward-tab");
         click(cx, "fwd-Open in Playground");
         tick(cx);
         view.update(cx, |app, _| {

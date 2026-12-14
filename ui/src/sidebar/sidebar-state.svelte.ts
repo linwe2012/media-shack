@@ -67,7 +67,7 @@ export type ModeInspectView =
       isMock: boolean;
       mediaUrl: string;
       metaSummary: string;
-      loadPoster: (jobId: string) => Promise<{ url: string; sizeBytes: number; cached: boolean }>;
+      loadPoster: (jobId: string, retry?: boolean) => Promise<{ url: string; sizeBytes: number; cached: boolean }>;
       onOpenExternal: () => void;
     }
   | {
@@ -81,7 +81,7 @@ export type ModeInspectView =
       mediaUrl: string;
       metaSummary: string;
       tags: string[];
-      loadPoster: (jobId: string) => Promise<{ url: string; sizeBytes: number; cached: boolean }>;
+      loadPoster: (jobId: string, retry?: boolean) => Promise<{ url: string; sizeBytes: number; cached: boolean }>;
       onOpenExternal: () => void;
       onUntag: (tag: string) => void;
       onAddTag: (tag: string) => void;

@@ -8,6 +8,32 @@ use std::sync::Arc;
 use std::time::Duration;
 
 impl MediaShackApp {
+    pub(super) fn invalidate_replaced_posters(&mut self, qid: &str, rows: &[JobRowSummary]) {
+        let Some(old) = self.tab_rows_cache.get(qid) else { return };
+        if self.preview.poster_error_by_source.is_empty() && self.preview.poster_cache_paths.is_empty() {
+            return;
+        }
+        let previous: std::collections::HashMap<_, _> = old.iter()
+            .filter(|row| self.preview.poster_error_by_source.contains_key(&row.source_path)
+                || self.preview.poster_cache_paths.contains_key(&row.source_path))
+            .map(|row| (row.source_path.as_str(), row))
+            .collect();
+        for row in rows {
+            let Some(prev) = previous.get(row.source_path.as_str()) else { continue };
+            if row.id != prev.id || row.input_bytes != prev.input_bytes || row.created_at != prev.created_at
+                || row.duration_secs != prev.duration_secs || row.needs_probe != prev.needs_probe
+            {
+                self.preview.poster_error_by_source.remove(&row.source_path);
+                self.preview.poster_retry_after.remove(&row.source_path);
+                self.preview.poster_cache_paths.remove(&row.source_path);
+                self.preview.poster_warmed_tabs.remove(qid);
+                if self.preview.preview_job_id.as_deref() == Some(row.id.as_str()) {
+                    self.preview.preview_job_id = None;
+                }
+            }
+        }
+    }
+
     pub(in crate::ui) fn ensure_posters_warmed_for_active_tab(&mut self, cx: &mut Context<Self>) {
         if !self.settings.bg_task_policy.previews_enabled || self.settings.bg_task_policy.previews_paused {
             return;
@@ -220,6 +246,7 @@ impl MediaShackApp {
                             }
                             for (src, path) in chunk_hits {
                                 app.preview.poster_retry_after.remove(&src);
+                                app.preview.poster_error_by_source.remove(&src);
                                 app.preview.poster_cache_paths.insert(src, path);
                             }
                             app.preview.poster_warm_done = app.preview.poster_warm_done.saturating_add(hits_count);
@@ -235,7 +262,6 @@ impl MediaShackApp {
                 }
 
                 // Phase 2: Parallel background FFmpeg extraction for uncached posters in batches of 4.
-                let mut tab_had_failure = false;
                 for chunk in missing.chunks(4) {
                     let candidates_chunk: Vec<(String, Option<f64>)> = chunk.to_vec();
                     let to_run: Option<Vec<(String, Option<f64>)>> = this
@@ -253,11 +279,9 @@ impl MediaShackApp {
                                     skipped += 1;
                                     continue;
                                 }
-                                if let Some(until) = app.preview.poster_retry_after.get(&src) {
-                                    if now < *until {
-                                        skipped += 1;
-                                        continue;
-                                    }
+                                if !poster_attempt_allowed(&src, &app.preview.poster_error_by_source, &app.preview.poster_retry_after, now) {
+                                    skipped += 1;
+                                    continue;
                                 }
                                 app.preview.poster_inflight_keys.insert(src.clone());
                                 run_batch.push((src, dur));
@@ -296,13 +320,16 @@ impl MediaShackApp {
                                         app.preview.poster_cache_paths.insert(src, p);
                                     }
                                     Err(err) => {
-                                        app.preview.poster_retry_after.insert(src.clone(), retry_until);
-                                        app.preview.poster_error_by_source.insert(src, err);
+                                        // One delayed retry. Subsequent attempts require explicit user action.
+                                        if app.preview.poster_error_by_source.insert(src.clone(), err).is_none() {
+                                            app.preview.poster_retry_after.insert(src, retry_until);
+                                        } else {
+                                            app.preview.poster_retry_after.remove(&src);
+                                        }
                                         any_failed = true;
                                     }
                                 }
                             }
-                            tab_had_failure |= any_failed;
                             app.preview.poster_warm_done = app.preview.poster_warm_done.saturating_add(count);
                             app.record_bg_task_run("previews");
                             let policy_active = app.settings.bg_task_policy.previews_enabled
@@ -321,7 +348,7 @@ impl MediaShackApp {
                     }
                 }
 
-                if !tab_had_failure {
+                {
                     let _ = this.update(cx, |app, _| {
                         if app.preview.poster_tab_preload_gen == preload_gen {
                             app.preview.poster_warmed_tabs.insert(tab_id.clone());
@@ -352,11 +379,6 @@ impl MediaShackApp {
         visible_range: std::ops::Range<usize>,
         cx: &mut Context<Self>,
     ) {
-        if !self.settings.bg_task_policy.previews_enabled
-            || self.settings.bg_task_policy.previews_paused
-        {
-            return;
-        }
         if !self.transcode.show_preview_col && self.transcode.view_display_mode != ViewDisplayMode::Gallery {
             return;
         }
@@ -372,8 +394,6 @@ impl MediaShackApp {
                 .await;
             let _ = this.update(cx, |app, cx| {
                 if app.preview.poster_scroll_debounce_gen == gen
-                    && app.settings.bg_task_policy.previews_enabled
-                    && !app.settings.bg_task_policy.previews_paused
                 {
                     app.schedule_posters_for_filtered_range(visible_range.clone(), cx);
                 }
@@ -391,11 +411,6 @@ impl MediaShackApp {
         visible_range: std::ops::Range<usize>,
         cx: &mut Context<Self>,
     ) {
-        if !self.settings.bg_task_policy.previews_enabled
-            || self.settings.bg_task_policy.previews_paused
-        {
-            return;
-        }
         if !self.transcode.show_preview_col && self.transcode.view_display_mode != ViewDisplayMode::Gallery {
             return;
         }
@@ -405,8 +420,10 @@ impl MediaShackApp {
             return;
         }
         self.preview.poster_last_visible_range = visible_range.clone();
-        let start = visible_range.start.saturating_sub(8);
-        let end = (visible_range.end.saturating_add(24)).min(total);
+        let cache_only = !self.settings.bg_task_policy.previews_enabled
+            || self.settings.bg_task_policy.previews_paused;
+        let start = visible_range.start.saturating_sub(if cache_only { 0 } else { 8 });
+        let end = visible_range.end.saturating_add(if cache_only { 0 } else { 24 }).min(total);
         if start >= end {
             return;
         }
@@ -425,21 +442,46 @@ impl MediaShackApp {
             {
                 continue;
             }
-            if let Some(until) = self.preview.poster_retry_after.get(&job.source_path) {
-                if now < *until {
+            if !cache_only {
+                if !poster_attempt_allowed(&job.source_path, &self.preview.poster_error_by_source, &self.preview.poster_retry_after, now) {
                     continue;
                 }
+                self.preview.poster_inflight_keys.insert(job.source_path.clone());
             }
-            self.preview.poster_inflight_keys.insert(job.source_path.clone());
             to_warm.push((job.source_path.clone(), job.duration_secs));
             if to_warm.len() >= 48 {
                 break;
             }
         }
-        self.schedule_poster_retry_wakeup(cx);
         if to_warm.is_empty() {
+            self.schedule_poster_retry_wakeup(cx);
             return;
         }
+        if cache_only {
+            // Hydrate just the viewport. A miss is not an error and never starts FFmpeg.
+            let backend = self.backend.clone();
+            let generation = self.preview.poster_scroll_debounce_gen;
+            cx.spawn(async move |this, cx| {
+                let hits: Vec<_> = cx.background_executor().spawn(async move {
+                    to_warm.into_iter().filter_map(|(src, _)| {
+                        backend.cached_poster_path(&src).map(|path| (src, path))
+                    }).collect()
+                }).await;
+                let _ = this.update(cx, |app, cx| {
+                    if app.active_queue_id() != qid || app.preview.poster_scroll_debounce_gen != generation || hits.is_empty() {
+                        return;
+                    }
+                    for (src, path) in hits {
+                        app.preview.poster_retry_after.remove(&src);
+                        app.preview.poster_error_by_source.remove(&src);
+                        app.preview.poster_cache_paths.insert(src, path);
+                    }
+                    cx.notify();
+                });
+            }).detach();
+            return;
+        }
+        self.schedule_poster_retry_wakeup(cx);
         if self.preview.poster_inflight_keys.len() == to_warm.len() {
             self.preview.poster_warm_total = to_warm.len();
             self.preview.poster_warm_done = 0;
@@ -474,8 +516,12 @@ impl MediaShackApp {
                                     app.preview.poster_cache_paths.insert(src, p);
                                 }
                                 Err(err) => {
-                                    app.preview.poster_retry_after.insert(src.clone(), retry_until);
-                                    app.preview.poster_error_by_source.insert(src, err);
+                                    // One delayed retry. Subsequent attempts require explicit user action.
+                                    if app.preview.poster_error_by_source.insert(src.clone(), err).is_none() {
+                                        app.preview.poster_retry_after.insert(src, retry_until);
+                                    } else {
+                                        app.preview.poster_retry_after.remove(&src);
+                                    }
                                     any_failed = true;
                                 }
                             }

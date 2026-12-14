@@ -271,13 +271,19 @@ fn get_or_init_rust_ocr_engine(models_dir: &Path) -> Result<Arc<pure_onnx_ocr::O
 
 fn run_rust_ai_ocr_on_frames(
     models_dir: &Path,
-    frame_paths: &[String],
+    db: &Database,
+    frames: &[crate::analysis::SampledFrame],
 ) -> Result<Vec<(usize, String, f64, serde_json::Value)>, String> {
-    if frame_paths.is_empty() {
+    if frames.is_empty() {
         return Ok(Vec::new());
     }
     let engine = get_or_init_rust_ocr_engine(models_dir)?;
-    let results = engine.run_many_from_paths(frame_paths);
+    // Pass decoded images in memory; the path API cannot open encrypted samples.
+    let mut results = Vec::with_capacity(frames.len());
+    for batch in frames.chunks(4) {
+        let images = batch.iter().map(|frame| frame.load(db)).collect::<Result<Vec<_>,_>>()?;
+        results.extend(engine.run_many_from_images(&images));
+    }
     let mut out = Vec::new();
     for (frame_idx, res) in results.into_iter().enumerate() {
         if let Ok(regions) = res {
@@ -461,7 +467,6 @@ pub fn run_ocr_and_watermark_analysis(
 
     let mode = get_ocr_engine_mode(db)?;
     let models_dir = ppocrv6_models_dir(db);
-    let frame_paths: Vec<String> = frames.iter().map(|f| f.path.clone()).collect();
     // 1. Native cross-platform Rust AI OCR (PP-OCRv6 via pure-onnx-ocr)
     if mode == OCR_MODE_RUST_AI || mode == OCR_MODE_AUTO {
         let mut ready = are_ppocrv6_models_ready(&models_dir);
@@ -476,7 +481,7 @@ pub fn run_ocr_and_watermark_analysis(
             }
         }
         if ready {
-            match run_rust_ai_ocr_on_frames(&models_dir, &frame_paths) {
+            match run_rust_ai_ocr_on_frames(&models_dir, db, &frames) {
                 Ok(dets) => {
                     for (frame_idx, text, conf, bbox) in dets {
                         let ts = frames
@@ -512,7 +517,7 @@ pub fn run_ocr_and_watermark_analysis(
 
     // 3. Pure-Rust spatial-temporal persistent watermark / overlay detector across sampled frames
     if frames.len() >= 3 {
-        if let Some((region_label, bbox, persistence)) = detect_persistent_corner_overlay(&frames) {
+        if let Some((region_label, bbox, persistence)) = detect_persistent_corner_overlay(db, &frames) {
             raw_hits.push((
                 format!("[persistent_overlay:{region_label}]"),
                 persistence,
@@ -695,11 +700,12 @@ fn parse_srt_ts(s: &str) -> f64 {
 
 /// Detect high-contrast static overlay regions (persistent logo/text watermark) across corner quadrants.
 fn detect_persistent_corner_overlay(
+    db: &Database,
     frames: &[crate::analysis::SampledFrame],
 ) -> Option<(String, serde_json::Value, f64)> {
     let mut imgs = Vec::new();
     for f in frames.iter().take(6) {
-        if let Ok(img) = image::open(&f.path) {
+        if let Ok(img) = f.load(db) {
             imgs.push(
                 img.resize_exact(120, 68, image::imageops::FilterType::Triangle)
                     .to_luma8(),

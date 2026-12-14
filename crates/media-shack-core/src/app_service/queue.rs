@@ -2255,7 +2255,8 @@ impl AppService {
             .filter(|p| p.is_file())
             .unwrap_or_else(|| PathBuf::from("ffmpeg"));
 
-        let cache_prefs = crate::cache::get_cache_preferences(&self.scheduler.db);
+        let _writer = crate::cache_crypto::cache_writer(&self.scheduler.db)?;
+        let cache_prefs = crate::cache::checked_cache_preferences(&self.scheduler.db)?;
         let cache_posters = cache_prefs.posters;
         let encrypt = cache_prefs.encrypt_image_caches;
         let cache_dir = crate::cache::posters_dir(&self.scheduler.db);
@@ -2296,6 +2297,7 @@ impl AppService {
                 .map(|m| m.len() > 0)
                 .unwrap_or(false)
         {
+            if encrypt { crate::cache_crypto::load_cached_image(&self.scheduler.db.app_data_dir, &out_path)?; }
             let bytes = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
             crate::cache::register_cache_entry(
                 &self.scheduler.db,
@@ -2451,7 +2453,8 @@ impl AppService {
             })
             .filter(|p| p.is_file())
             .unwrap_or_else(|| PathBuf::from("ffmpeg"));
-        let cache_prefs = crate::cache::get_cache_preferences(&self.scheduler.db);
+        let _writer = crate::cache_crypto::cache_writer(&self.scheduler.db)?;
+        let cache_prefs = crate::cache::checked_cache_preferences(&self.scheduler.db)?;
         let cache_posters = cache_prefs.posters;
         let encrypt = cache_prefs.encrypt_image_caches;
         let info = crate::preview::ensure_smart_poster_cached_with_crypto(

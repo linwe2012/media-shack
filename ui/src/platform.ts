@@ -2720,31 +2720,26 @@ export function startPlatform() {
     void refreshCacheOverview();
   });
   onAppEvent("ms-settings-cache-toggle", async ({ id, enabled }) => {
-    const cur = settingsRune.cacheOverview?.preferences ?? {
-      posters: true,
-      inline_previews: true,
-      storyboards: true,
-      analysis_frames: true,
-      file_hashes: true,
-      encrypt_image_caches: false,
-    };
-    const nextPrefs: SettingsCachePreferences = { ...cur, [id]: enabled };
+    if (settingsRune.cacheBusyId !== null) return;
+    const current = settingsRune.cacheOverview;
+    if (!current) return;
+    updateSettingsView({ cacheBusyId: id, cacheMessage: null });
     try {
-      const cacheOverview = await invoke<SettingsCacheOverview>("cache_save_preferences", { preferences: nextPrefs });
-      const cacheMessage = id === "encrypt_image_caches"
-        ? (enabled
-          ? "File cache encryption enabled. Existing thumbnails and posters are being encrypted in the background."
-          : "File cache encryption disabled. Existing encrypted caches are being decrypted in the background.")
-        : null;
-      updateSettingsView({ cacheOverview, cacheMessage });
-      if (id === "posters" && !enabled) {
-        void invoke("stop_tab_poster_warm").catch(() => {});
-      }
       if (id === "encrypt_image_caches") {
+        const preferences = await invoke<SettingsCachePreferences>("cache_set_encryption", { encrypt: enabled });
+        updateSettingsView({ cacheOverview: { ...current, preferences } });
         void refreshTasksView().catch(() => {});
+      } else {
+        const preferences = { ...current.preferences, [id]: enabled };
+        const cacheOverview = await invoke<SettingsCacheOverview>("cache_save_preferences", { preferences });
+        updateSettingsView({ cacheOverview });
+        if (id === "posters" && !enabled) void invoke("stop_tab_poster_warm").catch(() => {});
       }
     } catch (err) {
-      updateSettingsView({ cacheMessage: String(err) });
+      updateSettingsView(id === "encrypt_image_caches" ? { encryptionMessage: String(err) } : { cacheMessage: String(err) });
+      void refreshTasksView().catch(() => {});
+    } finally {
+      updateSettingsView({ cacheBusyId: null });
     }
   });
   onAppEvent("ms-settings-cache-clear", async ({ id, label }) => {
@@ -2783,6 +2778,19 @@ export function startPlatform() {
   event.listen("catalog_changed", () => { if (state.currentView === "transcode" && state.activeOrgTool === "library") refreshLibrary(); });
   event.listen("duplicates_changed", () => { if (state.currentView === "transcode" && state.activeOrgTool === "catalog_dups") refreshDuplicates(); });
   event.listen<{ state: string; pct: number; phase?: string; done?: number; total?: number; current_file?: string; label?: string }>("catalog_dup_progress", (e) => renderDupScanProgress(e.payload));
+  event.listen<{ state: string; message: string }>("cache_migration", ({ payload }) => {
+    updateSettingsView({ encryptionMessage: payload.message });
+    if (payload.state !== "running") {
+      void refreshCacheOverview();
+      void refreshTasksView().catch(() => {});
+    } else {
+      // Progress must not walk the analysis directory again every five percent.
+      void invoke<TaskRecord[]>("tasks_list").then(tasks => {
+        state.tasks = tasks;
+        tasksView.tasks = tasks;
+      }).catch(() => {});
+    }
+  });
   event.listen("tasks_changed", () => { void refreshTasksView().catch((err) => showToast(String(err), "warn")); });
   event.listen<{ task_type?: string; state?: string; message?: string; failed?: number }>("background_task_finished", (e) => {
     const label = e.payload.task_type === "ocr_watermark_analysis"

@@ -69,6 +69,29 @@
   });
 </script>
 
+{#snippet cacheEncryption(place: string)}
+  {#if settingsView.cacheOverview}
+    {@const enabled = settingsView.cacheOverview.preferences.encrypt_image_caches}
+    <div class="settings-status-row" style="flex-wrap:wrap;gap:8px">
+      <div style="min-width:0;flex:1 1 180px">
+        <strong>Preview cache encryption · {enabled ? 'On' : 'Off'}</strong>
+        <div class="muted" style="font-size:12px">Protect existing and new previews on disk with a local key. Background generation is independent.</div>
+      </div>
+      <div class="inline-row" style="flex-wrap:wrap;gap:6px">
+        {#if enabled}
+          <button type="button" class="btn btn-ghost btn-sm" disabled={settingsView.cacheBusyId !== null}
+            onclick={() => emit('ms-settings-cache-toggle', { id: 'encrypt_image_caches', enabled: false })}>Decrypt cache</button>
+        {/if}
+        <button type="button" class="btn btn-sm" id={'st-' + place + '-encrypt-images'} disabled={settingsView.cacheBusyId !== null}
+          onclick={() => emit('ms-settings-cache-toggle', { id: 'encrypt_image_caches', enabled: true })}>{enabled ? 'Encrypt remaining' : 'Encrypt cache'}</button>
+      </div>
+    </div>
+    {#if settingsView.encryptionMessage}
+      <div class="muted" role="status">{settingsView.encryptionMessage}</div>
+    {/if}
+  {/if}
+{/snippet}
+
 {#if settingsView.isDevBuild}
   <div class="card-panel settings-card settings-sandbox-card" class:sandbox-on={settingsView.devSandboxEnabled} class:sandbox-off={!settingsView.devSandboxEnabled}>
     <SwitchRow
@@ -876,14 +899,7 @@
       {/each}
     </div>
     <div class="hairline-h settings-divider"></div>
-    <SwitchRow
-      variant="row"
-      id="st-cache-encrypt-images"
-      title="Encrypt cached thumbnails &amp; posters"
-      subtitle="Encrypt cached video posters, storyboard frames, and analysis thumbnails on disk (ChaCha20-Poly1305). Existing caches migrate in the background."
-      checked={settingsView.cacheOverview.preferences.encrypt_image_caches}
-      onchange={(enabled) => emit('ms-settings-cache-toggle', { id: 'encrypt_image_caches', enabled })}
-    />
+    {@render cacheEncryption("cache")}
   {:else}
     <div class="settings-empty-inline">Loading cache statistics…</div>
   {/if}
@@ -895,6 +911,7 @@
     <div class="muted settings-card-sub">All processing stays on your device unless you configure a remote API endpoint.</div>
   </div>
 
+  {@render cacheEncryption("privacy")}
   <div class="settings-toggle-stack">
     <div class="settings-toggles-grid">
       <SwitchRow

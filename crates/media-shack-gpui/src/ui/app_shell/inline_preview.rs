@@ -6,7 +6,7 @@ use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 impl MediaShackApp {
     pub(in crate::ui) fn stop_inline_preview(&mut self) {
@@ -112,6 +112,9 @@ impl MediaShackApp {
             .selected_job_index
             .and_then(|ix| self.active_rows()?.get(ix))
             .or_else(|| {
+                if !self.settings.bg_task_policy.previews_enabled || self.settings.bg_task_policy.previews_paused {
+                    return None;
+                }
                 let first_ix = *self.filter.cached_filtered_indices.first()?;
                 self.active_rows()?.get(first_ix)
             })
@@ -155,6 +158,10 @@ impl MediaShackApp {
 
         // Always ensure a poster preview image is available immediately (or extracted in background).
         if self.preview.preview_frame_path.is_none() {
+            if let Some(error) = self.preview.poster_error_by_source.get(&job.source_path) {
+                self.preview.preview_frame_error = Some(error.clone());
+                return;
+            }
             self.load_inline_poster_preview(
                 job.id.clone(),
                 job.source_path.clone(),
@@ -189,18 +196,24 @@ impl MediaShackApp {
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
+                if let Ok(path) = &res {
+                    app.preview.poster_retry_after.remove(&source_path);
+                    app.preview.poster_error_by_source.remove(&source_path);
+                    app.preview.poster_cache_paths.insert(source_path.clone(), path.clone());
+                    cx.notify();
+                }
                 if app.preview.preview_job_id.as_deref() != Some(job_id.as_str()) {
                     return;
                 }
                 app.preview.preview_frame_loading = false;
                 match res {
                     Ok(path) => {
-                        app.preview.poster_cache_paths
-                            .insert(source_path.clone(), path.clone());
                         app.preview.preview_frame_path = Some(path);
                         app.preview.preview_frame_error = None;
                     }
                     Err(err) => {
+                        app.preview.poster_retry_after.remove(&source_path);
+                        app.preview.poster_error_by_source.insert(source_path, err.clone());
                         app.preview.preview_frame_error = Some(err);
                     }
                 }
@@ -308,10 +321,7 @@ impl MediaShackApp {
                         }
                     }
                     Err(err) => {
-                        app.preview.poster_retry_after.insert(
-                            source_path.clone(),
-                            Instant::now() + Duration::from_secs(60),
-                        );
+                        app.preview.poster_retry_after.remove(&source_path);
                         app.preview.poster_error_by_source.insert(source_path, err);
                     }
                 }
@@ -1186,6 +1196,9 @@ impl MediaShackApp {
             .selected_job_index
             .and_then(|ix| self.active_rows()?.get(ix))
             .or_else(|| {
+                if !self.settings.bg_task_policy.previews_enabled || self.settings.bg_task_policy.previews_paused {
+                    return None;
+                }
                 let first_ix = *self.filter.cached_filtered_indices.first()?;
                 self.active_rows()?.get(first_ix)
             })

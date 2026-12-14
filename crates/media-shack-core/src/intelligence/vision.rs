@@ -844,6 +844,7 @@ fn encode_image_with_siglip2(
 type NeuralFrameEmbeddings = (String, usize, Vec<(f64, Vec<f32>)>);
 
 fn compute_rust_neural_frame_embeddings(
+    db: &Database,
     model_path: &Path,
     frames: &[crate::analysis::SampledFrame],
 ) -> Result<NeuralFrameEmbeddings, String> {
@@ -853,7 +854,7 @@ fn compute_rust_neural_frame_embeddings(
     // Sample up to 4 representative frames per video for fast CPU neural embedding
     let step = (frames.len() / 4).max(1);
     for f in frames.iter().step_by(step).take(4) {
-        if let Ok(img) = image::open(&f.path) {
+        if let Ok(img) = f.load(db) {
             let v = encode_image_with_siglip2(&plan, &img)?;
             if !v.is_empty() {
                 dims = v.len();
@@ -893,7 +894,7 @@ pub fn index_semantic_embeddings(
             ready = download_vision_model(db)?.rust_model_ready;
         }
         if ready {
-            match compute_rust_neural_frame_embeddings(&model_path, &frames) {
+            match compute_rust_neural_frame_embeddings(db, &model_path, &frames) {
                 Ok(res) => neural_result = Some(res),
                 Err(err) => {
                     if mode == VISION_MODE_RUST_AI {
@@ -909,7 +910,7 @@ pub fn index_semantic_embeddings(
         if let Some(res) = neural_result {
             res
         } else {
-            compute_rust_frame_embeddings(&frames)
+            compute_rust_frame_embeddings(db, &frames)
         };
 
     let now = Utc::now().timestamp();
@@ -1634,11 +1635,12 @@ pub fn suggest_tags_from_user_history(
 }
 
 fn compute_rust_frame_embeddings(
+    db: &Database,
     frames: &[crate::analysis::SampledFrame],
 ) -> (String, usize, Vec<(f64, Vec<f32>)>) {
     let mut out = Vec::new();
     for f in frames {
-        if let Ok(img) = image::open(&f.path) {
+        if let Ok(img) = f.load(db) {
             let v = encode_visual_concept_vector(&img);
             out.push((f.timestamp_secs, v));
         }

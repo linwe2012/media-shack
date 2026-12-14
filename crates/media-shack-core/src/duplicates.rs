@@ -881,7 +881,7 @@ pub fn extract_or_load_perceptual_sequence(
     )?;
     let mut seq = Vec::with_capacity(frames.len());
     for f in frames {
-        if let Ok(img) = image::open(&f.path) {
+        if let Ok(img) = f.load(db) {
             let (phash, dhash) = compute_frame_phash_dhash(&img);
             seq.push(TimedPerceptualHash {
                 timestamp_secs: f.timestamp_secs,

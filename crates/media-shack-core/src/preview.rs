@@ -1680,58 +1680,15 @@ pub fn try_get_cached_poster_for_path(
                     cached: true,
                 });
             }
-            let _ = std::fs::remove_file(&final_path);
+            // A missing/unavailable key is not evidence of corrupted media.
+            if !encrypted { let _ = std::fs::remove_file(&final_path); }
         }
     }
     None
 }
 
-fn maybe_migrate_poster_on_read(
-    db: &crate::db::Database,
-    preview_dir: &Path,
-    info: CachedPosterInfo,
-    encrypt: bool,
-) -> CachedPosterInfo {
-    if !encrypt || crate::cache_crypto::is_encrypted_path(&info.abs_path) {
-        return info;
-    }
-    let Ok(raw) = std::fs::read(&info.abs_path) else {
-        return info;
-    };
-    if crate::cache_crypto::is_encrypted_bytes(&raw) {
-        return info;
-    }
-    let enc_path = info
-        .abs_path
-        .with_extension(crate::cache_crypto::ENCRYPTED_EXT);
-    let Ok(size_bytes) =
-        crate::cache_crypto::write_cache_file_atomic(&db.app_data_dir, &enc_path, &raw, true)
-    else {
-        return info;
-    };
-    let _ = std::fs::remove_file(&info.abs_path);
-    let rel_path = enc_path
-        .strip_prefix(preview_dir)
-        .map(|p| p.to_string_lossy().replace('\\', "/"))
-        .unwrap_or_else(|_| {
-            let fname = enc_path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default();
-            format!("posters/{fname}")
-        });
-    CachedPosterInfo {
-        abs_path: enc_path,
-        rel_path,
-        cache_key: info.cache_key,
-        size_bytes,
-        cached: true,
-    }
-}
-
-/// Resolve a cached poster from local disk even when the original media drive is dismounted.
-/// Supports both plaintext `.jpg` and encrypted `.msenc` posters, and opportunistically
-/// encrypts plaintext posters on read when `encrypt_image_caches` is enabled.
+/// Resolve an existing poster without generating or migrating it. The cache
+/// migration worker owns file conversion and index updates, including offline hits.
 pub fn try_get_cached_poster_offline(
     db: &crate::db::Database,
     preview_dir: &Path,
@@ -1744,12 +1701,12 @@ pub fn try_get_cached_poster_offline(
     if src_str.is_empty() || src_str.starts_with("mock://") || is_image_source_path(source_path) {
         return None;
     }
-    let encrypt = crate::cache::get_cache_preferences(db).encrypt_image_caches;
+    let _guard = crate::cache_crypto::cache_writer(db).ok()?;
+    let encrypt = crate::cache::checked_cache_preferences(db).ok()?.encrypt_image_caches;
 
     // 1. Live metadata hit (when drive is mounted): guarantees freshness and backfills SQLite owners.
     if source_path.is_file() {
         if let Some(info) = try_get_cached_poster_for_path(preview_dir, source_path) {
-            let info = maybe_migrate_poster_on_read(db, preview_dir, info, encrypt);
             let ns = poster_namespace(crate::cache_crypto::is_encrypted_path(&info.abs_path));
             crate::cache::register_cache_entry(
                 db,
@@ -1795,6 +1752,7 @@ pub fn try_get_cached_poster_offline(
         }
     }
     if let Some((cache_key, abs_path, size_bytes)) = db_hit {
+        if crate::cache_crypto::load_cached_image(&db.app_data_dir, &abs_path).is_err() { return None; }
         let rel_path = abs_path
             .strip_prefix(preview_dir)
             .map(|p| p.to_string_lossy().replace('\\', "/"))
@@ -1812,7 +1770,6 @@ pub fn try_get_cached_poster_offline(
             size_bytes,
             cached: true,
         };
-        let info = maybe_migrate_poster_on_read(db, preview_dir, info, encrypt);
         if encrypt && crate::cache_crypto::is_encrypted_path(&info.abs_path) {
             crate::cache::register_cache_entry(
                 db,
@@ -1857,7 +1814,6 @@ pub fn try_get_cached_poster_offline(
                         size_bytes: existing.len(),
                         cached: true,
                     };
-                    let info = maybe_migrate_poster_on_read(db, preview_dir, info, encrypt);
                     let ns =
                         poster_namespace(crate::cache_crypto::is_encrypted_path(&info.abs_path));
                     crate::cache::register_cache_entry(
@@ -2265,6 +2221,9 @@ pub fn ensure_smart_poster_cached_with_crypto(
 
     if let Ok(existing) = std::fs::metadata(&final_path) {
         if existing.is_file() && existing.len() >= 256 {
+            if encrypt {
+                crate::cache_crypto::load_cached_image(app_data_dir_from_preview_dir(preview_dir), &final_path)?;
+            }
             return Ok(CachedPosterInfo {
                 abs_path: final_path,
                 rel_path,

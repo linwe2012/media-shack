@@ -697,3 +697,99 @@ test('queue rows require the confirmed tab and a post-write snapshot, even on Aâ
   assert.equal(decide('a', 4, 3, { ...b, queues: [{ id: 'b' }] }), 'defer');
   assert.equal(decide('a', 4, 4, { ...b, queues: [{ id: 'b' }] }), 'removed');
 });
+
+test('Forward originals opens this Transcode tab, not another queue; explicit destinations still transfer', async () => {
+  const { createImportController } = await server.ssrLoadModule('/src/controllers/import.ts');
+  const q = { id: 'a', name: 'A', tab_type: 'explore' };
+  const other = { id: 'b', name: 'B', tab_type: 'encode' };
+  const jobs = ['first', 'second'].map(id => ({ id, queue_id: q.id, source_path: '/' + id, input_bytes: 10 }));
+  const checkedJobIds = new Set(['first']);
+  const calls = [];
+  let selection, footer;
+  const ctx = {
+    getSnapshot: () => ({ queues: [q, other], jobs }),
+    activeQueue: () => q, activeQueueJobs: () => jobs,
+    findJobById: id => jobs.find(job => job.id === id),
+    jobDecision: () => 'compress_balanced', checkedJobIds,
+    activeEncodeSubView: () => 'list',
+    openModalEl: (title, body, buttons) => {
+      // Make a separate live state, like Svelte's deep reactive proxy.
+      chromeState.modal = { title, body: { ...body, state: { ...body.state } }, buttons };
+      footer = buttons.at(-1).onClick;
+    },
+    closeModal: () => { chromeState.modal = null; },
+    switchQueueModeOptimistic: async (queue, mode) => { queue.tab_type = mode; return true; },
+    setActiveEncodeSubView: (queue, view) => assert.equal(view, 'list'),
+    setSelectedJobId: id => { selection = id; },
+    persistCheckedJobsForQueue: id => assert.equal(id, q.id),
+    renderWorkspace() {}, renderActionBar() {}, renderSidebar() {}, setSidebarMode() {},
+    invoke: async (action, payload) => calls.push({ action, payload }),
+  };
+  const ctrl = createImportController(ctx);
+  ctrl.openForwardModal(['second', 'second'], 'encode', 'selected', false);
+  assert.equal(chromeState.modal.body.state.selectedTargetId, q.id);
+  await Promise.all([footer(), footer()]);
+  assert.equal(q.tab_type, 'encode');
+  assert.equal(selection, 'second');
+  assert.deepEqual([...checkedJobIds], ['second']);
+  assert.equal(calls.length, 0);
+  assert.equal(chromeState.modal, null);
+  ctrl.openForwardModal(['second'], 'encode', 'selected', false);
+  chromeState.modal.body.state.selectedTargetId = '__new__';
+  chromeState.modal.body.state.newTabName = 'Another';
+  await footer();
+  assert.equal(calls[0].payload.newTabName, 'Another');
+  assert.equal(calls[0].payload.targetQueueId, null);
+  ctrl.openForwardModal(['first'], 'encode', 'repaired', true);
+  assert.equal(chromeState.modal.body.state.selectedTargetId, other.id);
+  await footer();
+  assert.equal(calls[1].payload.targetQueueId, other.id);
+  assert.equal(calls[1].payload.useOutputFile, true);
+  assert.equal(calls.length, 2);
+});
+
+test('disabled prefetch keeps cache-only table URLs and click loads; failed previews stop until Retry or a new identity', async () => {
+  const { createPreviewController } = await server.ssrLoadModule('/src/controllers/preview.ts');
+  const { tasksView } = await server.ssrLoadModule('/src/tasks-view.svelte.ts');
+  const old = tasksView.policy.previews_enabled;
+  const nav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  if (!nav) Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { userAgent: 'test' } });
+  try {
+    tasksView.policy.previews_enabled = false;
+    const q = { id: 'q', tab_type: 'encode' };
+    const job = { id: 'j', source_path: '/clip.mp4', input_bytes: 12, source_fingerprint: { mtime_ns: 1 } };
+    let calls = 0;
+    let fail = true;
+    const ctx = {
+      activeQueue: () => q, findJobById: () => job,
+      posterRevByJob: new Map(), posterErrorByJob: new Map(), getPosterRev: () => 0,
+      setEncodeRowsCache() {}, setLastWarmedPosterTabSig() {},
+      invoke: async action => {
+        assert.equal(action, 'get_job_poster_preview');
+        calls++;
+        if (fail) throw new Error('decode failed');
+        return { rel_path: 'posters/test.msenc', cached: false, size_bytes: 42 };
+      },
+    };
+    const ctrl = createPreviewController(ctx);
+    ctrl.triggerBackgroundPosterWarm(q, [job], true);
+    const before = ctrl.jobPosterUrl(job.id);
+    assert.match(before, /poster\/j/);
+    assert.equal(calls, 0);
+    await Promise.all(Array.from({ length: 10 }, () => assert.rejects(ctrl.getJobPosterForJob(job.id), /decode failed/)));
+    await assert.rejects(ctrl.getJobPosterForJob(job.id), /decode failed/);
+    assert.equal(calls, 1);
+    assert.equal(ctrl.jobPosterUrl(job.id), before);
+    job.source_fingerprint.mtime_ns++;
+    await assert.rejects(ctrl.getJobPosterForJob(job.id), /decode failed/);
+    assert.equal(calls, 2);
+    fail = false;
+    await ctrl.getJobPosterForJob(job.id, true);
+    assert.equal(calls, 3);
+    assert.notEqual(ctrl.jobPosterUrl(job.id), before);
+    assert.equal(ctx.posterErrorByJob.size, 0);
+  } finally {
+    tasksView.policy.previews_enabled = old;
+    if (!nav) delete globalThis.navigator;
+  }
+});

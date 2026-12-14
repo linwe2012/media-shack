@@ -396,7 +396,7 @@ export function createImportController(ctx: AppContext): ImportController {
     if (!q || !snapshot) return;
     const jobs = ctx.activeQueueJobs();
     const def = getDefaultForwardPlan(q, jobs);
-    const jobIds = customJobIds || def.jobIds;
+    const jobIds = [...new Set(customJobIds ?? def.jobIds)];
     const destMode: WorkspaceMode = targetMode || def.targetMode;
     const label = customLabel || def.label;
     const useOut = useOutputFile !== null ? useOutputFile : def.useOutputFile;
@@ -410,13 +410,18 @@ export function createImportController(ctx: AppContext): ImportController {
       return;
     }
 
+    const available = new Map(jobs.map((j) => [j.id, j]));
     const chosenJobs = jobIds
-      .map((id) => snapshot.jobs.find((j) => j.id === id))
-      .filter((j): j is JobRecord => Boolean(j));
+      .map((id) => available.get(id) ?? ctx.findJobById(id, q))
+      .filter((j): j is JobRecord => j?.queue_id === q.id);
     const totalFwdBytes = chosenJobs.reduce((sum, j) => sum + (j.input_bytes || 0), 0);
     const otherTabs = snapshot.queues.filter((oq) => oq.id !== q.id);
     const preferredExisting = otherTabs.find((oq) => activeMode(oq) === destMode);
-    const selectedTargetId = preferredExisting ? preferredExisting.id : "__new__";
+    // Originals are already in this queue. Repaired/encoded outputs are new resources.
+    const inPlace = !useOut && destMode === "encode" && chosenJobs.length === jobIds.length;
+    const selectedTargetId = inPlace ? q.id : preferredExisting?.id ?? "__new__";
+    if (inPlace) otherTabs.unshift(q);
+    let submitting = false;
     const selectedNewMode = destMode;
     const defaultNewName = (m: string) =>
       m === "encode" ? `${q.name} · Compress` : m === "edit" ? `${q.name} · Edit` : m === "repair" ? `${q.name} · Repair` : m === "organize" ? `${q.name} · Organize` : `${q.name} · Explore`;
@@ -442,11 +447,11 @@ export function createImportController(ctx: AppContext): ImportController {
         };
       }),
       otherTabs: otherTabs.map((ot) => {
-        const m = activeMode(ot);
+        const m = ot.id === q.id ? "encode" : activeMode(ot);
         const meta = MODE_META[m] || MODE_META.encode;
         return {
           id: ot.id,
-          name: ot.name,
+          name: ot.id === q.id ? "This tab" : ot.name,
           modeLabel: meta.label,
           iconPath: meta.iconPath,
           count: tabJobCounts.get(ot.id) || 0,
@@ -457,20 +462,47 @@ export function createImportController(ctx: AppContext): ImportController {
       newTabName: defaultNewName(selectedNewMode),
       defaultNameForMode: (m: WorkspaceMode) => defaultNewName(m),
       onSubmit: async () => {
-        const isNew = forwardState.selectedTargetId === "__new__";
+        const modal = chromeState.modal;
+        if (submitting || modal?.body.kind !== "forward" || modal.body.state.onSubmit !== forwardState.onSubmit) return;
+        // Read the live Svelte proxy, not the initial raw object captured by the footer.
+        const state = modal.body.state;
+        const current = ctx.activeQueue();
+        if (!current || current.id !== q.id) {
+          showToast("That selection belongs to a different tab.", "warn");
+          return;
+        }
+        const isNew = state.selectedTargetId === "__new__";
+        submitting = true;
         try {
-          const dest = await ctx.invoke<QueueTab>("forward_resources_to_tab", {
-            fromQueueId: q.id,
-            targetQueueId: isNew ? null : forwardState.selectedTargetId,
-            newTabName: isNew ? (forwardState.newTabName.trim() || defaultNewName(forwardState.selectedNewMode)) : null,
-            newTabMode: isNew ? forwardState.selectedNewMode : null,
-            jobIds,
-            useOutputFile: Boolean(useOut),
-          });
-          ctx.closeModal();
-          showToast(`Forwarded ${chosenJobs.length} item${chosenJobs.length === 1 ? "" : "s"} to "${dest.name}"`, "success");
+          if (inPlace && state.selectedTargetId === q.id) {
+            const ids = new Set(ctx.activeQueueJobs().map((job) => job.id));
+            if (!jobIds.every((id) => ids.has(id) || ctx.findJobById(id, current)?.queue_id === q.id)) throw new Error("The selection changed. Choose videos again.");
+            if (!await ctx.switchQueueModeOptimistic(current, "encode")) return;
+            if (chromeState.modal !== modal || ctx.activeQueue()?.id !== q.id) return;
+            ctx.setActiveEncodeSubView(current, "list");
+            ctx.checkedJobIds.clear();
+            jobIds.forEach((id) => ctx.checkedJobIds.add(id));
+            ctx.persistCheckedJobsForQueue(q.id);
+            ctx.setSelectedJobId(jobIds[0]);
+            ctx.setSidebarMode("setup");
+            ctx.renderWorkspace();
+            ctx.renderActionBar();
+            ctx.renderSidebar();
+          } else {
+            await ctx.invoke<QueueTab>("forward_resources_to_tab", {
+              fromQueueId: q.id,
+              targetQueueId: isNew ? null : state.selectedTargetId,
+              newTabName: isNew ? (state.newTabName.trim() || defaultNewName(state.selectedNewMode)) : null,
+              newTabMode: isNew ? state.selectedNewMode : null,
+              jobIds,
+              useOutputFile: Boolean(useOut),
+            });
+          }
+          if (chromeState.modal === modal) ctx.closeModal();
         } catch (err) {
           showToast(String(err), "warn");
+        } finally {
+          submitting = false;
         }
       },
     };
@@ -490,7 +522,7 @@ export function createImportController(ctx: AppContext): ImportController {
         },
       }] : []),
       {
-        label: "Forward & Open Tab",
+        label: "Forward",
         cls: "btn btn-primary",
         onClick: () => forwardState.onSubmit(),
       },

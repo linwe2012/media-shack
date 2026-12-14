@@ -429,6 +429,7 @@ export interface AppContext {
   schedulePreflightPreview: (q: QueueTab | null, overrideCfg?: import("../app-domain").OutputConfig | null) => void;
   triggerTabDedupeScan: (q: QueueTab | null) => Promise<void>;
   openForwardModal: (customJobIds?: string[] | null, targetMode?: WorkspaceMode | null, customLabel?: string | null, useOutputFile?: boolean | null) => void;
+  switchQueueModeOptimistic: (q: QueueTab, mode: WorkspaceMode) => Promise<boolean>;
   sendJobsToPlayground: (jobIds: string[]) => void;
   openLivePreviewModal: (jobId: string) => void;
   openSamplePreviewModal: (job: JobRecord) => void;
@@ -450,7 +451,7 @@ export interface AppContext {
   patchActiveQueueSettings: (mutator: (patch: QueueSettingsPatch) => void, queueId?: string) => Promise<void>;
   jobPosterUrl: (jobId: string) => string;
   bumpJobPoster: (jobId: string) => void;
-  getJobPosterForJob: (jobId: string) => Promise<{ url: string; sizeBytes: number; cached: boolean }>;
+  getJobPosterForJob: (jobId: string, retry?: boolean) => Promise<{ url: string; sizeBytes: number; cached: boolean }>;
   prepareInlinePreviewForJob: (jobId: string) => Promise<{ url: string; sizeBytes: number; cached: boolean }>;
   loadLocalImageUrl: (mediaPath: string) => Promise<string>;
   loadRealStoryboardFrames: (job: JobRecord, durSecs: number, stamps: number[], cacheKey: string) => Promise<void>;

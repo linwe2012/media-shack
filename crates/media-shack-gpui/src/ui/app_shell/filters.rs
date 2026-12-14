@@ -274,6 +274,7 @@ impl MediaShackApp {
     /// Recomputes filtered + sorted indices over the active tab's in-memory `Vec<JobRowSummary>`
     /// so `render()` and `uniform_list` are strictly O(visible_rows).
     pub(in crate::ui) fn rebuild_filtered_cache(&mut self) {
+        self.preview.poster_last_visible_range = 0..0;
         // A metadata refresh can select a different tab before its view is
         // attached. Never prune or persist the old tab's selection as the new one.
         if self.meta.as_ref().is_some_and(|m| m.active_queue_id != self.table_views.owner) {
@@ -2935,6 +2936,31 @@ impl MediaShackApp {
         }
     }
 
+    pub(in crate::ui) fn open_in_transcode(
+        &mut self,
+        queue_id: &str,
+        ids: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        let selected: std::collections::HashSet<_> = ids.iter().cloned().collect();
+        let Some(rows) = self.active_rows() else { return };
+        if self.active_queue_id() != queue_id || selected.is_empty()
+            || rows.iter().filter(|row| selected.contains(&row.id)).count() != selected.len()
+        {
+            self.set_error("The selection changed. Choose videos in this tab again.");
+            cx.notify();
+            return;
+        }
+        self.selected_job_index = rows.iter().position(|row| row.id == ids[0]);
+        self.selected_ids = selected;
+        self.selected_job_id = Some(ids[0].clone());
+        self.persist_selected_ids();
+        self.transcode.queue_view_active = false;
+        self.transcode.stats_view_active = false;
+        self.switch_active_tab_mode(TabType::Encode, cx);
+        cx.notify();
+    }
+
     pub(in crate::ui) fn render_forward_modal(
         &self,
         ids: &[String],
@@ -2943,16 +2969,13 @@ impl MediaShackApp {
         let from_qid = self.active_queue_id();
         let count = ids.len();
         let targets = [
-            (
-                TabType::Playground,
-                "Open in Playground",
-                IconName::FlaskConical,
-            ),
-            (TabType::Encode, "New Transcode Tab", IconName::Zap),
-            (TabType::Edit, "New Edit Tab", IconName::Scissors),
-            (TabType::Explore, "New Explore Tab", IconName::Search),
-            (TabType::Organize, "New Organize Tab", IconName::FolderOpen),
-            (TabType::Repair, "New Repair Tab", IconName::Wrench),
+            (TabType::Encode, "Open in Transcode", IconName::Zap, true),
+            (TabType::Playground, "Open in Playground", IconName::FlaskConical, true),
+            (TabType::Encode, "New Transcode Tab", IconName::Zap, false),
+            (TabType::Edit, "New Edit Tab", IconName::Scissors, false),
+            (TabType::Explore, "New Explore Tab", IconName::Search, false),
+            (TabType::Organize, "New Organize Tab", IconName::FolderOpen, false),
+            (TabType::Repair, "New Repair Tab", IconName::Wrench, false),
         ];
         div().id("forward-modal-backdrop").absolute().inset_0().bg(rgba(0x00000099))
             .flex().items_center().justify_center().occlude()
@@ -2969,8 +2992,8 @@ impl MediaShackApp {
                 .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(Palette::text())
                     .child(format!("Forward {count} selected item{}", if count == 1 { "" } else { "s" })))
                 .child(div().text_xs().text_color(Palette::muted())
-                    .child("Playground opens the selected source in this tab. Other actions create a new tab."))
-                .child(div().flex().flex_wrap().gap(px(8.)).children(targets.into_iter().map(|(mode, label, icon)| {
+                    .child("Open in Transcode or Playground keeps the selection in this tab."))
+                .child(div().flex().flex_wrap().gap(px(8.)).children(targets.into_iter().map(|(mode, label, icon, in_place)| {
                     let qid = from_qid.clone();
                     div().id(SharedString::from(format!("fwd-{label}"))).debug_selector(|| format!("fwd-{label}")).flex().items_center().gap(px(5.))
                         .px(px(9.)).py(px(6.)).rounded(px(7.)).cursor_pointer().bg(Palette::surface_elevated())
@@ -2979,13 +3002,14 @@ impl MediaShackApp {
                             let Some(ids) = this.forward_targets.take() else { return; };
                             if this.active_queue_id() != qid {
                                 this.set_error("That selection belongs to a different tab.");
+                            } else if in_place && mode == TabType::Encode {
+                                this.open_in_transcode(&qid, &ids, cx);
                             } else if mode == TabType::Playground {
                                 this.playground_open_job_ids(&ids, cx);
                             } else {
                                 match this.backend.forward_resources_to_tab(&qid, None, mode, &ids) {
                                     Ok(dest) => {
                                         let dest_id = dest.id.clone();
-                                        this.set_status(format!("Forwarded {} item(s) to \"{}\".", ids.len(), dest.name));
                                         this.selected_ids.clear();
                                         this.persist_selected_ids();
                                         this.reload_meta_only(cx);

@@ -142,6 +142,7 @@ impl MediaShackApp {
         if self.loading_tab_id.as_deref() == Some(id) {
             self.loading_tab_id = None;
         }
+        self.invalidate_replaced_posters(id, &rows);
         self.tab_rows_cache.insert(id.to_owned(), Arc::new(rows));
         if active {
             self.last_from_cache = false;
