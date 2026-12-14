@@ -937,7 +937,7 @@ impl MediaShackApp {
                 selected_paths: HashSet::new(),
             });
         });
-        self.set_status("Scanning selected paths for staged import review…");
+        // The review card owns scan progress, counts and dismissal feedback.
         cx.notify();
         let backend = self.backend.clone();
         let qid_bg = qid.clone();
@@ -970,7 +970,6 @@ impl MediaShackApp {
                                 .filter(|it| it.include && !it.duplicate_in_queue)
                                 .map(|it| it.source_path.clone())
                                 .collect();
-                            let found = scan.items.len();
                             STAGED_IMPORT_UI.with(|s| {
                                 *s.borrow_mut() = Some(StagedImportUiState {
                                     queue_id: qid.clone(),
@@ -980,10 +979,6 @@ impl MediaShackApp {
                                     selected_paths: selected,
                                 });
                             });
-                            app.set_status(format!(
-                                "Found {} video(s) for review before import.",
-                                format_thousands(found)
-                            ));
                         }
                     }
                     Err(err) => {
@@ -1000,7 +995,6 @@ impl MediaShackApp {
     pub(in crate::ui) fn cancel_staged_import_review(&mut self, cx: &mut Context<Self>) {
         self.backend.cancel_import_scan();
         STAGED_IMPORT_UI.with(|s| *s.borrow_mut() = None);
-        self.set_status("Staged import review dismissed.");
         cx.notify();
     }
 

@@ -59,26 +59,6 @@ impl MediaShackApp {
                     .flex_1()
                     .min_w_0()
                     .overflow_hidden()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_shrink_0()
-                            .items_center()
-                            .justify_center()
-                            .mb(px(6.0))
-                            .pl(px(2.0))
-                            .pr(px(6.0))
-                            .py(px(2.0))
-                            .child(
-                                img(if Palette::is_light() {
-                                    "icons/brand-light.png"
-                                } else {
-                                    "icons/brand-dark.png"
-                                })
-                                .w(px(25.0))
-                                .h(px(25.0)),
-                            ),
-                    )
                     .when(tabs_overflowing, |el| {
                         el.child(
                             div()
@@ -201,6 +181,7 @@ impl MediaShackApp {
                                     .child(
                                         div()
                                             .id(SharedString::from(format!("tab-{}", tab.id)))
+                                .debug_selector(|| format!("tab-{}", tab.id))
                                             .flex()
                                             .flex_shrink_0()
                                             .items_center()

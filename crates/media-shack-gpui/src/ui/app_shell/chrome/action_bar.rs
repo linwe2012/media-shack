@@ -1,5 +1,4 @@
 use super::super::helpers::*;
-use super::super::state::*;
 use super::super::MediaShackApp;
 use crate::models::TabType;
 use crate::ui::components::*;
@@ -9,7 +8,84 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 impl MediaShackApp {
-    pub(in crate::ui) fn render_action_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The header and empty workspace differ only in available space. Share
+    /// ordering, icons, semantics, focus treatment, and the action itself.
+    pub(in crate::ui) fn workspace_mode_rail(
+        &self,
+        empty: bool,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let active_mode = self.active_tab().map(|tab| tab.tab_type);
+        let prefix = if empty { "empty-mode" } else { "mode" };
+        let modes = [
+            (TabType::Explore, "Explore"),
+            (TabType::Encode, "Transcode"),
+            (TabType::Playground, "Playground"),
+            (TabType::Edit, "Edit"),
+            (TabType::Organize, "Organize"),
+            (TabType::Repair, "Repair"),
+        ];
+        let track = if empty {
+            seg_track_bar().justify_center().max_w_full()
+        } else {
+            seg_track().flex_shrink_0()
+        };
+        track
+            .id(if empty {
+                "empty-mode-picker"
+            } else {
+                "tab-mode-switcher"
+            })
+            .tab_group()
+            .role(Role::TabList)
+            .aria_label(if empty {
+                "Empty workspace mode"
+            } else {
+                "Tab action mode"
+            })
+            .children(modes.into_iter().map(|(mode, label)| {
+                let selected = active_mode == Some(mode);
+                let show_label = !compact || selected;
+                let high_contrast = selected && Palette::is_high_contrast();
+                segmented::seg_option_base(
+                    SharedString::from(format!("{prefix}-{label}")),
+                    selected,
+                    false,
+                    cx.listener(move |app, _, _, cx| app.switch_active_tab_mode(mode, cx)),
+                )
+                .debug_selector(|| format!("{prefix}-{label}"))
+                .role(Role::Tab)
+                .aria_label(label)
+                .aria_selected(selected)
+                .tooltip(shell_tooltip(mode_full_label(mode)))
+                .gap(px(5.0))
+                .h(px(28.0))
+                .px(px(if compact { 7.0 } else { 9.0 }))
+                .rounded(px(6.0))
+                .when(high_contrast, |el| {
+                    el.bg(Palette::accent()).text_color(Palette::accent_fg())
+                })
+                .child(lucide_icon(
+                    mode_icon_name(mode),
+                    13.0,
+                    if high_contrast {
+                        Palette::accent_fg()
+                    } else if selected {
+                        mode_accent_color(mode)
+                    } else {
+                        Palette::muted()
+                    },
+                ))
+                .when(show_label, |el| el.child(label))
+            }))
+    }
+
+    pub(in crate::ui) fn render_action_bar(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let active_tab = self.active_tab().cloned();
         let active_mode = active_tab
             .as_ref()
@@ -17,16 +93,10 @@ impl MediaShackApp {
             .unwrap_or(TabType::Encode);
         let is_running = active_tab.as_ref().map(|t| t.is_running).unwrap_or(false);
         let ready_count = self.filter.cached_ready_count;
-        let sel_count = self.selected_ids.len();
-
-        let modes = [
-            (TabType::Explore, "Explore", IconName::Search),
-            (TabType::Encode, "Transcode", IconName::Zap),
-            (TabType::Playground, "Playground", IconName::FlaskConical),
-            (TabType::Edit, "Edit", IconName::Scissors),
-            (TabType::Organize, "Organize", IconName::FolderOpen),
-            (TabType::Repair, "Repair", IconName::Wrench),
-        ];
+        let rows_ready = self.active_rows().is_some();
+        let sel_count = if rows_ready { self.selected_ids.len() } else { 0 };
+        let label_threshold = if sel_count > 0 || is_running { 1120.0 } else { 970.0 };
+        let compact = f32::from(window.viewport_size().width) < label_threshold;
 
         div()
             .flex()
@@ -42,71 +112,7 @@ impl MediaShackApp {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(3.0))
-                            .p(px(3.0))
-                            .rounded(px(8.0))
-                            .bg(Palette::seg_track())
-                            .border_1()
-                            .border_color(Palette::border())
-                            .children(modes.into_iter().map(|(mode, label, icon)| {
-                                let is_current = mode == active_mode;
-                                let qid = active_tab.as_ref().map(|t| t.id.clone());
-                                div()
-                                    .id(SharedString::from(format!("mode-{label}")))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .px(px(9.0))
-                                    .py(px(4.0))
-                                    .rounded(px(6.0))
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .font_weight(if is_current {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .bg(if is_current {
-                                        Palette::seg_active()
-                                    } else {
-                                        rgba(0x00000000)
-                                    })
-                                    .text_color(if is_current {
-                                        Palette::text()
-                                    } else {
-                                        Palette::muted()
-                                    })
-                                    .when(!is_current, |el| {
-                                        el.hover(|s| {
-                                            s.bg(Palette::hover_bg()).text_color(Palette::text())
-                                        })
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if qid.is_some() {
-                                            if mode == TabType::Explore
-                                                && this.filter.sort_by == SortBy::Order
-                                            {
-                                                this.filter.sort_by = SortBy::SizeDesc;
-                                            }
-                                            this.switch_active_tab_mode(mode, cx);
-                                        }
-                                    }))
-                                    .child(lucide_icon(
-                                        icon,
-                                        13.0,
-                                        if is_current {
-                                            mode_accent_color(mode)
-                                        } else {
-                                            Palette::muted()
-                                        },
-                                    ))
-                                    .child(label)
-                            })),
-                    )
+                    .child(self.workspace_mode_rail(false, compact, cx))
                     .child(div().w(px(1.0)).h(px(20.0)).bg(Palette::border()))
                     .child(add_media_segmented_group(
                         "btn-add-files",
@@ -363,7 +369,7 @@ impl MediaShackApp {
                         let qid_start = active_tab.as_ref().map(|t| t.id.clone());
                         let _ = ready_count;
                         el.when(
-                            !self.transcode.queue_view_active
+                            rows_ready && !self.transcode.queue_view_active
                                 && !self.transcode.stats_view_active
                                 && (sel_count > 0
                                     || (!is_running && !self.has_paused_waiting_jobs())),
@@ -413,6 +419,7 @@ impl MediaShackApp {
                     .child(
                         div()
                             .id("btn-toggle-sidebar")
+                            .debug_selector(|| "btn-toggle-sidebar".to_owned())
                             .flex()
                             .items_center()
                             .justify_center()

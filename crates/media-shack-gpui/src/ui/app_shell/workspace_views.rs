@@ -2575,6 +2575,7 @@ impl MediaShackApp {
                 return container.child(
                     div()
                         .id(if loading { "workspace-loading" } else { "workspace-load-error" })
+                        .debug_selector(|| if loading { "workspace-loading" } else { "workspace-load-error" }.to_owned())
                         .flex()
                         .flex_col()
                         .flex_1()
@@ -2608,15 +2609,6 @@ impl MediaShackApp {
                 .map(|t| t.name.clone())
                 .unwrap_or_else(|| "Queue 1".to_string());
             let sandbox_blocked = cfg!(debug_assertions) && !self.settings.ui_settings.allow_external_files;
-            let qid_empty = active_tab.map(|t| t.id.clone());
-            let empty_modes = [
-                (TabType::Explore, "Explore", IconName::Search),
-                (TabType::Encode, "Transcode", IconName::Zap),
-                (TabType::Playground, "Playground", IconName::FlaskConical),
-                (TabType::Edit, "Edit", IconName::Scissors),
-                (TabType::Organize, "Organize", IconName::FolderOpen),
-                (TabType::Repair, "Repair", IconName::Wrench),
-            ];
             return container.child(
                 div()
                     .flex()
@@ -2629,8 +2621,9 @@ impl MediaShackApp {
                             .flex_col()
                             .items_center()
                             .gap(px(14.0))
-                            .w(px(560.0))
-                            .p(px(28.0))
+                            .w(px(640.0))
+                            .max_w_full()
+                            .p(px(24.0))
                             .rounded(px(16.0))
                             .bg(Palette::surface())
                             .border_1()
@@ -2673,44 +2666,7 @@ impl MediaShackApp {
                                         .text_color(Palette::muted()),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .justify_center()
-                                    .gap(px(6.0))
-                                    .pt(px(2.0))
-                                    .children(empty_modes.into_iter().map(|(mode, lbl, ic)| {
-                                        let on = mode == active_mode;
-                                        let qid_m = qid_empty.clone();
-                                        div()
-                                            .id(SharedString::from(format!("empty-mode-{lbl}")))
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(5.0))
-                                            .px(px(10.0))
-                                            .py(px(5.0))
-                                            .rounded(px(8.0))
-                                            .cursor_pointer()
-                                            .text_xs()
-                                            .font_weight(if on { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                                            .bg(if on { Palette::accent_soft() } else { Palette::surface_elevated() })
-                                            .border_1()
-                                            .border_color(if on { Palette::accent_border() } else { Palette::border() })
-                                            .text_color(if on { Palette::text() } else { Palette::muted() })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if qid_m.is_some() {
-                                                    this.switch_active_tab_mode(mode, cx);
-                                                }
-                                            }))
-                                            .child(lucide_icon(
-                                                ic,
-                                                12.5,
-                                                if on { mode_accent_color(mode) } else { Palette::muted() },
-                                            ))
-                                            .child(lbl)
-                                    })),
-                            )
+                            .child(self.workspace_mode_rail(true, false, cx))
                             .child(empty_media_actions(
                                 "empty-btn-add-folder",
                                 "empty-btn-add-files",

@@ -6,11 +6,6 @@ use gpui_kit::*;
 
 /// Standard 36×20 pill toggle switch.
 pub fn render_toggle_pill(on: bool) -> impl IntoElement {
-    let thumb_color = if on {
-        Palette::accent_fg()
-    } else {
-        rgb(0xFFFFFF)
-    };
     div()
         .w(px(36.0))
         .h(px(20.0))
@@ -22,8 +17,12 @@ pub fn render_toggle_pill(on: bool) -> impl IntoElement {
         .flex_shrink_0()
         .when(on, |s| {
             s.justify_end()
-                .bg(Palette::accent())
-                .border_color(Palette::accent())
+                .bg(Palette::switch_track())
+                .border_color(if Palette::is_high_contrast() {
+                    Palette::text()
+                } else {
+                    Palette::switch_track()
+                })
                 .shadow(vec![BoxShadow {
                     color: Palette::accent_soft().into(),
                     offset: point(px(0.0), px(0.0)),
@@ -38,7 +37,30 @@ pub fn render_toggle_pill(on: bool) -> impl IntoElement {
                 .border_color(Palette::border_strong())
                 .hover(|h| h.border_color(Palette::muted()))
         })
-        .child(div().w(px(15.0)).h(px(15.0)).rounded_full().bg(thumb_color))
+        .child(div().w(px(15.0)).h(px(15.0)).rounded_full().bg(rgb(0xFFFFFF)))
+}
+
+/// Apply keyboard and accessibility behavior to the row that owns the
+/// click. Its decorative thumb is not a second, conflicting click target.
+pub fn switch_row(id: &'static str, label: &'static str, on: bool, enabled: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .debug_selector(|| id.to_owned())
+        .role(Role::Switch)
+        .aria_label(label)
+        .aria_toggled(on.into())
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .rounded(px(6.0))
+        .when(enabled, |el| {
+            el.tab_index(0)
+                .cursor_pointer()
+                .hover(|s| s.bg(Palette::hover_bg()))
+                .focus_visible(|s| s.shadow(Palette::focus_ring()))
+        })
+        .when(!enabled, |el| el.opacity(0.5))
 }
 
 /// Standard 15×15 selection checkbox used across table rows, gallery cards,

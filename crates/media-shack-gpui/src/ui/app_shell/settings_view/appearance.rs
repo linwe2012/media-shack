@@ -2,7 +2,7 @@ use super::SettingsView;
 use crate::backend::AppUiSettings;
 use crate::mpv_player::MpvPlayer;
 use crate::ui::app_shell::MediaShackApp;
-use crate::ui::components::{render_toggle_pill, seg_option, seg_track_bar};
+use crate::ui::components::{render_toggle_pill, seg_option, seg_track_bar, segmented::seg_option_base, toggles::switch_row};
 use crate::ui::theme::Palette;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -35,13 +35,7 @@ impl SettingsView {
                                     Palette::warn()
                                 })
                                 .child(
-                                    div()
-                                        .id("st-sandbox-mode")
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(12.0))
-                                        .cursor_pointer()
+                                    switch_row("st-sandbox-mode", "Sandbox Mode", sandbox_on, true)
                                         .on_click(self.app_listener_local(cx, |this, _, _, _cx| {
                                             this.settings.ui_settings.allow_external_files =
                                                 !this.settings.ui_settings.allow_external_files;
@@ -127,9 +121,9 @@ impl SettingsView {
             ("high-contrast", "High Contrast"),
         ];
         let accents = [
-            ("neutral", "Neutral", rgb(0x71717A), "#71717A"),
-            ("amber", "Amber", rgb(0xF59E0B), "#F59E0B"),
-            ("sage", "Sage", rgb(0x5FA78E), "#5FA78E"),
+            ("neutral", "Neutral", rgb(Palette::neutral_rgb())),
+            ("amber", "Amber", rgb(0xF59E0B)),
+            ("sage", "Sage", rgb(0x5FA78E)),
         ];
         let swatches = [
             ("#3B82F6", rgb(0x3B82F6)),
@@ -137,17 +131,7 @@ impl SettingsView {
             ("#EC4899", rgb(0xEC4899)),
             ("#14B8A6", rgb(0x14B8A6)),
         ];
-        let active_hex = accents
-            .iter()
-            .find(|(k, _, _, _)| *k == s.accent.as_str())
-            .map(|(_, _, _, h)| *h)
-            .or_else(|| {
-                swatches
-                    .iter()
-                    .find(|(h, _)| *h == s.accent.as_str())
-                    .map(|(h, _)| *h)
-            })
-            .unwrap_or("#5FA78E");
+        let active_hex = format!("#{:06X}", Palette::accent_rgb());
         #[cfg(target_os = "windows")]
         let materials = [("opaque", "Opaque"), ("blur", "Acrylic"), ("mica", "Mica")];
         #[cfg(not(target_os = "windows"))]
@@ -241,47 +225,27 @@ impl SettingsView {
                                                     .flex_wrap()
                                                     .gap(px(8.0))
                                                     .child(
-                                                        div()
-                                                            .flex()
-                                                            .gap(px(2.0))
-                                                            .p(px(2.0))
-                                                            .rounded(px(8.0))
-                                                            .bg(Palette::seg_track())
-                                                            .border_1()
-                                                            .border_color(Palette::border())
-                                                            .children(accents.into_iter().map(|(key, lbl, dot, _)| {
+                                                        seg_track_bar()
+                                                            .children(accents.into_iter().map(|(key, lbl, dot)| {
                                                                 let on = s.accent == key;
-                                                                div()
-                                                                    .id(SharedString::from(format!("st-ac-{key}")))
-                                                                    .flex()
-                                                                    .items_center()
-                                                                    .gap(px(5.0))
-                                                                    .px(px(9.0))
-                                                                    .py(px(4.0))
-                                                                    .rounded(px(6.0))
-                                                                    .cursor_pointer()
-                                                                    .text_xs()
-                                                                    .bg(if on {
-                                                                        Palette::seg_active()
-                                                                    } else {
-                                                                        rgba(0x00000000)
-                                                                    })
-                                                                    .text_color(if on {
-                                                                        Palette::text()
-                                                                    } else {
-                                                                        Palette::muted()
-                                                                    })
-                                                                    .when(!on, |el| {
-                                                                        el.hover(|s| s.bg(Palette::hover_bg()).text_color(Palette::text()))
-                                                                    })
-                                                                    .on_click(self.app_listener_shell(cx, move |this, _, _, cx| {
+                                                                seg_option_base(
+                                                                    SharedString::from(format!("st-ac-{key}")),
+                                                                    on,
+                                                                    false,
+                                                                    self.app_listener_shell(cx, move |this, _, _, cx| {
                                                                         this.settings.ui_settings.accent = key.to_string();
                                                                         Palette::set_accent_key(key, Some(cx));
                                                                         this.persist_settings();
                                                                         cx.notify();
-                                                                    }))
-                                                                    .child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(dot))
-                                                                    .child(lbl)
+                                                                    }),
+                                                                )
+                                                                .debug_selector(|| format!("st-ac-{key}"))
+                                                                .role(Role::Button)
+                                                                .aria_label(lbl)
+                                                                .aria_toggled(on.into())
+                                                                .gap(px(5.0))
+                                                                .child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(dot))
+                                                                .child(lbl)
                                                             })),
                                                     )
                                                     .child(
@@ -298,8 +262,16 @@ impl SettingsView {
                                                                 let on = s.accent == hex;
                                                                 div()
                                                                     .id(SharedString::from(format!("st-sw-{hex}")))
-                                                                    .w(px(20.0))
-                                                                    .h(px(20.0))
+                                                                    .role(Role::Button)
+                                                                    .aria_label(SharedString::from(format!("Use {hex} accent")))
+                                                                    .aria_toggled(on.into())
+                                                                    .tab_index(0)
+                                                                    .focus_visible(|s| s.shadow(Palette::focus_ring()))
+                                                                    .when(!on, |el| el.hover(|s| s.bg(Palette::hover_bg())))
+                                                                    .w(px(24.0))
+                                                                    .h(px(24.0))
+                                                                    .border_1()
+                                                                    .border_color(if on { Palette::text() } else { rgba(0x00000000) })
                                                                     .rounded(px(5.0))
                                                                     .cursor_pointer()
                                                                     .flex()
@@ -487,13 +459,7 @@ impl SettingsView {
                             })
                             .child(div().h(px(1.0)).w_full().bg(Palette::border()))
                             .child(
-                                div()
-                                    .id("st-show-inline-preview")
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(12.0))
-                                    .cursor_pointer()
+                                switch_row("st-show-inline-preview", "Show inline preview", s.show_inline_preview, true)
                                     .on_click(self.app_listener_shell(cx, |this, _, _, cx| {
                                         this.settings.ui_settings.show_inline_preview =
                                             !this.settings.ui_settings.show_inline_preview;
@@ -523,13 +489,7 @@ impl SettingsView {
                                     .child(render_toggle_pill(s.show_inline_preview)),
                             )
                             .child(
-                                div()
-                                    .id("st-replace-permanent-delete")
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(12.0))
-                                    .cursor_pointer()
+                                switch_row("st-replace-permanent-delete", "Permanently delete original on replace", s.replace_original_permanent_delete, true)
                                     .on_click(self.app_listener_local(cx, |this, _, _, _cx| {
                                         this.settings.ui_settings.replace_original_permanent_delete =
                                             !this.settings.ui_settings.replace_original_permanent_delete;
@@ -784,13 +744,7 @@ impl SettingsView {
                     ),
             )
             .child(
-                div()
-                    .id("st-show-status-bar")
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .cursor_pointer()
+                switch_row("st-show-status-bar", "Show bottom status bar", s.show_status_bar, true)
                     .on_click(self.app_listener_shell(cx, |this, _, _, cx| {
                         this.settings.ui_settings.show_status_bar =
                             !this.settings.ui_settings.show_status_bar;
@@ -821,15 +775,9 @@ impl SettingsView {
             )
             .child(div().h(px(1.0)).w_full().bg(Palette::border()))
             .child(
-                div()
-                    .id("st-show-cpu-usage")
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .when(!s.show_status_bar, |d| d.opacity(0.55))
+                switch_row("st-show-cpu-usage", "Show live CPU usage", s.show_cpu_usage, s.show_status_bar)
                     .when(s.show_status_bar, |d| {
-                        d.cursor_pointer().on_click(self.app_listener_shell(cx, |this, _, _, cx| {
+                        d.on_click(self.app_listener_shell(cx, |this, _, _, cx| {
                             this.settings.ui_settings.show_cpu_usage =
                                 !this.settings.ui_settings.show_cpu_usage;
                             this.persist_settings();

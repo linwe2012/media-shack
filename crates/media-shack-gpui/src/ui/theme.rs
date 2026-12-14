@@ -189,7 +189,9 @@ impl Palette {
             theme.colors.slider_bar = accent;
             theme.colors.slider_thumb = thumb;
             theme.colors.primary = accent;
+            theme.colors.primary_foreground = Self::accent_fg().into();
             theme.colors.accent = accent;
+            theme.colors.accent_foreground = Self::accent_fg().into();
             theme.colors.scrollbar = sb_track;
             theme.colors.scrollbar_thumb = sb_thumb;
             theme.colors.scrollbar_thumb_hover = sb_thumb_hover;
@@ -232,7 +234,7 @@ impl Palette {
     pub fn set_accent_key(key: &str, cx: Option<&mut App>) {
         ACCENT_IS_NEUTRAL.store(key == "neutral", Ordering::Relaxed);
         let hex = match key {
-            "neutral" => 0x71717A,
+            "neutral" => Self::neutral_rgb(),
             "amber" => 0xF59E0B,
             "sage" => 0x5FA78E,
             "#3B82F6" => 0x3B82F6,
@@ -485,12 +487,66 @@ impl Palette {
         }
     }
 
+    // Neutral is a foreground accent, not disabled gray. Resolve it when the
+    // theme is read so switching Light/Dark cannot retain the previous fill.
+    pub(super) fn neutral_rgb() -> u32 {
+        match Self::mode() {
+            MODE_LIGHT => 0x27272A,
+            MODE_HIGH_CONTRAST => 0xFFFFFF,
+            _ => 0xF4F4F2,
+        }
+    }
+
+    pub(super) fn accent_rgb() -> u32 {
+        if ACCENT_IS_NEUTRAL.load(Ordering::Relaxed) {
+            Self::neutral_rgb()
+        } else {
+            ACCENT_RGB.load(Ordering::Relaxed)
+        }
+    }
+
+    /// A switch thumb is a physical indicator, not text on a primary button.
+    /// Bound only the track luminance to keep a white thumb distinguishable
+    /// even for custom black/white accents. Matched by Tauri's switch token.
+    fn switch_track_rgb() -> u32 {
+        let mut color = Self::accent_rgb();
+        let mix = |rgb: u32, target: u32| {
+            let channel = |shift: u32| (((rgb >> shift) & 255) * 9 + target + 5) / 10;
+            (channel(16) << 16) | (channel(8) << 8) | channel(0)
+        };
+        for _ in 0..12 {
+            let light = Self::relative_luminance(color);
+            if light > 0.29 {
+                color = mix(color, 0);
+            } else if light < 0.18 && !Self::is_light() {
+                color = mix(color, 255);
+            } else {
+                break;
+            }
+        }
+        color
+    }
+
+    pub fn focus_ring() -> Vec<BoxShadow> {
+        vec![BoxShadow {
+            color: Self::text().into(),
+            offset: point(px(0.0), px(0.0)),
+            blur_radius: px(0.0),
+            spread_radius: px(2.0),
+            inset: false,
+        }]
+    }
+
+    pub fn switch_track() -> Rgba {
+        rgb(Self::switch_track_rgb())
+    }
+
     pub fn accent() -> Rgba {
-        rgb(ACCENT_RGB.load(Ordering::Relaxed))
+        rgb(Self::accent_rgb())
     }
 
     pub fn accent_soft() -> Rgba {
-        let base = ACCENT_RGB.load(Ordering::Relaxed);
+        let base = Self::accent_rgb();
         let alpha = if Self::mode() == MODE_LIGHT {
             0x22
         } else {
@@ -502,7 +558,7 @@ impl Palette {
     /// Background size-bar fill for Largest Files rows: 75% opacity (middle ground)
     /// when using a colored accent, keeping full `accent_soft` opacity for neutral.
     pub fn accent_bar_fill() -> Rgba {
-        let base = ACCENT_RGB.load(Ordering::Relaxed);
+        let base = Self::accent_rgb();
         let alpha = if Self::mode() == MODE_LIGHT {
             0x22
         } else {
@@ -517,12 +573,16 @@ impl Palette {
     }
 
     pub fn accent_border() -> Rgba {
-        let base = ACCENT_RGB.load(Ordering::Relaxed);
-        rgba((base << 8) | 0x59)
+        let base = Self::accent_rgb();
+        let opacity = if Self::is_high_contrast() { 0xFF } else { 0x59 };
+        rgba((base << 8) | opacity)
     }
 
     pub fn accent_text() -> Rgba {
-        let base = ACCENT_RGB.load(Ordering::Relaxed);
+        if ACCENT_IS_NEUTRAL.load(Ordering::Relaxed) {
+            return Self::text();
+        }
+        let base = Self::accent_rgb();
         let r = ((base >> 16) & 0xFF) as f32;
         let g = ((base >> 8) & 0xFF) as f32;
         let b = (base & 0xFF) as f32;
@@ -540,7 +600,7 @@ impl Palette {
     }
 
     pub fn accent_fg() -> Rgba {
-        Self::fg_on_rgb(ACCENT_RGB.load(Ordering::Relaxed))
+        Self::fg_on_rgb(Self::accent_rgb())
     }
 
     fn ok_rgb() -> u32 {
@@ -635,12 +695,13 @@ pub fn apply_warm_charcoal_theme(cx: &mut App) {
     Palette::sync_gpui_theme(cx);
 }
 
+// A mounted test also updates these process-wide theme tokens.
+#[cfg(test)]
+pub(super) static PALETTE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn reset_palette_defaults() {
         Palette::set_theme_mode("dark", None);
@@ -650,8 +711,28 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn active_neutral_is_foreground_and_switch_thumb_always_has_contrast() {
+        let _guard = PALETTE_TEST_LOCK.lock().unwrap();
+        reset_palette_defaults();
+        for mode in ["dark", "light", "high-contrast"] {
+            Palette::set_theme_mode(mode, None);
+            Palette::set_accent_key("neutral", None);
+            let neutral = Palette::relative_luminance(Palette::accent_rgb());
+            assert!(if mode == "light" { neutral < 0.04 } else { neutral > 0.85 });
+            assert_ne!(Palette::accent_text(), Palette::muted());
+            for accent in ["neutral", "sage", "amber", "#000000", "#ffffff", "#3B82F6"] {
+                Palette::set_accent_key(accent, None);
+                let lum = Palette::relative_luminance(Palette::switch_track_rgb());
+                assert!(1.05 / (lum + 0.05) >= 3.0, "{mode}/{accent}");
+                assert!(mode == "light" || lum >= 0.18, "{mode}/{accent}");
+            }
+        }
+        reset_palette_defaults();
+    }
+
+    #[::core::prelude::v1::test]
     fn titlebar_only_translucency_keeps_body_opaque_and_tab_strip_translucent() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = PALETTE_TEST_LOCK.lock().unwrap();
         reset_palette_defaults();
 
         assert!(!Palette::is_translucent());

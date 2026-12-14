@@ -72,6 +72,16 @@ pub fn seg_option(
     flex_fill: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
+    seg_option_base(id, active, flex_fill, on_click).child(label.into())
+}
+
+/// Shared pressed/hover/focus treatment for labeled and icon+label options.
+pub fn seg_option_base(
+    id: impl Into<ElementId>,
+    active: bool,
+    flex_fill: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
     let mut d = div()
         .id(id)
         .py(px(4.0))
@@ -100,7 +110,8 @@ pub fn seg_option(
             el.hover(|s| s.bg(Palette::hover_bg()).text_color(Palette::text()))
         })
         .on_click(on_click)
-        .child(label.into());
+        .tab_index(0)
+        .focus_visible(|s| s.shadow(Palette::focus_ring()));
     if flex_fill {
         d = d.flex_1().min_w_0().px(px(6.0));
     } else {

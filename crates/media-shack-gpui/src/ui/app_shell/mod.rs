@@ -8,6 +8,8 @@ mod helpers;
 mod import_ops;
 mod inline_preview;
 mod navigation;
+#[cfg(all(test, feature = "queue-benchmark", debug_assertions))]
+mod navigation_render_tests;
 mod playground_view;
 mod posters;
 mod settings_view;
@@ -2265,7 +2267,7 @@ impl Render for MediaShackApp {
                     .when(self.palette.palette_open, |el| el.opacity(0.32))
                     .child(self.render_tab_bar(window, cx))
                     .when(!self.settings.settings_open && !self.library_view_active, |el| {
-                        el.child(self.render_action_bar(cx))
+                        el.child(self.render_action_bar(window, cx))
                     })
                     .when(!self.transcode.file_verifications.is_empty(), |el| {
                         el.child(self.render_file_verification())
