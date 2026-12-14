@@ -267,7 +267,6 @@ pub(in crate::ui) struct TranscodeState {
     pub(in crate::ui) pending_tab_update: Option<(String, QueueTab)>,
     pub(in crate::ui) tab_writer_active: bool,
     pub(in crate::ui) tab_writer_debounce_until: Option<Instant>,
-    pub(in crate::ui) pending_tab_type: Option<(String, crate::models::TabType)>,
     pub(in crate::ui) tune_menu_open: bool,
     pub(in crate::ui) aq_menu_open: bool,
     pub(in crate::ui) custom_flags_menu_open: bool,

@@ -123,6 +123,7 @@ pub(super) struct QueuePageState {
     pub multi_codec_include_decided: bool,
     pub queued_jobs_cache: HashMap<String, Arc<Vec<JobRecord>>>,
     pub loading_queue_id: Option<String>,
+    queue_load_gen: HashMap<String, u64>,
     pub live_speed_job_id: Option<String>,
     pub live_speed_history: Vec<SpeedSample>,
     pub telemetry_details_expanded: bool,
@@ -159,6 +160,7 @@ impl Default for QueuePageState {
             multi_codec_include_decided: true,
             queued_jobs_cache: HashMap::new(),
             loading_queue_id: None,
+            queue_load_gen: HashMap::new(),
             live_speed_job_id: None,
             live_speed_history: Vec::new(),
             telemetry_details_expanded: false,
@@ -520,7 +522,12 @@ impl MediaShackApp {
             return;
         }
         let qid = queue_id.to_string();
-        self.queue_ui.loading_queue_id = Some(qid.clone());
+        let generation = self.queue_ui.queue_load_gen.entry(qid.clone()).or_default();
+        *generation = generation.wrapping_add(1);
+        let generation = *generation;
+        if self.active_queue_id() == queue_id {
+            self.queue_ui.loading_queue_id = Some(qid.clone());
+        }
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
             let qid_bg = qid.clone();
@@ -529,18 +536,22 @@ impl MediaShackApp {
                 .spawn(async move { backend.load_tab_queued_jobs(&qid_bg) })
                 .await;
             let _ = this.update(cx, |app, cx| {
+                if app.queue_ui.queue_load_gen.get(&qid).copied() != Some(generation) {
+                    return;
+                }
                 if app.queue_ui.loading_queue_id.as_deref() == Some(qid.as_str()) {
                     app.queue_ui.loading_queue_id = None;
                 }
-                if let Ok(jobs) = res {
-                    app.queue_ui
-                        .queued_jobs_cache
-                        .insert(qid.clone(), Arc::new(jobs));
-                    if qid == app.active_queue_id() {
-                        app.prune_queue_selection_to_visible();
+                match res {
+                    Ok(jobs) => {
+                        app.queue_ui.queued_jobs_cache.insert(qid.clone(), Arc::new(jobs));
+                        if qid == app.active_queue_id() {
+                            app.prune_queue_selection_to_visible();
+                        }
                     }
-                    cx.notify();
+                    Err(error) => app.set_error(error),
                 }
+                cx.notify();
             });
         })
         .detach();

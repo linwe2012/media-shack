@@ -244,91 +244,14 @@ impl MediaShackApp {
                                                     move |this, ev: &MouseDownEvent, window, cx| {
                                                         cx.stop_propagation();
                                                         if ev.click_count >= 2 {
-                                                            let prev_qid = this.active_queue_id();
-                                                            if let Some(ref mut meta) = this.meta {
-                                                                meta.active_queue_id =
-                                                                    qid_dbl.clone();
-                                                            }
-                                                            if let Err(err) = this
-                                                                .backend
-                                                                .select_queue_tab(&qid_dbl)
-                                                            {
-                                                                this.set_error(err);
-                                                                cx.notify();
-                                                            }
-                                                            if qid_dbl != prev_qid {
-                                                                this.sync_active_tab_ui_state(
-                                                                    window, cx,
-                                                                );
-                                                                this.selected_ids = this
-                                                                    .backend
-                                                                    .load_checked_jobs(&qid_dbl);
-                                                                this.ensure_tab_rows_loaded(
-                                                                    &qid_dbl, false, cx,
-                                                                );
-                                                            }
-                                                            this.open_rename_active_tab(window, cx);
+                                                            this.select_resource_tab(&qid_dbl, window, cx);
+                                                        this.open_rename_active_tab(window, cx);
                                                         }
                                                     },
                                                 )
                                             })
                                             .on_click(cx.listener(move |this, _, window, cx| {
-                                                // Persist outgoing selection & active_queue_id asynchronously so
-                                                // tab switches never stall the UI thread on SQLite locks.
-                                                let prev_qid = this.active_queue_id();
-                                                let prev_selected = if prev_qid.is_empty() {
-                                                    None
-                                                } else {
-                                                    Some((prev_qid, this.selected_ids.clone()))
-                                                };
-                                                let next_qid_bg = qid_select.clone();
-                                                let backend_bg = this.backend.clone();
-                                                cx.spawn(async move |this, cx| {
-                                                    let res = cx
-                                                        .background_executor()
-                                                        .spawn(async move {
-                                                            if let Some((pqid, sel)) = prev_selected {
-                                                                backend_bg
-                                                                    .save_checked_jobs(&pqid, &sel);
-                                                            }
-                                                            backend_bg
-                                                                .select_queue_tab(&next_qid_bg)
-                                                        })
-                                                        .await;
-                                                    if let Err(err) = res {
-                                                        let _ = this.update(cx, |app, cx| {
-                                                            app.set_error(err);
-                                                            cx.notify();
-                                                        });
-                                                    }
-                                                })
-                                                .detach();
-
-                                                if let Some(ref mut meta) = this.meta {
-                                                    meta.active_queue_id = qid_select.clone();
-                                                }
-                                                this.settings.settings_open = false;
-                                                this.library_view_active = false;
-                                                this.sync_active_tab_ui_state(window, cx);
-                                                this.selected_ids =
-                                                    this.backend.load_checked_jobs(&qid_select);
-                                                if this.tab_rows_cache.contains_key(&qid_select) {
-                                                    this.refresh_tab_drive_status(&qid_select, cx);
-                                                }
-                                                let next_is_organize = this
-                                                    .active_tab()
-                                                    .is_some_and(|t| t.tab_type == TabType::Organize);
-                                                if next_is_organize {
-                                                    this.refresh_organize_overview(&qid_select);
-                                                }
-                                                if this.transcode.queue_view_active {
-                                                    this.ensure_queue_jobs_loaded(
-                                                        &qid_select,
-                                                        true,
-                                                        cx,
-                                                    );
-                                                }
-                                                this.ensure_tab_rows_loaded(&qid_select, false, cx);
+                                                this.select_resource_tab(&qid_select, window, cx);
                                             }))
                                             .child(lucide_icon(
                                                 mode_icon,

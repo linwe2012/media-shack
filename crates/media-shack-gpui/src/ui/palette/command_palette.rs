@@ -623,7 +623,10 @@ impl MediaShackApp {
             return;
         }
         // Optimistically update in-memory tab_type and persist asynchronously off the UI thread.
-        self.transcode.pending_tab_type = Some((qid.clone(), mode));
+        if self.active_tab().is_some_and(|tab| tab.tab_type == mode) {
+            return;
+        }
+        self.persist_workspace_mode(qid.clone(), mode, cx);
         if let Some((ref p_qid, ref mut p_tab)) = self.transcode.pending_tab_update {
             if p_qid == &qid {
                 p_tab.tab_type = mode;
@@ -644,25 +647,6 @@ impl MediaShackApp {
         }
         self.rebuild_filtered_cache();
         cx.notify();
-
-        let backend = self.backend.clone();
-        let qid_bg = qid.clone();
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { backend.set_queue_tab_type(&qid_bg, mode) })
-                .await;
-            let _ = this.update(cx, |app, cx| {
-                if app.transcode.pending_tab_type.as_ref() == Some(&(qid.clone(), mode)) {
-                    app.transcode.pending_tab_type = None;
-                }
-                if let Err(err) = res {
-                    app.set_error(err);
-                    app.reload_meta_only(cx);
-                }
-            });
-        })
-        .detach();
     }
 
     pub(in crate::ui) fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {

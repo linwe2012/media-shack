@@ -7,6 +7,7 @@ pub(in crate::ui) mod filters;
 mod helpers;
 mod import_ops;
 mod inline_preview;
+mod navigation;
 mod playground_view;
 mod posters;
 mod settings_view;
@@ -79,6 +80,7 @@ pub struct MediaShackApp {
     /// Switching back to an already-opened tab hits RAM directly with zero SQLite queries.
     pub(in crate::ui) tab_rows_cache: HashMap<String, Arc<Vec<JobRowSummary>>>,
     pub(in crate::ui) loading_tab_id: Option<String>,
+    navigation: navigation::Navigation,
     pub(in crate::ui) tab_rows_load_gen: HashMap<String, u64>,
     pub(super) last_load_ms: f64,
     pub(super) last_from_cache: bool,
@@ -413,7 +415,13 @@ impl MediaShackApp {
                 } else {
                     None
                 };
-                if let Some(m) = refreshed_meta {
+                if let Some(mut m) = refreshed_meta {
+                    if let Some((ref p_qid, ref p_tab)) = app.transcode.pending_tab_update {
+                        if let Some(tab) = m.queues.iter_mut().find(|q| q.id == *p_qid) {
+                            *tab = p_tab.clone();
+                        }
+                    }
+                    app.navigation.reconcile(&mut m);
                     let active_qid = m.active_queue_id.clone();
                     let active_is_encoding = m
                         .tab_job_summaries
@@ -467,23 +475,6 @@ impl MediaShackApp {
                         .map(|p| (p.job_id.clone(), p.clone()))
                         .collect();
                     app.sync_encode_run_order();
-                    let mut m = m;
-                    if let Some((ref p_qid, ref p_tab)) = app.transcode.pending_tab_update {
-                        if let Some(tab) = m.queues.iter_mut().find(|q| q.id == *p_qid) {
-                            *tab = p_tab.clone();
-                        }
-                    }
-                    if let Some((ref p_qid, p_mode)) = app.transcode.pending_tab_type {
-                        if let Some(tab) = m.queues.iter_mut().find(|q| q.id == *p_qid) {
-                            if tab.tab_type == p_mode {
-                                app.transcode.pending_tab_type = None;
-                            } else {
-                                tab.tab_type = p_mode;
-                            }
-                        } else {
-                            app.transcode.pending_tab_type = None;
-                        }
-                    }
                     let filter_meta_changed = app.meta.as_ref().is_none_or(|prev| {
                         let prev_mode = prev
                             .queues
@@ -733,6 +724,7 @@ impl MediaShackApp {
             last_jobs_revision: initial_jobs_revision,
             tab_rows_cache,
             loading_tab_id: None,
+            navigation: navigation::Navigation::default(),
             tab_rows_load_gen: HashMap::new(),
             last_load_ms,
             last_from_cache: false,
@@ -870,7 +862,6 @@ impl MediaShackApp {
                 pending_tab_update: None,
                 tab_writer_active: false,
                 tab_writer_debounce_until: None,
-                pending_tab_type: None,
                 tune_menu_open: false,
                 aq_menu_open: false,
                 custom_flags_menu_open: false,
@@ -1496,11 +1487,7 @@ impl MediaShackApp {
                         *tab = p_tab.clone();
                     }
                 }
-                if let Some((ref p_qid, p_mode)) = self.transcode.pending_tab_type {
-                    if let Some(tab) = m.queues.iter_mut().find(|q| q.id == *p_qid) {
-                        tab.tab_type = p_mode;
-                    }
-                }
+                self.navigation.reconcile(&mut m);
                 let filter_meta_changed = self.meta.as_ref().is_none_or(|prev| {
                     let prev_mode = prev
                         .queues
@@ -1728,13 +1715,7 @@ impl MediaShackApp {
                                         if let Some(tab) =
                                             meta.queues.iter_mut().find(|q| q.id == saved.id)
                                         {
-                                            let keep_type = app
-                                                .transcode
-                                                .pending_tab_type
-                                                .as_ref()
-                                                .filter(|(pid, _)| pid == &saved.id)
-                                                .map(|(_, m)| *m)
-                                                .unwrap_or(tab.tab_type);
+                                            let keep_type = app.navigation.mode(&saved.id).unwrap_or(tab.tab_type);
                                             *tab = saved;
                                             tab.tab_type = keep_type;
                                         }
@@ -1821,13 +1802,7 @@ impl MediaShackApp {
                 Ok(saved) => {
                     if let Some(meta) = self.meta.as_mut() {
                         if let Some(tab) = meta.queues.iter_mut().find(|q| q.id == saved.id) {
-                            let keep_type = self
-                                .transcode
-                                .pending_tab_type
-                                .as_ref()
-                                .filter(|(pid, _)| pid == &saved.id)
-                                .map(|(_, m)| *m)
-                                .unwrap_or(tab.tab_type);
+                            let keep_type = self.navigation.mode(&saved.id).unwrap_or(tab.tab_type);
                             *tab = saved;
                             tab.tab_type = keep_type;
                         }
@@ -1899,7 +1874,6 @@ impl MediaShackApp {
         self.transcode.detail_job_record = None;
         self.transcode.preflight_report = None;
         self.transcode.tab_writer_debounce_until = None;
-        self.transcode.pending_tab_type = None;
         self.transcode.queue_checked_ids.clear();
         self.transcode.queue_checked_anchor = None;
         self.last_checked_anchor = None;
@@ -1936,7 +1910,7 @@ impl MediaShackApp {
             self.preview.poster_warmed_tabs.remove(queue_id);
         }
         if !force && self.tab_rows_cache.contains_key(queue_id) {
-            if self.loading_tab_id.as_deref() == Some(queue_id) {
+            if self.active_queue_id() == queue_id && self.loading_tab_id.as_deref() != Some(queue_id) {
                 self.loading_tab_id = None;
             }
             self.last_from_cache = true;
@@ -1953,7 +1927,14 @@ impl MediaShackApp {
             *generation = generation.wrapping_add(1);
             *generation
         };
-        self.loading_tab_id = Some(qid.clone());
+        if self.active_queue_id() == queue_id {
+            self.loading_tab_id = Some(qid.clone());
+            if !self.tab_rows_cache.contains_key(queue_id) {
+                // No previous tab's indices, counts or waiting IDs may remain
+                // eligible for shortcuts or actions while this tab is loading.
+                self.rebuild_filtered_cache();
+            }
+        }
         self.last_from_cache = false;
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {

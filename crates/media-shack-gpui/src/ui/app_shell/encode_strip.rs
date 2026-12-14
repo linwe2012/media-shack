@@ -1102,41 +1102,12 @@ impl MediaShackApp {
                                     .rounded(px(7.0))
                                     .cursor_pointer()
                                     .hover(|s| s.bg(Palette::hover_bg()))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                    .on_click(cx.listener(move |this, _, window, cx| {
                                         this.transcode.running_encodes_popover_open = false;
-                                        let cur_qid = this
-                                            .meta
-                                            .as_ref()
-                                            .map(|m| m.active_queue_id.clone())
-                                            .unwrap_or_default();
-                                        if cur_qid != qid_click {
-                                            let backend_bg = this.backend.clone();
-                                            let qid_bg = qid_click.clone();
-                                            cx.spawn(async move |this, cx| {
-                                                let res = cx
-                                                    .background_executor()
-                                                    .spawn(async move {
-                                                        backend_bg.select_queue_tab(&qid_bg)
-                                                    })
-                                                    .await;
-                                                if let Err(err) = res {
-                                                    let _ = this.update(cx, |app, cx| {
-                                                        app.set_error(err);
-                                                        cx.notify();
-                                                    });
-                                                }
-                                            })
-                                            .detach();
-                                            if let Some(ref mut meta) = this.meta {
-                                                meta.active_queue_id = qid_click.clone();
-                                            }
-                                        }
-                                        this.settings.settings_open = false;
-                                        this.library_view_active = false;
                                         this.transcode.queue_view_active = true;
+                                        this.select_resource_tab(&qid_click, window, cx);
                                         this.selected_job_id = Some(jid_click.clone());
                                         this.sidebar_tab = SidebarTab::JobDetails;
-                                        this.ensure_queue_jobs_loaded(&qid_click, true, cx);
                                         cx.notify();
                                     }))
                                     .child(

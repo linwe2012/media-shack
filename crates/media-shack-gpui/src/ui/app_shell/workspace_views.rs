@@ -2,6 +2,7 @@ use gpui_kit::component::scroll::ScrollableElement;
 use super::filters::ColFilterColumn;
 use super::helpers::*;
 use super::state::*;
+use super::navigation::{rows_phase, RowsPhase};
 use super::MediaShackApp;
 use crate::db::JobRowSummary;
 use crate::models::{JobStatus, TabType};
@@ -2551,44 +2552,55 @@ impl MediaShackApp {
             return container.child(self.render_organize_workspace(cx));
         }
 
+        if let Some(tab) = active_tab {
+            let mut phase = rows_phase(
+                self.active_rows().map(|rows| !rows.is_empty()),
+                self.loading_tab_id.as_deref(),
+                &tab.id,
+            );
+            if in_queue_view && phase == RowsPhase::Ready && total_count > 0 {
+                phase = rows_phase(
+                    self.queue_ui.queued_jobs_cache.get(&tab.id).map(|jobs| !jobs.is_empty()),
+                    self.queue_ui.loading_queue_id.as_deref(),
+                    &tab.id,
+                );
+            }
+            if phase != RowsPhase::Ready {
+                let loading = phase == RowsPhase::Loading;
+                let message = if loading {
+                    format!("Loading “{}”…", tab.name)
+                } else {
+                    format!("Could not load “{}”.", tab.name)
+                };
+                return container.child(
+                    div()
+                        .id(if loading { "workspace-loading" } else { "workspace-load-error" })
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(8.0))
+                        .text_sm()
+                        .text_color(Palette::muted())
+                        .child(message)
+                        .when(!loading, |el| {
+                            el.child(modal_btn(
+                                "workspace-retry",
+                                "Retry",
+                                false,
+                                cx.listener(|app, _, _, cx| app.reload_active_queue_data(cx)),
+                            ))
+                        }),
+                );
+            }
+        }
+
         if active_mode == TabType::Edit && !self.transcode.stats_view_active && total_count > 0 {
             return container.child(self.render_edit_workspace(cx));
         }
 
-        if total_count == 0 && self.loading_tab_id.is_some() {
-            let tab_name = active_tab
-                .map(|t| t.name.clone())
-                .unwrap_or_else(|| "workspace".to_string());
-            return container.child(
-                div().flex().flex_1().items_center().justify_center().child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap(px(10.0))
-                        .px(px(28.0))
-                        .py(px(22.0))
-                        .rounded(px(14.0))
-                        .bg(Palette::surface())
-                        .border_1()
-                        .border_color(Palette::border_strong())
-                        .child(lucide_icon(IconName::Clock, 20.0, Palette::accent_text()))
-                        .child(
-                            Label::new(format!("Loading \"{tab_name}\"…"))
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(Palette::text()),
-                        )
-                        .child(
-                            Label::new("Reading rows from SQLite in the background…")
-                                .text_xs()
-                                .text_color(Palette::muted()),
-                        ),
-                ),
-            );
-        }
-
-        if total_count == 0 && self.loading_tab_id.is_none() {
+        if total_count == 0 {
             if self.import_progress.is_some() || self.has_staged_import_review() {
                 return container;
             }
