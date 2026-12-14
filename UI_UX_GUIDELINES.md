@@ -28,6 +28,31 @@
 - Use at most one primary-accent CTA per card or section; use secondary/ghost styling for per-row table actions.
 - Local UI interactions (tab switches, toggles, menus) must respond visually in under 150 ms.
 
+### Typography
+
+![Recreated typography reference: Inter, role sizes and aligned figures](docs/design/typography.svg)
+
+- Use the same offline [Inter 4.1 release](crates/media-shack-gpui/assets/fonts/README.md) in both editions. Tauri uses Inter Variable (100–900) with automatic optical sizing. GPUI uses native text faces (400 regular, 500 medium, 600 semibold, 700 bold) so the platform can match each weight without synthetic bold.
+- Start with **14 px** body text, **13 px** sidebar labels and **11 px** uppercase section labels where the script has case. Use **1.65** line height for explanatory prose only. Keep compact rows compact: do not change the global rem grid, control heights, tab geometry, or table density to achieve these sizes.
+- Where supported, enable `cv02`, `cv03`, `cv04`, `cv11`, and `ss01`. Use tabular figures for changing numbers such as durations, sizes and bitrates. Keep paths and technical values legible without changing their text.
+- Respect display scaling, native smoothing and script fallback. Check mixed CJK and Latin filenames, long labels and numeric columns in light and dark at 1× and 2×. Compare readability and clipping, not pixel identity across different text engines.
+
+### Motion
+
+![Recreated motion reference: five timings and the shared ease-out curve](docs/design/motion.svg)
+
+- Start feedback immediately. Use `cubic-bezier(0.22, 1, 0.36, 1)` for short, one-shot transitions. Keep the named timings in [Tauri CSS](ui/src/styles/motion.css) and [GPUI primitives](crates/media-shack-gpui/src/ui/components/motion.rs) in sync. These are durations, never input delays.
+- **Menu · 110 ms:** subtle scale or fade on opening a dropdown. **Press · 150 ms:** a slight icon scale or contrast change when pressing a button. **Notice · 180 ms:** a small rise and scale or fade for an important notification, not a reason to create one.
+- **Sidebar · 240 ms:** soften the reveal of newly expanded content. **Card · up to 340 ms:** one gentle entrance on a stable surface, never on each update, recycled row or tab switch.
+- Animate paint, not geometry. Keep the final hit regions and keyboard order available from the first frame; use opacity when scaling would displace a target. Never animate scrolling, scrubbing or the transition between queues. Respect system Reduce Motion in both editions and stop requesting frames at rest. Check rapid toggles, focus, Escape, modal scrolling and tab switches with motion both on and off.
+
+### Visual & Interaction Principles
+
+- **Neutral first.** Reserve color for meaningful states and pair it with text, an icon or a shape. A neutral primary or selected control must still look actionable, not disabled.
+- **One clear surface.** Use subtle elevation, thin separators, readable muted labels and ghost buttons for secondary actions. Avoid stacks of heavy shadows, gradients, borders and nested cards. Reuse spacing, corner radii and control sizes across matching roles.
+- **Keep the next action close.** Leave essential actions visible beside their content. Reveal optional actions on hover **and** keyboard focus, with a discoverable alternative on touch. Do not repeat an already visible selection or tab change in a toast. Keep errors and consequential results visible.
+- **Keep users oriented.** Preserve component state and each tab's filters, selection and scroll position. Do not rebuild the table, flash an empty state or move controls when data arrives. Preserve the tab selector and drag space. Keep long Recipe and Review content scrollable inside its modal, with footer actions in reach.
+
 ### Shared Component Reuse (Mandatory for Agents & Contributors)
 - Never hand-roll ad-hoc duplicate controls (buttons, segmented groups, toggle switches, checkboxes, dropdown/popover surfaces, progress bars, sidebar cards, or modal backdrops) locally inside a view file.
 - **Tauri (`ui/src/components/`)**: Always import shared primitives (`AddMediaButtons.svelte`, `EmptyMediaActions.svelte`, `mediaActionsHtml.ts`, `SwitchRow.svelte`, `SegmentedControl.svelte`, `ProgressBar.svelte`, `DropdownMenu.svelte`) and rely on unified global CSS classes in `ui/src/styles.css` rather than scoping divergent overrides per container.
