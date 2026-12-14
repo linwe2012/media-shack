@@ -46,7 +46,7 @@ impl Navigation {
         })
     }
 
-    fn checked(&self, tab: &str) -> Option<&HashSet<String>> {
+    pub(super) fn checked(&self, tab: &str) -> Option<&HashSet<String>> {
         self.writes.iter().rev().find_map(|w| match w.as_ref() {
             NavigationWrite::Select {
                 outgoing, checked, ..
@@ -105,9 +105,6 @@ impl MediaShackApp {
                             app.reload_meta_only(cx);
                             let canonical = app.active_queue_id();
                             if selected != canonical {
-                                app.selected_job_id = None;
-                                app.selected_ids = app.backend.load_checked_jobs(&canonical);
-                                app.transcode.queue_checked_ids.clear();
                                 app.ensure_tab_rows_loaded(&canonical, false, cx);
                                 if app.transcode.queue_view_active {
                                     app.ensure_queue_jobs_loaded(&canonical, true, cx);
@@ -154,11 +151,6 @@ impl MediaShackApp {
                 meta.active_queue_id = id.to_owned();
             }
             self.sync_active_tab_ui_state(window, cx);
-            self.selected_ids = self
-                .navigation
-                .checked(id)
-                .cloned()
-                .unwrap_or_else(|| self.backend.load_checked_jobs(id));
             if self.tab_rows_cache.contains_key(id) {
                 self.refresh_tab_drive_status(id, cx);
             }

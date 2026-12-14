@@ -560,6 +560,7 @@ impl MediaShackApp {
                     .child(
                         div()
                             .id("btn-strip-queue")
+                            .debug_selector(|| "btn-strip-queue".to_owned())
                             .flex()
                             .items_center()
                             .gap(px(6.0))
@@ -1104,8 +1105,12 @@ impl MediaShackApp {
                                     .hover(|s| s.bg(Palette::hover_bg()))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.transcode.running_encodes_popover_open = false;
-                                        this.transcode.queue_view_active = true;
                                         this.select_resource_tab(&qid_click, window, cx);
+                                        if !this.transcode.queue_view_active {
+                                            this.transcode.queue_view_active = true;
+                                            this.ensure_queue_jobs_loaded(&qid_click, true, cx);
+                                        }
+                                        this.transcode.stats_view_active = false;
                                         this.selected_job_id = Some(jid_click.clone());
                                         this.sidebar_tab = SidebarTab::JobDetails;
                                         cx.notify();
@@ -1212,7 +1217,7 @@ impl MediaShackApp {
                                     .border_color(Palette::border())
                                     .child(lucide_icon(IconName::Search, 12.5, Palette::muted()))
                                     .child(
-                                        div().w(px(176.0)).h_full().flex().items_center().child(
+                                        div().id("enc-search-field").debug_selector(|| "enc-search-field".to_owned()).w(px(176.0)).h_full().flex().items_center().child(
                                             Input::new(&self.filter.search_input)
                                                 .with_size(ComponentSize::XSmall)
                                                 .appearance(false)
@@ -1467,6 +1472,7 @@ impl MediaShackApp {
                                     .child(
                                         div()
                                             .id("enc-view-gallery")
+                                            .debug_selector(|| "enc-view-gallery".to_owned())
                                             .flex()
                                             .items_center()
                                             .justify_center()

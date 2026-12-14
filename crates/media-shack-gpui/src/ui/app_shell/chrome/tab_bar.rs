@@ -312,6 +312,7 @@ impl MediaShackApp {
                                                             "close-{}",
                                                             tab.id
                                                         )))
+                                                        .debug_selector(|| format!("close-{}", tab.id))
                                                         .p(px(2.0))
                                                         .rounded_full()
                                                         .cursor_default()
@@ -337,6 +338,7 @@ impl MediaShackApp {
                                                                         .remove(&qid_close);
                                                                     this.status_message = None;
                                                                     this.status_is_error = false;
+                                                                    this.forget_table(&qid_close);
                                                                 }
                                                                 this.reload_meta_only(cx);
                                                                 this.sync_active_tab_ui_state(
@@ -345,11 +347,6 @@ impl MediaShackApp {
                                                                 let next_qid =
                                                                     this.active_queue_id();
                                                                 if !next_qid.is_empty() {
-                                                                    this.selected_ids = this
-                                                                        .backend
-                                                                        .load_checked_jobs(
-                                                                            &next_qid,
-                                                                        );
                                                                     this.ensure_tab_rows_loaded(
                                                                         &next_qid, false, cx,
                                                                     );
@@ -521,8 +518,6 @@ impl MediaShackApp {
                                 this.persist_selected_ids();
                                 this.settings.settings_open = false;
                                 this.library_view_active = false;
-                                this.transcode.stats_view_active = false;
-                                this.transcode.queue_view_active = false;
                                 this.lineage_popover_open = false;
                                 this.armed_remove_source = None;
                                 match this.backend.create_queue_tab(None, Some(TabType::Encode)) {
@@ -534,7 +529,6 @@ impl MediaShackApp {
                                         this.set_error(err);
                                     }
                                 }
-                                this.selected_ids.clear();
                                 this.reload_meta_only(cx);
                                 this.sync_active_tab_ui_state(window, cx);
                             }))

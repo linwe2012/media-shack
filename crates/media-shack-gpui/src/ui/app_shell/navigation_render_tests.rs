@@ -563,3 +563,144 @@ fn queue_preset_activation_is_quiet_and_failed_apply_remains_actionable() {
     drop(view);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn tab_tables_follow_stable_ids_across_real_navigation_and_reopen() {
+    use super::state::{SearchMode, SortBy, ViewDisplayMode};
+    let _guard = crate::ui::theme::PALETTE_TEST_LOCK.lock().unwrap();
+    let dir = std::env::temp_dir().join(format!("media-shack-tables-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let backend = Arc::new(Backend::new_for_test(dir.clone()).unwrap());
+    let a = backend.create_mock_stress_tab(100, true).unwrap();
+    let b = backend.create_mock_stress_tab(100, false).unwrap();
+    backend.select_queue_tab(&a.id).unwrap();
+    // Same label, same clip names, different resource IDs. Migrate legacy
+    // preferences to the original active ID, never all of the new tabs.
+    backend
+        .save_ui_filters("gpui", serde_json::json!({"search_mode":"path"}))
+        .unwrap();
+    let mut context = TestAppContext::build(TestDispatcher::new(0), None);
+    context.update(|cx| {
+        gpui_kit::init(cx);
+        crate::ui::theme::apply_warm_charcoal_theme(cx);
+    });
+    let mut mounted = None;
+    let (_, cx) = context.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MediaShackApp::new(backend.clone(), window, cx));
+        mounted = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = mounted.unwrap();
+    let key = |prefix: &str, id: &str| -> &'static str {
+        Box::leak(format!("{prefix}-{id}").into_boxed_str())
+    };
+    let click = |cx: &mut gpui_kit::VisualTestContext, key| {
+        let bounds = cx
+            .debug_bounds(key)
+            .unwrap_or_else(|| panic!("missing {key}"));
+        cx.simulate_click(bounds.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    cx.simulate_resize(size(px(1530.), px(920.)));
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let first = key("tab", &a.id);
+    let second = key("tab", &b.id);
+    cx.update(|window, cx| {
+        view.update(cx, |app, cx| {
+            assert_eq!(app.filter.search_mode, SearchMode::Path);
+
+            app.filter
+                .text_rule_input
+                .update(cx, |s, cx| s.set_value("not yet submitted", window, cx));
+            app.filter.sort_by = SortBy::SizeDesc;
+            app.transcode.video_col_widths.codec = 112.;
+            app.transcode.show_res_col = false;
+            app.queue_ui.visible_cols.recipe = false;
+            app.queue_ui.open_log_job_ids.insert("A-only".into());
+            app.persist_ui_filters();
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    click(cx, "enc-search-field");
+    cx.simulate_input("CLIP_00000");
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(view.update(cx, |app, _|app.filter.search_query.clone()), "CLIP_00000");
+    click(cx, "enc-view-gallery");
+    assert_eq!(
+        view.update(cx, |app, _| app.transcode.view_display_mode),
+        ViewDisplayMode::Gallery
+    );
+    click(cx, "btn-strip-queue");
+    assert!(view.update(cx, |app, _| app.transcode.queue_view_active));
+    click(cx, second);
+    view.update(cx, |app, cx| {
+        assert_eq!(app.active_queue_id(), b.id);
+        assert!(app.filter.search_input.read(cx).value().is_empty());
+        assert!(app.filter.text_rule_input.read(cx).value().is_empty());
+        assert_eq!(app.filter.search_mode, SearchMode::Name);
+        assert_eq!(app.filter.sort_by, SortBy::Order);
+        assert!(app.transcode.show_res_col && app.queue_ui.visible_cols.recipe);
+        assert!(app.queue_ui.open_log_job_ids.is_empty());
+        assert!(!app.transcode.queue_view_active);
+        assert_eq!(app.transcode.view_display_mode, ViewDisplayMode::List);
+        assert_eq!(app.filter.cached_filtered_indices.len(), 100);
+        app.filter.search_mode = SearchMode::Regex;
+        app.filter.sort_by = SortBy::NameDesc;
+        app.persist_ui_filters();
+    });
+    click(cx, first);
+    view.update(cx, |app, cx| {
+        assert_eq!(app.active_queue_id(), a.id);
+        assert_eq!(
+            app.filter.search_input.read(cx).value().as_ref(),
+            "CLIP_00000"
+        );
+        assert_eq!(
+            app.filter.text_rule_input.read(cx).value().as_ref(),
+            "not yet submitted"
+        );
+        assert_eq!(app.filter.search_mode, SearchMode::Path);
+        assert_eq!(app.filter.cached_filtered_indices.len(), 10);
+        assert_eq!(app.filter.sort_by, SortBy::SizeDesc);
+        assert_eq!(app.transcode.video_col_widths.codec, 112.);
+        assert!(!app.transcode.show_res_col && !app.queue_ui.visible_cols.recipe);
+        assert!(app.transcode.queue_view_active);
+        assert_eq!(app.transcode.view_display_mode, ViewDisplayMode::Gallery);
+    });
+    // Queue transitions without waiting for navigation writes. The latest
+    // owner is visible immediately and still owns it after snapshots settle.
+    cx.update(|window, cx| {
+        view.update(cx, |app, cx| {
+            app.select_resource_tab(&b.id, window, cx);
+            assert_eq!(app.filter.sort_by, SortBy::NameDesc);
+            app.select_resource_tab(&a.id, window, cx);
+            assert_eq!(app.filter.sort_by, SortBy::SizeDesc);
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(backend.ui_meta_snapshot().unwrap().active_queue_id, a.id);
+    let saved = backend.get_ui_filters().unwrap();
+    assert_eq!(saved["gpui"]["tabs"][&a.id]["search_mode"], "path");
+    assert_eq!(saved["gpui"]["tabs"][&b.id]["search_mode"], "regex");
+    click(cx, key("close", &b.id));
+    assert!(backend.get_ui_filters().unwrap()["gpui"]["tabs"]
+        .get(&b.id)
+        .is_none());
+    click(cx, "btn-new-tab");
+    view.update(cx, |app, cx| {
+        assert_ne!(app.active_queue_id(), a.id);
+        assert!(app.filter.search_input.read(cx).value().is_empty());
+        assert_eq!(app.filter.search_mode, SearchMode::Name);
+        assert!(!app.transcode.queue_view_active);
+        assert!(app.filter.cached_filtered_indices.is_empty());
+    });
+    click(cx, first);
+    assert!(view.update(cx, |app, _| app.transcode.queue_view_active));
+    drop(context);
+    std::fs::remove_dir_all(dir).unwrap();
+}

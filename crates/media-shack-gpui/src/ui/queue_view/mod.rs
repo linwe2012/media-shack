@@ -143,9 +143,26 @@ pub(super) struct QueuePageState {
     pub scroll_handle: ScrollHandle,
     pub h_scroll_handle: ScrollHandle,
     pub virtual_list_state: ListState,
+    pub pending_tab_scroll: RefCell<Option<(ListOffset, Option<String>)>>,
     pub virtual_list_keys: RefCell<Vec<u64>>,
     pub virtual_list_indices: RefCell<HashMap<String, usize>>,
     pub virtual_list_row_job_ids: RefCell<Vec<String>>,
+}
+
+impl QueuePageState {
+    pub(super) fn forget_tab(&mut self, id: &str) {
+        self.queue_load_gen.remove(id);
+        self.filter_by_tab.remove(id);
+        self.group_by_filename_by_tab.remove(id);
+        self.missing_source_job_ids_by_queue.remove(id);
+        self.collapsed_source_groups_by_tab.remove(id);
+        self.actionable_subfilter_by_tab.remove(id);
+        self.same_video_filter_by_tab.remove(id);
+        self.queued_jobs_cache.remove(id);
+        if self.loading_queue_id.as_deref() == Some(id) {
+            self.loading_queue_id = None;
+        }
+    }
 }
 
 impl Default for QueuePageState {
@@ -180,6 +197,7 @@ impl Default for QueuePageState {
             scroll_handle: ScrollHandle::new(),
             h_scroll_handle: ScrollHandle::new(),
             virtual_list_state: ListState::new(0, ListAlignment::Top, px(480.0)),
+            pending_tab_scroll: RefCell::new(None),
             virtual_list_keys: RefCell::new(Vec::new()),
             virtual_list_indices: RefCell::new(HashMap::new()),
             virtual_list_row_job_ids: RefCell::new(Vec::new()),
@@ -243,6 +261,9 @@ impl MediaShackApp {
     }
 
     pub(in crate::ui) fn prune_queue_selection_to_visible(&mut self) {
+        if !self.active_table_is_attached() {
+            return;
+        }
         if self.transcode.queue_checked_ids.is_empty() {
             return;
         }
@@ -381,44 +402,47 @@ impl MediaShackApp {
                     }
                 }
             }
-            let cols_val = val
-                .get("gpui_queue_cols_v4")
-                .or_else(|| val.get("gpui_queue_cols_v3"));
-            if let Some(cols_val) = cols_val {
-                if let Ok(parsed) = serde_json::from_value::<QueuePageColWidths>(cols_val.clone()) {
-                    let is_legacy_v3 = val.get("gpui_queue_cols_v4").is_none();
-                    self.queue_ui.col_widths = QueuePageColWidths {
-                        rank: parsed.rank.clamp(28.0, 100.0),
-                        video: parsed.video.clamp(120.0, 700.0),
-                        recipe: parsed.recipe.clamp(96.0, 420.0),
-                        source: parsed.source.clamp(56.0, 180.0),
-                        compression: parsed.compression.clamp(112.0, 380.0),
-                        bitrate: parsed.bitrate.clamp(104.0, 320.0),
-                        status: if is_legacy_v3 {
-                            parsed.status.max(118.0)
-                        } else {
-                            parsed.status
-                        }
-                        .clamp(96.0, 280.0),
-                        actions: if is_legacy_v3 {
-                            parsed.actions.max(242.0)
-                        } else {
-                            parsed.actions
-                        }
-                        .clamp(150.0, 440.0),
-                    };
-                }
+        }
+    }
+
+    pub(in crate::ui) fn load_queue_columns(&mut self, val: &serde_json::Value) {
+        let cols_val = val
+            .get("gpui_queue_cols_v4")
+            .or_else(|| val.get("gpui_queue_cols_v3"));
+        if let Some(cols_val) = cols_val {
+            if let Ok(parsed) = serde_json::from_value::<QueuePageColWidths>(cols_val.clone()) {
+                let is_legacy_v3 = val.get("gpui_queue_cols_v4").is_none();
+                self.queue_ui.col_widths = QueuePageColWidths {
+                    rank: parsed.rank.clamp(28.0, 100.0),
+                    video: parsed.video.clamp(120.0, 700.0),
+                    recipe: parsed.recipe.clamp(96.0, 420.0),
+                    source: parsed.source.clamp(56.0, 180.0),
+                    compression: parsed.compression.clamp(112.0, 380.0),
+                    bitrate: parsed.bitrate.clamp(104.0, 320.0),
+                    status: if is_legacy_v3 {
+                        parsed.status.max(118.0)
+                    } else {
+                        parsed.status
+                    }
+                    .clamp(96.0, 280.0),
+                    actions: if is_legacy_v3 {
+                        parsed.actions.max(242.0)
+                    } else {
+                        parsed.actions
+                    }
+                    .clamp(150.0, 440.0),
+                };
             }
-            if let Some(vis_val) = val.get("gpui_queue_visible_cols_v1") {
-                if let Ok(parsed) = serde_json::from_value::<QueuePageVisibleCols>(vis_val.clone())
-                {
-                    self.queue_ui.visible_cols = parsed;
-                }
+        }
+        if let Some(vis_val) = val.get("gpui_queue_visible_cols_v1") {
+            if let Ok(parsed) = serde_json::from_value::<QueuePageVisibleCols>(vis_val.clone())
+            {
+                self.queue_ui.visible_cols = parsed;
             }
         }
     }
 
-    pub(in crate::ui) fn persist_queue_page_prefs(&self) {
+    pub(in crate::ui) fn persist_queue_page_prefs(&mut self) {
         let map: serde_json::Map<String, serde_json::Value> = self
             .queue_ui
             .filter_by_tab
@@ -448,16 +472,7 @@ impl MediaShackApp {
             "gpui_queue_group_by_filename",
             serde_json::Value::Object(group_map),
         );
-        if let Ok(cols_json) = serde_json::to_value(self.queue_ui.col_widths) {
-            let _ = self
-                .backend
-                .save_ui_filters("gpui_queue_cols_v4", cols_json);
-        }
-        if let Ok(vis_json) = serde_json::to_value(self.queue_ui.visible_cols) {
-            let _ = self
-                .backend
-                .save_ui_filters("gpui_queue_visible_cols_v1", vis_json);
-        }
+        self.persist_ui_filters();
     }
 
     pub(in crate::ui) fn sync_live_speed_history_from_meta(&mut self) {

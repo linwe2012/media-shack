@@ -104,12 +104,7 @@ impl MediaShackApp {
                         if ev.click_count >= 2 {
                             this.transcode.video_col_widths = VideoListColWidths::default();
                             this.transcode.video_resizing_col = None;
-                            if let Ok(v) = serde_json::to_value(this.transcode.video_col_widths) {
-                                if let Err(err) = this.backend.save_ui_filters("gpui_video_cols_v1", v) {
-                                    this.set_error(format!("Failed to save column widths: {err}"));
-                                    cx.notify();
-                                }
-                            }
+                            this.persist_ui_filters();
                         } else {
                             this.transcode.video_resizing_col =
                                 Some((col_key, f32::from(ev.position.x), cur_w));
@@ -190,11 +185,7 @@ impl MediaShackApp {
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
                         if this.transcode.video_resizing_col.take().is_some() {
-                            if let Ok(v) = serde_json::to_value(this.transcode.video_col_widths) {
-                                if let Err(err) = this.backend.save_ui_filters("gpui_video_cols_v1", v) {
-                                    this.set_error(format!("Failed to save column widths: {err}"));
-                                }
-                            }
+                            this.persist_ui_filters();
                             cx.notify();
                         }
                     }),

@@ -184,9 +184,14 @@ impl MediaShackApp {
             TextIncludeMatch::All => "all",
             TextIncludeMatch::Any => "any",
         };
-        if let Err(err) = self.backend.save_ui_filters(
-            "gpui",
-            serde_json::json!({
+        let id = self.active_queue_id();
+        if id.is_empty() || id != self.table_views.owner {
+            return;
+        }
+        self.table_views.saved.insert(id, serde_json::json!({
+                "gpui_video_cols_v1": self.transcode.video_col_widths,
+                "gpui_queue_cols_v4": self.queue_ui.col_widths,
+                "gpui_queue_visible_cols_v1": self.queue_ui.visible_cols,
                 "search_mode": mode_str,
                 "size_min_mb": self.filter.size_min_mb,
                 "size_lt": self.filter.size_lt,
@@ -198,7 +203,10 @@ impl MediaShackApp {
                 "dur_lt": self.filter.dur_lt,
                 "text_rules": rules_json,
                 "text_include_match": inc_match_str,
-            }),
+            }));
+        if let Err(err) = self.backend.save_ui_filters(
+            "gpui",
+            serde_json::json!({"tabs": self.table_views.saved}),
         ) {
             self.set_error(format!("Failed to save UI filters: {err}"));
         }
@@ -266,6 +274,11 @@ impl MediaShackApp {
     /// Recomputes filtered + sorted indices over the active tab's in-memory `Vec<JobRowSummary>`
     /// so `render()` and `uniform_list` are strictly O(visible_rows).
     pub(in crate::ui) fn rebuild_filtered_cache(&mut self) {
+        // A metadata refresh can select a different tab before its view is
+        // attached. Never prune or persist the old tab's selection as the new one.
+        if self.meta.as_ref().is_some_and(|m| m.active_queue_id != self.table_views.owner) {
+            return;
+        }
         let started = Instant::now();
         self.filter.cached_filtered_indices.clear();
         self.filter.cached_active_count = 0;

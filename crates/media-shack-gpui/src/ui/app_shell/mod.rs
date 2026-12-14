@@ -8,6 +8,7 @@ mod helpers;
 mod import_ops;
 mod inline_preview;
 mod navigation;
+mod table_views;
 #[cfg(all(test, feature = "queue-benchmark", debug_assertions))]
 mod navigation_render_tests;
 mod playground_view;
@@ -121,6 +122,7 @@ pub struct MediaShackApp {
     pub(super) win_close_hovered: bool,
     pub(in crate::ui) context_menu: Option<context_menu::ContextMenuState>,
     pub(in crate::ui) filter: FilterState,
+    table_views: table_views::TableViews,
     pub(in crate::ui) transcode: TranscodeState,
     pub(in crate::ui) preview: PreviewState,
     pub(in crate::ui) settings: SettingsState,
@@ -780,54 +782,8 @@ impl MediaShackApp {
             confirm_quit_open: false,
             win_close_hovered: false,
             context_menu: None,
-            filter: FilterState {
-                search_mode: SearchMode::Name,
-                search_query: String::new(),
-                search_input,
-                text_rules: Vec::new(),
-                text_include_match: TextIncludeMatch::All,
-                text_rule_seq: 1,
-                text_rule_draft_action: TextRuleAction::Include,
-                text_rule_draft_target: TextRuleTarget::Any,
-                text_rule_draft_mode: TextRuleMode::Text,
-                text_rule_input,
-                text_rule_errors: HashMap::new(),
-                filters_drawer_open: false,
-                filter_focus_handle: cx.focus_handle(),
-                active_filter_input: None,
-                size_input_text: String::new(),
-                size_unit_gb: true,
-                bitrate_input_text: String::new(),
-                res_input_text: String::new(),
-                dur_input_text: String::new(),
-                dur_unit: "m",
-                codec_filter: CodecFilter::All,
-                selected_codecs: HashSet::new(),
-                status_filter: "all",
-                size_min_mb: 0.0,
-                size_lt: false,
-                bitrate_mbps: 0.0,
-                bitrate_lt: false,
-                res_height: 0,
-                res_lt: false,
-                dur_secs: 0,
-                dur_lt: false,
-                explore_filter: ExploreFilter::All,
-                sort_by: SortBy::Order,
-                last_filter_ms: 0.0,
-                cached_filtered_indices: Vec::new(),
-                cached_active_count: 0,
-                cached_ready_count: 0,
-                cached_waiting_ids: Arc::new(Vec::new()),
-                cached_modern_count: 0,
-                cached_explore_counts: (0, 0, 0, 0, 0),
-                cached_codec_counts: (0, 0, 0, 0),
-                cached_status_counts: (0, 0, 0, 0, 0, 0),
-                cached_total_bytes: 0,
-                cached_max_bytes: 1,
-                cached_max_bitrate: 1.0,
-                cached_max_duration: 1.0,
-            },
+            filter: FilterState::initial(search_input, text_rule_input, cx.focus_handle()),
+            table_views: Default::default(),
             transcode: TranscodeState {
                 active_progress: initial_progress,
                 active_progresses: initial_progresses,
@@ -846,13 +802,7 @@ impl MediaShackApp {
                 show_size_col: true,
                 show_bitrate_col: true,
                 show_status_col: true,
-                video_col_widths: backend
-                    .get_ui_filters()
-                    .ok()
-                    .and_then(|v| v.get("gpui_video_cols_v1").cloned())
-                    .and_then(|v| serde_json::from_value::<VideoListColWidths>(v).ok())
-                    .map(VideoListColWidths::clamped)
-                    .unwrap_or_default(),
+                video_col_widths: Default::default(),
                 video_resizing_col: None,
                 columns_menu_open: false,
                 metric_bar_kind: MetricBarKind::Size,
@@ -1031,10 +981,8 @@ impl MediaShackApp {
                 playground_preset_flags_input,
             ),
         };
-        if let Some(val) = initial_ui_filters.as_ref() {
-            app.apply_persisted_ui_filters_value(val);
-        }
         app.load_persisted_queue_page_prefs();
+        app.load_table_preferences(initial_ui_filters.as_ref());
         app.sync_live_speed_history_from_meta();
         let init_qid = app.active_queue_id();
         if !init_qid.is_empty() {
@@ -1874,15 +1822,11 @@ impl MediaShackApp {
         cx: &mut Context<Self>,
     ) {
         self.stop_inline_preview();
-        self.selected_job_id = None;
-        self.selected_job_index = None;
+        self.switch_table(window, cx);
         self.transcode.detail_job_id = None;
         self.transcode.detail_job_record = None;
         self.transcode.preflight_report = None;
         self.transcode.tab_writer_debounce_until = None;
-        self.transcode.queue_checked_ids.clear();
-        self.transcode.queue_checked_anchor = None;
-        self.last_checked_anchor = None;
         self.tab_drive_status = None;
         self.forward_menu_open = false;
         self.transcode.enc_actions_menu_open = false;
@@ -2226,6 +2170,14 @@ impl Render for MediaShackApp {
         // Give the dialog keyboard paging on open, not on subsequent edits.
         if std::mem::take(&mut self.transcode.modal_scroll_focus_pending) {
             window.focus(&self.filter.filter_focus_handle, cx);
+        }
+        // A failed async navigation may revert the active ID outside a click.
+        if self.meta.as_ref().is_some_and(|m| m.active_queue_id != self.table_views.owner) {
+            self.sync_active_tab_ui_state(window, cx);
+            let id = self.active_queue_id();
+            if self.transcode.queue_view_active && !id.is_empty() {
+                self.ensure_queue_jobs_loaded(&id, false, cx);
+            }
         }
         self.sync_taskbar_progress(window);
         div()

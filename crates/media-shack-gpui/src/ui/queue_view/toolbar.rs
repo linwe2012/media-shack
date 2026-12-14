@@ -1420,6 +1420,18 @@ impl MediaShackApp {
                     } else {
                         None
                     };
+                    let restore_offset = if virtual_rows.is_empty() {
+                        None
+                    } else {
+                        self.queue_ui.pending_tab_scroll.borrow_mut().take()
+                            .map(|(mut top, anchor)| {
+                                top.item_ix = anchor.as_deref()
+                                    .and_then(|id| virtual_indices.get(id).copied())
+                                    .unwrap_or_else(|| top.item_ix.min(virtual_rows.len() - 1));
+                                top
+                            })
+                            .or(restore_offset)
+                    };
                     list_state.reset_with_uniform_height(virtual_rows.len(), px(est_row_h));
                     if let Some(offset) = restore_offset {
                         list_state.scroll_to(offset);
