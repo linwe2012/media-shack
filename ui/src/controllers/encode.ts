@@ -1,3 +1,4 @@
+import { setTablePreference } from "../table-views";
 import type { JobProgressEvent, JobRecord, QueueTab, TabJobsPage } from "../app-domain";
 import { chromeState, showToast } from "../chrome/chrome.svelte";
 import { encodeState, type ColFilterPopoverView } from "../encode/encode-state.svelte";
@@ -75,6 +76,7 @@ export function createEncodeController(ctx: AppContext) {
   let stripStopBusy = false;
   let appliedFilterTabId: string | null = null;
   const dismissedWaitingBannerByTab = new Map<string, string>();
+  let pendingFilterWrite: Promise<unknown> = Promise.resolve();
   let saveTabFiltersTimer: ReturnType<typeof setTimeout> | null = null;
   const lastSavedFilterSigByTab = new Map<string, string>();
   const encodeSearchRequestSeq = new Map<string, number>();
@@ -86,6 +88,7 @@ export function createEncodeController(ctx: AppContext) {
     mode: "text",
     value: "",
   };
+  const pendingDrafts = new Map<string, typeof frRuleDraft>();
   let encodeRowsQueueId: string | null = null;
   let encodeRowsCompact = false;
   let encodeRowsViewMode: "list" | "gallery" = "list";
@@ -138,6 +141,7 @@ export function createEncodeController(ctx: AppContext) {
   } | null = null;
 
   function renderExploreView(q: QueueTab, rawJobs: JobRecord[]): void {
+    if (ctx.activeQueue()?.id !== q.id) return;
     const snapshot = ctx.getSnapshot();
     const bgBuf = snapshot?.jobs_paged && q.id === snapshot.active_queue_id ? ctx.bgBuffersByQueue.get(q.id) : null;
     const jobs = bgBuf && bgBuf.jobsLoadedCount > rawJobs.length ? ctx.getLoadedJobsFromBuffer(bgBuf) : rawJobs;
@@ -246,6 +250,7 @@ export function createEncodeController(ctx: AppContext) {
       selectedId: ctx.getSelectedJobId(),
       buildSlice,
       select: (id) => {
+        if (ctx.activeQueue()?.id !== q.id) return;
         ctx.setSelectedJobId(id);
         ctx.setSidebarMode("job");
         ctx.setSidebarOpen(true);
@@ -257,34 +262,39 @@ export function createEncodeController(ctx: AppContext) {
       },
       detach: (id) => ctx.removePendingJobs({ jobIds: [id] }),
       changeDisplay: (display) => {
+        if (ctx.activeQueue()?.id !== q.id) return;
         ctx.saveCurrentSubtabScroll();
         ctx.setExploreViewMode(display);
         if (display === "list" || display === "gallery") {
-          try { localStorage.setItem("ms_explore_view_mode", display); } catch {}
+          setTablePreference(q.id, "ms_explore_view_mode", display);
         }
         renderExploreView(q, jobs);
         ctx.restoreSubtabScrollIfChanged(q);
       },
       changeFilter: (filter) => {
+        if (ctx.activeQueue()?.id !== q.id) return;
         ctx.setExploreFilterMode(filter);
         persistActiveTabFiltersIfChanged(q);
         renderExploreView(q, jobs);
       },
       changeSort: (sort) => {
+        if (ctx.activeQueue()?.id !== q.id) return;
         ctx.setSortMode(sort);
         persistActiveTabFiltersIfChanged(q);
         renderExploreView(q, jobs);
       },
       togglePreview: () => {
+        if (ctx.activeQueue()?.id !== q.id) return;
         const next = !ctx.getShowEncodePreviewCol();
         ctx.setShowEncodePreviewCol(next);
-        try { localStorage.setItem("ms_encode_preview_col", next ? "1" : "0"); } catch {}
+        setTablePreference(q.id, "ms_encode_preview_col", next ? "1" : "0");
         ctx.triggerBackgroundPosterWarm(q, jobs);
         renderExploreView(q, jobs);
       },
       changeMetricBar: (metric) => {
+        if (ctx.activeQueue()?.id !== q.id) return;
         ctx.setMetricBarMode(metric);
-        try { localStorage.setItem("ms_metric_bar_mode", metric); } catch {}
+        setTablePreference(q.id, "ms_metric_bar_mode", metric);
         renderExploreView(q, jobs);
       },
       rescanning: ctx.rescanningQueues.has(q.id),
@@ -637,15 +647,18 @@ export function createEncodeController(ctx: AppContext) {
 
   function applySavedTabFilters(queueId: string): void {
     if (!queueId || appliedFilterTabId === queueId) return;
+    if (appliedFilterTabId) pendingDrafts.set(appliedFilterTabId, { ...frRuleDraft });
     appliedFilterTabId = queueId;
     const persistedTabFilters = ctx.getPersistedTabFilters();
     const saved = persistedTabFilters[queueId] || null;
     resetAllEncodeFilters();
+    Object.assign(frRuleDraft, pendingDrafts.get(queueId) ?? { action: "include", target: "any", mode: "text", value: "" });
+    ctx.encodeFilters.durUnit = "m";
+    ctx.encodeFilters.sizeUnit = "GB";
     ctx.setEncodeSort({ col: null, dir: "desc" });
     ctx.setQueuePageFilter("all");
     ctx.setQueuePageActionableSubFilter("undecided");
     ctx.setQueuePageGroupBySource(false);
-    ctx.setQueuePageSameVideoPath(null);
     ctx.setExploreFilterMode("all");
     ctx.setSortMode("manual");
     const ef = ctx.encodeFilters;
@@ -701,9 +714,7 @@ export function createEncodeController(ctx: AppContext) {
     }
     lastSavedFilterSigByTab.set(queueId, JSON.stringify(serializeActiveTabFilters()));
     const inp = ctx.$<HTMLInputElement>("enc-search-input");
-    if (inp && document.activeElement !== inp) {
-      inp.value = ef.search;
-    }
+    if (inp) inp.value = ef.search;
   }
 
   function persistActiveTabFiltersIfChanged(q: QueueTab | null): void {
@@ -714,10 +725,31 @@ export function createEncodeController(ctx: AppContext) {
     lastSavedFilterSigByTab.set(q.id, sig);
     const persistedTabFilters = ctx.getPersistedTabFilters();
     persistedTabFilters[q.id] = cur;
+    scheduleFilterWrite();
+  }
+
+  function forgetTabFilters(id: string) {
+    if (appliedFilterTabId === id) appliedFilterTabId = null;
+    lastSavedFilterSigByTab.delete(id);
+    pendingDrafts.delete(id);
+    clearTimeout(encodeSearchTimers.get(id));
+    encodeSearchTimers.delete(id);
+    encodeSearchRequestSeq.delete(id);
+    delete ctx.getPersistedTabFilters()[id];
+    scheduleFilterWrite();
+  }
+
+  function scheduleFilterWrite() {
     if (saveTabFiltersTimer) clearTimeout(saveTabFiltersTimer);
     saveTabFiltersTimer = setTimeout(() => {
       saveTabFiltersTimer = null;
-      void ctx.invoke("save_ui_filters", { section: "tabs", value: persistedTabFilters }).catch(() => {});
+      // The IPC section is a map of all tabs, not a patch. Serialize it at
+      // dispatch, not when the first edit queued a timer or an earlier write.
+      pendingFilterWrite = pendingFilterWrite
+        .then(() => ctx.invoke("save_ui_filters", {
+          section: "tabs", value: structuredClone(ctx.getPersistedTabFilters()),
+        }))
+        .catch((error) => showToast("Could not save table filters: " + String(error), "warn"));
     }, 180);
   }
 
@@ -2006,7 +2038,7 @@ export function createEncodeController(ctx: AppContext) {
   }
 
   function renderQueueList(q: QueueTab | null, allJobs: JobRecord[]): void {
-    if (!q) return;
+    if (!q || ctx.activeQueue()?.id !== q.id) return;
     persistActiveTabFiltersIfChanged(q);
     const snapshot = ctx.getSnapshot();
     const summary = snapshot?.tab_job_summaries?.[q.id] ?? null;
@@ -2528,10 +2560,12 @@ export function createEncodeController(ctx: AppContext) {
         mountKey: `${q.id}:${compact}:${currentViewMode}:${showEncodePreviewCol}:${colsSig}:${++encodeRowsMountSeq}`,
         initialState: surfaceState,
         onRetryPoster: (id) => {
+          if (ctx.activeQueue()?.id !== q.id) return;
           ctx.posterErrorByJob.delete(id);
           void ctx.getJobPosterForJob(id).then(() => ctx.bumpJobPoster(id)).catch(() => {});
         },
         onClearFilters: () => {
+          if (ctx.activeQueue()?.id !== q.id) return;
           resetAllEncodeFilters();
           const aq = ctx.activeQueue();
           if (aq) {
@@ -2540,6 +2574,7 @@ export function createEncodeController(ctx: AppContext) {
           }
         },
         onToggleSelection: (id, checked, shiftKey) => {
+          if (ctx.activeQueue()?.id !== q.id) return;
           if (shiftKey) {
             const anchor = ctx.getLastCheckedJobId() ?? ctx.getSelectedJobId();
             const selectable = ctx.getRenderedEncodeJobs().filter(isEncodeSelectableJob);
@@ -2571,6 +2606,7 @@ export function createEncodeController(ctx: AppContext) {
           ctx.renderSidebar();
         },
         onToggleAll: (checked) => {
+          if (ctx.activeQueue()?.id !== q.id) return;
           ctx.getRenderedEncodeJobs().filter(isEncodeSelectableJob).forEach((job) => {
             if (checked) ctx.checkedJobIds.add(job.id);
             else ctx.checkedJobIds.delete(job.id);
@@ -2582,6 +2618,7 @@ export function createEncodeController(ctx: AppContext) {
           ctx.renderSidebar();
         },
         onSelect: (id) => {
+          if (ctx.activeQueue()?.id !== q.id) return;
           ctx.setSelectedJobId(id);
           ctx.setSidebarMode("job");
           ctx.setSidebarOpen(true);
@@ -2590,6 +2627,7 @@ export function createEncodeController(ctx: AppContext) {
           void ctx.ensureFullJobDetailLoaded(id);
         },
         onSort: (col) => {
+          if (ctx.activeQueue()?.id !== q.id) return;
           if (Date.now() < ctx.getSuppressSortClickUntil()) return;
           const numFirst = ["res", "duration", "size", "bitrate"].includes(col);
           const sortCol = col as EncodeColumn;
@@ -2600,10 +2638,12 @@ export function createEncodeController(ctx: AppContext) {
           renderQueueList(ctx.activeQueue(), ctx.activeQueueJobs());
         },
         onFilter: (col, button) => {
+          if (ctx.activeQueue()?.id !== q.id) return;
           if (encodeState.colFilterPopover?.sourceTag === `col:${col}`) closeColFilterPopover();
           else openColFilterPopover(col, button, `col:${col}`);
         },
         onBatchAction: async (ids, action) => {
+          if (ctx.activeQueue()?.id !== q.id) return;
           if (!ids.length) return;
           const aq = ctx.activeQueue();
           if (!aq) return;
@@ -2651,6 +2691,7 @@ export function createEncodeController(ctx: AppContext) {
           }
         },
         onAction: (id, action) => {
+          if (ctx.activeQueue()?.id !== q.id) return;
           const job = ctx.getEncodeJobsById().get(id);
           if (!job) return;
           if (action === "rename-source") {
@@ -2701,12 +2742,12 @@ export function createEncodeController(ctx: AppContext) {
           if (action === "resolve") { void ctx.openResolveStagedModal(id); return; }
           if (action === "repair") { ctx.openForwardModal([id], "repair", "file needing repair", false); return; }
           if (action === "fix-mkv") { void ctx.invoke("update_pending_job", { jobId: id, patch: { recipe: { ...job.recipe, container: "mkv" } } }).then(() => void ctx.refreshSnapshot()).catch((e) => showToast(String(e), "warn")); return; }
-          if (action === "fix-remux") { void ctx.invoke("update_pending_job", { jobId: id, patch: { recipe: { ...job.recipe, family: "remux" } } }).then(() => { ctx.checkedJobIds.add(id); void ctx.refreshSnapshot(); }).catch((e) => showToast(String(e), "warn")); return; }
-          if (action === "fix-deinterlace") { void ctx.invoke("update_pending_job", { jobId: id, patch: { compat_overrides: { ...job.compat_overrides, allow_deinterlace: true } } }).then(() => { ctx.checkedJobIds.add(id); void ctx.refreshSnapshot(); }).catch((e) => showToast(String(e), "warn")); return; }
-          if (action === "fix-pix-fmt") { void ctx.invoke("update_pending_job", { jobId: id, patch: { compat_overrides: { ...job.compat_overrides, allow_pix_fmt_convert: true } } }).then(() => { ctx.checkedJobIds.add(id); void ctx.refreshSnapshot(); }).catch((e) => showToast(String(e), "warn")); return; }
-          if (action === "fix-hdr-sdr") { void ctx.invoke("update_pending_job", { jobId: id, patch: { compat_overrides: { ...job.compat_overrides, tonemap_hdr_to_sdr: true, allow_hdr_encode: false } } }).then(() => { ctx.checkedJobIds.add(id); void ctx.refreshSnapshot(); }).catch((e) => showToast(String(e), "warn")); return; }
-          if (action === "fix-hdr") { void ctx.invoke("update_pending_job", { jobId: id, patch: { compat_overrides: { ...job.compat_overrides, allow_hdr_encode: true, tonemap_hdr_to_sdr: false } } }).then(() => { ctx.checkedJobIds.add(id); void ctx.refreshSnapshot(); }).catch((e) => showToast(String(e), "warn")); return; }
-          if (action === "fix-force-override") { void ctx.invoke("update_pending_job", { jobId: id, patch: { compat_overrides: { ...job.compat_overrides, force_override_gates: true } } }).then(() => { ctx.checkedJobIds.add(id); void ctx.refreshSnapshot(); }).catch((e) => showToast(String(e), "warn")); return; }
+          if (action === "fix-remux") { void ctx.invoke("update_pending_job", { jobId: id, patch: { recipe: { ...job.recipe, family: "remux" } } }).then(() => { if (ctx.activeQueue()?.id === q.id) ctx.checkedJobIds.add(id); void ctx.refreshSnapshot(); }).catch((e) => showToast(String(e), "warn")); return; }
+          if (action === "fix-deinterlace") { void ctx.invoke("update_pending_job", { jobId: id, patch: { compat_overrides: { ...job.compat_overrides, allow_deinterlace: true } } }).then(() => { if (ctx.activeQueue()?.id === q.id) ctx.checkedJobIds.add(id); void ctx.refreshSnapshot(); }).catch((e) => showToast(String(e), "warn")); return; }
+          if (action === "fix-pix-fmt") { void ctx.invoke("update_pending_job", { jobId: id, patch: { compat_overrides: { ...job.compat_overrides, allow_pix_fmt_convert: true } } }).then(() => { if (ctx.activeQueue()?.id === q.id) ctx.checkedJobIds.add(id); void ctx.refreshSnapshot(); }).catch((e) => showToast(String(e), "warn")); return; }
+          if (action === "fix-hdr-sdr") { void ctx.invoke("update_pending_job", { jobId: id, patch: { compat_overrides: { ...job.compat_overrides, tonemap_hdr_to_sdr: true, allow_hdr_encode: false } } }).then(() => { if (ctx.activeQueue()?.id === q.id) ctx.checkedJobIds.add(id); void ctx.refreshSnapshot(); }).catch((e) => showToast(String(e), "warn")); return; }
+          if (action === "fix-hdr") { void ctx.invoke("update_pending_job", { jobId: id, patch: { compat_overrides: { ...job.compat_overrides, allow_hdr_encode: true, tonemap_hdr_to_sdr: false } } }).then(() => { if (ctx.activeQueue()?.id === q.id) ctx.checkedJobIds.add(id); void ctx.refreshSnapshot(); }).catch((e) => showToast(String(e), "warn")); return; }
+          if (action === "fix-force-override") { void ctx.invoke("update_pending_job", { jobId: id, patch: { compat_overrides: { ...job.compat_overrides, force_override_gates: true } } }).then(() => { if (ctx.activeQueue()?.id === q.id) ctx.checkedJobIds.add(id); void ctx.refreshSnapshot(); }).catch((e) => showToast(String(e), "warn")); return; }
           if (action === "open-staged") { void ctx.invoke("reveal_staged_file", { jobId: id }).catch((error) => showToast(String(error), "warn")); return; }
           if (action === "resolve-same") {
             const ids = ctx.getRenderedEncodeAllJobs().filter((candidate) => isPublishRecoverableJob(candidate) && errorGroupKey(candidate) === errorGroupKey(job)).map((candidate) => candidate.id);
@@ -2719,6 +2760,7 @@ export function createEncodeController(ctx: AppContext) {
           }
         },
         onMounted: (ctrl) => {
+          if (ctx.activeQueue()?.id !== q.id) return;
           const table = ctrl.getTable();
           if (table && !compact && currentViewMode === "list") {
             ctx.initResizableTable(
@@ -2844,6 +2886,7 @@ export function createEncodeController(ctx: AppContext) {
     closeColFilterPopover,
     serializeActiveTabFilters,
     applySavedTabFilters,
+    forgetTabFilters,
     persistActiveTabFiltersIfChanged,
     resetAllEncodeFilters,
     compileEncodeSearchMatcher,

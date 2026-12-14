@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { setTablePreference, tablePreference } from "./table-views";
   import { navigateRowMenu, positionElementAtPoint, positionElementBelowTrigger } from './components/queue-row-menu';
   import { flushSync, untrack } from 'svelte';
   import { SvelteMap, SvelteSet } from 'svelte/reactivity';
@@ -32,8 +33,9 @@
   let openMenuRowId = $state<string | null>(null);
   let openMenuTriggerEl: HTMLElement | null = null;
   let ctxMenu = $state<{ x: number; y: number; rowId: string; batchIds: string[] } | null>(null);
-  const openLogRowIds = new SvelteSet<string>();
-  const collapsedGroupKeys = new SvelteSet<string>();
+  const queueId = untrack(() => props.queueId);
+  const openLogRowIds = untrack(() => props.rowsView?.logs) ?? new SvelteSet<string>();
+  const collapsedGroupKeys = untrack(() => props.rowsView?.collapsed) ?? new SvelteSet<string>();
   const inFlightRowActions = new SvelteSet<string>();
   const queueColumnFallback = ['chk', 'rank', 'video', 'recipe', 'source', 'compression', 'bitrate', 'status', 'actions'];
 
@@ -77,7 +79,7 @@
 
   function readColumnOrder(): string[] {
     try {
-      const saved: unknown = JSON.parse(localStorage.getItem('ms_queue_col_order') || 'null');
+      const saved: unknown = JSON.parse(tablePreference(queueId, 'ms_queue_col_order') || 'null');
       const order = Array.isArray(saved) ? saved.filter((key): key is string => typeof key === 'string' && queueColumnFallback.includes(key)) : [];
       for (const key of queueColumnFallback) if (!order.includes(key)) order.push(key);
       return order;
@@ -130,7 +132,7 @@
     const target = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
     const after = target ? event.clientX > target.getBoundingClientRect().left + target.getBoundingClientRect().width / 2 : false;
     order.splice(Math.max(0, targetIndex + (after ? 1 : 0)), 0, movingKey);
-    try { localStorage.setItem('ms_queue_col_order', JSON.stringify(order)); } catch {}
+    setTablePreference(queueId, 'ms_queue_col_order', JSON.stringify(order));
     applyColumnOrder();
   }
 

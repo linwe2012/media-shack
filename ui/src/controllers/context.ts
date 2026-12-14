@@ -1,3 +1,4 @@
+import type { QueueRowsView } from "../table-views";
 import type {
   AppSnapshot,
   CommandArgs,
@@ -255,6 +256,7 @@ export interface AppContext {
   tabDriveStatusByQueue: Map<string, TabDriveStatus>;
   tabDriveCheckInFlight: Set<string>;
   checkedJobIds: Set<string>;
+  getQueueRowsView: () => QueueRowsView;
   queueCheckedIds: Set<string>;
   expandedJobIds: Set<string>;
   orgSelectedByQueue: Map<string, Set<string>>;
@@ -297,8 +299,6 @@ export interface AppContext {
   setOrganizeOverview: (ov: TabOrganizeOverview | null) => void;
   getOrganizeOverviewQueueId: () => string | null;
   setOrganizeOverviewQueueId: (id: string | null) => void;
-  getOrgPageQueueId: () => string | null;
-  setOrgPageQueueId: (id: string | null) => void;
   orgPageByTab: Record<string, number>;
   getDedupeAlsoSha256: () => boolean;
   setDedupeAlsoSha256: (v: boolean) => void;

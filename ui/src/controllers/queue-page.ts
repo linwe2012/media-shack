@@ -1,3 +1,4 @@
+import { setTablePreference } from "../table-views";
 import { dequeueWithProgress } from "./output-removal";
 import { reportEnqueue, withQueueLaunch } from "./enqueue-result";
 import type {
@@ -100,8 +101,6 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
   let queuePageRowsMountSeq = 0;
   let queuePageVisibleIds = new Set<string>();
   let queuePagePageIds = new Set<string>();
-  let queuePageIndex = 0;
-  let queuePageNavigationQueueId: string | null = null;
   const queuePageSize = 500;
   let queuePageAllJobs: JobRecord[] = [];
   let queueJobsById = new Map<string, JobRecord>();
@@ -1306,11 +1305,11 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
 
   function renderTabQueueView(q: QueueTab | null, tabJobs: JobRecord[]) {
     const snapshot = ctx.getSnapshot();
-    if (!q || !snapshot) return;
-    if (queuePageNavigationQueueId !== q.id) {
-      queuePageNavigationQueueId = q.id;
-      queuePageIndex = 0;
-    }
+    if (!q || !snapshot || ctx.activeQueue()?.id !== q.id) return;
+    const rowsView = ctx.getQueueRowsView();
+    // Async commands mutate the originating set, never the newly active tab.
+    const checks = ctx.queueCheckedIds;
+    const isCurrent = () => ctx.activeQueue()?.id === q.id && ctx.getQueueRowsView() === rowsView;
     const pageBuffer = ctx.bgBuffersByQueue.get(q.id);
     const allRowsLoaded = !snapshot.jobs_paged || q.id !== snapshot.active_queue_id || Boolean(pageBuffer?.jobsDone);
     ctx.persistActiveTabFiltersIfChanged(q);
@@ -1321,7 +1320,7 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
     const runOrderByJobId = new Map(allQueued.map((job, index) => [job.id, index + 1] as const));
 
     let sameVideoPath = ctx.getQueuePageSameVideoPath();
-    if (sameVideoPath && !allQueued.some((j) => (j.source_path || "").trim() === sameVideoPath)) {
+    if (allRowsLoaded && sameVideoPath && !allQueued.some((j) => (j.source_path || "").trim() === sameVideoPath)) {
       sameVideoPath = null;
       ctx.setQueuePageSameVideoPath(null);
     }
@@ -1404,11 +1403,13 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
       !["probing", "encoding", "verifying", "publishing"].includes(j.status)
     );
     const removableVisibleIds = new Set(removableVisible.map((j) => j.id));
-    for (const id of Array.from(ctx.queueCheckedIds)) {
-      if (!removableVisibleIds.has(id)) ctx.queueCheckedIds.delete(id);
+    if (allRowsLoaded) {
+      for (const id of checks) {
+        if (!removableVisibleIds.has(id)) checks.delete(id);
+      }
     }
     const checkedRemovable = removableVisible.filter((j) =>
-      ctx.queueCheckedIds.has(j.id)
+      checks.has(j.id)
     );
     const checkedRetryable = checkedRemovable.filter((j) =>
       ["failed", "interrupted", "canceled", "needs_attention"].includes(j.status) && !isPublishRecoverableJob(j)
@@ -1416,15 +1417,15 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
     const checkedRequeueable = checkedRemovable.filter((j) =>
       ["completed", "below_savings_target", "failed", "interrupted", "canceled", "needs_attention"].includes(j.status)
     );
-    const allChecked = removableVisible.length > 0 && removableVisible.every((j) => ctx.queueCheckedIds.has(j.id));
-    const someChecked = removableVisible.some((j) => ctx.queueCheckedIds.has(j.id)) && !allChecked;
+    const allChecked = removableVisible.length > 0 && removableVisible.every((j) => checks.has(j.id));
+    const someChecked = removableVisible.some((j) => checks.has(j.id)) && !allChecked;
 
     const retryableIds = allQueued.filter((j) => ["failed", "interrupted", "canceled", "needs_attention"].includes(j.status) && !isPublishRecoverableJob(j)).map((j) => j.id);
     const allRecoverable = allQueued.filter(isPublishRecoverableJob);
     const checkedRecoverable = checkedRemovable.filter(isPublishRecoverableJob);
     const checkedErrKeys = new Set(checkedRemovable.filter((j) => j.error_message).map(errorGroupKey));
     const sameIssueExpandable = checkedErrKeys.size > 0
-      ? removableVisible.filter((j) => j.error_message && checkedErrKeys.has(errorGroupKey(j)) && !ctx.queueCheckedIds.has(j.id))
+      ? removableVisible.filter((j) => j.error_message && checkedErrKeys.has(errorGroupKey(j)) && !checks.has(j.id))
       : [];
     const finishedIds = allQueued.filter((j) => ["completed", "below_savings_target", "canceled"].includes(j.status)).map((j) => j.id);
     const activeProg = snapshot.active_progress && snapshot.active_progress.queue_id === q.id
@@ -1574,35 +1575,42 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
       pageNumber: 1,
       pageCount: 1,
       onPreviousPage: () => {
-        queuePageIndex = Math.max(0, queuePageIndex - 1);
+        if (!isCurrent()) return;
+        rowsView.index = Math.max(0, rowsView.index - 1);
         renderTabQueueView(q, tabJobs);
       },
       onNextPage: () => {
-        queuePageIndex += 1;
+        if (!isCurrent()) return;
+        rowsView.index += 1;
         renderTabQueueView(q, tabJobs);
       },
       onLastPage: () => {
-        queuePageIndex = Number.MAX_SAFE_INTEGER;
+        if (!isCurrent()) return;
+        rowsView.index = Number.MAX_SAFE_INTEGER;
         renderTabQueueView(q, tabJobs);
       },
       onSelectFilter: (nextFilter) => {
-        queuePageIndex = 0;
+        if (!isCurrent()) return;
+        rowsView.index = 0;
         ctx.setQueuePageFilter(nextFilter);
         ctx.persistActiveTabFiltersIfChanged(q);
         renderTabQueueView(q, tabJobs);
       },
       onClearSameVideo: () => {
-        queuePageIndex = 0;
+        if (!isCurrent()) return;
+        rowsView.index = 0;
         ctx.setQueuePageSameVideoPath(null);
         renderTabQueueView(q, tabJobs);
       },
       onToggleGroupBySource: () => {
-        queuePageIndex = 0;
+        if (!isCurrent()) return;
+        rowsView.index = 0;
         ctx.setQueuePageGroupBySource(!ctx.getQueuePageGroupBySource());
         ctx.persistActiveTabFiltersIfChanged(q);
         renderTabQueueView(q, tabJobs);
       },
       onSelectParallel: (limit) => {
+        if (!isCurrent()) return;
         if (!Number.isFinite(limit) || limit < 1 || limit > 8 || limit === curParallel) return;
         void (async () => {
           await ctx.invoke("set_parallel_encode_limit", { limit });
@@ -1610,35 +1618,40 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
         })().catch((error) => showToast(String(error), "warn"));
       },
       onSelectPriority: (nextPrio) => {
+        if (!isCurrent()) return;
         void (async () => {
           await ctx.patchActiveQueueSettings((p) => { p.priority = nextPrio; });
         })().catch((error) => showToast(String(error), "warn"));
       },
       onToggleCol: (key) => {
+        if (!isCurrent()) return;
         const cur = ctx.getQueueTableCols();
         const next = { ...cur, [key]: !cur[key] };
         ctx.setQueueTableCols(next);
-        try { localStorage.setItem("ms_queue_table_cols", JSON.stringify(next)); } catch {}
+        setTablePreference(q.id, "ms_queue_table_cols", JSON.stringify(next));
         renderTabQueueView(q, tabJobs);
       },
       onResetColWidths: () => {
+        if (!isCurrent()) return;
         const next = { ...QUEUE_COL_DEFAULTS };
         ctx.setQueueColWidths(next);
         ctx.saveColWidths("ms_queue_col_widths_v8", next);
         queuePageRowsColsSig = null;
         renderTabQueueView(q, tabJobs);
       },
-      onResolveAll: () => { if (allRowsLoaded) ctx.openBatchResolveModal(allRecoverable.map((x) => x.id)); },
+      onResolveAll: () => { if (isCurrent() && allRowsLoaded) ctx.openBatchResolveModal(allRecoverable.map((x) => x.id)); },
       onRetryAll: () => {
+        if (!isCurrent()) return;
         if (!allRowsLoaded) return;
         if (qpBatchBusy || retryableIds.length === 0) return;
         qpBatchBusy = true;
         void ctx.invoke("retry_jobs", { jobIds: retryableIds })
-          .then(() => { retryableIds.forEach((id) => ctx.queueCheckedIds.delete(id)); })
+          .then(() => { retryableIds.forEach((id) => checks.delete(id)); })
           .catch((error) => showToast(String(error), "warn"))
           .finally(() => { qpBatchBusy = false; });
       },
       onClearFinished: () => {
+        if (!isCurrent()) return;
         if (!allRowsLoaded) return;
         const finishedJobs = allQueued.filter((j) => finishedIds.includes(j.id));
         if (qpBatchBusy || !finishedJobs.length) return;
@@ -1646,35 +1659,43 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
         void ctx.confirmAndDequeueJobs(finishedJobs).finally(() => { qpBatchBusy = false; });
       },
       onSelectActionableSub: (nextSub) => {
+        if (!isCurrent()) return;
         ctx.setQueuePageActionableSubFilter(nextSub);
         ctx.persistActiveTabFiltersIfChanged(q);
         renderTabQueueView(q, tabJobs);
       },
       onCleanAllUnused: () => {
+        if (!isCurrent()) return;
         if (!allRowsLoaded) return;
         ctx.confirmAndDeleteJobOutputs(decidedUnusedJobs, "Clean Up All Unused Outputs");
       },
       onToggleIncludeDecided: (checked) => {
+        if (!isCurrent()) return;
         ctx.setMultiCodecIncludeDecided(checked);
         renderTabQueueView(q, tabJobs);
       },
       onShowDecided: () => {
+        if (!isCurrent()) return;
         ctx.setMultiCodecIncludeDecided(true);
         renderTabQueueView(q, tabJobs);
       },
       onCleanGroupUnused: (srcKey) => {
+        if (!isCurrent()) return;
         const grp = allMultiCodecGroups.find((g) => g.sourcePath === srcKey);
         if (grp) ctx.confirmAndDeleteJobOutputs(grp.jobs.filter(jobHasDeletableOutput), "Clean Up Unused Outputs");
       },
       onMcShowOutput: (jid) => {
+        if (!isCurrent()) return;
         const job = jobById.get(jid);
         if (job) void ctx.invoke("reveal_output", { path: job.destination_path });
       },
       onMcReplace: (jid) => {
+        if (!isCurrent()) return;
         const job = jobById.get(jid);
         if (job) void ctx.replaceOriginalWithCompletedJob(job);
       },
       onMcSelectJob: (jid) => {
+        if (!isCurrent()) return;
         ctx.setSelectedJobId(jid);
         ctx.setSidebarMode("job");
         ctx.setSidebarOpen(true);
@@ -1682,25 +1703,28 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
         renderTabQueueView(q, tabJobs);
       },
       onSelectSameError: () => {
-        sameIssueExpandable.forEach((x) => ctx.queueCheckedIds.add(x.id));
+        if (!isCurrent()) return;
+        sameIssueExpandable.forEach((x) => checks.add(x.id));
         renderTabQueueView(q, tabJobs);
         ctx.renderSidebar();
       },
       onBatchResolve: () => ctx.openBatchResolveModal(checkedRecoverable.map((x) => x.id)),
       onRetryChecked: () => {
+        if (!isCurrent()) return;
         if (!allRowsLoaded) return;
         const ids = checkedRetryable.map((j) => j.id);
         if (qpBatchBusy || !ids.length) return;
         qpBatchBusy = true;
         void ctx.invoke("retry_jobs", { jobIds: ids })
           .then(() => {
-            ids.forEach((id) => ctx.queueCheckedIds.delete(id));
+            ids.forEach((id) => checks.delete(id));
             showToast(`Retried ${ids.length} failed item(s).`, "success");
           })
           .catch((error) => showToast(String(error), "warn"))
           .finally(() => { qpBatchBusy = false; });
       },
       onRequeueChecked: () => {
+        if (!isCurrent()) return;
         if (!allRowsLoaded) return;
         const ids = checkedRequeueable.map((j) => j.id);
         if (qpBatchBusy || !ids.length) return;
@@ -1710,17 +1734,20 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
           .finally(() => { qpBatchBusy = false; });
       },
       onRemoveChecked: () => {
+        if (!isCurrent()) return;
         if (!allRowsLoaded) return;
         if (qpBatchBusy || !checkedRemovable.length) return;
         qpBatchBusy = true;
         void ctx.confirmAndDequeueJobs(checkedRemovable).finally(() => { qpBatchBusy = false; });
       },
       onClearChecked: () => {
-        ctx.queueCheckedIds.clear();
+        if (!isCurrent()) return;
+        checks.clear();
         renderTabQueueView(q, tabJobs);
         ctx.renderSidebar();
       },
       onEmptyBack: () => {
+        if (!isCurrent()) return;
         ctx.setActiveEncodeSubView(q, "list");
         ctx.renderWorkspace();
         ctx.renderActionBar();
@@ -1798,7 +1825,7 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
               statusCounts.stopped += 1;
             }
           }
-          const checkedSelectableCount = selectableIds.filter((id) => ctx.queueCheckedIds.has(id)).length;
+          const checkedSelectableCount = selectableIds.filter((id) => checks.has(id)).length;
           let bestSummary: QueuePageGroupSummary["bestSummary"] = null;
           if (bestRow && bestOutBytes < Number.POSITIVE_INFINITY && bestInputBytes > 0) {
             const ratio = (bestInputBytes / bestOutBytes).toFixed(2);
@@ -1871,18 +1898,20 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
     }
     finishPage();
     const pageCount = Math.max(1, pages.length);
-    queuePageIndex = Math.min(queuePageIndex, pageCount - 1);
-    const pageRows = pages[queuePageIndex] || [];
+    rowsView.index = Math.min(rowsView.index, pageCount - 1);
+    const pageRows = pages[rowsView.index] || [];
     if (queuePageState.view) {
       queuePageState.view.displayedRows = pageRows.length;
-      queuePageState.view.pageNumber = queuePageIndex + 1;
+      queuePageState.view.pageNumber = rowsView.index + 1;
       queuePageState.view.pageCount = pageCount;
     }
     queuePagePageIds = new Set(pageRows.map((row) => row.id));
     const pageRemovable = pageRows.filter((row) => !row.busy);
-    const pageChecked = pageRemovable.filter((row) => ctx.queueCheckedIds.has(row.id)).length;
+    const pageChecked = pageRemovable.filter((row) => checks.has(row.id)).length;
     const pageAllChecked = pageRemovable.length > 0 && pageChecked === pageRemovable.length;
     const tableState: QueuePageViewState = {
+      queueId: q.id,
+      rowsView,
       rows: pageRows,
       allChecked: pageAllChecked,
       someChecked: pageChecked > 0 && !pageAllChecked,
@@ -1898,22 +1927,25 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
         mountKey: `${q.id}:${++queuePageRowsMountSeq}`,
         initialState: tableState,
         onToggle: (id: string, checked: boolean) => {
-          if (checked) ctx.queueCheckedIds.add(id);
-          else ctx.queueCheckedIds.delete(id);
+          if (!isCurrent()) return;
+          if (checked) checks.add(id);
+          else checks.delete(id);
           renderActiveQueuePage();
           ctx.renderSidebar();
         },
         onToggleAll: (checked: boolean) => {
+          if (!isCurrent()) return;
           for (const id of queuePagePageIds) {
             const job = queueJobsById.get(id);
             if (!job || ["probing", "encoding", "verifying", "publishing"].includes(job.status)) continue;
-            if (checked) ctx.queueCheckedIds.add(id);
-            else ctx.queueCheckedIds.delete(id);
+            if (checked) checks.add(id);
+            else checks.delete(id);
           }
           renderActiveQueuePage();
           ctx.renderSidebar();
         },
         onSelect: (id: string) => {
+          if (!isCurrent()) return;
           ctx.setSelectedJobId(id);
           ctx.setSidebarMode("job");
           ctx.setSidebarOpen(true);
@@ -1922,15 +1954,16 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
           void ctx.ensureFullJobDetailLoaded(id);
         },
         onBatchAction: async (ids: string[], action: string) => {
+          if (!isCurrent()) return;
           if (!ids.length) return;
           if (action === "batch-select") {
-            for (const id of ids) ctx.queueCheckedIds.add(id);
+            for (const id of ids) checks.add(id);
             renderActiveQueuePage();
             ctx.renderSidebar();
             return;
           }
           if (action === "batch-deselect" || action === "batch-clear-selection") {
-            for (const id of ids) ctx.queueCheckedIds.delete(id);
+            for (const id of ids) checks.delete(id);
             renderActiveQueuePage();
             ctx.renderSidebar();
             return;
@@ -1938,7 +1971,7 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
           if (action === "batch-retry") {
             try {
               await ctx.invoke("retry_jobs", { jobIds: ids });
-              for (const id of ids) ctx.queueCheckedIds.delete(id);
+              for (const id of ids) checks.delete(id);
               showToast(`Retried ${ids.length} queued job${ids.length === 1 ? "" : "s"}.`, "ok");
               await ctx.refreshSnapshot();
             } catch (error) {
@@ -1969,6 +2002,7 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
           }
         },
         onAction: async (id: string, action: string) => {
+          if (!isCurrent()) return;
           const currentQueue = ctx.activeQueue();
           if (!currentQueue || currentQueue.id !== q.id) return;
           const job = queueJobsById.get(id);
@@ -2020,7 +2054,7 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
             renderTabQueueView(currentQueue, ctx.activeQueueJobs());
             ctx.renderSidebar();
             requestAnimationFrame(() => {
-              queuePageState.rowsController?.scrollToRow(targetId);
+              if (isCurrent()) queuePageState.rowsController?.scrollToRow(targetId);
             });
             queuePageHighlightTimer = setTimeout(() => {
               queuePageHighlightTimer = null;
@@ -2037,12 +2071,12 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
           if (action === "replace-orig") { await ctx.replaceOriginalWithCompletedJob(job); return; }
           if (action === "resolve") { void ctx.openResolveStagedModal(id); return; }
           if (action === "retry") {
-            ctx.queueCheckedIds.delete(id);
+            checks.delete(id);
             await ctx.invoke("retry_jobs", { jobIds: [id] }).catch((error) => showToast(String(error), "warn"));
             return;
           }
           if (action === "retry-tolerant") {
-            ctx.queueCheckedIds.delete(id);
+            checks.delete(id);
             await ctx.invoke("retry_jobs_tolerant", { jobIds: [id] })
               .then(() => showToast("Retrying with tolerant decode (ignoring corrupt input frames)", "ok"))
               .catch((error) => showToast(String(error), "warn"));
@@ -2051,7 +2085,7 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
           if (action.startsWith("retry-preset:")) {
             const [, presetKind, presetId] = action.split(":");
             if (presetId) {
-              ctx.queueCheckedIds.delete(id);
+              checks.delete(id);
               await ctx.invoke("retry_job_with_preset", { jobId: id, presetId, presetKind: presetKind || null })
                 .catch((error) => showToast(String(error), "warn"));
             }
@@ -2100,7 +2134,7 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
                   onPick: async (kind, pid) => {
                     ctx.closeModal();
                     if (!pid) return;
-                    ctx.queueCheckedIds.delete(id);
+                    checks.delete(id);
                     await ctx.invoke("retry_job_with_preset", { jobId: id, presetId: pid, presetKind: kind || null })
                       .catch((error) => showToast(String(error), "warn"));
                   },
@@ -2169,7 +2203,7 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
                     try {
                       const removed = await dequeueWithProgress(ctx, [job.id], false);
                       if (removed === null) return;
-                      ctx.queueCheckedIds.delete(job.id);
+                      checks.delete(job.id);
                       showToast("Removed from Queue. Original video kept.", "info");
                       void ctx.refreshSnapshot().catch(() => showToast("Queue changed. Refresh to see the latest state.", "warn"));
                     } catch (error) {
@@ -2215,6 +2249,7 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
           }
         },
         onMounted: (ctrl) => {
+          if (!isCurrent()) return;
           const table = ctrl.getTable();
           if (table) ctx.initResizableTable(table, qpCols, ctx.getQueueColWidths(), QUEUE_COL_DEFAULTS, "ms_queue_col_widths_v8", (next) => { ctx.setQueueColWidths(next); }, true);
         },

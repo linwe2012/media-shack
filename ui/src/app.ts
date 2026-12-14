@@ -1,3 +1,4 @@
+import { newQueueRowsView, removeTablePreferences, setTablePreference, tablePreference } from "./table-views";
 import { dequeueWithProgress } from "./controllers/output-removal";
 import { withQueueLaunch } from "./controllers/enqueue-result";
 import { createLatestWrite, queueSnapshotDisposition } from "./controllers/latest-write";
@@ -90,8 +91,10 @@ export function startApp() {
     root.querySelectorAll(selector) as NodeListOf<T>;
   const removePendingJobs = (args: CommandArgs["remove_pending_jobs"]): Promise<void> =>
     invoke<void>("remove_pending_jobs", args);
-  const deleteQueueTab = (args: CommandArgs["delete_queue_tab"]): Promise<void> =>
-    invoke<void>("delete_queue_tab", args);
+  const deleteQueueTab = async (args: CommandArgs["delete_queue_tab"]): Promise<void> => {
+    await invoke<void>("delete_queue_tab", args);
+    forgetTable(args.queueId);
+  };
   const setJobDecision = (args: CommandArgs["set_job_decision"]): Promise<void> =>
     invoke<void>("set_job_decision", args);
   const isJobDecision = (value: string | null): value is JobDecision =>
@@ -144,9 +147,7 @@ export function startApp() {
   let encodeSort: { col: EncodeColumn | null; dir: "asc" | "desc" } = { col: null, dir: "desc" };
   let persistedTabFilters: Record<string, unknown> = {};
   let filtersHydratedFromDb = false;
-  let appliedFilterTabId: string | null = null;
-  let lastSavedFilterSigByTab = new Map<string, string>();
-  let saveTabFiltersTimer: ReturnType<typeof setTimeout> | null = null;
+  let tableOwner: string | null = null;
   let liveSpeedJobId: string | null = null;
   let liveSpeedHistory: SpeedSample[] = [];
   let telemetryChartMetric = "speed"; // "speed" | "ratio" | "compare"
@@ -204,8 +205,7 @@ export function startApp() {
   let activeEmbeddedTool: OrganizeSideTab | null = null;
   let organizeOverview: TabOrganizeOverview | null = null;
   let organizeOverviewQueueId: string | null = null;
-  let orgPageQueueId: string | null = null;
-  const orgPageByTab: Record<string, number> = { largest: 0, duplicates: 0, watermarks: 0 };
+  let orgPageByTab: Record<string, number> = { largest: 0, duplicates: 0, watermarks: 0 };
   type PagedJobsCache = {
     queueId: string;
     sortBy: string;
@@ -295,13 +295,17 @@ export function startApp() {
 
   const scrollPosBySubtab = new Map<string, number>();
   let lastScrollKey: string | null = null;
+  let restoreVersion = 0;
   let isRestoringScroll = false;
   let scrollTrackerBound = false;
 
   function currentScrollKey(q: QueueTab | null): string | null {
     if (!q) return null;
     const mode = activeMode(q);
-    if (mode === "encode") return `${q.id}:encode:${activeEncodeSubView(q)}`;
+    if (mode === "encode") {
+      const view = activeEncodeSubView(q);
+      return `${q.id}:encode:${view === "list" ? encodeViewMode : view}`;
+    }
     if (mode === "organize") return `${q.id}:organize:${organizeSideTab}`;
     if (mode === "explore") return `${q.id}:explore:${exploreViewMode}`;
     return `${q.id}:${mode}`;
@@ -334,7 +338,7 @@ export function startApp() {
   let queueRowsScrollBound = false;
 
   function getScrollContainerForKey(key: string | null): HTMLElement | null {
-    if (key && key.endsWith(":encode:list")) {
+    if (key && (key.endsWith(":encode:list") || key.endsWith(":encode:gallery"))) {
       return $("queue-rows") || document.querySelector<HTMLElement>(".ws-main");
     }
     if (key && key.endsWith(":encode:queue")) {
@@ -350,7 +354,7 @@ export function startApp() {
       wsMain.addEventListener(
         "scroll",
         () => {
-          if (!isRestoringScroll && lastScrollKey && !lastScrollKey.endsWith(":encode:list") && !lastScrollKey.endsWith(":encode:queue")) {
+          if (!isRestoringScroll && lastScrollKey && !(lastScrollKey.endsWith(":encode:list") || lastScrollKey.endsWith(":encode:gallery")) && !lastScrollKey.endsWith(":encode:queue")) {
             scrollPosBySubtab.set(lastScrollKey, wsMain.scrollTop);
           }
           scheduleVirtualWindowRender(false);
@@ -364,7 +368,7 @@ export function startApp() {
       queueRowsEl.addEventListener(
         "scroll",
         () => {
-          if (!isRestoringScroll && lastScrollKey && lastScrollKey.endsWith(":encode:list")) {
+          if (!isRestoringScroll && lastScrollKey && (lastScrollKey.endsWith(":encode:list") || lastScrollKey.endsWith(":encode:gallery"))) {
             scrollPosBySubtab.set(lastScrollKey, queueRowsEl.scrollTop);
           }
           scheduleVirtualWindowRender(false);
@@ -404,18 +408,21 @@ export function startApp() {
     bindWorkspaceScrollTracker();
     const nextKey = currentScrollKey(q);
     if (!nextKey || nextKey === lastScrollKey) return;
+    const version = ++restoreVersion;
     lastScrollKey = nextKey;
     const targetTop = scrollPosBySubtab.get(nextKey) ?? 0;
     const el0 = getScrollContainerForKey(nextKey);
-    if (!el0) return;
+    if (!el0) { isRestoringScroll = false; return; }
     isRestoringScroll = true;
     el0.scrollTop = targetTop;
     scheduleVirtualWindowRender(true);
     requestAnimationFrame(() => {
+      if (version !== restoreVersion || lastScrollKey !== nextKey) return;
       const el1 = getScrollContainerForKey(nextKey);
       if (el1 && lastScrollKey === nextKey) el1.scrollTop = targetTop;
       scheduleVirtualWindowRender(true);
       requestAnimationFrame(() => {
+        if (version !== restoreVersion || lastScrollKey !== nextKey) return;
         const el2 = getScrollContainerForKey(nextKey);
         if (el2 && lastScrollKey === nextKey) el2.scrollTop = targetTop;
         isRestoringScroll = false;
@@ -1021,12 +1028,12 @@ export function startApp() {
   let settingsTabOpen = false;
   let currentPlatformView = "transcode";
 
-  const expandedJobIds = new Set<string>();
+  let expandedJobIds = new Set<string>();
   const checkedJobIds = new Set<string>();
   let lastEncodeCheckedId: string | null = null;
   const lastOrgCheckedIdByQueue = new Map<string, string>();
   let checkedJobsLoadedQueueId: string | null = null;
-  const queueCheckedIds = new Set<string>();
+  let queueCheckedIds = new Set<string>();
 
   function checkedJobsStorageKey(queueId: string): string {
     return `ms_checked_jobs:${queueId}`;
@@ -1089,17 +1096,18 @@ export function startApp() {
   let encodeViewMode: "list" | "gallery" = localStorage.getItem("ms_encode_view_mode") === "gallery" ? "gallery" : "list";
   let showEncodePreviewCol: boolean = localStorage.getItem("ms_encode_preview_col") !== "0";
   type EncodeTableCols = { rowNum: boolean; preview: boolean; codec: boolean; res: boolean; duration: boolean; size: boolean; bitrate: boolean; status: boolean };
-  let encodeTableCols: EncodeTableCols = (() => {
+  function readEncodeColumns(queueId: string | null): EncodeTableCols {
     const defaults: EncodeTableCols = { rowNum: true, preview: showEncodePreviewCol, codec: true, res: true, duration: true, size: true, bitrate: true, status: true };
     try {
-      const raw = localStorage.getItem("ms_encode_table_cols");
+      const raw = tablePreference(queueId, "ms_encode_table_cols");
       if (raw) {
         const parsed = JSON.parse(raw);
         return { ...defaults, ...parsed, preview: showEncodePreviewCol };
       }
     } catch {}
     return defaults;
-  })();
+  }
+  let encodeTableCols = readEncodeColumns(null);
   function syncEncodeColsMenuUi() {
     document.querySelectorAll<HTMLButtonElement>("#lbl-enc-columns [data-enc-col]").forEach((btn) => {
       const key = btn.getAttribute("data-enc-col") as keyof EncodeTableCols | null;
@@ -1111,10 +1119,11 @@ export function startApp() {
       btn.textContent = `${on ? "✓ " : "   "}${base}`;
     });
   }
-  let metricBarMode: "size" | "bitrate" | "duration" | "off" = (() => {
-    const raw = localStorage.getItem("ms_metric_bar_mode");
+  function readMetricMode(queueId: string | null): "size" | "bitrate" | "duration" | "off" {
+    const raw = tablePreference(queueId, "ms_metric_bar_mode");
     return raw === "bitrate" || raw === "duration" || raw === "off" ? raw : "size";
-  })();
+  }
+  let metricBarMode = readMetricMode(null);
   let posterRev = 0;
   const posterRevByJob = new Map<string, number>();
   const posterErrorByJob = new Map<string, string>();
@@ -1149,17 +1158,18 @@ export function startApp() {
   let qpBatchBusy = false;
   let queuePageVisibleIds = new Set<string>();
   let queuePageAllJobs: JobRecord[] = [];
-  let queueTableCols: QueuePageVisibleCols = (() => {
+  function readQueueColumns(queueId: string | null): QueuePageVisibleCols {
     const defaults: QueuePageVisibleCols = { rank: true, recipe: true, source: true, compression: true, bitrate: true, status: true };
     try {
-      const raw = localStorage.getItem("ms_queue_table_cols");
+      const raw = tablePreference(queueId, "ms_queue_table_cols");
       if (raw) {
         const parsed = JSON.parse(raw);
         return { ...defaults, ...parsed };
       }
     } catch {}
     return defaults;
-  })();
+  }
+  let queueTableCols = readQueueColumns(null);
   function getVisibleQueueColKeys(): string[] {
     const visible = new Set<string>(["chk", "video", "actions"]);
     if (queueTableCols.rank) visible.add("rank");
@@ -1170,7 +1180,7 @@ export function startApp() {
     if (queueTableCols.status) visible.add("status");
     const fallback = ["chk", "rank", "video", "recipe", "source", "compression", "bitrate", "status", "actions"];
     let saved: unknown;
-    try { saved = JSON.parse(localStorage.getItem("ms_queue_col_order") || "null"); } catch {}
+    try { saved = JSON.parse(tablePreference(tableOwner, "ms_queue_col_order") || "null"); } catch {}
     const order = Array.isArray(saved) ? saved.filter((key): key is string => typeof key === "string" && fallback.includes(key)) : [];
     for (const key of fallback) if (!order.includes(key)) order.push(key);
     return order.filter((key) => visible.has(key));
@@ -1180,7 +1190,7 @@ export function startApp() {
   const QUEUE_COL_DEFAULTS = { chk: 32, rank: 42, video: 190, recipe: 150, source: 76, compression: 156, bitrate: 136, status: 92, actions: 204 };
   const loadColWidths = <T extends Record<string, number>>(key: string, defs: T): T => {
     try {
-      const raw = localStorage.getItem(key);
+      const raw = localStorage.getItem(tableOwner ? key + ":" + tableOwner : key);
       if (raw) {
         const parsed: unknown = JSON.parse(raw);
         if (isRecord(parsed)) {
@@ -1196,7 +1206,7 @@ export function startApp() {
     return { ...defs };
   };
   const saveColWidths = <T extends Record<string, number>>(key: string, widths: T) => {
-    try { localStorage.setItem(key, JSON.stringify(widths)); } catch (_) {}
+    setTablePreference(tableOwner, key, JSON.stringify(widths));
   };
   let encodeColWidths = loadColWidths("ms_encode_col_widths_v8", ENCODE_COL_DEFAULTS);
   // Older releases saved the full default width map after resizing any one
@@ -1211,6 +1221,68 @@ export function startApp() {
   for (const key of Object.keys(QUEUE_COL_LEGACY_DEFAULTS) as (keyof typeof QUEUE_COL_LEGACY_DEFAULTS)[]) {
     if (queueColWidths[key] === QUEUE_COL_LEGACY_DEFAULTS[key]) queueColWidths[key] = QUEUE_COL_DEFAULTS[key];
   }
+  const legacyEncodeWidths = { ...encodeColWidths };
+  const legacyQueueWidths = { ...queueColWidths };
+  // Keep only the table's presentation and selection. Media, job indexes,
+  // thumbnails and preview caches still belong to their existing shared owners.
+  let queueRowsView = newQueueRowsView();
+  function captureTableSession() {
+    return {
+      selectedJobId, lastEncodeCheckedId, expandedJobIds, queueCheckedIds,
+      queueRowsView, queuePageSameVideoPath, multiCodecIncludeDecided,
+      filterDrawerOpen, organizeSideTab, orgPageByTab, telemetryChartMetric,
+      telemetryChartExpanded, telemetryDetailsExpanded, telemetrySelectedJobId,
+    };
+  }
+  const sessions = new Map<string, ReturnType<typeof captureTableSession>>();
+
+  function switchTable(queueId: string) {
+    if (tableOwner === queueId) return;
+    if (tableOwner && snapshot?.queues.some((queue) => queue.id === tableOwner)) {
+      sessions.set(tableOwner, captureTableSession());
+    }
+    tableOwner = queueId;
+    const saved = sessions.get(queueId);
+    sessions.delete(queueId);
+    selectedJobId = saved?.selectedJobId ?? null;
+    lastEncodeCheckedId = saved?.lastEncodeCheckedId ?? null;
+    expandedJobIds = saved?.expandedJobIds ?? new Set();
+    queueCheckedIds = saved?.queueCheckedIds ?? new Set();
+    queueRowsView = saved?.queueRowsView ?? newQueueRowsView();
+    queuePageSameVideoPath = saved?.queuePageSameVideoPath ?? null;
+    multiCodecIncludeDecided = saved?.multiCodecIncludeDecided ?? true;
+    filterDrawerOpen = saved?.filterDrawerOpen ?? false;
+    organizeSideTab = saved?.organizeSideTab ?? "largest";
+    orgPageByTab = saved?.orgPageByTab ?? { largest: 0, duplicates: 0, watermarks: 0 };
+    telemetryChartMetric = saved?.telemetryChartMetric ?? "speed";
+    telemetryChartExpanded = saved?.telemetryChartExpanded ?? false;
+    telemetryDetailsExpanded = saved?.telemetryDetailsExpanded ?? false;
+    telemetrySelectedJobId = saved?.telemetrySelectedJobId ?? null;
+    encodeViewMode = tablePreference(queueId, "ms_encode_view_mode") === "gallery" ? "gallery" : "list";
+    exploreViewMode = tablePreference(queueId, "ms_explore_view_mode") === "gallery" ? "gallery" : "list";
+    showEncodePreviewCol = tablePreference(queueId, "ms_encode_preview_col") !== "0";
+    metricBarMode = readMetricMode(queueId);
+    encodeTableCols = readEncodeColumns(queueId);
+    queueTableCols = readQueueColumns(queueId);
+    encodeColWidths = loadColWidths("ms_encode_col_widths_v8", legacyEncodeWidths);
+    queueColWidths = loadColWidths("ms_queue_col_widths_v8", legacyQueueWidths);
+    syncEncodeColsMenuUi();
+    closeColFilterPopover();
+  }
+
+  function forgetTable(id: string) {
+    sessions.delete(id);
+    encodeSubViewByTab.delete(id);
+    orgSelectedByQueue.delete(id);
+    lastOrgCheckedIdByQueue.delete(id);
+    removeTablePreferences(id);
+    if (checkedJobsLoadedQueueId === id) checkedJobsLoadedQueueId = null;
+    for (const key of scrollPosBySubtab.keys()) {
+      if (key.startsWith(id + ":")) scrollPosBySubtab.delete(key);
+    }
+    encodeCtrl.forgetTabFilters(id);
+  }
+
   let isTableHeaderInteracting = false;
   let isColResizing = false;
   let isChartInteracting = false;
@@ -1447,7 +1519,7 @@ export function startApp() {
       rebuildSourceLookups();
       const jobs = activeQueueJobs();
       const activeQForSel = activeQueue();
-      if (selectedJobId && !findJobById(selectedJobId, activeQForSel)) {
+      if (tableOwner === activeQForSel?.id && selectedJobId && !snapshot.jobs_paged && !findJobById(selectedJobId, activeQForSel)) {
         selectedJobId = null;
       }
       const activeQForProbe = activeQueue();
@@ -1469,7 +1541,7 @@ export function startApp() {
       if (!filtersHydratedFromDb && isRecord(snapshot.ui_filters)) {
         filtersHydratedFromDb = true;
         if (isRecord(snapshot.ui_filters.tabs)) {
-          persistedTabFilters = { ...snapshot.ui_filters.tabs };
+          persistedTabFilters = { ...snapshot.ui_filters.tabs, ...persistedTabFilters };
         }
       }
       const qBeforeRender = activeQueue();
@@ -1668,8 +1740,6 @@ export function startApp() {
       resetPagedCachesForSnapshot();
       updateBgLoadingIndicator();
       rebuildSourceLookups();
-      selectedJobId = null;
-      lastEncodeCheckedId = null;
       applySavedTabFilters(queueId);
       syncCheckedJobsForQueue(queueId, []);
       renderAll();
@@ -2285,8 +2355,9 @@ export function startApp() {
     tabDriveStatusByQueue,
     tabDriveCheckInFlight,
     checkedJobIds,
-    queueCheckedIds,
-    expandedJobIds,
+    get queueCheckedIds() { return queueCheckedIds; },
+    get expandedJobIds() { return expandedJobIds; },
+    getQueueRowsView: () => queueRowsView,
     orgSelectedByQueue,
     orgItemBytesByQueue,
     getOrgSelectedSet,
@@ -2326,9 +2397,7 @@ export function startApp() {
     setOrganizeOverview: (ov) => { organizeOverview = ov; },
     getOrganizeOverviewQueueId: () => organizeOverviewQueueId,
     setOrganizeOverviewQueueId: (id) => { organizeOverviewQueueId = id; },
-    getOrgPageQueueId: () => orgPageQueueId,
-    setOrgPageQueueId: (id) => { orgPageQueueId = id; },
-    orgPageByTab,
+    get orgPageByTab() { return orgPageByTab; },
     getDedupeAlsoSha256: () => dedupeAlsoSha256,
     setDedupeAlsoSha256: (v) => { dedupeAlsoSha256 = v; },
     getDedupePerceptual: () => dedupePerceptual,
@@ -2634,7 +2703,7 @@ export function startApp() {
     renderEncodeStrip,
     renderBanners,
     closeColFilterPopover,
-    applySavedTabFilters,
+    applySavedTabFilters: hydrateTabFilters,
     persistActiveTabFiltersIfChanged,
     resetAllEncodeFilters,
     syncEncodeFilterControls,
@@ -2646,6 +2715,12 @@ export function startApp() {
     syncEncodeSelectionUi,
     updateEncodeProgressRow,
   } = encodeCtrl;
+  function applySavedTabFilters(queueId: string) {
+    if (tableOwner === queueId) return;
+    switchTable(queueId);
+    hydrateTabFilters(queueId);
+    syncEncodeFilterControls();
+  }
 
   // =========================================================================
   // 7. EVENT LISTENERS & BACKEND SUBSCRIPTIONS
@@ -2984,8 +3059,9 @@ export function startApp() {
   });
   const setEncodeViewMode = (mode: "list" | "gallery") => {
     if (encodeViewMode === mode) return;
+    saveCurrentSubtabScroll();
     encodeViewMode = mode;
-    try { localStorage.setItem("ms_encode_view_mode", mode); } catch {}
+    setTablePreference(tableOwner, "ms_encode_view_mode", mode);
     encodeRowsCache = null;
     lastEncodeVirtualRange = null;
     const rowsEl = $("queue-rows");
@@ -3006,11 +3082,11 @@ export function startApp() {
       if (key === "preview") {
         showEncodePreviewCol = !showEncodePreviewCol;
         encodeTableCols.preview = showEncodePreviewCol;
-        try { localStorage.setItem("ms_encode_preview_col", showEncodePreviewCol ? "1" : "0"); } catch {}
+        setTablePreference(tableOwner, "ms_encode_preview_col", showEncodePreviewCol ? "1" : "0");
       } else {
         encodeTableCols[key] = !encodeTableCols[key];
       }
-      try { localStorage.setItem("ms_encode_table_cols", JSON.stringify(encodeTableCols)); } catch {}
+      setTablePreference(tableOwner, "ms_encode_table_cols", JSON.stringify(encodeTableCols));
       syncEncodeColsMenuUi();
       encodeRowsCache = null;
       const q = activeQueue();
@@ -3025,7 +3101,7 @@ export function startApp() {
     btn.addEventListener("click", () => {
       const v = btn.getAttribute("data-enc-metric-bar");
       metricBarMode = v === "bitrate" || v === "duration" || v === "off" ? v : "size";
-      try { localStorage.setItem("ms_metric_bar_mode", metricBarMode); } catch {}
+      setTablePreference(tableOwner, "ms_metric_bar_mode", metricBarMode);
       encodeRowsCache = null;
       const q = activeQueue();
       if (q) renderQueueList(q, activeQueueJobs());
@@ -3073,6 +3149,7 @@ export function startApp() {
     if (selectingNonModern) return;
     const q = activeQueue();
     if (!q) return;
+    const selectionIntent = navigationVersion;
     selectingNonModern = true;
     const button = event.currentTarget as HTMLButtonElement;
     const originalLabel = button.textContent || "Select Non-HEVC/AV1";
@@ -3092,6 +3169,7 @@ export function startApp() {
             offset,
             limit: 5000,
           });
+          if (navigationVersion !== selectionIntent || activeQueue()?.id !== q.id) return;
           for (const row of page.items) {
             const codec = row.video_codec || "";
             if (["listed", "canceled"].includes(row.status) && codec && !isModernCodec(codec)) {
@@ -3110,6 +3188,7 @@ export function startApp() {
           }
         }
       }
+      if (navigationVersion !== selectionIntent || activeQueue()?.id !== q.id) return;
       checkedJobIds.clear();
       candidates.forEach((id) => checkedJobIds.add(id));
       lastEncodeCheckedId = candidates.at(-1) ?? null;

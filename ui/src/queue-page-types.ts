@@ -1,3 +1,4 @@
+import type { QueueRowsView } from "./table-views";
 export type QueuePageAction = { id: string; label: string; shortLabel?: string; title: string; className: string; disabled?: boolean; danger?: boolean };
 
 export type QueuePageGroupSummary = {
@@ -88,6 +89,8 @@ export type QueuePageVisibleCols = {
 };
 
 export type QueuePageViewState = {
+  queueId?: string;
+  rowsView?: QueueRowsView;
   rows: QueuePageRow[];
   allChecked: boolean;
   someChecked: boolean;

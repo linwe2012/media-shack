@@ -354,12 +354,6 @@ export function createOrganizeController(ctx: AppContext): OrganizeController {
     organizeState.empty = null;
 
     const orgSel = ctx.getOrgSelectedSet(q.id);
-    if (ctx.getOrgPageQueueId() !== q.id) {
-      ctx.setOrgPageQueueId(q.id);
-      ctx.orgPageByTab.largest = 0;
-      ctx.orgPageByTab.duplicates = 0;
-      ctx.orgPageByTab.watermarks = 0;
-    }
     const buildOrgPager = (tabKey: string, totalItems: number, pageSize: number, unit: string): { start: number; end: number; pager: OrganizePagerView | null } => {
       const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
       const curPage = Math.max(0, Math.min(totalPages - 1, ctx.orgPageByTab[tabKey] || 0));
@@ -375,6 +369,7 @@ export function createOrganizeController(ctx: AppContext): OrganizeController {
         curPage,
         totalPages,
         onGoPage: (nextPage) => {
+          if (ctx.activeQueue()?.id !== q.id) return;
           ctx.orgPageByTab[tabKey] = Math.max(0, Math.floor(nextPage));
           renderOrganizeView(q, jobs);
           const wsMain = document.querySelector<HTMLElement>(".ws-main");

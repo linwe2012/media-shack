@@ -85,6 +85,8 @@ export function createStatsController(ctx: AppContext): StatsController {
     freeScroll = true
   ) {
     if (!tbl) return;
+    const owner = ctx.activeQueue()?.id;
+    const isCurrent = () => tbl.isConnected && owner === ctx.activeQueue()?.id;
     const tableEl = tbl as HTMLTableElement & { __msResizeObserver?: ResizeObserver };
     tableEl.querySelectorAll(":scope > colgroup").forEach((existing) => existing.remove());
     const colgroup = document.createElement("colgroup");
@@ -178,6 +180,7 @@ export function createStatsController(ctx: AppContext): StatsController {
 
     ctx.queryHtmlAll(tableEl, ".col-resize-handle[data-resize-col]").forEach((handle) => {
       handle.ondblclick = (ev) => {
+        if (!isCurrent()) return;
         ev.preventDefault();
         ev.stopPropagation();
         hasManualResize = false;
@@ -189,6 +192,7 @@ export function createStatsController(ctx: AppContext): StatsController {
       };
 
       handle.onmousedown = (ev) => {
+        if (!isCurrent()) return;
         if (ev.button !== 0) return;
         ev.preventDefault();
         ev.stopPropagation();
@@ -206,6 +210,7 @@ export function createStatsController(ctx: AppContext): StatsController {
         document.body.style.cursor = "col-resize";
 
         const onMove = (mv: MouseEvent) => {
+          if (!isCurrent()) return;
           const nextW = Math.max(minColW, Math.min(820, Math.round(startWidth + (mv.clientX - startX))));
           widthsMap[key] = nextW;
           renderedWidths[key] = nextW;
@@ -218,6 +223,11 @@ export function createStatsController(ctx: AppContext): StatsController {
           ctx.setSuppressSortClickUntil(Date.now() + 240);
           handle.classList.remove("active");
           document.body.style.cursor = "";
+          if (!isCurrent()) {
+            ctx.setIsTableHeaderInteracting(false);
+            ctx.flushDeferredRender();
+            return;
+          }
           const next = { ...widthsMap };
           onUpdate(next);
           ctx.saveColWidths(storageKey, next);
