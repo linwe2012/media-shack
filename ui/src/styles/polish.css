@@ -820,38 +820,27 @@
   background: rgba(16, 185, 129, 0.22);
 }
 
-/* Workspace and Transcode controls share a 28px hit area. The selected
-   control, not a surrounding track and an extra outline, carries state. */
-:root:not([data-theme="high-contrast"]) :is(#tab-mode-switcher, .encode-strip-seg, .enc-unified-right .mode-switcher, #side-panel .sidebar-switcher) {
+/* Keep secondary controls quiet. The workspace mode rail is a primary
+   navigation group, including its shared empty-state instance. */
+:root:not([data-theme="high-contrast"]) :is(.encode-strip-seg, .enc-unified-right .mode-switcher, #side-panel .sidebar-switcher) {
   background: transparent;
   border-color: transparent;
 }
 
-:root:not([data-theme="high-contrast"]) :is(#tab-mode-switcher, .encode-strip-seg, .enc-unified-right .mode-switcher, #side-panel .sidebar-switcher) > .active {
+:root:not([data-theme="high-contrast"]) :is(.encode-strip-seg, .enc-unified-right .mode-switcher, #side-panel .sidebar-switcher) > .active {
   background: color-mix(in srgb, var(--text) 10%, transparent);
   box-shadow: none;
 }
 
-:root[data-theme="high-contrast"] .action-bar-left > .btn-segmented-group {
-  height: 30px; /* retain the two high-contrast border pixels */
+.action-bar-left > .btn-segmented-group {
+  height: 30px; /* retain both border pixels around the 28px buttons */
+  flex-shrink: 0;
 }
 
-:root:not([data-theme="high-contrast"]) .action-bar-left > .btn-segmented-group {
-  gap: 2px;
-  padding: 0;
-  border: none;
-  background: transparent;
-  overflow: visible;
-}
-
-:root:not([data-theme="high-contrast"]) .action-bar-left > .btn-segmented-group > .btn {
-  border: none;
-  border-radius: 6px;
-  background: color-mix(in srgb, var(--text) 5%, transparent);
-}
-
-:root:not([data-theme="high-contrast"]) .action-bar-left > .btn-segmented-group > .btn:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--text) 10%, transparent);
+.workspace-mode-rail .tab-mode-btn:focus-visible,
+.action-bar-left > .btn-segmented-group > .btn:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: -2px;
 }
 
 #side-panel .sidebar-switcher-wrap {

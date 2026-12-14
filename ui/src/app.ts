@@ -7,7 +7,7 @@ import { asElement, controlChecked, controlValue } from "./dom-controls";
 import type { BatchResolveResult, CleanupCandidate, DedupeProgress, FileBatchProgress, ImportProgress, ImportScanResult, MoveByTagResult, ReviewResult, StagedOutputInfo, StartQueueResponse, StatsProgress, TrashBatchResult, TrashPreviewPlan } from "./file-commands";
 import type { FrameComparison } from "./preview/preview-types";
 import type { EncodeRecipe, RecoveryProgress, TabDedupeGroup } from "./app-domain";
-import { MODES as MODE_META, isWorkspaceMode, type WorkspaceMode } from "./chrome/modes";
+import { MODES as MODE_META, type WorkspaceMode } from "./chrome/modes";
 import { chromeState, defaultActions, showToast, type ModalBody, type ModalButton } from "./chrome/chrome.svelte";
 import { emitAppEvent, onAppEvent } from "./chrome/events";
 import { settingsView, updateSettingsView, type SettingsModelDownloadProgress, type TagSuggestionRecord } from "./settings-view.svelte";
@@ -1901,6 +1901,10 @@ export function startApp() {
     const jobs = activeQueueJobs();
     const actions = defaultActions();
     actions.mode = mode;
+    actions.selectMode = (nextMode) => {
+      const current = activeQueue();
+      if (current?.id === q.id) void switchQueueModeOptimistic(current, nextMode);
+    };
     if (pendingActiveQueueId === q.id) {
       chromeState.actions = actions;
       return;
@@ -2067,7 +2071,7 @@ export function startApp() {
 
     if (jobs.length === 0 && mode !== "organize" && mode !== "playground") {
       $("empty-drop-state").classList.remove("hidden");
-      renderEmptyState(q, mode);
+      chromeState.emptyWorkspace = { queueName: q.name };
       restoreSubtabScrollIfChanged(q);
       return;
     }
@@ -2203,16 +2207,6 @@ export function startApp() {
       }
       return false;
     }
-  }
-
-  function renderEmptyState(q: QueueTab, mode: WorkspaceMode) {
-    chromeState.emptyWorkspace = {
-      queueName: q.name,
-      mode,
-      select: async (nextMode) => {
-        await switchQueueModeOptimistic(q, nextMode);
-      },
-    };
   }
 
   // =========================================================================
@@ -2849,16 +2843,6 @@ export function startApp() {
   };
   $<HTMLButtonElement>("sidebar-tab-setup").onclick = () => { sidebarMode = "setup"; renderSidebar(); };
   $<HTMLButtonElement>("sidebar-tab-job").onclick = () => { sidebarMode = "job"; renderSidebar(); };
-
-  queryHtmlAll(document, "#tab-mode-switcher .tab-mode-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const q = activeQueue();
-      if (!q) return;
-      const nextMode = btn.getAttribute("data-tab-mode");
-      if (!nextMode || !isWorkspaceMode(nextMode) || activeMode(q) === nextMode) return;
-      void switchQueueModeOptimistic(q, nextMode);
-    });
-  });
 
   const pickFiles = async () => {
     if (settingsView.isDevBuild && settingsView.devSandboxEnabled) {

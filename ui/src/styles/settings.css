@@ -279,13 +279,12 @@
   --accent-progress: #5EEAD4;
 }
 
-/* Ensure crisp dark checkmarks & switch knobs on bright solid accents in High Contrast */
-:root[data-theme="high-contrast"][data-accent="neutral"] input[type="checkbox"].switch-chk:checked,
-:root[data-theme="high-contrast"][data-accent="amber"] input[type="checkbox"].switch-chk:checked,
-:root[data-theme="high-contrast"][data-accent="sage"] input[type="checkbox"].switch-chk:checked {
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='7.5' fill='%23000000'/%3E%3C/svg%3E");
+:root[data-theme="high-contrast"] input[type="checkbox"].switch-chk:checked {
+  border-color: var(--text);
+  background-color: var(--switch-track, #4d8878);
 }
 
+/* Checkmarks, unlike switch thumbs, sit on the unmodified accent fill. */
 :root[data-theme="high-contrast"][data-accent="neutral"] input[type="checkbox"]:not(.switch-chk):checked,
 :root[data-theme="high-contrast"][data-accent="amber"] input[type="checkbox"]:not(.switch-chk):checked,
 :root[data-theme="high-contrast"][data-accent="sage"] input[type="checkbox"]:not(.switch-chk):checked {
@@ -759,81 +758,44 @@ input[type="range"]:not(.lp-scrub-input):focus-visible::-webkit-slider-thumb {
   box-shadow: inset 0 0 0 1px var(--seg-active-border), var(--seg-active-shadow);
 }
 
-/* Color-coded workspace mode switcher (Explore / Transcode / Edit / Organize / Repair) */
-:root:not([data-theme="high-contrast"]) .tab-mode-btn[data-tab-mode="explore"],
-:root:not([data-theme="high-contrast"]) .empty-mode-card[data-empty-mode="explore"] {
-  --mode-hue: #38bdf8;
-}
-:root:not([data-theme="high-contrast"]) .tab-mode-btn[data-tab-mode="encode"],
-:root:not([data-theme="high-contrast"]) .empty-mode-card[data-empty-mode="encode"] {
-  --mode-hue: #34d399;
-}
-:root:not([data-theme="high-contrast"]) .tab-mode-btn[data-tab-mode="edit"],
-:root:not([data-theme="high-contrast"]) .empty-mode-card[data-empty-mode="edit"] {
-  --mode-hue: #a78bfa;
-}
-:root:not([data-theme="high-contrast"]) .tab-mode-btn[data-tab-mode="organize"],
-:root:not([data-theme="high-contrast"]) .empty-mode-card[data-empty-mode="organize"] {
-  --mode-hue: #fbbf24;
-}
-:root:not([data-theme="high-contrast"]) .tab-mode-btn[data-tab-mode="repair"],
-:root:not([data-theme="high-contrast"]) .empty-mode-card[data-empty-mode="repair"] {
-  --mode-hue: #fb7185;
+/* One small color cue on the selected mode, never six competing fills. */
+.workspace-mode-rail {
+  --mode-explore: #38bdf8;
+  --mode-encode: #34d399;
+  --mode-playground: #f472b6;
+  --mode-edit: #a78bfa;
+  --mode-organize: #fbbf24;
+  --mode-repair: #fb7185;
 }
 
-:root[data-theme="light"] .tab-mode-btn[data-tab-mode="explore"],
-:root[data-theme="light"] .empty-mode-card[data-empty-mode="explore"] {
-  --mode-hue: #0284c7;
-}
-:root[data-theme="light"] .tab-mode-btn[data-tab-mode="encode"],
-:root[data-theme="light"] .empty-mode-card[data-empty-mode="encode"] {
-  --mode-hue: #059669;
-}
-:root[data-theme="light"] .tab-mode-btn[data-tab-mode="edit"],
-:root[data-theme="light"] .empty-mode-card[data-empty-mode="edit"] {
-  --mode-hue: #7c3aed;
-}
-:root[data-theme="light"] .tab-mode-btn[data-tab-mode="organize"],
-:root[data-theme="light"] .empty-mode-card[data-empty-mode="organize"] {
-  --mode-hue: #d97706;
-}
-:root[data-theme="light"] .tab-mode-btn[data-tab-mode="repair"],
-:root[data-theme="light"] .empty-mode-card[data-empty-mode="repair"] {
-  --mode-hue: #e11d48;
+:root[data-theme="light"] .workspace-mode-rail {
+  --mode-explore: #0369a1;
+  --mode-encode: #047857;
+  --mode-playground: #be185d;
+  --mode-edit: #7c3aed;
+  --mode-organize: #b45309;
+  --mode-repair: #be123c;
 }
 
 @media (prefers-color-scheme: light) {
-  :root[data-theme="auto"] .tab-mode-btn[data-tab-mode="explore"],
-  :root[data-theme="auto"] .empty-mode-card[data-empty-mode="explore"] {
-    --mode-hue: #0284c7;
-  }
-  :root[data-theme="auto"] .tab-mode-btn[data-tab-mode="encode"],
-  :root[data-theme="auto"] .empty-mode-card[data-empty-mode="encode"] {
-    --mode-hue: #059669;
-  }
-  :root[data-theme="auto"] .tab-mode-btn[data-tab-mode="edit"],
-  :root[data-theme="auto"] .empty-mode-card[data-empty-mode="edit"] {
-    --mode-hue: #7c3aed;
-  }
-  :root[data-theme="auto"] .tab-mode-btn[data-tab-mode="organize"],
-  :root[data-theme="auto"] .empty-mode-card[data-empty-mode="organize"] {
-    --mode-hue: #d97706;
-  }
-  :root[data-theme="auto"] .tab-mode-btn[data-tab-mode="repair"],
-  :root[data-theme="auto"] .empty-mode-card[data-empty-mode="repair"] {
-    --mode-hue: #e11d48;
+  :root:not([data-theme]) .workspace-mode-rail {
+    --mode-explore: #0369a1;
+    --mode-encode: #047857;
+    --mode-playground: #be185d;
+    --mode-edit: #7c3aed;
+    --mode-organize: #b45309;
+    --mode-repair: #be123c;
   }
 }
 
-:root:not([data-theme="high-contrast"]) .tab-mode-btn[data-tab-mode] svg {
-  transition: color 140ms ease;
-}
+[data-workspace-mode="explore"] { --mode-hue: var(--mode-explore); }
+[data-workspace-mode="encode"] { --mode-hue: var(--mode-encode); }
+[data-workspace-mode="playground"] { --mode-hue: var(--mode-playground); }
+[data-workspace-mode="edit"] { --mode-hue: var(--mode-edit); }
+[data-workspace-mode="organize"] { --mode-hue: var(--mode-organize); }
+[data-workspace-mode="repair"] { --mode-hue: var(--mode-repair); }
 
-:root:not([data-theme="high-contrast"]) .tab-mode-btn[data-tab-mode].active svg {
-  color: var(--mode-hue);
-}
-
-:root:not([data-theme="high-contrast"]) .empty-mode-card[data-empty-mode].active svg {
+:root:not([data-theme="high-contrast"]) .workspace-mode-rail .active svg {
   color: var(--mode-hue);
 }
 

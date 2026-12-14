@@ -31,6 +31,7 @@
     subtitleContent,
   }: Props = $props();
 
+  const labelId = $props.id();
   let baseClass = $derived(
     variant === 'tile'
       ? 'check-row-card settings-toggle-tile'
@@ -45,9 +46,9 @@
 {#snippet inner()}
   <div class="min-w-0">
     {#if titleContent}
-      <div class="check-title">{@render titleContent()}</div>
+      <div id={labelId} class="check-title">{@render titleContent()}</div>
     {:else if title}
-      <div class="check-title">{title}</div>
+      <div id={labelId} class="check-title">{title}</div>
     {/if}
     {#if subtitleContent}
       <div class="check-sub">{@render subtitleContent()}</div>
@@ -58,6 +59,9 @@
   <input
     {id}
     type="checkbox"
+    role="switch"
+    aria-checked={checked}
+    aria-labelledby={title || titleContent ? labelId : undefined}
     class="switch-chk"
     {checked}
     {disabled}

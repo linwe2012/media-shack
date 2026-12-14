@@ -326,6 +326,23 @@ export function startPlatform() {
     return 0.2126 * ch(rgb.r) + 0.7152 * ch(rgb.g) + 0.0722 * ch(rgb.b);
   }
 
+  // Keep the thumb white without sacrificing contrast on bright or custom
+  // colors. Bound just this track, not button text or the user's saved accent.
+  function applySwitchTrack() {
+    const root = document.documentElement;
+    const color = getComputedStyle(root).getPropertyValue("--accent-solid").trim();
+    let track = hexToRgb(color);
+    const dark = isEffectiveDark();
+    for (let i = 0; i < 12; i++) {
+      const light = relativeLuminance(track);
+      const target = light > 0.29 ? 0 : dark && light < 0.18 ? 255 : null;
+      if (target === null) break;
+      const channel = (v: number) => Math.round((v * 9 + target) / 10);
+      track = { r: channel(track.r), g: channel(track.g), b: channel(track.b) };
+    }
+    root.style.setProperty("--switch-track", rgbToHex(track.r, track.g, track.b));
+  }
+
   function applyCustomAccentVars(hex) {
     const norm = normalizeHex(hex);
     const rgb = hexToRgb(norm);
@@ -366,6 +383,7 @@ export function startPlatform() {
       clearCustomAccentVars();
       document.documentElement.removeAttribute("data-accent-bright");
     }
+    applySwitchTrack();
     updateSettingsView({ accent: currentAccent, customHex: currentCustomHex });
   }
   applyAccent(currentAccent);
@@ -440,6 +458,7 @@ export function startPlatform() {
     }
     updateSettingsView({ theme: state.theme as ThemeMode, autoUpdateCheck: state.autoUpdateCheck, showStatusBar: state.showStatusBar, showInlinePreview: state.showInlinePreview, previewMuted: state.previewMuted, confirmReplaceOriginal: state.confirmReplaceOriginal, confirmReplaceOriginalSessionMuted: state.confirmReplaceOriginalSessionMuted, confirmReplaceLarger: state.confirmReplaceLarger, confirmReplaceLargerSessionMuted: state.confirmReplaceLargerSessionMuted, replaceOriginalPermanentDelete: state.replaceOriginalPermanentDelete, tableFontSize: state.tableFontSize });
     if (currentAccent === "custom") applyCustomAccentVars(currentCustomHex);
+    applySwitchTrack();
     syncAppIconTheme();
   }
   applyTheme();
@@ -448,7 +467,10 @@ export function startPlatform() {
   if (window.matchMedia) {
     window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
       if (currentAccent === "custom") applyCustomAccentVars(currentCustomHex);
-      if (state.theme === "auto") syncAppIconTheme();
+      if (state.theme === "auto") {
+        applySwitchTrack();
+        syncAppIconTheme();
+      }
     });
   }
 

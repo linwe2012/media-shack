@@ -359,7 +359,7 @@
   padding: 0 2px;
 }
 
-/* Empty Drop State with 4-Card Mode Picker */
+/* The loading frame and the real empty state share the same sidebar layout. */
 .workspace-load {
   flex: 1;
   min-width: 0;
@@ -383,7 +383,7 @@
 
 .empty-card {
   width: 100%;
-  max-width: 580px;
+  max-width: 640px;
   padding: 28px;
   border: 2px dashed var(--border-strong);
   border-radius: 18px;
@@ -414,33 +414,17 @@
   color: var(--muted);
 }
 
-.empty-mode-grid {
-  width: 100%;
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
-  gap: 8px;
-  text-align: left;
+#empty-mode-picker {
+  max-width: 100%;
+  flex-wrap: wrap;
+  justify-content: center;
   margin-top: 4px;
 }
 
-.empty-mode-card {
-  padding: 10px;
-  border-radius: 11px;
-  border: 1px solid var(--border);
-  background: var(--surface-2);
-  color: var(--text);
-  cursor: pointer;
-  transition: border-color 120ms ease, background 120ms ease;
-}
-
-.empty-mode-card:hover {
-  border-color: var(--border-strong);
-}
-
-.empty-mode-card.active {
-  border-color: var(--accent-border);
-  background: var(--surface);
-  box-shadow: 0 0 0 1px var(--accent-soft);
+#empty-mode-picker .tab-mode-btn {
+  height: 28px;
+  justify-content: center;
+  padding: 0 9px;
 }
 
 /* Explore Mode Rows with Proportional Size Bars */
@@ -667,7 +651,7 @@
 
   /* The fixed overlay otherwise covers the Actions column even at the
      horizontal scroll limit, and overlaps a wrapped toolbar. */
-  .ws-body:has(#mode-view-encode:not(.hidden)) > #side-panel {
+  .ws-body:has(#mode-view-encode:not(.hidden), #empty-drop-state:not(.hidden), .workspace-load) > #side-panel {
     position: static;
     max-width: min(37vw, 348px);
     box-shadow: none;
@@ -1425,7 +1409,8 @@
   color: var(--muted);
   font-size: 12px;
   font-weight: 500;
-  flex-shrink: 0;
+  /* Fit available labels before showing scroll chevrons at the 132px floor. */
+  flex-shrink: 1;
   cursor: pointer;
   -webkit-app-region: no-drag;
   transition: background 120ms ease, color 120ms ease;

@@ -309,6 +309,11 @@
   async function invoke(command, args = {}) {
     commandCalls.push({ command, args });
     if (command === "get_snapshot") return snapshot;
+    if (command === "cache_get_overview") return {
+      categories: [], total_bytes: 0, total_items: 0,
+      preferences: { posters: true, inline_previews: true,
+        storyboards: true, analysis_frames: true, file_hashes: true, encrypt_image_caches: false },
+    };
     if (command === "tasks_list") {
       const response = taskListResponses.shift();
       if (response) {

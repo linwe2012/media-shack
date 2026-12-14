@@ -4,7 +4,7 @@
   import { startPlatform } from './platform';
   import ResourceTabs from './chrome/ResourceTabs.svelte';
   import LineageSourcesDrawer from './chrome/LineageSourcesDrawer.svelte';
-  import BrandIcon from './chrome/BrandIcon.svelte';
+  import WorkspaceModeRail from './components/WorkspaceModeRail.svelte';
   import SettingsIcon from './chrome/SettingsIcon.svelte';
   import Overlays from './chrome/Overlays.svelte';
   import ExploreWorkspace from './explore/ExploreWorkspace.svelte';
@@ -41,7 +41,7 @@
   import { settingsView } from './settings-view.svelte';
   import { tasksView } from './tasks-view.svelte';
   import type { BackgroundTaskPolicy } from './tasks-view.svelte';
-  import { MODES, WORKSPACE_MODES } from './chrome/modes';
+  import { MODES } from './chrome/modes';
 
   let encodeRowsRef: EncodeRowsControllerHandle | undefined = $state(undefined);
   $effect(() => {
@@ -253,10 +253,6 @@
     <!-- Unified Chrome-Style Top Header (First-Class Resource Tabs) -->
     <header id="chrome-header" class="chrome-header" data-tauri-drag-region>
       <div class="chrome-strip" data-tauri-drag-region>
-        <div class="brand-icon-wrap" aria-hidden="true" data-tauri-drag-region>
-          <BrandIcon size={25} />
-        </div>
-
         <ResourceTabs />
 
         <button id="btn-new-queue" class="btn btn-tab-add" type="button" title="New independent resource tab" aria-label="New tab">
@@ -297,33 +293,7 @@
       <!-- Streamlined Connected Action Bar -->
       <section class="action-bar" aria-label="Tab Mode and Resource Actions">
         <div class="action-bar-left">
-          <div id="tab-mode-switcher" class="mode-switcher" role="tablist" aria-label="Tab action mode">
-            <button data-tab-mode="explore" role="tab" aria-selected={actions.mode === "explore"} class="tab-mode-btn" class:active={actions.mode === "explore"} type="button">
-              <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="m21 21-5.197-5.197m0 0A7.5 7.5 0 1 0 5.196 5.196a7.5 7.5 0 0 0 10.607 10.607Z"/></svg>
-              <span>Explore</span>
-            </button>
-            <button data-tab-mode="encode" role="tab" aria-selected={actions.mode === "encode"} class="tab-mode-btn" class:active={actions.mode === "encode"} type="button">
-              <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M3.75 13.5l10.5-11.25L12 10.5h8.25L9.75 21.75 12 13.5H3.75z"/></svg>
-              <span>Transcode</span>
-            </button>
-            <button data-tab-mode="playground" role="tab" aria-selected={actions.mode === "playground"} class="tab-mode-btn" class:active={actions.mode === "playground"} type="button">
-              <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d={MODES.playground.iconPath}/></svg>
-              <span>Playground</span>
-            </button>
-            <button data-tab-mode="edit" role="tab" aria-selected={actions.mode === "edit"} class="tab-mode-btn" class:active={actions.mode === "edit"} type="button">
-              <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d={MODES.edit.iconPath}/></svg>
-              <span>Edit</span>
-            </button>
-            <button data-tab-mode="organize" role="tab" aria-selected={actions.mode === "organize"} class="tab-mode-btn" class:active={actions.mode === "organize"} type="button">
-              <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M3.75 9.776c.112-.017.227-.026.344-.026h15.812c.117 0 .232.009.344.026m-16.5 0a2.25 2.25 0 0 0-1.883 2.542l.857 6a2.25 2.25 0 0 0 2.227 1.932H19.05a2.25 2.25 0 0 0 2.227-1.932l.857-6a2.25 2.25 0 0 0-1.883-2.542m-16.5 0V6A2.25 2.25 0 0 1 6 3.75h3.879a1.5 1.5 0 0 1 1.06.44l2.122 2.12a1.5 1.5 0 0 0 1.06.44H18A2.25 2.25 0 0 1 20.25 9v.776"/></svg>
-              <span>Organize</span>
-            </button>
-            <button data-tab-mode="repair" role="tab" aria-selected={actions.mode === "repair"} class="tab-mode-btn" class:active={actions.mode === "repair"} type="button">
-              <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d={MODES.repair.iconPath}/></svg>
-              <span>Repair</span>
-            </button>
-          </div>
-
+          <WorkspaceModeRail value={actions.mode} onchange={actions.selectMode} />
           <AddMediaButtons filesId="btn-add-files" folderId="btn-add-folder" />
         </div>
 
@@ -499,24 +469,9 @@
                 </svg>
               </div>
               <h2 id="empty-drop-title">{emptyWorkspace ? `Attach videos or a folder to "${emptyWorkspace.queueName}"` : "Attach videos or a folder to this tab"}</h2>
-              <p id="empty-defaults-summary" class="muted">{emptyWorkspace ? `Active mode: ${MODES[emptyWorkspace.mode].fullLabel} — ${MODES[emptyWorkspace.mode].desc}` : "Attach resources once, switch modes freely, and forward items to other tabs."}</p>
+              <p id="empty-defaults-summary" class="muted">{emptyWorkspace && actions.mode ? `Active mode: ${MODES[actions.mode].fullLabel} — ${MODES[actions.mode].desc}` : "Attach resources once, switch modes freely, and forward items to other tabs."}</p>
 
-              <div id="empty-mode-picker" class="empty-mode-grid">
-                {#if emptyWorkspace}
-                  {#each WORKSPACE_MODES as mode (mode)}
-                    {@const meta = MODES[mode]}
-                    <button type="button" data-empty-mode={mode} class="empty-mode-card" class:active={mode === emptyWorkspace.mode} onclick={() => chromeState.emptyWorkspace?.select(mode)}>
-                      <div class="inline-row" style="gap:6px;font-size:12px;font-weight:600;">
-                        <svg aria-hidden="true" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-                          <path stroke-linecap="round" stroke-linejoin="round" d={meta.iconPath}/>
-                        </svg>
-                        <span>{meta.label}</span>
-                      </div>
-                      <div class="muted" style="font-size:10.5px;margin-top:4px;line-height:1.35;">{meta.desc}</div>
-                    </button>
-                  {/each}
-                {/if}
-              </div>
+              <WorkspaceModeRail empty value={actions.mode} onchange={actions.selectMode} />
 
               <EmptyMediaActions folderId="btn-empty-folder" filesId="btn-empty-files" />
             </div>

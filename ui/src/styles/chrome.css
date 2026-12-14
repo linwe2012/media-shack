@@ -701,17 +701,6 @@ body {
   flex: 1;
 }
 
-.brand-icon-wrap {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  margin-bottom: 6px;
-  padding: 2px 4px 2px 2px;
-  background: transparent;
-  border: none;
-  flex-shrink: 0;
-  pointer-events: none;
-}
 
 :root,
 :root[data-theme="light"] {

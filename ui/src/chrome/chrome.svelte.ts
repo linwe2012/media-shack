@@ -292,6 +292,7 @@ export interface ModalView {
 
 export interface ActionBarView {
   mode: WorkspaceMode | null;
+  selectMode: (mode: WorkspaceMode) => void;
   forwardDisabled: boolean;
   forwardCount: number;
   reviewCount: number;
@@ -309,8 +310,6 @@ export interface ActionBarView {
 
 interface EmptyWorkspaceView {
   queueName: string;
-  mode: WorkspaceMode;
-  select: (mode: WorkspaceMode) => void;
 }
 
 export interface LineageSourceItem {
@@ -450,6 +449,7 @@ interface ChromeState {
 export function defaultActions(): ActionBarView {
   return {
     mode: null,
+    selectMode: () => {},
     forwardDisabled: true,
     forwardCount: 0,
     reviewCount: 0,
