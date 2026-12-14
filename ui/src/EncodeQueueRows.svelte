@@ -1,9 +1,9 @@
 <script lang="ts">
-  import { positionElementAtPoint, positionElementBelowTrigger } from './components/queue-row-menu';
+  import { navigateRowMenu, positionElementAtPoint, positionElementBelowTrigger } from './components/queue-row-menu';
   import { flushSync, untrack } from 'svelte';
   import { showToast } from './chrome/chrome.svelte';
   import ProgressBar from './components/ProgressBar.svelte';
-  import { planVideoActions } from './encode/video-actions';
+  import { planVideoActions } from './encode/row-actions';
   import type { EncodeQueueRow, EncodeQueueSurfaceState, EncodeViewMode, MetricBarMode, TableColumnsConfig } from './encode-queue-types';
 
   type Props = EncodeQueueSurfaceState & {
@@ -361,9 +361,6 @@
 
   function positionMenu(node: HTMLElement): void {
     positionElementBelowTrigger(node, openMenuTriggerEl);
-    if (document.activeElement === openMenuTriggerEl) {
-      node.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus({ preventScroll: true });
-    }
   }
 
   $effect(() => {
@@ -395,15 +392,7 @@
       trigger?.focus({ preventScroll: true });
       return;
     }
-    if (!(event.target instanceof HTMLButtonElement)) return;
-    const menu = event.target.closest('.qp-row-menu');
-    if (!menu || !['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
-    const items = Array.from(menu.querySelectorAll<HTMLButtonElement>('button:not(:disabled)'));
-    const step = event.key === 'ArrowUp' ? -1 : 1;
-    const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1
-      : (items.indexOf(event.target) + items.length + step) % items.length;
-    event.preventDefault();
-    items[next]?.focus();
+    navigateRowMenu(event);
   }
 </script>
 
@@ -722,7 +711,7 @@
             {/each}
           {:else}
             {@const plan = planVideoActions(row, actionWidth)}
-            <div class="tc-video-actions">
+            <div class="tc-row-actions">
               {#each plan.inline as { action, width } (action.id)}
                 <button type="button" class={action.className} style:width={`${width}px`} title={action.title} aria-label={action.title} disabled={Boolean(action.disabled)} data-row-action={action.id}>
                   {#if action.id === 'reveal-source'}
@@ -761,28 +750,21 @@
     {/each}
     </tbody>
   {/each}
-  {#if rows.length > 0 && !hasVisibleRows}
-    <tbody>
-      <tr>
-        <td colspan={colSpan}>
-          <div class="tc-filter-empty">
-            <strong>No videos match the current filters</strong>
-            <p class="muted">Adjust or clear active search and filter rules to see all {rows.length.toLocaleString()} videos in this tab.</p>
-            {#if props.onClearFilters}
-              <button type="button" class="btn btn-sm btn-secondary" onclick={() => props.onClearFilters?.()}>Clear Filters</button>
-            {/if}
-          </div>
-        </td>
-      </tr>
-    </tbody>
-  {/if}
   {#if virtualBottomPx > 0}
     <tbody aria-hidden="true" class="tc-virtual-spacer"><tr style:height={`${virtualBottomPx}px`}><td colspan={colSpan}></td></tr></tbody>
   {/if}
-  {#if rows.length === 0 && emptyMessage}
-    <tbody><tr><td colspan={colSpan}><div class="tc-filter-empty"><strong>{emptyMessage}</strong></div></td></tr></tbody>
-  {/if}
 </table>
+{#if rows.length > 0 && !hasVisibleRows}
+  <div class="tc-filter-empty">
+    <strong>No videos match the current filters</strong>
+    <p class="muted">Adjust or clear active search and filter rules to see all {rows.length.toLocaleString()} videos in this tab.</p>
+    {#if props.onClearFilters}
+      <button type="button" class="btn btn-sm btn-secondary" onclick={() => props.onClearFilters?.()}>Clear Filters</button>
+    {/if}
+  </div>
+{:else if rows.length === 0 && emptyMessage}
+  <div class="tc-filter-empty"><strong>{emptyMessage}</strong></div>
+{/if}
 {/if}
 
 {#if ctxMenu}

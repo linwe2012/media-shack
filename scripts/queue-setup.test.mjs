@@ -619,7 +619,7 @@ test('video presentation callbacks stop on teardown, and older WebViews skip unc
   }
 });
 
-const { planVideoActions } = await server.ssrLoadModule('/src/encode/video-actions.ts');
+const { planVideoActions, queueInlineActions } = await server.ssrLoadModule('/src/encode/row-actions.ts');
 
 test('Videos actions fit at every saved column width and never silently lose a command', () => {
   const action = id => ({ id, label: id, title: id, className: '', disabled: id === 'replace-orig' });
@@ -644,4 +644,20 @@ test('Videos reserve no destructive action for an active job and keep unfamiliar
   assert.deepEqual(inline.map(a => a.action.id), ['live']);
   assert.deepEqual(overflow, [row.actions[1]]);
   assert.equal(remove, undefined);
+});
+
+test('Queue gives Stop priority at narrow widths and retains the full menu model', () => {
+  for (const commands of [
+    ['live', 'suspend-encode', 'stop'], ['live', 'resume-encode', 'stop'],
+    ['live', 'replace-orig'], ['live', 'jump-replaced:abc'], ['stop', 'remove'],
+  ]) {
+    const actions = commands.map(id => Object.freeze({ id }));
+    const model = Object.freeze(actions);
+    for (let width = 116; width <= 204; width++) {
+      const inline = queueInlineActions(model, width);
+      assert.ok(inline.reduce((total, a) => total + a.width + 4, 16 + 28) <= width);
+      if (commands.includes('stop')) assert.ok(inline.some(a => a.action.id === 'stop'));
+      if (width === 204) assert.deepEqual(inline.map(a => a.action.id), commands);
+    }
+  }
 });

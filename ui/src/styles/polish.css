@@ -521,6 +521,14 @@
   padding: 36px 20px;
 }
 
+/* Empty-state text and Clear Filters belong to the viewport, not the
+   full, horizontally scrollable column set. */
+.encode-queue-surface + .tc-filter-empty {
+  position: sticky;
+  left: 0;
+  overflow-wrap: anywhere;
+}
+
 .tc-filter-empty p {
   margin: 0 0 4px;
   font-size: 12px;
@@ -822,6 +830,10 @@
 :root:not([data-theme="high-contrast"]) :is(#tab-mode-switcher, .encode-strip-seg, .enc-unified-right .mode-switcher, #side-panel .sidebar-switcher) > .active {
   background: color-mix(in srgb, var(--text) 10%, transparent);
   box-shadow: none;
+}
+
+:root[data-theme="high-contrast"] .action-bar-left > .btn-segmented-group {
+  height: 30px; /* retain the two high-contrast border pixels */
 }
 
 :root:not([data-theme="high-contrast"]) .action-bar-left > .btn-segmented-group {

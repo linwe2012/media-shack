@@ -756,6 +756,10 @@
   border-radius: 0;
 }
 
+#panel-queue-setup > .setup-card > .setup-card-head .setup-kicker {
+  color: var(--text);
+}
+
 .setup-card-head,
 .setup-row-between {
   display: flex;
@@ -1660,14 +1664,6 @@
   min-height: 38px;
   flex-wrap: nowrap;
   overflow-x: auto;
-}
-
-:has(> .qp-selection-bar) > .qp-telemetry-card {
-  margin-bottom: 0;
-}
-
-:has(> .qp-telemetry-card):not(:has(> .qp-selection-bar)) > .qp-telemetry-card {
-  margin-bottom: 48px;
 }
 
 .update-release-notes {

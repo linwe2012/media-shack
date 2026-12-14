@@ -1,8 +1,9 @@
 <script lang="ts">
-  import { positionElementAtPoint, positionElementBelowTrigger } from './components/queue-row-menu';
+  import { navigateRowMenu, positionElementAtPoint, positionElementBelowTrigger } from './components/queue-row-menu';
   import { flushSync, untrack } from 'svelte';
   import { SvelteMap, SvelteSet } from 'svelte/reactivity';
   import { showToast } from './chrome/chrome.svelte';
+  import { queueInlineActions } from './encode/row-actions';
   import ProgressBar from './components/ProgressBar.svelte';
   import QueueRowActionMenu from './components/QueueRowActionMenu.svelte';
   import type { QueuePageGroupSummary, QueuePageRow, QueuePageViewState } from './queue-page-types';
@@ -27,6 +28,7 @@
   let visibleColCount = $derived(3 + (visibleCols.rank ? 1 : 0) + (visibleCols.recipe ? 1 : 0) + (visibleCols.source ? 1 : 0) + (visibleCols.compression ? 1 : 0) + (visibleCols.bitrate ? 1 : 0) + (visibleCols.status ? 1 : 0));
   let hasVisibleRows = $derived(rows.some((row) => row.visible));
   let hasSelectableVisible = $derived(rows.some((row) => row.visible && !row.busy));
+  let actionWidth = $state(204);
   let openMenuRowId = $state<string | null>(null);
   let openMenuTriggerEl: HTMLElement | null = null;
   let ctxMenu = $state<{ x: number; y: number; rowId: string; batchIds: string[] } | null>(null);
@@ -253,7 +255,10 @@
 
   $effect(() => {
     if (!openMenuRowId && !ctxMenu) return;
-    const onScrollOrResize = () => closeMenu();
+    const onScrollOrResize = (event: Event) => {
+      if (event.target instanceof Element && event.target.closest('.qp-row-menu')) return;
+      closeMenu();
+    };
     window.addEventListener('scroll', onScrollOrResize, true);
     window.addEventListener('resize', onScrollOrResize);
     return () => {
@@ -270,11 +275,42 @@
   }
 
   function handleWindowKeydown(event: KeyboardEvent): void {
-    if (event.key === 'Escape' && (openMenuRowId || ctxMenu)) closeMenu();
+    if (!openMenuRowId && !ctxMenu) return;
+    if (event.key === 'Escape') {
+      const trigger = openMenuTriggerEl;
+      closeMenu();
+      trigger?.focus({ preventScroll: true });
+      return;
+    }
+    navigateRowMenu(event);
   }
 </script>
 
 <svelte:window onclick={handleWindowClick} onkeydown={handleWindowKeydown} />
+
+{#snippet rowActions(row: QueuePageRow)}
+  <div class="tc-row-actions qp-actions-slots">
+    {#each queueInlineActions(row.actions, actionWidth) as { action, width } (action.id)}
+      {@const actionBusy = inFlightRowActions.has(`${row.id}::${action.id}`)}
+      <button type="button" class={action.className} style:width={`${width}px`}
+        title={actionBusy ? 'Working…' : action.title} aria-label={action.title}
+        disabled={Boolean(action.disabled) || actionBusy}
+        onclick={(event) => { event.stopPropagation(); if (!action.disabled && !actionBusy) triggerRowAction(row.id, action.id); }}>
+        {#if action.id === 'reveal-source'}
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" /></svg>
+        {:else}{action.shortLabel ?? action.label}{/if}
+      </button>
+    {/each}
+    <div class="qp-row-menu-wrap">
+      <button type="button" class="btn btn-sm btn-ghost qp-row-menu-trigger" aria-haspopup="menu" aria-expanded={openMenuRowId === row.id} aria-label={`More actions for ${row.name}`} title="More actions" onclick={(event) => { event.stopPropagation(); toggleRowMenu(row.id, event.currentTarget); }}>⋯</button>
+      {#if openMenuRowId === row.id}
+        <div class="qp-row-menu is-fixed" role="menu" use:positionMenu>
+          <QueueRowActionMenu {row} showHeader={false} onAction={triggerRowAction} onClose={closeMenu} />
+        </div>
+      {/if}
+    </div>
+  </div>
+{/snippet}
 
 <table bind:this={table} class="transcode-table tc-fixed qp-table">
   <thead><tr>
@@ -293,7 +329,7 @@
     {#if visibleCols.compression}<th class="col-th" data-column="compression" ondragstart={(event) => handleColumnDragStart(event, 'compression')} ondragover={(event) => { if (event.dataTransfer?.types.includes('text/plain')) event.preventDefault(); }} ondrop={(event) => handleColumnDrop(event, 'compression')}>Compression &amp; Output<span class="col-resize-handle" data-resize-col="compression" title="Drag to resize · Double-click to reset"></span></th>{/if}
     {#if visibleCols.bitrate}<th class="col-th" data-column="bitrate" ondragstart={(event) => handleColumnDragStart(event, 'bitrate')} ondragover={(event) => { if (event.dataTransfer?.types.includes('text/plain')) event.preventDefault(); }} ondrop={(event) => handleColumnDrop(event, 'bitrate')}>Bitrate Δ<span class="col-resize-handle" data-resize-col="bitrate" title="Drag to resize · Double-click to reset"></span></th>{/if}
     {#if visibleCols.status}<th class="col-th qp-status-draggable" data-column="status" draggable="true" title="Drag to move this column" ondragstart={(event) => handleColumnDragStart(event, 'status')} ondragover={(event) => { if (event.dataTransfer?.types.includes('text/plain')) event.preventDefault(); }} ondrop={(event) => handleColumnDrop(event, 'status')}>Status<span class="col-resize-handle" data-resize-col="status" title="Drag to resize · Double-click to reset"></span></th>{/if}
-    <th class="col-th" data-column="actions" style="text-align:left;" ondragover={(event) => { if (event.dataTransfer?.types.includes('text/plain')) event.preventDefault(); }} ondrop={(event) => handleColumnDrop(event, 'actions')}>Actions<span class="col-resize-handle" data-resize-col="actions" title="Drag to resize · Double-click to reset"></span></th>
+    <th class="col-th" bind:offsetWidth={actionWidth} data-column="actions" style="text-align:left;" ondragover={(event) => { if (event.dataTransfer?.types.includes('text/plain')) event.preventDefault(); }} ondrop={(event) => handleColumnDrop(event, 'actions')}>Actions<span class="col-resize-handle" data-resize-col="actions" title="Drag to resize · Double-click to reset"></span></th>
   </tr></thead>
   {#each displayChunks as chunk (chunk.key)}
     {#if chunk.type === 'group'}
@@ -404,11 +440,11 @@
               </td>
             {/if}
             <td class="col-actions" data-column="actions" style="text-align:left;">
-              <div class="inline-row" style="gap:6px;">
+              <div class="inline-row" style="gap:4px;flex-wrap:wrap;">
                 {#if summary.completedCount >= 2}
                   <button type="button" class="btn btn-sm btn-secondary qp-group-compare-btn" title="Compare completed outputs for this video" onclick={(event) => { event.stopPropagation(); triggerRowAction(first.id, 'compare-group'); }}>
                     <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/><line x1="12" x2="12" y1="3" y2="21"/></svg>
-                    <span>Compare ({summary.completedCount})</span>
+                    <span>{actionWidth < 145 ? 'Compare' : `Compare (${summary.completedCount})`}</span>
                   </button>
                 {/if}
                 <button type="button" class="btn btn-sm btn-ghost" onclick={(event) => { event.stopPropagation(); toggleGroupCollapsed(chunk.key); }}>Expand</button>
@@ -487,7 +523,7 @@
                             onclick={(event) => { event.stopPropagation(); triggerRowAction(first.id, 'compare-group'); }}
                           >
                             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/><line x1="12" x2="12" y1="3" y2="21"/></svg>
-                            <span>Compare ({summary.completedCount})</span>
+                            <span>{actionWidth < 145 ? 'Compare' : `Compare (${summary.completedCount})`}</span>
                           </button>
                         </div>
                       {/if}
@@ -558,34 +594,7 @@
                 {:else}<span class="badge" class:badge-active={row.statusClass === 'active'} class:badge-ok={row.statusClass === 'ok'} class:badge-warn={row.statusClass === 'warn'} class:badge-err={row.statusClass === 'err'} title={row.status}>{row.status}</span>{/if}
               </td>{/if}
               <td class="col-actions" data-column="actions" style="text-align:left;">
-                <div class="qp-actions-slots">
-                  <div class="qp-act-left">
-                    {#each row.actions.filter((a) => !a.id.startsWith('replace-') && !a.id.startsWith('jump-replaced:') && a.id !== 'stop' && a.id !== 'reveal-source' && a.id !== 'remove') as action (action.id)}
-                      {@const actionBusy = inFlightRowActions.has(`${row.id}::${action.id}`)}
-                      <button type="button" class={action.className} title={actionBusy ? 'Working…' : action.title} aria-label={action.title} disabled={Boolean(action.disabled) || actionBusy} onclick={(event) => { event.stopPropagation(); if (!action.disabled && !actionBusy) triggerRowAction(row.id, action.id); }}>{action.label}</button>
-                    {/each}
-                  </div>
-                  <div class="qp-act-right">
-                    {#each row.actions.filter((a) => a.id.startsWith('replace-') || a.id.startsWith('jump-replaced:') || a.id === 'stop' || a.id === 'reveal-source' || a.id === 'remove') as action (action.id)}
-                      {@const actionBusy = inFlightRowActions.has(`${row.id}::${action.id}`)}
-                      <button type="button" class={action.className} title={actionBusy ? 'Working…' : action.title} aria-label={action.title} disabled={Boolean(action.disabled) || actionBusy} onclick={(event) => { event.stopPropagation(); if (!action.disabled && !actionBusy) triggerRowAction(row.id, action.id); }}>
-                        {#if action.id === 'reveal-source'}
-                          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" /></svg>
-                        {:else}{action.label}{/if}
-                      </button>
-                    {/each}
-                  </div>
-                  <div class="qp-act-menu">
-                    <div class="qp-row-menu-wrap">
-                      <button type="button" class="btn btn-sm btn-ghost qp-row-menu-trigger" aria-haspopup="menu" aria-expanded={openMenuRowId === row.id} title="More actions" onclick={(event) => { event.stopPropagation(); toggleRowMenu(row.id, event.currentTarget); }}>⋯</button>
-                      {#if openMenuRowId === row.id}
-                        <div class="qp-row-menu is-fixed" role="menu" use:positionMenu>
-                          <QueueRowActionMenu {row} showHeader={false} onAction={triggerRowAction} onClose={closeMenu} />
-                        </div>
-                      {/if}
-                    </div>
-                  </div>
-                </div>
+                {@render rowActions(row)}
               </td>
             </tr>
           {/each}
@@ -665,34 +674,7 @@
             {:else}<span class="badge" class:badge-active={row.statusClass === 'active'} class:badge-ok={row.statusClass === 'ok'} class:badge-warn={row.statusClass === 'warn'} class:badge-err={row.statusClass === 'err'} title={row.status}>{row.status}</span>{/if}
           </td>{/if}
           <td class="col-actions" data-column="actions" style="text-align:left;">
-            <div class="qp-actions-slots">
-              <div class="qp-act-left">
-                {#each row.actions.filter((a) => !a.id.startsWith('replace-') && !a.id.startsWith('jump-replaced:') && a.id !== 'stop' && a.id !== 'reveal-source' && a.id !== 'remove') as action (action.id)}
-                  {@const actionBusy = inFlightRowActions.has(`${row.id}::${action.id}`)}
-                  <button type="button" class={action.className} title={actionBusy ? 'Working…' : action.title} aria-label={action.title} disabled={Boolean(action.disabled) || actionBusy} onclick={(event) => { event.stopPropagation(); if (!action.disabled && !actionBusy) triggerRowAction(row.id, action.id); }}>{action.label}</button>
-                {/each}
-              </div>
-              <div class="qp-act-right">
-                {#each row.actions.filter((a) => a.id.startsWith('replace-') || a.id.startsWith('jump-replaced:') || a.id === 'stop' || a.id === 'reveal-source' || a.id === 'remove') as action (action.id)}
-                  {@const actionBusy = inFlightRowActions.has(`${row.id}::${action.id}`)}
-                  <button type="button" class={action.className} title={actionBusy ? 'Working…' : action.title} aria-label={action.title} disabled={Boolean(action.disabled) || actionBusy} onclick={(event) => { event.stopPropagation(); if (!action.disabled && !actionBusy) triggerRowAction(row.id, action.id); }}>
-                    {#if action.id === 'reveal-source'}
-                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" /></svg>
-                    {:else}{action.label}{/if}
-                  </button>
-                {/each}
-              </div>
-              <div class="qp-act-menu">
-                <div class="qp-row-menu-wrap">
-                  <button type="button" class="btn btn-sm btn-ghost qp-row-menu-trigger" aria-haspopup="menu" aria-expanded={openMenuRowId === row.id} title="More actions" onclick={(event) => { event.stopPropagation(); toggleRowMenu(row.id, event.currentTarget); }}>⋯</button>
-                  {#if openMenuRowId === row.id}
-                    <div class="qp-row-menu is-fixed" role="menu" use:positionMenu>
-                      <QueueRowActionMenu {row} showHeader={false} onAction={triggerRowAction} onClose={closeMenu} />
-                    </div>
-                  {/if}
-                </div>
-              </div>
-            </div>
+            {@render rowActions(row)}
           </td>
         </tr>
         {#if row.error}{@const logOpen = openLogRowIds.has(row.id)}<tr class="tc-subrow" hidden={!row.visible}><td colspan={visibleColCount}><div class="inline-row" style="justify-content:space-between;gap:8px;flex-wrap:wrap;"><span style:font-size="11.5px" style:color={row.error.isFailed ? 'var(--danger, var(--err))' : 'var(--warn)'}><strong>{row.error.message}</strong></span><div class="inline-row" style="gap:6px;">

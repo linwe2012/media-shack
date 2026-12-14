@@ -1123,6 +1123,7 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
           actions.push({
             id: `jump-replaced:${replacedSibling.jobId}`,
             label: `Replaced #${replacedSibling.rank} ↗`,
+            shortLabel: `#${replacedSibling.rank} ↗`,
             title: `Original was already replaced by #${replacedSibling.rank} — click to jump to and highlight that row`,
             className: "btn btn-sm btn-replace-sibling",
           });
@@ -1154,6 +1155,7 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
                 : pendingSiblingCount > 0
                   ? "Replace after variants finish"
                   : "Replace",
+            shortLabel: anyReplacing ? "Replacing…" : "Replace",
             title: selfReplacing
               ? "Replacing original with the completed output…"
               : siblingReplacing
