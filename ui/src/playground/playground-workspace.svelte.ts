@@ -10,6 +10,9 @@ export type PlaygroundAxisKind =
   | "ten_bit"
   | "film_grain"
   | "hevc_denoise"
+  | "hevc_aq"
+  | "hevc_tune"
+  | "grain_denoise"
   | "denoise_filter"
   | "max_height"
   | "container";
@@ -34,6 +37,8 @@ export interface PlaygroundRunRequest {
   presets: PlaygroundPresetItem[];
   axis_a: PlaygroundAxis | null;
   axis_b: PlaygroundAxis | null;
+  extra_axes: PlaygroundAxis[];
+  batch_source_paths: string[];
 }
 
 export type PlaygroundVariantStatus =
@@ -127,8 +132,8 @@ export const PLAYGROUND_AXES: PlaygroundAxisOption[] = [
     kind: "effort",
     label: "Effort / Preset",
     defaultValues: ["fast", "medium", "slow"],
-    quickValues: ["fast", "medium", "slow", "slower", "4", "5", "6", "8"],
-    hint: "HEVC: fast/medium/slow · AV1: 4–8",
+    quickValues: ["fast", "medium", "slow", "slower", "veryslow"],
+    hint: "Use the selected encoder’s presets",
   },
   {
     kind: "codec",
@@ -166,6 +171,27 @@ export const PLAYGROUND_AXES: PlaygroundAxisOption[] = [
     hint: "x265 nr-inter / nr-intra (0–2000)",
   },
   {
+    kind: "hevc_aq",
+    label: "HEVC AQ mode",
+    defaultValues: ["1", "2", "3"],
+    quickValues: ["0", "1", "2", "3", "4"],
+    hint: "x265 adaptive quantization (0–4)",
+  },
+  {
+    kind: "hevc_tune",
+    label: "HEVC Tune",
+    defaultValues: ["off", "grain"],
+    quickValues: ["off", "grain", "animation", "psnr", "ssim", "fastdecode", "zerolatency"],
+    hint: "x265 tuning",
+  },
+  {
+    kind: "grain_denoise",
+    label: "AV1 Grain Denoise",
+    defaultValues: ["off", "on"],
+    quickValues: ["off", "on"],
+    hint: "Requires AV1 film grain above zero and Denoise Filter off",
+  },
+  {
     kind: "max_height",
     label: "Max Height",
     defaultValues: ["orig", "1080p", "720p"],
@@ -180,6 +206,25 @@ export const PLAYGROUND_AXES: PlaygroundAxisOption[] = [
     hint: "MP4 vs MKV muxing overhead",
   },
 ];
+
+export const MAX_VARIANTS = 16;
+export const MAX_AXES = 4;
+export const MAX_CLIPS = 8;
+export const MAX_OUTPUTS = 64;
+
+export function axisOptions(codec: EncodeRecipe["codec"], comparingCodecs: boolean): PlaygroundAxisOption[] {
+  return PLAYGROUND_AXES.filter(({ kind }) => {
+    if (kind.startsWith("hevc_")) return !comparingCodecs && codec === "hevc";
+    if (kind === "film_grain" || kind === "grain_denoise") return !comparingCodecs && codec === "av1";
+    return kind !== "effort" || !comparingCodecs;
+  }).map((option) => option.kind === "effort" && codec === "av1"
+    ? { ...option, quickValues: ["3", "4", "5", "6", "7", "8"], defaultValues: ["5", "6"] }
+    : option);
+}
+
+export function parseAxisValues(raw: string): string[] {
+  return [...new Set(raw.split(/[,;\n]+/).map((s) => s.trim().toLowerCase()).filter(Boolean))];
+}
 
 export function makeDefaultRecipe(overrides: Partial<EncodeRecipe> = {}): EncodeRecipe {
   return {
@@ -312,6 +357,8 @@ export const playgroundWorkspaceState: {
   activeSourcePath: string;
   sessionsBySource: Record<string, PlaygroundSession>;
   session: PlaygroundSession | null;
+  latestSession: PlaygroundSession | null;
+  ownerId: string;
   hooks: PlaygroundWorkspaceHooks | null;
 } = $state({
   queue: null,
@@ -322,15 +369,51 @@ export const playgroundWorkspaceState: {
   activeSourcePath: "",
   sessionsBySource: {},
   session: null,
+  latestSession: null,
+  ownerId: "",
   hooks: null,
 });
+
+// The source strip belongs to the current queue. Decoded results remain a
+// per-file cache: an event from a different queue cannot take over selection.
+const parkedSources = new Map<string, { paths: string[]; active: string }>();
+export function bindPlaygroundQueue(id: string, openIds?: string[]): void {
+  const state = playgroundWorkspaceState;
+  if (state.ownerId === id) return;
+  if (state.ownerId) {
+    parkedSources.set(state.ownerId, { paths: [...state.sourcePaths], active: state.activeSourcePath });
+  }
+  if (openIds) {
+    for (const old of parkedSources.keys()) if (!openIds.includes(old)) parkedSources.delete(old);
+  }
+  const own = parkedSources.get(id);
+  parkedSources.delete(id);
+  state.ownerId = id;
+  state.sourcePaths = own?.paths ?? [];
+  setActivePlaygroundSource(own?.active ?? "");
+}
+
+export function activatePlaygroundJobs(queueId: string, jobs: JobRecord[], jobIds: string[]): boolean {
+  const byId = new Map(jobs.filter((job) => job.queue_id === queueId).map((job) => [job.id, job]));
+  const paths = new Set<string>();
+  for (const id of jobIds) {
+    const path = byId.get(id)?.source_path;
+    if (!path?.trim() || path.startsWith("mock://")) return false;
+    paths.add(path);
+  }
+  if (!paths.size) return false;
+  bindPlaygroundQueue(queueId);
+  playgroundWorkspaceState.sourcePaths = [...paths];
+  setActivePlaygroundSource(playgroundWorkspaceState.sourcePaths[0]);
+  return true;
+}
 
 export function addPlaygroundSources(paths: string[], activateFirst = true): number {
   const valid: string[] = [];
   const seen = new Set<string>();
   for (const raw of paths) {
-    const p = raw.trim();
-    if (!p || p.startsWith("mock://") || seen.has(p)) continue;
+    const p = raw;
+    if (!p.trim() || p.startsWith("mock://") || seen.has(p)) continue;
     seen.add(p);
     valid.push(p);
   }
@@ -380,21 +463,42 @@ export function setActivePlaygroundSource(path: string): void {
   }
 }
 
+// The startup invoke and the app event channel can arrive in either order.
+// Only an acknowledged start can replace a known session; never regress an
+// already-terminal result to the initial "running" response.
+let pendingSource = "";
+let pendingEvent: PlaygroundSession | null = null;
+
+export function beginPlaygroundRequest(path: string): void {
+  pendingSource = path;
+  pendingEvent = null;
+}
+
+export function finishPlaygroundRequest(started?: PlaygroundSession): void {
+  const event = pendingEvent;
+  beginPlaygroundRequest("");
+  if (started) {
+    playgroundWorkspaceState.latestSession = null;
+    recordPlaygroundSession(event?.session_id === started.session_id ? event : started);
+  }
+}
+
 export function recordPlaygroundSession(sess: PlaygroundSession): void {
-  if (!sess?.source_path) return;
-  if (!playgroundWorkspaceState.sourcePaths.includes(sess.source_path)) {
-    playgroundWorkspaceState.sourcePaths = [...playgroundWorkspaceState.sourcePaths, sess.source_path];
+  if (!sess?.source_path || !sess.session_id) return;
+  const state = playgroundWorkspaceState;
+  const latest = state.latestSession;
+  if (pendingSource && sess.source_path === pendingSource && sess.session_id !== latest?.session_id) {
+    if (pendingEvent?.session_id !== sess.session_id || pendingEvent.running) pendingEvent = sess;
+    return;
   }
-  playgroundWorkspaceState.sessionsBySource = {
-    ...playgroundWorkspaceState.sessionsBySource,
-    [sess.source_path]: sess,
-  };
-  if (
-    !playgroundWorkspaceState.activeSourcePath ||
-    playgroundWorkspaceState.activeSourcePath === sess.source_path ||
-    sess.running
-  ) {
-    playgroundWorkspaceState.activeSourcePath = sess.source_path;
-    playgroundWorkspaceState.session = sess;
-  }
+  if (latest && (latest.session_id !== sess.session_id || (!latest.running && sess.running)
+    || sess.completed_count < latest.completed_count)) return;
+  state.latestSession = sess;
+  const sessions = { ...state.sessionsBySource };
+  delete sessions[sess.source_path];
+  sessions[sess.source_path] = sess;
+  const keys = Object.keys(sessions);
+  for (const key of keys.slice(0, Math.max(0, keys.length - MAX_CLIPS))) delete sessions[key];
+  state.sessionsBySource = sessions;
+  if (state.activeSourcePath === sess.source_path) state.session = sess;
 }

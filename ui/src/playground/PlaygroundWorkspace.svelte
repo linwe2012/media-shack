@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy } from "svelte";
+  import { onDestroy, tick, untrack } from "svelte";
   import type { DenoiseFilter, EncodeRecipe, NamedPreset } from "../app-domain";
   import { showToast } from "../chrome/chrome.svelte";
   import ProgressBar from "../components/ProgressBar.svelte";
@@ -7,12 +7,18 @@
   import { formatBytes } from "../format-media";
   import {
     BUILTIN_PLAYGROUND_PRESETS,
-    PLAYGROUND_AXES,
+    MAX_AXES,
+    MAX_CLIPS,
+    MAX_OUTPUTS,
+    MAX_VARIANTS,
+    axisOptions,
+    parseAxisValues,
+    beginPlaygroundRequest,
+    finishPlaygroundRequest,
     addPlaygroundSources,
     makeDefaultRecipe,
     playgroundWorkspaceState,
     previewUrlForRelPath,
-    recordPlaygroundSession,
     removePlaygroundSource,
     setActivePlaygroundSource,
     type PlaygroundAxisKind,
@@ -27,7 +33,6 @@
     sampleHeatmapColor,
   } from "../preview/compare-helpers";
 
-  const MAX_VARIANTS = 16;
 
   // Setup state (multi-file source queue synced via playgroundWorkspaceState)
   const sourcePaths = $derived(playgroundWorkspaceState.sourcePaths);
@@ -37,7 +42,14 @@
   let startSecs = $state<number>(0);
   let durationSecs = $state<number>(8);
   let runMode = $state<PlaygroundRunMode>("presets");
-  let runAllQueue = $state<string[]>([]);
+  let runAllQueue = $state.raw<PlaygroundRunRequest[]>([]);
+  let activeRunId = $state("");
+  let activeRunOwner = "";
+  let runFocus = "";
+  let stopRequested = $state(false);
+  let sourceError = $state("");
+  const latest = $derived(playgroundWorkspaceState.latestSession);
+  const running = $derived(Boolean(latest?.running || activeRunId));
 
   // Video Picker modal state
   let pickerOpen = $state<boolean>(false);
@@ -69,15 +81,14 @@
     "builtin-av1-balanced",
   ]);
 
-  // Matrix (A × B) mode state
-  let baseCodec = $state<"hevc" | "av1">("hevc");
-  let baseCrf = $state<number>(20);
-  let baseEffort = $state<string>("slow");
-  let baseTenBit = $state<boolean>(true);
-  let axisAKind = $state<PlaygroundAxisKind>("crf");
-  let axisAInput = $state<string>("18, 22, 26");
-  let axisBKind = $state<PlaygroundAxisKind | "none">("effort");
-  let axisBInput = $state<string>("medium, slow");
+  // Bounded parameter sweep (one to four axes)
+  type AxisInput = { kind: PlaygroundAxisKind; input: string };
+  let base = $state<EncodeRecipe>(makeDefaultRecipe());
+  let baseId = $state("default");
+  let axes = $state<AxisInput[]>([
+    { kind: "crf", input: "18, 22, 26" },
+    { kind: "effort", input: "medium, slow" },
+  ]);
 
   // Gallery playback, seekbar & delta state
   type GalleryViewMode = "outputs" | "delta_rgb" | "delta_heatmap";
@@ -102,6 +113,7 @@
   // Busy flags
   let startingRun = $state<boolean>(false);
   let clearingCache = $state<boolean>(false);
+  const busy = $derived(startingRun || running || clearingCache);
 
   // DOM registries for synchronized video & delta canvas rendering
   const videoEls = new Map<string, HTMLVideoElement>();
@@ -125,11 +137,15 @@
     session?.error ? `${session.session_id}:${session.error}` : null,
   );
   const hooks = $derived(playgroundWorkspaceState.hooks);
-  const tabClips = $derived(
-    playgroundWorkspaceState.jobs.filter(
-      (j) => j.source_path && !j.source_path.startsWith("mock://")
-    )
-  );
+  const tabClips = $derived.by(() => {
+    const seen = new Set<string>();
+    return playgroundWorkspaceState.jobs.filter((job) => {
+      const path = job.source_path;
+      if (!path?.trim() || path.startsWith("mock://") || seen.has(path)) return false;
+      seen.add(path);
+      return true;
+    });
+  });
 
   function clipVideoStream(clip: (typeof tabClips)[number]) {
     return clip.probe?.streams.find((s) => s.codec_type === "video") ?? null;
@@ -164,31 +180,82 @@
     return items;
   });
 
-  const axisAMeta = $derived(
-    PLAYGROUND_AXES.find((a) => a.kind === axisAKind) ?? PLAYGROUND_AXES[0]
-  );
-  const axisBMeta = $derived(
-    axisBKind === "none" ? null : PLAYGROUND_AXES.find((a) => a.kind === axisBKind) ?? null
-  );
+  const selectedPresets = $derived(allAvailablePresets.filter((p) => selectedPresetIds.includes(p.id)));
+  const bases = $derived(allAvailablePresets.filter((preset) => preset.recipe.family !== "remux"));
+  const baseEfforts = $derived(axisOptions(base.codec, false).find((a) => a.kind === "effort")!.quickValues);
+  const selectedAxes = $derived(axes.map(({ kind, input }) => ({ kind, values: parseAxisValues(input) })));
+  const estimatedCount = $derived(runMode === "presets" ? selectedPresets.length :
+    selectedAxes.reduce((n, axis) => n * axis.values.length, 1));
+  const batchCount = $derived(estimatedCount * sourcePaths.length);
+  const perClipError = $derived.by(() => {
+    if (runMode === "presets" && selectedPresets.length !== selectedPresetIds.length) return "A preset is no longer available. Select presets again.";
+    if (estimatedCount === 0) return runMode === "presets" ? "Select a preset." : "Enter values for every parameter.";
+    if (estimatedCount > MAX_VARIANTS) return "Limit: " + MAX_VARIANTS + " variants per clip. Reduce the selection.";
+    if (runMode !== "matrix") return "";
+    if (baseId !== "default" && !bases.some((b) => b.id === baseId)) return "Choose an available base preset.";
+    if (!baseEfforts.includes(base.effort)) return "Choose an effort supported by this encoder.";
+    if (!Number.isInteger(base.crf) || base.crf < 0 || base.crf > (base.codec === "hevc" ? 51 : 63)) return "Choose a valid base CRF.";
+    const grain = selectedAxes.find((axis) => axis.kind === "film_grain");
+    const denoise = selectedAxes.find((axis) => axis.kind === "denoise_filter");
+    if (selectedAxes.some((a) => a.kind === "grain_denoise")
+      && ((grain ? grain.values.some((v) => !(Number(v) > 0)) : !base.film_grain)
+        || (denoise ? denoise.values.some((v) => v !== "off") : base.denoise_filter !== "off"))) {
+      return "AV1 grain denoise needs nonzero film grain and the separate denoise filter off.";
+    }
+    return "";
+  });
+  const batchError = $derived(sourcePaths.length > MAX_CLIPS || batchCount > MAX_OUTPUTS ?
+    "Run All limit: " + MAX_CLIPS + " clips, " + MAX_OUTPUTS + " outputs total. Reduce the selection or run this clip." : "");
 
-  function parseCsvValues(raw: string): string[] {
-    return raw
-      .split(/[,;\n]+/)
-      .map((s) => s.trim())
-      .filter((s) => s.length > 0);
+  function newAxis(kind: PlaygroundAxisKind, codec = base.codec): AxisInput {
+    const option = axisOptions(codec, false).find((a) => a.kind === kind)!;
+    return { kind, input: option.defaultValues.join(", ") };
   }
 
-  const parsedAxisA = $derived(parseCsvValues(axisAInput));
-  const parsedAxisB = $derived(axisBKind === "none" ? [] : parseCsvValues(axisBInput));
-  const estimatedCount = $derived.by(() => {
-    if (runMode === "presets") return Math.min(MAX_VARIANTS, selectedPresetIds.length);
-    const aLen = parsedAxisA.length;
-    if (aLen === 0) return 0;
-    const bLen = axisBKind !== "none" && axisBKind !== axisAKind && parsedAxisB.length > 0
-      ? parsedAxisB.length
-      : 1;
-    return Math.min(MAX_VARIANTS, aLen * bLen);
-  });
+  function availableAt(index: number) {
+    const others = axes.filter((_, i) => i !== index);
+    return axisOptions(base.codec, others.some((a) => a.kind === "codec")).filter((option) => {
+      if (others.some((a) => a.kind === option.kind)) return false;
+      if (option.kind !== "codec") return true;
+      const shared = axisOptions(base.codec, true);
+      return others.every((axis) => shared.some((item) => item.kind === axis.kind));
+    });
+  }
+
+  function addAxis(): void {
+    if (axes.length >= MAX_AXES) return;
+    const available = availableAt(axes.length);
+    const option = available.find((item) => item.kind === "ten_bit") ?? available[0];
+    if (option) axes = [...axes, newAxis(option.kind)];
+  }
+
+  function chooseBase(id: string): void {
+    const preset = bases.find((item) => item.id === id);
+    if (!preset && id !== "default") return;
+    baseId = id;
+    const next = preset ? structuredClone($state.snapshot(preset.recipe)) : makeDefaultRecipe();
+    if (base.codec !== next.codec) adaptAxes(next.codec);
+    base = next;
+  }
+
+  function adaptAxes(codec: EncodeRecipe["codec"]): void {
+    const valid = axisOptions(codec, false);
+    axes = axes.map((axis) => {
+      if (axis.kind === "effort") return newAxis("effort", codec);
+      if (valid.some((item) => item.kind === axis.kind)) return axis;
+      // Never silently replace a codec-specific sweep with another experiment.
+      return null;
+    }).filter((a): a is AxisInput => a !== null);
+    if (!axes.length) axes = [newAxis("crf", codec)];
+  }
+
+  function onBaseCodecChange(codec: EncodeRecipe["codec"]): void {
+    if (base.codec === codec) return;
+    adaptAxes(codec);
+    base = { ...base, codec, effort: codec === "hevc" ? "slow" : "5",
+      aq_mode: codec === "hevc" ? 2 : null, tune: null, hevc_denoise: null,
+      film_grain: null, film_grain_denoise: false, is_custom: true };
+  }
 
   const origSampleUrl = $derived(previewUrlForRelPath(session?.original_sample_rel_path));
   const readyVariants = $derived(
@@ -198,9 +265,7 @@
   // Sync default source from active tab or existing session
   $effect(() => {
     if (sourcePaths.length === 0) {
-      if (session?.source_path) {
-        addPlaygroundSources([session.source_path], true);
-      } else if (tabClips.length > 0) {
+      if (tabClips.length > 0) {
         addPlaygroundSources([tabClips[0].source_path], true);
       }
     } else if (!selectedSourcePath) {
@@ -217,22 +282,30 @@
       void probeSelectedSource(p);
     } else if (!p) {
       lastProbedPath = "";
+      ++probeRequestSeq;
+      sourceError = "";
       sourceInfo = null;
     }
   });
 
-  // Advance sequential Run All Clips queue when the current clip finishes
+  // A viewed comparison is not necessarily the worker that owns this batch.
   $effect(() => {
-    if (runAllQueue.length === 0 || startingRun) return;
-    if (!session || session.running) return;
-    if (session.canceled) {
-      runAllQueue = [];
-      return;
-    }
-    const [nextPath, ...rest] = runAllQueue;
-    runAllQueue = rest;
-    setActivePlaygroundSource(nextPath);
-    void startPlaygroundRun(nextPath);
+    if (!activeRunId || startingRun || !latest || latest.session_id !== activeRunId || latest.running) return;
+    const terminal = latest;
+    untrack(() => {
+      activeRunId = "";
+      if (terminal.canceled || stopRequested || terminal.error || terminal.variants.some((v) => v.status === "failed")) {
+        if (runAllQueue.length && !terminal.canceled && !stopRequested) {
+          showToast(terminal.source_name + " failed. Remaining clips were not started.", "warn");
+        }
+        runAllQueue = [];
+        stopRequested = false;
+        return;
+      }
+      const [next, ...rest] = runAllQueue;
+      runAllQueue = rest;
+      if (next) void launchClip(next);
+    });
   });
 
   // Keep scrubDuration synced with session
@@ -262,31 +335,39 @@
   async function probeSelectedSource(path: string): Promise<void> {
     if (!path || !hooks) return;
     const reqSeq = ++probeRequestSeq;
+    sourceInfo = null;
+    sourceError = "";
     try {
       const info = await hooks.invoke<PlaygroundSourceInfo>("playground_probe_source", {
         sourcePath: path,
       });
-      if (reqSeq !== probeRequestSeq) return;
+      if (reqSeq !== probeRequestSeq || selectedSourcePath !== path) return;
       sourceInfo = info;
       if (info.duration_secs && info.duration_secs > 0) {
         const d = Math.min(durationSecs, info.duration_secs);
         startSecs = info.duration_secs > d ? Math.round(info.duration_secs * 0.2 * 10) / 10 : 0;
       }
-    } catch {
-      if (reqSeq !== probeRequestSeq) return;
+    } catch (err) {
+      if (reqSeq !== probeRequestSeq || selectedSourcePath !== path) return;
       sourceInfo = null;
+      sourceError = String(err);
     }
   }
 
   async function browseSourceFile(): Promise<void> {
     if (!hooks) return;
+    const owner = playgroundWorkspaceState.ownerId;
     const picked = await hooks.pickVideoFile();
-    if (!picked) return;
+    if (!picked || owner !== playgroundWorkspaceState.ownerId) return;
     addPlaygroundSources([picked], true);
-    await probeSelectedSource(picked);
   }
 
+  let pickerButton = $state<HTMLButtonElement>();
+  let pickerSearch = $state<HTMLInputElement>();
+  let pickerOwner = "";
   function openVideoPicker(): void {
+    pickerOwner = playgroundWorkspaceState.ownerId;
+    void tick().then(() => pickerSearch?.focus());
     pickerQuery = "";
     pickerSelected = [];
     pickerOpen = true;
@@ -294,7 +375,11 @@
 
   function closeVideoPicker(): void {
     pickerOpen = false;
+    pickerButton?.focus();
   }
+  $effect(() => {
+    if (pickerOpen && playgroundWorkspaceState.ownerId !== pickerOwner) pickerOpen = false;
+  });
 
   function togglePickerPath(path: string): void {
     if (pickerSelected.includes(path)) {
@@ -318,8 +403,14 @@
 
   function confirmVideoPicker(): void {
     if (pickerSelected.length === 0) return;
+    if (pickerOwner !== playgroundWorkspaceState.ownerId ||
+        pickerSelected.some((path) => !tabClips.some((clip) => clip.source_path === path))) {
+      showToast("The video list changed. Pick videos again.", "warn");
+      closeVideoPicker();
+      return;
+    }
     addPlaygroundSources(pickerSelected, true);
-    pickerOpen = false;
+    closeVideoPicker();
     pickerSelected = [];
   }
 
@@ -327,6 +418,19 @@
     if (presetModalOpen && e.key === "Escape") {
       e.preventDefault();
       closePresetModal();
+      return;
+    }
+    if (pickerOpen && e.key === "Tab") {
+      const controls = pickerSearch?.closest(".pg-picker-modal")?.querySelectorAll<HTMLElement>(
+        "button:not(:disabled),input:not(:disabled)");
+      if (controls?.length) {
+        const first = controls[0];
+        const last = controls[controls.length - 1];
+        if (e.shiftKey ? document.activeElement === first : document.activeElement === last) {
+          e.preventDefault();
+          (e.shiftKey ? last : first).focus();
+        }
+      }
       return;
     }
     if (pickerOpen && e.key === "Escape") {
@@ -520,9 +624,8 @@
     const s = sessionsBySource[path];
     if (!s) return "idle";
     if (s.running) return "running";
-    if (s.error) return "failed";
+    if (s.error || s.variants.some((v) => v.status === "failed")) return "failed";
     if (s.variants.some((v) => v.status === "ready")) return "ready";
-    if (s.variants.some((v) => v.status === "failed")) return "failed";
     return "idle";
   }
 
@@ -536,121 +639,85 @@
     }
   }
 
-  function toggleAxisChip(which: "a" | "b", val: string): void {
-    const current = which === "a" ? parseCsvValues(axisAInput) : parseCsvValues(axisBInput);
-    const exists = current.some((x) => x.toLowerCase() === val.toLowerCase());
-    const next = exists
-      ? current.filter((x) => x.toLowerCase() !== val.toLowerCase())
-      : [...current, val];
-    if (which === "a") axisAInput = next.join(", ");
-    else axisBInput = next.join(", ");
+  function toggleAxisChip(index: number, val: string): void {
+    const current = selectedAxes[index].values;
+    axes[index].input = (current.includes(val)
+      ? current.filter((x) => x !== val) : [...current, val]).join(", ");
   }
 
-  function onAxisAChange(nextKind: PlaygroundAxisKind): void {
-    axisAKind = nextKind;
-    const meta = PLAYGROUND_AXES.find((a) => a.kind === nextKind);
-    if (meta) axisAInput = meta.defaultValues.join(", ");
-    if (axisBKind === nextKind) axisBKind = "none";
-  }
-
-  function onAxisBChange(nextKind: PlaygroundAxisKind | "none"): void {
-    axisBKind = nextKind;
-    if (nextKind !== "none") {
-      const meta = PLAYGROUND_AXES.find((a) => a.kind === nextKind);
-      if (meta) axisBInput = meta.defaultValues.join(", ");
-    }
-  }
-
-  function onBaseCodecChange(nextCodec: "hevc" | "av1"): void {
-    baseCodec = nextCodec;
-    if (nextCodec === "hevc") {
-      baseCrf = 20;
-      baseEffort = "slow";
-    } else {
-      baseCrf = 27;
-      baseEffort = "5";
-    }
-  }
-
-  async function startPlaygroundRun(overridePath?: string): Promise<void> {
-    if (!hooks || startingRun) return;
-    const targetPath = overridePath ?? selectedSourcePath;
-    if (!targetPath) {
-      showToast("Choose a source video first.", "warn");
-      return;
-    }
-    const baseRecipe = makeDefaultRecipe({
-      codec: baseCodec,
-      crf: baseCrf,
-      effort: baseEffort,
-      ten_bit: baseTenBit,
-      aq_mode: baseCodec === "hevc" ? 2 : null,
-      container: "mp4",
-    });
-
-    const chosenPresets = allAvailablePresets.filter((p) => selectedPresetIds.includes(p.id));
-    if (runMode === "presets" && chosenPresets.length === 0) {
-      showToast("Select at least one preset to compare.", "warn");
-      return;
-    }
-    if (runMode === "matrix" && parsedAxisA.length === 0) {
-      showToast("Add at least one value for Axis A.", "warn");
-      return;
-    }
-
-    const request: PlaygroundRunRequest = {
-      source_path: targetPath,
+  async function startPlaygroundRun(all = false): Promise<void> {
+    if (!hooks || busy || perClipError || (all && batchError) || !selectedSourcePath || sourceError) return;
+    const paths = all ? [...sourcePaths] : [selectedSourcePath];
+    const sweep = runMode === "matrix" ? selectedAxes : [];
+    // Snapshot every nested recipe field, all values, and the ordered source
+    // set once. Editing controls during a run only changes the next experiment.
+    const template: PlaygroundRunRequest = {
+      source_path: paths[0],
       start_secs: Number.isFinite(startSecs) ? Math.max(0, startSecs) : 0,
       duration_secs: Number.isFinite(durationSecs) ? Math.max(3, Math.min(30, durationSecs)) : 8,
       mode: runMode,
-      base_recipe: baseRecipe,
-      presets: runMode === "presets" ? chosenPresets : [],
-      axis_a: runMode === "matrix" ? { kind: axisAKind, values: parsedAxisA } : null,
-      axis_b:
-        runMode === "matrix" && axisBKind !== "none" && axisBKind !== axisAKind && parsedAxisB.length > 0
-          ? { kind: axisBKind, values: parsedAxisB }
-          : null,
+      base_recipe: base,
+      presets: runMode === "presets" ? selectedPresets : [],
+      axis_a: sweep[0] ?? null, axis_b: sweep[1] ?? null,
+      extra_axes: sweep.slice(2), batch_source_paths: paths,
     };
+    const frozen = $state.snapshot(template);
+    activeRunOwner = playgroundWorkspaceState.ownerId;
+    runFocus = selectedSourcePath;
+    stopRequested = false;
+    runAllQueue = paths.slice(1).map((source_path) => ({ ...frozen, source_path }));
+    await launchClip(frozen);
+  }
 
+  async function launchClip(request: PlaygroundRunRequest): Promise<void> {
+    if (!hooks) return;
+    if (activeRunOwner === playgroundWorkspaceState.ownerId && selectedSourcePath === runFocus
+        && sourcePaths.includes(request.source_path)) {
+      setActivePlaygroundSource(request.source_path);
+      runFocus = request.source_path;
+    }
     startingRun = true;
+    beginPlaygroundRequest(request.source_path);
     try {
-      const started = await hooks.invoke<PlaygroundSession>("playground_start_run", { request });
-      recordPlaygroundSession(started);
+      const started = await hooks.invoke<PlaygroundSession>("playground_start_run", { req: request });
+      if (!started?.session_id || started.source_path !== request.source_path) {
+        throw new Error("Playground did not acknowledge the selected clip.");
+      }
+      finishPlaygroundRequest(started);
+      activeRunId = started.session_id;
+      if (stopRequested && started.running) await hooks.invoke("playground_cancel_run");
     } catch (err) {
+      finishPlaygroundRequest();
       runAllQueue = [];
+      stopRequested = false;
       showToast(String(err), "warn");
     } finally {
       startingRun = false;
     }
   }
 
-  async function startRunAllClips(): Promise<void> {
-    if (sourcePaths.length === 0 || startingRun || session?.running) return;
-    const [first, ...rest] = sourcePaths;
-    runAllQueue = rest;
-    setActivePlaygroundSource(first);
-    await startPlaygroundRun(first);
-  }
-
   async function stopPlaygroundRun(): Promise<void> {
-    if (!hooks) return;
+    if (!hooks || stopRequested) return;
     runAllQueue = [];
+    stopRequested = true;
+    if (startingRun) return;
     try {
       await hooks.invoke("playground_cancel_run");
-      showToast("Stopping Playground run…", "info");
     } catch (err) {
+      stopRequested = false;
       showToast(String(err), "warn");
     }
   }
 
   async function clearPlaygroundCache(): Promise<void> {
-    if (!hooks || clearingCache) return;
+    if (!hooks || busy) return;
     clearingCache = true;
     runAllQueue = [];
     pauseAllVideos();
     try {
       const freed = await hooks.invoke<number>("playground_clear_cache");
       playgroundWorkspaceState.session = null;
+      playgroundWorkspaceState.latestSession = null;
       playgroundWorkspaceState.sessionsBySource = {};
       pinA = null;
       pinB = null;
@@ -1040,8 +1107,8 @@
     scrubDuration > 0 ? Math.max(0, Math.min(100, (currentTime / scrubDuration) * 100)) : 0
   );
   const runProgressPct = $derived(
-    session && session.total_count > 0
-      ? Math.round((session.completed_count / session.total_count) * 100)
+    latest && latest.total_count > 0
+      ? Math.round((latest.completed_count / latest.total_count) * 100)
       : 0
   );
 </script>
@@ -1058,7 +1125,7 @@
           <span class="pg-label">Source Videos ({sourcePaths.length})</span>
           <div class="pg-clips-strip-actions">
             {#if tabClips.length > 0}
-              <button type="button" class="btn btn-sm btn-secondary" onclick={openVideoPicker}>
+              <button type="button" class="btn btn-sm btn-secondary" bind:this={pickerButton} onclick={openVideoPicker}>
                 + Pick from Video List…
               </button>
             {/if}
@@ -1090,7 +1157,8 @@
                   class="pg-clip-remove"
                   title="Remove from Playground"
                   aria-label={`Remove ${clipName} from Playground`}
-                  onclick={() => removePlaygroundSource(clipPath)}
+                  disabled={busy}
+                onclick={() => removePlaygroundSource(clipPath)}
                 >
                   ×
                 </button>
@@ -1135,7 +1203,7 @@
             ariaLabel="Playground Experiment Mode"
             options={[
               { value: "presets", label: "Presets" },
-              { value: "matrix", label: "Parameterize (A × B)" },
+              { value: "matrix", label: "Parameterize" },
             ]}
             value={runMode}
             onchange={(v) => { runMode = v; }}
@@ -1143,17 +1211,17 @@
         </div>
 
         <div class="pg-cta-group">
-          {#if session?.running}
-            <button type="button" class="btn btn-sm btn-danger" onclick={stopPlaygroundRun}>
-              {runAllQueue.length > 0 ? `Stop Run (${runAllQueue.length} queued)` : "Stop Run"}
+          {#if running || startingRun}
+            <button type="button" class="btn btn-sm btn-danger" disabled={stopRequested} onclick={stopPlaygroundRun}>
+              {stopRequested ? "Stopping…" : runAllQueue.length > 0 ? `Stop Run (${runAllQueue.length} queued)` : "Stop Run"}
             </button>
           {:else}
             {#if sourcePaths.length > 1}
               <button
                 type="button"
                 class="btn btn-sm btn-secondary"
-                disabled={startingRun || estimatedCount === 0}
-                onclick={() => void startRunAllClips()}
+                disabled={busy || Boolean(batchError || perClipError || sourceError)}
+                onclick={() => void startPlaygroundRun(true)}
                 title="Run this Playground experiment sequentially across all added clips"
               >
                 Run All Clips ({sourcePaths.length})
@@ -1162,7 +1230,7 @@
             <button
               type="button"
               class="btn btn-sm btn-primary"
-              disabled={startingRun || !selectedSourcePath || estimatedCount === 0}
+              disabled={busy || !selectedSourcePath || Boolean(perClipError || sourceError)}
               onclick={() => void startPlaygroundRun()}
             >
               {startingRun ? "Starting…" : `Run Playground (${estimatedCount})`}
@@ -1172,7 +1240,7 @@
             <button
               type="button"
               class="btn btn-sm btn-ghost"
-              disabled={clearingCache}
+              disabled={busy}
               onclick={clearPlaygroundCache}
               title="Delete temporary Playground clips"
             >
@@ -1180,6 +1248,18 @@
             </button>
           {/if}
         </div>
+      </div>
+
+      <div class="pg-experiment-count muted tabular-nums" aria-live="polite">
+        {#if sourcePaths.length > 1}
+          {estimatedCount} variants × {sourcePaths.length} clips = {batchCount} outputs
+        {:else}
+          {estimatedCount} {estimatedCount === 1 ? "variant" : "variants"} per clip
+        {/if}
+        {#if perClipError || batchError}
+          <span class="pg-warning">{perClipError || batchError}</span>
+        {/if}
+        {#if sourceError}<span role="alert" class="pg-warning">{sourceError}</span>{/if}
       </div>
 
       {#if sourceInfo}
@@ -1335,6 +1415,16 @@
     {:else}
       <div class="pg-matrix-panel">
         <div class="pg-matrix-base-row">
+          <label class="pg-field pg-base-select">
+            <span class="pg-label">Base preset</span>
+            <select class="pg-select" data-playground-select aria-label="Base preset"
+              value={baseId} onchange={(e) => chooseBase(e.currentTarget.value)}>
+              <option value="default">Custom starting settings</option>
+              {#each bases as preset (preset.id)}
+                <option value={preset.id}>{preset.label}</option>
+              {/each}
+            </select>
+          </label>
           <div class="pg-field">
             <span class="pg-label">Base Codec</span>
             <SegmentedControl
@@ -1344,17 +1434,21 @@
                 { value: "hevc", label: "HEVC" },
                 { value: "av1", label: "AV1" },
               ]}
-              value={baseCodec}
+              value={base.codec}
               onchange={onBaseCodecChange}
             />
           </div>
           <label class="pg-field pg-num-field">
             <span class="pg-label">Base CRF</span>
-            <input type="number" class="pg-input tabular-nums" min="0" max="63" bind:value={baseCrf} />
+            <input type="number" class="pg-input tabular-nums" min="0" max={base.codec === "hevc" ? 51 : 63} bind:value={base.crf} />
           </label>
           <label class="pg-field" style="min-width:110px;">
             <span class="pg-label">Base Effort</span>
-            <input type="text" class="pg-input" bind:value={baseEffort} />
+            <select class="pg-select" data-playground-select aria-label="Base effort" bind:value={base.effort}>
+              {#each baseEfforts as effort (effort)}
+                <option value={effort}>{effort}</option>
+              {/each}
+            </select>
           </label>
           <div class="pg-field">
             <span class="pg-label">Bit Depth</span>
@@ -1365,99 +1459,57 @@
                 { value: "10", label: "10-bit" },
                 { value: "8", label: "8-bit" },
               ]}
-              value={baseTenBit ? "10" : "8"}
-              onchange={(v) => { baseTenBit = v === "10"; }}
+              value={base.ten_bit ? "10" : "8"}
+              onchange={(v) => { base.ten_bit = v === "10"; }}
             />
           </div>
-          <div class="pg-combo-badge tabular-nums">
-            <strong>{estimatedCount}</strong> / {MAX_VARIANTS} outputs
-          </div>
+          {#if axes.length < MAX_AXES}
+            <button type="button" class="btn btn-sm btn-secondary" onclick={addAxis}>+ Add parameter</button>
+          {/if}
         </div>
 
         <div class="pg-axes-grid">
-          <div class="pg-axis-box">
-            <div class="pg-axis-head">
-              <span class="pg-label">Axis A</span>
-              <select
-                class="pg-select pg-select-sm"
-                value={axisAKind}
-                onchange={(e) => onAxisAChange((e.currentTarget as HTMLSelectElement).value as PlaygroundAxisKind)}
-              >
-                {#each PLAYGROUND_AXES as ax (ax.kind)}
-                  <option value={ax.kind}>{ax.label}</option>
-                {/each}
-              </select>
-            </div>
-            <input
-              type="text"
-              class="pg-input"
-              bind:value={axisAInput}
-              placeholder="Comma-separated values…"
-              aria-label="Axis A values"
-            />
-            <div class="pg-quick-chips">
-              {#each axisAMeta.quickValues as val (val)}
-                {@const on = parsedAxisA.some((x) => x.toLowerCase() === val.toLowerCase())}
-                <button
-                  type="button"
-                  class="pg-chip pg-chip-sm"
-                  class:active={on}
-                  onclick={() => toggleAxisChip("a", val)}
-                >{val}</button>
-              {/each}
-            </div>
-          </div>
-
-          <div class="pg-axis-box">
-            <div class="pg-axis-head">
-              <span class="pg-label">Axis B (Optional × Combination)</span>
-              <select
-                class="pg-select pg-select-sm"
-                value={axisBKind}
-                onchange={(e) => onAxisBChange((e.currentTarget as HTMLSelectElement).value as PlaygroundAxisKind | "none")}
-              >
-                <option value="none">None (1D Sweep)</option>
-                {#each PLAYGROUND_AXES as ax (ax.kind)}
-                  <option value={ax.kind} disabled={ax.kind === axisAKind}>{ax.label}</option>
-                {/each}
-              </select>
-            </div>
-            {#if axisBMeta}
-              <input
-                type="text"
-                class="pg-input"
-                bind:value={axisBInput}
-                placeholder="Comma-separated values…"
-                aria-label="Axis B values"
-              />
+          {#each axes as axis, i}
+            {@const letter = "ABCD"[i]}
+            {@const choices = availableAt(i)}
+            {@const meta = choices.find((item) => item.kind === axis.kind)}
+            <div class="pg-axis-box">
+              <div class="pg-axis-head">
+                <span class="pg-label">Axis {letter}</span>
+                <select class="pg-select pg-select-sm" data-playground-select aria-label={"Axis " + letter + " parameter"}
+                  value={axis.kind} onchange={(e) => axes[i] = newAxis(e.currentTarget.value as PlaygroundAxisKind)}>
+                  {#each choices as choice (choice.kind)}
+                    <option value={choice.kind}>{choice.label}</option>
+                  {/each}
+                </select>
+                {#if axes.length > 1}
+                  <button type="button" class="btn btn-sm btn-ghost" aria-label={"Remove Axis " + letter}
+                    title="Remove parameter" onclick={() => axes = axes.filter((_, index) => index !== i)}>×</button>
+                {/if}
+              </div>
+              <input type="text" class="pg-input" bind:value={axis.input} placeholder="Comma-separated values…"
+                aria-label={"Axis " + letter + " values"} />
               <div class="pg-quick-chips">
-                {#each axisBMeta.quickValues as val (val)}
-                  {@const on = parsedAxisB.some((x) => x.toLowerCase() === val.toLowerCase())}
-                  <button
-                    type="button"
-                    class="pg-chip pg-chip-sm"
-                    class:active={on}
-                    onclick={() => toggleAxisChip("b", val)}
-                  >{val}</button>
+                {#each meta?.quickValues ?? [] as val (val)}
+                  {@const on = selectedAxes[i].values.includes(val)}
+                  <button type="button" class="pg-chip pg-chip-sm" class:active={on} aria-pressed={on}
+                    onclick={() => toggleAxisChip(i, val)}>{val}</button>
                 {/each}
               </div>
-            {:else}
-              <div class="muted" style="font-size:11.5px;padding-top:4px;">
-                1D sweep on Axis A only. Pick a second axis to generate an A × B Cartesian grid.
-              </div>
-            {/if}
-          </div>
+              <small class="muted">{meta?.hint}</small>
+            </div>
+          {/each}
         </div>
       </div>
     {/if}
   </section>
 
   <!-- Active Run Progress Banner -->
-  {#if session?.running}
+  {#if latest?.running}
     <div class="pg-progress-banner">
       <div class="pg-progress-head">
-        <span>{session.status_message}</span>
-        <span class="tabular-nums muted">{session.completed_count}/{session.total_count} ({runProgressPct}%)</span>
+        <span>{latest.source_name} · {latest.status_message}</span>
+        <span class="tabular-nums muted">{latest.completed_count}/{latest.total_count} ({runProgressPct}%)</span>
       </div>
       <ProgressBar pct={Math.max(4, runProgressPct)} height={5} ariaLabel="Playground encode progress" />
     </div>
@@ -1819,7 +1871,7 @@
     <div class="pg-empty-hint">
       <h3>Transcode Playground</h3>
       <p class="muted">
-        Pick one or more video clips, choose multiple <strong>Presets</strong> or sweep <strong>Axis A × Axis B</strong> parameters, and run a fast sample shootout. Play all outputs or live deltas simultaneously, drag the shared timeline to scrub every tile together, or pin any two videos for Side-by-Side, Wipe, and A-vs-B diff inspection.
+        Pick one or more video clips, choose multiple <strong>Presets</strong> or sweep <strong>up to four parameters</strong>, and run a fast sample shootout. Play all outputs or live deltas simultaneously, drag the shared timeline to scrub every tile together, or pin any two videos for Side-by-Side, Wipe, and A-vs-B diff inspection.
       </p>
     </div>
   {/if}
@@ -2045,6 +2097,8 @@
             type="search"
             class="pg-input"
             placeholder="Filter by filename or codec…"
+            bind:this={pickerSearch}
+            aria-label="Filter videos by filename or codec"
             bind:value={pickerQuery}
           />
           <button type="button" class="btn btn-sm btn-secondary" onclick={selectAllVisiblePicker}>
@@ -2179,6 +2233,7 @@
 
   .pg-clips-strip-head {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
@@ -2311,6 +2366,7 @@
 
   .pg-cta-group {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 6px;
     margin-left: auto;
@@ -2539,22 +2595,26 @@
     gap: 10px;
   }
 
-  .pg-combo-badge {
-    margin-left: auto;
-    padding: 5px 10px;
-    border-radius: 7px;
-    background: var(--bg);
-    border: 1px solid var(--border);
+  .pg-experiment-count {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 12px;
     font-size: 12px;
+    overflow-wrap: anywhere;
   }
 
+  .pg-warning { color: var(--err); }
+  .pg-base-select { min-width: min(180px, 100%); max-width: 100%; flex: 1 1 200px; }
+  .pg-axis-head :global(.ms-select-wrap) { min-width: 0; flex: 1; }
+  .pg-matrix-panel :global(.ms-select-btn) { min-width: 0; max-width: 100%; width: 100%; }
   .pg-axes-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr));
     gap: 10px;
   }
 
   .pg-axis-box {
+    min-width: 0;
     display: flex;
     flex-direction: column;
     gap: 7px;

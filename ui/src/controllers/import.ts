@@ -405,6 +405,11 @@ export function createImportController(ctx: AppContext): ImportController {
       return;
     }
 
+    if (destMode === "playground" && !useOut) {
+      ctx.sendJobsToPlayground(jobIds);
+      return;
+    }
+
     const chosenJobs = jobIds
       .map((id) => snapshot.jobs.find((j) => j.id === id))
       .filter((j): j is JobRecord => Boolean(j));
@@ -472,6 +477,18 @@ export function createImportController(ctx: AppContext): ImportController {
 
     ctx.openModalEl("Forward Resources to Tab", { kind: "forward", state: forwardState }, [
       { label: "Cancel", cls: "btn", onClick: ctx.closeModal },
+      ...(activeMode(q) === "encode" ? [{
+        label: useOut ? "Open originals in Playground" : "Open in Playground",
+        cls: "btn",
+        onClick: () => {
+          ctx.closeModal();
+          if (ctx.activeQueue()?.id !== q.id) {
+            showToast("That selection belongs to a different tab.", "warn");
+            return;
+          }
+          ctx.sendJobsToPlayground(jobIds);
+        },
+      }] : []),
       {
         label: "Forward & Open Tab",
         cls: "btn btn-primary",

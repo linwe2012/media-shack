@@ -3941,7 +3941,7 @@ pub fn edit_cancel_op(state: State<'_, AppState>, op_id: Option<String>) -> bool
 }
 
 // ============================================================================
-// Transcode Playground: Preset Shootouts & A × B Parameter Sweeps
+// Transcode Playground: Preset Shootouts & Bounded Parameter Sweeps
 // ============================================================================
 
 #[tauri::command]
@@ -3963,14 +3963,20 @@ pub async fn playground_probe_source(
 }
 
 #[tauri::command]
-pub fn playground_start_run(
+pub async fn playground_start_run(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     req: crate::playground::PlaygroundRunRequest,
 ) -> Result<crate::playground::PlaygroundSession, String> {
-    state.service.playground_start_run(req, move |sess| {
-        let _ = app.emit("playground_updated", sess);
+    let svc = state.service.clone();
+    // Probe and open the bounded set of clips away from the webview event loop.
+    tokio::task::spawn_blocking(move || {
+        svc.playground_start_run(req, move |sess| {
+            let _ = app.emit("playground_updated", sess);
+        })
     })
+    .await
+    .map_err(|e| format!("playground_start_run task failed: {e}"))?
 }
 
 #[tauri::command]

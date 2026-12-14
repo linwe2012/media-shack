@@ -18,7 +18,8 @@ import { encodeState, type ColFilterPopoverView } from './encode/encode-state.sv
 import { queuePageState } from './encode/queue-page-state.svelte';
 import { editWorkspaceState, type VideoOpProgress } from './edit/edit-workspace.svelte';
 import {
-  addPlaygroundSources,
+  activatePlaygroundJobs,
+  bindPlaygroundQueue,
   playgroundWorkspaceState,
   recordPlaygroundSession,
   type PlaygroundSession,
@@ -2156,6 +2157,7 @@ export function startApp() {
       renderExploreView(q, jobs);
     } else if (mode === "playground") {
       views.playground?.classList.remove("hidden");
+      bindPlaygroundQueue(q.id, snapshot?.queues.map((queue) => queue.id));
       playgroundWorkspaceState.queue = q;
       playgroundWorkspaceState.jobs = jobs;
       playgroundWorkspaceState.profiles = snapshot?.profiles ?? [];
@@ -2521,25 +2523,11 @@ export function startApp() {
       importCtrl.openForwardModal(customJobIds, targetMode, customLabel, useOutputFile),
     sendJobsToPlayground: (jobIds) => {
       const q = activeQueue();
-      const idSet = new Set(jobIds);
-      const seen = new Set<string>();
-      const paths: string[] = [];
-      for (const j of snapshot?.jobs ?? []) {
-        if (!idSet.has(j.id)) continue;
-        if (q && j.queue_id !== q.id) continue;
-        const sp = (j.source_path ?? "").trim();
-        if (!sp || sp.startsWith("mock://") || seen.has(sp)) continue;
-        seen.add(sp);
-        paths.push(sp);
-      }
-      if (paths.length === 0) {
-        showToast("No local video files found in selection for Playground.", "warn");
+      if (!q || !activatePlaygroundJobs(q.id, snapshot?.jobs ?? [], jobIds)) {
+        showToast("The selection is no longer available. Choose local videos in this tab.", "warn");
         return;
       }
-      addPlaygroundSources(paths, true);
-      if (q) {
-        void switchQueueModeOptimistic(q, "playground");
-      }
+      void switchQueueModeOptimistic(q, "playground");
     },
     openLivePreviewModal: (jobId) => previewCtrl.openLivePreviewModal(jobId),
     openSamplePreviewModal: (job) => previewCtrl.openSamplePreviewModal(job),
@@ -3641,7 +3629,7 @@ export function startApp() {
   });
   void invoke<PlaygroundSession | null>("playground_get_session")
     .then((sess) => {
-      if (sess) recordPlaygroundSession(sess);
+      if (sess && !playgroundWorkspaceState.latestSession) recordPlaygroundSession(sess);
     })
     .catch(() => {});
 
@@ -3712,10 +3700,30 @@ export function startApp() {
       const sync = () => {
         const chosen = sel.options[sel.selectedIndex] || sel.options[0];
         lbl.textContent = chosen ? chosen.textContent : "—";
+        const name = sel.getAttribute("aria-label");
+        if (name && sel.hasAttribute("data-playground-select")) btn.setAttribute("aria-label", name);
         btn.disabled = Boolean(sel.disabled);
         wrap.classList.toggle("hidden", sel.classList.contains("hidden"));
       };
       sel._msSync = sync;
+      // Keyboard navigation for the matrix pickers, including dynamically
+      // disabled axes. Keep the same themed dropdown and change event.
+      if (sel.hasAttribute("data-playground-select")) {
+        btn.addEventListener("keydown", (event) => {
+          if (!["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key) || btn.disabled) return;
+          event.preventDefault();
+          event.stopPropagation();
+          closeOpenMenu();
+          const opts = Array.from(sel.options).filter((o) => !o.disabled);
+          const current = opts.findIndex((o) => o.selected);
+          const next = event.key === "Home" ? 0 : event.key === "End" ? opts.length - 1 :
+            current + (event.key === "ArrowDown" ? 1 : -1);
+          if (opts[next] && next !== current) {
+            sel.value = opts[next].value;
+            sel.dispatchEvent(new Event("change", { bubbles: true }));
+          }
+        });
+      }
 
       sel.parentNode.insertBefore(wrap, sel);
       wrap.appendChild(btn);

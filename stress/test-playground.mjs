@@ -1,0 +1,206 @@
+// Production Svelte application, controlled Tauri bridge, no writes to media.
+// Start stress/server.py on STRESS_PORT=4494; see test-tab-views.mjs for Chrome setup.
+import { createRequire } from "node:module";
+import assert from "node:assert/strict";
+const { chromium } = createRequire(import.meta.url)("playwright-core");
+const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH, headless: true });
+const page = await browser.newPage({ viewport: { width: 1320, height: 780 } });
+const errors = [];
+page.on("pageerror", (err) => errors.push(String(err)));
+page.setDefaultTimeout(5000);
+const route = "http://127.0.0.1:" + (process.env.STRESS_PORT ?? 4494) + "/ui/index.html?stress=1&size=smoke";
+const pg = page.locator("#mode-view-playground");
+const rows = page.locator("#queue-rows [data-job-id]:visible");
+const active = pg.locator('.pg-clip-pill-btn[aria-selected="true"]');
+const pgButton = (name) => pg.getByRole("button", { name, exact: typeof name === "string" });
+const requests = () => page.evaluate(() => window.pgAudit.requests);
+async function mode(name) {
+  await page.locator('[data-tab-mode="' + name + '"]').first().click();
+  await page.locator('[data-tab-mode="' + name + '"][aria-selected=true]').first().waitFor();
+}
+async function select(name, label) {
+  await pgButton(name).click();
+  await page.getByRole("listbox").getByRole("option", { name: label, exact: true }).click();
+}
+async function forward(index, viaModal) {
+  const row = rows.nth(index);
+  const path = await row.locator(".job-name").getAttribute("title");
+  await row.click({ button: "right" });
+  if (viaModal) {
+    await page.getByRole("menuitem", { name: /Forward/ }).first().click();
+    await page.locator(".modal-box:visible").getByRole("button", { name: /Open (originals )?in Playground/ }).click();
+  } else {
+    await page.getByRole("menuitem", { name: "Send to Playground", exact: true }).click();
+  }
+  await pg.waitFor();
+  assert.equal(await active.getAttribute("title"), path);
+  assert.equal(await pg.locator(".pg-clip-pill-btn").count(), 1);
+  assert.equal(await pg.getByRole("dialog").count(), 0);
+  return path;
+}
+await page.route("**/stress/mock-tauri.js", async (intercept) => {
+  const response = await intercept.fetch();
+  const call = `
+    const a = window.pgAudit ??= { requests: [], canceled: 0, forwards: 0, unavailable: false };
+    if (command === "get_snapshot") {
+      snapshot.named_presets = [{ id: "movie", name: "Archive film", playground_only: true,
+        recipe: { ...recipe, crf: 26, ten_bit: false, effort: "fast", max_height: 720, container: "mkv",
+          denoise_filter: "off", video_transform: "none", preset_name: "Archive film", aq_mode: 3,
+          custom_flags: "-metadata title=untouched", compat_overrides: { selected_video_stream: 1 } } }];
+      return snapshot;
+    }
+    if (command === "playground_get_session") return null;
+    if (command === "forward_resources_to_tab") { ++a.forwards; throw Error("Unexpected new tab"); }
+    if (command === "playground_probe_source") {
+      if (a.unavailable) throw Error("Synthetic offline source");
+      return { path: args.sourcePath, name: args.sourcePath.split("/").pop(), duration_secs: 40,
+        width: 1280, height: 720, size_bytes: 1000, codec: "h264" };
+    }
+    if (command === "playground_start_run") {
+      if (!args.req || "request" in args) throw Error("Expected Rust argument req");
+      const r = structuredClone(args.req);
+      a.requests.push(r);
+      const n = r.mode === "presets" ? r.presets.length :
+        [r.axis_a, r.axis_b, ...r.extra_axes].filter(Boolean).reduce((n, x) => n*x.values.length, 1);
+      const run = {
+        session_id: "session-" + a.requests.length, source_path: r.source_path,
+        source_name: r.source_path.split("/").pop(), source_bytes: 1000, duration_secs: r.duration_secs,
+        source_duration_secs: 40, start_secs: r.start_secs, mode: r.mode, status_message: "Starting",
+        running: true, canceled: false, completed_count: 0, total_count: n, error: null, variants: [],
+      };
+      a.finish = (cancel = false) => {
+        a.previous = run;
+        fire("playground_updated", { ...run, running: false, canceled: cancel, completed_count: n,
+          variants: [{ id: "v-0", index: 0, label: "Synthetic", recipe: r.base_recipe,
+            status: cancel ? "canceled" : "ready", playback_rel_path: null }] });
+      };
+      a.replayPrevious = () => fire("playground_updated", { ...a.previous, running: false });
+      fire("playground_updated", run);
+      if (a.eventFirst) a.finish();
+      if (a.delay) await new Promise((r) => setTimeout(r, a.delay));
+      return run;
+    }
+    if (command === "playground_cancel_run") { ++a.canceled; a.finish(true); return true; }
+  `;
+  const body = (await response.text()).replace("smoke: 1000", "smoke: 24")
+    .replace('    if (command === "get_snapshot") return snapshot;', call);
+  assert(body.includes("pgAudit"));
+  await intercept.fulfill({ response, body });
+});
+try {
+  await page.goto(route);
+  await rows.first().waitFor();
+  const first = await forward(0, false);
+  await mode("encode");
+  const second = await forward(1, true);
+  assert.notEqual(first, second);
+  assert.equal(await page.evaluate(() => window.pgAudit.forwards), 0);
+  assert.equal(await page.locator(".toast:visible").count(), 0);
+  const picker = pgButton(/Pick from Video List/);
+  await picker.click();
+  const dialog = pg.getByRole("dialog", { name: "Pick Videos from Video List" });
+  await dialog.waitFor();
+  assert.equal(await dialog.locator(".pg-picker-card").count(), 24);
+  assert(await dialog.getByRole("searchbox").evaluate((el) => el === document.activeElement));
+  await dialog.locator(".pg-picker-card").first().click();
+  await dialog.getByRole("button", { name: /Add to Playground/ }).click();
+  assert.equal(await active.getAttribute("title"), first);
+  assert.equal(await pg.locator(".pg-clip-pill-btn").count(), 2);
+  assert(await picker.evaluate((el) => el === document.activeElement));
+  console.log("PASS: direct and modal Forward activate the exact source in the same queue; independent full-list picker adds a second clip");
+
+  await pg.getByText("Parameterize", { exact: true }).click();
+  await select("Base preset", "Preset: Archive film");
+  await select("Axis B parameter", "HEVC AQ mode");
+  await pg.getByLabel("Axis B values").fill("1, 3");
+  await pgButton("+ Add parameter").click();
+  const all = pgButton(/Run All Clips/);
+  const perClip = pgButton(/Run Playground/);
+  const count = pg.locator(".pg-experiment-count");
+  assert.match(await count.innerText(), /12 variants × 2 clips = 24 outputs/);
+  await pgButton("+ Add parameter").click();
+  assert(await all.isDisabled() && await perClip.isDisabled());
+  assert.match(await count.innerText(), /Limit: 16/);
+  assert.equal((await requests()).length, 0);
+  await pgButton("Remove Axis D").click();
+  for (const width of [1320, 1080, 820]) {
+    await page.setViewportSize({ width, height: 520 });
+    assert(await pg.locator(".pg-setup-card").evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+    for (const control of [all, perClip, pgButton("Base preset")]) {
+      await control.scrollIntoViewIfNeeded();
+      assert(await control.evaluate((el) => {
+        const r = el.getBoundingClientRect();
+        return el.contains(document.elementFromPoint(r.x + r.width/2, r.y + r.height/2));
+      }), "Sidebar obscured an experiment control at " + width);
+    }
+  }
+  await all.click();
+  await pgButton(/Stop Run/).waitFor();
+  assert.equal((await requests()).length, 1);
+  await pg.getByLabel("Axis A values").fill("11");
+  await pg.locator(".pg-clip-pill-btn").nth(1).click();
+  await page.evaluate(() => window.pgAudit.finish());
+  await page.waitForFunction(() => window.pgAudit.requests.length === 2);
+  const [a, b] = await requests();
+  assert.deepEqual(a.batch_source_paths, [second, first]);
+  assert.deepEqual(b, { ...a, source_path: first });
+  assert.equal(a.source_path, second);
+  assert.deepEqual(a.axis_a, { kind: "crf", values: ["18", "22", "26"] });
+  assert.deepEqual(a.axis_b, { kind: "hevc_aq", values: ["1", "3"] });
+  assert.equal(a.extra_axes[0].kind, "ten_bit");
+  assert.equal(a.base_recipe.container, "mkv");
+  assert.equal(a.base_recipe.max_height, 720);
+  assert.equal(a.base_recipe.compat_overrides.selected_video_stream, 1);
+  assert.equal(a.base_recipe.custom_flags, "-metadata title=untouched");
+  await page.evaluate(() => window.pgAudit.replayPrevious());
+  await pgButton(/Stop Run/).waitFor();
+  await page.evaluate(() => window.pgAudit.finish());
+  await all.waitFor();
+  assert.equal(await pg.locator(".pg-clip-dot.is-ready").count(), 2);
+  console.log("PASS: saved preset, 3 axes, 3 values, 2 frozen requests; over-limit blocked, stale event ignored, per-clip results");
+
+  await pg.locator('[aria-label="Base Codec"]').getByText("AV1", { exact: true }).click();
+  await select("Axis A parameter", "AV1 Film Grain");
+  await page.evaluate(() => { window.pgAudit.delay = 200; });
+  await all.click();
+  await pgButton(/Stop Run/).click();
+  await all.waitFor();
+  assert.equal((await requests()).length, 3);
+  const av1 = (await requests())[2];
+  assert.equal(av1.base_recipe.codec, "av1");
+  assert.equal(av1.base_recipe.max_height, 720);
+  assert.equal(av1.axis_a.kind, "film_grain");
+  assert.equal(await page.evaluate(() => window.pgAudit.canceled), 1);
+  await page.evaluate(() => { window.pgAudit.delay = 0; window.pgAudit.eventFirst = true; });
+  await all.click();
+  await page.waitForFunction(() => window.pgAudit.requests.length === 5);
+  await all.waitFor();
+  assert.equal(await pg.locator(".pg-clip-dot.is-ready").count(), 2);
+  console.log("PASS: AV1-specific sweep, stop during startup skips subsequent clips, terminal events preceding invoke resolution");
+
+  await page.setViewportSize({ width: 1320, height: 780 });
+  const effort = pgButton("Base effort");
+  await effort.focus();
+  await effort.press("ArrowDown");
+  assert.equal(await effort.innerText(), "6");
+  await picker.click();
+  await dialog.getByRole("button", { name: /Select All/ }).click();
+  await dialog.getByRole("button", { name: /Add to Playground/ }).click();
+  assert.match(await count.innerText(), /24 clips = 144 outputs/);
+  assert(await all.isDisabled() && await perClip.isEnabled());
+  assert.equal((await requests()).length, 5);
+  console.log("PASS: encoder-specific keyboard selection, 24-clip batch blocked without clipping or disabling Run Current");
+
+  await page.evaluate(() => { window.pgAudit.unavailable = true; });
+  await mode("encode");
+  await forward(1, false);
+  await pg.getByRole("alert").filter({ hasText: "Synthetic offline source" }).waitFor();
+  assert(await perClip.isDisabled());
+  assert.deepEqual(errors, []);
+  console.log("PASS: unavailable source remains visible, warned and not silently replaced by another file");
+} catch (err) {
+  console.error(errors.slice(-3), await pg.innerText().then((text) => text.slice(0, 500), () => ""));
+  throw err;
+} finally {
+  await browser.close();
+}
