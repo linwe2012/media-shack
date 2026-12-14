@@ -211,6 +211,9 @@ pub(crate) fn verify_with_cancel(
                 mismatches.push("Tolerant decode produced 0s output duration".to_string());
             }
         }
+        if recipe.family == PresetFamily::Archive && crate::planner::overrides_video_timing(recipe) {
+            mismatches.push(crate::planner::TIMING_OVERRIDE_MESSAGE.into());
+        }
         if mismatches.is_empty() && recipe.family == PresetFamily::Archive {
             match coverage::inspect(
                 ffprobe_path,
@@ -452,6 +455,9 @@ pub(crate) fn require_existing_coverage(
 ) -> Result<(), String> {
     if !needs_coverage(job) {
         return Ok(());
+    }
+    if crate::planner::overrides_video_timing(&job.recipe) {
+        return Err(crate::planner::TIMING_OVERRIDE_MESSAGE.into());
     }
     let ffprobe =
         ffprobe.ok_or("ffprobe is required to verify legacy video coverage; original kept")?;

@@ -433,7 +433,11 @@ pub(crate) fn verified_restart(
     gap: &Interruption,
     cancel: &AtomicBool,
 ) -> Result<i64, String> {
+    let mut error = None;
     for &seek in &gap.seek_candidates {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Video verification canceled".into());
+        }
         let end = gap.start.max(seek) + SECOND;
         let interval = format!("{:.6}%+{:.6}", seconds(seek), seconds(end - seek));
         let required = (end - SECOND / 2).min(gap.last - 2_000);
@@ -475,12 +479,20 @@ pub(crate) fn verified_restart(
                     && last.is_some_and(|t| t >= required)
                     && count >= 3)
             },
-        )?;
-        if ok {
-            return Ok(seek);
+        );
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Video verification canceled".into());
+        }
+        match ok {
+            Ok(true) => return Ok(seek),
+            Ok(false) => {}
+            // A damaged pre-roll is exactly why the next candidate, on the
+            // far side of the break, needs its own fresh decoder.
+            Err(reason) => error = Some(format!(" at {:.3}s: {reason}", seconds(seek))),
         }
     }
-    Err("No indexed seek near the interruption produced independently verified video; original kept".into())
+    Err(format!("No indexed seek near the interruption produced independently verified video{}; original kept",
+        error.unwrap_or_default()))
 }
 
 #[cfg(test)]
@@ -561,6 +573,47 @@ mod tests {
         out.audio_end = src.audio_end;
         out.audio_broken = true;
         assert!(compare(&src, &out, true).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn corrupt_pre_roll_does_not_suppress_a_later_clean_seek() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ms-video-seek-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("fake-probe");
+        std::fs::write(
+            &path,
+            r#"#!/bin/sh
+case "$*" in
+  *1.000000%*) exit 1 ;;
+  *2.000000%*) echo 'best_effort_timestamp_time=N/A' ;;
+  *3.000000%*) printf 'best_effort_timestamp_time=%s
+' 3.0 3.3 3.6 ;;
+  *) exit 2 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let gap = Interruption {
+            message: String::new(),
+            review_only: false,
+            seek_candidates: vec![SECOND, 2 * SECOND, 3 * SECOND],
+            start: 2 * SECOND,
+            last: 8 * SECOND,
+        };
+        let cancel = AtomicBool::new(false);
+        assert_eq!(
+            verified_restart(&path, &path, &gap, &cancel).unwrap(),
+            3 * SECOND
+        );
+        cancel.store(true, Ordering::Relaxed);
+        assert!(verified_restart(&path, &path, &gap, &cancel)
+            .unwrap_err()
+            .contains("canceled"));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[cfg(unix)]

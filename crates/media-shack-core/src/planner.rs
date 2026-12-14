@@ -559,6 +559,23 @@ pub fn build_video_filter_chain(
     }
 }
 
+// A custom CFR or frame-generating filter can synthesize the missing PTS.
+// Only check custom tokens: the planner's own processing chain does not
+// synthesize frames, and strict/remux workflows retain their existing flags.
+pub(crate) fn overrides_video_timing(recipe: &EncodeRecipe) -> bool {
+    recipe.parsed_custom_flags().iter().any(|token| {
+        let arg = token.trim_start_matches('-').trim_start_matches('/');
+        let name = arg.split([':', '=']).next().unwrap_or("");
+        token.starts_with('-') && matches!(name,
+            "r" | "fps_mode" | "vsync" | "vf" | "filter_complex" | "filter_complex_script"
+            | "filter_script" | "lavfi" | "framerate")
+            || (token.starts_with('-') && name == "filter" && !arg.starts_with("filter:a"))
+    })
+}
+
+pub(crate) const TIMING_OVERRIDE_MESSAGE: &str =
+    "Remove custom frame-rate, sync or video-filter flags: tolerant verification needs original video timestamps.";
+
 pub fn build_track_plan(
     input_path: &Path,
     probe: &ProbeResult,
@@ -1113,6 +1130,19 @@ pub fn build_track_plan(
         }
     }
 
+    let tolerant_decode = recipe.tolerant_decode || requires_tolerant_decode(input_path, probe);
+    if tolerant_decode && recipe.family == PresetFamily::Archive && overrides_video_timing(recipe) {
+        issues.push(CompatIssue {
+            kind: CompatIssueKind::UnsupportedVideoFeature,
+            stream_index: None,
+            summary: "Custom flags can conceal missing video".into(),
+            details: TIMING_OVERRIDE_MESSAGE.into(),
+            can_use_mkv: false,
+            can_remux: false,
+            can_opt_in_fallback: false,
+            fallback_description: None,
+        });
+    }
     let is_ready = issues.is_empty();
     let has_omitted_tracks = tracks.iter().any(|t| t.causes_omission);
     let has_approved_conversions = tracks.iter().any(|t| {
@@ -1149,7 +1179,6 @@ pub fn build_track_plan(
         }
     });
 
-    let tolerant_decode = recipe.tolerant_decode || requires_tolerant_decode(input_path, probe);
     let muxer = recipe.container.muxer().to_string();
     let argv = assemble_ffmpeg_argv(
         input_path,
@@ -2443,6 +2472,17 @@ mod fgs_denoise_tests {
         assert_eq!(indeo_plan.argv[mer_idx + 1], "1.0");
         let fps_idx2 = indeo_plan.argv.iter().position(|a| a == "-fps_mode:v:0").unwrap();
         assert_eq!(indeo_plan.argv[fps_idx2 + 1], "vfr");
+        for flags in ["-fps_mode:v:0 cfr", "-r 30", "-vsync 1", "-vf fps=30", "-filter:v:0 'fps=24'"] {
+            let mut custom = recipe.clone();
+            custom.custom_flags = Some(flags.into());
+            let blocked = build_track_plan(Path::new("/tmp/old.avi"), &indeo_probe,
+                &custom, &CompatOverrides { force_override_gates: true, ..Default::default() });
+            assert!(!blocked.is_ready);
+            assert!(blocked.issues.iter().any(|i| i.details == TIMING_OVERRIDE_MESSAGE));
+        }
+        let mut benign = recipe.clone();
+        benign.custom_flags = Some("-metadata title=unchanged -filter:a volume=1".into());
+        assert!(!overrides_video_timing(&benign));
     }
 
     #[test]
