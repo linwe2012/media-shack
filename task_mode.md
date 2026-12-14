@@ -54,7 +54,7 @@ Check `.dev-executor/heartbeat` (Unix epoch updated every second) and `.dev-exec
    CWD=.
    CMD=cargo build --release -p media-shack-gpui
    ```
-   - **Allowlisted commands**: `cargo`, `npm`, `gh`, `df`, `du`, `ls`, safe `git` subcommands (`status`, `log`, `diff`, `show`, `branch`, `rev-parse`, `describe`, `remote`, `ls-files`, `shortlog`, `blame`, `cat-file`, `ls-tree`, `rev-list`, `merge-base`, `fetch`, `add`, `commit`, `pull`, `push`, `tag`, `stash`, `merge`, `rebase`, `cherry-pick`, `restore`, `switch`, `checkout`), and `release` (when `ALLOW_RELEASE=1`).
+   - **Allowlisted commands**: `cargo`, `npm`, `gh`, `ffmpeg`, `ffprobe`, `df`, `du`, `ls`, safe `git` subcommands (`status`, `log`, `diff`, `show`, `branch`, `rev-parse`, `describe`, `remote`, `ls-files`, `shortlog`, `blame`, `cat-file`, `ls-tree`, `rev-list`, `merge-base`, `fetch`, `add`, `commit`, `pull`, `push`, `tag`, `stash`, `merge`, `rebase`, `cherry-pick`, `restore`, `switch`, `checkout`), and `release` (when `ALLOW_RELEASE=1`).
 
 3. **Background Queue (`.dev-executor/background/<id>.req`)** — non-blocking long-running GUI apps and dev servers (`BACKGROUND_QUEUE=1`, `AUTO_RESTART_SUPPORTED=1`). **Preferred way to launch or relaunch the GPUI app:**
    ```text
@@ -69,7 +69,7 @@ Check `.dev-executor/heartbeat` (Unix epoch updated every second) and `.dev-exec
    - **Stop**: Write `.dev-executor/background/gpui-dev.req` with `ID=gpui-dev` and `CMD=stop`.
 
 - **Blocked shell metacharacters** (`EXIT_CODE=126`): `;`, `|`, `&`, `` ` ``, `$(`, `>`, `<`. **Watch out for `&` in release notes or commit messages** — write `and` instead of `&`.
-- **Default `CWD`**: `src-tauri` for `cargo`, `.` for `npm`, `gh`, `git`, `df`, `du`, `ls`, and `release`. Any `CWD` must be inside the repo root.
+- **Default `CWD`**: `src-tauri` for `cargo`, `.` for `npm`, `gh`, `git`, `ffmpeg`, `ffprobe`, `df`, `du`, `ls`, and `release`. Any `CWD` must be inside the repo root.
 
 ### Step 3: Poll and read your own isolated response
 1. Poll **`.dev-executor/responses/<id>.state`** until it contains `done id=<id> exit=<code>`.

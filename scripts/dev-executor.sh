@@ -64,6 +64,7 @@ Allowed executables (sequential queue):
   - npm        (default CWD: repo root)
   - gh         (default CWD: repo root)
   - git        (safe subcommands only; default CWD: repo root)
+  - ffmpeg     (default CWD: repo root)
   - read-only diagnostics: df, du, ls, stat, file, wc, head, tail (non-follow),
     grep, rg, ps, pgrep, lsof, uptime, uname, sw_vers, mount (no args),
     smbutil (statshares|status), ffprobe
@@ -669,7 +670,7 @@ for p in parts:
     fi
   else
     case "$bin" in
-      cargo|gh|npm)
+      cargo|gh|npm|ffmpeg)
         if ! command -v "$bin" >/dev/null 2>&1; then
           write_error_response "$req_id" "$req_cmd" "Executable '$bin' not found in host PATH." "$queue_mode"
           return 0
@@ -747,7 +748,7 @@ for p in parts:
         req_cwd="."
         ;;
       *)
-        local allowed_list="cargo, npm, gh, git, dev-app, read-only diagnostics (df/du/ls/stat/file/wc/head/tail/grep/rg/ps/pgrep/lsof/uptime/uname/sw_vers/mount/smbutil/ffprobe)"
+        local allowed_list="cargo, npm, gh, git, ffmpeg, dev-app, read-only diagnostics (df/du/ls/stat/file/wc/head/tail/grep/rg/ps/pgrep/lsof/uptime/uname/sw_vers/mount/smbutil/ffprobe)"
         [[ "$ALLOW_RELEASE" -eq 1 ]] && allowed_list="$allowed_list, release"
         write_error_response "$req_id" "$req_cmd" "Executable '$bin' is not on the allowlist (allowed: $allowed_list)." "$queue_mode"
         return 0
@@ -1085,8 +1086,8 @@ printf 'idle\n' > "$STATE_FILE"
 } > "$CAPABILITIES_FILE"
 date '+%s' > "$HEARTBEAT_FILE"
 
-ALLOWED_DISPLAY="cargo, npm, gh, git, dev-app, read-only diagnostics"
-[[ "$ALLOW_RELEASE" -eq 1 ]] && ALLOWED_DISPLAY="cargo, npm, gh, git, dev-app, read-only diagnostics, release"
+ALLOWED_DISPLAY="cargo, npm, gh, git, ffmpeg, dev-app, read-only diagnostics"
+[[ "$ALLOW_RELEASE" -eq 1 ]] && ALLOWED_DISPLAY="cargo, npm, gh, git, ffmpeg, dev-app, read-only diagnostics, release"
 
 echo "Media Shack dev-executor started (PID $$)"
 echo "  Sequential queue : $REQUESTS_DIR/<id>.req ($ALLOWED_DISPLAY)"

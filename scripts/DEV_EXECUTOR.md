@@ -11,7 +11,7 @@ All runtime files live under `.dev-executor/` (gitignored).
 Open a terminal in the repo root and run:
 
 ```bash
-./scripts/dev-executor.sh        # cargo + npm + gh + safe git + df/du/ls
+./scripts/dev-executor.sh        # cargo + npm + gh + ffmpeg + safe git + df/du/ls
 ./scripts/dev-executor.sh -a     # also allow 'release' (runs ./scripts/release.sh)
 ./scripts/dev-executor.sh -a -s  # also auto-launch GPUI + Tauri apps in background (--release, auto-restart)
 ```
@@ -81,7 +81,7 @@ Re-submitting `ID=gpui-dev` cleanly replaces the previous window. Check `.dev-ex
 
 Defaults:
 - `ID`: filename stem (for `.req` files) or auto-generated timestamp if omitted.
-- `CWD`: `src-tauri` for `cargo`, repo root (`.`) for `npm`, `gh`, `git`, `df`, `du`, `ls`, and `release`. Any `CWD` must be a directory inside the repository root.
+- `CWD`: `src-tauri` for `cargo`, repo root (`.`) for `npm`, `gh`, `git`, `ffmpeg`, `df`, `du`, `ls`, and `release`. Any `CWD` must be a directory inside the repository root.
 
 The executor atomically moves each `.req` file out of the queue directory as soon as it is dispatched.
 
@@ -108,7 +108,7 @@ EXIT_CODE=0
 ## Allowed Commands & Security Guardrails
 
 ### Sequential Queue (`.dev-executor/requests/`)
-- **Allowlisted executables:** `cargo`, `npm`, `gh`, safe `git` subcommands, `dev-app` (runs `./scripts/dev-app.sh`), `df`, `du`, `ls`, plus `release` (only when started with `-a` / `--allow-release`). Any other command is rejected with `EXIT_CODE=126`.
+- **Allowlisted executables:** `cargo`, `npm`, `gh`, safe `git` subcommands, `ffmpeg`, `dev-app` (runs `./scripts/dev-app.sh`), `df`, `du`, `ls`, `ffprobe`, plus `release` (only when started with `-a` / `--allow-release`). Any other command is rejected with `EXIT_CODE=126`.
 - **Safe `git` subcommands:** `status`, `log`, `diff`, `show`, `branch`, `rev-parse`, `describe`, `remote`, `ls-files`, `shortlog`, `blame`, `cat-file`, `ls-tree`, `rev-list`, `merge-base`, `fetch`, `add`, `commit`, `pull`, `push`, `tag`, `stash`, `merge`, `rebase`, `cherry-pick`, `restore`, `switch`, `checkout`.
   - Destructive flags are blocked: force/delete pushes (`push -f`, `--force`, `--force-with-lease`, `--delete`, `:ref`), tag deletion (`tag -d` / `--delete`), force branch deletion (`branch -D`), and destructive commands (`reset`, `clean`, `filter-branch`, `config`, `gc`).
 
