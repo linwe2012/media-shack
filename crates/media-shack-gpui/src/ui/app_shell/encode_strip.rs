@@ -1,3 +1,4 @@
+use crate::ui::components::motion::{Entrance, Motion};
 use gpui_kit::component::Sizable;
 use super::helpers::*;
 use super::state::*;
@@ -150,7 +151,8 @@ impl MediaShackApp {
                                             Palette::accent_text(),
                                         ))
                                     })
-                            })),
+                            }))
+                            .enter("ms-metrics-menu", Motion::Menu),
                     )
                     .with_priority(1),
                 )
@@ -288,7 +290,8 @@ impl MediaShackApp {
                                         },
                                     ))
                                     .child(label)
-                            })),
+                            }))
+                            .enter("ms-columns-menu", Motion::Menu),
                     )
                     .with_priority(1),
                 )

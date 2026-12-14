@@ -3,6 +3,7 @@ mod cache;
 mod intelligence;
 mod updates_tools;
 
+use crate::ui::components::motion::{Entrance, Motion};
 use super::MediaShackApp;
 use crate::ui::components::lucide_icon;
 use crate::ui::theme::Palette;
@@ -232,7 +233,8 @@ impl Render for SettingsView {
                             .child(self.render_cache_card(&app_entity, cx))
                             .child(self.render_privacy_llm_card(&app_entity, cx))
                             .child(self.render_vision_face_card(&app_entity, cx))
-                            .child(self.render_ocr_review_card(&app_entity, cx)),
+                            .child(self.render_ocr_review_card(&app_entity, cx))
+                            .enter("ms-settings-cards", Motion::Card),
                     )
                     .overflow_y_scrollbar(),
             )

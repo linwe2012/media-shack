@@ -34,7 +34,9 @@ pub fn available(cx: &App) -> bool {
 
 fn features(tabular: bool) -> FontFeatures {
     let mut tags: Vec<_> = ["cv02", "cv03", "cv04", "cv11", "ss01"]
-        .into_iter().map(|tag| (tag.to_owned(), 1)).collect();
+        .into_iter()
+        .map(|tag| (tag.to_owned(), 1))
+        .collect();
     if tabular {
         tags.push(("tnum".into(), 1));
     }
