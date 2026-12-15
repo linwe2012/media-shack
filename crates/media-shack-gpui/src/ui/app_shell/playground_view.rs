@@ -796,6 +796,9 @@ impl MediaShackApp {
     }
 
     pub(in crate::ui) fn playground_browse_source(&mut self, cx: &mut Context<Self>) {
+        if self.block_test_file_access(cx) {
+            return;
+        }
         let owner = self.active_queue_id();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,

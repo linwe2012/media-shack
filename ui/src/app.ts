@@ -9,7 +9,7 @@ import type { BatchResolveResult, CleanupCandidate, DedupeProgress, FileBatchPro
 import type { FrameComparison } from "./preview/preview-types";
 import type { EncodeRecipe, RecoveryProgress, TabDedupeGroup } from "./app-domain";
 import { MODES as MODE_META, type WorkspaceMode } from "./chrome/modes";
-import { chromeState, defaultActions, showToast, type ModalBody, type ModalButton } from "./chrome/chrome.svelte";
+import { chromeState, defaultActions, desktopFileDialog, showToast, type ModalBody, type ModalButton } from "./chrome/chrome.svelte";
 import { emitAppEvent, onAppEvent } from "./chrome/events";
 import { settingsView, updateSettingsView, type SettingsModelDownloadProgress, type TagSuggestionRecord } from "./settings-view.svelte";
 import { encodingProgressPct, formatBytes as fmtBytes, formatDuration as fmtDuration } from "./format-media";
@@ -81,7 +81,8 @@ import { createSidebarController } from "./controllers/sidebar";
 import { createStatsController } from "./controllers/stats";
 
 export function startApp() {
-  const { core, event, dialog, window: tauriWindow } = window.__TAURI__;
+  const { core, event, window: tauriWindow } = window.__TAURI__;
+  const dialog = desktopFileDialog();
   const invoke = core.invoke;
   function $<T extends HTMLElement = HTMLElement>(id: string): T | null {
     return document.getElementById(id) as T | null;
@@ -3228,7 +3229,17 @@ export function startApp() {
   };
 
   // Drag & Drop into active Resource Tab
-  tauriWindow.getCurrentWindow().onDragDropEvent((ev) => {
+  if (window.__MEDIA_SHACK_UI_TEST__) {
+    // Native drops are off; prevent default WebView file navigation too.
+    for (const type of ["dragover", "drop"]) {
+      window.addEventListener(type, event => {
+        if ((event as DragEvent).dataTransfer?.types.includes("Files")) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+        }
+      }, true);
+    }
+  } else tauriWindow.getCurrentWindow().onDragDropEvent((ev) => {
     if (ev.payload.type === "over") $("empty-drop-state").classList.add("drag-over");
     else if (ev.payload.type === "leave") $("empty-drop-state").classList.remove("drag-over");
     else if (ev.payload.type === "drop") {

@@ -97,11 +97,15 @@ pub fn install_unhandled_exception_logger(log_path: &Path) {
 }
 
 /// Resolves the application data directory with consistent precedence across frontends:
+/// 0. A private test window, when explicitly requested (cannot be overridden).
 /// 1. `MEDIA_SHACK_DATA_DIR` environment variable (if set and non-empty).
 /// 2. Portable `data/` folder next to the executable when `portable.flag`, `portable.txt`,
 ///    or an existing `data/` directory is present.
 /// 3. `default_base` (or `$TMPDIR/media-shack` fallback), suffixed with `-dev` in debug builds.
 pub fn resolve_app_data_dir(default_base: Option<PathBuf>) -> PathBuf {
+    if let Some(path) = crate::ui_test_window::data_dir() {
+        return path.to_path_buf();
+    }
     if let Some(custom) = std::env::var_os("MEDIA_SHACK_DATA_DIR") {
         let p = PathBuf::from(custom);
         if !p.as_os_str().is_empty() {
@@ -182,6 +186,9 @@ pub fn normalize_windows_explorer_path(path: &Path) -> String {
 }
 
 pub fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
+    if crate::ui_test_window::is_active() {
+        return Err(crate::ui_test_window::TEST_ONLY.into());
+    }
     if !path.exists() {
         return Err(format!("File not found on disk: {}", path.display()));
     }
@@ -224,6 +231,9 @@ pub fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
 }
 
 pub fn open_in_default_player(path: &Path) -> Result<(), String> {
+    if crate::ui_test_window::is_active() {
+        return Err(crate::ui_test_window::TEST_ONLY.into());
+    }
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("open")

@@ -925,7 +925,10 @@ impl SettingsView {
                                                     "st-loc-ffmpeg",
                                                     "Locate FFmpeg…",
                                                     false,
-                                                    self.app_listener_shell(cx, |_this, _, _, cx| {
+                                                    self.app_listener_shell(cx, |this, _, _, cx| {
+                                                        if this.block_test_file_access(cx) {
+                                                            return;
+                                                        }
                                                         let rx = cx.prompt_for_paths(PathPromptOptions {
                                                             files: true,
                                                             directories: false,
@@ -960,7 +963,10 @@ impl SettingsView {
                                                     "st-loc-ffprobe",
                                                     "Locate ffprobe…",
                                                     false,
-                                                    self.app_listener_shell(cx, |_this, _, _, cx| {
+                                                    self.app_listener_shell(cx, |this, _, _, cx| {
+                                                        if this.block_test_file_access(cx) {
+                                                            return;
+                                                        }
                                                         let rx = cx.prompt_for_paths(PathPromptOptions {
                                                             files: true,
                                                             directories: false,

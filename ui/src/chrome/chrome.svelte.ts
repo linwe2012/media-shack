@@ -544,3 +544,14 @@ export function showToast(message: string, tone = "info", action: ToastAction | 
     setTimeout(() => dismissToast(id), action ? 6500 : 5000);
   }
 }
+
+// Private test windows never register the native dialog plugin. Even a
+// canceled picker can reveal real Recents and directory contents.
+export function desktopFileDialog(): Window["__TAURI__"]["dialog"] {
+  if (!window.__MEDIA_SHACK_UI_TEST__) return window.__TAURI__.dialog;
+  const blocked = async () => {
+    showToast("UI Test uses only synthetic clips. Open a normal window to use external files.", "warn");
+    return null;
+  };
+  return { open: blocked, save: blocked };
+}

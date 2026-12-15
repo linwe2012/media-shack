@@ -181,8 +181,15 @@ pub fn set_app_icon_theme(theme: &str) {
     }
 }
 
+fn startup_log(name: &str) -> std::path::PathBuf {
+    media_shack_core::ui_test_window::data_dir()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(name)
+}
+
 fn crash_log_path() -> std::path::PathBuf {
-    std::env::temp_dir().join("media-shack-gpui-crash.log")
+    startup_log("media-shack-gpui-crash.log")
 }
 
 fn install_crash_handlers() {
@@ -230,7 +237,7 @@ fn fatal_exit(context: &str, err: &dyn std::fmt::Display) -> ! {
     let log_path = crash_log_path();
     let _ = std::fs::write(&log_path, format!("{msg}\n"));
     let _ = std::fs::write(
-        std::env::temp_dir().join("media-shack-gpui-startup.log"),
+        startup_log("media-shack-gpui-startup.log"),
         format!("{msg}\n"),
     );
     let dialog_msg = format!("{msg}\n\nLog written to:\n{}", log_path.display());
@@ -466,6 +473,11 @@ fn main() {
         std::process::exit(code);
     }
 
+    let mut test_window = media_shack_core::ui_test_window::UiTestWindow::from_args(&args, "GPUI")
+        .unwrap_or_else(|e| {
+            platform::show_fatal_error("Media Shack UI Test", &e);
+            std::process::exit(2);
+        });
     install_crash_handlers();
 
     let (app_data_dir, instance_lock) = Backend::acquire_startup_lock()
@@ -479,6 +491,23 @@ fn main() {
 
             set_app_icon_theme("auto");
 
+            let title = test_window
+                .as_ref()
+                .map(|test| test.title.clone())
+                .unwrap_or_else(|| "Media Shack".to_string());
+            if test_window.is_some() {
+                cx.on_window_closed(|cx, _| {
+                    if cx.windows().is_empty() {
+                        cx.quit();
+                    }
+                })
+                .detach();
+                cx.on_app_quit(move |_| {
+                    let guard = test_window.take();
+                    async move { drop(guard) }
+                })
+                .detach();
+            }
             let initial_bg = Palette::desired_window_background();
             let bounds = Bounds::centered(None, size(px(1200.0), px(760.0)), cx);
             let options = WindowOptions {
@@ -489,7 +518,7 @@ fn main() {
                 // Keep native traffic lights, tiling and window movement enabled.
                 app_owns_titlebar_drag: cfg!(target_os = "macos"),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Media Shack".into()),
+                    title: Some(title.into()),
                     appears_transparent: true,
                     traffic_light_position: if cfg!(target_os = "macos") {
                         Some(point(px(12.0), px(12.0)))

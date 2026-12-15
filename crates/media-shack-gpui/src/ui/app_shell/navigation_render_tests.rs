@@ -857,3 +857,86 @@ fn playground_picker_keeps_full_cards_and_selection_for_large_tabs() {
     drop(backend);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn native_private_ui_launch_shows_only_synthetic_tabs_and_blocks_file_access() {
+    // Activation is process-wide by design. Never alter the caller's environment,
+    // test other cases with private mode enabled, or consult a real app profile.
+    const CHILD: &str = "MS_TEST_PRIVATE_GPUI";
+    if std::env::var_os(CHILD).is_none() {
+        let temp = std::env::temp_dir().join(format!("ms-decoy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&temp).unwrap();
+        std::fs::write(temp.join("media_shack.db"), b"not an app profile").unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "ui::app_shell::navigation_render_tests::native_private_ui_launch_shows_only_synthetic_tabs_and_blocks_file_access", "--nocapture"])
+            .env("MEDIA_SHACK_DATA_DIR",&temp)
+            .env(CHILD,"1")
+            .output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(String::from_utf8_lossy(&result.stderr).contains("PASS: isolated GPUI"));
+        assert_eq!(std::fs::read_dir(&temp).unwrap().count(), 1);
+        assert_eq!(
+            std::fs::read(temp.join("media_shack.db")).unwrap(),
+            b"not an app profile"
+        );
+        std::fs::remove_dir_all(temp).unwrap();
+        return;
+    }
+    use media_shack_core::ui_test_window::{UiTestWindow, TEST_ONLY};
+    let guard = UiTestWindow::from_args(
+        &["media-shack-gpui".into(), "--ui-test-window".into()],
+        "GPUI",
+    )
+    .unwrap()
+    .unwrap();
+    assert!(guard.title.starts_with("Media Shack UI Test - GPUI - "));
+    let (state, lock) = Backend::acquire_startup_lock().unwrap();
+    let root = state.parent().unwrap().to_path_buf();
+    let backend = Backend::start_with_lock(state, lock).unwrap();
+    let mut context = TestAppContext::build(TestDispatcher::new(0), None);
+    context.update(|cx| {
+        gpui_kit::init(cx);
+        crate::ui::theme::apply_warm_charcoal_theme(cx);
+    });
+    let mut mounted = None;
+    let (_, cx) = context.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MediaShackApp::new(backend.clone(), window, cx));
+        mounted = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = mounted.unwrap();
+    let draw = |cx: &mut gpui_kit::VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    cx.simulate_resize(size(px(1200.), px(760.)));
+    draw(cx);
+    view.update(cx, |app, cx| {
+        assert_eq!(app.active_tab().unwrap().name, "UI Test · 226 clips");
+        let rows = app.active_rows().unwrap();
+        assert_eq!(rows.len(), 226);
+        assert!(rows
+            .iter()
+            .all(|r| std::path::Path::new(&r.source_path).starts_with(root.join("clips"))));
+        app.trigger_add_files(cx);
+        assert_eq!(app.status_message.as_deref(), Some(TEST_ONLY));
+        assert!(app.import_progress.is_none());
+    });
+    for key in ["mode-Playground", "pg-pick-list-btn"] {
+        let bounds = cx
+            .debug_bounds(key)
+            .unwrap_or_else(|| panic!("missing {key}"));
+        cx.simulate_click(bounds.center(), Modifiers::default());
+        draw(cx);
+    }
+    assert!(cx.debug_bounds("pg-picker-card-0").is_some());
+    cx.simulate_input("Synthetic 226");
+    draw(cx);
+    assert!(cx.debug_bounds("pg-picker-card-0").is_some());
+    assert!(cx.debug_bounds("pg-picker-card-1").is_none());
+    eprintln!("PASS: isolated GPUI startup, synthetic tab, blocked file prompt and picker");
+}

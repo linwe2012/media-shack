@@ -187,6 +187,9 @@ impl MediaShackApp {
     }
 
     pub(in crate::ui) fn trigger_add_files(&mut self, cx: &mut Context<Self>) {
+        if self.block_test_file_access(cx) {
+            return;
+        }
         if cfg!(debug_assertions) && !self.settings.ui_settings.allow_external_files {
             self.set_status(
                 "Sandbox Mode is enabled (Dev) — disable Sandbox Mode in Settings or the bottom status bar to load real local files.",
@@ -233,6 +236,9 @@ impl MediaShackApp {
     }
 
     pub(in crate::ui) fn trigger_add_folder(&mut self, cx: &mut Context<Self>) {
+        if self.block_test_file_access(cx) {
+            return;
+        }
         if cfg!(debug_assertions) && !self.settings.ui_settings.allow_external_files {
             self.set_status(
                 "Sandbox Mode is enabled (Dev) — disable Sandbox Mode in Settings or the bottom status bar to load real local files.",

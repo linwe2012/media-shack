@@ -89,7 +89,10 @@ impl MediaShackApp {
             id,
             label,
             false,
-            cx.listener(move |_this, _, _, cx| {
+            cx.listener(move |this, _, _, cx| {
+                if this.block_test_file_access(cx) {
+                    return;
+                }
                 let rx = cx.prompt_for_paths(PathPromptOptions {
                     files: true,
                     directories: false,
@@ -507,7 +510,10 @@ impl MediaShackApp {
                             "btn-tools-select-dir",
                             "Select tools folder…",
                             false,
-                            cx.listener(|_this, _, _, cx| {
+                            cx.listener(|this, _, _, cx| {
+                                if this.block_test_file_access(cx) {
+                                    return;
+                                }
                                 let rx = cx.prompt_for_paths(PathPromptOptions {
                                     files: false,
                                     directories: true,

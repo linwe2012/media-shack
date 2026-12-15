@@ -98,7 +98,10 @@ impl MediaShackApp {
                             "rep-add-ref",
                             "+ Reference Clip…",
                             false,
-                            cx.listener(move |_this, _, _, cx| {
+                            cx.listener(move |this, _, _, cx| {
+                                if this.block_test_file_access(cx) {
+                                    return;
+                                }
                                 let rx = cx.prompt_for_paths(PathPromptOptions {
                                     files: true,
                                     directories: false,
@@ -384,6 +387,9 @@ impl MediaShackApp {
                                 if this.repair_ui.busy_job_id.as_deref() == Some("standalone") {
                                     return;
                                 }
+                                if this.block_test_file_access(cx) {
+                                    return;
+                                }
                                 let rx = cx.prompt_for_paths(PathPromptOptions {
                                     files: true,
                                     directories: false,
@@ -558,6 +564,9 @@ impl MediaShackApp {
                             "Export JSON Manifest…",
                             false,
                             cx.listener(|this, _, _, cx| {
+                                if this.block_test_file_access(cx) {
+                                    return;
+                                }
                                 let rx = cx.prompt_for_new_path(
                                     &this.backend.app_data_dir,
                                     Some("checksum_manifest.json"),
@@ -586,6 +595,9 @@ impl MediaShackApp {
                             "Export SHA-256…",
                             false,
                             cx.listener(|this, _, _, cx| {
+                                if this.block_test_file_access(cx) {
+                                    return;
+                                }
                                 let rx = cx.prompt_for_new_path(
                                     &this.backend.app_data_dir,
                                     Some("checksums.sha256"),
@@ -923,6 +935,9 @@ impl MediaShackApp {
                                     "Export JSON Report…",
                                     false,
                                     cx.listener(move |this, _, _, cx| {
+                                        if this.block_test_file_access(cx) {
+                                            return;
+                                        }
                                         let rx = cx.prompt_for_new_path(
                                             &this.backend.app_data_dir,
                                             Some("recovery_report.json"),
@@ -950,6 +965,9 @@ impl MediaShackApp {
                                     "Export TXT Report…",
                                     false,
                                     cx.listener(move |this, _, _, cx| {
+                                        if this.block_test_file_access(cx) {
+                                            return;
+                                        }
                                         let rx = cx.prompt_for_new_path(
                                             &this.backend.app_data_dir,
                                             Some("recovery_report.txt"),

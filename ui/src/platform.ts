@@ -1,6 +1,6 @@
 import { formatBytesBinary, formatDurationOrDash } from './format-media';
 import { mount, type Component } from 'svelte';
-import { chromeState, showToast } from './chrome/chrome.svelte';
+import { chromeState, desktopFileDialog, showToast } from './chrome/chrome.svelte';
 import { emitAppEvent, onAppEvent } from './chrome/events';
 import { platformUi, type AssetDetail, type CatalogEntry, type FileOperationPreview, type OrganizationHistory } from './platform/platform-ui.svelte';
 import LibraryItems from './LibraryItems.svelte';
@@ -72,7 +72,8 @@ interface OrganizationExecuteResult { errors: string[]; succeeded: number; faile
 interface CacheBudgetStats extends CacheStats {}
 
 export function startPlatform() {
-  const { core, event, dialog } = window.__TAURI__;
+  const { core, event } = window.__TAURI__;
+  const dialog = desktopFileDialog();
   const invoke = core.invoke;
   const $ = (id: string): HTMLElement | null => document.getElementById(id);
   const required = <T extends HTMLElement>(id: string): T => {
@@ -241,7 +242,7 @@ export function startPlatform() {
     updateProgress: null as SettingsUpdateProgress | null,
     updateDownloadedPath: null as string | null,
     dupScanProgress: null as { state?: string; phase?: string; done?: number; total?: number; pct?: number; current_file?: string; label?: string } | null,
-    autoUpdateCheck: localStorage.getItem("ms_auto_update_check") !== "false",
+    autoUpdateCheck: !window.__MEDIA_SHACK_UI_TEST__ && localStorage.getItem("ms_auto_update_check") !== "false",
     showStatusBar: localStorage.getItem("ms_show_status_bar") !== "false",
     showCpuUsage: localStorage.getItem("ms_show_cpu_usage") === "true",
     showInlinePreview: localStorage.getItem("ms_show_inline_preview") !== "false",
@@ -2823,6 +2824,9 @@ export function startPlatform() {
       if (state.currentView === "transcode" && state.activeOrgTool === "library") refreshLibrary();
     })
     .catch(() => { syncLibraryFilterDomFromState(); });
+  // Don't probe optional AI runtimes, host tool paths or updates at startup
+  // in a synthetic window. Core settings already belong to its private DB.
+  if (window.__MEDIA_SHACK_UI_TEST__) return;
   invoke("faces_get_enabled")
     .then((en) => {
       const enabled = Boolean(en);

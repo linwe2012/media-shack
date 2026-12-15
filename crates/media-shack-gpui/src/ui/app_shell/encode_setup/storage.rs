@@ -162,7 +162,10 @@ impl MediaShackApp {
                                     .hover(|s| s.bg(Palette::hover_bg()))
                                     .text_xs()
                                     .text_color(Palette::text())
-                                    .on_click(cx.listener(move |_this, _, _, cx| {
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.block_test_file_access(cx) {
+                                            return;
+                                        }
                                         let rx = cx.prompt_for_paths(PathPromptOptions {
                                             files: false,
                                             directories: true,

@@ -23,6 +23,47 @@ video-recover recover broken.mp4 --reference-dir ./references --deep --json
 video-recover batch ./damaged --output-dir ./recovered --reference healthy.mp4
 ```
 
+### Private UI test window (v0.5.4 or later)
+
+**Check the installed version first. Never try this on an older build:** older
+binaries ignore unknown flags and may open the regular library. Use a trusted
+build and an unlocked desktop. Run **one** command for the edition you want:
+
+```sh
+# macOS: -n opens a new process, never an existing library window.
+open -n "/Applications/Media Shack.app" --args --ui-test-window
+open -n "/Applications/Media Shack GPUI.app" --args --ui-test-window
+```
+
+```powershell
+# Windows: from the corresponding installed or unpacked application folder.
+.\media-shack.exe --ui-test-window
+.\media-shack-gpui.exe --ui-test-window
+```
+
+Use only `--ui-test-window`, with no file, queue, script, or directory arguments.
+For local inspection or Computer Use, target **only** the window titled
+`Media Shack UI Test - Tauri - <id>` or `Media Shack UI Test - GPUI - <id>`.
+Confirm the visible `UI Test · 226 clips` and `UI Test · Pair` tabs
+before interacting. If either the title or tabs are wrong, stop; do not capture
+another window or the desktop. To test the picker, open **Playground → Pick
+from Video List**, type `Synthetic 226`, or clear the filter and scroll.
+The pair shares the first two sources without sharing selection or filters.
+
+Every run creates a new private temporary library, lock, cache, clips and output
+directory, even with `MEDIA_SHACK_DATA_DIR` or portable mode configured. Tauri
+uses a separate private WebView. The clips are silent two-second generated
+animations; initial background poster generation and automatic updates are off.
+Native file dialogs, external drops, opening the system player/file manager and
+updating the installed app are blocked in this mode. There is no test server,
+remote control endpoint or permission change. Quit the test process to discard
+its state. A crash or locked files can leave disposable synthetic data in an OS
+temporary folder prefixed `media-shack-ui-test-`; a later run never reuses it.
+
+This isolates app data, **not** the operating system. Use synthetic inputs only;
+don't enter personal paths, passwords, clipboard contents or network services.
+Normal OS permissions and screen-lock rules still apply.
+
 ---
 
 ## Installing Prebuilt Releases

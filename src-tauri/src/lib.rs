@@ -17,8 +17,26 @@ use tauri::{Emitter, Manager};
 use tauri_plugin_decorum::WebviewWindowExt;
 
 pub fn run() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_dialog::init())
+    let args: Vec<String> = std::env::args().collect();
+    let mut test_window = media_shack_core::ui_test_window::UiTestWindow::from_args(&args, "Tauri")
+        .unwrap_or_else(|e| {
+            platform::show_fatal_error("Media Shack UI Test", &e);
+            std::process::exit(2);
+        });
+    let test_title = test_window.as_ref().map(|session| session.title.clone());
+    let mut context = tauri::generate_context!();
+    let builder = tauri::Builder::default();
+    let builder = if test_window.is_some() {
+        // Auto-created WebViews start before setup and can already read the
+        // normal profile. Do not create one, or register native file dialogs.
+        for window in &mut context.config_mut().app.windows {
+            window.create = false;
+        }
+        builder
+    } else {
+        builder.plugin(tauri_plugin_dialog::init())
+    };
+    builder
         .plugin(tauri_plugin_decorum::init())
         .register_uri_scheme_protocol("preview", |ctx, req| {
             use std::io::{Read, Seek, SeekFrom};
@@ -215,8 +233,10 @@ pub fn run() {
                 .body(Vec::new())
                 .unwrap()
         })
-        .setup(|app| {
-            let app_data_dir: PathBuf = resolve_app_data_dir(app);
+        .setup(move |app| {
+            let app_data_dir = media_shack_core::ui_test_window::data_dir()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| resolve_app_data_dir(app));
             let _ = std::fs::create_dir_all(&app_data_dir);
             let instance_lock = acquire_instance_lock(&app_data_dir)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::AlreadyExists, e))?;
@@ -250,6 +270,29 @@ pub fn run() {
                 if let Ok(menu) = build_macos_menu(app.handle()) {
                     let _ = app.set_menu(menu);
                 }
+            }
+
+            if let Some(title) = &test_title {
+                let config = app
+                    .config()
+                    .app
+                    .windows
+                    .iter()
+                    .find(|window| window.label == "main")
+                    .ok_or_else(|| std::io::Error::other("Missing UI Test window configuration"))?;
+                let state = media_shack_core::ui_test_window::data_dir()
+                    .ok_or_else(|| std::io::Error::other("Missing UI Test storage"))?;
+                // WKWebView uses a nonpersistent store. On Windows, use an
+                // independent WebView2 directory as well as private mode.
+                tauri::WebviewWindowBuilder::from_config(app.handle(), config)?
+                    .title(title.as_str())
+                    .incognito(true)
+                    .data_directory(state.join("webview"))
+                    .disable_drag_drop_handler()
+                    .initialization_script(
+                        "Object.defineProperty(window, '__MEDIA_SHACK_UI_TEST__', {value:true});",
+                    )
+                    .build()?;
             }
 
             if let Some(main_window) = app.get_webview_window("main") {
@@ -542,7 +585,7 @@ pub fn run() {
         ])
         .on_window_event(|window, event| {
             #[cfg(target_os = "macos")]
-            if window.label() == "main" {
+            if window.label() == "main" && !media_shack_core::ui_test_window::is_active() {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                     api.prevent_close();
                     let _ = window.hide();
@@ -551,9 +594,12 @@ pub fn run() {
             #[cfg(not(target_os = "macos"))]
             let _ = (window, event);
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building Media Shack")
-        .run(|app_handle, event| {
+        .run(move |app_handle, event| {
+            if matches!(&event, tauri::RunEvent::Exit) {
+                drop(test_window.take());
+            }
             #[cfg(target_os = "macos")]
             match event {
                 tauri::RunEvent::Ready => {

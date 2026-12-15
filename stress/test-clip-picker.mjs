@@ -17,16 +17,24 @@ const ipc = (await readFile("stress/mock-tauri.js", "utf8"))
       duration_secs: 40, codec: "h264", width: 1280, height: 720, size_bytes: 1000
     };
     if (command === "get_snapshot") return snapshot;`);
-async function mount(width, height, scale, theme) {
+async function mount(width, height, scale, theme, testWindow = false) {
   const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: scale, colorScheme: theme });
   page.setDefaultTimeout(5000);
+  if (testWindow) {
+    await page.addInitScript(() => {
+      Object.defineProperty(window, "__MEDIA_SHACK_UI_TEST__", {value: true});
+    });
+  }
   page.on("pageerror", e => errors.push(String(e)));
   let requested = 0;
   await page.route("**/*", async (route) => {
     const u = new URL(route.request().url());
     if (u.host === "media-shack.test") {
       if (u.pathname === "/ui/index.html") return route.fulfill({contentType:"text/html",body:html});
-      if (u.pathname === "/stress/mock-tauri.js") return route.fulfill({contentType:"text/javascript",body:ipc});
+      if (u.pathname === "/stress/mock-tauri.js") return route.fulfill({
+        contentType: "text/javascript",
+        body: testWindow ? ipc + "\ndelete window.__TAURI__.dialog;" : ipc,
+      });
       const file = u.pathname.replace(/^\/ui\//, "/").replace(/^\/+/, "");
       if (/^[\w/-]+\.(?:js|css|woff2?|ico|svg|png)$/.test(file)) return route.fulfill({ path:"ui/dist/"+file });
     }
@@ -35,6 +43,24 @@ async function mount(width, height, scale, theme) {
   });
   await page.goto("https://media-shack.test/ui/index.html?stress=1&size=smoke");
   await page.locator("#queue-rows [data-job-id]:visible").first().waitFor();
+  if (testWindow) {
+    await page.locator("#btn-add-files").click();
+    await page.getByText(/UI Test uses only synthetic clips/).first().waitFor();
+    assert(await page.evaluate(() => {
+      const files = new DataTransfer();
+      files.items.add(new File(["synthetic"], "synthetic.mp4"));
+      const drop = new DragEvent("drop", {dataTransfer: files, cancelable: true, bubbles: true});
+      return !document.body.dispatchEvent(drop) && drop.defaultPrevented;
+    }));
+    await page.waitForTimeout(2700); // startup would otherwise poll after 2500ms
+    const commands = await page.evaluate(() => window.__stressHarness.commandCalls.map(c => c.command));
+    assert(!commands.includes("check_for_updates"));
+    assert(!commands.includes("ocr_get_engine_status"));
+    assert(!commands.some(cmd => /import_scan|import_real_paths/.test(cmd)));
+    await page.close();
+    console.log("PASS: private web entry point without native dialogs, drops or startup update requests");
+    return;
+  }
   await page.locator('[data-tab-mode="playground"]').first().click();
   const pg = page.locator("#mode-view-playground");
   const picker = pg.getByRole("button",{name:/Pick from Video List/});
@@ -160,5 +186,6 @@ try {
     console.log("PASS: filter, keyboard, scroll, existing clips, cancel, reopen and queue isolation",w);
     await page.close();
   }
+  await mount(1320, 780, 1, "dark", true);
   assert.deepEqual(errors,[]);
 } finally {await browser.close();}

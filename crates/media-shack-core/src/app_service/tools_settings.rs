@@ -502,6 +502,9 @@ impl AppService {
         current_version: &str,
         product: UpdateTargetProduct,
     ) -> Result<UpdateCheckResult, String> {
+        if crate::ui_test_window::is_active() {
+            return Err(crate::ui_test_window::TEST_ONLY.into());
+        }
         check_latest_release_for_product(current_version, product)
     }
 
@@ -517,6 +520,9 @@ impl AppService {
     where
         F: Fn(UpdateDownloadProgress) + Send + Sync + 'static,
     {
+        if crate::ui_test_window::is_active() {
+            return Err(crate::ui_test_window::TEST_ONLY.into());
+        }
         if self_install {
             let has_active = self.scheduler.has_active_encode();
             let any_running = self

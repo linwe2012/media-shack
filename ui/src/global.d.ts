@@ -48,6 +48,7 @@ interface TauriApi {
 declare global {
   interface Window {
     __TAURI__: TauriApi;
+    readonly __MEDIA_SHACK_UI_TEST__?: boolean;
   }
   interface HTMLSelectElement {
     _msPatched?: boolean;

@@ -69,6 +69,7 @@ impl AppService {
     /// Callers may attach a frontend-specific event sink to `service.scheduler.set_event_sink(...)`
     /// before invoking [`AppService::start_background_services`].
     pub fn open(app_data_dir: PathBuf) -> Result<Self, String> {
+        crate::ui_test_window::validate_startup_dir(&app_data_dir)?;
         std::fs::create_dir_all(&app_data_dir)
             .map_err(|e| format!("Failed creating app data dir: {e}"))?;
 
@@ -92,7 +93,9 @@ impl AppService {
             }),
         );
 
-        Ok(Self::new(app_data_dir, scheduler, task_manager))
+        let service = Self::new(app_data_dir, scheduler, task_manager);
+        crate::ui_test_window::seed(&service)?;
+        Ok(service)
     }
 
     /// Starts the scheduler loop, heals stale ffprobe errors and resumes pending probes,

@@ -770,7 +770,10 @@ impl MediaShackApp {
                                 "org-fld-browse",
                                 "Browse…",
                                 false,
-                                cx.listener(|_this, _, window, cx| {
+                                cx.listener(|this, _, window, cx| {
+                                    if this.block_test_file_access(cx) {
+                                        return;
+                                    }
                                     let rx = cx.prompt_for_paths(PathPromptOptions {
                                         files: false,
                                         directories: true,

@@ -26,6 +26,7 @@ pub mod scanner;
 pub mod scheduler;
 pub mod tasks;
 pub mod tools;
+pub mod ui_test_window;
 pub mod updater;
 pub mod verify;
 pub mod video_ops;

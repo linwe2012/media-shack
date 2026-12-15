@@ -269,6 +269,9 @@ impl Backend {
 }
 
 pub fn resolve_app_data_dir() -> PathBuf {
+    if let Some(path) = media_shack_core::ui_test_window::data_dir() {
+        return path.to_path_buf();
+    }
     #[cfg(target_os = "macos")]
     let default_base = std::env::var_os("HOME").map(|home| {
         PathBuf::from(home)

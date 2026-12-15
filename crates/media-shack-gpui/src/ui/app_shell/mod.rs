@@ -1128,6 +1128,12 @@ impl MediaShackApp {
         })
         .detach();
 
+        // A synthetic QA window has no AI, repair or integrity history.
+        // Don't probe the operator's Python environment or optional tool paths.
+        if media_shack_core::ui_test_window::is_active() {
+            return;
+        }
+
         // 2. Probe OCR/Vision/Face engines (notably avoids blocking startup on Python ml_worker.py).
         let backend_ai = self.backend.clone();
         cx.spawn(async move |this, cx| {
@@ -1437,6 +1443,17 @@ impl MediaShackApp {
         self.push_message(text.clone(), false);
         self.status_message = Some(text);
         self.status_is_error = false;
+    }
+
+    /// Test windows must never enter a system file dialog: even its default
+    /// folder or Recents view can expose unrelated filenames in screenshots.
+    pub(in crate::ui) fn block_test_file_access(&mut self, cx: &mut Context<Self>) -> bool {
+        if !media_shack_core::ui_test_window::is_active() {
+            return false;
+        }
+        self.set_error(media_shack_core::ui_test_window::TEST_ONLY);
+        cx.notify();
+        true
     }
 
     pub(in crate::ui) fn set_error(&mut self, msg: impl Into<String>) {
@@ -2244,6 +2261,9 @@ impl Render for MediaShackApp {
                 this.handle_filter_key_down(ev, window, cx);
             }))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                if this.block_test_file_access(cx) {
+                    return;
+                }
                 let dropped: Vec<std::path::PathBuf> = paths.paths().to_vec();
                 if dropped.is_empty() {
                     return;
