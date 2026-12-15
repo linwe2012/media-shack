@@ -1750,3 +1750,67 @@ fn mounted_status_results_expire_into_history_without_displacing_workspace() {
     drop(backend);
     let _ = std::fs::remove_dir_all(directory);
 }
+
+#[test]
+fn mounted_organize_size_uses_whole_tab_and_persists_scale() {
+    use media_shack_core::app_service::tools_settings::OrganizeSizeScale;
+    let _guard = crate::ui::theme::PALETTE_TEST_LOCK.lock().unwrap();
+    let dir = std::env::temp_dir().join(format!("media-shack-org-size-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let backend = Arc::new(Backend::new_for_test(dir.clone()).unwrap());
+    let a = backend.create_mock_stress_tab(101, false).unwrap();
+    let b = backend.create_mock_stress_tab(21, false).unwrap();
+    for (queue, sizes) in [(&a, [400, 200, 100]), (&b, [200, 100, 0])] {
+        for (index, mut job) in backend.scheduler.db.list_jobs_for_queue(&queue.id).unwrap().into_iter().enumerate() {
+            job.input_bytes = sizes[index.min(2)];
+            backend.scheduler.db.upsert_job(&job).unwrap();
+        }
+        backend.set_queue_tab_type(&queue.id, TabType::Organize).unwrap();
+    }
+    backend.select_queue_tab(&a.id).unwrap();
+    let mut context = TestAppContext::build(TestDispatcher::new(0), None);
+    context.update(|cx| {
+        gpui_kit::init(cx);
+        crate::ui::theme::apply_warm_charcoal_theme(cx);
+    });
+    let mut mounted = None;
+    let (_, cx) = context.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MediaShackApp::new(backend.clone(), window, cx));
+        mounted = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = mounted.unwrap();
+    cx.simulate_resize(size(px(1100.), px(730.)));
+    let draw = |cx: &mut gpui_kit::VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    let click = |cx: &mut gpui_kit::VisualTestContext, key| {
+        let bounds = cx.debug_bounds(key).unwrap_or_else(|| panic!("missing {key}"));
+        cx.simulate_click(bounds.center(), Modifiers::default());
+        draw(cx);
+    };
+    let ratio = |cx: &mut gpui_kit::VisualTestContext, key| {
+        let bar = cx.debug_bounds(key).unwrap().size.width;
+        let row = cx.debug_bounds("org-lg-row-0").unwrap().size.width;
+        f32::from(bar) / f32::from(row)
+    };
+    draw(cx);
+    let initial = ratio(cx, "org-size-bar-0");
+    assert!(initial > 0.96, "largest scale: {initial}");
+    assert!((ratio(cx, "org-size-bar-1") - 0.5).abs() < 0.03);
+    click(cx, "org-size-share");
+    let share = ratio(cx, "org-size-bar-0");
+    assert!((share - 400.0 / 10500.0).abs() < 0.008, "all 101 rows supply the denominator: {share}");
+    assert_eq!(backend.load_ui_settings().organize_size_scale, OrganizeSizeScale::ShareOfTotal);
+    let target = Box::leak(format!("tab-{}", b.id).into_boxed_str());
+    click(cx, target);
+    assert_eq!(view.update(cx, |app, _| app.active_queue_id()), b.id);
+    assert!((ratio(cx, "org-size-bar-0") - 200.0 / 300.0).abs() < 0.025);
+    click(cx, "org-size-largest");
+    assert!(ratio(cx, "org-size-bar-0") > 0.96);
+    assert_eq!(backend.load_ui_settings().organize_size_scale, OrganizeSizeScale::RelativeToLargest);
+    drop(context);
+    drop(backend);
+    let _ = std::fs::remove_dir_all(dir);
+}
