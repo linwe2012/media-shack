@@ -251,7 +251,9 @@ fn run_workflow(playground: bool) {
         let key = |id: String| -> &'static str { Box::leak(id.into_boxed_str()) };
         // A disabled background policy still hydrates the visible cached row.
         // The selected row can decode; the untouched third row must stay cold.
-        backend.warm_poster_for_source_result(&sources[0], rows[0].duration_secs).unwrap();
+        backend
+            .warm_poster_for_source_result(&sources[0], rows[0].duration_secs)
+            .unwrap();
         view.update(cx, |app, cx| {
             assert!(!app.settings.bg_task_policy.previews_enabled);
             app.transcode.show_preview_col = true;
@@ -597,4 +599,127 @@ fn run_workflow(playground: bool) {
     // scheduler owns background threads until process exit.
     drop(backend);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn native_edit_workspace_drag_new_and_move_existing() {
+    use gpui_kit::{point, MouseButton};
+    let _guard = crate::ui::theme::PALETTE_TEST_LOCK.lock().unwrap();
+    let dir = std::env::temp_dir().join(format!("media-shack-edit-gpui-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let source = dir.join("Synthetic selected clip.mkv");
+    let source_bytes = b"synthetic placeholder: this native drag test never decodes media";
+    std::fs::write(&source, source_bytes).unwrap();
+    let state = dir.join("state");
+    std::fs::create_dir(&state).unwrap();
+    let lock = crate::platform::acquire_instance_lock(&state).unwrap();
+    let backend = Backend::start_with_lock(state, lock).unwrap();
+    let db = &backend.scheduler.db;
+    let transcode = db
+        .list_queues()
+        .unwrap()
+        .into_iter()
+        .find(|q| q.tab_type == TabType::Encode)
+        .unwrap();
+    let existing = backend
+        .create_queue_tab(Some("Other Edit tab".into()), Some(TabType::Edit))
+        .unwrap();
+    let mut job = media_shack_core::app_service::build_mock_job(
+        &transcode.id,
+        "edit-native",
+        0,
+        "Synthetic selected clip.mkv",
+        "h264",
+        320,
+        240,
+        1.,
+        1000,
+        1000,
+        JobStatus::Listed,
+        &transcode.recipe,
+        0,
+    );
+    job.source_path = source.to_string_lossy().into_owned();
+    db.upsert_job(&job).unwrap();
+    let mut context = TestAppContext::build(TestDispatcher::new(0), None);
+    context.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+        crate::ui::theme::apply_warm_charcoal_theme(cx);
+    });
+    let (_, cx) = context.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MediaShackApp::new(backend.clone(), window, cx));
+        Root::new(view, window, cx)
+    });
+    cx.simulate_resize(size(px(1320.), px(800.)));
+    let draw = |cx: &mut gpui_kit::VisualTestContext| {
+        cx.executor().advance_clock(Duration::from_millis(180));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    let wait = |cx: &mut gpui_kit::VisualTestContext, k: &str| {
+        let start = Instant::now();
+        loop {
+            draw(cx);
+            if let Some(b) = cx.debug_bounds(k) {
+                break b.center();
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(8),
+                "No visible control: {k}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let drag =
+        |cx: &mut gpui_kit::VisualTestContext, from: gpui_kit::Point<gpui_kit::Pixels>, to| {
+            let mods = Modifiers::default();
+            cx.simulate_mouse_move(from, None, mods);
+            cx.simulate_mouse_down(from, MouseButton::Left, mods);
+            cx.simulate_mouse_move(point(from.x + px(12.), from.y), MouseButton::Left, mods);
+            cx.simulate_mouse_move(to, MouseButton::Left, mods);
+            draw(cx);
+            cx.simulate_mouse_up(to, MouseButton::Left, mods);
+            draw(cx);
+        };
+    let row = wait(cx, &format!("vrow-{}", job.id));
+    let rail = wait(cx, "mode-Edit");
+    drag(cx, row, rail);
+    let _ = wait(cx, "edit-add-clips");
+    let new = db
+        .list_queues()
+        .unwrap()
+        .into_iter()
+        .find(|q| q.tab_type == TabType::Edit && q.id != existing.id)
+        .unwrap();
+    assert_eq!(
+        backend.service.edit_workspace_clips(&new.id).unwrap(),
+        vec![job.source_path.clone()]
+    );
+    assert_eq!(db.list_jobs_for_queue(&transcode.id).unwrap().len(), 1);
+    let move_btn = wait(cx, &format!("edit-move-{}", existing.id));
+    cx.simulate_click(move_btn, Modifiers::default());
+    let start = Instant::now();
+    while backend
+        .service
+        .edit_workspace_clips(&existing.id)
+        .unwrap()
+        .is_empty()
+    {
+        draw(cx);
+        assert!(start.elapsed() < Duration::from_secs(8));
+    }
+    assert!(backend
+        .service
+        .edit_workspace_clips(&new.id)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        backend.service.edit_workspace_clips(&existing.id).unwrap(),
+        vec![job.source_path]
+    );
+    assert_eq!(std::fs::read(source).unwrap(), source_bytes);
+    drop(context);
+    drop(backend);
+    std::fs::remove_dir_all(dir).unwrap();
 }

@@ -604,7 +604,7 @@
     <button type="button" class="btn btn-sm btn-secondary" disabled={submitting} onclick={addClips}>Add Clips…</button>
     {#if targets.length && editWorkspaceState.selectedJobId}
       <div class="inline-row" style="gap:6px;">
-        <select aria-label="Move clip to Edit tab" bind:value={moveTarget}>
+        <select class="full-input" data-native-select aria-label="Move clip to Edit tab" bind:value={moveTarget}>
           <option value="">Move selected clip to…</option>
           {#each targets as target (target.id)}<option value={target.id}>{target.name}</option>{/each}
         </select>

@@ -2,7 +2,7 @@ use super::helpers::*;
 use super::MediaShackApp;
 use crate::backend::{Backend, ImportPhase, ImportProgressSnapshot};
 use crate::backend_ext::CommitImportItem;
-use crate::models::ImportScanResult;
+use crate::models::{ImportScanResult, TabType};
 use crate::ui::components::*;
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
@@ -105,7 +105,8 @@ impl MediaShackApp {
             let ordered_ids: Vec<String> = self
                 .active_rows()
                 .map(|rows| {
-                    self.filter.cached_filtered_indices
+                    self.filter
+                        .cached_filtered_indices
                         .iter()
                         .filter_map(|&ix| rows.get(ix).map(|j| j.id.clone()))
                         .collect()
@@ -135,7 +136,11 @@ impl MediaShackApp {
         );
     }
 
-    pub(in crate::ui) fn refresh_tab_drive_status(&mut self, queue_id: &str, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn refresh_tab_drive_status(
+        &mut self,
+        queue_id: &str,
+        cx: &mut Context<Self>,
+    ) {
         if queue_id.is_empty() {
             self.tab_drive_status = None;
             self.tab_drive_status_queue_id = None;
@@ -172,7 +177,9 @@ impl MediaShackApp {
                         let online = st.offline_mounts.is_empty();
                         app.tab_drive_status = Some(st);
                         if online {
-                            app.transcode.dismissed_drive_offline_banner_tabs.remove(&qid);
+                            app.transcode
+                                .dismissed_drive_offline_banner_tabs
+                                .remove(&qid);
                         }
                         app.tab_drive_status_queue_id = Some(qid);
                         if online {
@@ -187,6 +194,13 @@ impl MediaShackApp {
     }
 
     pub(in crate::ui) fn trigger_add_files(&mut self, cx: &mut Context<Self>) {
+        if self
+            .active_tab()
+            .is_some_and(|tab| tab.tab_type == TabType::Edit)
+        {
+            self.pick_edit_clips(cx);
+            return;
+        }
         if self.block_test_file_access(cx) {
             return;
         }
@@ -236,6 +250,12 @@ impl MediaShackApp {
     }
 
     pub(in crate::ui) fn trigger_add_folder(&mut self, cx: &mut Context<Self>) {
+        if self
+            .active_tab()
+            .is_some_and(|tab| tab.tab_type == TabType::Edit)
+        {
+            return;
+        }
         if self.block_test_file_access(cx) {
             return;
         }
@@ -909,7 +929,10 @@ impl MediaShackApp {
         if qid.is_empty() || paths.is_empty() {
             return;
         }
-        let recursive = self.active_tab().map(|t| t.recursive_import).unwrap_or(true);
+        let recursive = self
+            .active_tab()
+            .map(|t| t.recursive_import)
+            .unwrap_or(true);
         let dest_override = self.active_tab().and_then(|t| t.destination_root.clone());
         STAGED_IMPORT_UI.with(|slot| {
             *slot.borrow_mut() = Some(StagedImportUiState {
@@ -1022,7 +1045,10 @@ impl MediaShackApp {
         };
         let count = items.len();
         let rows_generation = self.tab_rows_load_gen.get(&qid).copied();
-        self.set_status(format!("Importing {} reviewed video(s)…", format_thousands(count)));
+        self.set_status(format!(
+            "Importing {} reviewed video(s)…",
+            format_thousands(count)
+        ));
         cx.notify();
         let backend = self.backend.clone();
         let qid_bg = qid.clone();
@@ -1041,7 +1067,9 @@ impl MediaShackApp {
                 match res {
                     Ok((added_n, meta, rows)) => {
                         app.finish_table_write(&qid, rows_generation, meta, rows, cx);
-                        app.transcode.dismissed_pending_probes_banner_tabs.remove(&qid);
+                        app.transcode
+                            .dismissed_pending_probes_banner_tabs
+                            .remove(&qid);
                         app.set_status(format!(
                             "Committed {} reviewed video(s) to tab (background ffprobe started).",
                             format_thousands(added_n)
@@ -1123,7 +1151,11 @@ impl MediaShackApp {
                             .items_center()
                             .gap(px(7.0))
                             .text_color(Palette::text())
-                            .child(lucide_icon(IconName::FolderOpen, 13.5, Palette::accent_text()))
+                            .child(lucide_icon(
+                                IconName::FolderOpen,
+                                13.5,
+                                Palette::accent_text(),
+                            ))
                             .child("Scanning paths for staged import review…"),
                     )
                     .child(modal_btn(
@@ -1351,7 +1383,11 @@ impl MediaShackApp {
                         .items_center()
                         .gap(px(6.0))
                         .text_color(Palette::muted())
-                        .child(lucide_icon(IconName::Activity, 12.5, Palette::accent_text()))
+                        .child(lucide_icon(
+                            IconName::Activity,
+                            12.5,
+                            Palette::accent_text(),
+                        ))
                         .child(format!(
                             "{} video(s) pending media probe metadata",
                             format_thousands(pending_count)

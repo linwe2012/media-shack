@@ -55,11 +55,17 @@ impl MediaShackApp {
                     false,
                     cx.listener(move |app, _, _, cx| app.switch_active_tab_mode(mode, cx)),
                 )
-                .when(matches!(mode, TabType::Edit | TabType::Playground), |el| el.on_drop(
-                    cx.listener(move |app,drag:&WorkspaceDrag,window,cx| {
-                        app.accept_workspace_drag(drag,None,mode==TabType::Playground,window,cx);
-                    }),
-                ))
+                .when(matches!(mode, TabType::Edit | TabType::Playground), |el| {
+                    el.on_drop(cx.listener(move |app, drag: &WorkspaceDrag, window, cx| {
+                        app.accept_workspace_drag(
+                            drag,
+                            None,
+                            mode == TabType::Playground,
+                            window,
+                            cx,
+                        );
+                    }))
+                })
                 .debug_selector(|| format!("{prefix}-{label}"))
                 .role(Role::Tab)
                 .aria_label(label)
@@ -100,8 +106,16 @@ impl MediaShackApp {
         let is_running = active_tab.as_ref().map(|t| t.is_running).unwrap_or(false);
         let ready_count = self.filter.cached_ready_count;
         let rows_ready = self.active_rows().is_some();
-        let sel_count = if rows_ready { self.selected_ids.len() } else { 0 };
-        let label_threshold = if sel_count > 0 || is_running { 1120.0 } else { 970.0 };
+        let sel_count = if rows_ready {
+            self.selected_ids.len()
+        } else {
+            0
+        };
+        let label_threshold = if sel_count > 0 || is_running {
+            1120.0
+        } else {
+            970.0
+        };
         let compact = f32::from(window.viewport_size().width) < label_threshold;
 
         div()
@@ -119,8 +133,8 @@ impl MediaShackApp {
                     .items_center()
                     .gap(px(8.0))
                     .child(self.workspace_mode_rail(false, compact, cx))
-                    .child(div().w(px(1.0)).h(px(20.0)).bg(Palette::border()))
-                    .child(add_media_segmented_group(
+                    .when(active_mode != TabType::Edit, |el| el.child(div().w(px(1.0)).h(px(20.0)).bg(Palette::border())))
+                    .when(active_mode != TabType::Edit, |el| el.child(add_media_segmented_group(
                         "btn-add-files",
                         "btn-add-folder",
                         false,
@@ -130,7 +144,7 @@ impl MediaShackApp {
                         cx.listener(|this, _, _, cx| {
                             this.trigger_add_folder(cx);
                         }),
-                    )),
+                    ))),
             )
             .child(
                 div()
@@ -454,5 +468,4 @@ impl MediaShackApp {
                     ),
             )
     }
-
 }

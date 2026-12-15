@@ -489,7 +489,7 @@ export function createImportController(ctx: AppContext): ImportController {
             ctx.renderActionBar();
             ctx.renderSidebar();
           } else {
-            await ctx.invoke<QueueTab>("forward_resources_to_tab", {
+            const dest = await ctx.invoke<QueueTab>("forward_resources_to_tab", {
               fromQueueId: q.id,
               targetQueueId: isNew ? null : state.selectedTargetId,
               newTabName: isNew ? (state.newTabName.trim() || defaultNewName(state.selectedNewMode)) : null,
@@ -497,6 +497,10 @@ export function createImportController(ctx: AppContext): ImportController {
               jobIds,
               useOutputFile: Boolean(useOut),
             });
+            if (dest?.tab_type === "edit" && ctx.activeQueue()?.id === q.id && chromeState.modal === modal) {
+              await ctx.refreshSnapshot();
+              if (ctx.activeQueue()?.id === q.id && chromeState.modal === modal) await ctx.activateQueueTab(dest.id);
+            }
           }
           if (chromeState.modal === modal) ctx.closeModal();
         } catch (err) {

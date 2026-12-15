@@ -333,3 +333,9 @@ Run npm run check (27 tests and both Svelte checks), npm run build, and
 python3 scripts/check-ui-parity.py (60 checks). The mounted Svelte Settings
 controls emitted the same action at 640 and 960 px with mocked IPC. These
 checks do not establish installed WebView or physical desktop behavior.
+
+### Edit working tabs
+
+- New Edit mode starts with no implicit files. Add explicit local clips, Forward or drag checked Transcode rows (only the dragged row if it is not checked). Drop on the Edit mode control for a new tab or on an existing Edit tab for inclusion there. Playground drop opens the selected clip in the existing workset. Move between Edit tabs transfers a working reference, not media; duplicates and unresolved actions on that clip block move without losing either workset.
+- Add Rotate then Flip. The second action reads the accepted prior output, never the original by fallback. Check both footprints are intact. Stop must pause admission of later steps; Retry is explicit; a write that may have published before interruption cannot silently retry. Clear affects the action list, never source or output files.
+- Cloud: production Svelte with synthetic IPC `node stress/test-edit-workspace.mjs`; offscreen GPUI with real SQLite `cargo test --release -p media-shack-gpui --features queue-benchmark native_edit_workspace`; real FFmpeg/ffprobe incl. libx265 `cargo test --release -p media-shack-core --lib edit_workspace_real -- --ignored` (override tool paths with `MEDIA_SHACK_TEST_FFMPEG` and `MEDIA_SHACK_TEST_FFPROBE`). Native release matrix and physical drag from Finder/Explorer remain separate package checks.

@@ -384,7 +384,9 @@
       <section class="action-bar" aria-label="Tab Mode and Resource Actions">
         <div class="action-bar-left">
           <WorkspaceModeRail value={actions.mode} onchange={actions.selectMode} />
-          <AddMediaButtons filesId="btn-add-files" folderId="btn-add-folder" />
+          <div class:hidden={actions.mode === "edit"} class="inline-row">
+            <AddMediaButtons filesId="btn-add-files" folderId="btn-add-folder" />
+          </div>
         </div>
 
         <div class="action-bar-right">

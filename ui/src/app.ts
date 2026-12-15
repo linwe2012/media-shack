@@ -2978,10 +2978,18 @@ export function startApp() {
       showToast("Sandbox Mode is enabled (Dev) — disable Sandbox Mode in Settings or the bottom status bar to load real local files.", "warn");
       return;
     }
+    const q = activeQueue();
     const res = await dialog.open({ multiple: true });
-    if (res) startImportFlow(Array.isArray(res) ? res : [res]);
+    if (!res) return;
+    const paths = Array.isArray(res) ? res : [res];
+    if (q && activeMode(q) === "edit") {
+      if (activeQueue()?.id !== q.id || activeMode(activeQueue()) !== "edit") return;
+      try { await invoke("edit_add_local_clips", { queueId:q.id, paths }); await refreshEdit(q.id); }
+      catch (error) { showToast(String(error),"warn"); }
+    } else startImportFlow(paths);
   };
   const pickFolder = async () => {
+    if (activeMode(activeQueue()) === "edit") return;
     if (settingsView.isDevBuild && settingsView.devSandboxEnabled) {
       showToast("Sandbox Mode is enabled (Dev) — disable Sandbox Mode in Settings or the bottom status bar to load real local files.", "warn");
       return;
@@ -3705,7 +3713,7 @@ export function startApp() {
     }
 
     const enhance = (sel: HTMLSelectElement) => {
-      if (!sel || sel.dataset.msEnhanced === "1" || sel.multiple || (sel.size && sel.size > 1)) return;
+      if (!sel || sel.dataset.msEnhanced === "1" || sel.hasAttribute("data-native-select") || sel.multiple || (sel.size && sel.size > 1)) return;
       if (sel.classList.contains("hidden")) return;
       sel.dataset.msEnhanced = "1";
 

@@ -651,7 +651,7 @@
 
   /* The fixed overlay otherwise covers the Actions column even at the
      horizontal scroll limit, and overlaps a wrapped toolbar. */
-  .ws-body:has(#mode-view-encode:not(.hidden), #mode-view-playground:not(.hidden), #empty-drop-state:not(.hidden), .workspace-load) > #side-panel {
+  .ws-body:has(#mode-view-encode:not(.hidden), #mode-view-playground:not(.hidden), #mode-view-edit:not(.hidden), #empty-drop-state:not(.hidden), .workspace-load) > #side-panel {
     position: static;
     max-width: min(37vw, 348px);
     box-shadow: none;

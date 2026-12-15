@@ -1,7 +1,6 @@
 use super::helpers::{format_bytes_pub, format_duration_pub};
 use super::MediaShackApp;
 use crate::models::{ContainerFormat, TabType, VideoTransform};
-use media_shack_core::app_service::edit_queue::EditQueueStep;
 use crate::ui::components::*;
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
@@ -10,6 +9,7 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{Sizable, Size as ComponentSize};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use media_shack_core::app_service::edit_queue::EditQueueStep;
 use media_shack_core::video_ops::{
     default_chapters_output_path, default_merge_output_path, default_rotate_output_path,
     format_chapter_list_text, format_timestamp_hms, is_mpeg_ts_path, parse_chapter_list_text,
@@ -39,14 +39,33 @@ pub(super) enum WorkspaceDrag {
 pub(super) struct WorkspaceDragPreview(usize);
 impl Render for WorkspaceDragPreview {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div().rounded(px(6.)).px(px(8.)).py(px(4.)).text_sm()
-            .bg(Palette::surface()).text_color(Palette::text())
-            .child(if self.0 == 1 { "Video clip".to_string() } else { format!("{} clips", self.0) })
+        div()
+            .rounded(px(6.))
+            .px(px(8.))
+            .py(px(4.))
+            .text_sm()
+            .bg(Palette::surface())
+            .text_color(Palette::text())
+            .child(if self.0 == 1 {
+                "Video clip".to_string()
+            } else {
+                format!("{} clips", self.0)
+            })
     }
 }
 impl WorkspaceDrag {
-    pub(super) fn preview(drag: &Self, _: Point<Pixels>, _: &mut Window, cx: &mut App) -> Entity<WorkspaceDragPreview> {
-        cx.new(|_| WorkspaceDragPreview(match drag { Self::Jobs { ids,.. } => ids.len(), _ => 1 }))
+    pub(super) fn preview(
+        drag: &Self,
+        _: Point<Pixels>,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Entity<WorkspaceDragPreview> {
+        cx.new(|_| {
+            WorkspaceDragPreview(match drag {
+                Self::Jobs { ids, .. } => ids.len(),
+                _ => 1,
+            })
+        })
     }
 }
 
@@ -100,8 +119,12 @@ impl EditUiState {
                 .placeholder("00:00 Intro | 01:25 Scene 2 (one per line or paste list)")
         });
         Self {
-            owner: String::new(), generation: 0, loaded: false, clips: Vec::new(),
-            steps: Vec::new(), updating_queue: false,
+            owner: String::new(),
+            generation: 0,
+            loaded: false,
+            clips: Vec::new(),
+            steps: Vec::new(),
+            updating_queue: false,
             sub_tool: EditSubTool::Merge,
             synced_queue_id: String::new(),
             merge_order: Vec::new(),
@@ -144,7 +167,9 @@ impl MediaShackApp {
     /// user-applied reordering for the current tab.
     pub(in crate::ui) fn effective_edit_merge_paths(&self) -> Vec<String> {
         let qid = self.active_queue_id();
-        if self.edit_ui.owner != qid { return Vec::new(); }
+        if self.edit_ui.owner != qid {
+            return Vec::new();
+        }
         let live_paths = self.edit_ui.clips.clone();
         let live_set: HashSet<_> = live_paths.iter().cloned().collect();
         if self.edit_ui.synced_queue_id != qid || self.edit_ui.merge_order.is_empty() {
@@ -300,11 +325,7 @@ impl MediaShackApp {
         .detach();
     }
 
-    pub(in crate::ui) fn add_edit_chapter(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(in crate::ui) fn add_edit_chapter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw_time = self.edit_ui.chapter_time_input.read(cx).value().to_string();
         let raw_title = self
             .edit_ui
@@ -481,8 +502,11 @@ impl MediaShackApp {
     }
 
     pub(super) fn sync_edit_workset(&mut self, cx: &mut Context<Self>) {
-        let tab = self.active_tab().filter(|q| q.tab_type == TabType::Edit)
-            .map(|q| q.id.clone()).unwrap_or_default();
+        let tab = self
+            .active_tab()
+            .filter(|q| q.tab_type == TabType::Edit)
+            .map(|q| q.id.clone())
+            .unwrap_or_default();
         if tab != self.edit_ui.owner {
             self.edit_ui.owner = tab.clone();
             self.edit_ui.clips.clear();
@@ -494,120 +518,228 @@ impl MediaShackApp {
             self.edit_ui.op_result = None;
             self.edit_ui.op_progress = None;
             self.edit_ui.generation = self.edit_ui.generation.wrapping_add(1);
-            if !tab.is_empty() { self.reload_edit_workset(cx); }
+            if !tab.is_empty() {
+                self.reload_edit_workset(cx);
+            }
         }
     }
 
     fn reload_edit_workset(&mut self, cx: &mut Context<Self>) {
         let tab = self.edit_ui.owner.clone();
-        if tab.is_empty() { return; }
+        if tab.is_empty() {
+            return;
+        }
         self.edit_ui.generation = self.edit_ui.generation.wrapping_add(1);
         let generation = self.edit_ui.generation;
         let service = self.backend.service.clone();
-        cx.spawn(async move |this, cx| {
-            loop {
-                let (svc,id) = (service.clone(),tab.clone());
-                let (clips,steps,running) = cx.background_executor().spawn(async move {
-                    (svc.edit_workspace_clips(&id),svc.edit_queue_steps(&id),svc.edit_queue_running(Some(&id)))
-                }).await;
-                let current = this.update(cx, |app,cx| {
-                    if app.edit_ui.owner != tab || app.edit_ui.generation != generation { return false; }
-                    match clips { Ok(items) => app.edit_ui.clips=items, Err(e) => app.edit_ui.op_error=Some(e) }
-                    match steps { Ok(items) => app.edit_ui.steps=items, Err(e) => app.edit_ui.op_error=Some(e) }
-                    app.edit_ui.loaded=true;
+        cx.spawn(async move |this, cx| loop {
+            let (svc, id) = (service.clone(), tab.clone());
+            let (clips, steps, running) = cx
+                .background_executor()
+                .spawn(async move {
+                    (
+                        svc.edit_workspace_clips(&id),
+                        svc.edit_queue_steps(&id),
+                        svc.edit_queue_running(Some(&id)),
+                    )
+                })
+                .await;
+            let current = this
+                .update(cx, |app, cx| {
+                    if app.edit_ui.owner != tab || app.edit_ui.generation != generation {
+                        return false;
+                    }
+                    match clips {
+                        Ok(items) => app.edit_ui.clips = items,
+                        Err(e) => app.edit_ui.op_error = Some(e),
+                    }
+                    match steps {
+                        Ok(items) => app.edit_ui.steps = items,
+                        Err(e) => app.edit_ui.op_error = Some(e),
+                    }
+                    app.edit_ui.loaded = true;
                     cx.notify();
                     true
-                }).unwrap_or(false);
-                if !current || !running { break; }
-                cx.background_executor().timer(Duration::from_millis(150)).await;
+                })
+                .unwrap_or(false);
+            if !current || !running {
+                break;
             }
-        }).detach();
+            cx.background_executor()
+                .timer(Duration::from_millis(150))
+                .await;
+        })
+        .detach();
     }
 
     pub(super) fn pick_edit_clips(&mut self, cx: &mut Context<Self>) {
-        if self.block_test_file_access(cx) { return; }
+        if self.block_test_file_access(cx) {
+            return;
+        }
         if cfg!(debug_assertions) && !self.settings.ui_settings.allow_external_files {
             self.edit_ui.op_error = Some("Disable Sandbox Mode to add local videos.".into());
             cx.notify();
             return;
         }
-        let tab=self.active_queue_id();
+        let tab = self.active_queue_id();
         let picker = cx.prompt_for_paths(PathPromptOptions {
-            files:true,directories:false,multiple:true,prompt:Some("Add Clips to Edit".into()),
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Add Clips to Edit".into()),
         });
-        cx.spawn(async move |this,cx| {
+        cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = picker.await {
-                let _=this.update(cx,|app,cx| {
-                    if app.active_queue_id()==tab { app.add_paths_to_edit(tab,paths,cx); }
+                let _ = this.update(cx, |app, cx| {
+                    if app.active_queue_id() == tab {
+                        app.add_paths_to_edit(tab, paths, cx);
+                    }
                 });
             }
-        }).detach();
+        })
+        .detach();
     }
 
-    pub(super) fn add_paths_to_edit(&mut self, tab:String, paths:Vec<std::path::PathBuf>,cx:&mut Context<Self>) {
-        let paths:Vec<_>=paths.into_iter().map(|p| p.to_string_lossy().into_owned()).collect();
-        self.edit_action(tab,move |svc,_id| svc.edit_add_local_clips(&_id,&paths),cx);
+    pub(super) fn add_paths_to_edit(
+        &mut self,
+        tab: String,
+        paths: Vec<std::path::PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let paths: Vec<_> = paths
+            .into_iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        self.edit_action(
+            tab,
+            move |svc, _id| svc.edit_add_local_clips(&_id, &paths),
+            cx,
+        );
     }
 
-    fn edit_action(&mut self, tab:String,
-        action: impl FnOnce(Arc<media_shack_core::AppService>, String) -> Result<(),String>+Send+'static,
-        cx:&mut Context<Self>) {
-        if self.edit_ui.updating_queue { return; }
-        self.edit_ui.updating_queue=true;
-        self.edit_ui.op_error=None;
+    fn edit_action(
+        &mut self,
+        tab: String,
+        action: impl FnOnce(Arc<media_shack_core::AppService>, String) -> Result<(), String>
+            + Send
+            + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        if self.edit_ui.updating_queue {
+            return;
+        }
+        self.edit_ui.updating_queue = true;
+        self.edit_ui.op_error = None;
         cx.notify();
-        let service=self.backend.service.clone();
-        cx.spawn(async move |this,cx| {
-            let id=tab.clone();
-            let result=cx.background_executor().spawn(async move { action(service,id) }).await;
-            let _=this.update(cx,|app,cx| {
-                app.edit_ui.updating_queue=false;
-                if app.edit_ui.owner==tab {
-                    if let Err(e)=result { app.edit_ui.op_error=Some(e); }
+        let service = self.backend.service.clone();
+        cx.spawn(async move |this, cx| {
+            let id = tab.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { action(service, id) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.edit_ui.updating_queue = false;
+                if app.edit_ui.owner == tab {
+                    if let Err(e) = result {
+                        app.edit_ui.op_error = Some(e);
+                    }
                     app.reload_edit_workset(cx);
                 }
                 cx.notify();
             });
-        }).detach();
+        })
+        .detach();
     }
 
-    pub(super) fn accept_workspace_drag(&mut self, drag:&WorkspaceDrag, dest:Option<&str>, playground:bool,
-        window:&mut Window,cx:&mut Context<Self>) {
+    pub(super) fn accept_workspace_drag(
+        &mut self,
+        drag: &WorkspaceDrag,
+        dest: Option<&str>,
+        playground: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match drag {
-            WorkspaceDrag::Jobs { tab,ids } if self.active_queue_id()==*tab => {
+            WorkspaceDrag::Jobs { tab, ids } if self.active_queue_id() == *tab => {
                 if playground {
-                    self.playground_open_job_ids(ids,cx);
+                    self.playground_open_job_ids(ids, cx);
                     return;
                 }
-                let res=self.backend.service.edit_forward_jobs(tab,dest,None,ids,false);
-                match res {
-                    Ok(q) => {
-                        if let Some(meta)=self.meta.as_mut() {
-                            if !meta.queues.iter().any(|x| x.id==q.id) { meta.queues.push(q.clone()); }
-                        }
-                        self.select_resource_tab(&q.id,window,cx);
-                    }
-                    Err(e) => self.set_error(e),
-                }
-                cx.notify();
+                let (service, source, dest, ids) = (
+                    self.backend.service.clone(),
+                    tab.clone(),
+                    dest.map(str::to_owned),
+                    ids.clone(),
+                );
+                cx.spawn_in(window, async move |this, cx| {
+                    let expected = source.clone();
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move {
+                            service.edit_forward_jobs(&source, dest.as_deref(), None, &ids, false)
+                        })
+                        .await;
+                    let _ = cx.update(|window, cx| {
+                        let _ = this.update(cx, |app, cx| {
+                            match result {
+                                Ok(q) => {
+                                    if let Some(meta) = app.meta.as_mut() {
+                                        if !meta.queues.iter().any(|x| x.id == q.id) {
+                                            meta.queues.push(q.clone());
+                                        }
+                                    }
+                                    if app.active_queue_id() == expected
+                                        && app
+                                            .active_tab()
+                                            .is_some_and(|q| q.tab_type == TabType::Encode)
+                                    {
+                                        app.select_resource_tab(&q.id, window, cx);
+                                    }
+                                }
+                                Err(e) => app.set_error(e),
+                            }
+                            cx.notify();
+                        });
+                    });
+                })
+                .detach();
             }
-            WorkspaceDrag::EditClip { tab,path } if self.active_queue_id()==*tab => {
-                if let Some(dest)=dest.filter(|dest| *dest!=tab) {
-                    let (dest,path)=(dest.to_owned(),path.clone());
-                    self.edit_action(tab.clone(),move |svc,source| svc.edit_move_clip(&source,&dest,&path),cx);
+            WorkspaceDrag::EditClip { tab, path } if self.active_queue_id() == *tab => {
+                if let Some(dest) = dest.filter(|dest| *dest != tab) {
+                    let (dest, path) = (dest.to_owned(), path.clone());
+                    self.edit_action(
+                        tab.clone(),
+                        move |svc, source| svc.edit_move_clip(&source, &dest, &path),
+                        cx,
+                    );
                 }
             }
-            _=>{}
+            _ => {}
         }
     }
 
     pub(in crate::ui) fn run_edit_rotate(&mut self, cx: &mut Context<Self>) {
-        if self.edit_ui.op_busy || !self.edit_ui.rotate_transform.is_active() { return; }
-        let Some(input_path)=self.effective_rotate_target() else { return; };
-        let tab=self.active_queue_id();
-        let req=RotateRequest { queue_id:tab.clone(),input_path,output_path:None,
-            transform:self.edit_ui.rotate_transform,mode:self.edit_ui.rotate_mode,container:self.edit_ui.rotate_container };
-        self.edit_action(tab,move |svc,_| svc.edit_queue_add(req,Arc::new(|_| {})),cx);
+        if self.edit_ui.op_busy || !self.edit_ui.rotate_transform.is_active() {
+            return;
+        }
+        let Some(input_path) = self.effective_rotate_target() else {
+            return;
+        };
+        let tab = self.active_queue_id();
+        let req = RotateRequest {
+            queue_id: tab.clone(),
+            input_path,
+            output_path: None,
+            transform: self.edit_ui.rotate_transform,
+            mode: self.edit_ui.rotate_mode,
+            container: self.edit_ui.rotate_container,
+        };
+        self.edit_action(
+            tab,
+            move |svc, _| svc.edit_queue_add(req, Arc::new(|_| {})),
+            cx,
+        );
     }
 
     pub(in crate::ui) fn run_edit_write_chapters(&mut self, cx: &mut Context<Self>) {
@@ -766,20 +898,15 @@ impl MediaShackApp {
                                     ))
                                     .child("Edit Videos"),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(Palette::muted())
-                                    .child(format!(
-                                        "{} clip(s) loaded{} · Originals are never modified.",
-                                        all_paths.len(),
-                                        if ts_count > 0 {
-                                            format!(" ({ts_count} MPEG-TS/M2TS)")
-                                        } else {
-                                            String::new()
-                                        }
-                                    )),
-                            ),
+                            .child(div().text_xs().text_color(Palette::muted()).child(format!(
+                                "{} clip(s) loaded{} · Originals are never modified.",
+                                all_paths.len(),
+                                if ts_count > 0 {
+                                    format!(" ({ts_count} MPEG-TS/M2TS)")
+                                } else {
+                                    String::new()
+                                }
+                            ))),
                     )
                     .child(
                         div()
@@ -832,49 +959,153 @@ impl MediaShackApp {
             );
 
         let queue_id = self.active_queue_id();
-        let queue_running = self.edit_ui.steps.iter().any(|step| step.status == "running");
-        let retryable = !queue_running && !self.edit_ui.steps.iter().any(|step| step.status=="interrupted")
-            && self.edit_ui.steps.iter().any(|step| matches!(step.status.as_str(),"failed"|"stopped"));
-        scroll_col = scroll_col.child(div().flex().items_center().gap(px(8.))
-            .child(modal_btn("edit-add-clips","Add Clips…",false,cx.listener(|app,_,_,cx| app.pick_edit_clips(cx)))));
+        let queue_running = self
+            .edit_ui
+            .steps
+            .iter()
+            .any(|step| step.status == "running");
+        let retryable = !queue_running
+            && !self
+                .edit_ui
+                .steps
+                .iter()
+                .any(|step| step.status == "interrupted")
+            && self
+                .edit_ui
+                .steps
+                .iter()
+                .any(|step| matches!(step.status.as_str(), "failed" | "stopped"));
+        scroll_col = scroll_col.child(div().flex().items_center().gap(px(8.)).child(modal_btn(
+            "edit-add-clips",
+            "Add Clips…",
+            false,
+            cx.listener(|app, _, _, cx| app.pick_edit_clips(cx)),
+        )));
         if !self.edit_ui.loaded {
             scroll_col = scroll_col.child("Loading Edit clips…");
         } else if all_paths.is_empty() {
-            scroll_col = scroll_col.child("Add clips here, or drag a video from Transcode onto an Edit tab.");
+            scroll_col = scroll_col
+                .child("Add clips here, or drag a video from Transcode onto an Edit tab.");
         }
         if let Some(path) = self.effective_rotate_target() {
-            scroll_col = scroll_col.child(div().id("edit-active-clip-drag")
-                .text_xs().child(short_name(&path))
-                .on_drag(WorkspaceDrag::EditClip { tab: queue_id.clone(), path: path.clone() }, WorkspaceDrag::preview));
-            let targets = self.meta.as_ref().map(|m| m.queues.as_slice()).unwrap_or(&[]);
-            scroll_col = scroll_col.child(div().flex().flex_wrap().gap(px(4.))
-                .children(targets.iter().filter(|q| q.tab_type==TabType::Edit && q.id!=queue_id).map(|q| {
-                    let (target,path)=(q.id.clone(),path.clone());
-                    modal_btn(format!("edit-move-{}",q.id),format!("Move clip to {}",q.name),false,
-                        cx.listener(move |app,_,_,cx| {
-                            let (target,path)=(target.clone(),path.clone());
-                            app.edit_action(app.active_queue_id(),move |svc,src| svc.edit_move_clip(&src,&target,&path),cx);
-                        }))
-                })));
+            scroll_col = scroll_col.child(
+                div()
+                    .id("edit-active-clip-drag")
+                    .text_xs()
+                    .child(short_name(&path))
+                    .on_drag(
+                        WorkspaceDrag::EditClip {
+                            tab: queue_id.clone(),
+                            path: path.clone(),
+                        },
+                        WorkspaceDrag::preview,
+                    ),
+            );
+            let targets = self
+                .meta
+                .as_ref()
+                .map(|m| m.queues.as_slice())
+                .unwrap_or(&[]);
+            scroll_col = scroll_col.child(
+                div().flex().flex_wrap().gap(px(4.)).children(
+                    targets
+                        .iter()
+                        .filter(|q| q.tab_type == TabType::Edit && q.id != queue_id)
+                        .map(|q| {
+                            let (target, path) = (q.id.clone(), path.clone());
+                            modal_btn(
+                                format!("edit-move-{}", q.id),
+                                format!("Move clip to {}", q.name),
+                                false,
+                                cx.listener(move |app, _, _, cx| {
+                                    let (target, path) = (target.clone(), path.clone());
+                                    app.edit_action(
+                                        app.active_queue_id(),
+                                        move |svc, src| svc.edit_move_clip(&src, &target, &path),
+                                        cx,
+                                    );
+                                }),
+                            )
+                        }),
+                ),
+            );
         }
         if !self.edit_ui.steps.is_empty() {
-            scroll_col = scroll_col.child(div().flex().flex_col().gap(px(6.)).p(px(8.)).child("Edit queue")
-                .child(div().flex().gap(px(6.))
-                    .when(queue_running,|row| row.child(modal_btn("edit-stop","Stop",false,cx.listener(|app,_,_,cx| {
-                        app.edit_action(app.active_queue_id(),|svc,tab| svc.edit_queue_stop(&tab),cx);
-                    }))))
-                    .when(retryable,|row| row.child(modal_btn("edit-retry","Retry",false,cx.listener(|app,_,_,cx| {
-                        app.edit_action(app.active_queue_id(),|svc,tab| svc.edit_queue_retry(&tab,Arc::new(|_| {})),cx);
-                    }))))
-                    .when(!queue_running,|row| row.child(modal_btn("edit-clear","Clear queue",false,cx.listener(|app,_,_,cx| {
-                        app.edit_action(app.active_queue_id(),|svc,tab| svc.edit_queue_clear(&tab),cx);
-                    })))))
-                .children(self.edit_ui.steps.iter().map(|step| {
-                    let text=format!("{:?} · {} · {}",step.request.transform,short_name(&step.request.input_path),step.status);
-                    div().flex().flex_col().text_xs().child(text)
-                        .when_some(step.error.clone(),|el,error| el.child(div().text_color(Palette::danger()).child(error)))
-                        .when_some(step.result.as_ref().map(|r| short_name(&r.output_path)),|el,path| el.child(path))
-                })));
+            scroll_col = scroll_col.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .p(px(8.))
+                    .child("Edit queue")
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(6.))
+                            .when(queue_running, |row| {
+                                row.child(modal_btn(
+                                    "edit-stop",
+                                    "Stop",
+                                    false,
+                                    cx.listener(|app, _, _, cx| {
+                                        app.edit_action(
+                                            app.active_queue_id(),
+                                            |svc, tab| svc.edit_queue_stop(&tab),
+                                            cx,
+                                        );
+                                    }),
+                                ))
+                            })
+                            .when(retryable, |row| {
+                                row.child(modal_btn(
+                                    "edit-retry",
+                                    "Retry",
+                                    false,
+                                    cx.listener(|app, _, _, cx| {
+                                        app.edit_action(
+                                            app.active_queue_id(),
+                                            |svc, tab| svc.edit_queue_retry(&tab, Arc::new(|_| {})),
+                                            cx,
+                                        );
+                                    }),
+                                ))
+                            })
+                            .when(!queue_running, |row| {
+                                row.child(modal_btn(
+                                    "edit-clear",
+                                    "Clear queue",
+                                    false,
+                                    cx.listener(|app, _, _, cx| {
+                                        app.edit_action(
+                                            app.active_queue_id(),
+                                            |svc, tab| svc.edit_queue_clear(&tab),
+                                            cx,
+                                        );
+                                    }),
+                                ))
+                            }),
+                    )
+                    .children(self.edit_ui.steps.iter().map(|step| {
+                        let text = format!(
+                            "{:?} · {} · {}",
+                            step.request.transform,
+                            short_name(&step.request.input_path),
+                            step.status
+                        );
+                        div()
+                            .flex()
+                            .flex_col()
+                            .text_xs()
+                            .child(text)
+                            .when_some(step.error.clone(), |el, error| {
+                                el.child(div().text_color(Palette::danger()).child(error))
+                            })
+                            .when_some(
+                                step.result.as_ref().map(|r| short_name(&r.output_path)),
+                                |el, path| el.child(path),
+                            )
+                    })),
+            );
         }
 
         // Live progress banner with working Cancel
@@ -1036,11 +1267,8 @@ impl MediaShackApp {
 
         match sub_tool {
             EditSubTool::Merge => {
-                scroll_col = scroll_col.child(self.render_edit_merge_panel(
-                    &all_paths,
-                    &included_paths,
-                    cx,
-                ));
+                scroll_col =
+                    scroll_col.child(self.render_edit_merge_panel(&all_paths, &included_paths, cx));
             }
             EditSubTool::Rotate => {
                 scroll_col = scroll_col.child(self.render_edit_rotate_panel(&all_paths, cx));
