@@ -799,3 +799,18 @@ test('disabled prefetch keeps cache-only table URLs and click loads; failed prev
     if (!nav) delete globalThis.navigator;
   }
 });
+
+test('Organize size bars use the chosen denominator without inventing shares for missing bytes', async () => {
+  const { organizeSizeBar, readOrganizeSizeScale } = await server.ssrLoadModule('/src/organize/size-scale.ts');
+  assert.equal(readOrganizeSizeScale(null), 'relative_to_largest');
+  assert.equal(readOrganizeSizeScale('unsupported'), 'relative_to_largest');
+  assert.deepEqual(organizeSizeBar(200, 400, 700, 'relative_to_largest'), { pct: 50, share: null });
+  assert.equal(organizeSizeBar(200, 400, 700, 'share_of_total').share, '28.6%');
+  assert.equal(organizeSizeBar(1, 400, 100_000, 'share_of_total').share, '<0.1%');
+  for (const bytes of [0, -1, NaN, Infinity]) {
+    assert.deepEqual(organizeSizeBar(bytes, 400, 700, 'share_of_total'), { pct: 0, share: null });
+  }
+  for (const total of [0, -1, NaN, Infinity, 199]) {
+    assert.deepEqual(organizeSizeBar(200, 400, total, 'share_of_total'), { pct: 0, share: null });
+  }
+});

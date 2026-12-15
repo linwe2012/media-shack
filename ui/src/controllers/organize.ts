@@ -155,6 +155,7 @@ export function createOrganizeController(ctx: AppContext): OrganizeController {
   }
 
   function renderOrgLargestVirtualWindow(q: QueueTab, buf: BgTabBuffer, force = false): void {
+    if (buf.cancelled || buf.queueId !== q.id || ctx.activeQueue()?.id !== q.id) return;
     const listEl = ctx.$("org-largest-virtual");
     const wsMain = document.querySelector<HTMLElement>(".ws-main");
     const listOffsetTop = listEl && wsMain
