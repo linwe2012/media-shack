@@ -1,3 +1,6 @@
+mod window_material;
+pub(crate) use window_material::WindowMaterials;
+
 use gpui_kit::component::scroll::ScrollbarMode;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
@@ -34,14 +37,14 @@ mod macos_backdrop {
     use gpui_kit::Window;
     use objc2::msg_send;
     use objc2::rc::{Allocated, Retained};
-    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2::runtime::AnyObject;
     use objc2_app_kit::{
         NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
         NSAppearanceNameVibrantDark, NSAppearanceNameVibrantLight, NSAutoresizingMaskOptions,
         NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
         NSVisualEffectView, NSWindowOrderingMode,
     };
-    use objc2_foundation::{MainThreadMarker, NSProcessInfo};
+    use objc2_foundation::MainThreadMarker;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::cell::RefCell;
     use std::collections::HashMap;
@@ -109,11 +112,8 @@ mod macos_backdrop {
         let mask = NSAutoresizingMaskOptions::ViewWidthSizable
             | NSAutoresizingMaskOptions::ViewHeightSizable;
 
-        let macos_major = NSProcessInfo::processInfo()
-            .operatingSystemVersion()
-            .majorVersion;
-        let backdrop_view: Retained<NSView> = if material == MAT_LIQUID_GLASS && macos_major >= 26 {
-            if let Some(glass_cls) = AnyClass::get(c"NSGlassEffectView") {
+        let backdrop_view: Retained<NSView> = if material == MAT_LIQUID_GLASS {
+            if let Some(glass_cls) = super::window_material::liquid_glass_class() {
                 unsafe {
                     let allocated: Allocated<AnyObject> = msg_send![glass_cls, alloc];
                     let glass_opt: Option<Retained<AnyObject>> =
@@ -252,7 +252,7 @@ impl Palette {
     }
 
     pub fn set_window_material(material: &str, titlebar_transparency: u8, bg_transparency: u8) {
-        let code = match material {
+        let code = match WindowMaterials::current().effective(material) {
             "blur" => MAT_BLUR,
             "mica" => MAT_MICA,
             "liquid_glass" => MAT_LIQUID_GLASS,

@@ -61,6 +61,7 @@
 
 ## 2. Problems (Hard Failures — Must Fix)
 - **UI-to-Backend Capability Mismatch:** Visible controls or mode selectors pass values unsupported by the backend, fail on click, or fail to highlight the active backend state on initial load.
+  - **Window materials (GPUI and Tauri):** Gate selection and rendering on runtime support, not just the build target. When a saved Liquid Glass preference is unavailable, show the effective Classic Blur selection (Acrylic on Windows), hide Glass Style, and do not apply the Clear tint.
 - **Dead or Misleading Controls:** An active button does nothing when clicked (including enabled "Delete" buttons on already-empty 0 B rows with no disabled state or hint) or performs an action contradicting its label.
 - **Swallowed Errors & False Success:** Async handlers lack error handling, silently fail in the console, or display a success message before checking whether the backend operation succeeded.
 - **Invisible or Misstyled Feedback:** Feedback banners render off-screen outside the current scroll viewport, or error messages use success/green styling.

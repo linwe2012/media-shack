@@ -132,14 +132,8 @@ impl SettingsView {
             ("#14B8A6", rgb(0x14B8A6)),
         ];
         let active_hex = format!("#{:06X}", Palette::accent_rgb());
-        #[cfg(target_os = "windows")]
-        let materials = [("opaque", "Opaque"), ("blur", "Acrylic"), ("mica", "Mica")];
-        #[cfg(not(target_os = "windows"))]
-        let materials = [
-            ("opaque", "Opaque"),
-            ("blur", "Classic Blur"),
-            ("liquid_glass", "Liquid Glass (26+)"),
-        ];
+        let materials = crate::ui::theme::WindowMaterials::current();
+        let active_material = materials.effective(&s.window_material);
         let glass_styles = [("regular", "Regular"), ("clear", "Clear")];
 
                                 div()
@@ -363,8 +357,8 @@ impl SettingsView {
                                                     }),
                                             )
                                             .child(
-                                                seg_track_bar().children(materials.into_iter().map(|(key, lbl)| {
-                                                    let on = s.window_material == key;
+                                                seg_track_bar().children(materials.options().iter().copied().map(|(key, lbl)| {
+                                                    let on = active_material == key;
                                                     seg_option(
                                                         SharedString::from(format!("st-mat-{key}")),
                                                         lbl,
@@ -385,7 +379,7 @@ impl SettingsView {
                                                 })),
                                             ),
                                     )
-                                    .when(s.window_material == "liquid_glass", |el| {
+                                    .when(active_material == "liquid_glass", |el| {
                                         el.child(
                                             div()
                                                 .flex()
@@ -418,7 +412,7 @@ impl SettingsView {
                                         )
                                     }),
                             )
-                            .when(s.window_material != "opaque", |el| {
+                            .when(active_material != "opaque", |el| {
                                 el.child(
                                     div()
                                         .flex()

@@ -222,6 +222,11 @@ impl MediaShackApp {
         } = bundle;
 
         let mut ui_settings = ui_settings;
+        // Resolve legacy or transferred preferences before the first render.
+        // Persist the effective option on the next normal settings save.
+        ui_settings.window_material = crate::ui::theme::WindowMaterials::current()
+            .effective(&ui_settings.window_material)
+            .to_string();
         ui_settings.interface_font =
             crate::ui::typography::select(&ui_settings.interface_font, cx).to_string();
         Palette::set_theme_mode(&ui_settings.theme, Some(cx));
