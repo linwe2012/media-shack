@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { settingsView, type SettingsCachePreferences } from './settings-view.svelte';
+  import { interfaceFonts, settingsView, type SettingsCachePreferences } from './settings-view.svelte';
   import SwitchRow from './components/SwitchRow.svelte';
   import SegmentedControl from './components/SegmentedControl.svelte';
   import ProgressBar from './components/ProgressBar.svelte';
@@ -161,6 +161,20 @@
         </div>
       </div>
     </div>
+  </div>
+
+  <div class="inline-row" style="flex-wrap:wrap;gap:12px;align-items:center;">
+    <span class="field-label">Interface Font</span>
+    <SegmentedControl
+      className="settings-seg"
+      ariaLabel="Interface Font"
+      options={interfaceFonts}
+      value={settingsView.interfaceFont}
+      onchange={(font) => emit('ms-settings-interface-font', { font })}
+    />
+    {#if interfaceFonts.length > 2}
+      <span class="muted">Missing fonts use Inter.</span>
+    {/if}
   </div>
 
   {#if settingsView.supportsBlur || settingsView.supportsLiquidGlass || settingsView.supportsMica}

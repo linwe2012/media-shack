@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex};
 #[serde(default)]
 pub struct AppUiSettings {
     pub theme: String,
+    pub interface_font: String,
     pub accent: String,
     pub window_material: String,
     pub glass_style: String,
@@ -54,6 +55,7 @@ impl Default for AppUiSettings {
     fn default() -> Self {
         Self {
             theme: "dark".to_string(),
+            interface_font: "inter".to_string(),
             accent: "sage".to_string(),
             window_material: if cfg!(target_os = "macos") {
                 "blur".to_string()

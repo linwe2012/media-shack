@@ -48,20 +48,70 @@ pub fn numeric() -> FontFeatures {
     NUMERIC.clone()
 }
 
-// Let the native text engine handle smoothing, hinting and display scaling.
-pub fn interface() -> Font {
-    static FACE: LazyLock<Font> = LazyLock::new(|| {
-        let mut face = font(FAMILY);
+const SYSTEM: &str = ".SystemUIFont";
+const FONT_CHOICES: [(&str, &str); 4] = [
+    ("inter", FAMILY),
+    ("system", "System UI"),
+    ("arial", "Arial"),
+    ("verdana", "Verdana"),
+];
+
+pub fn choices() -> &'static [(&'static str, &'static str)] {
+    // No font inventory or optional installed face in a private QA window.
+    if media_shack_core::ui_test_window::is_active() {
+        &FONT_CHOICES[..2]
+    } else {
+        &FONT_CHOICES
+    }
+}
+
+struct InterfaceFont(Font);
+impl Global for InterfaceFont {}
+
+/// Only resolve a known local family on selection or startup, never during
+/// frame rendering. Names (not paths) stay in this process and are not saved.
+pub fn select(key: &str, cx: &mut App) -> &'static str {
+    let (key, label) = choices()
+        .iter()
+        .copied()
+        .find(|(candidate, _)| *candidate == key)
+        .unwrap_or(FONT_CHOICES[0]);
+    let fallback = if available(cx) { FAMILY } else { SYSTEM };
+    let name = match key {
+        "system" => SYSTEM,
+        "inter" => fallback,
+        _ if cx
+            .text_system()
+            .all_font_names()
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case(label)) =>
+        {
+            label
+        }
+        _ => fallback,
+    };
+    cx.set_global(InterfaceFont(face(name)));
+    key
+}
+
+fn face(name: &'static str) -> Font {
+    let mut face = font(name);
+    if name == FAMILY {
         face.features = features(false);
-        let cjk = if cfg!(target_os = "macos") {
-            ["PingFang SC", "Hiragino Sans", "Apple SD Gothic Neo"]
-        } else if cfg!(target_os = "windows") {
-            ["Microsoft YaHei UI", "Yu Gothic UI", "Malgun Gothic"]
-        } else {
-            ["Noto Sans CJK SC", "Noto Sans CJK JP", "Noto Sans CJK KR"]
-        };
-        face.fallbacks = Some(FontFallbacks::from_fonts(cjk.map(String::from).into()));
-        face
-    });
-    FACE.clone()
+    }
+    let cjk = if cfg!(target_os = "macos") {
+        ["PingFang SC", "Hiragino Sans", "Apple SD Gothic Neo"]
+    } else if cfg!(target_os = "windows") {
+        ["Microsoft YaHei UI", "Yu Gothic UI", "Malgun Gothic"]
+    } else {
+        ["Noto Sans CJK SC", "Noto Sans CJK JP", "Noto Sans CJK KR"]
+    };
+    face.fallbacks = Some(FontFallbacks::from_fonts(cjk.map(String::from).into()));
+    face
+}
+
+pub fn interface(cx: &App) -> Font {
+    cx.try_global::<InterfaceFont>()
+        .map(|selected| selected.0.clone())
+        .unwrap_or_else(|| face(if available(cx) { FAMILY } else { SYSTEM }))
 }

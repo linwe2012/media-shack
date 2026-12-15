@@ -305,6 +305,39 @@ impl SettingsView {
                                             ),
                                     ),
                             )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(12.0))
+                                    .child(div().text_xs().text_color(Palette::muted()).child("Interface Font"))
+                                    .child(seg_track_bar().children(
+                                        crate::ui::typography::choices().iter().copied().map(|(key, label)| {
+                                            seg_option(
+                                                SharedString::from(format!("st-font-{key}")),
+                                                label,
+                                                s.interface_font == key,
+                                                false,
+                                                self.app_listener_shell(cx, move |this, _, _, cx| {
+                                                    if this.settings.ui_settings.interface_font == key {
+                                                        return;
+                                                    }
+                                                    this.settings.ui_settings.interface_font =
+                                                        crate::ui::typography::select(key, cx).to_string();
+                                                    Palette::sync_gpui_theme(cx);
+                                                    this.persist_settings();
+                                                    cx.refresh_windows();
+                                                    cx.notify();
+                                                }),
+                                            ).debug_selector(|| format!("st-font-{key}"))
+                                        })
+                                    ))
+                                    .when(!media_shack_core::ui_test_window::is_active(), |row| {
+                                        row.child(div().text_xs().text_color(Palette::muted())
+                                            .child("Missing fonts use Inter."))
+                                    }),
+                            )
                             // Window Material (macOS)
                             .child(div().h(px(1.0)).w_full().bg(Palette::border()))
                             .child(

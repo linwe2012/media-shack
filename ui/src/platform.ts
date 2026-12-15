@@ -31,6 +31,7 @@ import type { TrashPreviewPlan } from './file-commands';
 import {
   settingsView as settingsRune,
   updateSettingsView,
+  interfaceFontKey,
   type FaceEngineMode,
   type OcrEngineMode,
   type ResourceCatalogStatus,
@@ -396,6 +397,12 @@ export function startPlatform() {
     void invoke("set_app_icon_theme", { theme: effectiveTheme }).catch(() => {});
   }
 
+  function applyInterfaceFont(value: unknown) {
+    const interfaceFont = interfaceFontKey(value);
+    document.documentElement.dataset.uiFont = interfaceFont;
+    updateSettingsView({ interfaceFont });
+  }
+
   function applyTableFontSize() {
     const size = Math.min(16, Math.max(9, Math.round(state.tableFontSize || 11)));
     state.tableFontSize = size;
@@ -465,6 +472,7 @@ export function startPlatform() {
   }
   applyTheme();
   applyStatusBarVisibility();
+  applyInterfaceFont(localStorage.getItem("ms_interface_font"));
   applyTableFontSize();
   if (window.matchMedia) {
     window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
@@ -570,7 +578,7 @@ export function startPlatform() {
     emitAppEvent("ms-view-changed", { view: next });
     if (next === "settings") {
       refreshSettingsView();
-      if (!state.updateDownloading) {
+      if (!window.__MEDIA_SHACK_UI_TEST__ && !state.updateDownloading) {
         runUpdateCheck({ silent: false });
       }
     }
@@ -2515,6 +2523,15 @@ export function startPlatform() {
     updateSettingsView({
       replaceOriginalPermanentDelete: state.replaceOriginalPermanentDelete,
     });
+  });
+  onAppEvent("ms-settings-interface-font", ({ font }) => {
+    const key = interfaceFontKey(font);
+    applyInterfaceFont(key);
+    try {
+      localStorage.setItem("ms_interface_font", key);
+    } catch {
+      showToast("Font changed for this session, but could not be saved.", "warn");
+    }
   });
   onAppEvent("ms-settings-table-font-size", (detail) => {
     const raw = detail?.size;

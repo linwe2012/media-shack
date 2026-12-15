@@ -45,6 +45,7 @@ export interface AppEventMap {
 
   // Settings & preferences
   "ms-settings-theme": { theme: ThemeMode };
+  "ms-settings-interface-font": { font: string };
   "ms-settings-accent": { accent: AccentName; hex?: string };
   "ms-settings-window-material": { mode: WindowMaterialMode };
   "ms-settings-glass-style": { style: WindowGlassStyle };

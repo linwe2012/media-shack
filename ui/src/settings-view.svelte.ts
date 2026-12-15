@@ -1,3 +1,16 @@
+// Local, fixed stacks only. Do not enumerate fonts or accept raw CSS from storage.
+export const interfaceFonts = [
+  { value: "inter", label: "Inter" },
+  { value: "system", label: "System UI" },
+  ...(typeof window !== "undefined" && !window.__MEDIA_SHACK_UI_TEST__
+    ? [{ value: "arial", label: "Arial" }, { value: "verdana", label: "Verdana" }]
+    : []),
+];
+
+export function interfaceFontKey(value: unknown): string {
+  return interfaceFonts.find(font => font.value === value)?.value ?? "inter";
+}
+
 export interface SettingsUpdateCheck {
   current_version: string;
   latest_version: string;
@@ -162,6 +175,7 @@ export interface ResourceDownloadOutcome {
 
 export interface SettingsViewState {
   theme: ThemeMode;
+  interfaceFont: string;
   accent: 'neutral' | 'amber' | 'sage' | 'custom';
   customHex: string;
   effectiveAccentHex: string;
@@ -231,6 +245,7 @@ export interface SettingsViewState {
 
 export const settingsView = $state<SettingsViewState>({
   theme: 'auto',
+  interfaceFont: 'inter',
   accent: 'sage',
   customHex: '#3B82F6',
   effectiveAccentHex: '#5FA78E',

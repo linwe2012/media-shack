@@ -940,3 +940,108 @@ fn native_private_ui_launch_shows_only_synthetic_tabs_and_blocks_file_access() {
     assert!(cx.debug_bounds("pg-picker-card-1").is_none());
     eprintln!("PASS: isolated GPUI startup, synthetic tab, blocked file prompt and picker");
 }
+
+#[test]
+fn native_appearance_font_changes_live_survives_restart_and_keeps_table_size() {
+    use crate::ui::typography;
+    use gpui_kit::component::Theme;
+    let _guard = crate::ui::theme::PALETTE_TEST_LOCK.lock().unwrap();
+    let dir = std::env::temp_dir().join(format!("ms-font-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    for stage in 0..3 {
+        let backend = Arc::new(Backend::new_for_test(dir.clone()).unwrap());
+        if stage == 0 {
+            backend.create_mock_stress_tab(100, true).unwrap();
+            // Simulate an older persisted settings row before the font field existed.
+            backend
+                .scheduler
+                .db
+                .set_setting(
+                    "ui_settings",
+                    &serde_json::json!({
+                        "table_font_size": 13, "accent":"neutral", "theme":"dark"
+                    }),
+                )
+                .unwrap();
+        } else if stage == 2 {
+            let mut damaged = backend.load_ui_settings();
+            damaged.interface_font = "url(https://invalid.test/font.woff2)".into();
+            backend.save_ui_settings(&damaged).unwrap();
+        }
+        let mut context = TestAppContext::build(TestDispatcher::new(0), None);
+        context.update(|cx| {
+            gpui_kit::init(cx);
+            crate::ui::theme::apply_warm_charcoal_theme(cx);
+        });
+        let mut mounted = None;
+        let (_, cx) = context.add_window_view(|window, cx| {
+            let view = cx.new(|cx| MediaShackApp::new(backend.clone(), window, cx));
+            mounted = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = mounted.unwrap();
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        };
+        let family = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.update(|_, cx| {
+                let face = typography::interface(cx);
+                assert!(face.fallbacks.is_some());
+                assert_eq!(face.family, Theme::global(cx).font_family);
+                face.family.to_string()
+            })
+        };
+        cx.simulate_resize(size(px(860.), px(720.)));
+        draw(cx);
+        assert_eq!(
+            family(cx),
+            if stage == 1 { ".SystemUIFont" } else { "Inter" }
+        );
+        assert_eq!(backend.load_ui_settings().table_font_size, 13);
+        if stage != 0 {
+            continue;
+        }
+        view.update(cx, |app, cx| {
+            app.settings.settings_tab_mounted = true;
+            app.settings.settings_open = true;
+            app.notify_settings_view(cx);
+            cx.notify();
+        });
+        draw(cx);
+        let before = cx.debug_bounds("btn-new-tab").unwrap();
+        for (key, expected) in [
+            ("st-font-system", Some(".SystemUIFont")),
+            ("st-font-verdana", None),
+            ("st-font-arial", None),
+            ("st-font-inter", Some("Inter")),
+            ("st-font-system", Some(".SystemUIFont")),
+        ] {
+            let b = cx
+                .debug_bounds(key)
+                .unwrap_or_else(|| panic!("missing {key}"));
+            assert!(
+                b.left() >= px(0.) && b.right() <= px(860.) && b.bottom() <= px(720.),
+                "{key} offscreen {b:?}"
+            );
+            cx.simulate_click(b.center(), Modifiers::default());
+            draw(cx);
+            let selected = backend.load_ui_settings();
+            assert_eq!(selected.interface_font, key.trim_start_matches("st-font-"));
+            assert_eq!(selected.table_font_size, 13);
+            if let Some(expected) = expected {
+                assert_eq!(family(cx), expected);
+            } else {
+                assert!(["Arial", "Verdana", "Inter"].contains(&family(cx).as_str()));
+            }
+            assert_eq!(cx.debug_bounds("btn-new-tab").unwrap().size, before.size);
+        }
+        cx.update(|_, cx| Palette::set_theme_mode("high-contrast", Some(cx)));
+        draw(cx);
+        assert_eq!(family(cx), ".SystemUIFont");
+        assert!(view.update(cx, |app, _| app.status_message.is_none()));
+    }
+    Palette::set_theme_mode("dark", None);
+    Palette::set_accent_key("sage", None);
+    let _ = std::fs::remove_dir_all(dir);
+}

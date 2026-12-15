@@ -221,6 +221,9 @@ impl MediaShackApp {
             initial_selected_ids,
         } = bundle;
 
+        let mut ui_settings = ui_settings;
+        ui_settings.interface_font =
+            crate::ui::typography::select(&ui_settings.interface_font, cx).to_string();
         Palette::set_theme_mode(&ui_settings.theme, Some(cx));
         Palette::set_accent_key(&ui_settings.accent, Some(cx));
         Palette::set_window_material(
@@ -2233,9 +2236,7 @@ impl Render for MediaShackApp {
         }
         self.sync_taskbar_progress(window);
         div()
-            .when(crate::ui::typography::available(cx), |root| {
-                root.font(crate::ui::typography::interface())
-            })
+            .font(crate::ui::typography::interface(cx))
             .relative()
             .flex()
             .flex_col()
