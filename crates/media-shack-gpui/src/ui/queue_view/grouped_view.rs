@@ -562,9 +562,9 @@ impl MediaShackApp {
                     .when(!is_last, |d| d.border_b_1().border_color(Palette::border()))
                     .on_mouse_down(
                         MouseButton::Right,
-                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                             cx.stop_propagation();
-                            this.open_queue_job_context_menu(ev.position, jid_lctx.clone(), cx);
+                            this.open_queue_job_context_menu(ev.position, jid_lctx.clone(), window, cx);
                         }),
                     )
                     .child(
@@ -1052,9 +1052,9 @@ impl MediaShackApp {
                     .when(!is_last, |d| d.border_b_1().border_color(Palette::border()))
                     .on_mouse_down(
                         MouseButton::Right,
-                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                             cx.stop_propagation();
-                            this.open_queue_job_context_menu(ev.position, jid_rctx.clone(), cx);
+                            this.open_queue_job_context_menu(ev.position, jid_rctx.clone(), window, cx);
                         }),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {

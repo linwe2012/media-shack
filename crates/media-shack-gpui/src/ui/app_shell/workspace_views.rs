@@ -790,12 +790,13 @@ impl MediaShackApp {
                                     })
                                     .on_mouse_down(
                                         MouseButton::Right,
-                                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                                             cx.stop_propagation();
                                             this.open_tab_job_context_menu(
                                                 ev.position,
                                                 id_rctx.clone(),
                                                 Some(job_ix),
+                                                window,
                                                 cx,
                                             );
                                         }),
@@ -3121,12 +3122,13 @@ impl MediaShackApp {
                                                 })
                                                 .on_mouse_down(
                                                     MouseButton::Right,
-                                                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                                                         cx.stop_propagation();
                                                         this.open_tab_job_context_menu(
                                                             ev.position,
                                                             id_gctx.clone(),
                                                             Some(job_ix),
+                                                            window,
                                                             cx,
                                                         );
                                                     }),

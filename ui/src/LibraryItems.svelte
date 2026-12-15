@@ -1,5 +1,6 @@
 <script lang="ts">
   import { libraryView, type LibraryColumn, type LibraryItem } from './library-view.svelte';
+  import { contextMenuKey, contextMenuPoint } from './components/queue-row-menu';
   import { emitAppEvent } from './chrome/events';
   const labels: Record<LibraryColumn, string> = {
     filename: 'Filename', media_type: 'Type', resolution: 'Resolution', codec: 'Codec', duration: 'Duration',
@@ -17,8 +18,12 @@
     const mouse = event instanceof MouseEvent ? event : null;
     emitAppEvent('ms-library-select', { item, index, shiftKey: mouse?.shiftKey ?? false, ctrlKey: mouse?.ctrlKey ?? false, metaKey: mouse?.metaKey ?? false, checkbox: target instanceof HTMLInputElement });
   }
-  function context(event: MouseEvent, item: LibraryItem): void {
-    event.preventDefault(); emitAppEvent('ms-library-context', { item, x: event.clientX, y: event.clientY });
+  function context(event: MouseEvent | KeyboardEvent, item: LibraryItem): void {
+    const point = contextMenuPoint(event);
+    if (!point) return;
+    event.preventDefault();
+    event.stopPropagation();
+    emitAppEvent('ms-library-context', { item, point });
   }
   function toggleAll(event: Event): void {
     const target = event.currentTarget;
@@ -47,7 +52,7 @@
       <tbody>
         {#each libraryView.items as item, index (item.file_key)}
           {@const tags = item.tags.map((tag) => tag.name).join(', ')}
-          <tr tabindex="0" class:selected={libraryView.selectedFileKeys.includes(item.file_key)} class:offline-row={!item.is_online} onclick={(event) => select(item, index, event)} onkeydown={(event) => { if ((event.key === 'Enter' || event.key === ' ') && !(event.target instanceof HTMLInputElement)) { event.preventDefault(); select(item, index, event); } }} oncontextmenu={(event) => context(event, item)}>
+          <tr tabindex="0" class:selected={libraryView.selectedFileKeys.includes(item.file_key)} class:offline-row={!item.is_online} onclick={(event) => select(item, index, event)} onkeydown={(event) => { if (contextMenuKey(event)) context(event, item); else if ((event.key === 'Enter' || event.key === ' ') && !(event.target instanceof HTMLInputElement)) { event.preventDefault(); select(item, index, event); } }} oncontextmenu={(event) => context(event, item)}>
             <td><input type="checkbox" aria-label={`Select ${item.filename}`} checked={libraryView.selectedFileKeys.includes(item.file_key)} onclick={(event) => event.stopPropagation()} onchange={(event) => select(item, index, event)} /></td>
             {#each libraryView.columns as column (column)}<td title={column === 'filename' || column === 'path' ? item.path : column === 'tags' ? tags : undefined} class:mono={column === 'path'}>{cell(item, column)}{#if column === 'filename' && !item.is_online}<span class="badge badge-warn">Offline</span>{/if}</td>{/each}
           </tr>
@@ -59,7 +64,7 @@
   <div class="lib-grid-wrap">
     {#each libraryView.items as item, index (item.file_key)}
       {@const src = thumbnail(item.thumbnail_path)}
-      <div class="thumb-card" class:selected={libraryView.selectedFileKeys.includes(item.file_key)} role="button" tabindex="0" onclick={(event) => select(item, index, event)} onkeydown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); select(item, index, event); } }} oncontextmenu={(event) => context(event, item)}>
+      <div class="thumb-card" class:selected={libraryView.selectedFileKeys.includes(item.file_key)} role="button" tabindex="0" onclick={(event) => select(item, index, event)} onkeydown={(event) => { if (contextMenuKey(event)) context(event, item); else if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); select(item, index, event); } }} oncontextmenu={(event) => context(event, item)}>
         {#if src}<img src={src} alt={item.filename} loading="lazy" />{:else}<div class="thumb-placeholder">{item.video_codec || item.media_type}</div>{/if}
         <div class="thumb-meta"><div class="thumb-title" title={item.filename}>{item.filename}</div><div class="muted">{item.width ? `${item.width}×${item.height}` : ''} · {duration(item.duration_secs)}</div></div>
       </div>

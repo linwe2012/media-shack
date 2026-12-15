@@ -121,7 +121,7 @@ export interface AppEventMap {
     metaKey: boolean;
     checkbox: boolean;
   };
-  "ms-library-context": { item: LibraryItem; x: number; y: number };
+  "ms-library-context": { item: LibraryItem; point: import("../components/queue-row-menu").ContextMenuPoint };
   "ms-library-select-all": { selected: boolean };
   "ms-face-group-select": { id: string };
   "ms-face-label": { id: string; label: string };

@@ -45,6 +45,7 @@ export interface OrganizationHistory {
 
 export interface PlatformContextMenuItem {
   label: string;
+  quickReveal?: boolean;
   onSelect: () => void;
 }
 
@@ -91,9 +92,7 @@ export interface LibraryInspectorState {
 }
 
 export interface LibraryContextMenuState {
-  open: boolean;
-  x: number;
-  y: number;
+  point: import("../components/queue-row-menu").ContextMenuPoint | null;
   items: PlatformContextMenuItem[];
 }
 
@@ -178,9 +177,7 @@ export const platformUi = $state<{
     onImportSidecar: noop,
   },
   contextMenu: {
-    open: false,
-    x: 0,
-    y: 0,
+    point: null,
     items: [],
   },
   batchOrganize: {

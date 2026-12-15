@@ -2242,18 +2242,14 @@ impl Render for MediaShackApp {
             .track_focus(&self.filter.filter_focus_handle)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    if this.context_menu.take().is_some() {
-                        cx.notify();
-                    }
+                cx.listener(|this, _, window, cx| {
+                    this.dismiss_context_menu(window, cx);
                 }),
             )
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(|this, _, _, cx| {
-                    if this.context_menu.take().is_some() {
-                        cx.notify();
-                    }
+                cx.listener(|this, _, window, cx| {
+                    this.dismiss_context_menu(window, cx);
                 }),
             )
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {

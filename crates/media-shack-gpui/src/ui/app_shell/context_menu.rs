@@ -1,8 +1,12 @@
+use super::helpers::shell_tooltip;
 use super::{MediaShackApp, SidebarTab};
 use crate::models::JobStatus;
-use crate::ui::components::{dropdown_menu_header, dropdown_menu_surface};
+use crate::ui::components::{dropdown_menu_header, dropdown_menu_surface, lucide_icon};
 use crate::ui::queue_view::row_menu::QueueRowMenuEntry;
 use crate::ui::theme::Palette;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarAxis};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 #[derive(Debug, Clone)]
@@ -32,6 +36,10 @@ pub(in crate::ui) struct ContextMenuState {
     pub(in crate::ui) x: f32,
     pub(in crate::ui) y: f32,
     pub(in crate::ui) target: ContextMenuTarget,
+    focus: FocusHandle,
+    previous_focus: Option<FocusHandle>,
+    selected: Option<SharedString>,
+    scroll: ScrollHandle,
 }
 
 type CtxActionFn = Box<dyn Fn(&mut MediaShackApp, &mut Window, &mut Context<MediaShackApp>) + 'static>;
@@ -84,6 +92,57 @@ impl CtxEntry {
     }
 }
 
+fn quick_action_spec(id: &str) -> Option<(IconName, &'static str)> {
+    match id {
+        "reveal-source" | "lib-reveal" | "qp-reveal-source" => Some((IconName::FolderOpen, "Reveal")),
+        "qp-reveal-output" | "qp-reveal-staged" => Some((IconName::FolderOpen, "Show")),
+        "copy-filename" | "qp-copy-filename" | "lib-copy-filename" => Some((IconName::Copy, "Name")),
+        "copy-path" | "qp-copy-source-path" | "lib-copy-path" => Some((IconName::Link, "Path")),
+        _ => None,
+    }
+}
+
+fn split_quick_actions(entries: Vec<CtxEntry>) -> (Vec<CtxEntry>, Vec<CtxEntry>) {
+    // One reveal command at most; keep any other reveal as a fully named row.
+    let reveal_id = ["qp-reveal-output", "qp-reveal-staged", "qp-reveal-source", "reveal-source", "lib-reveal"]
+        .into_iter()
+        .find(|candidate| entries.iter().any(|entry| matches!(
+            entry, CtxEntry::Action { id, danger: false, disabled: false, .. } if id.as_ref() == *candidate
+        )));
+    let mut strip = Vec::new();
+    let mut list = Vec::new();
+    for entry in entries {
+        let quick = match &entry {
+            CtxEntry::Action { id, danger: false, disabled: false, .. } => {
+                let id: &str = id.as_ref();
+                quick_action_spec(id).is_some_and(|(icon, _)| {
+                    !matches!(icon, IconName::FolderOpen) || reveal_id == Some(id)
+                })
+            }
+            _ => false,
+        };
+        if quick {
+            strip.push(entry);
+        } else if !matches!(entry, CtxEntry::Separator)
+            || matches!(list.last(), Some(CtxEntry::Action { .. }))
+        {
+            list.push(entry);
+        }
+    }
+    if matches!(list.last(), Some(CtxEntry::Separator)) {
+        list.pop();
+    }
+    strip.sort_by_key(|entry| match entry {
+        CtxEntry::Action { id, .. } => match quick_action_spec(id.as_ref()) {
+            Some((IconName::FolderOpen, _)) => 0,
+            Some((IconName::Copy, _)) => 1,
+            _ => 2,
+        },
+        CtxEntry::Separator => 3,
+    });
+    (strip, list)
+}
+
 fn file_basename(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
@@ -115,6 +174,7 @@ impl MediaShackApp {
         pos: Point<Pixels>,
         job_id: String,
         job_ix: Option<usize>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.dismiss_other_menus();
@@ -142,22 +202,14 @@ impl MediaShackApp {
             self.sync_inline_preview_for_selected(cx);
         }
 
-        self.context_menu = Some(ContextMenuState {
-            x: f32::from(pos.x),
-            y: f32::from(pos.y),
-            target: ContextMenuTarget::TabJob {
-                job_id,
-                job_ix,
-                batch_ids,
-            },
-        });
-        cx.notify();
+        self.show_context_menu(pos, ContextMenuTarget::TabJob { job_id, job_ix, batch_ids }, window, cx);
     }
 
     pub(in crate::ui) fn open_queue_job_context_menu(
         &mut self,
         pos: Point<Pixels>,
         job_id: String,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.dismiss_other_menus();
@@ -185,12 +237,7 @@ impl MediaShackApp {
             self.sync_inline_preview_for_selected(cx);
         }
 
-        self.context_menu = Some(ContextMenuState {
-            x: f32::from(pos.x),
-            y: f32::from(pos.y),
-            target: ContextMenuTarget::QueueJob { job_id, batch_ids },
-        });
-        cx.notify();
+        self.show_context_menu(pos, ContextMenuTarget::QueueJob { job_id, batch_ids }, window, cx);
     }
 
     pub(in crate::ui) fn open_library_context_menu(
@@ -199,6 +246,7 @@ impl MediaShackApp {
         file_key: String,
         filename: String,
         source_path: String,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.dismiss_other_menus();
@@ -231,144 +279,206 @@ impl MediaShackApp {
             Vec::new()
         };
 
+        self.show_context_menu(pos, ContextMenuTarget::LibraryAsset {
+            file_key, filename, source_path, batch_keys,
+        }, window, cx);
+    }
+
+    fn show_context_menu(
+        &mut self, pos: Point<Pixels>, target: ContextMenuTarget,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        let previous_focus = self.context_menu.as_ref().and_then(|menu| menu.previous_focus.clone())
+            .or_else(|| window.focused(cx));
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
         self.context_menu = Some(ContextMenuState {
-            x: f32::from(pos.x),
-            y: f32::from(pos.y),
-            target: ContextMenuTarget::LibraryAsset {
-                file_key,
-                filename,
-                source_path,
-                batch_keys,
-            },
+            x: f32::from(pos.x), y: f32::from(pos.y), target, focus, previous_focus,
+            selected: None, scroll: ScrollHandle::new(),
         });
         cx.notify();
     }
 
-    pub(in crate::ui) fn render_context_menu(
-        &self,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let state = self.context_menu.as_ref()?;
-        let (header, entries) = match &state.target {
-            ContextMenuTarget::TabJob {
-                job_id,
-                job_ix,
-                batch_ids,
-            } => self.build_tab_job_menu(job_id, *job_ix, batch_ids),
+    pub(super) fn dismiss_context_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(menu) = self.context_menu.take() {
+            if menu.focus.is_focused(window) {
+                let previous = menu.previous_focus.as_ref().unwrap_or(&self.filter.filter_focus_handle);
+                window.focus(previous, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    fn context_menu_entries(&self, target: &ContextMenuTarget) -> (String, Vec<CtxEntry>, Vec<CtxEntry>) {
+        let (header, entries) = match target {
+            ContextMenuTarget::TabJob { job_id, job_ix, batch_ids } => {
+                self.build_tab_job_menu(job_id, *job_ix, batch_ids)
+            }
             ContextMenuTarget::QueueJob { job_id, batch_ids } => {
                 self.build_queue_job_menu(job_id, batch_ids)
             }
-            ContextMenuTarget::LibraryAsset {
-                file_key,
-                filename,
-                source_path,
-                batch_keys,
-            } => self.build_library_asset_menu(file_key, filename, source_path, batch_keys),
+            ContextMenuTarget::LibraryAsset { file_key, filename, source_path, batch_keys } => {
+                self.build_library_asset_menu(file_key, filename, source_path, batch_keys)
+            }
         };
+        let (strip, list) = split_quick_actions(entries);
+        (header, strip, list)
+    }
 
-        if entries.is_empty() {
-            return None;
+    /// A focusable menu owns keyboard input until dismissed. IDs, not row offsets,
+    /// identify commands because a running job may change which actions it allows.
+    pub(super) fn handle_context_menu_key(
+        &mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(menu) = self.context_menu.as_ref() else { return false };
+        let key = ev.keystroke.key.as_str();
+        if key == "escape" || key == "tab" {
+            self.dismiss_context_menu(window, cx);
+            cx.stop_propagation();
+            return true;
         }
+        if !matches!(key, "up" | "down" | "left" | "right" | "home" | "end" | "enter" | "space") {
+            cx.stop_propagation();
+            return true;
+        }
+        let (_, strip, list) = self.context_menu_entries(&menu.target);
+        let strip_len = strip.len();
+        let list_start = 1 + usize::from(strip_len > 0);
+        let actionable: Vec<_> = strip.into_iter().map(|e| (1, e))
+            .chain(list.into_iter().enumerate().map(|(ix, e)| (list_start + ix, e)))
+            .filter_map(|(ix, e)| match e {
+                CtxEntry::Action { id, disabled: false, on_select, .. } => Some((ix, id, on_select)),
+                _ => None,
+            }).collect();
+        let current = menu.selected.as_ref().and_then(|id| actionable.iter().position(|(_, candidate, _)| candidate == id));
+        cx.stop_propagation();
+        if actionable.is_empty() { return true; }
+        if matches!(key, "enter" | "space") {
+            let (_, _, action) = actionable.into_iter().nth(current.unwrap_or(0)).expect("checked selection");
+            self.dismiss_context_menu(window, cx);
+            action(self, window, cx);
+            return true;
+        }
+        let len = actionable.len();
+        let next = match key {
+            "home" => 0,
+            "end" => len - 1,
+            "left" | "right" if strip_len > 0 && current.unwrap_or(0) < strip_len => {
+                (current.unwrap_or(0) + if key == "left" { strip_len - 1 } else { 1 }) % strip_len
+            }
+            "left" | "right" => return true,
+            "down" => current.map_or(usize::from(len > 1), |i| (i + 1) % len),
+            "up" => current.map_or(len - 1, |i| (i + len - 1) % len),
+            _ => 0,
+        };
+        let (ix, id, _) = &actionable[next];
+        menu.scroll.scroll_to_item(*ix);
+        if let Some(menu) = self.context_menu.as_mut() { menu.selected = Some(id.clone()); }
+        cx.notify();
+        true
+    }
 
-        let item_count = entries
-            .iter()
-            .filter(|e| matches!(e, CtxEntry::Action { .. }))
-            .count();
-        let sep_count = entries.len().saturating_sub(item_count);
-        let menu_w = 256.0f32;
-        let est_h = (36.0 + item_count as f32 * 28.0 + sep_count as f32 * 7.0).min(460.0);
+    pub(in crate::ui) fn render_context_menu(
+        &self, window: &Window, cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let state = self.context_menu.as_ref()?;
+        let (header, strip, entries) = self.context_menu_entries(&state.target);
+        if strip.is_empty() && entries.is_empty() { return None; }
+
         let vp = window.viewport_size();
-        let vw = f32::from(vp.width).max(320.0);
-        let vh = f32::from(vp.height).max(240.0);
-        let pos_x = if state.x + menu_w + 10.0 > vw {
-            (state.x - menu_w).clamp(8.0, (vw - menu_w - 8.0).max(8.0))
-        } else {
-            state.x.max(8.0)
-        };
-        let pos_y = if state.y + est_h + 10.0 > vh {
-            (state.y - est_h).clamp(8.0, (vh - est_h - 8.0).max(8.0))
-        } else {
-            state.y.max(8.0)
-        };
-
+        let menu_w = (f32::from(vp.width) - 16.0).clamp(1.0, 256.0);
+        let max_h = (vp.height - px(16.0)).max(px(1.0));
+        let origin = point(px(state.x.max(8.0)), px(state.y.max(8.0)));
         let mut surface = dropdown_menu_surface(menu_w)
+            .id("row-context-menu-scroll")
+            .role(Role::Menu)
+            .aria_label("Row actions")
+            .debug_selector(|| "row-context-menu-scroll".to_owned())
+            .max_h(max_h)
+            .overflow_y_scroll()
+            .track_scroll(&state.scroll)
+            .track_focus(&state.focus)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
+                    .flex_shrink_0()
                     .border_b_1()
                     .border_color(Palette::border())
                     .pb(px(3.0))
                     .mb(px(2.0))
-                    .child(dropdown_menu_header(header)),
+                    .child(dropdown_menu_header(header.clone()).truncate()),
             );
-
-        for (idx, entry) in entries.into_iter().enumerate() {
-            match entry {
-                CtxEntry::Separator => {
-                    surface = surface.child(div().h(px(1.0)).my(px(2.0)).bg(Palette::border()));
-                }
-                CtxEntry::Action {
-                    id,
-                    label,
-                    danger,
-                    disabled,
-                    disabled_reason,
-                    on_select,
-                } => {
-                    let mut item = div()
-                        .id(SharedString::from(format!("ctx-{idx}-{id}")))
-                        .flex()
-                        .flex_col()
-                        .px(px(8.0))
-                        .py(px(5.0))
-                        .rounded(px(6.0))
-                        .text_xs()
-                        .text_color(if disabled {
-                            Palette::muted()
-                        } else if danger {
-                            Palette::danger()
-                        } else {
-                            Palette::text()
-                        })
-                        .child(label);
-                    if let Some(reason) = disabled_reason.filter(|_| disabled) {
-                        item = item.child(
-                            div()
-                                .text_size(px(10.0))
-                                .text_color(Palette::muted())
-                                .child(reason),
-                        );
-                    }
-                    if disabled {
-                        surface = surface.child(item.opacity(0.55).cursor_default());
-                    } else {
-                        surface = surface.child(
-                            item.cursor_pointer()
-                                .hover(move |s| {
-                                    s.bg(if danger {
-                                        Palette::danger_soft()
-                                    } else {
-                                        Palette::hover_bg()
-                                    })
-                                })
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.context_menu = None;
-                                    on_select(this, window, cx);
-                                })),
-                        );
-                    }
-                }
-            }
+        let first_enabled = strip.iter().chain(entries.iter()).find_map(|entry| match entry {
+            CtxEntry::Action { id, disabled: false, .. } => Some(id.clone()),
+            _ => None,
+        });
+        let selected = state.selected.as_ref().or(first_enabled.as_ref());
+        if !strip.is_empty() {
+            surface = surface.child(
+                div().debug_selector(|| "row-context-quick".to_owned())
+                    .flex().flex_shrink_0().items_stretch().gap(px(4.0))
+                    .border_b_1().border_color(Palette::border()).pb(px(4.0)).mb(px(2.0))
+                    .children(strip.into_iter().enumerate().map(|(ix, entry)| {
+                        Self::context_menu_item(entry, ix, true, selected, cx)
+                    })),
+            );
         }
-
+        for (ix, entry) in entries.into_iter().enumerate() {
+            surface = surface.child(Self::context_menu_item(entry, ix, false, selected, cx));
+        }
         Some(
-            deferred(div().absolute().left(px(pos_x)).top(px(pos_y)).child(surface))
-                .with_priority(5)
-                .into_any_element(),
+            deferred(
+                anchored()
+                    .attach(Bounds { origin, size: size(px(0.), px(0.)) }, Anchor::BottomRight)
+                    .snap_to_window_with_margin(px(8.))
+                    .child(div().relative().child(surface).child(
+                        Scrollbar::new(&state.scroll).axis(ScrollbarAxis::Vertical),
+                    )),
+            ).with_priority(5).into_any_element(),
         )
+    }
+
+    fn context_menu_item(
+        entry: CtxEntry, ix: usize, quick: bool, selected: Option<&SharedString>, cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let CtxEntry::Action { id, label, danger, disabled, disabled_reason, on_select } = entry else {
+            return div().flex_shrink_0().h(px(1.0)).my(px(2.0)).bg(Palette::border()).into_any_element();
+        };
+        let debug_id = id.clone();
+        let active = selected == Some(&id);
+        let mut item = div()
+            .id(SharedString::from(format!("ctx-{ix}-{id}")))
+            .debug_selector(move || format!("row-context-action-{debug_id}"))
+            .role(Role::MenuItem)
+            .aria_label(label.clone())
+            .when(active, |el| el.aria_active_descendant())
+            .flex().flex_col().flex_shrink_0()
+            .px(px(8.0)).py(px(5.0)).rounded(px(6.0))
+            .text_xs()
+            .text_color(if disabled { Palette::muted() } else if danger { Palette::danger() } else { Palette::text() });
+        if let Some((icon, caption)) = quick.then(|| quick_action_spec(id.as_ref())).flatten() {
+            item = item.min_w(px(48.0)).min_h(px(40.0)).items_center().justify_center().gap(px(3.0))
+                .child(lucide_icon(icon, 15.0, Palette::text()))
+                .child(div().text_size(px(10.5)).child(caption)).tooltip(shell_tooltip(label));
+        } else {
+            item = item.child(label);
+        }
+        if let Some(reason) = disabled_reason.filter(|_| disabled) {
+            item = item.child(div().text_size(px(10.0)).text_color(Palette::muted()).child(reason));
+        }
+        if disabled {
+            return item.opacity(0.55).cursor_default().into_any_element();
+        }
+        let background = if danger { Palette::danger_soft() } else { Palette::hover_bg() };
+        item.cursor_pointer()
+            .bg(if active { background } else { rgba(0x00000000) })
+            .hover(move |s| s.bg(background))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.dismiss_context_menu(window, cx);
+                on_select(this, window, cx);
+            })).into_any_element()
     }
 
     fn build_tab_job_menu(

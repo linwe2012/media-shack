@@ -1398,3 +1398,110 @@ fn native_delete_output_and_remove_uses_real_worker_without_original() {
     drop(backend);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn native_queue_context_menu_stays_inside_viewport_and_scrolls_independently() {
+    use crate::models::JobStatus;
+    use gpui_kit::{point, MouseButton, ScrollDelta, ScrollEvent, VisualTestContext};
+    let _guard = crate::ui::theme::PALETTE_TEST_LOCK.lock().unwrap();
+    let dir = std::env::temp_dir().join(format!("media-shack-context-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let backend = Arc::new(Backend::new_for_test(dir.clone()).unwrap());
+    let queue = backend.create_mock_stress_tab(2, false).unwrap();
+    backend.select_queue_tab(&queue.id).unwrap();
+    let mut job = backend.scheduler.db.list_jobs_for_queue(&queue.id).unwrap().remove(0);
+    job.status = JobStatus::Completed;
+    job.source_rel_path = "source-with-a-long-name-".repeat(6) + ".mp4";
+    let source = dir.join(&job.source_rel_path);
+    let output = dir.join("candidate.mp4");
+    std::fs::write(&source, b"synthetic input").unwrap();
+    std::fs::write(&output, b"synthetic output").unwrap();
+    job.source_path = source.to_string_lossy().into_owned();
+    job.destination_path = output.to_string_lossy().into_owned();
+    backend.scheduler.db.upsert_job(&job).unwrap();
+    for i in 0..24 {
+        let mut recipe = queue.recipe.clone();
+        recipe.crf = 33;
+        backend.save_named_preset(&format!("Context menu preset {i}"), &recipe).unwrap();
+    }
+
+    let mut context = TestAppContext::build(TestDispatcher::new(0), None);
+    context.update(|cx| {
+        gpui_kit::init(cx);
+        crate::ui::theme::apply_warm_charcoal_theme(cx);
+    });
+    let mut mounted = None;
+    let (_, cx) = context.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MediaShackApp::new(backend.clone(), window, cx));
+        mounted = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = mounted.unwrap();
+    let draw = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    let row_key: &'static str = Box::leak(format!("queue-context-row-{}", job.id).into_boxed_str());
+    cx.simulate_resize(size(px(1320.), px(760.)));
+    draw(cx);
+    let queue_button = cx.debug_bounds("btn-strip-queue").unwrap();
+    cx.simulate_click(queue_button.center(), Modifiers::default());
+    draw(cx);
+
+    for (w, h) in [(1320., 760.), (820., 430.)] {
+        cx.simulate_resize(size(px(w), px(h)));
+        draw(cx);
+        let row = cx.debug_bounds(row_key).expect("synthetic finished queue row visible");
+        let pos = point(row.left() + px(100.), row.top() + px(12.));
+        let before = cx.update(|window, app| window.focused(app));
+        cx.simulate_mouse_down(pos, MouseButton::Right, Modifiers::default());
+        cx.simulate_mouse_up(pos, MouseButton::Right, Modifiers::default());
+        draw(cx);
+        let viewport = cx.debug_bounds("row-context-menu-scroll").expect("right click opened menu");
+        assert!(viewport.left() >= px(0.) && viewport.right() <= px(w));
+        assert!(viewport.top() >= px(0.) && viewport.bottom() <= px(h));
+        let strip = cx.debug_bounds("row-context-quick").unwrap();
+        assert!(strip.top() >= viewport.top() && strip.bottom() <= viewport.bottom());
+        let first = cx.debug_bounds("row-context-action-qp-reveal-output").unwrap();
+        let last_before = cx.debug_bounds("row-context-action-qp-remove").unwrap();
+        assert!(last_before.bottom() > viewport.bottom(), "test requires more than one menu page");
+        cx.simulate_event(ScrollEvent {
+            position: viewport.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-200.))),
+            ..Default::default()
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("row-context-action-qp-reveal-output").unwrap().top() < first.top());
+        assert_eq!(cx.debug_bounds(row_key).unwrap(), row, "the table must not scroll");
+        cx.simulate_keystrokes("end");
+        draw(cx);
+        let last = cx.debug_bounds("row-context-action-qp-remove").unwrap();
+        assert!(last.top() >= viewport.top() && last.bottom() <= viewport.bottom(), "{last:?}, {viewport:?}");
+        cx.simulate_keystrokes("escape");
+        draw(cx);
+        assert!(cx.debug_bounds("row-context-menu-scroll").is_none());
+        if let Some(before) = before {
+            assert!(cx.update(|window, _| before.is_focused(window)));
+        }
+        // Force the same menu model against both remaining edges, then select
+        // the existing Copy File Name command using only keys in that menu.
+        cx.update(|window, cx| view.update(cx, |app, cx| {
+            app.open_queue_job_context_menu(point(px(w - 1.), px(h - 1.)), job.id.clone(), window, cx);
+        }));
+        draw(cx);
+        let edge = cx.debug_bounds("row-context-menu-scroll").unwrap();
+        assert!(edge.right() <= px(w) && edge.bottom() <= px(h));
+        cx.simulate_keystrokes("home right enter");
+        draw(cx);
+        assert!(cx.debug_bounds("row-context-menu-scroll").is_none(), "quick action dismissed the menu");
+        let copied = cx.update(|_, app| app.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(copied.as_deref(), Some(job.source_rel_path.as_str()));
+        assert_eq!(std::fs::read(&source).unwrap(), b"synthetic input");
+        assert_eq!(std::fs::read(&output).unwrap(), b"synthetic output");
+        eprintln!("Native {w}x{h}: viewport {viewport:?}, last before {last_before:?}, after End {last:?}");
+    }
+    drop(view);
+    drop(context);
+    drop(backend);
+    let _ = std::fs::remove_dir_all(dir);
+}

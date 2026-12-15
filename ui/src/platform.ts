@@ -151,7 +151,7 @@ export function startPlatform() {
       state.selectedFileKeys.clear(); state.selectedFileKeys.add(detail.item.file_key); state.activeFileKey = detail.item.file_key;
       renderLibraryItems(); updateSelectionPill();
     }
-    openLibraryContextMenu(detail.x, detail.y, detail.item);
+    openLibraryContextMenu(detail.point, detail.item);
   });
   onAppEvent('ms-library-select-all', ({ selected }) => {
     const items = libraryViewItems();
@@ -1014,12 +1014,10 @@ export function startPlatform() {
     }
   }
 
-  function openLibraryContextMenu(x: number, y: number, item: LibraryItem) {
+  function openLibraryContextMenu(point: import("./components/queue-row-menu").ContextMenuPoint, item: LibraryItem) {
     const keys = Array.from(state.selectedFileKeys);
     platformUi.contextMenu = {
-      open: true,
-      x: Math.min(x, window.innerWidth - 210),
-      y: Math.min(y, window.innerHeight - 280),
+      point,
       items: [
         { label: `Assign Tags (${keys.length})…`, onSelect: () => { void promptBulkTag(); } },
         { label: "Verify Integrity (BLAKE3 + Probe)", onSelect: () => { void startLibraryAnalysis("integrity_verify_files", keys); } },
@@ -1029,11 +1027,10 @@ export function startPlatform() {
         { label: "Send to Organize", onSelect: () => openOrganizeSubtab("batch") },
         { label: "Send to Transcode Queue", onSelect: () => { void sendSelectionToTranscode(); } },
         { label: "Send to Repair", onSelect: () => { control("inp-rep-damaged").value = item.path; openOrganizeSubtab("integrity"); } },
-        { label: "Reveal in File Manager", onSelect: () => { void invoke("reveal_output", { path: item.path }).catch((err) => showToast(`Failed to reveal file: ${String(err)}`, "warn")); } },
+        { label: "Reveal in File Manager", quickReveal: true, onSelect: () => { void invoke("reveal_output", { path: item.path }).catch((err) => showToast(`Failed to reveal file: ${String(err)}`, "warn")); } },
       ],
     };
   }
-  document.addEventListener("click", () => { platformUi.contextMenu.open = false; });
 
   async function promptBulkTag() {
     try {

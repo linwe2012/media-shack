@@ -1,7 +1,8 @@
 <script lang="ts">
-  import { navigateRowMenu, positionElementAtPoint, positionElementBelowTrigger } from './components/queue-row-menu';
+  import { contextMenuKey, contextMenuPoint, navigateRowMenu, positionElementBelowTrigger, restoreMenuFocus, viewportContextMenu, type ContextMenuPoint } from './components/queue-row-menu';
   import { flushSync, untrack } from 'svelte';
   import { showToast } from './chrome/chrome.svelte';
+  import ContextQuickActions, { type QuickAction } from './components/ContextQuickActions.svelte';
   import ProgressBar from './components/ProgressBar.svelte';
   import { planVideoActions } from './encode/row-actions';
   import type { EncodeQueueRow, EncodeQueueSurfaceState, EncodeViewMode, MetricBarMode, TableColumnsConfig } from './encode-queue-types';
@@ -83,7 +84,7 @@
   let galleryCols = $state(untrack(() => props.galleryCols ?? 0));
   let openMenuRowId = $state<string | null>(null);
   let openMenuTriggerEl: HTMLElement | null = null;
-  let ctxMenu = $state<{ x: number; y: number; rowId: string; batchIds: string[] } | null>(null);
+  let ctxMenu = $state<{ point: ContextMenuPoint; rowId: string; batchIds: string[] } | null>(null);
   let masterInput: HTMLInputElement | undefined = $state();
   let tableElement: HTMLTableElement | undefined = $state();
   // One observed header, not one layout read or observer per media row.
@@ -330,10 +331,12 @@
     };
   }
 
-  function closeMenu(): void {
+  function closeMenu(restore = false): void {
+    const invoker = ctxMenu?.point.invoker;
     openMenuRowId = null;
     openMenuTriggerEl = null;
     ctxMenu = null;
+    if (restore) restoreMenuFocus(invoker);
   }
 
   function toggleRowMenu(rowId: string, trigger: HTMLElement): void {
@@ -346,8 +349,10 @@
     }
   }
 
-  function openContextMenu(event: MouseEvent, row: EncodeQueueRow): void {
+  function openContextMenu(event: MouseEvent | KeyboardEvent, row: EncodeQueueRow): void {
     if (row.placeholder) return;
+    const point = contextMenuPoint(event);
+    if (!point) return;
     event.preventDefault();
     event.stopPropagation();
     openMenuRowId = null;
@@ -356,23 +361,47 @@
       .filter((r) => r.visible && r.checked && !r.data.placeholder)
       .map((r) => r.id);
     if (checkedIds.length > 1 && checkedIds.includes(row.id)) {
-      ctxMenu = { x: event.clientX, y: event.clientY, rowId: row.id, batchIds: checkedIds };
+      ctxMenu = { point, rowId: row.id, batchIds: checkedIds };
     } else {
       props.onSelect(row.id);
-      ctxMenu = { x: event.clientX, y: event.clientY, rowId: row.id, batchIds: [] };
+      ctxMenu = { point, rowId: row.id, batchIds: [] };
     }
   }
 
-  function positionAtPoint(node: HTMLElement, pt: { x: number; y: number }): void {
-    positionElementAtPoint(node, pt);
+  function contextQuickActions(row: EncodeQueueRow): QuickAction[] {
+    const entries: QuickAction[] = [];
+    const reveal = [...row.actions, ...(row.overflowActions || [])].find((a) => a.id === 'reveal-source');
+    if (reveal && !reveal.disabled) entries.push({
+      id: reveal.id, label: reveal.label, caption: 'Reveal', icon: 'reveal',
+      run: () => { closeMenu(true); runGuardedAction(row.id, reveal.id); },
+    });
+    entries.push({
+      id: 'copy-name', label: 'Copy File Name', caption: 'Name', icon: 'copy-name',
+      run: () => {
+        closeMenu(true);
+        navigator.clipboard?.writeText(row.name).then(() => showToast('Copied file name', 'ok'), () => showToast('Failed to copy file name', 'warn'));
+      },
+    });
+    if (row.sourcePath && !row.sourcePath.startsWith('mock://')) entries.push({
+      id: 'copy-source', label: 'Copy Source Path', caption: 'Path', icon: 'copy-path',
+      run: () => {
+        closeMenu(true);
+        navigator.clipboard?.writeText(row.sourcePath).then(() => showToast('Copied source path', 'ok'), () => showToast('Failed to copy path', 'warn'));
+      },
+    });
+    return entries;
   }
+
+  $effect(() => {
+    if (ctxMenu && !rowsById.get(ctxMenu.rowId)?.visible) closeMenu();
+  });
 
   function positionMenu(node: HTMLElement): void {
     positionElementBelowTrigger(node, openMenuTriggerEl);
   }
 
   $effect(() => {
-    if (!openMenuRowId && !ctxMenu) return;
+    if (!openMenuRowId) return;
     const onScrollOrResize = (event: Event) => {
       if (event.target instanceof Element && event.target.closest('.qp-row-menu')) return;
       closeMenu();
@@ -386,14 +415,14 @@
   });
 
   function handleWindowClick(event: MouseEvent): void {
-    if (!openMenuRowId && !ctxMenu) return;
+    if (!openMenuRowId) return;
     const target = event.target as HTMLElement | null;
     if (target?.closest('.qp-row-menu-wrap, .ms-ctx-menu')) return;
     closeMenu();
   }
 
   function handleWindowKeydown(event: KeyboardEvent): void {
-    if (!openMenuRowId && !ctxMenu) return;
+    if (!openMenuRowId) return;
     if (event.key === 'Escape') {
       const trigger = openMenuTriggerEl;
       closeMenu();
@@ -450,6 +479,7 @@
               class:selected={state.selected}
               class:tc-unchecked={row.selectable && !state.checked}
               data-job-id={row.id}
+              tabindex="-1"
               oncontextmenu={(event) => openContextMenu(event, row)}
               onclick={(event) => {
                 const target = event.target as Element | null;
@@ -461,7 +491,8 @@
                 props.onSelect(row.id);
               }}
               onkeydown={(event) => {
-                if (event.key === 'Enter' && event.target === event.currentTarget) props.onSelect(row.id);
+                if (contextMenuKey(event)) openContextMenu(event, row);
+                else if (event.key === 'Enter' && event.target === event.currentTarget) props.onSelect(row.id);
               }}
             >
               <div class="tc-gallery-thumb" title={row.posterError ? `Preview unavailable: ${row.posterError}` : undefined}>
@@ -616,7 +647,7 @@
         <td data-col="actions" style="text-align:right;"><span class="ms-skel-bar" style="width:42px;height:18px;margin-left:auto;"></span></td>
       </tr>
       {:else}
-      <tr hidden={!state.visible} class="tc-row" class:tc-compact-row={compact} class:selected={state.selected} class:tc-unchecked={row.selectable && !(state.checked)} class:menu-open={openMenuRowId === row.id || ctxMenu?.rowId === row.id} data-job-id={row.id} oncontextmenu={(event) => openContextMenu(event, row)}>
+      <tr hidden={!state.visible} class="tc-row" class:tc-compact-row={compact} class:selected={state.selected} class:tc-unchecked={row.selectable && !(state.checked)} class:menu-open={openMenuRowId === row.id || ctxMenu?.rowId === row.id} tabindex="-1" data-job-id={row.id} onkeydown={(event) => { if (contextMenuKey(event)) openContextMenu(event, row); }} oncontextmenu={(event) => openContextMenu(event, row)}>
         <td class="col-chk"><input type="checkbox" class="job-chk" checked={state.checked} disabled={!row.selectable} title={row.selectable ? `Select ${row.name}` : 'Already queued'} aria-label={`Select ${row.name}`} /></td>
         {#if visibleCols.rowNum}<td data-col="rowNum" class="col-rownum muted tabular-nums" style="font-size:11px;">{rowNum}</td>{/if}
         {#if showPreviewCol && visibleCols.preview}
@@ -780,41 +811,40 @@
 {#if ctxMenu}
   {@const ctxRowState = rowsById.get(ctxMenu.rowId)}
   {@const ctxRow = ctxRowState?.data}
-  <div class="qp-row-menu is-fixed ms-ctx-menu" role="menu" use:positionAtPoint={{ x: ctxMenu.x, y: ctxMenu.y }}>
+  <div class="qp-row-menu is-fixed ms-ctx-menu" role="menu" aria-label="Row actions" use:viewportContextMenu={{ point: ctxMenu.point, dismiss: closeMenu }}>
     {#if ctxMenu.batchIds.length > 1}
       <div class="muted truncate" style="font-size:10.5px;padding:4px 10px 6px;border-bottom:1px solid var(--border);margin-bottom:3px;font-weight:600;">
         {ctxMenu.batchIds.length} videos selected
       </div>
-      <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const ids = ctxMenu!.batchIds; closeMenu(); props.onBatchAction?.(ids, 'batch-start'); }}>Start / Add {ctxMenu.batchIds.length} to Queue</button>
-      <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const ids = ctxMenu!.batchIds; closeMenu(); props.onBatchAction?.(ids, 'batch-reload-probe'); }}>Reload ffprobe for {ctxMenu.batchIds.length} videos</button>
-      <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const ids = ctxMenu!.batchIds; closeMenu(); props.onBatchAction?.(ids, 'batch-forward'); }}>Forward {ctxMenu.batchIds.length} to Tab…</button>
-      <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const ids = ctxMenu!.batchIds; closeMenu(); props.onBatchAction?.(ids, 'batch-send-playground'); }}>Send {ctxMenu.batchIds.length} to Playground</button>
-      <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const ids = ctxMenu!.batchIds; closeMenu(); props.onBatchAction?.(ids, 'batch-clear-selection'); }}>Clear Selection</button>
-      <button type="button" role="menuitem" class="qp-row-menu-item is-danger" onclick={() => { const ids = ctxMenu!.batchIds; closeMenu(); props.onBatchAction?.(ids, 'batch-delete-sources'); }}>Delete {ctxMenu.batchIds.length} Source Video{ctxMenu.batchIds.length === 1 ? '' : 's'}…</button>
-      <button type="button" role="menuitem" class="qp-row-menu-item is-danger" onclick={() => { const ids = ctxMenu!.batchIds; closeMenu(); props.onBatchAction?.(ids, 'batch-remove'); }}>Remove {ctxMenu.batchIds.length} from Tab</button>
+      <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const ids = ctxMenu!.batchIds; closeMenu(true); props.onBatchAction?.(ids, 'batch-start'); }}>Start / Add {ctxMenu.batchIds.length} to Queue</button>
+      <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const ids = ctxMenu!.batchIds; closeMenu(true); props.onBatchAction?.(ids, 'batch-reload-probe'); }}>Reload ffprobe for {ctxMenu.batchIds.length} videos</button>
+      <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const ids = ctxMenu!.batchIds; closeMenu(true); props.onBatchAction?.(ids, 'batch-forward'); }}>Forward {ctxMenu.batchIds.length} to Tab…</button>
+      <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const ids = ctxMenu!.batchIds; closeMenu(true); props.onBatchAction?.(ids, 'batch-send-playground'); }}>Send {ctxMenu.batchIds.length} to Playground</button>
+      <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const ids = ctxMenu!.batchIds; closeMenu(true); props.onBatchAction?.(ids, 'batch-clear-selection'); }}>Clear Selection</button>
+      <button type="button" role="menuitem" class="qp-row-menu-item is-danger" onclick={() => { const ids = ctxMenu!.batchIds; closeMenu(true); props.onBatchAction?.(ids, 'batch-delete-sources'); }}>Delete {ctxMenu.batchIds.length} Source Video{ctxMenu.batchIds.length === 1 ? '' : 's'}…</button>
+      <button type="button" role="menuitem" class="qp-row-menu-item is-danger" onclick={() => { const ids = ctxMenu!.batchIds; closeMenu(true); props.onBatchAction?.(ids, 'batch-remove'); }}>Remove {ctxMenu.batchIds.length} from Tab</button>
     {:else if ctxRow}
+      {@const quickActions = contextQuickActions(ctxRow)}
+      {@const revealInStrip = quickActions.some((a) => a.id === "reveal-source")}
       <div class="muted truncate" style="font-size:10.5px;padding:4px 10px 6px;border-bottom:1px solid var(--border);margin-bottom:3px;max-width:240px;" title={ctxRow.name}>
         {ctxRow.name}
       </div>
+      <ContextQuickActions actions={quickActions} />
       {#if ctxRow.selectable}
-        <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const id = ctxRow.id; closeMenu(); runGuardedAction(id, 'enqueue-single'); }}>Add to Queue &amp; Start</button>
+        <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const id = ctxRow.id; closeMenu(true); runGuardedAction(id, 'enqueue-single'); }}>Add to Queue &amp; Start</button>
       {/if}
-      {#each ctxRow.actions.filter((a) => a.id !== 'remove') as action (action.id)}
-        <button type="button" role="menuitem" class="qp-row-menu-item" disabled={Boolean(action.disabled)} title={action.title} onclick={() => { const id = ctxRow.id; closeMenu(); if (!action.disabled) runGuardedAction(id, action.id); }}>{action.label}</button>
+      {#each ctxRow.actions.filter((a) => a.id !== 'remove' && !(revealInStrip && a.id === 'reveal-source')) as action (action.id)}
+        <button type="button" role="menuitem" class="qp-row-menu-item" disabled={Boolean(action.disabled)} title={action.title} onclick={() => { const id = ctxRow.id; closeMenu(true); if (!action.disabled) runGuardedAction(id, action.id); }}>{action.label}</button>
       {/each}
-      {#each (ctxRow.overflowActions || []).filter((a) => a.id !== 'remove') as action (action.id)}
-        <button type="button" role="menuitem" class="qp-row-menu-item" class:is-danger={action.id === 'delete-source'} title={action.title} onclick={() => { const id = ctxRow.id; closeMenu(); runGuardedAction(id, action.id); }}>{action.label}</button>
+      {#each (ctxRow.overflowActions || []).filter((a) => a.id !== 'remove' && !(revealInStrip && a.id === 'reveal-source')) as action (action.id)}
+        <button type="button" role="menuitem" class="qp-row-menu-item" class:is-danger={action.id === 'delete-source'} title={action.title} onclick={() => { const id = ctxRow.id; closeMenu(true); runGuardedAction(id, action.id); }}>{action.label}</button>
       {/each}
-      <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const n = ctxRow.name; closeMenu(); navigator.clipboard?.writeText(n).then(() => showToast('Copied file name', 'ok'), () => showToast('Failed to copy file name', 'warn')); }}>Copy File Name</button>
+      <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const id = ctxRow.id; closeMenu(true); runGuardedAction(id, 'forward-single'); }}>Forward to Tab…</button>
       {#if ctxRow.sourcePath && !ctxRow.sourcePath.startsWith('mock://')}
-        <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const p = ctxRow.sourcePath; closeMenu(); navigator.clipboard?.writeText(p).then(() => showToast('Copied source path', 'ok'), () => showToast('Failed to copy path', 'warn')); }}>Copy Source Path</button>
-      {/if}
-      <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const id = ctxRow.id; closeMenu(); runGuardedAction(id, 'forward-single'); }}>Forward to Tab…</button>
-      {#if ctxRow.sourcePath && !ctxRow.sourcePath.startsWith('mock://')}
-        <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const id = ctxRow.id; closeMenu(); runGuardedAction(id, 'send-playground'); }}>Send to Playground</button>
+        <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const id = ctxRow.id; closeMenu(true); runGuardedAction(id, 'send-playground'); }}>Send to Playground</button>
       {/if}
       {#if ctxRow.actions.some((a) => a.id === 'remove') || (ctxRow.overflowActions || []).some((a) => a.id === 'remove')}
-        <button type="button" role="menuitem" class="qp-row-menu-item is-danger" onclick={() => { const id = ctxRow.id; closeMenu(); runGuardedAction(id, 'remove'); }}>Remove from Tab</button>
+        <button type="button" role="menuitem" class="qp-row-menu-item is-danger" onclick={() => { const id = ctxRow.id; closeMenu(true); runGuardedAction(id, 'remove'); }}>Remove from Tab</button>
       {/if}
     {/if}
   </div>

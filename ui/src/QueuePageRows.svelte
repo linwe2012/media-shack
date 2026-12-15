@@ -1,6 +1,6 @@
 <script lang="ts">
   import { setTablePreference, tablePreference } from "./table-views";
-  import { navigateRowMenu, positionElementAtPoint, positionElementBelowTrigger } from './components/queue-row-menu';
+  import { contextMenuKey, contextMenuPoint, navigateRowMenu, positionElementBelowTrigger, restoreMenuFocus, viewportContextMenu, type ContextMenuPoint } from './components/queue-row-menu';
   import { flushSync, untrack } from 'svelte';
   import { SvelteMap, SvelteSet } from 'svelte/reactivity';
   import { showToast } from './chrome/chrome.svelte';
@@ -32,7 +32,7 @@
   let actionWidth = $state(204);
   let openMenuRowId = $state<string | null>(null);
   let openMenuTriggerEl: HTMLElement | null = null;
-  let ctxMenu = $state<{ x: number; y: number; rowId: string; batchIds: string[] } | null>(null);
+  let ctxMenu = $state<{ point: ContextMenuPoint; rowId: string; batchIds: string[] } | null>(null);
   const queueId = untrack(() => props.queueId);
   const openLogRowIds = untrack(() => props.rowsView?.logs) ?? new SvelteSet<string>();
   const collapsedGroupKeys = untrack(() => props.rowsView?.collapsed) ?? new SvelteSet<string>();
@@ -191,7 +191,8 @@
       for (const id of progressById.keys()) if (!ids.has(id)) progressById.delete(id);
       for (const id of compressionById.keys()) if (!ids.has(id)) compressionById.delete(id);
       for (const id of bitrateById.keys()) if (!ids.has(id)) bitrateById.delete(id);
-      if (openMenuRowId && !ids.has(openMenuRowId)) closeMenu();
+      if ((openMenuRowId && !ids.has(openMenuRowId))
+        || (ctxMenu && !next.rows.some((row) => row.id === ctxMenu?.rowId && row.visible))) closeMenu();
     });
     applyColumnOrder();
   }
@@ -217,10 +218,12 @@
     rowEl?.scrollIntoView({ behavior: 'smooth', block: 'center' });
   }
 
-  function closeMenu(): void {
+  function closeMenu(restore = false): void {
+    const invoker = ctxMenu?.point.invoker;
     openMenuRowId = null;
     openMenuTriggerEl = null;
     ctxMenu = null;
+    if (restore) restoreMenuFocus(invoker);
   }
 
   function toggleRowMenu(rowId: string, trigger: HTMLElement): void {
@@ -233,22 +236,20 @@
     }
   }
 
-  function openContextMenu(event: MouseEvent, row: QueuePageRow): void {
+  function openContextMenu(event: MouseEvent | KeyboardEvent, row: QueuePageRow): void {
+    const point = contextMenuPoint(event);
+    if (!point) return;
     event.preventDefault();
     event.stopPropagation();
     openMenuRowId = null;
     openMenuTriggerEl = null;
     const checkedIds = rows.filter((r) => r.visible && r.checked).map((r) => r.id);
     if (checkedIds.length > 1 && checkedIds.includes(row.id)) {
-      ctxMenu = { x: event.clientX, y: event.clientY, rowId: row.id, batchIds: checkedIds };
+      ctxMenu = { point, rowId: row.id, batchIds: checkedIds };
     } else {
       props.onSelect(row.id);
-      ctxMenu = { x: event.clientX, y: event.clientY, rowId: row.id, batchIds: [] };
+      ctxMenu = { point, rowId: row.id, batchIds: [] };
     }
-  }
-
-  function positionAtPoint(node: HTMLElement, pt: { x: number; y: number }): void {
-    positionElementAtPoint(node, pt);
   }
 
   function positionMenu(node: HTMLElement): void {
@@ -256,7 +257,7 @@
   }
 
   $effect(() => {
-    if (!openMenuRowId && !ctxMenu) return;
+    if (!openMenuRowId) return;
     const onScrollOrResize = (event: Event) => {
       if (event.target instanceof Element && event.target.closest('.qp-row-menu')) return;
       closeMenu();
@@ -270,14 +271,14 @@
   });
 
   function handleWindowClick(event: MouseEvent): void {
-    if (!openMenuRowId && !ctxMenu) return;
+    if (!openMenuRowId) return;
     const target = event.target as HTMLElement | null;
     if (target?.closest('.qp-row-menu-wrap, .ms-ctx-menu')) return;
     closeMenu();
   }
 
   function handleWindowKeydown(event: KeyboardEvent): void {
-    if (!openMenuRowId && !ctxMenu) return;
+    if (!openMenuRowId) return;
     if (event.key === 'Escape') {
       const trigger = openMenuTriggerEl;
       closeMenu();
@@ -469,6 +470,8 @@
               class:menu-open={openMenuRowId === row.id || ctxMenu?.rowId === row.id}
               data-job-id={row.id}
               style="cursor:pointer;"
+              tabindex="-1"
+              onkeydown={(event) => { if (contextMenuKey(event)) openContextMenu(event, row); }}
               oncontextmenu={(event) => openContextMenu(event, row)}
               onclick={(event) => {
                 if (event.target instanceof Element && event.target.closest('button, input, a, .col-chk, .qp-row-menu-wrap, .qp-merged-video-cell')) return;
@@ -608,7 +611,7 @@
       {@const compression = compressionById.get(row.id) ?? row.compression}
       {@const bitrateDiff = bitrateById.get(row.id) ?? row.bitrateDiff}
       <tbody>
-        <tr class="tc-row" class:selected={row.selected} class:qp-row-highlight={Boolean(row.highlighted)} class:menu-open={openMenuRowId === row.id || ctxMenu?.rowId === row.id} hidden={!row.visible} data-job-id={row.id} style="cursor:pointer;" oncontextmenu={(event) => openContextMenu(event, row)} onclick={(event) => {
+        <tr class="tc-row" class:selected={row.selected} class:qp-row-highlight={Boolean(row.highlighted)} class:menu-open={openMenuRowId === row.id || ctxMenu?.rowId === row.id} hidden={!row.visible} data-job-id={row.id} style="cursor:pointer;" tabindex="-1" onkeydown={(event) => { if (contextMenuKey(event)) openContextMenu(event, row); }} oncontextmenu={(event) => openContextMenu(event, row)} onclick={(event) => {
           if (event.target instanceof Element && event.target.closest('button, input, a, .col-chk, .qp-row-menu-wrap')) return;
           props.onSelect(row.id);
         }}>
@@ -714,17 +717,17 @@
 
 {#if ctxMenu}
   {@const ctxRow = rows.find((r) => r.id === ctxMenu?.rowId)}
-  <div class="qp-row-menu is-fixed ms-ctx-menu" role="menu" use:positionAtPoint={{ x: ctxMenu.x, y: ctxMenu.y }}>
+  <div class="qp-row-menu is-fixed ms-ctx-menu" role="menu" aria-label="Row actions" use:viewportContextMenu={{ point: ctxMenu.point, dismiss: closeMenu }}>
     {#if ctxMenu.batchIds.length > 1}
       <div class="muted truncate" style="font-size:10.5px;padding:4px 10px 6px;border-bottom:1px solid var(--border);margin-bottom:3px;font-weight:600;">
         {ctxMenu.batchIds.length} queued jobs selected
       </div>
-      <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const ids = ctxMenu!.batchIds; closeMenu(); props.onBatchAction?.(ids, 'batch-retry'); }}>Retry {ctxMenu.batchIds.length} Jobs</button>
-      <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const ids = ctxMenu!.batchIds; closeMenu(); props.onBatchAction?.(ids, 'batch-stop'); }}>Stop {ctxMenu.batchIds.length} Jobs</button>
-      <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const ids = ctxMenu!.batchIds; closeMenu(); props.onBatchAction?.(ids, 'batch-clear-selection'); }}>Clear Selection</button>
-      <button type="button" role="menuitem" class="qp-row-menu-item is-danger" onclick={() => { const ids = ctxMenu!.batchIds; closeMenu(); props.onBatchAction?.(ids, 'batch-remove'); }}>Remove {ctxMenu.batchIds.length} from Queue</button>
+      <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const ids = ctxMenu!.batchIds; closeMenu(true); props.onBatchAction?.(ids, 'batch-retry'); }}>Retry {ctxMenu.batchIds.length} Jobs</button>
+      <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const ids = ctxMenu!.batchIds; closeMenu(true); props.onBatchAction?.(ids, 'batch-stop'); }}>Stop {ctxMenu.batchIds.length} Jobs</button>
+      <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const ids = ctxMenu!.batchIds; closeMenu(true); props.onBatchAction?.(ids, 'batch-clear-selection'); }}>Clear Selection</button>
+      <button type="button" role="menuitem" class="qp-row-menu-item is-danger" onclick={() => { const ids = ctxMenu!.batchIds; closeMenu(true); props.onBatchAction?.(ids, 'batch-remove'); }}>Remove {ctxMenu.batchIds.length} from Queue</button>
     {:else if ctxRow}
-      <QueueRowActionMenu row={ctxRow} showHeader={true} onAction={triggerRowAction} onClose={closeMenu} />
+      <QueueRowActionMenu row={ctxRow} showHeader={true} compactQuickActions onAction={triggerRowAction} onClose={() => closeMenu(true)} />
     {/if}
   </div>
 {/if}

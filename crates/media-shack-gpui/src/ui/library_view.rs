@@ -859,13 +859,14 @@ impl MediaShackApp {
                                         .cursor_pointer()
                                         .on_mouse_down(
                                             MouseButton::Right,
-                                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                                                 cx.stop_propagation();
                                                 this.open_library_context_menu(
                                                     ev.position,
                                                     fk_ctx.clone(),
                                                     fn_ctx.clone(),
                                                     path_ctx.clone(),
+                                                    window,
                                                     cx,
                                                 );
                                             }),
@@ -906,13 +907,14 @@ impl MediaShackApp {
                                         .bg(if checked { Palette::accent_soft() } else { Palette::surface() })
                                         .on_mouse_down(
                                             MouseButton::Right,
-                                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                                                 cx.stop_propagation();
                                                 this.open_library_context_menu(
                                                     ev.position,
                                                     fk_ctx.clone(),
                                                     fn_ctx.clone(),
                                                     path_ctx.clone(),
+                                                    window,
                                                     cx,
                                                 );
                                             }),

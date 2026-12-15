@@ -629,6 +629,7 @@ impl MediaShackApp {
             .child(
                 div()
                     .id(SharedString::from(format!("qp-row-{row_i}")))
+                    .debug_selector(|| format!("queue-context-row-{}", job.id))
                     .flex()
                     .items_center()
                     .w_full()
@@ -645,9 +646,9 @@ impl MediaShackApp {
                     .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Right,
-                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                             cx.stop_propagation();
-                            this.open_queue_job_context_menu(ev.position, jid_rctx.clone(), cx);
+                            this.open_queue_job_context_menu(ev.position, jid_rctx.clone(), window, cx);
                         }),
                     )
                     .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {

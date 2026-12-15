@@ -1,15 +1,17 @@
 <script lang="ts">
+  import ContextQuickActions, { type QuickAction } from './ContextQuickActions.svelte';
   import { showToast } from '../chrome/chrome.svelte';
   import type { QueuePageAction, QueuePageRow } from '../queue-page-types';
 
   type Props = {
     row: QueuePageRow;
     showHeader?: boolean;
+    compactQuickActions?: boolean;
     onAction: (id: string, action: string) => void;
     onClose: () => void;
   };
 
-  let { row, showHeader = true, onAction, onClose }: Props = $props();
+  let { row, showHeader = true, compactQuickActions = false, onAction, onClose }: Props = $props();
 
   const DESTRUCTIVE_IDS = new Set([
     'delete-output',
@@ -60,6 +62,25 @@
     return out;
   });
 
+  const quickActions = $derived.by((): QuickAction[] => {
+    if (!compactQuickActions) return [];
+    const regular = [...primaryActions, ...overflowRegular];
+    const reveal = ['show', 'reveal-source'].flatMap((id) => regular.filter((a) => a.id === id && !a.disabled))[0];
+    const entries: QuickAction[] = [];
+    if (reveal) entries.push({ id: reveal.id, label: reveal.title || reveal.label,
+      caption: reveal.id === 'show' ? 'Show' : 'Reveal', icon: 'reveal', run: () => runAction(reveal) });
+    entries.push({ id: 'copy-name', label: 'Copy File Name', caption: 'Name', icon: 'copy-name',
+      run: () => copyText(row.name, 'Copied file name', 'Failed to copy file name') });
+    if (row.sourcePath && !row.sourcePath.startsWith('mock://')) entries.push({
+      id: 'copy-source', label: 'Copy Source Path', caption: 'Path', icon: 'copy-path',
+      run: () => copyText(row.sourcePath, 'Copied source path', 'Failed to copy path'),
+    });
+    return entries;
+  });
+  const quickIds = $derived(new Set(quickActions.map((a) => a.id)));
+  const remainingPrimary = $derived(primaryActions.filter((a) => !quickIds.has(a.id)));
+  const remainingOverflow = $derived(overflowRegular.filter((a) => !quickIds.has(a.id)));
+
   function runAction(action: QueuePageAction): void {
     if (action.disabled) return;
     const id = row.id;
@@ -86,7 +107,9 @@
   </div>
 {/if}
 
-{#each primaryActions as action (action.id)}
+<ContextQuickActions actions={quickActions} />
+
+{#each remainingPrimary as action (action.id)}
   <button
     type="button"
     role="menuitem"
@@ -99,11 +122,11 @@
   </button>
 {/each}
 
-{#if primaryActions.length > 0 && overflowRegular.length > 0}
+{#if remainingPrimary.length > 0 && remainingOverflow.length > 0}
   <div class="enc-actions-menu-sep" role="separator"></div>
 {/if}
 
-{#each overflowRegular as action (action.id)}
+{#each remainingOverflow as action (action.id)}
   <button
     type="button"
     role="menuitem"
@@ -116,10 +139,11 @@
   </button>
 {/each}
 
-{#if primaryActions.length > 0 || overflowRegular.length > 0}
+{#if remainingPrimary.length > 0 || remainingOverflow.length > 0}
   <div class="enc-actions-menu-sep" role="separator"></div>
 {/if}
 
+{#if !compactQuickActions}
 <button
   type="button"
   role="menuitem"
@@ -137,6 +161,7 @@
   >
     Copy Source Path
   </button>
+{/if}
 {/if}
 {#if row.destinationPath}
   <button

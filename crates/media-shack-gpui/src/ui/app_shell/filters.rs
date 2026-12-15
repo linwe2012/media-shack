@@ -717,6 +717,7 @@ impl MediaShackApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.handle_context_menu_key(ev, window, cx) { return; }
         let key = ev.keystroke.key.as_str();
         if self.forward_targets.is_some() || self.playground_ui.picker_open {
             if key == "escape" {
@@ -893,9 +894,6 @@ impl MediaShackApp {
                     }
                     if self.transcode.custom_flags_menu_open {
                         self.transcode.custom_flags_menu_open = false;
-                        changed = true;
-                    }
-                    if self.context_menu.take().is_some() {
                         changed = true;
                     }
                     if self.queue_ui.open_menu_job_id.take().is_some() {
