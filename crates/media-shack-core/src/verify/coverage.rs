@@ -3,7 +3,7 @@
 //! (which can stretch a single held frame), or a muxer's average frame rate.
 use crate::analysis::apply_no_window;
 use crate::catalog::to_long_fs_path;
-use crate::models::{ProbeResult, TrackAction, TrackPlan};
+use crate::models::{ProbeResult, StreamInfo, TrackAction, TrackPlan};
 use crate::planner::parse_rational;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
@@ -51,6 +51,30 @@ struct Timeline {
 struct Tracks {
     video: usize,
     audio: Option<usize>,
+    pcm_bytes_per_sec: Option<u64>,
+}
+
+fn pcm_bytes_per_sec(stream: &StreamInfo) -> Option<u64> {
+    let bytes_per_sample: u64 = match stream.codec_name.to_ascii_lowercase().as_str() {
+        "pcm_s8" | "pcm_u8" | "pcm_alaw" | "pcm_mulaw" => 1,
+        "pcm_s16le" | "pcm_s16be" | "pcm_u16le" | "pcm_u16be" => 2,
+        "pcm_s24le" | "pcm_s24be" | "pcm_u24le" | "pcm_u24be" => 3,
+        "pcm_s32le" | "pcm_s32be" | "pcm_u32le" | "pcm_u32be" | "pcm_f32le" | "pcm_f32be" => 4,
+        "pcm_f64le" | "pcm_f64be" => 8,
+        _ => 0,
+    };
+    if bytes_per_sample > 0 {
+        if let (Some(rate), Some(ch)) = (stream.sample_rate, stream.channels) {
+            let bps = u64::from(rate) * u64::from(ch) * bytes_per_sample;
+            if bps > 0 {
+                return Some(bps);
+            }
+        }
+    }
+    stream
+        .bit_rate
+        .filter(|&b| b >= 8 && b % 8 == 0)
+        .map(|b| b / 8)
 }
 
 fn field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
@@ -84,11 +108,23 @@ impl Timeline {
                 self.keys.push(pts);
             }
         } else {
-            let dur = field(line, "duration_time")
-                .and_then(us)
-                .unwrap_or_default();
             let len: u64 = field(line, "size")
                 .and_then(|v| v.parse().ok())
+                .unwrap_or_default();
+            // Matroska's 1 ms timestamp scale quantizes sub-millisecond copied PCM
+            // packets (e.g. 16-byte / 83 us tail chunks) to `duration_time=N/A`.
+            // For uncompressed PCM, packet duration is exact from payload size.
+            let dur = field(line, "duration_time")
+                .and_then(us)
+                .filter(|&d| d > 0)
+                .or_else(|| {
+                    let bps = tracks.pcm_bytes_per_sec.filter(|&b| b > 0)?;
+                    (len > 0).then(|| {
+                        ((len as f64 / bps as f64) * SECOND as f64)
+                            .round()
+                            .max(1.0) as i64
+                    })
+                })
                 .unwrap_or_default();
             self.audio_first.get_or_insert(pts);
             self.audio_broken |=
@@ -392,13 +428,26 @@ pub(crate) fn inspect(
         && video.codec_name.eq_ignore_ascii_case("indeo5")
         && audio
             .is_none_or(|(_, t)| t.action == TrackAction::Copy && t.codec_name.starts_with("pcm_"));
+    let audio_pcm_bps = if exact_avi {
+        audio.and_then(|(_, t)| {
+            probe
+                .streams
+                .iter()
+                .find(|s| s.index == t.stream_index)
+                .and_then(pcm_bytes_per_sec)
+        })
+    } else {
+        None
+    };
     let source_tracks = Tracks {
         video: video.stream_index,
         audio: audio.map(|(_, t)| t.stream_index),
+        pcm_bytes_per_sec: audio_pcm_bps,
     };
     let out_tracks = Tracks {
         video: output.streams[ord].index,
         audio: audio.map(|(i, _)| output.streams[i].index),
+        pcm_bytes_per_sec: audio_pcm_bps,
     };
     let src = timeline(ffprobe, source, source_tracks, exact_avi, cancel)
         .map_err(|e| format!("Source timeline: {e}"))?;
@@ -532,6 +581,7 @@ mod tests {
         let tracks = Tracks {
             video: 0,
             audio: None,
+            pcm_bytes_per_sec: None,
         };
         src.finish(tracks).unwrap();
         out.finish(tracks).unwrap();
@@ -639,6 +689,7 @@ esac
             Tracks {
                 video: 0,
                 audio: None,
+                pcm_bytes_per_sec: None,
             },
             false,
             Some(&cancel),
@@ -656,6 +707,7 @@ esac
         let tracks = Tracks {
             video: 2,
             audio: Some(3),
+            pcm_bytes_per_sec: None,
         };
         assert!(t.finish(tracks).is_err());
         for pts in ["N/A", "inf", "NaN", "1e20"] {
@@ -678,5 +730,71 @@ esac
         .unwrap();
         assert_eq!(t.keys, vec![10_000]);
         assert!(t.finish(tracks).is_err());
+    }
+
+    #[test]
+    fn mkv_submillisecond_pcm_tail_packets_do_not_block_interruption_detection() {
+        let tracks = Tracks {
+            video: 0,
+            audio: Some(1),
+            pcm_bytes_per_sec: Some(48_000 * 2 * 2),
+        };
+        let mut src = Timeline::default();
+        let mut out = Timeline::default();
+        for i in 0..100 {
+            let vline = format!(
+                "stream_index=0|pts_time={:.6}|flags={}",
+                i as f64 * 0.033367,
+                if i % 10 == 0 { "K__" } else { "___" }
+            );
+            src.packet(&vline, tracks, true).unwrap();
+            if i < 40 {
+                out.packet(&vline, tracks, false).unwrap();
+            }
+        }
+        // Normal PCM chunk followed by 16-byte (83 us) tail packets whose duration
+        // rounds to N/A in Matroska's 1 ms timebase.
+        src.packet(
+            "stream_index=1|pts_time=0.000000|duration_time=0.015229|size=2924",
+            tracks,
+            false,
+        )
+        .unwrap();
+        out.packet(
+            "stream_index=1|pts_time=0.000000|duration_time=0.015000|size=2924",
+            tracks,
+            false,
+        )
+        .unwrap();
+        for i in 0..12 {
+            let src_pts = 0.015229 + i as f64 * 0.000083333;
+            src.packet(
+                &format!(
+                    "stream_index=1|pts_time={src_pts:.6}|duration_time=0.000083|size=16"
+                ),
+                tracks,
+                false,
+            )
+            .unwrap();
+            let out_pts = if i < 8 { 0.015 } else { 0.016 };
+            out.packet(
+                &format!(
+                    "stream_index=1|pts_time={out_pts:.6}|duration_time=N/A|size=16"
+                ),
+                tracks,
+                false,
+            )
+            .unwrap();
+        }
+        src.finish(tracks).unwrap();
+        out.finish(tracks).unwrap();
+        assert!(!src.audio_broken);
+        assert!(!out.audio_broken);
+        assert_eq!(src.audio_bytes, out.audio_bytes);
+        let gap = compare(&src, &out, true)
+            .expect("sub-ms MKV PCM tail must not trigger audio_broken")
+            .expect("should detect video interruption for Indeo5 restart");
+        assert!(!gap.review_only);
+        assert!(!gap.seek_candidates.is_empty());
     }
 }
