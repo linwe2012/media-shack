@@ -1983,46 +1983,53 @@ export function startPlatform() {
     const pill = $("btn-update-pill");
     const lbl = $("lbl-update-pill");
     const fill = $("update-pill-fill");
-    if (!pill || !lbl) return;
+    if (!(pill instanceof HTMLButtonElement) || !lbl || !fill) return;
     const upd = state.updateCheck;
-    const prog = state.updateProgress;
-    if (state.updateDownloading) {
-      const pct = prog?.percent != null ? Math.max(0, Math.min(100, prog.percent)) : null;
-      const barPct = prog?.status === "checking"
-        ? 15
-        : prog?.status === "preparing" || prog?.status === "installing"
-          ? 100
-          : (pct != null ? Math.max(4, pct) : 25);
-      pill.classList.remove("hidden");
-      pill.classList.add("is-downloading");
-      required<HTMLButtonElement>("btn-update-pill").disabled = true;
-      if (fill) fill.style.width = `${barPct.toFixed(1)}%`;
-      lbl.textContent = prog?.status === "checking"
-        ? "Checking…"
-        : prog?.status === "preparing"
-          ? "Preparing…"
-          : prog?.status === "installing"
-            ? "Restarting…"
-            : pct != null
-              ? `Updating ${Math.round(pct)}%`
-              : "Updating…";
-      pill.title = prog?.status === "checking"
-        ? "Checking for the latest release…"
-        : "Downloading & installing update…";
-      return;
+    const busy = state.updateDownloading;
+    pill.classList.toggle("hidden", !busy && !upd?.update_available);
+    pill.classList.toggle("is-downloading", busy);
+    pill.disabled = busy;
+
+    let label = "Update";
+    const version = upd?.tag_name || (upd?.latest_version ? `v${upd.latest_version}` : "");
+    let detail = `Download${version ? " " + version : ""}, install, and restart Media Shack`;
+    let fillPct = 0;
+    if (busy) {
+      const prog = state.updateProgress;
+      const pct = prog?.percent != null && Number.isFinite(prog.percent)
+        ? Math.max(0, Math.min(100, prog.percent)) : null;
+      switch (prog?.status) {
+        case "checking":
+          label = "Check…";
+          detail = "Checking for the latest release…";
+          break;
+        case "ready":
+          label = "Ready";
+          detail = "Update downloaded, installer ready";
+          fillPct = 100;
+          break;
+        case "preparing":
+          label = "Prepare…";
+          detail = "Preparing update…";
+          fillPct = 100;
+          break;
+        case "installing":
+          label = "Install…";
+          detail = "Installing update and restarting Media Shack…";
+          fillPct = 100;
+          break;
+        default:
+          // Don't invent progress for an unknown download size.
+          label = pct == null ? "Update…" : Math.floor(pct) + "%";
+          detail = pct == null ? "Downloading update…" : "Downloading update: " + label;
+          fillPct = pct ?? 0;
+      }
     }
 
-    pill.classList.remove("is-downloading");
-    required<HTMLButtonElement>("btn-update-pill").disabled = false;
-    if (fill) fill.style.width = "0%";
-    if (upd && upd.update_available) {
-      const ver = upd.tag_name || (upd.latest_version ? `v${upd.latest_version}` : "");
-      lbl.textContent = "Update & Restart";
-      pill.title = ver ? `Download ${ver}, install, and restart Media Shack` : "Download, install, and restart Media Shack";
-      pill.classList.remove("hidden");
-    } else {
-      pill.classList.add("hidden");
-    }
+    lbl.textContent = label;
+    pill.title = detail;
+    pill.setAttribute("aria-label", detail);
+    fill.style.width = fillPct + "%";
   }
 
   async function startAppUpdate(autoInstall = true) {

@@ -263,11 +263,13 @@
       </div>
 
       <div class="chrome-right" data-tauri-drag-region>
-        <button id="btn-update-pill" class="btn btn-sm update-pill-btn hidden" type="button" title="Download, install, and restart Media Shack">
-          <span id="update-pill-fill" class="update-pill-fill" style="width:0%;"></span>
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" style="position:relative;z-index:1;"><path stroke-linecap="round" stroke-linejoin="round" d="M12 3v12m0 0 4.5-4.5M12 15 7.5 10.5M4.5 18.75h15"/></svg>
-          <span id="lbl-update-pill" style="position:relative;z-index:1;">Update &amp; Restart</span>
-        </button>
+        <div class="chrome-update-slot" data-tauri-drag-region>
+          <button id="btn-update-pill" class="btn btn-sm update-pill-btn hidden" type="button" title="Download, install, and restart Media Shack">
+            <span id="update-pill-fill" class="update-pill-fill" style="width:0%;"></span>
+            <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" style="position:relative;z-index:1;"><path stroke-linecap="round" stroke-linejoin="round" d="M12 3v12m0 0 4.5-4.5M12 15 7.5 10.5M4.5 18.75h15"/></svg>
+            <span id="lbl-update-pill" style="position:relative;z-index:1;">Update</span>
+          </button>
+        </div>
 
 
         {#if !settingsView.showStatusBar}

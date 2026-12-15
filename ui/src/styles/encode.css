@@ -2055,6 +2055,21 @@ body.os-windows .window-controls-slot:empty {
 }
 
 /* Software Updates (GitHub Releases) */
+/* Reserve one compact draggable space even when the updater is hidden.
+   Tab overflow and the + hit target must not depend on the current label. */
+.chrome-update-slot {
+  display: flex;
+  flex: 0 0 96px;
+  width: 96px;
+  min-width: 0;
+  align-self: stretch;
+  align-items: center;
+}
+.chrome-right .chrome-update-slot .update-pill-btn.btn {
+  width: 100%;
+  padding: 0 5px;
+  font-variant-numeric: tabular-nums;
+}
 .update-pill-btn {
   position: relative;
   overflow: hidden;

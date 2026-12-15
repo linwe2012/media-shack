@@ -233,6 +233,40 @@ fn verify_titlebar(
             "{plus:?}, {trailing:?}"
         );
         assert!(trailing.top() >= px(6.) && trailing.bottom() <= strip.bottom());
+        // In GPUI the updater belongs to Settings, never the window chrome.
+        // Check both progress and varying label lengths with overflowing tabs.
+        if many {
+            for (phase, pct) in [
+                ("Checking…", None),
+                ("Updating…", Some(0_u64)),
+                ("Updating…", Some(99)),
+                ("Installing…", Some(100)),
+                ("Update download failed; click to try again", None),
+                ("Up to date", None),
+            ] {
+                view.update(cx, |app, cx| {
+                    app.settings.update_checking = phase == "Checking…";
+                    app.settings.update_badge_text = phase.to_string();
+                    app.tasks_ui.updating = pct.is_some();
+                    app.tasks_ui.update_progress =
+                        pct.map(|n| crate::updater::UpdateDownloadProgress {
+                            downloaded_bytes: n,
+                            total_bytes: Some(100),
+                            percent: Some(n as f64),
+                            status: if n == 100 {
+                                "installing"
+                            } else {
+                                "downloading"
+                            }
+                            .into(),
+                        });
+                    cx.notify();
+                });
+                draw(cx);
+                assert_eq!(cx.debug_bounds("btn-new-tab"), Some(plus), "{phase}");
+                assert_eq!(cx.debug_bounds("titlebar-drag-trailing"), Some(trailing));
+            }
+        }
         let end = if macos {
             let leading = cx.debug_bounds("titlebar-drag-leading").unwrap();
             assert!(

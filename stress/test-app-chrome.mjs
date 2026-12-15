@@ -102,7 +102,136 @@ async function fontTest(width, privateWindow) {
   await page.close();
 }
 
+async function updateSlotTest(width, count, platform) {
+  // Leave the real controller, event subscription and all UI handlers in place.
+  // Neither a real network check nor an installer is ever invoked.
+  const ipc = mock.replace("  const jobs = [];",
+    "  for (let i=2; i<" + count + "; i++) queues.push(makeQueue('more-'+i, 'Long queue name '+i, i));\n  const jobs = [];")
+    .replace('    if (command === "get_snapshot") return snapshot;', [
+      '    if (command === "check_for_updates") return new Promise(resolve => {',
+      '      window.__finishCheck = (available=true) => {',
+      '        delete window.__finishCheck;',
+      '        resolve({ update_available:available, current_version:"0.5.4", latest_version:"2.0.0",',
+      '          tag_name:"v2.0.0", asset_name:"synthetic", asset_url:"https://test.invalid/update",',
+      '          release_notes:"", release_name:"Synthetic", asset_size:100, platform_label:"fixture" });',
+      '      };',
+      '    });',
+      '    if (command === "download_and_install_update") return new Promise((_, reject) => {',
+      '      window.__rejectInstall = () => { delete window.__rejectInstall; reject("Synthetic update failure"); };',
+      '    });',
+      '    if (command === "get_snapshot") return snapshot;',
+    ].join("\n"));
+  const page = await mount(width, 720, { ipc });
+  const pill = page.locator("#btn-update-pill");
+  await page.evaluate(platform => {
+    document.body.classList.remove("os-other", "os-macos", "os-windows");
+    document.body.classList.add("os-" + platform);
+    if (platform === "windows") {
+      // The actual decorum plugin adds three adjacent 46px controls.
+      for (let i = 0; i < 3; i++) {
+        const win = document.createElement("div");
+        win.className = "decorum-tb-btn";
+        document.getElementById("window-controls-slot").append(win);
+      }
+    }
+  }, platform);
+  await page.locator("#btn-open-settings-tab:visible").first().click();
+  const checking = () => page.waitForFunction(() => !!window.__finishCheck);
+  await checking();
+  await page.evaluate(() => document.fonts.ready);
+  const samples = [];
+  const measure = async (name, busy, expected) => {
+    const value = await page.evaluate(async () => {
+      await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+      const plus = document.querySelector("#btn-new-queue");
+      const pill = document.querySelector("#btn-update-pill");
+      const label = document.querySelector("#lbl-update-pill");
+      const slot = pill.parentElement;
+      const hit = node => {
+        const rect = node.getBoundingClientRect();
+        return document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+      };
+      const box = node => {
+        const { x,y,width,height } = node.getBoundingClientRect();
+        return [x,y,width,height];
+      };
+      return {
+        plus: box(plus), arrow: getComputedStyle(plus).cursor,
+        pill: box(pill), busy: pill.disabled, tooltip: pill.title, accessible: pill.getAttribute("aria-label"),
+        text: label.textContent.trim(), overflow: pill.scrollWidth - pill.clientWidth,
+        dragWidth: box(document.querySelector(".chrome-drag-spacer"))[2],
+        plusHit: plus.contains(hit(plus)), updaterHit: pill.contains(hit(slot)),
+        dragHit: slot.hasAttribute("data-tauri-drag-region") && hit(slot) === slot,
+        fill: document.getElementById("update-pill-fill").style.width,
+      };
+    });
+    samples.push({name, ...value});
+    assert(value.dragWidth >= 28);
+    assert.equal(value.arrow, "default");
+    assert(value.plusHit, "New tab must remain clickable");
+    assert.equal(value.busy, busy, name);
+    if (!expected) {
+      assert.equal(value.pill[2], 0);
+      assert(value.dragHit, "hidden update slot is a window drag region");
+    } else {
+      if (!busy) assert(value.updaterHit, "ready/retry button must be clickable");
+      assert(value.pill[2] > 0 && value.pill[0] > value.plus[0] + value.plus[2]);
+      assert(value.overflow <= 1, "clipped updater: " + value.text);
+      assert.match(value.tooltip, expected);
+      assert.equal(value.accessible, value.tooltip);
+    }
+  };
+  const ready = /Download v2\.0\.0, install, and restart Media Shack/;
+  await measure("hidden", false);
+  await page.evaluate(() => window.__finishCheck());
+  await pill.waitFor();
+  await measure("available", false, ready);
+  await pill.click();
+  await checking();
+  await measure("checking", true, /Checking/);
+  await page.evaluate(() => window.__finishCheck());
+  await page.waitForFunction(() => !!window.__rejectInstall);
+  await measure("start", true, /0%/);
+  for (const [status, percent, expected] of [
+    ["downloading", null, /Downloading/],
+    ...[0, 1, 9, 10, 99, 100].map(n => ["downloading", n, new RegExp(n + "%")]),
+    ["preparing", null, /Preparing/], ["installing", null, /Installing/], ["ready", 100, /installer ready/],
+  ]) {
+    await page.evaluate(([status, percent]) => window.__stressHarness.emit("update_download_progress",
+      { status, percent, total_bytes: percent == null ? null : 100, downloaded_bytes: percent ?? 0 }
+    ), [status, percent]);
+    await measure(status + ":" + percent, true, expected);
+    if (status === "downloading") {
+      const last = samples.at(-1);
+      assert.equal(last.fill, (percent ?? 0) + "%");
+      assert.equal(last.text, percent == null ? "Update…" : percent + "%");
+    }
+  }
+  await page.evaluate(() => window.__rejectInstall());
+  await page.waitForFunction(() => !document.getElementById("btn-update-pill").disabled);
+  await page.getByText("Synthetic update failure", { exact: false }).first().waitFor();
+  await measure("failed/retry", false, ready);
+  await page.getByRole("button", { name: "Check Now" }).click();
+  await checking();
+  await page.evaluate(() => window.__finishCheck(false));
+  await pill.waitFor({ state:"hidden" });
+  await measure("up-to-date", false);
+  assert.equal(await page.evaluate(() => window.__stressHarness.commandCalls
+    .filter(c => c.command === "download_and_install_update").length), 1);
+  for (const sample of samples) {
+    assert.deepEqual(sample.plus, samples[0].plus, sample.name + " must not move +");
+    if (sample.pill[2]) assert.deepEqual(sample.pill, samples[1].pill, sample.name + " must not move updater");
+  }
+  console.log("PASS: fixed plus and update hit targets", { platform, width, count,
+    phases: samples.length, plus: samples[0].plus, update: samples[1].pill });
+  await page.close();
+}
+
 try {
+  await updateSlotTest(820, 19, "windows");
+  await updateSlotTest(820, 19, "macos");
+  await updateSlotTest(1320, 19, "macos");
+  await updateSlotTest(1320, 2, "windows");
   await fontTest(1320, false);
   await fontTest(820, false);
   await fontTest(820, true);
