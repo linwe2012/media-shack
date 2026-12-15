@@ -81,6 +81,21 @@ impl Database {
         Ok(())
     }
 
+    /// Only an explicit navigation action writes an existing tab's mode.
+    pub fn set_queue_tab_type(&self, queue_id: &str, tab_type: TabType) -> Result<(), String> {
+        let mode = serde_json::to_string(&tab_type).map_err(|e| e.to_string())?;
+        let changed = self.lock_conn()?.execute(
+            "UPDATE queues SET tab_type = ?2 WHERE id = ?1",
+            params![queue_id, mode.trim_matches('"')],
+        ).map_err(|e| e.to_string())?;
+        if changed != 1 {
+            return Err("Queue tab not found".to_string());
+        }
+        Ok(())
+    }
+
+    /// Insert a tab with its requested mode. On update preserve the canonical
+    /// mode: scheduler/setup writers can arrive with an older queue clone.
     pub fn upsert_queue(&self, q: &QueueTab) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let rjson = serde_json::to_string(&q.recipe).map_err(|e| e.to_string())?;
@@ -112,7 +127,6 @@ impl Database {
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 tab_order = excluded.tab_order,
-                tab_type = excluded.tab_type,
                 profile_id = excluded.profile_id,
                 profile_name = excluded.profile_name,
                 recipe_json = excluded.recipe_json,

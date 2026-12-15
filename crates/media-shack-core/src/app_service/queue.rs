@@ -469,15 +469,11 @@ impl AppService {
         queue_id: &str,
         tab_type: TabType,
     ) -> Result<QueueTab, String> {
-        let mut q = self
-            .scheduler
-            .db
-            .get_queue(queue_id)?
+        self.scheduler.db.set_queue_tab_type(queue_id, tab_type)?;
+        let saved = self.scheduler.db.get_queue(queue_id)?
             .ok_or_else(|| "Queue tab not found".to_string())?;
-        q.tab_type = tab_type;
-        self.scheduler.db.upsert_queue(&q)?;
-        self.scheduler.emit_queue_meta_changed(&q.id);
-        Ok(q)
+        self.scheduler.emit_queue_meta_changed(queue_id);
+        Ok(saved)
     }
 
     pub fn set_tab_workspace_meta(
@@ -2442,6 +2438,27 @@ impl AppService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_runtime_write_cannot_restore_an_older_workspace_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = AppService::new_for_test(tmp.path().to_path_buf()).unwrap();
+        let tab = svc.create_queue_tab(Some("Shared mode race".into()), Some(TabType::Encode)).unwrap();
+        // Dispatch took this clone before the navigation transaction.
+        let mut delayed_queue = svc.scheduler.db.get_queue(&tab.id).unwrap().unwrap();
+        let playground = svc.set_queue_tab_type(&tab.id, TabType::Playground).unwrap();
+        assert_eq!(playground.tab_type, TabType::Playground);
+        delayed_queue.waiting_reason = Some("Waiting for a slot".into());
+        delayed_queue.is_running = true;
+        svc.scheduler.db.upsert_queue(&delayed_queue).unwrap();
+
+        let visible = svc.snapshot().unwrap().queues.into_iter().find(|q| q.id == tab.id).unwrap();
+        assert_eq!(visible.tab_type, TabType::Playground, "runtime updates must not navigate");
+        assert_eq!(visible.waiting_reason.as_deref(), Some("Waiting for a slot"));
+        assert!(visible.is_running);
+        assert_eq!(svc.set_queue_tab_type(&tab.id, TabType::Encode).unwrap().tab_type, TabType::Encode);
+        assert!(svc.scheduler.db.set_queue_tab_type("missing", TabType::Playground).is_err());
+    }
 
     #[test]
     fn update_queue_tab_preserves_db_tab_type_against_stale_clone() {

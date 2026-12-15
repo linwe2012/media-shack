@@ -418,12 +418,11 @@ fn db_typed_tabs_and_repair_session_persistence() {
     use media_shack_lib::models::{RepairJobRecord, TabType};
 
     let db = Database::in_memory().unwrap();
-    let mut queues = db.list_queues().unwrap();
+    let queues = db.list_queues().unwrap();
     assert_eq!(queues.len(), 1);
     assert_eq!(queues[0].tab_type, TabType::Encode);
 
-    queues[0].tab_type = TabType::Repair;
-    db.upsert_queue(&queues[0]).unwrap();
+    db.set_queue_tab_type(&queues[0].id, TabType::Repair).unwrap();
     let reloaded = db.get_queue(&queues[0].id).unwrap().unwrap();
     assert_eq!(reloaded.tab_type, TabType::Repair);
 

@@ -1594,3 +1594,70 @@ fn native_queue_recipe_help_wraps_without_changing_the_job_or_hiding_footer() {
     drop(backend);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn mounted_queue_to_playground_stays_active_through_a_delayed_scheduler_write() {
+    use gpui_kit::VisualTestContext;
+    let _guard = crate::ui::theme::PALETTE_TEST_LOCK.lock().unwrap();
+    let directory = std::env::temp_dir().join(format!("media-shack-mode-race-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&directory).unwrap();
+    let backend = Arc::new(Backend::new_for_test(directory.clone()).unwrap());
+    let queue = backend.create_mock_stress_tab(20, true).unwrap();
+    backend.select_queue_tab(&queue.id).unwrap();
+
+    let mut context = TestAppContext::build(TestDispatcher::new(0), None);
+    context.update(|cx| {
+        gpui_kit::init(cx);
+        crate::ui::theme::apply_warm_charcoal_theme(cx);
+    });
+    let mut mounted = None;
+    let (_, cx) = context.add_window_view(|window, cx| {
+        let app = cx.new(|cx| MediaShackApp::new(backend.clone(), window, cx));
+        mounted = Some(app.clone());
+        Root::new(app, window, cx)
+    });
+    let view = mounted.unwrap();
+    let draw = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    let click = |cx: &mut VisualTestContext, selector| {
+        let area = cx.debug_bounds(selector).unwrap_or_else(|| panic!("missing {selector}"));
+        cx.simulate_click(area.center(), Modifiers::default());
+        draw(cx);
+    };
+
+    cx.simulate_resize(size(px(1320.), px(760.)));
+    draw(cx);
+    click(cx, "btn-strip-queue");
+    assert!(view.update(cx, |app, _| app.transcode.queue_view_active));
+    let mut delayed_runtime_queue = backend.scheduler.db.get_queue(&queue.id).unwrap().unwrap();
+    assert_eq!(delayed_runtime_queue.tab_type, TabType::Encode);
+    click(cx, "mode-Playground");
+    assert_eq!(view.update(cx, |app, _| app.active_tab().unwrap().tab_type), TabType::Playground);
+    for _ in 0..25 {
+        if backend.scheduler.db.get_queue(&queue.id).unwrap().unwrap().tab_type == TabType::Playground {
+            break;
+        }
+        cx.executor().advance_clock(std::time::Duration::from_millis(120));
+        draw(cx);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(backend.scheduler.db.get_queue(&queue.id).unwrap().unwrap().tab_type, TabType::Playground);
+    // Complete an ordinary writer that read before the click, then accept the
+    // same metadata reload that normally reacts to the scheduler's change event.
+    delayed_runtime_queue.waiting_reason = Some("Delayed scheduler write".into());
+    backend.scheduler.db.upsert_queue(&delayed_runtime_queue).unwrap();
+    view.update(cx, |app, cx| app.reload_meta_only(cx));
+    draw(cx);
+    assert_eq!(view.update(cx, |app, _| app.active_tab().unwrap().tab_type), TabType::Playground,
+        "a delayed scheduler update navigated us back to Queue");
+    assert!(cx.debug_bounds("btn-strip-queue").is_none());
+    click(cx, "mode-Transcode");
+    assert_eq!(view.update(cx, |app, _| app.active_tab().unwrap().tab_type), TabType::Encode);
+    assert!(view.update(cx, |app, _| app.transcode.queue_view_active));
+    drop(view);
+    drop(context);
+    drop(backend);
+    let _ = std::fs::remove_dir_all(directory);
+}

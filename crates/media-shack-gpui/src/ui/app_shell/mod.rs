@@ -444,7 +444,9 @@ impl MediaShackApp {
                 if let Some(mut m) = refreshed_meta {
                     if let Some((ref p_qid, ref p_tab)) = app.transcode.pending_tab_update {
                         if let Some(tab) = m.queues.iter_mut().find(|q| q.id == *p_qid) {
+                            let mode = tab.tab_type;
                             *tab = p_tab.clone();
+                            tab.tab_type = mode;
                         }
                     }
                     app.navigation.reconcile(&mut m);
@@ -1486,7 +1488,9 @@ impl MediaShackApp {
             Ok(mut m) => {
                 if let Some((ref p_qid, ref p_tab)) = self.transcode.pending_tab_update {
                     if let Some(tab) = m.queues.iter_mut().find(|q| q.id == *p_qid) {
+                        let mode = tab.tab_type;
                         *tab = p_tab.clone();
+                        tab.tab_type = mode;
                     }
                 }
                 self.navigation.reconcile(&mut m);
@@ -1612,6 +1616,7 @@ impl MediaShackApp {
                 if setup_changed {
                     self.transcode.preflight_report = None;
                 }
+                next.tab_type = tab.tab_type;
                 *tab = next.clone();
             }
         }
