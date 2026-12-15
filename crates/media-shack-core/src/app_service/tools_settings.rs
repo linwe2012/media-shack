@@ -363,7 +363,7 @@ impl AppService {
                 sched.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
             };
             let Some(_permit) = tm.acquire_resource_permit("disk_io", Some(&cancel)) else {
-                let _ = tm.update_task_progress_for_attempt(
+                let recorded = tm.update_task_progress_for_attempt(
                     &tid,
                     attempt_gen,
                     "canceled",
@@ -371,7 +371,11 @@ impl AppService {
                     Some("Canceled before start"),
                     None,
                 );
-                notify("canceled", "Preview conversion stopped. Retry in Settings.");
+                if recorded == Ok(true) {
+                    notify("canceled", "Preview conversion stopped. Retry in Settings.");
+                } else {
+                    sched.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
+                }
                 return;
             };
             use crate::cache_crypto::migrate_previews;
@@ -430,7 +434,7 @@ impl AppService {
                     sched.emit_snapshot_changed();
                 }
                 Err(e) => {
-                    let _ = tm.update_task_progress_for_attempt(
+                    let recorded = tm.update_task_progress_for_attempt(
                         &tid,
                         attempt_gen,
                         "failed",
@@ -438,7 +442,11 @@ impl AppService {
                         None,
                         Some(&e),
                     );
-                    notify("failed", &e);
+                    if recorded == Ok(true) {
+                        notify("failed", &e);
+                    } else {
+                        sched.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
+                    }
                 }
             }
         }).map_err(|e| fail(format!("Could not update cached previews: {e}")))?;

@@ -789,16 +789,43 @@ pub(crate) fn migrate_previews(
                 let ext = if src.starts_with(&proxies) { "mp4" } else { sniff_image_ext(&plain) };
                 (src.with_extension(ext), plain)
             };
+            // Do the CPU-heavy transformation before acquiring the writer
+            // fence. Stop and Pause can still interrupt here: nothing from
+            // this attempt has reached disk, including decrypted bytes.
+            let encoded = if encrypt && !dest.try_exists().map_err(|e| e.to_string())? {
+                Some(encrypt_bytes(&key, &plain)?)
+            } else {
+                None
+            };
+            let Some(_exclusive) = wait_for_writers(progress, &mut on_progress)? else {
+                report.cancelled = true;
+                break;
+            };
+            if cancelled() {
+                report.cancelled = true;
+                break;
+            }
+
+            // From this point finish the current file before honoring Stop.
+            // Never delete another writer's destination on cancellation.
+            let current = std::fs::symlink_metadata(&src).map_err(|e| e.to_string())?;
+            if !current.is_file() || current.len() != meta.len()
+                || current.modified().ok() != meta.modified().ok()
+            {
+                return Err("A preview changed during conversion. Retry the cache operation.".into());
+            }
             if dest.is_symlink() {
                 return Err("Refusing linked cache destination.".into());
             }
             if !dest.try_exists().map_err(|e| e.to_string())? {
-                if encrypt {
-                    publish_cache_bytes(&dest, &encrypt_bytes(&key, &plain)?, true)?;
+                let data = if encrypt {
+                    encoded.as_deref().ok_or("The preview destination changed. Retry the cache operation.")?
                 } else {
-                    publish_cache_bytes(&dest, &plain, true)?;
-                }
+                    plain.as_slice()
+                };
+                publish_cache_bytes(&dest, data, true)?;
             }
+            drop(encoded);
             let published = std::fs::metadata(&dest).map_err(|e| e.to_string())?;
             let bytes = published.len();
             if bytes > 257 * 1024 * 1024 {
@@ -812,12 +839,8 @@ pub(crate) fn migrate_previews(
             if !matches {
                 return Err(format!("Conflicting cached preview: {}", dest.display()));
             }
-            // If interrupted here the source and its DB references remain
-            // intact. A retry authenticates the second copy before reuse.
-            let Some(_exclusive) = wait_for_writers(progress, &mut on_progress)? else {
-                report.cancelled = true;
-                break;
-            };
+            // On an I/O failure the original remains intact and Retry can
+            // adopt a previously published destination only after verification.
             for (path, before) in [(&src, &meta), (&dest, &published)] {
                 let now = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
                 if !now.is_file()
@@ -1084,6 +1107,40 @@ mod tests {
         assert!(migrate_image_caches(&db, false, None, |_, _| {}).is_err());
         assert!(dest.exists() && !src.exists());
         assert!(!dir.path().join(KEY_FILE_NAME).exists());
+    }
+
+    #[test]
+    fn stop_while_waiting_for_a_late_writer_never_publishes_an_uncommitted_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = crate::AppService::new_for_test(dir.path().to_owned()).unwrap();
+        let db = &app.scheduler.db;
+        let poster = posters_dir(db).join("late.jpg");
+        let protected = poster.with_extension("msenc");
+        let bytes = [0xff, 0xd8, 0xff, 0xdb, 1, 2, 3];
+        for encrypt in [true, false] {
+            let (src, dst) = if encrypt { (&poster, &protected) } else { (&protected, &poster) };
+            write_cache_file_atomic(dir.path(), src, &bytes, !encrypt).unwrap();
+            let mut writer = None;
+            let stop = AtomicBool::new(false);
+            let result = migrate_previews(db, encrypt, Some(&stop), None, |p| {
+                match p.phase {
+                    // The initial barrier and inventory are already complete.
+                    MigrationPhase::Converting => writer = Some(cache_writer(db).unwrap()),
+                    MigrationPhase::Waiting => {
+                        assert!(writer.is_some());
+                        assert_eq!((p.done, p.bytes), (0, 0));
+                        assert!(!dst.exists(), "destination published before writer fence");
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
+            }).unwrap();
+            drop(writer);
+            assert!(result.cancelled && result.converted == 0);
+            assert!(!dst.exists());
+            assert_eq!(read_cache_file_bytes(dir.path(), src).unwrap(), bytes);
+            std::fs::remove_file(src).unwrap();
+        }
     }
 
     #[test]
