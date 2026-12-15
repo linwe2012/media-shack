@@ -11,7 +11,7 @@ use crate::ui::slider::MediaSlider;
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::scroll::{ScrollableElement, Scrollbar, ScrollbarAxis};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use media_shack_core::mpv_decoder::MpvFrameDecoder;
@@ -266,6 +266,7 @@ pub(in crate::ui) struct PlaygroundUiState {
     probe_gen: u64,
     source_error: Option<String>,
     pub(in crate::ui) picker_open: bool,
+    pub(in crate::ui) picker_scroll: UniformListScrollHandle,
     pub(in crate::ui) picker_search_input: Entity<InputState>,
     pub(in crate::ui) picker_selected: HashSet<String>,
     pub(in crate::ui) preset_modal_open: bool,
@@ -346,6 +347,7 @@ impl PlaygroundUiState {
             probe_gen: 0,
             source_error: None,
             picker_open: false,
+            picker_scroll: UniformListScrollHandle::new(),
             picker_search_input,
             picker_selected: HashSet::new(),
             preset_modal_open: false,
@@ -743,7 +745,12 @@ impl MediaShackApp {
         cx.notify();
     }
 
-    pub(in crate::ui) fn playground_open_picker(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn playground_open_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.playground_ui.picker_scroll = UniformListScrollHandle::new();
+        self.playground_ui.picker_search_input.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.focus(window, cx);
+        });
         self.playground_ui.picker_selected.clear();
         self.playground_ui.picker_open = true;
         cx.notify();
@@ -1435,8 +1442,8 @@ impl MediaShackApp {
                                                         .hover(|s| s.bg(Palette::hover_bg()))
                                                         .text_xs()
                                                         .text_color(Palette::text())
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.playground_open_picker(cx);
+                                                        .on_click(cx.listener(|this, _, window, cx| {
+                                                            this.playground_open_picker(window, cx);
                                                         }))
                                                         .child("+ Pick from Video List…"),
                                                 )
@@ -2996,6 +3003,146 @@ impl MediaShackApp {
         div().flex().flex_wrap().gap(px(10.0)).children(cards)
     }
 
+    fn render_picker_card(
+        &self,
+        idx: usize,
+        row: &crate::db::JobRowSummary,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let sp = row.source_path.clone();
+        let selected = self.playground_ui.picker_selected.contains(&sp);
+        let already_in = self.playground_ui.source_paths.contains(&sp);
+        let poster = self.preview.poster_cache_paths.get(&sp).cloned();
+        let title = row.filename_ref().to_string();
+        let mut meta_parts = Vec::new();
+        if !row.video_codec.is_empty() {
+            meta_parts.push(row.video_codec.clone());
+        }
+        if let (Some(w), Some(h)) = (row.video_width, row.video_height) {
+            meta_parts.push(format!("{w}×{h}"));
+        }
+        if row.duration_secs.is_some() {
+            meta_parts.push(format_duration(row.duration_secs));
+        }
+        if row.effective_bytes() > 0 {
+            meta_parts.push(format_bytes(row.effective_bytes()));
+        }
+        let meta_str = meta_parts.join(" · ");
+        let sp_click = sp.clone();
+
+        div()
+            .id(SharedString::from(format!("pg-picker-card-{idx}")))
+            .debug_selector(|| format!("pg-picker-card-{idx}"))
+            .flex()
+            .flex_col()
+            .w(px(195.0))
+            .flex_shrink_0()
+            .rounded(px(9.0))
+            .overflow_hidden()
+            .cursor_pointer()
+            .bg(Palette::canvas())
+            .border_1()
+            .border_color(if selected {
+                Palette::accent()
+            } else {
+                Palette::border()
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.playground_ui.picker_selected.contains(&sp_click) {
+                    this.playground_ui.picker_selected.remove(&sp_click);
+                } else {
+                    this.playground_ui.picker_selected.insert(sp_click.clone());
+                }
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(110.0))
+                    .bg(rgb(0x0B0F19))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when_some(poster, |b, p| {
+                        b.child(
+                            img(ImageSource::from(p))
+                                .size_full()
+                                .object_fit(ObjectFit::Cover),
+                        )
+                    })
+                    .when(!self.preview.poster_cache_paths.contains_key(&sp), |b| {
+                        b.child(lucide_icon(IconName::Film, 20.0, Palette::muted()))
+                    })
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(6.0))
+                            .left(px(6.0))
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .rounded(px(5.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(if selected {
+                                Palette::accent()
+                            } else {
+                                rgba(0x0F172AA8)
+                            })
+                            .border_1()
+                            .border_color(if selected {
+                                Palette::accent()
+                            } else {
+                                rgba(0xFFFFFFCC)
+                            })
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0xFFFFFF))
+                            .child(if selected { "✓" } else { "" }),
+                    )
+                    .when(already_in, |b| {
+                        b.child(
+                            div()
+                                .absolute()
+                                .top(px(6.0))
+                                .right(px(6.0))
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(Palette::ok())
+                                .text_size(px(9.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xFFFFFF))
+                                .child("In Playground"),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .p(px(7.0))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(Palette::text())
+                            .truncate()
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(Palette::muted())
+                            .truncate()
+                            .child(meta_str),
+                    ),
+            )
+            .into_any_element()
+    }
+
     pub(in crate::ui) fn render_playground_picker_modal(
         &self,
         cx: &mut Context<Self>,
@@ -3007,172 +3154,51 @@ impl MediaShackApp {
             .value()
             .trim()
             .to_lowercase();
+        let rows = self.active_rows().cloned().unwrap_or_default();
         let mut unique = HashSet::new();
-        let rows: Vec<_> = self
-            .active_rows()
-            .map(|list| {
-                list.iter()
-                    .filter(|r| {
-                        if r.source_path.trim().is_empty()
-                            || r.source_path.starts_with("mock://")
-                            || !unique.insert(r.source_path.clone())
-                        {
-                            return false;
-                        }
-                        if query.is_empty() {
-                            return true;
-                        }
-                        let name = r.filename_ref().to_lowercase();
-                        let codec = r.video_codec.to_lowercase();
-                        name.contains(&query) || codec.contains(&query)
-                    })
-                    .cloned()
-                    .collect()
+        let indices: Vec<usize> = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| {
+                let path = row.source_path.as_str();
+                if path.trim().is_empty() || path.starts_with("mock://") || !unique.insert(path) {
+                    return None;
+                }
+                (query.is_empty()
+                    || row.filename_ref().to_lowercase().contains(&query)
+                    || row.video_codec.to_lowercase().contains(&query))
+                .then_some(index)
             })
-            .unwrap_or_default();
-
-        let visible_paths: Vec<String> = rows.iter().map(|r| r.source_path.clone()).collect();
-        let visible_count = visible_paths.len();
+            .collect();
+        let visible_count = indices.len();
         let selected_count = pg.picker_selected.len();
         let existing_count = pg.source_paths.len();
 
-        let cards: Vec<AnyElement> = rows
-            .into_iter()
-            .enumerate()
-            .map(|(idx, row)| {
-                let sp = row.source_path.clone();
-                let selected = pg.picker_selected.contains(&sp);
-                let already_in = pg.source_paths.contains(&sp);
-                let poster = self.preview.poster_cache_paths.get(&sp).cloned();
-                let title = row.filename_ref().to_string();
-                let mut meta_parts = Vec::new();
-                if !row.video_codec.is_empty() {
-                    meta_parts.push(row.video_codec.clone());
-                }
-                if let (Some(w), Some(h)) = (row.video_width, row.video_height) {
-                    meta_parts.push(format!("{w}×{h}"));
-                }
-                if row.duration_secs.is_some() {
-                    meta_parts.push(format_duration(row.duration_secs));
-                }
-                if row.effective_bytes() > 0 {
-                    meta_parts.push(format_bytes(row.effective_bytes()));
-                }
-                let meta_str = meta_parts.join(" · ");
-                let sp_click = sp.clone();
-
-                div()
-                    .id(SharedString::from(format!("pg-picker-card-{idx}")))
-                    .debug_selector(|| format!("pg-picker-card-{idx}"))
-                    .flex()
-                    .flex_col()
-                    .w(px(195.0))
-                    .rounded(px(9.0))
-                    .overflow_hidden()
-                    .cursor_pointer()
-                    .bg(Palette::canvas())
-                    .border_1()
-                    .border_color(if selected {
-                        Palette::accent()
-                    } else {
-                        Palette::border()
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.playground_ui.picker_selected.contains(&sp_click) {
-                            this.playground_ui.picker_selected.remove(&sp_click);
-                        } else {
-                            this.playground_ui.picker_selected.insert(sp_click.clone());
+        // The dialog fits three 195px cards at both the minimum and maximum
+        // supported widths. Only mount visible lines; never probe or generate
+        // thumbnails here. Missing poster cache entries keep their film icon.
+        const COLS: usize = 3;
+        let grid_rows = rows.clone();
+        let indices = std::sync::Arc::new(indices);
+        let grid_indices = indices.clone();
+        let cards = uniform_list(
+            "pg-picker-rows",
+            visible_count.div_ceil(COLS),
+            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                range
+                    .map(|line| {
+                        let mut strip = div().w_full().h(px(172.)).pb(px(10.)).flex().gap(px(10.));
+                        for idx in line * COLS..((line + 1) * COLS).min(visible_count) {
+                            let row = &grid_rows[grid_indices[idx]];
+                            strip = strip.child(this.render_picker_card(idx, row, cx));
                         }
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .relative()
-                            .w_full()
-                            .h(px(110.0))
-                            .bg(rgb(0x0B0F19))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .when_some(poster, |b, p| {
-                                b.child(
-                                    img(ImageSource::from(p))
-                                        .size_full()
-                                        .object_fit(ObjectFit::Cover),
-                                )
-                            })
-                            .when(!self.preview.poster_cache_paths.contains_key(&sp), |b| {
-                                b.child(lucide_icon(IconName::Film, 20.0, Palette::muted()))
-                            })
-                            .child(
-                                div()
-                                    .absolute()
-                                    .top(px(6.0))
-                                    .left(px(6.0))
-                                    .w(px(20.0))
-                                    .h(px(20.0))
-                                    .rounded(px(5.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .bg(if selected {
-                                        Palette::accent()
-                                    } else {
-                                        rgba(0x0F172AA8)
-                                    })
-                                    .border_1()
-                                    .border_color(if selected {
-                                        Palette::accent()
-                                    } else {
-                                        rgba(0xFFFFFFCC)
-                                    })
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(0xFFFFFF))
-                                    .child(if selected { "✓" } else { "" }),
-                            )
-                            .when(already_in, |b| {
-                                b.child(
-                                    div()
-                                        .absolute()
-                                        .top(px(6.0))
-                                        .right(px(6.0))
-                                        .px(px(5.0))
-                                        .py(px(1.0))
-                                        .rounded(px(4.0))
-                                        .bg(Palette::ok())
-                                        .text_size(px(9.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(0xFFFFFF))
-                                        .child("In Playground"),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .p(px(7.0))
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(Palette::text())
-                                    .truncate()
-                                    .child(title),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .text_color(Palette::muted())
-                                    .truncate()
-                                    .child(meta_str),
-                            ),
-                    )
-                    .into_any_element()
-            })
-            .collect();
+                        strip
+                    })
+                    .collect()
+            }),
+        )
+        .track_scroll(&pg.picker_scroll)
+        .size_full();
 
         div()
             .id("pg-picker-backdrop")
@@ -3261,8 +3287,8 @@ impl MediaShackApp {
                                 format!("Select All ({visible_count})"),
                                 false,
                                 cx.listener(move |this, _, _, cx| {
-                                    for p in &visible_paths {
-                                        this.playground_ui.picker_selected.insert(p.clone());
+                                    for &i in indices.iter() {
+                                        this.playground_ui.picker_selected.insert(rows[i].source_path.clone());
                                     }
                                     cx.notify();
                                 }),
@@ -3277,35 +3303,32 @@ impl MediaShackApp {
                                 }),
                             )),
                     )
-                    // Scrollable grid
+                    // The scroll viewport (not the whole 76-row content)
+                    // owns the remaining height; footer actions stay reachable.
                     .child(
                         div()
+                            .id("pg-picker-grid-scroll")
+                            .debug_selector(|| "pg-picker-grid-scroll".into())
+                            .relative()
                             .flex_1()
                             .min_h_0()
+                            .w_full()
                             .overflow_hidden()
-                            .child(
-                                div()
-                                    .id("pg-picker-grid-scroll")
-                                    .debug_selector(|| "pg-picker-grid-scroll".into())
-                                    .size_full()
-                                    .flex()
-                                    .flex_wrap()
-                                    .content_start()
-                                    .gap(px(10.0))
-                                    .children(cards)
-                                    .when(visible_count == 0, |d| {
-                                        d.child(
-                                            div()
-                                                .w_full()
-                                                .py(px(28.0))
-                                                .text_center()
-                                                .text_xs()
-                                                .text_color(Palette::muted())
-                                                .child("No matching videos in the active tab."),
-                                        )
-                                    })
-                                    .overflow_y_scrollbar(),
-                            ),
+                            .when(visible_count != 0, |d| {
+                                d.child(cards)
+                                    .child(Scrollbar::new(&pg.picker_scroll).axis(ScrollbarAxis::Vertical))
+                            })
+                            .when(visible_count == 0, |d| {
+                                d.child(
+                                    div()
+                                        .w_full()
+                                        .py(px(28.0))
+                                        .text_center()
+                                        .text_xs()
+                                        .text_color(Palette::muted())
+                                        .child("No matching videos in the active tab."),
+                                )
+                            }),
                     )
                     // Footer
                     .child(

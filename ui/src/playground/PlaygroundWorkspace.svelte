@@ -365,6 +365,47 @@
   let pickerButton = $state<HTMLButtonElement>();
   let pickerSearch = $state<HTMLInputElement>();
   let pickerOwner = "";
+  let pickerGrid = $state<HTMLDivElement>();
+  const selectedPickerPaths = $derived(new Set(pickerSelected));
+
+  // The preview: poster protocol is cache-only. Do not send even those
+  // lookups for off-screen clips or make card geometry depend on the image.
+  let pickerPosters: IntersectionObserver | undefined;
+  function observePickerPoster(node: HTMLImageElement, url: string) {
+    const grid = node.closest(".pg-picker-grid");
+    if (!grid || typeof IntersectionObserver === "undefined") return;
+    const observer = pickerPosters ??= new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        const img = entry.target as HTMLImageElement;
+        if (!entry.isIntersecting || !grid.contains(img) || !img.dataset.poster) continue;
+        observer.unobserve(img);
+        img.src = img.dataset.poster;
+      }
+    }, { root: grid });
+    const update = (next: string) => {
+      node.style.visibility = "hidden";
+      node.removeAttribute("src");
+      node.dataset.poster = next;
+      observer.observe(node);
+    };
+    const show = () => { node.style.visibility = "visible"; };
+    node.addEventListener("load", show);
+    update(url);
+    return {
+      update,
+      destroy: () => {
+        observer.unobserve(node);
+        node.removeEventListener("load", show);
+      }
+    };
+  }
+  $effect(() => {
+    if (!pickerOpen) return;
+    return () => {
+      pickerPosters?.disconnect();
+      pickerPosters = undefined;
+    };
+  });
   function openVideoPicker(): void {
     pickerOwner = playgroundWorkspaceState.ownerId;
     void tick().then(() => pickerSearch?.focus());
@@ -403,8 +444,9 @@
 
   function confirmVideoPicker(): void {
     if (pickerSelected.length === 0) return;
+    const available = new Set(tabClips.map((clip) => clip.source_path));
     if (pickerOwner !== playgroundWorkspaceState.ownerId ||
-        pickerSelected.some((path) => !tabClips.some((clip) => clip.source_path === path))) {
+        pickerSelected.some((path) => !available.has(path))) {
       showToast("The video list changed. Pick videos again.", "warn");
       closeVideoPicker();
       return;
@@ -2100,6 +2142,7 @@
             bind:this={pickerSearch}
             aria-label="Filter videos by filename or codec"
             bind:value={pickerQuery}
+            oninput={() => pickerGrid?.scrollTo(0, 0)}
           />
           <button type="button" class="btn btn-sm btn-secondary" onclick={selectAllVisiblePicker}>
             Select All ({filteredPickerClips.length})
@@ -2114,9 +2157,9 @@
           </button>
         </div>
 
-        <div class="pg-picker-grid">
+        <div class="pg-picker-grid" bind:this={pickerGrid}>
           {#each filteredPickerClips as clip (clip.id)}
-            {@const selected = pickerSelected.includes(clip.source_path)}
+            {@const selected = selectedPickerPaths.has(clip.source_path)}
             {@const alreadyIn = sourcePaths.includes(clip.source_path)}
             {@const clipName = clip.source_path.split(/[\\/]/).pop() ?? clip.source_path}
             {@const posterUrl = hooks?.getJobPosterUrl?.(clip.id) ?? ""}
@@ -2132,7 +2175,7 @@
             >
               <div class="pg-picker-thumb">
                 {#if posterUrl}
-                  <img src={posterUrl} alt="" loading="lazy" />
+                  <img use:observePickerPoster={posterUrl} alt="" decoding="async" />
                 {/if}
                 <span class="pg-picker-check" class:checked={selected} aria-hidden="true">
                   {selected ? "✓" : ""}
@@ -3073,7 +3116,7 @@
 
   .pg-picker-modal {
     width: min(860px, 94vw);
-    max-height: 82vh;
+    max-height: min(82vh, calc(100dvh - 40px));
     display: flex;
     flex-direction: column;
     gap: 10px;
@@ -3101,6 +3144,14 @@
     font-size: 12px;
   }
 
+  .pg-picker-toolbar input {
+    min-width: 0;
+  }
+
+  .pg-picker-head, .pg-picker-toolbar, .pg-picker-foot {
+    flex: none;
+  }
+
   .pg-picker-toolbar {
     display: flex;
     align-items: center;
@@ -3108,16 +3159,22 @@
   }
 
   .pg-picker-grid {
-    flex: 1;
-    min-height: 180px;
+    /* Without a minimum row track, the clipped button's auto minimum
+       is just its borders. A large library then collapses every card. */
+    flex: 1 1 auto;
+    min-height: 0;
     overflow-y: auto;
+    overscroll-behavior: contain;
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(195px, 1fr));
+    align-content: start;
+    grid-auto-rows: max-content;
+    grid-template-columns: repeat(auto-fill, minmax(min(195px, 100%), 1fr));
     gap: 10px;
     padding: 2px;
   }
 
   .pg-picker-card {
+    min-width: 0;
     display: flex;
     flex-direction: column;
     text-align: left;
@@ -3137,6 +3194,7 @@
   }
 
   .pg-picker-thumb {
+    flex: none;
     position: relative;
     width: 100%;
     aspect-ratio: 16 / 9;
@@ -3145,6 +3203,7 @@
   }
 
   .pg-picker-thumb img {
+    visibility: hidden;
     width: 100%;
     height: 100%;
     object-fit: cover;
@@ -3186,6 +3245,8 @@
   }
 
   .pg-picker-card-body {
+    min-width: 0;
+    flex: none;
     padding: 7px 8px;
     display: flex;
     flex-direction: column;

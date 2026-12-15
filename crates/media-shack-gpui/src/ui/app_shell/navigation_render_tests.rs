@@ -728,3 +728,132 @@ fn tab_tables_follow_stable_ids_across_real_navigation_and_reopen() {
     drop(context);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn playground_picker_keeps_full_cards_and_selection_for_large_tabs() {
+    use gpui_kit::{point, PlatformInput, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase};
+    let _guard = crate::ui::theme::PALETTE_TEST_LOCK.lock().unwrap();
+    let dir = std::env::temp_dir().join(format!("media-shack-picker-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let backend = Arc::new(Backend::new_for_test(dir.clone()).unwrap());
+    let a = backend.create_mock_stress_tab(226, true).unwrap();
+    let b = backend.create_mock_stress_tab(100, false).unwrap();
+    backend.select_queue_tab(&a.id).unwrap();
+    let mut context = TestAppContext::build(TestDispatcher::new(0), None);
+    context.update(|cx| {
+        gpui_kit::init(cx);
+        crate::ui::theme::apply_warm_charcoal_theme(cx);
+    });
+    let mut mounted = None;
+    let (_, cx) = context.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MediaShackApp::new(backend.clone(), window, cx));
+        mounted = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = mounted.unwrap();
+    let draw = |cx: &mut gpui_kit::VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    let click = |cx: &mut gpui_kit::VisualTestContext, key| {
+        let bounds = cx
+            .debug_bounds(key)
+            .unwrap_or_else(|| panic!("missing {key}"));
+        cx.simulate_click(bounds.center(), Modifiers::default());
+        draw(cx);
+    };
+    cx.simulate_resize(size(px(1320.), px(780.)));
+    draw(cx);
+    click(cx, "mode-Playground");
+    // Mock stress rows are excluded by design. Give the renderer synthetic
+    // paths only in its in-memory projection, not links to any user media.
+    let path = |i: usize| {
+        dir.join(format!("Clip-{i:03}.mp4"))
+            .to_string_lossy()
+            .to_string()
+    };
+    view.update(cx, |app, cx| {
+        let rows = Arc::make_mut(app.tab_rows_cache.get_mut(&a.id).unwrap());
+        assert_eq!(rows.len(), 226);
+        for (i, row) in rows.iter_mut().enumerate() {
+            row.source_path = path(i);
+            row.video_codec = if i == 225 { "hevc" } else { "h264" }.into();
+        }
+        app.playground_ui.source_paths = vec![path(0)];
+        app.playground_ui.source_path = path(0);
+        cx.notify();
+    });
+    draw(cx);
+    for (width, height) in [(1320., 780.), (820., 520.)] {
+        cx.simulate_resize(size(px(width), px(height)));
+        draw(cx);
+        let t = std::time::Instant::now();
+        click(cx, "pg-pick-list-btn");
+        let grid = cx.debug_bounds("pg-picker-grid-scroll").unwrap();
+        let first = cx.debug_bounds("pg-picker-card-0").unwrap();
+        let footer = cx.debug_bounds("pg-picker-confirm").unwrap();
+        eprintln!(
+            "{width}px: open {:?} grid {grid:?} first {first:?} footer {footer:?} last {:?}",
+            t.elapsed(),
+            cx.debug_bounds("pg-picker-card-225")
+        );
+        assert!(first.size.height > px(135.));
+        assert!(first.top() >= grid.top() && first.bottom() <= grid.bottom());
+        assert!(footer.top() >= grid.bottom() && footer.bottom() < px(height));
+        assert!(cx.debug_bounds("pg-picker-card-225").is_none());
+        click(cx, "pg-picker-card-1");
+        cx.update(|window, cx| {
+            window.dispatch_event(
+                PlatformInput::Scroll(ScrollEvent {
+                    position: grid.center(),
+                    delta: ScrollDelta::Pixels(point(px(0.), px(-40000.))),
+                    modifiers: Default::default(),
+                    touch_phase: TouchPhase::Moved,
+                    source: ScrollSource::Pointer,
+                }),
+                cx,
+            );
+        });
+        draw(cx);
+        let last = cx.debug_bounds("pg-picker-card-225").unwrap();
+        assert!(last.center().y < grid.bottom() && last.center().y > grid.top());
+        click(cx, "pg-picker-card-225");
+        cx.simulate_input("hevc");
+        draw(cx);
+        assert!(cx.debug_bounds("pg-picker-card-0").is_some());
+        assert!(cx.debug_bounds("pg-picker-card-1").is_none());
+        assert_eq!(
+            view.update(cx, |app, _| app.playground_ui.picker_selected.len()),
+            2
+        );
+        cx.simulate_keystrokes("escape");
+        draw(cx);
+        assert!(cx.debug_bounds("pg-picker-modal").is_none());
+        click(cx, "pg-pick-list-btn");
+        assert!(cx.debug_bounds("pg-picker-card-2").is_some());
+        assert!(view.update(cx, |app, _| app.playground_ui.picker_selected.is_empty()));
+        click(cx, "pg-picker-card-0");
+        click(cx, "pg-picker-confirm");
+        assert_eq!(
+            view.update(cx, |app, _| app.playground_ui.source_paths.clone()),
+            vec![path(0)]
+        );
+    }
+    click(cx, "pg-pick-list-btn");
+    click(cx, "pg-picker-card-1");
+    // A switch arriving while the modal is open must clear the old owner.
+    cx.update(|window, cx| {
+        view.update(cx, |app, cx| {
+            app.select_resource_tab(&b.id, window, cx);
+            assert_eq!(app.active_queue_id(), b.id);
+            assert!(!app.playground_ui.picker_open);
+            assert!(app.playground_ui.picker_selected.is_empty());
+            assert!(app.playground_ui.source_paths.is_empty());
+        })
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("pg-picker-modal").is_none());
+    drop(context);
+    drop(backend);
+    let _ = std::fs::remove_dir_all(&dir);
+}

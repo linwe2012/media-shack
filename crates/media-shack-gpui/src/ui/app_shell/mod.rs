@@ -678,8 +678,9 @@ impl MediaShackApp {
 
         let sub_pg_picker_search = cx.subscribe(
             &playground_picker_search_input,
-            |_this, _inp, ev: &InputEvent, cx| {
+            |this, _inp, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change) {
+                    this.playground_ui.picker_scroll.scroll_to_item(0, ScrollStrategy::Top);
                     cx.notify();
                 }
             },
