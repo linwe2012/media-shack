@@ -479,6 +479,8 @@
               class:selected={state.selected}
               class:tc-unchecked={row.selectable && !state.checked}
               data-job-id={row.id}
+              data-workspace-job={row.id}
+              draggable="true"
               tabindex="-1"
               oncontextmenu={(event) => openContextMenu(event, row)}
               onclick={(event) => {
@@ -647,7 +649,7 @@
         <td data-col="actions" style="text-align:right;"><span class="ms-skel-bar" style="width:42px;height:18px;margin-left:auto;"></span></td>
       </tr>
       {:else}
-      <tr hidden={!state.visible} class="tc-row" class:tc-compact-row={compact} class:selected={state.selected} class:tc-unchecked={row.selectable && !(state.checked)} class:menu-open={openMenuRowId === row.id || ctxMenu?.rowId === row.id} tabindex="-1" data-job-id={row.id} onkeydown={(event) => { if (contextMenuKey(event)) openContextMenu(event, row); }} oncontextmenu={(event) => openContextMenu(event, row)}>
+      <tr hidden={!state.visible} class="tc-row" class:tc-compact-row={compact} class:selected={state.selected} class:tc-unchecked={row.selectable && !(state.checked)} class:menu-open={openMenuRowId === row.id || ctxMenu?.rowId === row.id} tabindex="-1" data-job-id={row.id} data-workspace-job={row.id} draggable="true" onkeydown={(event) => { if (contextMenuKey(event)) openContextMenu(event, row); }} oncontextmenu={(event) => openContextMenu(event, row)}>
         <td class="col-chk"><input type="checkbox" class="job-chk" checked={state.checked} disabled={!row.selectable} title={row.selectable ? `Select ${row.name}` : 'Already queued'} aria-label={`Select ${row.name}`} /></td>
         {#if visibleCols.rowNum}<td data-col="rowNum" class="col-rownum muted tabular-nums" style="font-size:11px;">{rowNum}</td>{/if}
         {#if showPreviewCol && visibleCols.preview}

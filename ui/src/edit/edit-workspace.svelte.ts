@@ -107,14 +107,25 @@ export interface EditWorkspaceHooks {
   invoke: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
   saveDialog: (defaultPath?: string) => Promise<string | null>;
   selectJob: (jobId: string) => void;
-  addFiles: () => void;
-  addFolder: () => void;
-  openForwardModal: (jobIds?: string[] | null, targetMode?: "encode" | "explore" | "edit" | "organize" | "repair" | null, label?: string | null) => void;
+  pickFiles: () => Promise<string[]>;
+  targets: () => QueueTab[];
+  refresh: () => Promise<void>;
 }
 
+export type EditClip = Pick<JobRecord, "id" | "source_path"> & Partial<Pick<JobRecord, "probe" | "input_bytes">>;
+export interface EditStep {
+  id: string;
+  status: "waiting" | "running" | "completed" | "failed" | "stopped" | "interrupted";
+  request: { input_path: string; transform: string };
+  result: VideoOpResult | null;
+  error: string | null;
+}
 export const editWorkspaceState: {
   queue: QueueTab | null;
-  jobs: JobRecord[];
+  jobs: EditClip[];
+  steps: EditStep[];
+  loading: boolean;
+  error: string | null;
   selectedJobId: string | null;
   activeTool: EditSubTool;
   progress: VideoOpProgress | null;
@@ -122,6 +133,9 @@ export const editWorkspaceState: {
 } = $state({
   queue: null,
   jobs: [],
+  steps: [],
+  loading: false,
+  error: null,
   selectedJobId: null,
   activeTool: "merge",
   progress: null,

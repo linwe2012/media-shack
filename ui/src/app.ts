@@ -16,7 +16,8 @@ import { encodingProgressPct, formatBytes as fmtBytes, formatDuration as fmtDura
 import type { AppSnapshot, QueueTab, JobRecord, JobProgressEvent, SpeedSample, PreflightReport, CommandArgs, JobDecision, TabOrganizeOverview, OutputConfig, VolumeSpaceInfo, TabWorkspaceMeta, TabJobsPage, TabDedupePage, JobListRow, TabJobRowsPage } from "./app-domain";
 import { encodeState, type ColFilterPopoverView } from './encode/encode-state.svelte';
 import { queuePageState } from './encode/queue-page-state.svelte';
-import { editWorkspaceState, type VideoOpProgress } from './edit/edit-workspace.svelte';
+import { beginDrag, endDrag, inspectDrag, takeDrag, type WorkspaceDrag } from './edit/workspace-drag';
+import { editWorkspaceState, type EditStep, type VideoOpProgress } from './edit/edit-workspace.svelte';
 import {
   activatePlaygroundJobs,
   bindPlaygroundQueue,
@@ -2105,11 +2106,81 @@ export function startApp() {
     return fallbackJobs?.[0] ?? null;
   }
 
+  let editRead = 0;
+  async function refreshEdit(queueId: string) {
+    const ticket = ++editRead;
+    const isCurrent = () => ticket === editRead && activeQueue()?.id === queueId && activeMode(activeQueue()) === "edit";
+    try {
+      const [paths, steps] = await Promise.all([
+        invoke<string[]>("edit_workspace_clips", { queueId }), invoke<EditStep[]>("edit_queue_steps", { queueId }),
+      ]);
+      if (!isCurrent()) return;
+      editWorkspaceState.jobs = paths.map(path => ({ id: path, source_path: path }));
+      editWorkspaceState.steps = steps;
+      if (!paths.includes(editWorkspaceState.selectedJobId ?? "")) editWorkspaceState.selectedJobId = paths[0] ?? null;
+      editWorkspaceState.error = null;
+    } catch (error) {
+      if (isCurrent()) editWorkspaceState.error = String(error);
+    } finally {
+      if (isCurrent()) editWorkspaceState.loading = false;
+    }
+  }
+  function dropTarget(e: DragEvent, drag: WorkspaceDrag) {
+    const el = e.target instanceof Element ? e.target : null;
+    const mode = el?.closest<HTMLElement>("[data-tab-mode]")?.dataset.tabMode;
+    if (drag.kind === "jobs" && (mode === "edit" || mode === "playground")) return { mode, targetId: null };
+    const tabId = el?.closest<HTMLElement>("[data-tab-qid]")?.dataset.tabQid;
+    const tab = tabId && snapshot?.queues.find(q => q.id === tabId);
+    return tab && tab.id !== drag.queueId && activeMode(tab) === "edit" ? { mode: "edit", targetId: tab.id } : null;
+  }
+  document.addEventListener("dragstart", e => {
+    const el = e.target instanceof Element ? e.target : null;
+    const id = el?.closest<HTMLElement>("[data-workspace-job]")?.dataset.workspaceJob;
+    const q = activeQueue();
+    if (id && q && activeMode(q) === "encode" && !el?.closest("button,a,input,label")) {
+      const ids = checkedJobIds.has(id) ? [id, ...Array.from(checkedJobIds).filter(other => id !== other)] : [id];
+      beginDrag(e, { kind: "jobs", queueId: q.id, ids });
+    }
+  });
+  document.addEventListener("dragend", endDrag);
+  document.addEventListener("dragover", e => {
+    const drag = inspectDrag(e);
+    if (!drag || drag.queueId !== activeQueue()?.id || !dropTarget(e, drag)) return;
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = drag.kind === "jobs" ? "copy" : "move";
+  });
+  document.addEventListener("drop", e => {
+    const drag = inspectDrag(e);
+    if (!drag || drag.queueId !== activeQueue()?.id) return;
+    const target = dropTarget(e, drag);
+    if (!target || !takeDrag(e)) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    const version = navigationVersion;
+    if (drag.kind === "jobs" && target.mode === "playground") { ctx.sendJobsToPlayground(drag.ids); return; }
+    void (async () => {
+      try {
+        if (drag.kind === "clip") {
+          if (target.targetId) await invoke("edit_move_clip", { queueId: drag.queueId, targetQueueId: target.targetId, path: drag.path });
+          if (activeQueue()?.id === drag.queueId) await refreshEdit(drag.queueId);
+        } else {
+          const dest = await invoke<QueueTab>("edit_forward_jobs", {
+            fromQueueId: drag.queueId, targetQueueId: target.targetId, jobIds: drag.ids,
+          });
+          await refreshAfterWrite();
+          if (navigationVersion === version && activeQueue()?.id === drag.queueId) await activateQueueTab(dest.id);
+        }
+      } catch (error) { showToast(String(error),"warn"); }
+    })();
+  }, true);
+
   function renderWorkspace() {
     const q = activeQueue();
     if (!q) return;
     applySavedTabFilters(q.id);
     const mode = activeMode(q);
+    if (mode !== "edit" && editWorkspaceState.queue) { editRead++; editWorkspaceState.queue = null; }
+
     const views = {
       explore: $("mode-view-explore"),
       encode: $("mode-view-encode"),
@@ -2146,7 +2217,7 @@ export function startApp() {
       chromeState.forwardReady = null;
     }
 
-    if (jobs.length === 0 && mode !== "organize" && mode !== "playground") {
+    if (jobs.length === 0 && mode !== "organize" && mode !== "playground" && mode !== "edit") {
       $("empty-drop-state").classList.remove("hidden");
       chromeState.emptyWorkspace = { queueName: q.name };
       restoreSubtabScrollIfChanged(q);
@@ -2191,25 +2262,31 @@ export function startApp() {
       };
     } else if (mode === "edit") {
       views.edit?.classList.remove("hidden");
+      const changed = editWorkspaceState.queue?.id !== q.id;
+      if (changed) {
+        editWorkspaceState.jobs = [];
+        editWorkspaceState.steps = [];
+        editWorkspaceState.selectedJobId = null;
+        editWorkspaceState.error = null;
+        editWorkspaceState.loading = true;
+      }
       editWorkspaceState.queue = q;
-      editWorkspaceState.jobs = jobs;
-      editWorkspaceState.selectedJobId = selectedJobId;
       editWorkspaceState.hooks = {
         invoke,
         saveDialog: async (defaultPath?: string) => {
-          const picked = await dialog.save({ defaultPath });
-          return typeof picked === "string" ? picked : null;
+          const path = await dialog.save({defaultPath});
+          return typeof path === "string" ? path : null;
         },
-        selectJob: (jobId: string) => {
-          selectedJobId = jobId;
-          editWorkspaceState.selectedJobId = jobId;
-          sidebarMode = "job";
-          renderSidebar();
+        selectJob: path => { if (activeQueue()?.id === q.id) editWorkspaceState.selectedJobId = path; },
+        pickFiles: async () => {
+          if (settingsView.isDevBuild && settingsView.devSandboxEnabled) return [];
+          const result = await dialog.open({multiple:true});
+          return result ? Array.isArray(result) ? result : [result] : [];
         },
-        addFiles: pickFiles,
-        addFolder: pickFolder,
-        openForwardModal: (jobIds, targetMode, label) => openForwardModal(jobIds ?? null, targetMode ?? null, label ?? null, false),
+        targets: () => snapshot?.queues.filter(tab=>tab.id!==q.id && activeMode(tab)==="edit") ?? [],
+        refresh: () => refreshEdit(q.id),
       };
+      if (changed) void refreshEdit(q.id);
     } else if (mode === "organize") {
       views.organize.classList.remove("hidden");
       renderOrganizeView(q, jobs);
@@ -3237,7 +3314,13 @@ export function startApp() {
     else if (ev.payload.type === "leave") $("empty-drop-state").classList.remove("drag-over");
     else if (ev.payload.type === "drop") {
       $("empty-drop-state").classList.remove("drag-over");
-      startImportFlow(ev.payload.paths);
+      const q = activeQueue();
+      if (q && activeMode(q) === "edit") {
+        const paths = ev.payload.paths;
+        void invoke("edit_add_local_clips", { queueId:q.id, paths }).then(() => {
+          if (activeQueue()?.id === q.id && activeMode(activeQueue()) === "edit") return refreshEdit(q.id);
+        }).catch(err => showToast(String(err),"warn"));
+      } else startImportFlow(ev.payload.paths);
     }
   });
 
@@ -3560,6 +3643,9 @@ export function startApp() {
       repairLiveProgress.set(e.payload.job_id, e.payload.progress);
       if (activeMode(activeQueue()) === "repair") renderRepairView(activeQueue(), activeQueueJobs());
     }
+  });
+  event.listen<{ queue_id: string }>("edit_queue_changed", e => {
+    if (activeMode(activeQueue()) === "edit" && activeQueue()?.id === e.payload.queue_id) void refreshEdit(e.payload.queue_id);
   });
   event.listen<VideoOpProgress>("video_op_progress", (e) => {
     if (e.payload) {

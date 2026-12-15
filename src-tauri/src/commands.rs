@@ -3901,19 +3901,43 @@ pub async fn edit_run_merge(
 }
 
 #[tauri::command]
-pub async fn edit_run_rotate(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-    req: crate::video_ops::RotateRequest,
-) -> Result<crate::video_ops::VideoOpResult, String> {
+pub async fn edit_forward_jobs(state: State<'_, AppState>, from_queue_id: String, target_queue_id: Option<String>, job_ids: Vec<String>) -> Result<crate::models::QueueTab, String> {
     let svc = state.service.clone();
-    tokio::task::spawn_blocking(move || {
-        svc.edit_run_rotate(req, move |prog| {
-            let _ = app.emit("video_op_progress", prog);
-        })
-    })
-    .await
-    .map_err(|e| format!("edit_run_rotate task failed: {e}"))?
+    tokio::task::spawn_blocking(move || svc.edit_forward_jobs(&from_queue_id, target_queue_id.as_deref(), None, &job_ids, false)).await.map_err(|e| e.to_string())?
+}
+#[tauri::command]
+pub fn edit_workspace_clips(state: State<'_, AppState>, queue_id: String) -> Result<Vec<String>, String> {
+    state.service.edit_workspace_clips(&queue_id)
+}
+#[tauri::command]
+pub async fn edit_add_local_clips(state: State<'_, AppState>, queue_id: String, paths: Vec<String>) -> Result<(), String> {
+    let svc = state.service.clone();
+    tokio::task::spawn_blocking(move || svc.edit_add_local_clips(&queue_id, &paths)).await.map_err(|e| e.to_string())?
+}
+#[tauri::command]
+pub fn edit_move_clip(state: State<'_, AppState>, queue_id: String, target_queue_id: String, path: String) -> Result<(), String> {
+    state.service.edit_move_clip(&queue_id, &target_queue_id, &path)
+}
+#[tauri::command]
+pub fn edit_queue_steps(state: State<'_, AppState>, queue_id: String) -> Result<Vec<media_shack_core::app_service::edit_queue::EditQueueStep>, String> {
+    state.service.edit_queue_steps(&queue_id)
+}
+#[tauri::command]
+pub async fn edit_queue_add(app: tauri::AppHandle, state: State<'_, AppState>, req: crate::video_ops::RotateRequest) -> Result<(), String> {
+    let svc = state.service.clone();
+    tokio::task::spawn_blocking(move || svc.edit_queue_add(req, Arc::new(move |p| { let _ = app.emit("video_op_progress",p); }))).await.map_err(|e| e.to_string())?
+}
+#[tauri::command]
+pub fn edit_queue_stop(state: State<'_, AppState>, queue_id: String) -> Result<(), String> {
+    state.service.edit_queue_stop(&queue_id)
+}
+#[tauri::command]
+pub fn edit_queue_retry(app: tauri::AppHandle, state: State<'_, AppState>, queue_id: String) -> Result<(), String> {
+    state.service.edit_queue_retry(&queue_id, Arc::new(move |p| { let _=app.emit("video_op_progress",p); }))
+}
+#[tauri::command]
+pub fn edit_queue_clear(state: State<'_, AppState>, queue_id: String) -> Result<(), String> {
+    state.service.edit_queue_clear(&queue_id)
 }
 
 #[tauri::command]
