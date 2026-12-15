@@ -160,18 +160,15 @@ impl AppService {
                 .filter(|j| j.queue_id == from)
                 .ok_or("A selected clip no longer belongs to the source tab.")?;
             let path = if use_output {
-                repair
+                let available = repair
                     .get(id)
                     .and_then(|r| r.output_path.clone())
-                    .unwrap_or_else(|| {
-                        if job.status == JobStatus::Completed
-                            && Path::new(&job.destination_path).is_file()
-                        {
-                            job.destination_path.clone()
-                        } else {
-                            job.source_path.clone()
-                        }
-                    })
+                    .or_else(|| {
+                        (job.status == JobStatus::Completed).then(|| job.destination_path.clone())
+                    });
+                available.filter(|out| Path::new(out).is_file()).ok_or(
+                    "A selected output is no longer available. Choose the original explicitly if that is what you want to edit.",
+                )?
             } else {
                 job.source_path.clone()
             };
@@ -189,13 +186,28 @@ impl AppService {
                     |r| r.get(0),
                 )
                 .map_err(sql)?;
+            if name.is_none_or(|value| value.trim().is_empty()) {
+                let base = dest.name.clone();
+                let mut suffix = 2u32;
+                while tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM queues WHERE name = ?1)",
+                        [&dest.name],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .map_err(sql)?
+                {
+                    dest.name = format!("{base} {suffix}");
+                    suffix = suffix.checked_add(1).ok_or("Too many Edit tabs.")?;
+                }
+            }
             Database::upsert_queue_locked(&tx, &dest)?;
         }
         for (job, path) in chosen {
             let still_present: bool = tx
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM jobs WHERE id = ?1 AND queue_id = ?2
-                   AND source_path = ?3 AND status = ?4 AND destination_path = ?5)",
+                   AND source_path = ?3 AND (?6 = 0 OR (status = ?4 AND destination_path = ?5)))",
                     params![
                         job.id,
                         from,
@@ -203,7 +215,8 @@ impl AppService {
                         serde_json::to_string(&job.status)
                             .map_err(|e| e.to_string())?
                             .trim_matches('"'),
-                        job.destination_path
+                        job.destination_path,
+                        use_output
                     ],
                     |r| r.get(0),
                 )
@@ -265,6 +278,11 @@ mod tests {
                 false
             )
             .is_err());
+        assert!(
+            svc.edit_forward_jobs(&source.id, None, None, &[chosen.id.clone()], true)
+                .is_err(),
+            "an explicitly requested output does not silently fall back to the original"
+        );
         assert_eq!(db.list_queues().unwrap().len(), 2);
         let edit = svc
             .forward_resources_to_tab_with_options(

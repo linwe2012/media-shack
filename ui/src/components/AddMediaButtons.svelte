@@ -3,6 +3,7 @@
     filesId?: string;
     folderId?: string;
     compact?: boolean;
+    hidden?: boolean;
     onAddFiles?: () => void;
     onAddFolder?: () => void;
   }
@@ -11,12 +12,13 @@
     filesId,
     folderId,
     compact = false,
+    hidden = false,
     onAddFiles,
     onAddFolder,
   }: Props = $props();
 </script>
 
-<div class="btn-segmented-group" class:btn-segmented-group-compact={compact}>
+<div class="btn-segmented-group" class:hidden class:btn-segmented-group-compact={compact}>
   <button
     id={filesId}
     class="btn btn-secondary"

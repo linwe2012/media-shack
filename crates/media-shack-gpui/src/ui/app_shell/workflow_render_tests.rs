@@ -641,6 +641,7 @@ fn native_edit_workspace_drag_new_and_move_existing() {
     );
     job.source_path = source.to_string_lossy().into_owned();
     db.upsert_job(&job).unwrap();
+    backend.service.select_queue_tab(&transcode.id).unwrap();
     let mut context = TestAppContext::build(TestDispatcher::new(0), None);
     context.update(|cx| {
         gpui_kit::init(cx);
@@ -657,7 +658,7 @@ fn native_edit_workspace_drag_new_and_move_existing() {
         cx.run_until_parked();
         cx.update(|window, cx| window.draw(cx).clear(cx));
     };
-    let wait = |cx: &mut gpui_kit::VisualTestContext, k: &str| {
+    let wait = |cx: &mut gpui_kit::VisualTestContext, k: &'static str| {
         let start = Instant::now();
         loop {
             draw(cx);
@@ -682,7 +683,7 @@ fn native_edit_workspace_drag_new_and_move_existing() {
             cx.simulate_mouse_up(to, MouseButton::Left, mods);
             draw(cx);
         };
-    let row = wait(cx, &format!("vrow-{}", job.id));
+    let row = wait(cx, Box::leak(format!("vrow-{}", job.id).into_boxed_str()));
     let rail = wait(cx, "mode-Edit");
     drag(cx, row, rail);
     let _ = wait(cx, "edit-add-clips");
@@ -697,7 +698,7 @@ fn native_edit_workspace_drag_new_and_move_existing() {
         vec![job.source_path.clone()]
     );
     assert_eq!(db.list_jobs_for_queue(&transcode.id).unwrap().len(), 1);
-    let move_btn = wait(cx, &format!("edit-move-{}", existing.id));
+    let move_btn = wait(cx, Box::leak(format!("edit-move-{}", existing.id).into_boxed_str()));
     cx.simulate_click(move_btn, Modifiers::default());
     let start = Instant::now();
     while backend

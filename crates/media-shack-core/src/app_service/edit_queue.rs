@@ -339,7 +339,8 @@ impl AppService {
         let clip = req.input_path.clone();
         let prev: Option<String> = {
             let conn = self.scheduler.db.lock_conn()?;
-            require_edit(&conn, &req.queue_id)?;
+            // A workspace mode switch does not change the stable owner of accepted work.
+            // The exact clip reference and expected fingerprints must still match.
             require_clip(&conn, &req.queue_id, &clip)?;
             conn.query_row(
                 "SELECT head_json FROM edit_workspace_heads WHERE queue_id=?1 AND clip=?2",
