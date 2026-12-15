@@ -765,10 +765,6 @@ impl MediaShackApp {
             return;
         }
         self.is_rescanning = true;
-        self.set_status(match target_source.as_deref() {
-            Some(p) => format!("Rescanning {p}…"),
-            None => "Running incremental delta rescan…".to_string(),
-        });
         let cancel = Arc::new(AtomicBool::new(false));
         self.delta_rescan_cancel = Some(cancel.clone());
         let rows_generation = self.tab_rows_load_gen.get(&qid).copied();

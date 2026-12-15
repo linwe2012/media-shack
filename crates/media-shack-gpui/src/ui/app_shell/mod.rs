@@ -961,7 +961,7 @@ impl MediaShackApp {
                 cpu_usage_pct: None,
                 cpu_poll_running: false,
                 update_checking: false,
-                update_badge_text: "Up to date".to_string(),
+                update_badge_text: String::new(),
                 settings_banner: None,
                 settings_banner_is_error: false,
                 titlebar_alpha_slider,
@@ -1227,14 +1227,13 @@ impl MediaShackApp {
     }
 
     pub(in crate::ui) fn trigger_update_check(&mut self, cx: &mut Context<Self>) {
-        if self.settings.update_checking {
+        if self.settings.update_checking || self.tasks_ui.updating {
             self.notify_settings_view(cx);
             cx.notify();
             return;
         }
         self.settings.update_checking = true;
-        self.settings
-            .set_banner("Checking GitHub releases for updates…");
+        self.tasks_ui.update_error = None;
         self.notify_settings_view(cx);
         cx.notify();
         let backend = self.backend.clone();
@@ -1250,22 +1249,14 @@ impl MediaShackApp {
                         if info.update_available {
                             app.settings.update_badge_text =
                                 format!("{} available", info.tag_name);
-                            app.settings.set_banner(format!(
-                                "Update {} is available (installed v{}).",
-                                info.tag_name, info.current_version
-                            ));
                         } else {
                             app.settings.update_badge_text = "Up to date".to_string();
-                            app.settings.set_banner(format!(
-                                "You are on the latest release (v{}).",
-                                info.current_version
-                            ));
                         }
                         app.tasks_ui.update_result = Some(info);
                     }
                     Err(err) => {
-                        app.settings.update_badge_text = "Check failed".to_string();
-                        app.settings.set_error_banner(format!("Update check: {err}"));
+                        app.settings.update_badge_text.clear();
+                        app.tasks_ui.update_error = Some(format!("Update check failed: {err}"));
                     }
                 }
                 app.notify_settings_view(cx);
@@ -1295,7 +1286,6 @@ impl MediaShackApp {
             percent: expected_size.map(|_| 0.0),
             status: "downloading".to_string(),
         });
-        self.settings.set_banner(format!("Downloading {asset_name}…"));
         self.notify_settings_view(cx);
         cx.notify();
 
@@ -1367,7 +1357,10 @@ impl MediaShackApp {
                         (!outcome.downloaded_path.trim().is_empty())
                             .then_some(outcome.downloaded_path.clone());
                     app.tasks_ui.update_error = None;
-                    app.settings.set_banner(outcome.message.clone());
+                    if !outcome.requires_restart && !outcome.message.is_empty() {
+                        // A downloaded package can still require a manual step.
+                        app.settings.set_banner(outcome.message.clone());
+                    }
                     if let Some(fp) = final_prog {
                         app.tasks_ui.update_progress = Some(fp);
                     }
@@ -1415,8 +1408,10 @@ impl MediaShackApp {
                     if err.to_ascii_lowercase().contains("currently running") {
                         app.tasks_ui.update_confirm_force = true;
                     }
-                    app.tasks_ui.update_error = Some(err.clone());
-                    app.settings.set_error_banner(err);
+                    if !app.settings.settings_open {
+                        app.set_error(err.clone());
+                    }
+                    app.tasks_ui.update_error = Some(err);
                     app.notify_settings_view(cx);
                     cx.notify();
                 }
@@ -2310,6 +2305,22 @@ impl Render for MediaShackApp {
                     .when(!self.transcode.file_verifications.is_empty(), |el| {
                         el.child(self.render_file_verification())
                     })
+                    // Pending checks belong to the operation, not history.
+                    // Derive from the in-flight flags so stale/canceled replies
+                    // can't leave a "Checking…" banner over a finished dialog.
+                    .when_some(if self.transcode.preparing_removal {
+                        Some("Checking selected files…")
+                    } else if self.transcode.queue_launch_in_flight {
+                        Some("Checking videos and output paths…")
+                    } else if !self.transcode.probe_reload_in_flight_job_ids.is_empty() {
+                        Some("Reloading video metadata…")
+                    } else {
+                        None
+                    }, |el, caption| el.child(
+                        div().debug_selector(|| "local-file-check".to_owned())
+                            .flex_shrink_0().px(px(12.)).py(px(5.))
+                            .text_xs().text_color(Palette::muted()).child(caption),
+                    ))
                     .when(self.status_message.is_some(), |el| {
                         el.child(self.render_status_banner(cx))
                     })

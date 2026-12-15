@@ -173,6 +173,26 @@ export interface ResourceDownloadOutcome {
   catalog: ResourceCatalogStatus;
 }
 
+// Commands can return Ok with per-item failures. The settings card and
+// FFmpeg dialog must not turn a partial result into a success.
+export function resourceReport(outcome: ResourceDownloadOutcome, force: boolean) {
+  const { catalog, downloaded, failed } = outcome;
+  const name = (id: string) => catalog.items.find((item) => item.id === id)?.name || id;
+  const installed = downloaded.map(name).join(', ');
+  const failures = failed.map(({ id, error }) => name(id) + ': ' + error).join('; ');
+  return {
+    resourceCatalog: catalog,
+    resourceDownloadingId: null,
+    resourceDownloadProgress: null,
+    resourceDownloadError: failures
+      ? (installed ? 'Installed ' + installed + '. ' : '') + 'Could not install ' + failures
+      : null,
+    // Installed badges already confirm a normal download. A forced
+    // replacement has no before/after badge change.
+    resourceDownloadMessage: !failures && force && installed ? 'Reinstalled ' + installed + '.' : null,
+  };
+}
+
 export interface SettingsViewState {
   theme: ThemeMode;
   interfaceFont: string;

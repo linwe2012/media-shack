@@ -294,7 +294,6 @@ pub(super) fn build_palette_actions(query: &str) -> Vec<PaletteAction> {
                     return;
                 }
                 app.reloading_ffprobe_tab = true;
-                app.set_status("Reloading ffprobe metadata for tab…");
                 cx.notify();
                 let backend = app.backend.clone();
                 cx.spawn(async move |this, cx| {

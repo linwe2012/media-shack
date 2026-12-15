@@ -413,7 +413,6 @@ impl MediaShackApp {
                                             ),
                                             cx,
                                         );
-                                        this.set_status("Scanning files for exact & perceptual duplicates…");
                                         cx.notify();
                                         let backend = this.backend.clone();
                                         let q = qid_scan.clone();
@@ -883,12 +882,7 @@ impl MediaShackApp {
                                                 .filter(|s| !s.is_empty())
                                                 .collect();
                                             match this.backend.set_visual_tag_custom_vocab(&tags) {
-                                                Ok(saved) => {
-                                                    this.set_status(format!(
-                                                        "Saved {} custom tag keyword(s).",
-                                                        saved.len()
-                                                    ));
-                                                }
+                                                Ok(_) => {}
                                                 Err(e) => this.set_error(e),
                                             }
                                             cx.notify();

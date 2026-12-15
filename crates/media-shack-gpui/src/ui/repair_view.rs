@@ -314,10 +314,6 @@ impl MediaShackApp {
                                 return;
                             }
                             this.repair_ui.busy_job_id = sids.first().cloned();
-                            this.set_status(format!(
-                                "Running non-destructive recovery for {} clip(s)…",
-                                sids.len()
-                            ));
                             cx.notify();
                             let backend = this.backend.clone();
                             let q = qid_run_batch.clone();
@@ -410,7 +406,6 @@ impl MediaShackApp {
                                         app.repair_ui.standalone_report = None;
                                         app.repair_ui.busy_job_id =
                                             Some("standalone_diagnose".to_string());
-                                        app.set_status(format!("Diagnosing {}…", s));
                                         cx.notify();
                                         app.backend.clone()
                                     }) {
@@ -489,7 +484,6 @@ impl MediaShackApp {
                                 return;
                             }
                             this.repair_ui.busy_job_id = Some("standalone".to_string());
-                            this.set_status("Running standalone non-destructive recovery…");
                             cx.notify();
                             let backend = this.backend.clone();
                             let p = sp_run.clone();
@@ -767,7 +761,6 @@ impl MediaShackApp {
                                     return;
                                 }
                                 this.repair_ui.busy_job_id = Some(jid_diag.clone());
-                                this.set_status("Scanning container atoms…");
                                 cx.notify();
                                 let backend = this.backend.clone();
                                 let q = qid_diag.clone();

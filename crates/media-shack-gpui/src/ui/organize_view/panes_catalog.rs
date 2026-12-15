@@ -135,7 +135,6 @@ impl MediaShackApp {
                                         ),
                                         cx,
                                     );
-                                    this.set_status("Detecting and clustering faces locally…");
                                     cx.notify();
                                     let backend = this.backend.clone();
                                     let q = qid_scan.clone();
@@ -1160,7 +1159,6 @@ impl MediaShackApp {
                                         ),
                                         cx,
                                     );
-                                    this.set_status("Running catalog-wide duplicate scan…");
                                     cx.notify();
                                     let backend = this.backend.clone();
                                     let sha = this.organize_ui.also_sha256;

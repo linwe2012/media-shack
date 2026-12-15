@@ -1225,3 +1225,89 @@ fn native_cache_switch_uses_real_worker_and_one_background_snapshot() {
     drop(backend);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn native_catalog_verify_reports_once_where_the_outcome_lives() {
+    use std::time::{Duration, Instant};
+    let _guard = crate::ui::theme::PALETTE_TEST_LOCK.lock().unwrap();
+    let dir = std::env::temp_dir().join(format!("media-shack-notices-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut isolated = Backend::new_for_test(dir.clone()).unwrap();
+    isolated.connect_test_events();
+    let backend = Arc::new(isolated);
+    let queue = backend.create_mock_stress_tab(2, false).unwrap();
+    backend.select_queue_tab(&queue.id).unwrap();
+    let mut context = TestAppContext::build(TestDispatcher::new(0), None);
+    context.update(|cx| {
+        gpui_kit::init(cx);
+        crate::ui::theme::apply_warm_charcoal_theme(cx);
+    });
+    let mut mounted = None;
+    let (_, cx) = context.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MediaShackApp::new(backend.clone(), window, cx));
+        mounted = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = mounted.unwrap();
+    let draw = |cx: &mut gpui_kit::VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    let click = |cx: &mut gpui_kit::VisualTestContext, key| {
+        let area = cx.debug_bounds(key).unwrap_or_else(|| panic!("missing {key}"));
+        cx.simulate_click(area.center(), Modifiers::default());
+        draw(cx);
+    };
+    cx.simulate_resize(size(px(2000.), px(1900.)));
+    draw(cx);
+    let before = view.update(cx, |app, cx| {
+        let id = app.active_rows().unwrap()[0].id.clone();
+        app.open_dequeue_jobs_modal(vec![id], cx);
+        assert!(app.transcode.preparing_removal);
+        assert_eq!(app.message_history.len(), 0);
+        assert!(app.status_message.is_none());
+        app.message_history.len()
+    });
+    draw(cx);
+    view.update(cx, |app, cx| {
+        assert!(app.palette.dequeue_jobs_modal.take().is_some());
+        assert!(!app.transcode.preparing_removal);
+        assert_eq!(app.message_history.len(), before);
+        assert!(app.status_message.is_none());
+        app.library_view_active = true;
+        // Simulate a selection that vanished between drawing and validation.
+        app.library_ui.selected_keys.insert("not-in-this-catalog".to_owned());
+        cx.notify();
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("local-file-check").is_none());
+    click(cx, "lib-verify-int");
+    let began = Instant::now();
+    loop {
+        cx.executor().advance_clock(Duration::from_millis(130));
+        draw(cx);
+        let failed = view.update(cx, |app, _| {
+            assert_eq!(app.message_history.len(), before, "no admission or success banner");
+            assert!(app.status_message.is_none());
+            app.tasks_ui.tasks.iter().any(|row| {
+                row.task_type == "verify_integrity_batch" && row.state == "failed"
+                    && row.error_message.as_deref().is_some_and(|s| s.contains("1 check failed"))
+            })
+        });
+        if failed { break; }
+        assert!(began.elapsed() < Duration::from_secs(5), "missing failure: {:?}", backend.tasks_list());
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    view.update(cx, |app, cx| {
+        // A rejected command has no row and needs an actionable error.
+        app.verify_catalog_selection(&[], cx);
+        assert!(app.status_is_error && app.status_message.as_deref() == Some("Select at least one file to verify."));
+        assert_eq!(app.message_history.len(), before + 1);
+        assert!(app.message_history[0].is_error);
+    });
+    assert_eq!(backend.tasks_list().unwrap().len(), 1);
+    drop(view);
+    drop(context);
+    drop(backend);
+    let _ = std::fs::remove_dir_all(dir);
+}

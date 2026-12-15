@@ -41,12 +41,12 @@ impl MediaShackApp {
                                 .collect::<Vec<_>>()
                                 .join("; ");
                             app.settings.resource_download_error = Some(errs);
-                        } else if !out.downloaded.is_empty() {
+                        } else if force && !out.downloaded.is_empty() {
                             app.settings.set_banner(format!(
                                 "Downloaded and verified: {}",
                                 out.downloaded.join(", ")
                             ));
-                        } else {
+                        } else if out.downloaded.is_empty() {
                             app.settings
                                 .set_banner("Requested resources are already installed.");
                         }

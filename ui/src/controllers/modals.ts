@@ -18,7 +18,7 @@ import type {
   TrashPreviewPlan,
 } from "../file-commands";
 import { formatBytes as fmtBytes } from "../format-media";
-import { settingsView, updateSettingsView, type ResourceCatalogStatus } from "../settings-view.svelte";
+import { resourceReport, settingsView, updateSettingsView, type ResourceCatalogStatus, type ResourceDownloadOutcome } from "../settings-view.svelte";
 import type { AppContext } from "./context";
 import {
   defaultOutputConfig,
@@ -124,7 +124,7 @@ export function createModalsController(ctx: AppContext): ModalsController {
     renderToolsModal();
   }
 
-  function renderToolsModal(toolsError?: string) {
+  function renderToolsModal(toolsError?: string, downloadError?: string | null) {
     const snapshot = ctx.getSnapshot();
     if (!snapshot) return;
     const ts = snapshot.tools;
@@ -147,7 +147,7 @@ export function createModalsController(ctx: AppContext): ModalsController {
       repairHint: ts.repair_hint || "",
       toolsError: toolsError || null,
       downloadingLabel: !toolsError && isDownloadingFfmpeg ? `${fileText} (${pctText})` : null,
-      downloadError: !toolsError && !isDownloadingFfmpeg ? (settingsView.resourceDownloadError || null) : null,
+      downloadError: !toolsError && !isDownloadingFfmpeg ? (downloadError || null) : null,
     };
     const startFfmpegDownload = async (force: boolean) => {
       if (settingsView.resourceDownloadingId !== null) return;
@@ -159,26 +159,31 @@ export function createModalsController(ctx: AppContext): ModalsController {
       });
       renderToolsModal();
       try {
-        const outcome = await ctx.invoke<{ catalog: ResourceCatalogStatus }>("download_resource", {
+        const outcome = await ctx.invoke<ResourceDownloadOutcome>("download_resource", {
           resourceId: "ffmpeg",
           force,
         });
-        updateSettingsView({
-          resourceCatalog: outcome.catalog,
-          resourceDownloadingId: null,
-          resourceDownloadProgress: null,
-          resourceDownloadError: null,
-          resourceDownloadMessage: "Downloaded and verified FFmpeg & ffprobe.",
-        });
-        await ctx.refreshSnapshot();
-        renderToolsModal();
+        updateSettingsView(resourceReport(outcome, force));
       } catch (err) {
         updateSettingsView({
           resourceDownloadingId: null,
           resourceDownloadProgress: null,
           resourceDownloadError: String(err),
         });
-        renderToolsModal();
+      }
+      // A background completion must not reopen Tools over another dialog.
+      const failure = settingsView.resourceDownloadError;
+      if (chromeState.modal?.body.kind === "tools") renderToolsModal(undefined, failure);
+      else if (failure) showToast(failure, "warn");
+      if (!failure) {
+        try {
+          await ctx.refreshSnapshot();
+          if (chromeState.modal?.body.kind === "tools") renderToolsModal();
+        } catch (err) {
+          const reason = `Could not refresh installed tools: ${String(err)}`;
+          if (chromeState.modal?.body.kind === "tools") renderToolsModal(reason);
+          else showToast(reason, "warn");
+        }
       }
     };
     const applyToolLocation = async (payload: {
@@ -750,14 +755,16 @@ export function createModalsController(ctx: AppContext): ModalsController {
               targetPath = picked;
             }
             try {
-              await ctx.invoke("resolve_staged_publish", {
+              const result = await ctx.invoke<JobRecord>("resolve_staged_publish", {
                 jobId,
                 action,
                 targetPath,
                 keepOriginalBackup: keepBackup,
               });
               closeModal();
-              showToast("Updated output resolution.", "success");
+              // The returned reason distinguishes kept originals, manual
+              // publication and discarded staged output. Never infer deletion.
+              if (result.status_reason) showToast(result.status_reason, "success");
             } catch (err) {
               showToast(String(err), "warn");
             }

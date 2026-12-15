@@ -105,6 +105,10 @@ impl BackgroundTaskPolicy {
 pub fn policy_group_for_task(task_type: &str, category: &str) -> &'static str {
     // User-requested encryption is independent of both decoder prefetch and AI analysis.
     if task_type == "cache_encryption_migration" { return "cache"; }
+    // A user-launched repair is not automatic visual analysis. Changing an
+    // unrelated group must not pause/cancel it or suggest live controls.
+    if task_type == "video_repair" { return "repair"; }
+    if task_type == "duplicate_scan" || category == "duplicates" { return "analysis"; }
     let tt = task_type.to_ascii_lowercase();
     let cat = category.to_ascii_lowercase();
     if tt.contains("ocr") || cat.contains("ocr") {
@@ -1067,6 +1071,11 @@ mod tests {
         assert!(!live.is_controllable() && !live.has_measured_progress());
         assert!(tm.pause_task(&repair.id).is_err());
         assert!(tm.cancel_task(&repair.id).is_err());
+        assert_eq!(policy_group_for_task("duplicate_scan", "duplicates"), "analysis");
+        assert_eq!(policy_group_for_task("video_repair", "repair"), "repair");
+        let mut policy = tm.get_background_policy().unwrap();
+        policy.analysis_enabled = false;
+        tm.save_background_policy(policy).unwrap();
         let queued = enqueue("video_repair");
         let (queued_cancel, _) = tm.register_control_flags(&queued.id);
         assert_eq!(tm.cancel_all_tasks().unwrap(), 1);

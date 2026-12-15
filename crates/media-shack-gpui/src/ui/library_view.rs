@@ -101,6 +101,15 @@ impl LibraryUiState {
 }
 
 impl MediaShackApp {
+    // The task row and controls acknowledge admission. Only an unsuccessful
+    // admission needs a message; there will be no worker in that case.
+    pub(in crate::ui) fn verify_catalog_selection(&mut self, keys: &[String], cx: &mut Context<Self>) {
+        match self.backend.verify_files_integrity_batch(keys, false) {
+            Ok(_) => self.refresh_background_tasks(cx),
+            Err(err) => self.set_error(err),
+        }
+    }
+
     pub(super) fn refresh_library_data(&mut self, cx: &mut Context<Self>) {
         if let Ok(roots) = self.backend.catalog_list_roots() {
             self.library_ui.roots = roots;
@@ -283,8 +292,10 @@ impl MediaShackApp {
                                                     app.library_ui.root_target_level,
                                                 ) {
                                                     Ok(root) => {
-                                                        let _ = app.backend.catalog_scan_root(&root.id);
-                                                        app.set_status(format!("Added root {} and started scan.", root.path));
+                                                        match app.backend.catalog_scan_root(&root.id) {
+                                                            Ok(_) => app.refresh_background_tasks(cx),
+                                                            Err(e) => app.set_error(format!("Folder added, but the scan could not start: {e}")),
+                                                        }
                                                         app.refresh_library_data(cx);
                                                     }
                                                     Err(e) => app.set_error(e),
@@ -371,7 +382,7 @@ impl MediaShackApp {
                                         false,
                                         cx.listener(move |this, _, _, cx| {
                                             match this.backend.catalog_scan_root(&rid_scan) {
-                                                Ok(_) => this.set_status("Started catalog root scan in Task Manager."),
+                                                Ok(_) => this.refresh_background_tasks(cx),
                                                 Err(e) => this.set_error(e),
                                             }
                                             cx.notify();
@@ -382,8 +393,10 @@ impl MediaShackApp {
                                         "Remove",
                                         false,
                                         cx.listener(move |this, _, _, cx| {
-                                            let _ = this.backend.catalog_remove_root(&rid_rem, false);
-                                            this.refresh_library_data(cx);
+                                            match this.backend.catalog_remove_root(&rid_rem, false) {
+                                                Ok(_) => this.refresh_library_data(cx),
+                                                Err(e) => this.set_error(format!("Could not remove folder: {e}")),
+                                            }
                                         }),
                                     )),
                             )
@@ -634,16 +647,7 @@ impl MediaShackApp {
                                     "Verify Integrity (Tracked)",
                                     false,
                                     cx.listener(move |this, _, _, cx| {
-                                        match this.backend.verify_files_integrity_batch(&k_int_batch, false) {
-                                            Ok(task) => {
-                                                this.set_status(format!(
-                                                    "Queued integrity verification for {} file(s) in Task Manager ({}).",
-                                                    k_int_batch.len(),
-                                                    task.state
-                                                ));
-                                            }
-                                            Err(e) => this.set_error(e),
-                                        }
+                                        this.verify_catalog_selection(&k_int_batch, cx);
                                         cx.notify();
                                     }),
                                 ))

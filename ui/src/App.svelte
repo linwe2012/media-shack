@@ -147,13 +147,14 @@
   }> = [
     { key: 'previews', label: 'Preview Thumbnails', desc: 'Background poster & preview caching', enabledKey: 'previews_enabled', pausedKey: 'previews_paused' },
     { key: 'probing', label: 'Media Probing', desc: 'Background ffprobe metadata inspection', enabledKey: 'probing_enabled', pausedKey: 'probing_paused' },
-    { key: 'analysis', label: 'Visual Analysis', desc: 'Filmstrips, hashes & duplicate scan', enabledKey: 'analysis_enabled', pausedKey: 'analysis_paused' },
+    { key: 'analysis', label: 'Media Analysis', desc: 'Hashes, duplicates, faces & semantic search', enabledKey: 'analysis_enabled', pausedKey: 'analysis_paused' },
     { key: 'ocr', label: 'OCR Indexing', desc: 'Frame & subtitle text extraction', enabledKey: 'ocr_enabled', pausedKey: 'ocr_paused' },
     { key: 'scan', label: 'Folder Rescan', desc: 'Background folder & catalog scanning', enabledKey: 'scan_enabled', pausedKey: 'scan_paused' },
   ];
 
-  function taskGroupForManagedTask(taskType: string, category: string): 'cache' | 'previews' | 'probing' | 'analysis' | 'ocr' | 'scan' {
+  function taskGroupForManagedTask(taskType: string, category: string): 'cache' | 'repair' | 'previews' | 'probing' | 'analysis' | 'ocr' | 'scan' {
     if (taskType === "cache_encryption_migration") return "cache";
+    if (taskType === "video_repair") return "repair";
     const tt = taskType.toLowerCase();
     const cat = category.toLowerCase();
     if (tt.includes('ocr') || cat.includes('ocr')) return 'ocr';
@@ -168,7 +169,7 @@
     if (runningNow) return '';
     let best = chromeState.bgLastRunAt[key] ?? 0;
     for (const t of tasksView.tasks) {
-      if (taskGroupForManagedTask(t.task_type, t.category) === key) {
+      if (!isLiveTask(t) && taskGroupForManagedTask(t.task_type, t.category) === key) {
         const ts = t.completed_at ?? t.updated_at ?? 0;
         if (ts > best) best = ts;
       }
@@ -1325,18 +1326,18 @@
                   {/if}
                 </div>
                 <div class="bg-tasks-section">
-                  <div class="bg-tasks-sec-head">Task Controls</div>
+                  <div class="bg-tasks-sec-head">Background Preferences</div>
                   <div class="bg-policy-box">
                     {#each BG_POLICY_ITEMS as item (item.key)}
                       {@const enabled = Boolean(tasksView.policy[item.enabledKey])}
                       {@const paused = Boolean(tasksView.policy[item.pausedKey])}
-                      {@const isRunningNow = (item.key === 'previews' && chromeState.posterWarming) || (item.key === 'probing' && chromeState.probeTasks.length > 0) || bgManagedTasks.some((t) => t.state === 'running' && taskGroupForManagedTask(t.task_type, t.category) === item.key)}
+                      {@const isRunningNow = (item.key === 'probing' && chromeState.probeTasks.length > 0) || bgManagedTasks.some((t) => t.state === 'running' && taskGroupForManagedTask(t.task_type, t.category) === item.key)}
                       {@const isQueuedNow = !isRunningNow && bgManagedTasks.some((t) => t.state === 'queued' && taskGroupForManagedTask(t.task_type, t.category) === item.key)}
                       <div class="bg-policy-row">
                         <div class="bg-policy-info min-w-0">
                           <div class="bg-policy-title-row">
                             <span class="bg-policy-title">{item.label}</span>
-                            <span class="bg-state-pill" class:is-running={enabled && !paused && isRunningNow} class:is-paused={enabled && paused} class:is-disabled={!enabled}>{!enabled ? 'Disabled' : paused ? 'Paused' : isRunningNow ? 'Running' : isQueuedNow ? 'Queued' : 'Idle'}</span>
+                            <span class="bg-state-pill" class:is-running={enabled && !paused && isRunningNow} class:is-paused={enabled && paused} class:is-disabled={!enabled}>{!enabled ? 'Disabled' : paused ? 'Paused' : isRunningNow ? 'Running' : isQueuedNow ? 'Queued' : 'Enabled'}</span>
                           </div>
                           <div class="bg-policy-desc truncate">{item.desc}</div>
                           {#if formatBgLastRun(item.key, isRunningNow)}
@@ -1347,7 +1348,7 @@
                           {#if item.key === 'previews' && chromeState.posterWarming}
                             <button type="button" class="btn btn-sm btn-danger-outline" onclick={() => emitAppEvent('ms-bg-stop-category', { category: 'previews' })}>Stop</button>
                           {/if}
-                          {#if enabled && (paused || isRunningNow || isQueuedNow)}
+                          {#if enabled && (paused || isRunningNow || isQueuedNow || (item.key === 'previews' && chromeState.posterWarming))}
                             <button type="button" class="btn btn-sm btn-ghost" onclick={() => updateBgPolicy({ [item.pausedKey]: !paused })}>{paused ? 'Resume' : 'Pause'}</button>
                           {/if}
                           <input

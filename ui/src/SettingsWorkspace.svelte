@@ -375,16 +375,14 @@
     <div style="min-width:0;">
       <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
         <h2 class="settings-card-title">Software Updates</h2>
-        {#if settingsView.updateChecking}
-          <span class="badge">Checking…</span>
-        {:else if settingsView.updateError}
-          <span class="badge badge-err">Check failed</span>
-        {:else if settingsView.updateStatusMessage}
-          <span class="badge badge-ok">{settingsView.updateStatusMessage}</span>
-        {:else if update?.update_available}
-          <span class="badge badge-ok">{update.tag_name} available</span>
-        {:else if update}
-          <span class="badge badge-ok">Up to date</span>
+        {#if !settingsView.updateChecking && !settingsView.updateError}
+          {#if settingsView.updateStatusMessage}
+            <span class="badge badge-ok">{settingsView.updateStatusMessage}</span>
+          {:else if update?.update_available}
+            <span class="badge badge-ok">{update.tag_name} available</span>
+          {:else if update}
+            <span class="badge badge-ok">Up to date</span>
+          {/if}
         {/if}
       </div>
       <div class="muted" style="font-size:12px;margin-top:3px;">
@@ -397,7 +395,7 @@
 
     <div class="inline-row" style="gap:6px;flex-wrap:wrap;">
       {#if canDownload}
-        <button class="btn btn-primary btn-sm" type="button" disabled={settingsView.updateDownloading} onclick={() => emit('ms-settings-download-update', { autoInstall: true })}>
+        <button class="btn btn-primary btn-sm" type="button" disabled={settingsView.updateDownloading || settingsView.updateChecking} onclick={() => emit('ms-settings-download-update', { autoInstall: true })}>
           {#if settingsView.updateDownloading}
             {progress?.status === 'installing' ? 'Restarting…' : progress?.status === 'preparing' ? 'Preparing…' : percent != null ? `Updating ${Math.round(percent)}%` : 'Updating…'}
           {:else}Update &amp; Restart{/if}
@@ -406,7 +404,7 @@
       <button
         class="btn btn-secondary btn-sm"
         type="button"
-        disabled={settingsView.updateChecking}
+        disabled={settingsView.updateChecking || settingsView.updateDownloading}
         onclick={() => emit('ms-settings-check-updates')}
       >
         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -439,7 +437,7 @@
   </div>
 
   {#if settingsView.updateError}
-    <div style="color:var(--err);font-size:12px;margin-top:8px;">{settingsView.updateError}</div>
+    <div role="alert" style="color:var(--err);font-size:12px;margin-top:8px;">{settingsView.updateError}</div>
   {/if}
   {#if settingsView.updateDownloading && progress}
     <div style="margin-top:10px;">
@@ -517,11 +515,10 @@
       {dl.file_label}{#if dl.file_count > 1} ({dl.file_index}/{dl.file_count}){/if} · {formatBytes(dl.downloaded_bytes)}{#if dl.total_bytes} / {formatBytes(dl.total_bytes)}{/if}
     </div>
   {/if}
-  {#if settingsView.resourceDownloadMessage}
-    <div class="muted" style="font-size:12px;margin-bottom:8px;color:var(--ok);">{settingsView.resourceDownloadMessage}</div>
-  {/if}
   {#if settingsView.resourceDownloadError}
-    <div style="color:var(--err);font-size:12px;margin-bottom:8px;">{settingsView.resourceDownloadError}</div>
+    <div role="alert" style="color:var(--err);font-size:12px;margin-bottom:8px;">{settingsView.resourceDownloadError}</div>
+  {:else if settingsView.resourceDownloadMessage}
+    <div role="status" class="muted" style="font-size:12px;margin-bottom:8px;color:var(--ok);">{settingsView.resourceDownloadMessage}</div>
   {/if}
 
   {#if settingsView.resourceCatalog}

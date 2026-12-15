@@ -1,5 +1,5 @@
 import { formatBytesBinary, formatDurationOrDash } from './format-media';
-import { mount, type Component } from 'svelte';
+import { mount, tick, type Component } from 'svelte';
 import { chromeState, desktopFileDialog, showToast } from './chrome/chrome.svelte';
 import { emitAppEvent, onAppEvent } from './chrome/events';
 import { platformUi, type AssetDetail, type CatalogEntry, type FileOperationPreview, type OrganizationHistory } from './platform/platform-ui.svelte';
@@ -35,6 +35,7 @@ import {
   type FaceEngineMode,
   type OcrEngineMode,
   type ResourceCatalogStatus,
+  resourceReport,
   type ResourceDownloadOutcome,
   type SettingsCacheOverview,
   type SettingsCachePreferences,
@@ -162,25 +163,25 @@ export function startPlatform() {
     refreshPeopleView();
   });
   onAppEvent('ms-face-label', ({ id, label }) => {
-    void invoke('faces_label_group', { groupId: id, label }).then(refreshPeopleView);
+    void invoke('faces_label_group', { groupId: id, label }).then(refreshPeopleView)
+      .catch((err) => showToast(`Could not rename the face group: ${String(err)}`, "warn"));
   });
   onAppEvent('ms-face-merge', async ({ id }) => {
     const defaultTarget = state.faceGroups.find((group) => group.id !== id)?.id || '';
     const target = await promptInAppModal('Merge Face Group', 'Target group ID to merge into:', defaultTarget, 'Merge');
     if (target) {
       void invoke('faces_merge_groups', { sourceGroupId: id, targetGroupId: target })
-        .then(() => {
-          showToast('Merged face groups.', 'success');
-          return refreshPeopleView();
-        })
+        .then(refreshPeopleView)
         .catch((err) => showToast(`Failed to merge face groups: ${String(err)}`, 'err'));
     }
   });
   onAppEvent('ms-face-split', ({ id }) => {
-    void invoke('faces_split_observation', { observationId: id }).then(refreshPeopleView);
+    void invoke('faces_split_observation', { observationId: id }).then(refreshPeopleView)
+      .catch((err) => showToast(`Could not split the face group: ${String(err)}`, "warn"));
   });
   onAppEvent('ms-face-exclude', ({ id }) => {
-    void invoke('faces_exclude_observation', { observationId: id }).then(refreshPeopleView);
+    void invoke('faces_exclude_observation', { observationId: id }).then(refreshPeopleView)
+      .catch((err) => showToast(`Could not exclude this face: ${String(err)}`, "warn"));
   });
 
   // Shared platform state & selection across Resource Tabs, Library, Organize, Duplicates, Repair
@@ -725,9 +726,8 @@ export function startPlatform() {
       },
       onRescanRoot: async (rootId) => {
         try {
-          showToast("Started library root rescan…", "info");
           await invoke("catalog_scan_root", { rootId, targetLevel: 1 });
-          refreshTasksView();
+          await refreshTaskRows();
         } catch (err) {
           showToast(`Failed to rescan library root: ${String(err)}`, "warn");
         }
@@ -841,6 +841,22 @@ export function startPlatform() {
     loadInspector(item.file_key);
   }
 
+  // Inspector, context menu and bulk selection enter the same real worker.
+  // Admission is visible in the task list; a rejection has no row of its own.
+  async function startLibraryAnalysis(
+    command: "integrity_verify_files" | "ocr_analyze_files" | "semantic_index_files",
+    fileKeys: string[],
+  ) {
+    try {
+      const task = await invoke<TaskRecord>(command, command === "integrity_verify_files"
+        ? { fileKeys, fullDecode: false } : { fileKeys });
+      if (task.state === "paused") showToast("Analysis paused. Resume it in Background Tasks.", "info");
+      await refreshTaskRows();
+    } catch (err) {
+      showToast(`Could not start analysis: ${String(err)}`, "warn");
+    }
+  }
+
   let inspectorLoadSeq = 0;
 
   async function loadInspector(fileKey: string) {
@@ -855,40 +871,42 @@ export function startPlatform() {
         suggestions: [],
         allTagNames: state.tags.map((t) => t.name),
         error: null,
-        onReveal: (path) => { void invoke("reveal_output", { path }); },
-        onPlay: (path) => { void invoke("open_output_player", { path }); },
-        onVerify: async (fk) => {
-          const task = await invoke<TaskRecord>("integrity_verify_files", { fileKeys: [fk], fullDecode: false });
-          showToast(`${task.state === "running" ? "Already running" : "Started"} integrity verification.`, "info");
-          await refreshTasksView();
-          refreshLibrary();
-          loadInspector(fk);
-        },
+        onReveal: (path) => { void invoke("reveal_output", { path }).catch((err) => showToast(`Could not reveal file: ${String(err)}`, "warn")); },
+        onPlay: (path) => { void invoke("open_output_player", { path }).catch((err) => showToast(`Could not open player: ${String(err)}`, "warn")); },
+        onVerify: (fk) => startLibraryAnalysis("integrity_verify_files", [fk]),
         onRepair: (path) => {
           control("inp-rep-damaged").value = path;
           openOrganizeSubtab("integrity");
         },
         onSaveMeta: async (assetId, fields) => {
-          await invoke("catalog_update_asset_metadata", {
-            assetId,
-            title: fields.title,
-            description: null,
-            creator: fields.creator,
-            recordedAt: fields.recordedAt,
-          });
-          refreshLibrary();
+          try {
+            await invoke("catalog_update_asset_metadata", {
+              assetId,
+              title: fields.title,
+              description: null,
+              creator: fields.creator,
+              recordedAt: fields.recordedAt,
+            });
+            refreshLibrary();
+          } catch (err) {
+            showToast(`Could not save metadata: ${String(err)}`, "warn");
+          }
         },
         onAddTag: async (assetId, fk, rawTags) => {
-          const tagNames = rawTags.split(",").map((s) => s.trim()).filter(Boolean);
-          if (!tagNames.length) return;
-          await invoke("tags_assign_bulk", {
-            assetIds: [assetId],
-            tagNames,
-            source: "manual",
-            confidence: 1.0,
-          });
-          refreshLibrary();
-          loadInspector(fk);
+          try {
+            const tagNames = rawTags.split(",").map((s) => s.trim()).filter(Boolean);
+            if (!tagNames.length) return;
+            await invoke("tags_assign_bulk", {
+              assetIds: [assetId],
+              tagNames,
+              source: "manual",
+              confidence: 1.0,
+            });
+            refreshLibrary();
+            if (fk === state.activeFileKey) void loadInspector(fk);
+          } catch (err) {
+            showToast(`Could not add tags: ${String(err)}`, "warn");
+          }
         },
         onRemoveTag: async (assetId, fk, tagId) => {
           try {
@@ -898,7 +916,7 @@ export function startPlatform() {
               markRejected: true,
             });
             refreshLibrary();
-            loadInspector(fk);
+            if (fk === state.activeFileKey) void loadInspector(fk);
           } catch (err) {
             showToast(`Failed to remove tag: ${String(err)}`, "warn");
           }
@@ -912,7 +930,7 @@ export function startPlatform() {
               confidence: 1.0,
             });
             refreshLibrary();
-            loadInspector(fk);
+            if (fk === state.activeFileKey) void loadInspector(fk);
           } catch (err) {
             showToast(`Failed to accept tag suggestion: ${String(err)}`, "warn");
           }
@@ -920,7 +938,7 @@ export function startPlatform() {
         onDismissSuggestion: async (assetId, fk, tagName) => {
           try {
             await invoke("tags_dismiss_suggestion", { assetId, tagName });
-            loadInspector(fk);
+            if (fk === state.activeFileKey) void loadInspector(fk);
           } catch (err) {
             showToast(`Failed to dismiss tag suggestion: ${String(err)}`, "warn");
           }
@@ -939,7 +957,7 @@ export function startPlatform() {
             showToast(`${rep.target}: ${rep.status} — ${rep.message}`, rep.status === "error" ? "err" : "info");
             if (rep.status !== "error") {
               refreshLibrary();
-              loadInspector(fk);
+              if (fk === state.activeFileKey) void loadInspector(fk);
             }
           } catch (err) {
             showToast(`Failed to pull OS tags: ${String(err)}`, "warn");
@@ -971,7 +989,7 @@ export function startPlatform() {
             showToast(`${rep.status}: ${rep.message}`, rep.status === "error" ? "err" : "info");
             if (rep.status !== "error") {
               refreshLibrary();
-              loadInspector(fk);
+              if (fk === state.activeFileKey) void loadInspector(fk);
             }
           } catch (err) {
             showToast(`Failed to import sidecar: ${String(err)}`, "warn");
@@ -1004,9 +1022,9 @@ export function startPlatform() {
       y: Math.min(y, window.innerHeight - 280),
       items: [
         { label: `Assign Tags (${keys.length})…`, onSelect: () => { void promptBulkTag(); } },
-        { label: "Verify Integrity (BLAKE3 + Probe)", onSelect: () => { void invoke<TaskRecord>("integrity_verify_files", { fileKeys: keys, fullDecode: false }).then(async (task) => { showToast(`${task.state === "running" ? "Already running" : "Started"} integrity verification for ${keys.length} file(s).`, "info"); await refreshTasksView(); refreshLibrary(); }).catch((err) => showToast(String(err), "warn")); } },
-        { label: "Analyze OCR & Watermarks", onSelect: () => { void invoke<TaskRecord>("ocr_analyze_files", { fileKeys: keys }).then(async (task) => { showToast(`${task.state === "running" ? "Already running" : "Started"} OCR & watermark analysis for ${keys.length} file(s).`, "info"); await refreshTasksView(); refreshLibrary(); }).catch((err) => showToast(String(err), "warn")); } },
-        { label: "Index Semantic Search", onSelect: () => { void invoke<TaskRecord>("semantic_index_files", { fileKeys: keys }).then(async (task) => { showToast(`${task.state === "running" ? "Already running" : "Started"} semantic indexing for ${keys.length} file(s).`, "info"); await refreshTasksView(); }).catch((err) => showToast(String(err), "warn")); } },
+        { label: "Verify Integrity (BLAKE3 + Probe)", onSelect: () => { void startLibraryAnalysis("integrity_verify_files", keys); } },
+        { label: "Analyze OCR & Watermarks", onSelect: () => { void startLibraryAnalysis("ocr_analyze_files", keys); } },
+        { label: "Index Semantic Search", onSelect: () => { void startLibraryAnalysis("semantic_index_files", keys); } },
         { label: "Detect Black / Frozen Frames", onSelect: () => { void invoke<BlackFrozenReport>("analyze_black_frozen", { fileKey: item.file_key }).then((r) => showToast(`Sampled ${r.sampled_frames} frames · Black ratio ${(r.black_ratio * 100).toFixed(0)}% · Frozen segments: ${r.frozen_intervals.length}`, "info")).catch((err) => showToast(`Black/frozen analysis failed: ${String(err)}`, "warn")); } },
         { label: "Send to Organize", onSelect: () => openOrganizeSubtab("batch") },
         { label: "Send to Transcode Queue", onSelect: () => { void sendSelectionToTranscode(); } },
@@ -1018,57 +1036,72 @@ export function startPlatform() {
   document.addEventListener("click", () => { platformUi.contextMenu.open = false; });
 
   async function promptBulkTag() {
-    const keys = Array.from(state.selectedFileKeys);
-    if (!keys.length) return showToast("Select one or more items in the Library first.", "warn");
-    const entryMap = new Map(state.catalogPage.items.map((e) => [e.file_key, e]));
-    const assetIds = keys.map((k) => entryMap.get(k)?.asset_id).filter(Boolean);
-    const raw = await promptInAppModal("Assign Tags", `Comma-separated tags for ${assetIds.length} item(s):`, "status:Archived", "Assign");
-    if (!raw) return;
-    await invoke("tags_assign_bulk", {
-      assetIds,
-      tagNames: raw.split(",").map((s) => s.trim()).filter(Boolean),
-      source: "manual",
-      confidence: 1.0,
-    });
-    showToast(`Assigned tags to ${assetIds.length} item(s).`, "success");
-    refreshLibrary();
+    try {
+      const keys = Array.from(state.selectedFileKeys);
+      if (!keys.length) return showToast("Select one or more items in the Library first.", "warn");
+      const entryMap = new Map(state.catalogPage.items.map((e) => [e.file_key, e]));
+      const assetIds = keys.map((k) => entryMap.get(k)?.asset_id).filter(Boolean);
+      const raw = await promptInAppModal("Assign Tags", `Comma-separated tags for ${assetIds.length} item(s):`, "status:Archived", "Assign");
+      if (!raw) return;
+      await invoke("tags_assign_bulk", {
+        assetIds,
+        tagNames: raw.split(",").map((s) => s.trim()).filter(Boolean),
+        source: "manual",
+        confidence: 1.0,
+      });
+      showToast(`Assigned tags to ${assetIds.length} item(s).`, "success");
+      refreshLibrary();
+    } catch (err) {
+      showToast(`Could not assign tags: ${String(err)}`, "warn");
+    }
   }
 
   async function sendSelectionToTranscode() {
-    const keys = Array.from(state.selectedFileKeys);
-    if (!keys.length) return showToast("Select video items in the Library first.", "warn");
-    const snap = await invoke<AppSnapshot>("get_snapshot");
-    const qid = snap.active_queue_id || snap.queues[0]?.id;
-    if (!qid) return;
-    const n = await invoke("transcode_enqueue_from_catalog", { queueId: qid, fileKeys: keys });
-    showToast(`Added ${n} video(s) to Transcode list.`, "success");
-    emitAppEvent("ms-open-tab-encode");
+    try {
+      const keys = Array.from(state.selectedFileKeys);
+      if (!keys.length) return showToast("Select video items in the Library first.", "warn");
+      const snap = await invoke<AppSnapshot>("get_snapshot");
+      const qid = snap.active_queue_id || snap.queues[0]?.id;
+      if (!qid) return showToast("Open a queue before sending files to Transcode.", "warn");
+      const n = await invoke<number>("transcode_enqueue_from_catalog", { queueId: qid, fileKeys: keys });
+      if (n !== keys.length) showToast(`Added ${n} of ${keys.length} selected entries to Transcode.`, "warn");
+      emitAppEvent("ms-open-tab-encode");
+    } catch (err) {
+      showToast(`Could not send files to Transcode: ${String(err)}`, "warn");
+    }
   }
 
   // Library Toolbar Listeners
-  $("btn-lib-add-folder").onclick = async () => {
-    const res = await dialog.open({ directory: true, multiple: true });
-    if (!res) return;
-    const dirs = Array.isArray(res) ? res : [res];
-    for (const d of dirs) {
-      const root = await invoke<LibraryRoot>("catalog_add_root", { path: d, recursive: true, autoAnalysisLevel: 1 });
-      await invoke("catalog_scan_root", { rootId: root.id, targetLevel: 1 });
+  async function addLibraryPaths(directory: boolean) {
+    try {
+      const chosen = await dialog.open({ directory, multiple: true });
+      if (!chosen) return;
+      const issues: string[] = [];
+      for (const path of Array.isArray(chosen) ? chosen : [chosen]) {
+        let added = false;
+        try {
+          const root = await invoke<LibraryRoot>("catalog_add_root", { path, recursive: directory, autoAnalysisLevel: 1 });
+          added = true;
+          await invoke("catalog_scan_root", { rootId: root.id, targetLevel: 1 });
+        } catch (err) {
+          issues.push(`${path}: ${added ? "added, but the scan could not start" : "could not add"} (${String(err)})`);
+        }
+      }
+      if (issues.length) showToast(issues.join("\n"), "warn");
+      await Promise.all([refreshLibrary(), refreshTaskRows()]);
+    } catch (err) {
+      showToast(`Could not select library files: ${String(err)}`, "warn");
     }
-    refreshLibrary();
-  };
-  $("btn-lib-add-file").onclick = async () => {
-    const res = await dialog.open({ multiple: true });
-    if (!res) return;
-    const files = Array.isArray(res) ? res : [res];
-    for (const f of files) {
-      const root = await invoke<LibraryRoot>("catalog_add_root", { path: f, recursive: false, autoAnalysisLevel: 1 });
-      await invoke("catalog_scan_root", { rootId: root.id, targetLevel: 1 });
-    }
-    refreshLibrary();
-  };
+  }
+  $("btn-lib-add-folder").onclick = () => addLibraryPaths(true);
+  $("btn-lib-add-file").onclick = () => addLibraryPaths(false);
   $("btn-lib-refresh-vols").onclick = async () => {
-    await invoke("catalog_refresh_volumes");
-    refreshLibrary();
+    try {
+      await invoke("catalog_refresh_volumes");
+      await refreshLibrary();
+    } catch (err) {
+      showToast(`Could not refresh volumes: ${String(err)}`, "warn");
+    }
   };
   function syncLibraryFilterDomFromState() {
     const f = state.filter || {};
@@ -1229,13 +1262,7 @@ export function startPlatform() {
       if (!choice) return;
       analyzeSelectedButton.textContent = "Starting…";
       const command = choice === "ocr" ? "ocr_analyze_files" : choice === "semantic" ? "semantic_index_files" : "integrity_verify_files";
-      const task = await invoke<TaskRecord>(command, choice === "integrity"
-        ? { fileKeys: keys, fullDecode: false }
-        : { fileKeys: keys });
-      const label = choice === "ocr" ? "OCR & watermark analysis" : choice === "semantic" ? "Semantic indexing" : "Integrity verification";
-      showToast(`${task.state === "running" ? "Already running" : "Started"} ${label} for ${keys.length} file(s).`, "info");
-      await refreshTasksView();
-      refreshLibrary();
+      await startLibraryAnalysis(command, keys);
     } catch (err) {
       showToast(`Could not start analysis: ${String(err)}`, "warn");
     } finally {
@@ -1989,7 +2016,7 @@ export function startPlatform() {
     const busy = state.updateDownloading;
     pill.classList.toggle("hidden", !busy && !upd?.update_available);
     pill.classList.toggle("is-downloading", busy);
-    pill.disabled = busy;
+    pill.disabled = busy || state.updateChecking;
 
     let label = "Update";
     const version = upd?.tag_name || (upd?.latest_version ? `v${upd.latest_version}` : "");
@@ -2034,7 +2061,7 @@ export function startPlatform() {
   }
 
   async function startAppUpdate(autoInstall = true) {
-    if (state.updateDownloading) return;
+    if (state.updateDownloading || state.updateChecking) return;
     state.updateDownloading = true;
     state.updateError = null;
     state.updateStatusMessage = null;
@@ -2317,18 +2344,24 @@ export function startPlatform() {
   }
 
   async function runUpdateCheck({ silent = false } = {}) {
-    if (state.updateChecking) return;
+    if (state.updateChecking || state.updateDownloading) return;
     state.updateChecking = true;
-    state.updateError = null;
-    if (!silent && state.currentView === "settings") refreshSettingsCardUpdatesOnly();
+    // A silent startup poll must not clear an actionable failure or an
+    // explicit download outcome. A new requested check owns its own result.
+    if (!silent) {
+      state.updateError = null;
+      state.updateStatusMessage = null;
+    }
+    syncUpdatePill();
+    if (state.currentView === "settings") refreshSettingsCardUpdatesOnly();
     try {
       const res = normalizeUpdateCheck(await invoke<SettingsUpdateCheck>("check_for_updates"));
       state.updateCheck = res;
-      syncUpdatePill();
     } catch (e) {
       if (!silent) state.updateError = String(e);
     } finally {
       state.updateChecking = false;
+      syncUpdatePill();
       if (state.currentView === "settings") refreshSettingsCardUpdatesOnly();
     }
   }
@@ -2579,20 +2612,7 @@ export function startPlatform() {
         resourceId: id,
         force: Boolean(detail?.force),
       });
-      const parts: string[] = [];
-      if (outcome.downloaded.length) parts.push(`Downloaded ${outcome.downloaded.join(", ")}`);
-      if (outcome.failed.length) {
-        parts.push(`Failed: ${outcome.failed.map((f) => `${f.id} (${f.error})`).join("; ")}`);
-      }
-      updateSettingsView({
-        resourceCatalog: outcome.catalog,
-        resourceDownloadingId: null,
-        resourceDownloadProgress: null,
-        resourceDownloadError: outcome.failed.length
-          ? outcome.failed.map((f) => `${f.id}: ${f.error}`).join("\n")
-          : null,
-        resourceDownloadMessage: parts.length ? parts.join(" · ") : "Selected resources are already installed.",
-      });
+      updateSettingsView(resourceReport(outcome, Boolean(detail?.force)));
       await refreshSettingsView();
       emitAppEvent("ms-tools-refreshed");
     } catch (err) {
@@ -2641,7 +2661,8 @@ export function startPlatform() {
     updateSettingsView({ ocrReviewBusy: true });
     try {
       const count = await invoke<number>("ocr_review_batch", { detectionIds: ids, approve: true, tagPrefix: "creator" });
-      showToast(`Approved ${count} creator suggestion(s).`, "success");
+      if (count !== ids.length) showToast(`Approved ${count} of ${ids.length} selected suggestions. Review the remaining items.`, "warn");
+      else showToast(`Approved ${count} creator suggestion(s).`, "success");
       await refreshSettingsView();
     } catch (err) {
       showToast(`Failed to approve creator suggestions: ${String(err)}`, "warn");
@@ -2672,7 +2693,8 @@ export function startPlatform() {
     if (settingsRune.ocrReviewBusy) return;
     updateSettingsView({ ocrReviewBusy: true });
     try {
-      await invoke("ocr_review_batch", { detectionIds: [id], approve, tagPrefix: approve ? "creator" : null });
+      const count = await invoke<number>("ocr_review_batch", { detectionIds: [id], approve, tagPrefix: approve ? "creator" : null });
+      if (count !== 1) showToast("That detection is no longer available. Check the refreshed list.", "warn");
       await refreshSettingsView();
     } catch (err) {
       showToast(`Failed to review OCR detection: ${String(err)}`, "warn");
@@ -2834,19 +2856,27 @@ export function startPlatform() {
   for (const name of ["cache_migration", "task_updated", "tasks_updated", "tasks_changed"]) {
     event.listen(name, () => { void refreshTaskRows(); });
   }
-  event.listen<{ task_type?: string; state?: string; message?: string; failed?: number }>("background_task_finished", (e) => {
-    const label = e.payload.task_type === "ocr_watermark_analysis"
-      ? "OCR & watermark analysis"
-      : e.payload.task_type === "semantic_embedding_index"
-        ? "Semantic indexing"
-        : "Integrity verification";
-    const message = e.payload.message ? `${label}: ${e.payload.message}` : `${label} finished.`;
-    const tone = e.payload.state === "failed" || e.payload.state === "partial" || (e.payload.failed ?? 0) > 0
-      ? "warn"
-      : e.payload.state === "canceled"
-        ? "info"
-        : "success";
-    showToast(message, tone);
+  event.listen<{ task_id?: string; task_type?: string; state?: string; message?: string; failed?: number }>("background_task_finished", async ({ payload }) => {
+    const label = ({
+      integrity_verification: "Integrity verification",
+      ocr_watermark_analysis: "OCR & watermark analysis",
+      semantic_embedding_index: "Semantic indexing",
+    } as Record<string, string>)[payload.task_type || ""];
+    if (!label || !["completed", "failed", "partial"].includes(payload.state || "")) return;
+    const warning = payload.state !== "completed" || (payload.failed ?? 0) > 0;
+    // Keep off-page outcomes and all warnings. A visible *completed* task
+    // with the same result already communicates an ordinary success.
+    if (!warning && payload.task_id && payload.message) {
+      await refreshTaskRows();
+      await tick();
+      const result = document.querySelector(`[data-task-row="${CSS.escape(payload.task_id)}"][data-task-state="completed"] [data-task-result]`);
+      if (result?.textContent?.trim() === payload.message) {
+        const box = result.getBoundingClientRect();
+        if (result.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2))) return;
+      }
+    }
+    const message = payload.message ? `${label}: ${payload.message}` : `${label} ${payload.state}.`;
+    showToast(message, warning ? "warn" : "success");
   });
   event.listen<SettingsUpdateProgress>("update_download_progress", (e) => {
     state.updateProgress = e.payload;

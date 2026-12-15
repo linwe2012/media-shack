@@ -655,7 +655,7 @@ impl MediaShackApp {
         let policy_rows: [(&'static str, &'static str, &'static str, bool, bool); 5] = [
             ("previews", "Preview Thumbnails", "Background poster & preview caching", policy.previews_enabled, policy.previews_paused),
             ("probing", "Media Probing", "Background ffprobe metadata inspection", policy.probing_enabled, policy.probing_paused),
-            ("analysis", "Visual Analysis", "Filmstrips, hashes & duplicate scan", policy.analysis_enabled, policy.analysis_paused),
+            ("analysis", "Media Analysis", "Hashes, duplicates, faces & semantic search", policy.analysis_enabled, policy.analysis_paused),
             ("ocr", "OCR Indexing", "Frame & subtitle text extraction", policy.ocr_enabled, policy.ocr_paused),
             ("scan", "Folder Rescan", "Background folder & catalog scanning", policy.scan_enabled, policy.scan_paused),
         ];
@@ -928,7 +928,7 @@ impl MediaShackApp {
                                             .text_size(px(10.5))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(Palette::muted())
-                                            .child("TASK CONTROLS"),
+                                            .child("BACKGROUND PREFERENCES"),
                                     )
                                     .child(
                                         div()
@@ -940,8 +940,7 @@ impl MediaShackApp {
                                             .border_color(Palette::border())
                                             .overflow_hidden()
                                             .children(policy_rows.into_iter().enumerate().map(|(idx, (key, title, desc, enabled, paused))| {
-                                                let running_now = (key == "previews" && self.preview.poster_bg_loading_active)
-                                                    || (key == "scan" && self.is_rescanning)
+                                                let running_now = (key == "scan" && self.is_rescanning)
                                                     || self.tasks_ui.tasks.iter().any(|t| {
                                                         t.state == "running"
                                                             && media_shack_core::tasks::policy_group_for_task(&t.task_type, &t.category) == key
@@ -952,7 +951,7 @@ impl MediaShackApp {
                                                         .tasks
                                                         .iter()
                                                         .filter(|t| {
-                                                            media_shack_core::tasks::policy_group_for_task(&t.task_type, &t.category) == key
+                                                            !t.is_active() && media_shack_core::tasks::policy_group_for_task(&t.task_type, &t.category) == key
                                                         })
                                                         .map(|t| t.completed_at.unwrap_or(t.updated_at))
                                                         .max(),
@@ -968,7 +967,7 @@ impl MediaShackApp {
                                                 } else if running_now {
                                                     ("Running", Palette::accent_soft(), Palette::accent_text())
                                                 } else {
-                                                    ("Idle", Palette::surface(), Palette::muted())
+                                                    ("Enabled", Palette::surface(), Palette::muted())
                                                 };
                                                 div()
                                                     .flex()
@@ -1030,7 +1029,7 @@ impl MediaShackApp {
                                                                     cx.notify();
                                                                 })))
                                                             })
-                                                            .when(enabled && (paused || running_now), |d| {
+                                                            .when(enabled && (paused || running_now || (key == "previews" && self.preview.poster_bg_loading_active)), |d| {
                                                                 d.child(
                                                                     div()
                                                                         .id(SharedString::from(format!("bg-pol-pause-{key}")))

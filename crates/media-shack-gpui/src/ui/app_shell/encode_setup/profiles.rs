@@ -27,7 +27,6 @@ impl MediaShackApp {
             return;
         }
         self.transcode.applying_waiting = true;
-        self.set_status(format!("Applying settings to {} waiting job(s)…", ids.len()));
         cx.notify();
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {

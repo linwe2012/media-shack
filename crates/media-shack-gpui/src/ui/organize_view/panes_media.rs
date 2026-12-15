@@ -576,7 +576,6 @@ impl MediaShackApp {
                                                     ),
                                                     cx,
                                                 );
-                                                this.set_status("Scanning files for exact & perceptual duplicates…");
                                                 cx.notify();
                                                 let backend = this.backend.clone();
                                                 let q = qid_scan.clone();
@@ -1017,7 +1016,6 @@ impl MediaShackApp {
                                         ),
                                         cx,
                                     );
-                                    this.set_status("Generating learned tag suggestions…");
                                     cx.notify();
                                     let backend = this.backend.clone();
                                     let q = qid_sug.clone();
@@ -1080,7 +1078,6 @@ impl MediaShackApp {
                                         ),
                                         cx,
                                     );
-                                    this.set_status("Extracting OCR watermarks & SigLIP 2 visual tags…");
                                     cx.notify();
                                     let backend = this.backend.clone();
                                     let q = qid_ocr.clone();
@@ -1236,9 +1233,6 @@ impl MediaShackApp {
                                                             .accept_candidate_tag(&aid_acc, &tag_acc)
                                                         {
                                                             Ok(()) => {
-                                                                this.set_status(format!(
-                                                                    "Accepted tag \"{tag_acc}\"."
-                                                                ));
                                                                 this.refresh_organize_overview(
                                                                     &q_acc,
                                                                 );
@@ -1543,9 +1537,6 @@ impl MediaShackApp {
                                                 "ocr_watermark",
                                             ) {
                                                 Ok(_) => {
-                                                    this.set_status(format!(
-                                                        "Tagged file with \"{suggested}\"."
-                                                    ));
                                                     this.refresh_organize_overview(&q2);
                                                 }
                                                 Err(e) => this.set_error(e),

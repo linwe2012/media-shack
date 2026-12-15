@@ -115,15 +115,14 @@
         <button id="btn-stop-all-tasks" class="btn btn-danger-outline btn-sm" type="button" onclick={() => emit('ms-task-cancel-all')}>Stop tasks ({activeTasksCount})</button>
       {/if}
     </div>
-    {#if tasksView.actionMessage}
-      <div
-        role="status"
-        style={`font-size:12px;margin-bottom:8px;padding:6px 10px;border-radius:6px;border:1px solid ${tasksView.actionIsError ? 'var(--err)' : 'var(--border)'};color:${tasksView.actionIsError ? 'var(--err)' : 'var(--text)'};`}
-      >{tasksView.actionMessage}</div>
+    {#if tasksView.refreshError}
+      <div role="alert">{tasksView.refreshError}</div>
+    {:else if !tasksView.loaded}
+      <div role="status">Loading tasks…</div>
     {/if}
-    {#if tasksView.tasks.length === 0}
+    {#if !tasksView.refreshError && tasksView.loaded && tasksView.tasks.length === 0}
       <div class="muted" style="font-size:12px;padding:8px 0;">No background tasks running or queued.</div>
-    {:else}
+    {:else if tasksView.tasks.length}
       <table class="table-simple">
         <thead><tr><th>Task</th><th>Category</th><th>Priority</th><th>State</th><th>Progress / Throughput</th><th>Controls</th></tr></thead>
         <tbody>
@@ -133,7 +132,7 @@
             {@const isRecoverable = ['failed', 'partial', 'interrupted', 'canceled'].includes(task.state)}
             {@const isErrorState = ['failed', 'partial', 'interrupted'].includes(task.state)}
             {@const detail = taskDetailMessage(task)}
-            <tr>
+            <tr data-task-row={task.id} data-task-state={task.state}>
               <td>{taskName(task)}</td>
               <td>{isPreviewConversion(task) ? 'Cached previews' : task.category.replaceAll('_', ' ')}</td>
               <td>{task.priority}</td>
@@ -141,7 +140,7 @@
                 <strong style={isErrorState ? 'color:var(--err);' : ''}>{task.state}</strong>
                 {#if detail}<div style={isErrorState ? 'color:var(--err);font-size:11.5px;' : 'font-size:11.5px;'} class:muted={!isErrorState}>{detail}</div>{/if}
               </td>
-              <td>{#if percent !== null}{percent}%{/if}{#if task.throughput_label && !isRecoverable}{percent !== null ? ' · ' : ''}{task.throughput_label}{/if}</td>
+              <td data-task-result>{#if percent !== null}{percent}%{/if}{#if task.throughput_label && !isRecoverable}{percent !== null ? ' · ' : ''}{task.throughput_label}{/if}</td>
               <td>
                 {#if isStoppable}
                   {#if task.state === 'paused'}

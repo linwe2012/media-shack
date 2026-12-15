@@ -261,13 +261,15 @@ impl SettingsView {
         app_entity: &Entity<MediaShackApp>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (vision_engine, vision_downloading, face_engine, face_downloading) = {
+        let (vision_engine, vision_downloading, vision_error, face_engine, face_downloading, face_error) = {
             let app = app_entity.read(cx);
             (
                 app.settings.vision_engine.clone(),
                 app.organize_ui.vision_downloading,
+                app.organize_ui.vision_download_error.clone(),
                 app.settings.face_engine.clone(),
                 app.organize_ui.face_downloading,
+                app.organize_ui.face_download_error.clone(),
             )
         };
 
@@ -348,7 +350,9 @@ impl SettingsView {
                                                             return;
                                                         }
                                                         this.organize_ui.vision_downloading = true;
-                                                        this.settings.set_banner("Downloading SigLIP 2 vision model…");
+                                                        this.organize_ui.vision_download_error = None;
+                                                        this.start_model_download_poll_timer(cx);
+                                                        cx.notify();
                                                         let backend = this.backend.clone();
                                                         cx.spawn(async move |this, cx| {
                                                             let res = cx
@@ -360,13 +364,13 @@ impl SettingsView {
                                                                 match res {
                                                                     Ok(st) => {
                                                                         app.settings.vision_engine = Some(st);
-                                                                        app.settings.set_banner("Downloaded SigLIP 2 vision model.");
                                                                     }
                                                                     Err(e) => {
-                                                                        app.settings.set_error_banner(format!("Vision model download failed: {e}"));
+                                                                        app.organize_ui.vision_download_error = Some(format!("Vision model download failed: {e}"));
                                                                     }
                                                                 }
                                                                 app.notify_settings_view(cx);
+                                                                cx.notify();
                                                             });
                                                         })
                                                         .detach();
@@ -374,6 +378,9 @@ impl SettingsView {
                                                 ))
                                             }),
                                     )
+                            })
+                            .when_some(vision_error, |card, err| {
+                                card.child(div().text_xs().text_color(Palette::danger()).child(err))
                             })
                             .child({
                                 let f_mode = face_engine.as_ref().map(|f| f.mode.as_str()).unwrap_or("ai_fast");
@@ -441,7 +448,9 @@ impl SettingsView {
                                                             return;
                                                         }
                                                         this.organize_ui.face_downloading = true;
-                                                        this.settings.set_banner("Downloading face recognition models…");
+                                                        this.organize_ui.face_download_error = None;
+                                                        this.start_model_download_poll_timer(cx);
+                                                        cx.notify();
                                                         let backend = this.backend.clone();
                                                         cx.spawn(async move |this, cx| {
                                                             let res = cx
@@ -453,13 +462,13 @@ impl SettingsView {
                                                                 match res {
                                                                     Ok(st) => {
                                                                         app.settings.face_engine = Some(st);
-                                                                        app.settings.set_banner("Downloaded face recognition models.");
                                                                     }
                                                                     Err(e) => {
-                                                                        app.settings.set_error_banner(format!("Face model download failed: {e}"));
+                                                                        app.organize_ui.face_download_error = Some(format!("Face model download failed: {e}"));
                                                                     }
                                                                 }
                                                                 app.notify_settings_view(cx);
+                                                                cx.notify();
                                                             });
                                                         })
                                                         .detach();
@@ -467,6 +476,9 @@ impl SettingsView {
                                                 ))
                                             }),
                                     )
+                            })
+                            .when_some(face_error, |card, err| {
+                                card.child(div().text_xs().text_color(Palette::danger()).child(err))
                             })
     }
 
@@ -669,8 +681,10 @@ impl SettingsView {
                                                             "Approve All",
                                                             true,
                                                             self.app_listener_local(cx, move |this, _, _, _cx| {
-                                                                if let Ok(n) = this.backend.ocr_review_batch(&ids_app, true, Some("creator")) {
-                                                                    this.settings.set_banner(format!("Approved {n} OCR detection(s)."));
+                                                                match this.backend.ocr_review_batch(&ids_app, true, Some("creator")) {
+                                                                    Ok(n) if n != ids_app.len() => this.settings.set_error_banner(format!("Approved {n} of {} selected detections. Refresh and review the rest.", ids_app.len())),
+                                                                    Ok(n) => this.settings.set_banner(format!("Approved {n} OCR detection(s).")),
+                                                                    Err(e) => this.settings.set_error_banner(format!("Could not review the selected text detections: {e}")),
                                                                 }
                                                                             }),
                                                         ))
@@ -679,8 +693,10 @@ impl SettingsView {
                                                             "Reject All",
                                                             false,
                                                             self.app_listener_local(cx, move |this, _, _, _cx| {
-                                                                if let Ok(n) = this.backend.ocr_review_batch(&ids_rej, false, None) {
-                                                                    this.settings.set_banner(format!("Rejected {n} OCR detection(s)."));
+                                                                match this.backend.ocr_review_batch(&ids_rej, false, None) {
+                                                                    Ok(n) if n != ids_rej.len() => this.settings.set_error_banner(format!("Rejected {n} of {} selected detections. Refresh and review the rest.", ids_rej.len())),
+                                                                    Ok(n) => this.settings.set_banner(format!("Rejected {n} OCR detection(s).")),
+                                                                    Err(e) => this.settings.set_error_banner(format!("Could not review the selected text detections: {e}")),
                                                                 }
                                                                             }),
                                                         )),

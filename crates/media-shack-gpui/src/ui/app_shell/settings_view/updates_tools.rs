@@ -102,7 +102,7 @@ impl SettingsView {
                                                             .text_color(Palette::text())
                                                             .child("Software Updates"),
                                                     )
-                                                    .child({
+                                                    .when(!update_checking && !update_badge_text.is_empty(), |row| row.child({
                                                         let (badge_bg, badge_fg) = match classify_update_badge_tone(
                                                             update_checking,
                                                             &update_badge_text,
@@ -131,12 +131,8 @@ impl SettingsView {
                                                             .bg(badge_bg)
                                                             .text_xs()
                                                             .text_color(badge_fg)
-                                                            .child(if update_checking {
-                                                                "Checking…".to_string()
-                                                            } else {
-                                                                update_badge_text.clone()
-                                                            })
-                                                    }),
+                                                            .child(update_badge_text.clone())
+                                                    })),
                                             )
                                             .child(
                                                 div()
@@ -181,6 +177,9 @@ impl SettingsView {
                                             }),
                                     ),
                             )
+                            .when_some(update_error.filter(|_| !updating), |col, err| {
+                                col.child(div().text_xs().text_color(Palette::danger()).child(err))
+                            })
                             .when_some(
                                 update_result
                                     .as_ref()
@@ -348,20 +347,6 @@ impl SettingsView {
                                                                             .bg(Palette::accent()),
                                                                     ),
                                                             ),
-                                                    )
-                                                },
-                                            )
-                                            .when_some(
-                                                update_error
-                                                    .as_ref()
-                                                    .filter(|_| !updating)
-                                                    .cloned(),
-                                                |col, err| {
-                                                    col.child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(Palette::danger())
-                                                            .child(err),
                                                     )
                                                 },
                                             )
@@ -806,9 +791,7 @@ impl SettingsView {
                                                             "auto" => {
                                                                 match this.backend.reset_ffmpeg_tools_to_auto() {
                                                                     Ok(ts) => {
-                                                                        if let Some(c) = ts.capabilities {
-                                                                            this.settings.set_banner(format!("Using System / Auto FFmpeg: {}", c.ffmpeg_path));
-                                                                        } else {
+                                                                        if ts.capabilities.is_none() {
                                                                             this.settings.set_error_banner(ts.error.unwrap_or_else(|| "FFmpeg not found on System / Auto.".to_string()));
                                                                         }
                                                                         this.reload_meta_only(cx);
@@ -819,9 +802,6 @@ impl SettingsView {
                                                             "managed" => {
                                                                 match this.backend.use_managed_ffmpeg_tools() {
                                                                     Ok(ts) if ts.discovered => {
-                                                                        if let Some(c) = ts.capabilities {
-                                                                            this.settings.set_banner(format!("Using App-Managed FFmpeg: {}", c.ffmpeg_path));
-                                                                        }
                                                                         this.reload_meta_only(cx);
                                                                     }
                                                                     Ok(_) | Err(_) => {

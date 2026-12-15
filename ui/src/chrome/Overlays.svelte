@@ -381,7 +381,7 @@
             {:else if t.downloadingLabel}
               <p id="tools-modal-dl-status" style="margin-top:8px;color:var(--accent-text);"><strong>Downloading:</strong> {t.downloadingLabel}</p>
             {:else if t.downloadError}
-              <p style="margin-top:8px;color:var(--err);"><strong>Download error:</strong> {t.downloadError}</p>
+              <p role="alert" style="margin-top:8px;color:var(--err);"><strong>Download error:</strong> {t.downloadError}</p>
             {/if}
           {:else if modal.body.kind === "forward"}
             <ForwardModal state={modal.body.state} />

@@ -1842,8 +1842,6 @@ impl MediaShackApp {
                                     }
                                     this.transcode.enc_actions_menu_open = false;
                                     this.reloading_ffprobe_tab = true;
-                                    this.status_message =
-                                        Some("Reloading ffprobe metadata for tab…".to_string());
                                     cx.notify();
                                     let rows_generation = this.tab_rows_load_gen.get(&qid).copied();
                                     let backend = this.backend.clone();

@@ -66,7 +66,11 @@ impl IntegrityBatchOutcome {
         };
         let mut summary = format!("{} valid", self.valid);
         if self.flagged > 0 { summary.push_str(&format!(", {} flagged", self.flagged)); }
-        if self.errors > 0 { summary.push_str(&format!(", {} checks failed", self.errors)); }
+        match self.errors {
+            0 => {}
+            1 => summary.push_str(", 1 check failed"),
+            n => summary.push_str(&format!(", {n} checks failed")),
+        }
         if let Some(issue) = &self.first_issue { summary.push_str(&format!(" (first: {issue})")); }
         (state, summary)
     }

@@ -255,7 +255,6 @@ impl MediaShackApp {
             *current = current.wrapping_add(1);
             *current
         };
-        self.set_status("Reloading ffprobe metadata…");
         cx.notify();
         let backend = self.backend.clone();
         let jid = job_id.clone();
@@ -284,6 +283,8 @@ impl MediaShackApp {
                             app.transcode.detail_job_id = None;
                             app.ensure_detail_job_loaded(&job_id, cx);
                         }
+                        // A fresh probe may return identical metadata. Its
+                        // completion, unlike admission, is not otherwise visible.
                         app.set_status("Reloaded ffprobe metadata.");
                     }
                     Err(err) => app.set_error(err),
@@ -518,11 +519,6 @@ impl MediaShackApp {
         let queue_id = queue_id.to_owned();
         let job_ids = job_ids.to_vec();
         self.transcode.queue_launch_in_flight = true;
-        self.set_status(if job_ids.is_empty() {
-            "Checking waiting jobs and output paths…"
-        } else {
-            "Checking selected videos and output paths…"
-        });
         cx.notify();
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
@@ -538,7 +534,6 @@ impl MediaShackApp {
                 app.transcode.queue_launch_in_flight = false;
                 match result {
                     Ok(resp) if resp.requires_cleanup_consent => {
-                        app.set_status("Review automatic cleanup to continue.");
                         app.transcode.pending_cleanup_consent = Some(PendingCleanupConsent {
                             response: Arc::new(resp),
                             queue_id: Some(queue_id),
@@ -546,7 +541,9 @@ impl MediaShackApp {
                         });
                     }
                     Ok(_) if job_ids.is_empty() => {
-                        app.set_status("Queue started.");
+                        if app.active_queue_id() != queue_id {
+                            app.set_status("Queue started.");
+                        }
                         app.reload_meta_only(cx);
                     }
                     Ok(resp) => {
@@ -625,7 +622,6 @@ impl MediaShackApp {
         };
         self.transcode.preflight_report = None;
         self.transcode.preflight_in_flight = true;
-        self.set_status("Checking output paths…");
         cx.notify();
         let backend = self.backend.clone();
         let (queue_id, cfg, root) = inputs.clone();
@@ -644,12 +640,9 @@ impl MediaShackApp {
                 }
                 match result {
                     Ok(report) => {
-                        if report.ok {
-                            app.set_status(format!(
-                                "Preflight passed ({} preview item(s), {} warning(s)).",
-                                report.previews.len(), report.warnings.len()
-                            ));
-                        } else {
+                        // The inline report owns its summary. A hard block
+                        // also needs to be findable after a sidebar/tab switch.
+                        if !report.ok {
                             app.set_error(report.blocking_errors.first().cloned()
                                 .unwrap_or_else(|| "Preflight check failed.".to_string()));
                         }

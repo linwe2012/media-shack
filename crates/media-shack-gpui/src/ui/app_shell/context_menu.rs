@@ -829,14 +829,7 @@ impl MediaShackApp {
                     format!("Verify Integrity ({count})"),
                     false,
                     move |this, _, cx| {
-                        match this.backend.verify_files_integrity_batch(&k_int, false) {
-                            Ok(task) => this.set_status(format!(
-                                "Queued integrity verification for {} file(s) ({}).",
-                                k_int.len(),
-                                task.state
-                            )),
-                            Err(e) => this.set_error(e),
-                        }
+                        this.verify_catalog_selection(&k_int, cx);
                         cx.notify();
                     },
                 ),
@@ -939,16 +932,7 @@ impl MediaShackApp {
             "Verify Integrity (Tracked)",
             false,
             move |this, _, cx| {
-                match this
-                    .backend
-                    .verify_files_integrity_batch(std::slice::from_ref(&fk_int), false)
-                {
-                    Ok(task) => this.set_status(format!(
-                        "Queued integrity verification ({}).",
-                        task.state
-                    )),
-                    Err(e) => this.set_error(e),
-                }
+                this.verify_catalog_selection(std::slice::from_ref(&fk_int), cx);
                 cx.notify();
             },
         ));

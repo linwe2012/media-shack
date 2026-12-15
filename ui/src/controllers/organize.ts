@@ -884,7 +884,6 @@ export function createOrganizeController(ctx: AppContext): OrganizeController {
             await ctx.invoke("tab_tag_resources", { jobIds: [jobId], tagNames: [tag] });
             const cur = ctx.tabTagSuggestionsByQueue.get(q.id) || [];
             ctx.tabTagSuggestionsByQueue.set(q.id, cur.filter((x) => !(x.asset_id === assetId && x.tag_name === tag)));
-            showToast(`Applied tag "${tag}"`, "success");
             await ctx.loadOrganizeOverview(q.id, true);
           } catch (err) {
             showToast(String(err), "warn");
@@ -903,7 +902,6 @@ export function createOrganizeController(ctx: AppContext): OrganizeController {
         onApplyWatermarkTag: async (jobId, tag) => {
           try {
             await ctx.invoke("tab_tag_resources", { jobIds: [jobId], tagNames: [tag] });
-            showToast(`Tagged file with "${tag}"`, "success");
             await ctx.loadOrganizeOverview(q.id, true);
           } catch (err) {
             showToast(String(err), "warn");

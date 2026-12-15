@@ -370,7 +370,6 @@ impl MediaShackApp {
         let source_rows = self.active_rows().cloned();
         let queue_rows = self.queue_ui.queued_jobs_cache.get(&queue_id).cloned();
         self.transcode.preparing_removal = true;
-        self.set_status("Checking selected files…");
         cx.notify();
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
@@ -440,7 +439,6 @@ impl MediaShackApp {
     ) {
         let RemovalSelection { ids, bytes, outputs, first_name } = summary;
         let count = ids.len();
-        self.set_status("Review selected files.");
         match dialog {
             RemovalDialog::Source => {
                 self.palette.delete_source_modal = Some(DeleteSourceModalState {

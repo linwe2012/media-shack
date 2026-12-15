@@ -326,10 +326,6 @@ export function createImportController(ctx: AppContext): ImportController {
         jobIds: opts.jobIds ?? null,
       });
       if (count > 0) {
-        const scopeText = opts.label
-          ? `"${opts.label}"`
-          : `${count.toLocaleString()} file${count === 1 ? "" : "s"}`;
-        showToast(`Reloading ffprobe metadata for ${scopeText}…`, "info");
         await ctx.refreshSnapshot();
       } else {
         showToast("No files available to reload ffprobe data.", "info");
