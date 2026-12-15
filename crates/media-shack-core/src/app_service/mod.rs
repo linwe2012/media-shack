@@ -5,6 +5,7 @@
 //! catalog/tasks, tools/settings/cache/updates—so both frontends stay thin, mechanical bindings.
 
 pub mod catalog_tasks;
+pub mod edit_queue;
 pub mod edit_workspace;
 pub mod import_probe;
 pub mod organize_ai;
@@ -40,6 +41,7 @@ pub struct AppService {
     pub playground: Arc<crate::playground::PlaygroundManager>,
     pub app_data_dir: PathBuf,
     pub active_scans: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    pub(crate) edit_workers: Mutex<HashMap<String, Arc<AtomicBool>>>,
     pub active_video_ops: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     pub repair_items_lock: Arc<Mutex<()>>,
 }
@@ -59,6 +61,7 @@ impl AppService {
             playground,
             app_data_dir,
             active_scans: Arc::new(Mutex::new(HashMap::new())),
+            edit_workers: Mutex::new(HashMap::new()),
             active_video_ops: Arc::new(Mutex::new(HashMap::new())),
             repair_items_lock: Arc::new(Mutex::new(())),
         }
@@ -95,6 +98,7 @@ impl AppService {
         );
 
         let service = Self::new(app_data_dir, scheduler, task_manager);
+        service.edit_reconcile_interrupted()?;
         crate::ui_test_window::seed(&service)?;
         Ok(service)
     }

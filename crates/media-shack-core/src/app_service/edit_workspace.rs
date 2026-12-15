@@ -11,7 +11,7 @@ fn sql(e: rusqlite::Error) -> String {
     e.to_string()
 }
 
-fn require_edit(conn: &rusqlite::Connection, id: &str) -> Result<(), String> {
+pub(super) fn require_edit(conn: &rusqlite::Connection, id: &str) -> Result<(), String> {
     let mode: Option<String> = conn
         .query_row("SELECT tab_type FROM queues WHERE id = ?1", [id], |r| {
             r.get(0)
@@ -186,7 +186,7 @@ mod tests {
             .create_queue_tab(Some("Other".into()), Some(TabType::Encode))
             .unwrap();
         let make_job = |q: &QueueTab, name: &str| {
-            let job = super::super::build_mock_job(
+            let mut job = super::super::build_mock_job(
                 &q.id,
                 "b1",
                 1,
@@ -201,6 +201,7 @@ mod tests {
                 &q.recipe,
                 0,
             );
+            job.id = uuid::Uuid::new_v4().to_string();
             db.upsert_job(&job).unwrap();
             job
         };

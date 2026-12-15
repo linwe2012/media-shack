@@ -12,7 +12,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 impl AppService {
-    fn require_ffmpeg_and_ffprobe(&self) -> Result<(PathBuf, PathBuf), String> {
+    pub(super) fn require_ffmpeg_and_ffprobe(&self) -> Result<(PathBuf, PathBuf), String> {
         let (ffmpeg_opt, ffprobe_opt) = self.tool_paths();
         let ffmpeg = ffmpeg_opt.ok_or_else(|| {
             "FFmpeg is not configured yet. Locate FFmpeg in Settings → Tools first.".to_string()

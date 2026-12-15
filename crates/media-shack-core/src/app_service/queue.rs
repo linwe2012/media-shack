@@ -424,6 +424,10 @@ impl AppService {
     }
 
     pub fn delete_queue_tab(&self, queue_id: &str) -> Result<(), String> {
+        let edit_workers = self.edit_workers.lock().map_err(|e| e.to_string())?;
+        if edit_workers.contains_key(queue_id) {
+            return Err("Stop the active edit before closing this tab.".into());
+        }
         let queues = self.scheduler.db.list_queues()?;
         if queues.len() <= 1 {
             return Err("At least one queue tab must remain open.".to_string());
@@ -438,6 +442,7 @@ impl AppService {
             return Err("Stop or cancel active job before closing this queue tab.".to_string());
         }
         self.scheduler.db.delete_queue(queue_id)?;
+        drop(edit_workers);
         if let Ok(mut meta_map) = self
             .scheduler
             .db
@@ -1180,6 +1185,7 @@ impl AppService {
     }
 
     pub fn check_close_status(&self) -> Result<bool, String> {
+        if self.edit_queue_running(None) { return Ok(true); }
         check_close_status_in_scheduler(&self.scheduler)
     }
 
@@ -1196,6 +1202,7 @@ impl AppService {
     }
 
     pub fn stop_for_quit(&self) -> Result<(), String> {
+        self.edit_queue_stop_for_quit()?;
         stop_all_queues_for_quit(&self.scheduler)
     }
 

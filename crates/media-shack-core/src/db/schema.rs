@@ -820,6 +820,26 @@ impl Database {
                  position INTEGER NOT NULL,
                  PRIMARY KEY (queue_id, source_path)
              );
+             CREATE TABLE IF NOT EXISTS edit_queue_steps (
+                 id TEXT PRIMARY KEY NOT NULL,
+                 queue_id TEXT NOT NULL REFERENCES queues(id) ON DELETE CASCADE,
+                 position INTEGER NOT NULL,
+                 clip TEXT NOT NULL,
+                 status TEXT NOT NULL,
+                 request_json TEXT NOT NULL,
+                 source_json TEXT NOT NULL,
+                 result_json TEXT,
+                 error TEXT
+             );
+             CREATE INDEX IF NOT EXISTS idx_edit_queue_order ON edit_queue_steps(queue_id, position);
+             CREATE TABLE IF NOT EXISTS edit_workspace_heads (
+                 queue_id TEXT NOT NULL,
+                 clip TEXT NOT NULL,
+                 head_json TEXT NOT NULL,
+                 PRIMARY KEY(queue_id, clip),
+                 FOREIGN KEY(queue_id, clip) REFERENCES edit_workspace_clips(queue_id, source_path)
+                     ON DELETE CASCADE
+             );
              CREATE INDEX IF NOT EXISTS idx_edit_workspace_clip_position
                  ON edit_workspace_clips (queue_id, position);
              CREATE INDEX IF NOT EXISTS idx_cache_entries_path ON cache_entries(rel_path);
