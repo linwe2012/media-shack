@@ -52,6 +52,7 @@ struct Tracks {
     video: usize,
     audio: Option<usize>,
     pcm_bytes_per_sec: Option<u64>,
+    skip_indeo5_null_frames: bool,
 }
 
 fn pcm_bytes_per_sec(stream: &StreamInfo) -> Option<u64> {
@@ -100,11 +101,18 @@ impl Timeline {
             .or_else(|| field(line, "dts_time").and_then(us))
             .ok_or("No usable packet timestamps; cannot verify video coverage")?;
         if index == tracks.video {
+            let is_key = field(line, "flags").is_some_and(|f| f.contains('K'));
+            let pkt_size = field(line, "size").and_then(|v| v.parse::<u64>().ok());
+            // Indeo5 uses 2-byte null/repeat packets (IV50_NULL_FRAME) that emit
+            // no decoded picture under VFR (`got_frame = 0`).
+            if tracks.skip_indeo5_null_frames && !is_key && pkt_size.is_some_and(|s| s <= 2) {
+                return Ok(());
+            }
             if self.video.len() >= MAX_VIDEO_SAMPLES {
                 return Err("Video timeline exceeds the bounded verification limit".into());
             }
             self.video.push(pts);
-            if collect_keys && field(line, "flags").is_some_and(|f| f.contains('K')) {
+            if collect_keys && is_key {
                 self.keys.push(pts);
             }
         } else {
@@ -318,12 +326,15 @@ fn compare(
         return Ok(None);
     }
 
-    // Indeo5 AVI has one picture per non-empty packet. Match actual PTS
+    // Indeo5 AVI has one picture per non-null packet (2-byte null/repeat
+    // packets are already excluded on the source timeline). Match actual PTS
     // one-to-one (allow MKV millisecond timebase rounding), not just counts:
     // a held last frame or CFR duplicates must not hide a discontinuity.
+    const ISOLATED_DROP_MAX_US: i64 = 250_000;
     let mut pos = 0;
-    let mut missing = None;
-    let mut resumed = None;
+    let mut gaps: Vec<(i64, Option<i64>, usize)> = Vec::new();
+    let mut cur_start: Option<i64> = None;
+    let mut cur_count: usize = 0;
     for &pts in &src.video {
         let expected = pts - s0 + o0;
         if out
@@ -331,23 +342,50 @@ fn compare(
             .get(pos)
             .is_some_and(|&p| (p - expected).abs() <= 2_000)
         {
-            if missing.is_some() && resumed.is_none() {
-                resumed = Some(pts);
+            if let Some(gs) = cur_start.take() {
+                gaps.push((gs, Some(pts), cur_count));
+                cur_count = 0;
             }
             pos += 1;
         } else {
-            if resumed.is_some() || out.video.get(pos).is_some_and(|&p| p < expected - 2_000) {
+            if out.video.get(pos).is_some_and(|&p| p < expected - 2_000) {
                 return Err(format!(
                     "Multiple video gaps or shifted timestamps ({counts})"
                 ));
             }
-            missing.get_or_insert(pts);
+            cur_start.get_or_insert(pts);
+            cur_count += 1;
         }
+    }
+    if let Some(gs) = cur_start {
+        gaps.push((gs, None, cur_count));
     }
     if pos != out.video.len() {
         return Err(format!("Unexpected extra video timestamps ({counts})"));
     }
-    let Some(start) = missing else {
+    if gaps.is_empty() {
+        return Ok(None);
+    }
+    // Allow sparse isolated corrupt tile drops (<= 0.25s each, < 0.5% total)
+    // alongside at most one significant gap or terminal stall, so real-world
+    // damaged Indeo5 streams can trigger decoder restart and pass review.
+    let isolated_budget = src.video.len() / 200;
+    let mut significant: Vec<(i64, Option<i64>)> = Vec::new();
+    let mut isolated_missing: usize = 0;
+    for (gs, ge, cnt) in gaps {
+        let is_isolated = ge.is_some_and(|e| e - gs <= ISOLATED_DROP_MAX_US);
+        if is_isolated {
+            isolated_missing += cnt;
+        } else {
+            significant.push((gs, ge));
+        }
+    }
+    if significant.len() > 1 || isolated_missing > isolated_budget {
+        return Err(format!(
+            "Multiple video gaps or shifted timestamps ({counts})"
+        ));
+    }
+    let Some((start, resumed)) = significant.into_iter().next() else {
         return Ok(None);
     };
     let review_only = resumed.is_some_and(|end| end - start <= MAX_GAP_US)
@@ -443,11 +481,13 @@ pub(crate) fn inspect(
         video: video.stream_index,
         audio: audio.map(|(_, t)| t.stream_index),
         pcm_bytes_per_sec: audio_pcm_bps,
+        skip_indeo5_null_frames: exact_avi,
     };
     let out_tracks = Tracks {
         video: output.streams[ord].index,
         audio: audio.map(|(i, _)| output.streams[i].index),
         pcm_bytes_per_sec: audio_pcm_bps,
+        skip_indeo5_null_frames: false,
     };
     let src = timeline(ffprobe, source, source_tracks, exact_avi, cancel)
         .map_err(|e| format!("Source timeline: {e}"))?;
@@ -582,6 +622,7 @@ mod tests {
             video: 0,
             audio: None,
             pcm_bytes_per_sec: None,
+            skip_indeo5_null_frames: false,
         };
         src.finish(tracks).unwrap();
         out.finish(tracks).unwrap();
@@ -690,6 +731,7 @@ esac
                 video: 0,
                 audio: None,
                 pcm_bytes_per_sec: None,
+                skip_indeo5_null_frames: false,
             },
             false,
             Some(&cancel),
@@ -708,6 +750,7 @@ esac
             video: 2,
             audio: Some(3),
             pcm_bytes_per_sec: None,
+            skip_indeo5_null_frames: false,
         };
         assert!(t.finish(tracks).is_err());
         for pts in ["N/A", "inf", "NaN", "1e20"] {
@@ -738,12 +781,13 @@ esac
             video: 0,
             audio: Some(1),
             pcm_bytes_per_sec: Some(48_000 * 2 * 2),
+            skip_indeo5_null_frames: true,
         };
         let mut src = Timeline::default();
         let mut out = Timeline::default();
         for i in 0..100 {
             let vline = format!(
-                "stream_index=0|pts_time={:.6}|flags={}",
+                "stream_index=0|pts_time={:.6}|flags={}|size=1200",
                 i as f64 * 0.033367,
                 if i % 10 == 0 { "K__" } else { "___" }
             );
@@ -796,5 +840,58 @@ esac
             .expect("should detect video interruption for Indeo5 restart");
         assert!(!gap.review_only);
         assert!(!gap.seek_candidates.is_empty());
+    }
+
+    #[test]
+    fn indeo5_null_repeat_packets_do_not_block_terminal_stall_restart() {
+        let src_tracks = Tracks {
+            video: 0,
+            audio: None,
+            pcm_bytes_per_sec: None,
+            skip_indeo5_null_frames: true,
+        };
+        let out_tracks = Tracks {
+            skip_indeo5_null_frames: false,
+            ..src_tracks
+        };
+        let mut src = Timeline::default();
+        let mut out = Timeline::default();
+        for i in 0..200 {
+            let is_null = i < 40 && i % 2 == 1;
+            let sz = if is_null { 2 } else { 1500 };
+            let flags = if i % 10 == 0 { "K__" } else { "___" };
+            let line = format!(
+                "stream_index=0|pts_time={:.6}|flags={flags}|size={sz}",
+                i as f64 * 0.033367
+            );
+            src.packet(&line, src_tracks, true).unwrap();
+            if i < 60 && !is_null {
+                out.packet(&line, out_tracks, false).unwrap();
+            }
+        }
+        src.finish(src_tracks).unwrap();
+        out.finish(out_tracks).unwrap();
+        let gap = compare(&src, &out, true)
+            .expect("2-byte Indeo5 null frames must not look like multiple gaps")
+            .expect("terminal stall must trigger Indeo5 restart");
+        assert!(!gap.review_only);
+        assert!(!gap.seek_candidates.is_empty());
+    }
+
+    #[test]
+    fn indeo5_restart_output_tolerates_sparse_isolated_corrupt_frames() {
+        let src = timeline_of((0..5_000).map(|i| i * 33_367));
+        // One 1.1s interior gap from the Indeo5 restart plus 3 isolated 1-frame
+        // corrupt tile drops (< 0.5% of 5000 frames).
+        let out = timeline_of(src.video.iter().copied().enumerate().filter_map(|(i, t)| {
+            let in_restart_gap = (1_000..1_033).contains(&i);
+            let isolated_drop = matches!(i, 2_000 | 3_000 | 4_000);
+            (!in_restart_gap && !isolated_drop).then_some(t)
+        }));
+        let gap = compare(&src, &out, true)
+            .expect("sparse isolated corrupt frames must not fail verification")
+            .expect("1.1s restart gap must still require review");
+        assert!(gap.review_only);
+        assert!(gap.seek_candidates.is_empty());
     }
 }
