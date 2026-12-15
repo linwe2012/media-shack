@@ -1505,3 +1505,92 @@ fn native_queue_context_menu_stays_inside_viewport_and_scrolls_independently() {
     drop(backend);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn native_queue_recipe_help_wraps_without_changing_the_job_or_hiding_footer() {
+    use gpui_kit::{point, ScrollDelta, ScrollEvent, VisualTestContext};
+    let _guard = crate::ui::theme::PALETTE_TEST_LOCK.lock().unwrap();
+    let dir = std::env::temp_dir().join(format!("media-shack-recipe-help-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let backend = Arc::new(Backend::new_for_test(dir.clone()).unwrap());
+    let tab = backend.create_mock_stress_tab(2, true).unwrap();
+    backend.select_queue_tab(&tab.id).unwrap();
+    let id = backend.scheduler.db.list_jobs_for_queue(&tab.id).unwrap()
+        .into_iter().find(|j| j.status == crate::models::JobStatus::Completed).unwrap().id;
+    let mut context = TestAppContext::build(TestDispatcher::new(0), None);
+    context.update(|cx| {
+        gpui_kit::init(cx);
+        crate::ui::theme::apply_warm_charcoal_theme(cx);
+    });
+    let mut mounted = None;
+    let (_, cx) = context.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MediaShackApp::new(backend.clone(), window, cx));
+        mounted = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = mounted.unwrap();
+    let draw = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    let click = |cx: &mut VisualTestContext, selector| {
+        let bounds = cx.debug_bounds(selector).unwrap_or_else(|| panic!("missing {selector}"));
+        cx.simulate_click(bounds.center(), Modifiers::default());
+        draw(cx);
+    };
+    let recipe_key: &'static str = Box::leak(format!("recipe-for-{id}").into_boxed_str());
+    cx.simulate_resize(size(px(1320.), px(760.)));
+    draw(cx);
+    click(cx, "btn-strip-queue");
+
+    for (w, h) in [(1320., 760.), (820., 430.), (560., 350.)] {
+        // Open through the real row at a clear width, then exercise the short dialog.
+        cx.simulate_resize(size(px(1320.), px(760.)));
+        draw(cx);
+        click(cx, recipe_key);
+        cx.simulate_resize(size(px(w), px(h)));
+        draw(cx);
+        let (scroll, draft) = view.update(cx, |app, _| (
+            app.transcode.job_edit_scroll_handle.clone(),
+            serde_json::to_value(&app.transcode.job_edit_recipe).unwrap(),
+        ));
+        let question = cx.debug_bounds("recipe-help-denoise").unwrap();
+        let delta = scroll.bounds().center().y - question.center().y;
+        cx.simulate_event(ScrollEvent {
+            position: scroll.bounds().center(),
+            delta: ScrollDelta::Pixels(point(px(0.), delta)),
+            ..Default::default()
+        });
+        draw(cx);
+        let question = cx.debug_bounds("recipe-help-denoise").unwrap();
+        assert!(question.top() >= scroll.bounds().top() && question.bottom() <= scroll.bounds().bottom(), "{question:?}, {:?}", scroll.bounds());
+        click(cx, "recipe-help-denoise");
+        let help = cx.debug_bounds("recipe-help-denoise-panel").expect("question toggles the help");
+        let panel = cx.debug_bounds("recipe-panel").unwrap();
+        let footer = cx.debug_bounds("recipe-footer").unwrap();
+        assert!(help.left() >= panel.left() && help.right() <= panel.right());
+        assert!(footer.bottom() <= panel.bottom() && footer.top() >= scroll.bounds().bottom());
+        assert!(help.size.height > px(100.) && scroll.max_offset().y > px(0.));
+        cx.simulate_keystrokes("escape");
+        draw(cx);
+        assert!(cx.debug_bounds("recipe-help-denoise-panel").is_none());
+        assert!(cx.debug_bounds("recipe-panel").is_some());
+        view.update(cx, |app, _| {
+            assert_eq!(app.transcode.job_edit_id.as_deref(), Some(id.as_str()));
+            assert_eq!(serde_json::to_value(&app.transcode.job_edit_recipe).unwrap(), draft);
+        });
+        cx.simulate_keystrokes("space");
+        cx.simulate_event(gpui_kit::KeyUpEvent { keystroke: gpui_kit::Keystroke::parse("space").unwrap() });
+        draw(cx);
+        assert!(cx.debug_bounds("recipe-help-denoise-panel").is_some(), "Escape restored keyboard focus to ?");
+        assert!(view.update(cx, |app, _| app.transcode.queue_checked_ids.is_empty()), "Space must not check the underlying queue row");
+        cx.simulate_keystrokes("escape escape");
+        draw(cx);
+        assert!(cx.debug_bounds("recipe-panel").is_none());
+        eprintln!("Native recipe {w}x{h}: help width {:?}, height {:?}; footer {footer:?}", help.size.width, help.size.height);
+    }
+    drop(view);
+    drop(context);
+    drop(backend);
+    let _ = std::fs::remove_dir_all(dir);
+}

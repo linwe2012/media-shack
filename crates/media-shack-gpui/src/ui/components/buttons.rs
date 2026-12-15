@@ -250,3 +250,22 @@ pub fn empty_media_actions(
                 .child("Add Files…"),
         )
 }
+
+/// Inline contextual help; the question mark is not part of the setting's hit target.
+pub fn question_button(
+    id: &'static str,
+    label: &'static str,
+    expanded: bool,
+    focus: &FocusHandle,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    div().id(id).debug_selector(|| id.to_owned())
+        .role(Role::Button).aria_label(label).aria_expanded(expanded)
+        .track_focus(focus).tab_index(0).focus_visible(|s| s.shadow(Palette::focus_ring()))
+        .size(px(22.)).flex_shrink_0().flex().items_center().justify_center()
+        .rounded_full().cursor_pointer().text_xs().font_weight(FontWeight::SEMIBOLD)
+        .border_1().border_color(Palette::border_strong())
+        .bg(if expanded { Palette::seg_active() } else { rgba(0x00000000) })
+        .text_color(Palette::text()).hover(|s| s.bg(Palette::hover_bg()))
+        .child("?").on_click(on_click)
+}

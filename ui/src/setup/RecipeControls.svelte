@@ -3,6 +3,7 @@
   import { applyCodecDefaults, normalizeCompatOverrides, recipesMatchExactly } from './recipe';
   import SwitchRow from '../components/SwitchRow.svelte';
   import SegmentedControl from '../components/SegmentedControl.svelte';
+  import denoiseHelp from '../../../docs/ui/denoise-help.json';
 
   interface Props {
     recipe: EncodeRecipe;
@@ -155,6 +156,33 @@
   }
 
   let help = $state<Record<string, boolean>>({});
+
+  let modalCards = $state<HTMLElement>();
+  let modalHelpButton = $state<HTMLButtonElement | null>(null);
+  function toggleModalHelp(key: string, event: MouseEvent) {
+    const open = !help[key];
+    help = open ? { [key]: true } : {};
+    modalHelpButton = open && event.currentTarget instanceof HTMLButtonElement ? event.currentTarget : null;
+  }
+  $effect(() => {
+    const dialog = modalCards?.closest('#modal-root');
+    if (!dialog) return;
+    // Capture before the dialog's Escape-to-dismiss handler, even when the
+    // user has moved keyboard focus from the help button to the footer.
+    function closeHelp(event: Event) {
+      if (!(event instanceof KeyboardEvent) || event.key !== 'Escape' || !modalHelpButton) return;
+      const button = modalHelpButton;
+      help = {};
+      modalHelpButton = null;
+      if (!button.isConnected || button.getClientRects().length === 0) return;
+      event.preventDefault();
+      event.stopPropagation();
+      button.focus({ preventScroll: true });
+    }
+    dialog.addEventListener('keydown', closeHelp, true);
+    return () => dialog.removeEventListener('keydown', closeHelp, true);
+  });
+
   let crfDraft = $state(20);
   let crfEditing = $state(false);
   let lastSyncedCrf = $state<number | null>(null);
@@ -474,6 +502,17 @@
 
 {#snippet vfDenoiseHelpBox()}
   <div id={id('help-vf-denoise-box')} class="help-tip-box" class:hidden={!help['vf_denoise']}>
+    {#if layout === 'settings-cards'}
+      <table class="rc-denoise-comparison" aria-label="Compare pre-encode denoise options">
+        <thead><tr><th scope="col">Option</th><th scope="col">What it does / When to use it</th><th scope="col">Trade-off</th></tr></thead>
+        <tbody>
+          {#each denoiseHelp.options as choice (choice.key)}
+            <tr><th scope="row">{choice.label}{choice.key === 'off' ? ' (default)' : ''}</th><td>{choice.use}</td><td>{choice.tradeoff}</td></tr>
+          {/each}
+        </tbody>
+      </table>
+      <p class="rc-denoise-note">{denoiseHelp.note}</p>
+    {:else}
     <div class="help-guide-intro"><strong>How to pick a mode:</strong> Pause on a dark or textured area, then play for 3 seconds. Runs before encoding and auto-forces AV1 <code>film-grain-denoise=0</code>.</div>
     <div class="help-guide-list">
       <div class="help-guide-card">
@@ -505,6 +544,7 @@
         <div class="help-guide-row"><span class="help-guide-key">Watch for:</span><span class="help-guide-val">Softens fine skin, hair, and fabric detail the most</span></div>
       </div>
     </div>
+    {/if}
   </div>
 {/snippet}
 
@@ -559,8 +599,15 @@
   <select id="sel-container" class="hidden" value={recipe.container}><option value="mkv">MKV</option><option value="mp4">MP4</option></select>
 {/if}
 
+{#snippet modalQuestion(key: string, section: string, label: string)}
+  <button type="button" class="help-q-btn rc-modal-question" data-help-toggle={id(section)}
+    aria-controls={id(section)} aria-expanded={Boolean(help[key])}
+    aria-label={label} title={label} class:active={help[key]}
+    onclick={(event) => toggleModalHelp(key, event)}>?</button>
+{/snippet}
+
 {#if layout === 'settings-cards'}
-  <div class="rc-cards-stack">
+  <div class="rc-cards-stack" bind:this={modalCards}>
     {#if onChoosePreset && presets.length > 0}
       {@const collapsed = isSectionCollapsed('presets')}
       <section id={id('sec-presets')} class="rc-card">
@@ -732,7 +779,7 @@
                   <div class="rc-row-info">
                     <div class="rc-row-title">
                       <label for={id('inp-crf')} style="cursor:pointer;">Constant Quality (CRF <span id={id('lbl-crf-range')}>0–{crfMax}</span>)</label>
-                      <button type="button" class="help-q-btn" data-help-toggle={id('help-crf-box')} aria-expanded={Boolean(help['crf'])} class:active={help['crf']} onclick={() => help['crf'] = !help['crf']} title="Which CRF number should I choose?">?</button>
+                      {@render modalQuestion('crf', 'help-crf-box', 'Which CRF number should I choose?')}
                     </div>
                     <div class="rc-row-desc">Lower = higher quality &amp; larger file · Start at {av1 ? '27' : '20'}</div>
                   </div>
@@ -777,7 +824,7 @@
                   <div class="rc-row-info">
                     <div class="rc-row-title">
                       <span>Encoding Effort</span>
-                      <button type="button" class="help-q-btn" data-help-toggle={id('help-effort-box')} aria-expanded={Boolean(help['effort'])} class:active={help['effort']} onclick={() => help['effort'] = !help['effort']} title="What does Encoding Effort change?">?</button>
+                      {@render modalQuestion('effort', 'help-effort-box', 'What does Encoding Effort change?')}
                     </div>
                     <div class="rc-row-desc">Higher effort spends more CPU time for smaller files</div>
                   </div>
@@ -824,7 +871,7 @@
                 <div class="rc-row-info">
                   <div class="rc-row-title">
                     <span>Max Resolution</span>
-                    <button type="button" class="help-q-btn" data-help-toggle={id('help-max-res-box')} aria-expanded={Boolean(help['maxres'])} class:active={help['maxres']} onclick={() => help['maxres'] = !help['maxres']} title="How does Max Resolution downsampling work?">?</button>
+                    {@render modalQuestion('maxres', 'help-max-res-box', 'How does Max Resolution downsampling work?')}
                   </div>
                   <div class="rc-row-desc">Downsamples short edge via Lanczos; never upscales</div>
                 </div>
@@ -854,7 +901,7 @@
                 <div class="rc-row-info">
                   <div class="rc-row-title">
                     <span>Rotate / Flip</span>
-                    <button type="button" class="help-q-btn" data-help-toggle={id('help-transform-box')} aria-expanded={Boolean(help['transform'])} class:active={help['transform']} onclick={() => help['transform'] = !help['transform']} title="How video rotation and flipping work">?</button>
+                    {@render modalQuestion('transform', 'help-transform-box', 'How video rotation and flipping work')}
                   </div>
                   <div class="rc-row-desc">Bakes orientation into pixels and clears rotation tags</div>
                 </div>
@@ -885,7 +932,7 @@
                   <div class="rc-row-info">
                     <div class="rc-row-title">
                       <span>Fine-Tuning</span>
-                      <button type="button" class="help-q-btn" data-help-toggle={id('help-tune-box')} aria-expanded={Boolean(help['tune'])} class:active={help['tune']} onclick={() => help['tune'] = !help['tune']} title="What do Content Tune and AQ control?">?</button>
+                      {@render modalQuestion('tune', 'help-tune-box', 'What do Content Tune and AQ control?')}
                       <button type="button" id={id('btn-anime-preset-quick')} onclick={handleAnimePreset} class="accent-pill-btn" style="padding:1px 7px;font-size:10.5px;margin-left:4px;white-space:nowrap;" title="Sets Tune: Animation + 10-bit + AQ Mode 3">Anime Preset</button>
                     </div>
                     <div class="rc-row-desc">Content tune and adaptive quantization for libx265</div>
@@ -914,7 +961,7 @@
                   <div class="rc-row-info">
                     <div class="rc-row-title">
                       <label for={id('inp-hevc-denoise')} style="cursor:pointer;">Noise Reduction (Denoise)</label>
-                      <button type="button" class="help-q-btn" data-help-toggle={id('help-hevc-nr-box')} aria-expanded={Boolean(help['hevc_nr'])} class:active={help['hevc_nr']} onclick={() => help['hevc_nr'] = !help['hevc_nr']} title="What does H.265 Noise Reduction do?">?</button>
+                      {@render modalQuestion('hevc_nr', 'help-hevc-nr-box', 'What does H.265 Noise Reduction do?')}
                     </div>
                     <div class="rc-row-desc">Fast built-in libx265 DCT denoiser (0–2000)</div>
                   </div>
@@ -945,7 +992,7 @@
                   <div class="rc-row-info">
                     <div class="rc-row-title">
                       <label for={id('inp-film-grain')} style="cursor:pointer;">Film Grain Synthesis (FGS)</label>
-                      <button type="button" class="help-q-btn" data-help-toggle={id('help-fgs-box')} aria-expanded={Boolean(help['fgs'])} class:active={help['fgs']} onclick={() => help['fgs'] = !help['fgs']} title="What does AV1 Film Grain Synthesis do?">?</button>
+                      {@render modalQuestion('fgs', 'help-fgs-box', 'What does AV1 Film Grain Synthesis do?')}
                     </div>
                     <div class="rc-row-desc">Models film grain separately to save bitrate on grainy footage</div>
                   </div>
@@ -995,7 +1042,7 @@
                 <div class="rc-row-info">
                   <div class="rc-row-title">
                     <span>Pre-Encode Video Denoise</span>
-                    <button type="button" class="help-q-btn" data-help-toggle={id('help-vf-denoise-box')} aria-expanded={Boolean(help['vf_denoise'])} class:active={help['vf_denoise']} onclick={() => help['vf_denoise'] = !help['vf_denoise']} title="What does Pre-Encode Video Denoise do?">?</button>
+                    {@render modalQuestion('vf_denoise', 'help-vf-denoise-box', 'What does Pre-Encode Video Denoise do?')}
                   </div>
                   <div class="rc-row-desc">Cleans shimmer, chroma speckles, or snow before encoding</div>
                 </div>
@@ -1047,7 +1094,7 @@
                   {#snippet titleContent()}
                     <span style="display:inline-flex;align-items:center;">
                       <label for={id('chk-ten-bit')} style="cursor:pointer;">10-bit Color Depth</label>
-                      <button type="button" class="help-q-btn" data-help-toggle={id('help-tenbit-box')} aria-expanded={Boolean(help['tenbit'])} class:active={help['tenbit']} onclick={() => help['tenbit'] = !help['tenbit']} title="What does 10-bit Color Depth ON vs OFF do?">?</button>
+                      {@render modalQuestion('tenbit', 'help-tenbit-box', 'What does 10-bit Color Depth ON vs OFF do?')}
                     </span>
                   {/snippet}
                 </SwitchRow>
@@ -1065,7 +1112,7 @@
                   {#snippet titleContent()}
                     <span style="display:inline-flex;align-items:center;">
                       <label for={id('chk-tolerant-decode')} style="cursor:pointer;">Tolerant Decode</label>
-                      <button type="button" class="help-q-btn" data-help-toggle={id('help-tolerant-box')} aria-expanded={Boolean(help['tolerant'])} class:active={help['tolerant']} onclick={() => help['tolerant'] = !help['tolerant']} title="What does Tolerant Decode do?">?</button>
+                      {@render modalQuestion('tolerant', 'help-tolerant-box', 'What does Tolerant Decode do?')}
                     </span>
                   {/snippet}
                 </SwitchRow>
@@ -1077,7 +1124,7 @@
                   <div class="rc-row-info">
                     <div class="rc-row-title">
                       <label for={id('inp-custom-flags')}>Custom FFmpeg Flags</label>
-                      <button type="button" class="help-q-btn" data-help-toggle={id('help-custom-flags-box')} aria-expanded={Boolean(help['custom_flags'])} class:active={help['custom_flags']} onclick={() => help['custom_flags'] = !help['custom_flags']} title="How custom FFmpeg output flags work">?</button>
+                      {@render modalQuestion('custom_flags', 'help-custom-flags-box', 'How custom FFmpeg output flags work')}
                       {#if recipe.custom_flags?.trim()}
                         <button type="button" class="btn-link" style="font-size:10.5px;margin-left:4px;" onclick={() => setRecipe('custom_flags', null)}>Clear</button>
                       {/if}
@@ -1149,7 +1196,7 @@
                 {#snippet titleContent()}
                   <span style="display:inline-flex;align-items:center;">
                     <label for={id('chk-compat-force-override')} style="cursor:pointer;">Allow compatibility fallbacks</label>
-                    <button type="button" class="help-q-btn" data-help-toggle={id('help-compat-box')} aria-expanded={Boolean(help['compat'])} class:active={help['compat']} onclick={() => help['compat'] = !help['compat']} title="How gated video compatibility settings work">?</button>
+                    {@render modalQuestion('compat', 'help-compat-box', 'How gated video compatibility settings work')}
                   </span>
                 {/snippet}
               </SwitchRow>
@@ -1758,6 +1805,19 @@
 {/if}
 
 <style>
+  .rc-modal-question { flex: none; min-width: 22px; min-height: 22px; margin-inline-start: 4px; }
+  .rc-denoise-comparison { width: 100%; table-layout: fixed; border-collapse: collapse; }
+  .rc-denoise-comparison th, .rc-denoise-comparison td {
+    padding: 6px 5px;
+    text-align: start;
+    vertical-align: top;
+    overflow-wrap: anywhere;
+    border-bottom: 1px solid var(--border);
+  }
+  .rc-denoise-comparison th:first-child { width: 22%; }
+  .rc-denoise-comparison th:nth-child(2) { width: 43%; }
+  .rc-denoise-comparison td { color: var(--text-muted); }
+  .rc-denoise-note { margin: 7px 0 0; color: var(--text-muted); }
   .preset-actions {
     display: grid;
     min-width: 0;

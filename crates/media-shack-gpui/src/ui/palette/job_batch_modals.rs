@@ -1,3 +1,5 @@
+use super::job_recipe_help::RecipeHelp;
+use crate::ui::components::buttons::question_button;
 use crate::models::{
     ContainerFormat, DenoiseFilter, EncodeRecipe, PresetFamily, PresetVariant, VideoCodec,
     VideoTransform,
@@ -271,40 +273,47 @@ impl MediaShackApp {
                 .border_color(Palette::border())
         };
 
-        let setting_row =
-            |title: String, desc: &'static str, first: bool, ctrl: AnyElement| {
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(14.0))
-                    .py(px(8.0))
-                    .when(!first, |row| {
-                        row.border_t_1().border_color(Palette::border())
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(1.5))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(Palette::text())
-                                    .child(title),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(Palette::muted())
-                                    .child(desc),
-                            ),
-                    )
-                    .child(ctrl)
-            };
+        let help_owner = cx.weak_entity();
+        let active_help = self.transcode.job_edit_help.as_ref().map(|(id, ..)| *id);
+        let setting_row = |title: String, desc: &'static str, first: bool, ctrl: AnyElement| {
+            let help = RecipeHelp::for_setting(&title);
+            let active = help.is_some_and(|help| Some(help.button) == active_help);
+            div()
+                .flex().flex_col().py(px(8.0))
+                .when(!first, |row| row.border_t_1().border_color(Palette::border()))
+                .child(
+                    div().flex().items_center().justify_between().gap(px(14.0))
+                        .child(
+                            div().flex_1().min_w_0().flex().flex_col().gap(px(1.5))
+                                .child(
+                                    div().flex().items_center().gap(px(4.0))
+                                        .child(div().min_w_0().text_xs().font_weight(FontWeight::MEDIUM)
+                                            .text_color(Palette::text()).child(title))
+                                        .when_some(help, |title, help| {
+                                            let owner = help_owner.clone();
+                                            let focus = &self.transcode.job_edit_help_focus[help.slot];
+                                            let capture = focus.clone();
+                                            title.child(question_button(help.button, help.label, active, focus,
+                                                move |_, window, cx| {
+                                                    cx.stop_propagation();
+                                                    window.focus(&capture, cx);
+                                                    let _ = owner.update(cx, |this, cx| {
+                                                        this.transcode.job_edit_help = if active { None } else {
+                                                            Some((help.button, help.section, capture.clone()))
+                                                        };
+                                                        cx.notify();
+                                                    });
+                                                }))
+                                        }),
+                                )
+                                .child(div().text_size(px(10.5)).text_color(Palette::muted()).child(desc)),
+                        )
+                        .child(ctrl),
+                )
+                .when_some(help.filter(|_| active), |row, help| {
+                    row.child(div().pt(px(6.)).child(help.render()))
+                })
+        };
 
         let card_header = |key: &'static str,
                            title: &'static str,
@@ -323,6 +332,9 @@ impl MediaShackApp {
                 .cursor_pointer()
                 .hover(|s| s.bg(Palette::surface()))
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.transcode.job_edit_help.as_ref().is_some_and(|(_, section, _)| *section == key) {
+                        this.transcode.job_edit_help = None;
+                    }
                     if !this.transcode.job_edit_collapsed_sections.remove(key) {
                         this.transcode.job_edit_collapsed_sections.insert(key);
                     }

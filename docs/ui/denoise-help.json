@@ -1,0 +1,33 @@
+{
+  "note": "These filters run before encoding. Any active option turns off SVT-AV1's separate film-grain denoiser, not Film Grain Synthesis itself.",
+  "options": [
+    {
+      "key": "off",
+      "label": "Off",
+      "filter": null,
+      "use": "No filter. Start here for clean footage or grain you want to keep.",
+      "tradeoff": "Preserves texture; leaves source noise as-is."
+    },
+    {
+      "key": "temporal",
+      "label": "Temporal",
+      "filter": "atadenoise",
+      "use": "Reduces crawling or shimmering textures from frame to frame.",
+      "tradeoff": "Keeps edges sharper than spatial smoothing; check fast motion for trails."
+    },
+    {
+      "key": "chroma_speckles",
+      "label": "Chroma Speckles",
+      "filter": "hqdn3d=1.5:6:3:8",
+      "use": "Targets colorful dots and blotches in dark areas or older camera footage.",
+      "tradeoff": "May soften tiny colored details."
+    },
+    {
+      "key": "general",
+      "label": "General",
+      "filter": "hqdn3d=1.5:2:4:5",
+      "use": "Balances spatial and temporal cleanup for broad brightness and color noise.",
+      "tradeoff": "May soften fine hair, skin, or fabric texture."
+    }
+  ]
+}

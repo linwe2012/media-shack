@@ -884,6 +884,8 @@ impl MediaShackApp {
                 job_edit_can_requeue: false,
                 job_edit_requeue_block_reason: None,
                 job_edit_collapsed_sections: HashSet::new(),
+                job_edit_help: None,
+                job_edit_help_focus: std::array::from_fn(|_| cx.focus_handle()),
                 job_edit_scroll_handle: ScrollHandle::new(),
                 batch_resolve_scroll_handle: ScrollHandle::new(),
                 batch_review_scroll_handle: ScrollHandle::new(),

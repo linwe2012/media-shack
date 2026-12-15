@@ -719,6 +719,16 @@ impl MediaShackApp {
     ) {
         if self.handle_context_menu_key(ev, window, cx) { return; }
         let key = ev.keystroke.key.as_str();
+        if key == "escape" && self.transcode.job_edit_id.is_some() {
+            if let Some((_, _, focus)) = self.transcode.job_edit_help.take() {
+                window.focus(&focus, cx);
+            } else {
+                self.transcode.job_edit_id = None;
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if self.forward_targets.is_some() || self.playground_ui.picker_open {
             if key == "escape" {
                 self.forward_targets = None;
@@ -772,7 +782,9 @@ impl MediaShackApp {
             return;
         }
         // When text fields have focus, keep native caret/selection behavior.
-        if self.filter.filter_focus_handle.is_focused(window)
+        if (self.filter.filter_focus_handle.is_focused(window)
+            || (self.transcode.job_edit_id.is_some()
+                && self.transcode.job_edit_help_focus.iter().any(|f| f.is_focused(window))))
             && ev.keystroke.modifiers == Modifiers::default()
             && matches!(key, "pagedown" | "pageup" | "home" | "end")
             && !self.preview.preview_popup_open
@@ -805,6 +817,9 @@ impl MediaShackApp {
                 return;
             }
         }
+        // Space, arrows and Delete belong to the active dialog controls,
+        // never to the queue behind them.
+        if self.transcode.job_edit_id.is_some() { return; }
         let Some(field) = self.filter.active_filter_input else {
             match key {
                 "escape" => {
@@ -867,9 +882,6 @@ impl MediaShackApp {
                         changed = true;
                     }
                     if self.transcode.replace_larger_modal.take().is_some() {
-                        changed = true;
-                    }
-                    if self.transcode.job_edit_id.take().is_some() {
                         changed = true;
                     }
                     if self.transcode.batch_resolve_open {

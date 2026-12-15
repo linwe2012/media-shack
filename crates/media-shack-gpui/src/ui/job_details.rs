@@ -425,6 +425,7 @@ impl MediaShackApp {
 
         self.transcode.job_edit_scroll_handle = ScrollHandle::new();
         self.transcode.job_edit_collapsed_sections.clear();
+        self.transcode.job_edit_help = None;
         self.transcode.modal_scroll_focus_pending = true;
         self.transcode.job_edit_id = Some(j.id.clone());
         self.transcode.job_edit_recipe = recipe;

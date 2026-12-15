@@ -1,6 +1,8 @@
 mod cleanup_replace;
 mod command_palette;
 mod job_batch_modals;
+mod job_recipe_help;
+pub(in crate::ui) use job_recipe_help::RECIPE_HELP_FOCUS_COUNT;
 mod rename_delete;
 
 pub use command_palette::{CommandPaletteView, PaletteAction};

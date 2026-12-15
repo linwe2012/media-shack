@@ -305,6 +305,8 @@ pub(in crate::ui) struct TranscodeState {
     pub(in crate::ui) job_edit_can_requeue: bool,
     pub(in crate::ui) job_edit_requeue_block_reason: Option<String>,
     pub(in crate::ui) job_edit_collapsed_sections: HashSet<&'static str>,
+    pub(in crate::ui) job_edit_help: Option<(&'static str, &'static str, FocusHandle)>,
+    pub(in crate::ui) job_edit_help_focus: [FocusHandle; crate::ui::palette::RECIPE_HELP_FOCUS_COUNT],
     pub(in crate::ui) job_edit_scroll_handle: ScrollHandle,
     pub(in crate::ui) batch_resolve_scroll_handle: ScrollHandle,
     pub(in crate::ui) batch_review_scroll_handle: ScrollHandle,
