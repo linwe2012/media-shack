@@ -814,6 +814,14 @@ impl Database {
                  created_at INTEGER NOT NULL,
                  PRIMARY KEY (cache_key, owner_kind, owner_id)
              );
+             CREATE TABLE IF NOT EXISTS edit_workspace_clips (
+                 queue_id TEXT NOT NULL REFERENCES queues(id) ON DELETE CASCADE,
+                 source_path TEXT NOT NULL,
+                 position INTEGER NOT NULL,
+                 PRIMARY KEY (queue_id, source_path)
+             );
+             CREATE INDEX IF NOT EXISTS idx_edit_workspace_clip_position
+                 ON edit_workspace_clips (queue_id, position);
              CREATE INDEX IF NOT EXISTS idx_cache_entries_path ON cache_entries(rel_path);
              CREATE INDEX IF NOT EXISTS idx_media_files_thumbnail ON media_files(thumbnail_path) WHERE thumbnail_path IS NOT NULL;
              CREATE INDEX IF NOT EXISTS idx_cache_entries_ns_lru ON cache_entries(namespace, last_accessed_at);

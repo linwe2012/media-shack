@@ -844,6 +844,15 @@ impl AppService {
         job_ids: &[String],
         use_output_file: bool,
     ) -> Result<QueueTab, String> {
+        let destination_is_edit = match target_queue_id {
+            Some(id) => self.scheduler.db.get_queue(id)?.is_some_and(|q| q.tab_type == TabType::Edit),
+            None => new_tab_mode == Some(TabType::Edit),
+        };
+        if destination_is_edit {
+            return self.edit_forward_jobs(
+                from_queue_id, target_queue_id, new_tab_name, job_ids, use_output_file,
+            );
+        }
         let from_q = self
             .scheduler
             .db

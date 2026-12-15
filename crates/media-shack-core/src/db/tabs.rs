@@ -98,6 +98,10 @@ impl Database {
     /// mode: scheduler/setup writers can arrive with an older queue clone.
     pub fn upsert_queue(&self, q: &QueueTab) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        Self::upsert_queue_locked(&conn, q)
+    }
+
+    pub(crate) fn upsert_queue_locked(conn: &rusqlite::Connection, q: &QueueTab) -> Result<(), String> {
         let rjson = serde_json::to_string(&q.recipe).map_err(|e| e.to_string())?;
         let out_cfg_json = serde_json::to_string(&q.output_config).map_err(|e| e.to_string())?;
         let prio_s = serde_json::to_string(&q.priority)

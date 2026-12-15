@@ -5,6 +5,7 @@
 //! catalog/tasks, tools/settings/cache/updates—so both frontends stay thin, mechanical bindings.
 
 pub mod catalog_tasks;
+pub mod edit_workspace;
 pub mod import_probe;
 pub mod organize_ai;
 pub mod queue;
