@@ -155,6 +155,11 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
+/* Some local Arial-compatible faces kern "11" even with tabular figures. */
+:root[data-ui-font]:not([data-ui-font="inter"]) .tabular-nums {
+  font-kerning: none;
+}
+
 .tabular-nums,
 .mono,
 .job-sub,

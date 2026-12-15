@@ -78,6 +78,19 @@ async function fontTest(width, privateWindow) {
     assert(snapshot.family.toLowerCase().replaceAll('"', "").startsWith(
       key === "inter" ? "media shack inter" : key === "system" ? "system-ui" : key));
     assert.equal(await button(label).getAttribute("aria-pressed"), "true");
+    const [ones, eights] = await page.evaluate(() => {
+      const sample = document.createElement("span");
+      sample.className = "tabular-nums";
+      sample.style.cssText = "position:absolute;visibility:hidden;font-size:14px";
+      document.body.append(sample);
+      const widths = ["111111", "888888"].map(text => {
+        sample.textContent = text;
+        return sample.getBoundingClientRect().width;
+      });
+      sample.remove();
+      return widths;
+    });
+    assert.equal(ones, eights, key + " must not kern columns of repeated digits");
     const b = await page.locator("#btn-new-queue").boundingBox();
     assert.equal(b.width, original.width);
     assert.equal(b.height, original.height);
