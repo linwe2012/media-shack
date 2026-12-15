@@ -53,6 +53,15 @@ try {
     assert.equal(await page.evaluate(() => localStorage.getItem("ms_org_size_scale")), "share_of_total");
     await a.locator('input[type="checkbox"]').check();
     assert(Math.abs(await width(a) - expected) < 1e-5, "selected rows are not the scale");
+    await page.locator('[data-tab-qid="queue-shared"] [role=tab]').click();
+    await enterOrganize();
+    const shared = page.locator('[data-org-job-card="shared-001"]:visible');
+    await shared.getByText("13.8%", { exact: true }).waitFor();
+    assert(Math.abs(await width(shared) - 400 / 2900 * 100) < 1e-4,
+      "the same source referenced in another tab has that tab's own denominator");
+    await page.locator('[data-tab-qid="queue-main"] [role=tab]').click();
+    await a.getByText("0.4%", { exact: true }).waitFor();
+    assert(Math.abs(await width(a) - expected) < 1e-5);
     await page.reload();
     await enterOrganize();
     await a.waitFor();

@@ -8,6 +8,13 @@
 | 2 | Implement changes 1–8. Use the affected UI or CLI to demonstrate each fix. | For each change, record the observed failure or prior evidence, code changed, and what happened with the fixed build. |
 | 3 | Exercise the remaining desktop workflows and the applicable package matrix. | One result per case, edition and build, including evidence or a concrete blocker. |
 
+## Organize · Largest size bars
+
+- **Relative to largest** is the default and retains the previous scale. **Share of total size** uses all listed Largest results in the active tab, not the selection, viewport, or fetched page. It shows no percentage where size is unknown. Photo rows, and distinct listed entries referencing the same media, participate like any other listed row; that is not a deduplicated disk-usage estimate. Duplicates and other Organize tools keep their existing treatment.
+- Check a synthetic dataset spanning multiple pages, then select rows, switch tabs, reopen the app and return to the original mode. The preference persists per app edition. Existing Largest has no text/tag filter; if adding one, pass precisely the accepted result set's aggregate to the ratio calculation.
+- Cloud: `node stress/test-organize-size-share.mjs` mounts production Svelte with synthetic IPC; the native `organize_size` scoped GPUI tests use an isolated real SQLite fixture and rendered control geometry.
+
+
 ## Desktop and fixtures
 
 Use **Computer Use** for desktop cases. Open the real window, drop files from Finder or Explorer, use native pickers and dialogs, click, type, scroll, and quit and reopen. Use screenshots or the accessibility tree to locate controls. For GPUI controls without accessibility labels, inspect the window visually. Open outputs in an independent player. A Completed badge, a test-suite count, or a mocked UI result alone cannot establish what happened to a file.
