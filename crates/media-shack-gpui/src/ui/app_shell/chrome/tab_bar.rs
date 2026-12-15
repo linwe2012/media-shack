@@ -1,3 +1,4 @@
+use super::super::edit_view::WorkspaceDrag;
 use super::super::helpers::*;
 use super::super::MediaShackApp;
 use crate::models::TabType;
@@ -216,6 +217,12 @@ impl MediaShackApp {
                                     .child(
                                         div()
                                             .id(SharedString::from(format!("tab-{}", tab.id)))
+                                            .when(tab.tab_type == TabType::Edit, |el| {
+                                                let dest=tab.id.clone();
+                                                el.on_drop(cx.listener(move |app,drag:&WorkspaceDrag,window,cx| {
+                                                    app.accept_workspace_drag(drag,Some(&dest),false,window,cx);
+                                                }))
+                                            })
                                 .debug_selector(|| format!("tab-{}", tab.id))
                                             .flex()
                                             .flex_shrink_0()

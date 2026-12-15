@@ -2300,6 +2300,7 @@ impl Render for MediaShackApp {
                 self.ensure_queue_jobs_loaded(&id, false, cx);
             }
         }
+        self.sync_edit_workset(cx);
         self.sync_taskbar_progress(window);
         self.arm_transient_notice(cx);
         div()
@@ -2345,6 +2346,10 @@ impl Render for MediaShackApp {
                     return;
                 }
                 let qid = this.active_queue_id();
+                if this.active_tab().is_some_and(|q| q.tab_type == TabType::Edit) {
+                    this.add_paths_to_edit(qid, dropped, cx);
+                    return;
+                }
                 if qid.is_empty() {
                     return;
                 }

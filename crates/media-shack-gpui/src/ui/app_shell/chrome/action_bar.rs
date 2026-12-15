@@ -1,3 +1,4 @@
+use super::super::edit_view::WorkspaceDrag;
 use super::super::helpers::*;
 use super::super::MediaShackApp;
 use crate::models::TabType;
@@ -54,6 +55,11 @@ impl MediaShackApp {
                     false,
                     cx.listener(move |app, _, _, cx| app.switch_active_tab_mode(mode, cx)),
                 )
+                .when(matches!(mode, TabType::Edit | TabType::Playground), |el| el.on_drop(
+                    cx.listener(move |app,drag:&WorkspaceDrag,window,cx| {
+                        app.accept_workspace_drag(drag,None,mode==TabType::Playground,window,cx);
+                    }),
+                ))
                 .debug_selector(|| format!("{prefix}-{label}"))
                 .role(Role::Tab)
                 .aria_label(label)

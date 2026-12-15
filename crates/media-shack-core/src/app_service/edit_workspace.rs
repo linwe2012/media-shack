@@ -74,6 +74,36 @@ impl AppService {
         Ok(())
     }
 
+    /// Move only a working-set reference and its receipt, never a media file.
+    pub fn edit_move_clip(&self, source: &str, dest: &str, path: &str) -> Result<(), String> {
+        if source == dest { return Err("Choose a different Edit tab.".into()); }
+        let workers = self.edit_workers.lock().map_err(|e| e.to_string())?;
+        let mut conn = self.scheduler.db.lock_conn()?;
+        let tx = conn.transaction().map_err(sql)?;
+        require_edit(&tx, source)?;
+        require_edit(&tx, dest)?;
+        let pending: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM edit_queue_steps WHERE queue_id IN (?1,?2)
+             AND clip=?3 AND status<>'completed')", params![source,dest,path], |r| r.get(0)
+        ).map_err(sql)?;
+        if pending { return Err("Finish or clear this clip's queued actions before moving it.".into()); }
+        let present: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM edit_workspace_clips WHERE queue_id=?1 AND source_path=?2)",
+            params![source,path], |r| r.get(0)
+        ).map_err(sql)?;
+        if !present { return Err("This clip is no longer in the source tab.".into()); }
+        if !append(&tx,dest,path)? { return Err("This clip is already in that tab. Both worksets were kept.".into()); }
+        tx.execute("UPDATE edit_workspace_heads SET queue_id=?2 WHERE queue_id=?1 AND clip=?3",
+            params![source,dest,path]).map_err(sql)?;
+        tx.execute("DELETE FROM edit_workspace_clips WHERE queue_id=?1 AND source_path=?2",
+            params![source,path]).map_err(sql)?;
+        tx.commit().map_err(sql)?;
+        drop(conn);
+        drop(workers);
+        self.scheduler.emit_snapshot_changed();
+        Ok(())
+    }
+
     /// New tab and exact selection are committed together, or neither is.
     pub fn edit_forward_jobs(
         &self,

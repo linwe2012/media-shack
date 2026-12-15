@@ -1,3 +1,4 @@
+use super::edit_view::WorkspaceDrag;
 use crate::ui::components::motion::{Entrance, Motion};
 use gpui_kit::component::scroll::ScrollableElement;
 use super::filters::ColFilterColumn;
@@ -769,6 +770,14 @@ impl MediaShackApp {
 
                                 div()
                                     .id(SharedString::from(format!("vrow-{id}")))
+                                    .when(active_mode == TabType::Encode, |el| {
+                                        let ids = if this.selected_ids.contains(&id) {
+                                            let mut ids = vec![id.clone()];
+                                            ids.extend(this.selected_ids.iter().filter(|other| *other != &id).cloned());
+                                            ids
+                                        } else { vec![id.clone()] };
+                                        el.on_drag(WorkspaceDrag::Jobs { tab: this.active_queue_id(), ids }, WorkspaceDrag::preview)
+                                    })
                                     .debug_selector(|| format!("vrow-{id}"))
                                     .relative()
                                     .flex()
@@ -2538,7 +2547,7 @@ impl MediaShackApp {
             }
         }
 
-        if active_mode == TabType::Edit && !self.transcode.stats_view_active && total_count > 0 {
+        if active_mode == TabType::Edit {
             return container.child(self.render_edit_workspace(cx));
         }
 
@@ -3051,6 +3060,14 @@ impl MediaShackApp {
                                         line = line.child(
                                             div()
                                                 .id(SharedString::from(format!("gcard-{id}")))
+                                    .when(active_mode == TabType::Encode, |el| {
+                                        let ids = if this.selected_ids.contains(&id) {
+                                            let mut ids = vec![id.clone()];
+                                            ids.extend(this.selected_ids.iter().filter(|other| *other != &id).cloned());
+                                            ids
+                                        } else { vec![id.clone()] };
+                                        el.on_drag(WorkspaceDrag::Jobs { tab: this.active_queue_id(), ids }, WorkspaceDrag::preview)
+                                    })
                                                 .flex()
                                                 .flex_col()
                                                 .flex_1()
