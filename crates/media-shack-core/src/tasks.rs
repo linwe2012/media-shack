@@ -554,32 +554,30 @@ impl TaskManager {
         let now = Utc::now().timestamp();
         let is_terminal = matches!(state, "completed" | "failed" | "partial" | "canceled" | "interrupted");
         let completed_at = if is_terminal { Some(now) } else { None };
-        let changed = {
-            let conn = self.db.lock_conn()?;
-            conn.execute(
-                "UPDATE analysis_jobs SET
-                    state = CASE WHEN state='paused' AND ?1='running' THEN state ELSE ?1 END,
-                    progress_pct = ?2,
-                    throughput_label = COALESCE(?3, throughput_label),
-                    error_message = ?4,
-                    updated_at = ?5,
-                    completed_at = COALESCE(?6, completed_at)
-                 WHERE id = ?7
-                   AND (?8 IS NULL OR COALESCE(attempt_generation, 1) = ?8)
-                   AND state IN ('queued', 'running', 'paused')",
-                params![
-                    state,
-                    progress_pct.clamp(0.0, 100.0),
-                    throughput_label,
-                    error_message,
-                    now,
-                    completed_at,
-                    task_id,
-                    expected_generation
-                ],
-            )
-            .map_err(|e| e.to_string())?
-        };
+        let conn = self.db.lock_conn()?;
+        let changed = conn.execute(
+            "UPDATE analysis_jobs SET
+                state = CASE WHEN state='paused' AND ?1='running' THEN state ELSE ?1 END,
+                progress_pct = ?2,
+                throughput_label = COALESCE(?3, throughput_label),
+                error_message = ?4,
+                updated_at = ?5,
+                completed_at = COALESCE(?6, completed_at)
+             WHERE id = ?7
+               AND (?8 IS NULL OR COALESCE(attempt_generation, 1) = ?8)
+               AND state IN ('queued', 'running', 'paused')",
+            params![
+                state,
+                progress_pct.clamp(0.0, 100.0),
+                throughput_label,
+                error_message,
+                now,
+                completed_at,
+                task_id,
+                expected_generation
+            ],
+        )
+        .map_err(|e| e.to_string())?;
         if changed > 0 && is_terminal {
             if let Ok(mut cf) = self.cancel_flags.lock() {
                 cf.remove(task_id);
@@ -587,6 +585,7 @@ impl TaskManager {
             if let Ok(mut pf) = self.pause_flags.lock() {
                 pf.remove(task_id);
             }
+            drop(conn);
             self.notify_waiters();
         }
         Ok(changed > 0)
@@ -734,26 +733,45 @@ impl TaskManager {
     ) -> (Arc<AtomicBool>, Arc<AtomicBool>) {
         let cancel = cancel.unwrap_or_default();
         let pause = pause.unwrap_or_default();
+        // Lock order is always database -> flags. Keep this fence through
+        // registration, Pause/Stop and terminal flag retirement: a Retry of
+        // the same ID must not install a new pair under an old transition.
+        // A command issued before registration must also take effect.
+        let Ok(conn) = self.db.lock_conn() else {
+            cancel.store(true, Ordering::Relaxed);
+            return (cancel, pause);
+        };
+        let state = conn.query_row(
+            "SELECT state FROM analysis_jobs WHERE id=?1",
+            [task_id], |row| row.get::<_, String>(0),
+        );
+        match state.as_deref() {
+            Ok("queued" | "running") => {}
+            Ok("paused") => pause.store(true, Ordering::Relaxed),
+            _ => {
+                cancel.store(true, Ordering::Relaxed);
+                return (cancel, pause);
+            }
+        }
         if let Ok(mut cf) = self.cancel_flags.lock() {
             cf.insert(task_id.to_string(), cancel.clone());
         }
         if let Ok(mut pf) = self.pause_flags.lock() {
             pf.insert(task_id.to_string(), pause.clone());
         }
+        drop(conn);
         (cancel, pause)
     }
 
     pub fn pause_task(&self, task_id: &str) -> Result<(), String> {
-        let changed = {
-            let conn = self.db.lock_conn()?;
-            conn.execute(
-                "UPDATE analysis_jobs SET state = 'paused', updated_at = ?1
-                 WHERE id = ?2 AND state IN ('queued', 'running')
-                   AND NOT (task_type='video_repair' AND state='running')",
-                params![Utc::now().timestamp(), task_id],
-            )
-            .map_err(|e| e.to_string())?
-        };
+        let conn = self.db.lock_conn()?;
+        let changed = conn.execute(
+            "UPDATE analysis_jobs SET state = 'paused', updated_at = ?1
+             WHERE id = ?2 AND state IN ('queued', 'running')
+               AND NOT (task_type='video_repair' AND state='running')",
+            params![Utc::now().timestamp(), task_id],
+        )
+        .map_err(|e| e.to_string())?;
         if changed == 0 {
             return Err("Task has finished or cannot be paused.".to_string());
         }
@@ -762,20 +780,19 @@ impl TaskManager {
                 flag.store(true, Ordering::Relaxed);
             }
         }
+        drop(conn);
         self.notify_waiters();
         Ok(())
     }
 
     pub fn resume_task(&self, task_id: &str) -> Result<(), String> {
-        let changed = {
-            let conn = self.db.lock_conn()?;
-            conn.execute(
-                "UPDATE analysis_jobs SET state = CASE WHEN task_type='video_repair' THEN 'queued' ELSE 'running' END,
-                   updated_at = ?1 WHERE id = ?2 AND state = 'paused'",
-                params![Utc::now().timestamp(), task_id],
-            )
-            .map_err(|e| e.to_string())?
-        };
+        let conn = self.db.lock_conn()?;
+        let changed = conn.execute(
+            "UPDATE analysis_jobs SET state = CASE WHEN task_type='video_repair' THEN 'queued' ELSE 'running' END,
+               updated_at = ?1 WHERE id = ?2 AND state = 'paused'",
+            params![Utc::now().timestamp(), task_id],
+        )
+        .map_err(|e| e.to_string())?;
         if changed == 0 {
             return Err("Task is not paused and cannot be resumed.".to_string());
         }
@@ -784,26 +801,26 @@ impl TaskManager {
                 flag.store(false, Ordering::Relaxed);
             }
         }
+        drop(conn);
         self.notify_waiters();
         Ok(())
     }
 
     pub fn cancel_task(&self, task_id: &str) -> Result<(), String> {
         let now = Utc::now().timestamp();
-        let changed = {
-            let conn = self.db.lock_conn()?;
-            conn.execute(
-                "UPDATE analysis_jobs SET state = 'canceled', updated_at = ?1, completed_at = COALESCE(completed_at, ?1)
-                 WHERE id = ?2 AND state IN ('queued', 'running', 'paused', 'interrupted')
-                   AND NOT (task_type='video_repair' AND state='running')",
-                params![now, task_id],
-            )
-            .map_err(|e| e.to_string())?
-        };
+        let conn = self.db.lock_conn()?;
+        let changed = conn.execute(
+            "UPDATE analysis_jobs SET state = 'canceled', updated_at = ?1, completed_at = COALESCE(completed_at, ?1)
+             WHERE id = ?2 AND state IN ('queued', 'running', 'paused', 'interrupted')
+               AND NOT (task_type='video_repair' AND state='running')",
+            params![now, task_id],
+        )
+        .map_err(|e| e.to_string())?;
         if changed == 0 {
             return Err("Task has finished or can no longer be stopped.".to_string());
         }
         self.signal_stopped(task_id);
+        drop(conn);
         self.notify_waiters();
         Ok(())
     }
@@ -822,8 +839,8 @@ impl TaskManager {
     pub fn cancel_all_tasks(&self) -> Result<usize, String> {
         // Notify only workers whose transition committed. A previous partial
         // result, interrupted job or now-running one-shot repair is not a target.
+        let conn = self.db.lock_conn()?;
         let stopped = {
-            let conn = self.db.lock_conn()?;
             let mut stmt = conn.prepare(
                 "UPDATE analysis_jobs SET state='canceled', updated_at=?1, completed_at=?1
                  WHERE state IN ('queued','running','paused')
@@ -837,6 +854,7 @@ impl TaskManager {
         for id in &stopped {
             self.signal_stopped(id);
         }
+        drop(conn);
         self.notify_waiters();
         Ok(stopped.len())
     }
@@ -1183,6 +1201,60 @@ mod tests {
         assert!(tm.cancel_task(&running.id).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_stop_retires_its_flags_before_the_same_id_can_retry() {
+        for all in [false, true] {
+            let (tm, dir) = temp_manager();
+            let first = tm.enqueue_task("scan", "catalog", vec![], 5, "cpu", serde_json::json!({})).unwrap();
+            tm.pause_task(&first.id).unwrap();
+            let (old, paused) = tm.register_control_flags(&first.id);
+            assert!(paused.load(Ordering::Relaxed));
+            let lock = tm.cancel_flags.lock().unwrap();
+            let observer = rusqlite::Connection::open(tm.db.db_path()).unwrap();
+            let id = first.id.clone();
+            let worker = tm.clone();
+            let stop = std::thread::spawn(move || {
+                if all {
+                    assert_eq!(worker.cancel_all_tasks().unwrap(), 1);
+                } else {
+                    worker.cancel_task(&id).unwrap();
+                }
+            });
+            // Observe the committed SQL via a second connection while the old
+            // worker is deliberately parked just before signaling its flags.
+            let start = std::time::Instant::now();
+            loop {
+                let state: String = observer.query_row(
+                    "SELECT state FROM analysis_jobs WHERE id=?1", [&first.id], |r| r.get(0),
+                ).unwrap();
+                if state == "canceled" { break; }
+                assert!(start.elapsed().as_secs() < 10);
+                std::thread::yield_now();
+            }
+            assert!(matches!(tm.db.conn.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
+            let worker = tm.clone();
+            let id = first.id.clone();
+            let retry = std::thread::spawn(move || {
+                let second = worker.retry_task(&id).unwrap();
+                let controls = worker.register_control_flags(&id);
+                (second, controls)
+            });
+            drop(lock);
+            stop.join().unwrap();
+            let (second, (new, _)) = retry.join().unwrap();
+            assert!(old.load(Ordering::Relaxed));
+            assert_eq!(second.attempt_generation, 2);
+            assert!(!new.load(Ordering::Relaxed));
+            assert!(!tm.update_task_progress_for_attempt(&first.id, 1, "completed", 100., None, None).unwrap());
+            tm.cancel_task(&second.id).unwrap();
+            assert!(new.load(Ordering::Relaxed));
+            let (late, _) = tm.register_control_flags(&second.id);
+            assert!(late.load(Ordering::Relaxed));
+            drop(observer);
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[test]
