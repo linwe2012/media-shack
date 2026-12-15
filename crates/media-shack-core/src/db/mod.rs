@@ -26,6 +26,9 @@ pub struct Database {
     pub app_data_dir: PathBuf,
     // Lock in connection -> stats order. Clones share the cached aggregate.
     hash_cache_stats: Arc<Mutex<Option<(i64, HashCacheStats)>>>,
+    // SQLite can be in memory, but frame caches and their file locks cannot.
+    // Only in-memory instances own this directory; clones share its lifetime.
+    _temporary_data: Option<Arc<tempfile::TempDir>>,
 }
 
 /// Narrow queue rescan mutation; this deliberately excludes scheduler state, metrics,
@@ -85,6 +88,7 @@ impl Database {
             conn: Arc::new(Mutex::new(conn)),
             hash_cache_stats: Arc::new(Mutex::new(None)),
             app_data_dir: app_data_dir.to_path_buf(),
+            _temporary_data: None,
         };
         db.migrate()?;
         db.seed_defaults()?;
@@ -92,6 +96,8 @@ impl Database {
     }
 
     pub fn in_memory() -> Result<Self, String> {
+        let data = tempfile::tempdir()
+            .map_err(|e| format!("Cannot create temporary app data directory: {e}"))?;
         let conn =
             Connection::open_in_memory().map_err(|e| format!("SQLite in-memory error: {e}"))?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")
@@ -99,11 +105,41 @@ impl Database {
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
             hash_cache_stats: Arc::new(Mutex::new(None)),
-            app_data_dir: std::env::temp_dir().join("media-shack-test"),
+            app_data_dir: data.path().to_path_buf(),
+            _temporary_data: Some(Arc::new(data)),
         };
         db.migrate()?;
         db.seed_defaults()?;
         Ok(db)
     }
+}
 
+#[cfg(test)]
+mod tests {
+    use super::Database;
+    use crate::cache_crypto::{cache_writer, migration_lease};
+
+    #[test]
+    fn in_memory_cache_locks_are_ready_isolated_and_live_through_clones() {
+        let first = Database::in_memory().unwrap();
+        let root = first.app_data_dir.clone();
+        let clone = first.clone();
+        let other = Database::in_memory().unwrap();
+        assert_ne!(root, other.app_data_dir);
+        assert!(!first.db_path().exists(), "SQLite must stay in memory");
+
+        // Open the real locks before any preview or analysis subdirectory exists.
+        drop(cache_writer(&first).unwrap());
+        let lease = migration_lease(&first).unwrap();
+        drop(first);
+        assert!(root.is_dir());
+        assert_eq!(clone.app_data_dir, root);
+        // A separate instance can migrate independently of the first one.
+        drop(migration_lease(&other).unwrap());
+        drop(lease);
+        drop(migration_lease(&clone).unwrap());
+        drop(clone);
+        assert!(!root.exists());
+        assert!(other.app_data_dir.is_dir());
+    }
 }
