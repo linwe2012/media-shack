@@ -2435,9 +2435,16 @@ pub async fn check_queue_preflight(
 pub async fn get_staged_output_info(
     state: State<'_, AppState>,
     job_id: String,
+    comparison_only: Option<bool>,
 ) -> Result<StagedOutputInfo, String> {
     let svc = state.service.clone();
-    tokio::task::spawn_blocking(move || svc.get_staged_output_info(&job_id))
+    tokio::task::spawn_blocking(move || {
+        if comparison_only.unwrap_or(false) {
+            svc.get_staged_output_comparison_info(&job_id)
+        } else {
+            svc.get_staged_output_info(&job_id)
+        }
+    })
         .await
         .map_err(|e| format!("get_staged_output_info task failed: {e}"))?
 }

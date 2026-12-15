@@ -383,6 +383,108 @@ fn output_deletion_review_and_final_metadata_bind_to_the_same_target() {
     assert_eq!(std::fs::read(src).unwrap(), original);
 }
 
+fn save_staged_fixture(db: &Database, job: &JobRecord, path: &Path) {
+    // JobRecord.staged_path is a projection of attempts/intents, not a
+    // column written by upsert_job. Exercise the real persistent contract.
+    let fp = capture_file_identity(path).unwrap();
+    db.save_publish_intent(
+        &format!("fixture-intent-{}", job.id), &job.id, "fixture-attempt",
+        &path.to_string_lossy(), &fp.volume_id, &fp.file_id, fp.size_bytes, &job.destination_path,
+    ).unwrap();
+}
+
+#[test]
+fn batch_discard_ignores_publish_settings_and_preserves_other_files() {
+    use super::file_ops::batch_resolve_staged_publish_in_scheduler;
+    let dir = tempfile::tempdir().unwrap();
+    let service = crate::app_service::AppService::new_for_test(dir.path().to_owned()).unwrap();
+    let db = &service.scheduler.db;
+    let queue = seed_queue(db, dir.path());
+    let mut job = seed_job(db, dir.path(), &queue.id, "needs-discard.mp4", JobStatus::NeedsAttention);
+    let staged_dir = dir.path().join(".ffq-staging-fixture");
+    std::fs::create_dir(&staged_dir).unwrap();
+    let staged = staged_dir.join("discard-me.ffq-part");
+    let neighbor = staged_dir.join("keep-me");
+    std::fs::write(&staged, b"temporary encode").unwrap();
+    std::fs::write(&neighbor, b"unrelated neighboring bytes").unwrap();
+    job.staged_path = Some(staged.to_string_lossy().into_owned());
+    job.staged_bytes = Some(16);
+    db.upsert_job(&job).unwrap();
+    save_staged_fixture(db, &job, &staged);
+    std::fs::remove_file(&job.source_path).unwrap();
+
+    let ids = std::slice::from_ref(&job.id);
+    let run = |action| batch_resolve_staged_publish_in_scheduler(
+        &service.scheduler, ids, action, Some("/"), Some("<ignored>"), Some("("), None, false,
+    );
+    assert!(run("publish_no_replace").is_err(), "publishing still validates output regex");
+    assert!(staged.exists());
+    let summary = run("discard_staged").unwrap();
+    assert_eq!((summary.succeeded, summary.failed), (1, 0));
+    assert!(!staged.exists());
+    assert_eq!(std::fs::read(neighbor).unwrap(), b"unrelated neighboring bytes");
+    assert_eq!(db.get_job(&job.id).unwrap().unwrap().status, JobStatus::Listed);
+
+    std::fs::write(&staged, b"second staged encode").unwrap();
+    db.upsert_job(&job).unwrap();
+    save_staged_fixture(db, &job, &staged);
+    let mut last = None;
+    let summary = service.batch_resolve_staged_publish_with_progress(
+        ids, "discard_staged", Some("/"), Some("<ignored>"), Some("("), None, false,
+        |event| last = Some(event.done),
+    ).unwrap();
+    assert_eq!((summary.succeeded, summary.failed, last), (1, 0, Some(1)));
+    assert!(!staged.exists());
+}
+
+#[test]
+fn staged_discard_rejects_live_encodes_and_original_aliases() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = crate::app_service::AppService::new_for_test(dir.path().to_owned()).unwrap();
+    let db = &service.scheduler.db;
+    let queue = seed_queue(db, dir.path());
+    let mut job = seed_job(db, dir.path(), &queue.id, "dont-discard.mp4", JobStatus::Encoding);
+    let stage = dir.path().join("live-stage.ffq-part");
+    let original = std::fs::read(&job.source_path).unwrap();
+    // A saved staging path can be obsolete. Never remove an original alias.
+    std::fs::hard_link(&job.source_path, &stage).unwrap();
+    job.staged_path = Some(stage.to_string_lossy().into_owned());
+    db.upsert_job(&job).unwrap();
+    save_staged_fixture(db, &job, &stage);
+    let id = job.id.clone();
+    let run = || service.resolve_staged_publish(&id, "discard_staged", None, false);
+    assert!(run().unwrap_err().contains("processing"));
+    job.status = JobStatus::NeedsAttention;
+    db.upsert_job(&job).unwrap();
+    assert!(run().unwrap_err().contains("same file"));
+    let after = db.get_job(&job.id).unwrap().unwrap();
+    assert_eq!(after.status, JobStatus::NeedsAttention);
+    assert_eq!(after.staged_path, job.staged_path);
+    assert_eq!(std::fs::read(stage).unwrap(), original);
+    assert_eq!(std::fs::read(&job.source_path).unwrap(), original);
+}
+
+#[test]
+fn staged_comparison_and_reveal_do_not_need_a_writable_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = crate::app_service::AppService::new_for_test(dir.path().to_owned()).unwrap();
+    let db = &service.scheduler.db;
+    let queue = seed_queue(db, dir.path());
+    let mut job = seed_job(db, dir.path(), &queue.id, "compare-me.mp4", JobStatus::NeedsAttention);
+    let staged = dir.path().join("present.ffq-part");
+    std::fs::write(&staged, b"comparison fixture").unwrap();
+    job.staged_path = Some(staged.to_string_lossy().into_owned());
+    db.upsert_job(&job).unwrap();
+    save_staged_fixture(db, &job, &staged);
+    let info = service.get_staged_output_comparison_info(&job.id).unwrap();
+    assert!(info.source_exists && info.staged_exists);
+    assert_eq!(info.staged_path, job.staged_path);
+    assert_eq!(info.staged_bytes, 18);
+    assert!(info.capabilities.is_none(), "read-only inspection skips capability probe");
+    assert!(service.get_staged_output_info(&job.id).unwrap().capabilities.is_some());
+    assert_eq!(crate::queue_ops::staged_path_for_reveal(db, &job.id).unwrap(), job.staged_path);
+}
+
 #[test]
 fn dequeue_checks_only_waiting_jobs_in_running_queue() {
     let dir = tempfile::tempdir().unwrap();

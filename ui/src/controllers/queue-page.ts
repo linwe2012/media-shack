@@ -2229,7 +2229,7 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
           }
           if (action === "compare") {
             try {
-              const info = await ctx.invoke<StagedOutputInfo>("get_staged_output_info", { jobId: id });
+              const info = await ctx.invoke<StagedOutputInfo>("get_staged_output_info", { jobId: id, comparisonOnly: true });
               void ctx.openStagedCompareModal(info);
             } catch (error) { showToast(String(error), "warn"); }
             return;

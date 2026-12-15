@@ -1,5 +1,5 @@
 use super::{
-    ffmpeg_from_scheduler, ffprobe_from_scheduler, BatchResolveItemResult, BatchResolveResult,
+    ffmpeg_from_scheduler, BatchResolveItemResult, BatchResolveResult,
     RemovalTracker,
 };
 use crate::cleanup::{
@@ -24,30 +24,42 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
+fn recorded_staged_path(
+    job: &JobRecord,
+    intent: Option<&crate::db::PublishIntentRecord>,
+) -> Option<String> {
+    job.staged_path.clone().or_else(|| intent.map(|i| i.staged_path.clone()))
+}
+
 /// Returns staging, destination capability, and publish-intent details for a job.
 pub fn build_staged_output_info(db: &Database, job_id: &str) -> Result<StagedOutputInfo, String> {
-    let job = db
-        .get_job(job_id)?
-        .ok_or_else(|| "Job not found".to_string())?;
-    let intent = db.get_latest_publish_intent_for_job(job_id)?;
+    staged_output_info(db, job_id, true)
+}
 
-    let staged_path = job
-        .staged_path
-        .clone()
-        .or_else(|| intent.as_ref().map(|i| i.staged_path.clone()));
-    let staged_exists = staged_path
+/// Comparison and Reveal do not publish files, require writable volumes,
+/// or use OS Trash. Do not run destination capability probes for them.
+pub(crate) fn staged_output_info(
+    db: &Database,
+    job_id: &str,
+    for_resolution: bool,
+) -> Result<StagedOutputInfo, String> {
+    let job = db.get_job(job_id)?.ok_or("Job not found")?;
+    let intent = db.get_latest_publish_intent_for_job(job_id)?;
+    let staged_path = recorded_staged_path(&job, intent.as_ref());
+    let staged_meta = staged_path
         .as_deref()
-        .map(|p| Path::new(p).is_file())
-        .unwrap_or(false);
-    let staged_bytes = staged_path
-        .as_deref()
-        .and_then(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+        .and_then(|p| std::fs::metadata(p).ok())
+        .filter(|meta| meta.is_file());
+    let staged_exists = staged_meta.is_some();
+    let staged_bytes = staged_meta.as_ref().map(std::fs::Metadata::len)
         .or(job.staged_bytes)
         .or_else(|| intent.as_ref().map(|i| i.staged_size))
         .unwrap_or(0);
 
     let dest_p = Path::new(&job.destination_path);
-    let caps = destination_capabilities(dest_p.parent().unwrap_or(dest_p)).ok();
+    let caps = for_resolution
+        .then(|| destination_capabilities(dest_p.parent().unwrap_or(dest_p)).ok())
+        .flatten();
 
     Ok(StagedOutputInfo {
         job_id: job.id,
@@ -62,6 +74,16 @@ pub fn build_staged_output_info(db: &Database, job_id: &str) -> Result<StagedOut
         error_message: job.error_message,
         capabilities: caps,
     })
+}
+
+/// Reveal needs only the recorded path; leave disk access to the caller's
+/// file-manager path check, not to comparison/publication preflight.
+pub(crate) fn staged_path_for_reveal(db: &Database, job_id: &str) -> Result<Option<String>, String> {
+    let job = db.get_job(job_id)?.ok_or("Job not found")?;
+    if job.staged_path.is_some() {
+        return Ok(job.staged_path);
+    }
+    Ok(db.get_latest_publish_intent_for_job(job_id)?.map(|i| i.staged_path))
 }
 
 fn cleanup_staging_dir(staged_p: &Path) {
@@ -87,13 +109,34 @@ pub fn execute_single_job_resolution(
         .ok_or_else(|| "Job not found".to_string())?;
     let intent = sched.db.get_latest_publish_intent_for_job(job_id)?;
 
-    let staged_str = job
-        .staged_path
-        .clone()
-        .or_else(|| intent.as_ref().map(|i| i.staged_path.clone()));
-    let ffprobe_opt = ffprobe_from_scheduler(sched);
-    let ffmpeg_opt = ffmpeg_from_scheduler(sched);
-
+    let staged_str = recorded_staged_path(&job, intent.as_ref());
+    if action == "discard_staged" {
+        if matches!(
+            job.status,
+            JobStatus::Probing | JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing
+        ) {
+            return Err("Cannot discard output while the job is processing.".to_string());
+        }
+        if let Some(ref sp_str) = staged_str {
+            remove_partial_output(&job, Path::new(sp_str), false, None)?;
+        }
+        if let Some(ref it) = intent {
+            sched.db.update_publish_intent_state(&it.intent_id, "discarded", None)?;
+        }
+        job.status = JobStatus::Listed;
+        job.staged_path = None;
+        job.staged_bytes = None;
+        job.output_bytes = None;
+        job.error_stage = None;
+        job.error_message = None;
+        job.status_reason = Some("Staged output discarded; ready to re-encode".to_string());
+        job.updated_at = Utc::now().timestamp();
+        sched.db.upsert_job(&job)?;
+        return Ok(job);
+    }
+    let tool_caps = sched.ensure_valid_tool_capabilities();
+    let ffprobe_opt = tool_caps.as_ref().map(|c| PathBuf::from(&c.ffprobe_path));
+    let ffmpeg_opt = tool_caps.as_ref().map(|c| PathBuf::from(&c.ffmpeg_path));
     let final_dest = target_path
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -102,7 +145,7 @@ pub fn execute_single_job_resolution(
     let full_decode_verified = job.full_decode_verified;
     let video_review = job.error_stage.as_deref() == Some("video_gap_review");
     let mut review_summary = None;
-    if video_review && action != "discard_staged" {
+    if video_review {
         if action != "keep_both" || job.status != JobStatus::NeedsAttention {
             return Err("This video recovery requires review. Choose Keep Both or Discard; the original cannot be replaced or removed.".into());
         }
@@ -132,7 +175,7 @@ pub fn execute_single_job_resolution(
         });
         job.cleanup_policy = CleanupPolicy::KeepOriginals;
         job.consent_id = None;
-    } else if crate::verify::needs_coverage(&job) && action != "discard_staged" {
+    } else if crate::verify::needs_coverage(&job) {
         let output = match action {
             "confirm_delete_original" | "mark_completed_manual" => &final_dest,
             _ => staged_str.as_deref().map(Path::new).filter(|p| p.is_file()).unwrap_or(&final_dest),
@@ -546,31 +589,68 @@ pub fn execute_single_job_resolution(
             );
             Ok(job)
         }
-        "discard_staged" => {
-            if let Some(ref sp_str) = staged_str {
-                let p = Path::new(sp_str);
-                if p.is_file() {
-                    let _ = std::fs::remove_file(p);
-                }
-                cleanup_staging_dir(p);
-            }
-            if let Some(ref it) = intent {
-                let _ = sched
-                    .db
-                    .update_publish_intent_state(&it.intent_id, "discarded", None);
-            }
-            job.status = JobStatus::Listed;
-            job.staged_path = None;
-            job.staged_bytes = None;
-            job.output_bytes = None;
-            job.error_stage = None;
-            job.error_message = None;
-            job.status_reason = Some("Staged output discarded; ready to re-encode".to_string());
-            job.updated_at = Utc::now().timestamp();
-            sched.db.upsert_job(&job)?;
-            Ok(job)
-        }
         other => Err(format!("Unknown resolution action: {other}")),
+    }
+}
+
+/// Only publishing into a custom destination needs the batch name planner.
+pub(crate) struct BatchPublishDestination<'a> {
+    target_dir: Option<&'a str>,
+    config: OutputConfig,
+    reserved: HashSet<String>,
+}
+
+impl<'a> BatchPublishDestination<'a> {
+    pub(crate) fn new(
+        db: &Database,
+        action: &str,
+        target_dir: Option<&'a str>,
+        path_template: Option<&str>,
+        regex_find: Option<&str>,
+        regex_replace: Option<&str>,
+    ) -> Result<Option<Self>, String> {
+        if action == "discard_staged" {
+            return Ok(None);
+        }
+        let path_template = path_template.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+        let regex_find = regex_find.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+        if target_dir.is_none() && path_template.is_none() && regex_find.is_none() {
+            return Ok(None);
+        }
+        let config = OutputConfig {
+            mode: if action == "fault_tolerant_replace" {
+                OutputMode::ReplaceOriginal
+            } else {
+                OutputMode::TemplateFolder
+            },
+            replace_behavior: ReplaceBehavior::AutoDeleteOriginal,
+            path_template,
+            regex_find,
+            regex_replace: regex_replace.map(str::to_owned),
+            ..OutputConfig::default()
+        };
+        if config.regex_find.is_some() {
+            apply_output_regex_to_stem("check", &config)?;
+        }
+        Ok(Some(Self {
+            target_dir,
+            config,
+            reserved: db.list_all_destination_paths()?,
+        }))
+    }
+
+    pub(crate) fn resolve(&mut self, job: &JobRecord) -> Result<String, String> {
+        self.reserved.remove(&job.destination_path.to_ascii_lowercase());
+        let src = Path::new(&job.source_path);
+        let root = self.target_dir.map(str::trim).filter(|s| !s.is_empty()).map(Path::new)
+            .unwrap_or_else(|| src.parent().unwrap_or_else(|| Path::new(".")));
+        let rel = if self.target_dir.is_some() && self.config.path_template.is_none() {
+            src.file_name().map(Path::new).unwrap_or_else(|| Path::new(&job.source_rel_path))
+        } else {
+            Path::new(&job.source_rel_path)
+        };
+        resolve_destination_path_with_config(src, rel, root, &job.recipe, &self.config, &mut self.reserved)
+            .map(|path| path.to_string_lossy().into_owned())
     }
 }
 
@@ -587,33 +667,9 @@ pub fn batch_resolve_staged_publish_in_scheduler(
     keep_original_backup: bool,
 ) -> Result<BatchResolveResult, String> {
     let _guard = sched.cleanup_lock.lock();
-    let custom_tmpl = path_template
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let custom_regex_find = regex_find
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-
-    let custom_cfg = OutputConfig {
-        mode: if action == "fault_tolerant_replace" {
-            OutputMode::ReplaceOriginal
-        } else {
-            OutputMode::TemplateFolder
-        },
-        replace_behavior: ReplaceBehavior::AutoDeleteOriginal,
-        path_template: custom_tmpl.clone(),
-        regex_find: custom_regex_find.clone(),
-        regex_replace: regex_replace.map(str::to_string),
-        ..OutputConfig::default()
-    };
-    if custom_regex_find.is_some() {
-        apply_output_regex_to_stem("check", &custom_cfg)?;
-    }
-
-    let mut reserved = sched.db.list_all_destination_paths()?;
-
+    let mut planner = BatchPublishDestination::new(
+        &sched.db, action, target_dir, path_template, regex_find, regex_replace,
+    )?;
     let total = job_ids.len();
     let mut succeeded = 0usize;
     let mut failed = 0usize;
@@ -641,51 +697,19 @@ pub fn batch_resolve_staged_publish_in_scheduler(
             });
             continue;
         }
-        reserved.remove(&job.destination_path.to_ascii_lowercase());
-        let computed_target =
-            if custom_tmpl.is_some() || custom_regex_find.is_some() || target_dir.is_some() {
-                let src_p = Path::new(&job.source_path);
-                let dest_root = target_dir
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| {
-                        src_p
-                            .parent()
-                            .unwrap_or_else(|| Path::new("."))
-                            .to_path_buf()
-                    });
-                let rel_p = if target_dir.is_some() && custom_tmpl.is_none() {
-                    src_p
-                        .file_name()
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| PathBuf::from(&job.source_rel_path))
-                } else {
-                    PathBuf::from(&job.source_rel_path)
-                };
-                match resolve_destination_path_with_config(
-                    src_p,
-                    &rel_p,
-                    &dest_root,
-                    &job.recipe,
-                    &custom_cfg,
-                    &mut reserved,
-                ) {
-                    Ok(p) => Some(p.to_string_lossy().to_string()),
-                    Err(e) => {
-                        failed += 1;
-                        results.push(BatchResolveItemResult {
-                            job_id: jid.clone(),
-                            ok: false,
-                            destination_path: None,
-                            error: Some(e),
-                        });
-                        continue;
-                    }
-                }
-            } else {
-                None
-            };
+        let computed_target = match planner.as_mut().map(|p| p.resolve(&job)).transpose() {
+            Ok(target) => target,
+            Err(error) => {
+                failed += 1;
+                results.push(BatchResolveItemResult {
+                    job_id: jid.clone(),
+                    ok: false,
+                    destination_path: None,
+                    error: Some(error),
+                });
+                continue;
+            }
+        };
 
         match execute_single_job_resolution(
             sched,

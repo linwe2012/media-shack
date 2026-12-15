@@ -1485,6 +1485,10 @@ impl AppService {
         build_staged_output_info(&self.scheduler.db, job_id)
     }
 
+    pub fn get_staged_output_comparison_info(&self, job_id: &str) -> Result<StagedOutputInfo, String> {
+        crate::queue_ops::staged_output_info(&self.scheduler.db, job_id, false)
+    }
+
     pub fn resolve_staged_publish(
         &self,
         job_id: &str,
@@ -1540,32 +1544,9 @@ impl AppService {
         mut on_progress: impl FnMut(&BatchResolveProgress),
     ) -> Result<BatchResolveResult, String> {
         let _guard = self.scheduler.cleanup_lock.lock();
-        let custom_tmpl = path_template
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let custom_regex_find = regex_find
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-
-        let custom_cfg = OutputConfig {
-            mode: if action == "fault_tolerant_replace" {
-                OutputMode::ReplaceOriginal
-            } else {
-                OutputMode::TemplateFolder
-            },
-            replace_behavior: ReplaceBehavior::AutoDeleteOriginal,
-            path_template: custom_tmpl.clone(),
-            regex_find: custom_regex_find.clone(),
-            regex_replace: regex_replace.map(str::to_string),
-            ..OutputConfig::default()
-        };
-        if custom_regex_find.is_some() {
-            apply_output_regex_to_stem("check", &custom_cfg)?;
-        }
-
-        let mut reserved = self.scheduler.db.list_all_destination_paths()?;
+        let mut planner = crate::queue_ops::BatchPublishDestination::new(
+            &self.scheduler.db, action, target_dir, path_template, regex_find, regex_replace,
+        )?;
         let total = job_ids.len();
         let mut succeeded = 0usize;
         let mut failed = 0usize;
@@ -1598,69 +1579,19 @@ impl AppService {
                 },
             });
 
-            let computed_target: Option<String> = match job_opt {
-                Some(job) => {
-                    reserved.remove(&job.destination_path.to_ascii_lowercase());
-                    if custom_tmpl.is_some() || custom_regex_find.is_some() || target_dir.is_some()
-                    {
-                        let src_p = Path::new(&job.source_path);
-                        let dest_root = target_dir
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(PathBuf::from)
-                            .unwrap_or_else(|| {
-                                src_p
-                                    .parent()
-                                    .unwrap_or_else(|| Path::new("."))
-                                    .to_path_buf()
-                            });
-                        let rel_p = if target_dir.is_some() && custom_tmpl.is_none() {
-                            src_p
-                                .file_name()
-                                .map(PathBuf::from)
-                                .unwrap_or_else(|| PathBuf::from(&job.source_rel_path))
-                        } else {
-                            PathBuf::from(&job.source_rel_path)
-                        };
-                        match resolve_destination_path_with_config(
-                            src_p,
-                            &rel_p,
-                            &dest_root,
-                            &job.recipe,
-                            &custom_cfg,
-                            &mut reserved,
-                        ) {
-                            Ok(p) => Some(p.to_string_lossy().to_string()),
-                            Err(e) => {
-                                failed += 1;
-                                results.push(crate::queue_ops::BatchResolveItemResult {
-                                    job_id: jid.clone(),
-                                    ok: false,
-                                    destination_path: None,
-                                    error: Some(e),
-                                });
-                                on_progress(&BatchResolveProgress {
-                                    total,
-                                    done: idx + 1,
-                                    succeeded,
-                                    failed,
-                                    current_file,
-                                    phase: "Failed".to_string(),
-                                });
-                                continue;
-                            }
-                        }
-                    } else {
-                        None
-                    }
-                }
-                None => {
+            let computed_target = match job_opt {
+                Some(job) => planner.as_mut().map(|p| p.resolve(&job)).transpose(),
+                None => Err("Job not found".to_string()),
+            };
+            let computed_target = match computed_target {
+                Ok(target) => target,
+                Err(error) => {
                     failed += 1;
                     results.push(crate::queue_ops::BatchResolveItemResult {
                         job_id: jid.clone(),
                         ok: false,
                         destination_path: None,
-                        error: Some("Job not found".to_string()),
+                        error: Some(error),
                     });
                     on_progress(&BatchResolveProgress {
                         total,

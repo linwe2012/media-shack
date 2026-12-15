@@ -257,8 +257,8 @@ impl AppService {
     }
 
     pub fn reveal_staged_file(&self, job_id: &str) -> Result<(), String> {
-        let info = self.get_staged_output_info(job_id)?;
-        if let Some(ref sp) = info.staged_path {
+        let staged = crate::queue_ops::staged_path_for_reveal(&self.scheduler.db, job_id)?;
+        if let Some(ref sp) = staged {
             let p = Path::new(sp);
             if p.exists() {
                 return reveal_in_file_manager(p);
