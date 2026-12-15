@@ -62,6 +62,16 @@
 - **GPUI (`crates/media-shack-gpui/src/ui/components/`)**: Always import shared primitives from `crate::ui::components::*` (`buttons`, `toggles`, `segmented`, `progress`, `menus`, `surfaces`) instead of creating view-local copies.
 - If a new reusable control or variant is needed, add it to the shared `components/` folder first and consume it from every view that needs it.
 
+### Intentional Design Differences (Parity Exceptions)
+
+Check this registry before a parity or deduplication change. Share behavior, data, labels and lower-level primitives where useful; matching behavior does not require identical presentation.
+
+| Surfaces | Approved difference and rationale | Preserve and verify |
+|---|---|---|
+| Queue **Edit Job Recipe & Destination** dialog vs. **Queue Setup** sidebar, in GPUI and Tauri | The dialog can spend its width on richer contextual help. Its pre-encode denoise help compares options in a three-column table; the narrower sidebar keeps its compact contextual explanations. This does not make either presentation a replacement for the other. | Same recipe option meanings, defaults, validation, encoding and help facts. In the dialog, help is on demand, wraps at short/narrow sizes, uses the existing body scroll, never edits the draft, and closes before the dialog on Escape. In the sidebar, existing help and recipe state stay intact. Verify both surfaces in both frontends. |
+
+Add a row only after confirming an intentional decision. Name the surfaces, rationale, invariant behavior and a practical verification step. An existing mismatch, duplicate implementation, or bug is not evidence of an intentional exception.
+
 ## 2. Problems (Hard Failures — Must Fix)
 - **UI-to-Backend Capability Mismatch:** Visible controls or mode selectors pass values unsupported by the backend, fail on click, or fail to highlight the active backend state on initial load.
   - **Window materials (GPUI and Tauri):** Gate selection and rendering on runtime support, not just the build target. When a saved Liquid Glass preference is unavailable, show the effective Classic Blur selection (Acrylic on Windows), hide Glass Style, and do not apply the Clear tint.
