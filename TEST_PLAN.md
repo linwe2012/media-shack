@@ -162,6 +162,26 @@ Use a disposable test account or volume. Inspect the source folder, output folde
 | Ineligible work | Cancel or interrupt verification. Try cleanup on the interrupted attempt, a sample and a failed encode. All remain ineligible. Retry creates a fresh attempt. |
 | Unsupported Trash | Request cleanup on a volume without verified recoverable Trash. The UI identifies the limitation, preserves the original and leaves the valid output Completed. |
 
+### Check scope for output-only actions
+
+| Action | Checks that belong here |
+| --- | --- |
+| **Delete Output**, **Delete Permanently & Remove**, and Trash Output | Verify ownership, size and recorded content of the encoded file only. Reject identical paths, hard links or resolved aliases to the original; those checks need only path metadata. A missing, content-edited, or data-read-denied original is not a reason to keep a verified separate output. If path metadata itself is denied or unreliable, do not assume it is a distinct file. An output review approves only the concrete job, target identity and action. Recheck target metadata just before removal; verified OS Trash additionally checks the open target before moving it. |
+| **Remove from Queue / Keep Files** | Do not check either file's contents. Refuse to reset an actively processing job; it can still write output and update its queue record. |
+| **Discard Staged & Reset** | Confirm the stored staged path, reject active jobs, non-regular targets and original aliases, and report deletion errors without clearing the row. Do not validate publishing regex, reserve destination names or discover FFmpeg. Leave other files in the staging directory alone. |
+| **Compare Staged / Reveal** | Comparison needs the actual media pair; its decoder validates authorized paths and may fail if either file is unavailable. Reveal only needs its path. Neither needs a writable output destination or recoverable Trash support. |
+| **Replace Original / Revert / Trash Original** | Keep original/output and coverage checks where applicable. These actions use a verified replacement or need a proven usable original to switch back to. Keep protected-source, same-file, last-copy, duplicate-target and safe publication/Trash checks. |
+| **Publish / Queue Add / Start** | Keep checks on relevant destinations, unfinished sibling work, actual collisions, recipe compatibility and exact admission consent. They prevent accidental overwrites, unworkable jobs and unreviewed source deletion; they are not prerequisites for read-only or discard actions. |
+
+Regression fixtures: use `dequeue_progress_counts_hash_bytes_and_preserves_review_guards`,
+`output_deletion_` and `batch_discard_ignores_publish_settings_and_preserves_other_files`
+from the core release tests. With GPUI test selectors enabled run
+`native_delete_output_and_remove_uses_real_worker_without_original`. Build Svelte,
+then run `CHROME_PATH=/path/to/chromium node stress/test-output-removal.mjs` with
+Playwright Core. That browser check uses synthetic IPC and does not prove native
+WebView or OS Trash behavior. The reference dequeue fixture reads 2 MiB of output
+instead of 8 MiB total (including 6 MiB of needless original sampling).
+
 ## Package and overnight sign-off
 
 **v0.5.8 preview cache and activity checks.** Linux cloud, isolated synthetic data. Core release-profile tests and mounted GPUI tests passed. Run `cargo test --release -p media-shack-core --test cache_timing -- --ignored --nocapture` for the opt-in 517-file timing probe. With GPUI's test support and debug selectors enabled, run the `native_cache_switch_uses_real_worker` test: Settings → Privacy and Cache Management, blocked writer, simulated download, six tab switches, real encrypted/decrypted files, missing-key refusal. `npm run build`, then `CHROME_PATH=/path/to/chrome node stress/test-cache-tasks.mjs` with Playwright Core exercises the production Svelte UI against in-memory IPC at 1320×800 and 860×640. It records successive frames and checks simultaneous activities, slow/failing task reads, rapid controls, Pause/Resume/Stop, retry and failure. These are not installed-app or network tests. Recheck packaged controls with `--ui-test-window` on each supported desktop; do not import user media.

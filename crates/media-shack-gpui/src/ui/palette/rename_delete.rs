@@ -1024,6 +1024,7 @@ impl MediaShackApp {
                         .child(
                             div()
                                 .id("delete-output-permanent")
+                                .debug_selector(|| "delete-output-permanent".into())
                                 .px(px(12.0))
                                 .py(px(6.0))
                                 .rounded(px(7.0))

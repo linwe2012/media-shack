@@ -1311,3 +1311,90 @@ fn native_catalog_verify_reports_once_where_the_outcome_lives() {
     drop(backend);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn native_delete_output_and_remove_uses_real_worker_without_original() {
+    use media_shack_core::models::JobStatus;
+    use media_shack_core::platform::capture_file_identity_with_blake3;
+    use std::time::{Duration, Instant};
+    let _guard = crate::ui::theme::PALETTE_TEST_LOCK.lock().unwrap();
+    let dir = std::env::temp_dir().join(format!("media-shack-delete-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let backend = Arc::new(Backend::new_for_test(dir.clone()).unwrap());
+    let tab = backend.create_mock_stress_tab(2, false).unwrap();
+    backend.select_queue_tab(&tab.id).unwrap();
+    let db = &backend.scheduler.db;
+    let mut job = db.list_jobs_for_queue(&tab.id).unwrap().remove(0);
+    let original = dir.join("original-not-mounted.mp4");
+    let output = dir.join("verified-output.mkv");
+    let body = b"verified synthetic output";
+    std::fs::write(&original, b"fixture original media").unwrap();
+    std::fs::write(&output, body).unwrap();
+    job.status = JobStatus::Completed;
+    job.cleanup_outcome = media_shack_core::models::CleanupOutcome::None;
+    job.source_path = original.to_string_lossy().into_owned();
+    job.source_rel_path = "original-not-mounted.mp4".into();
+    job.destination_path = output.to_string_lossy().into_owned();
+    job.source_fingerprint = Some(capture_file_identity_with_blake3(&original).unwrap());
+    let fingerprint = capture_file_identity_with_blake3(&output).unwrap();
+    job.output_bytes = Some(fingerprint.size_bytes);
+    job.output_fingerprint = Some(fingerprint);
+    job.staged_path = None;
+    db.upsert_job(&job).unwrap();
+    std::fs::remove_file(&original).unwrap();
+
+    let mut context = TestAppContext::build(TestDispatcher::new(0), None);
+    context.update(|cx| {
+        gpui_kit::init(cx);
+        crate::ui::theme::apply_warm_charcoal_theme(cx);
+    });
+    let mut mounted = None;
+    let (_, cx) = context.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MediaShackApp::new(backend.clone(), window, cx));
+        mounted = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = mounted.unwrap();
+    let draw = |cx: &mut gpui_kit::VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    let open = |cx: &mut gpui_kit::VisualTestContext| {
+        view.update(cx, |app, cx| {
+            app.open_delete_output_modal(vec![job.id.clone()],
+                "Delete Output Permanently & Remove?".into(), true, cx);
+        });
+        draw(cx);
+    };
+    let click = |cx: &mut gpui_kit::VisualTestContext, key| {
+        let bounds = cx.debug_bounds(key).unwrap_or_else(|| panic!("missing {key}"));
+        cx.simulate_click(bounds.center(), Modifiers::default());
+        draw(cx);
+    };
+
+    cx.simulate_resize(size(px(1200.), px(760.)));
+    draw(cx);
+    open(cx);
+    click(cx, "delete-output-cancel");
+    assert!(output.is_file());
+    assert_eq!(db.get_job(&job.id).unwrap().unwrap().status, JobStatus::Completed);
+    open(cx);
+    click(cx, "delete-output-permanent");
+    let began = Instant::now();
+    loop {
+        cx.executor().advance_clock(Duration::from_millis(80));
+        draw(cx);
+        if view.update(cx, |app, _| app.palette.delete_output_modal.is_none()) {
+            assert!(view.update(cx, |app, _| !app.status_is_error), "delete failed");
+            break;
+        }
+        assert!(began.elapsed() < Duration::from_secs(5), "delete did not finish");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(!original.exists() && !output.exists());
+    assert_eq!(db.get_job(&job.id).unwrap().unwrap().status, JobStatus::Listed);
+    drop(view);
+    drop(context);
+    drop(backend);
+    std::fs::remove_dir_all(dir).unwrap();
+}
