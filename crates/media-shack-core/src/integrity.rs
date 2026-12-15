@@ -31,6 +31,64 @@ pub struct IntegrityCheckRecord {
     pub checked_at: i64,
 }
 
+/// A successfully *recorded* check can still report a missing or corrupt file.
+/// Present the same result in Task Manager and in off-page completion notices.
+#[derive(Default)]
+pub struct IntegrityBatchOutcome {
+    pub valid: usize,
+    pub flagged: usize,
+    pub errors: usize,
+    first_issue: Option<String>,
+}
+
+impl IntegrityBatchOutcome {
+    pub fn observe(&mut self, result: Result<&str, &str>) {
+        match result {
+            Ok("valid") => self.valid += 1,
+            Ok(status) => {
+                self.flagged += 1;
+                self.first_issue.get_or_insert_with(|| status.replace('_', " "));
+            }
+            Err(error) => {
+                self.errors += 1;
+                self.first_issue.get_or_insert_with(|| error.to_owned());
+            }
+        }
+    }
+
+    pub fn result(&self) -> (&'static str, String) {
+        let state = if self.valid + self.flagged == 0 {
+            "failed"
+        } else if self.flagged + self.errors > 0 {
+            "partial"
+        } else {
+            "completed"
+        };
+        let mut summary = format!("{} valid", self.valid);
+        if self.flagged > 0 { summary.push_str(&format!(", {} flagged", self.flagged)); }
+        if self.errors > 0 { summary.push_str(&format!(", {} checks failed", self.errors)); }
+        if let Some(issue) = &self.first_issue { summary.push_str(&format!(" (first: {issue})")); }
+        (state, summary)
+    }
+}
+
+#[test]
+fn recorded_unavailable_or_damaged_input_is_not_a_successful_verification() {
+    for status in ["missing", "offline", "corrupted", "changed", "unverified", "intentional_modification"] {
+        let mut outcome = IntegrityBatchOutcome::default();
+        outcome.observe(Ok("valid"));
+        assert_eq!(outcome.result(), ("completed", "1 valid".into()));
+        outcome.observe(Ok(status));
+        assert_eq!(outcome.result().0, "partial");
+        assert!(outcome.result().1.contains("1 valid, 1 flagged"));
+        assert!(outcome.result().1.contains(&status.replace('_', " ")));
+    }
+    let mut failed = IntegrityBatchOutcome::default();
+    failed.observe(Err("read failed"));
+    assert_eq!(failed.result().0, "failed");
+    assert!(failed.result().1.contains("read failed"));
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChecksumManifestEntry {
     pub file_key: String,

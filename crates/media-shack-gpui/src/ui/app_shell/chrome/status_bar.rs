@@ -644,11 +644,12 @@ impl MediaShackApp {
         let activity = self.background_activity();
         let other_active = activity.local;
         let active_cnt = activity.running + activity.queued;
-        let has_cancellable_work = !managed.is_empty()
+        let controllable = managed.iter().filter(|t| t.is_controllable()).count();
+        let has_cancellable_work = controllable > 0
             || self.import_cancel.is_some()
             || !self.organize_ui.active_op_controls.is_empty()
             || self.is_rescanning;
-        let all_paused = !managed.is_empty() && managed.iter().all(|t| t.state == "paused");
+        let all_paused = controllable > 0 && managed.iter().all(|t| !t.is_controllable() || t.state == "paused");
         let summary = activity.summary;
 
         let policy_rows: [(&'static str, &'static str, &'static str, bool, bool); 5] = [
@@ -709,7 +710,7 @@ impl MediaShackApp {
                                     .flex()
                                     .items_center()
                                     .gap(px(6.0))
-                                    .when(managed.len() > 1, |el| el.child(
+                                    .when(controllable > 1, |el| el.child(
                                         modal_btn(
                                             "bg-pop-pause-all",
                                             if all_paused { "Resume tasks" } else { "Pause tasks" },
@@ -852,8 +853,11 @@ impl MediaShackApp {
                                                                     .items_center()
                                                                     .gap(px(5.0))
                                                                     .flex_shrink_0()
-                                                                    .child(div().text_color(Palette::muted()).child(match t.state.as_str() { "paused" => "Paused".to_string(), "queued" => "Queued".to_string(), _ => format!("{:.0}%", t.progress_pct) }))
-                                                                    .child(
+                                                                    .child(div().text_color(Palette::muted()).child(match t.state.as_str() { "paused" => "Paused".to_string(), "queued" => "Queued".to_string(), _ if t.has_measured_progress() => format!("{:.0}%", t.progress_pct), _ => "Running".to_string() }))
+                                                                    .when(!t.is_controllable(), |row| row.child(
+                                                                        div().text_color(Palette::muted()).child("Cannot stop after launch")
+                                                                    ))
+                                                                    .when(t.is_controllable(), |row| row.child(
                                                                         div()
                                                                             .id(SharedString::from(format!("bg-t-pr-{}", t.id)))
                                                                             .px(px(6.0))
@@ -900,13 +904,13 @@ impl MediaShackApp {
                                                                                 cx.notify();
                                                                             }))
                                                                             .child("Stop"),
-                                                                    ),
+                                                                    )),
                                                             ),
                                                     )
                                                     .when_some(t.throughput_label.as_ref().filter(|_| t.state == "running"), |el, detail| {
                                                         el.child(div().text_xs().text_color(Palette::muted()).child(detail.clone()))
                                                     })
-                                                    .when(ratio > 0., |el| el.child(
+                                                    .when(t.has_measured_progress(), |el| el.child(
                                                         progress_bar(ratio, 4.0, Palette::accent()).bg(Palette::canvas()),
                                                     ))
                                             }))

@@ -505,8 +505,7 @@ impl AppService {
                 return;
             };
             let total = keys.len().max(1);
-            let mut ok_cnt = 0usize;
-            let mut fail_cnt = 0usize;
+            let mut result = crate::integrity::IntegrityBatchOutcome::default();
             for (idx, fk) in keys.iter().enumerate() {
                 while pause.load(std::sync::atomic::Ordering::Relaxed)
                     && !cancel.load(std::sync::atomic::Ordering::Relaxed)
@@ -535,7 +534,7 @@ impl AppService {
                     None,
                     Some(&cancel),
                 ) {
-                    Ok(rec) if rec.status == "valid" => ok_cnt += 1,
+                    Ok(rec) => result.observe(Ok(&rec.status)),
                     Err(_) if cancel.load(std::sync::atomic::Ordering::Relaxed) => {
                         let _ = tm.update_task_progress_for_attempt(
                             &tid,
@@ -548,13 +547,10 @@ impl AppService {
                         sched.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
                         return;
                     }
-                    _ => fail_cnt += 1,
+                    Err(err) => result.observe(Err(&err)),
                 }
                 let pct = ((idx + 1) as f64 / total as f64) * 100.0;
-                let label = format!(
-                    "{}/{total} verified ({ok_cnt} ok, {fail_cnt} flagged)",
-                    idx + 1
-                );
+                let label = format!("{}/{total} checked", idx + 1);
                 let _ = tm.update_task_progress_for_attempt(
                     &tid,
                     attempt_gen,
@@ -565,14 +561,14 @@ impl AppService {
                 );
                 sched.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
             }
-            let summary = format!("Verified {total} file(s): {ok_cnt} valid, {fail_cnt} flagged");
+            let (state, summary) = result.result();
             let _ = tm.update_task_progress_for_attempt(
                 &tid,
                 attempt_gen,
-                "completed",
+                state,
                 100.0,
                 Some(&summary),
-                None,
+                (state != "completed").then_some(summary.as_str()),
             );
             sched.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
             sched.emit_snapshot_changed();

@@ -138,7 +138,7 @@ pub struct TaskRecord {
     pub category: String,
     pub target_file_keys: Vec<String>,
     pub priority: i32,
-    pub state: String, // queued | running | paused | interrupted | completed | failed | canceled
+    pub state: String, // queued | running | paused | interrupted | completed | partial | failed | canceled
     pub progress_pct: f64,
     pub throughput_label: Option<String>,
     pub retry_count: i32,
@@ -156,6 +156,17 @@ pub struct TaskRecord {
 impl TaskRecord {
     pub fn is_active(&self) -> bool {
         matches!(self.state.as_str(), "running" | "queued" | "paused")
+    }
+
+    /// A launched, one-shot repair cannot be paused or killed safely. Before
+    /// launch the scheduler can still hold it or remove it from the queue.
+    pub fn is_controllable(&self) -> bool {
+        self.is_active() && !(self.task_type == "video_repair" && self.state == "running")
+    }
+
+    pub fn has_measured_progress(&self) -> bool {
+        self.state == "running" && self.progress_pct > 0.0
+            && !matches!(self.task_type.as_str(), "video_repair" | "scan_library_root" | "duplicate_scan")
     }
 
     pub fn is_preview_conversion(&self) -> bool {
@@ -190,7 +201,7 @@ impl TaskRecord {
         match self.task_type.as_str() {
             "duplicate_scan" | "duplicate_similarity_scan" => "Find duplicates".into(),
             "scan_library" | "scan_library_root" => "Scan library".into(),
-            "integrity_verify" | "verify_integrity_batch" => "Verify file integrity".into(),
+            "integrity_verify" | "verify_integrity_batch" | "integrity_verification" => "Verify file integrity".into(),
             "ocr_watermark_analysis" => "Read text and watermarks".into(),
             "semantic_embedding_index" => "Index semantic search".into(),
             "video_repair" => "Repair video".into(),
@@ -307,6 +318,7 @@ impl TaskManager {
         &self,
         policy: BackgroundTaskPolicy,
     ) -> Result<BackgroundTaskPolicy, String> {
+        let previous = self.get_background_policy()?;
         self.db.set_setting("background_task_policy", &policy)?;
         if let Ok(mut guard) = self.cached_policy.write() {
             *guard = Some(policy.clone());
@@ -317,9 +329,10 @@ impl TaskManager {
                     continue;
                 }
                 let group = policy_group_for_task(&t.task_type, &t.category);
-                // Changing preview generation or analysis is not a request
-                // to resume a separately paused, explicit privacy operation.
-                if group == "cache" {
+                // Editing a different group must not undo a manual Pause.
+                if group == "cache" || !t.is_controllable()
+                    || (policy.is_group_enabled(group) == previous.is_group_enabled(group)
+                        && policy.is_group_paused(group) == previous.is_group_paused(group)) {
                     continue;
                 }
                 if !policy.is_group_enabled(group) {
@@ -526,8 +539,20 @@ impl TaskManager {
         throughput_label: Option<&str>,
         error_message: Option<&str>,
     ) -> Result<bool, String> {
+        self.update_progress(task_id, Some(expected_generation), state, progress_pct, throughput_label, error_message)
+    }
+
+    fn update_progress(
+        &self,
+        task_id: &str,
+        expected_generation: Option<i64>,
+        state: &str,
+        progress_pct: f64,
+        throughput_label: Option<&str>,
+        error_message: Option<&str>,
+    ) -> Result<bool, String> {
         let now = Utc::now().timestamp();
-        let is_terminal = matches!(state, "completed" | "failed" | "canceled");
+        let is_terminal = matches!(state, "completed" | "failed" | "partial" | "canceled" | "interrupted");
         let completed_at = if is_terminal { Some(now) } else { None };
         let changed = {
             let conn = self.db.lock_conn()?;
@@ -540,8 +565,8 @@ impl TaskManager {
                     updated_at = ?5,
                     completed_at = COALESCE(?6, completed_at)
                  WHERE id = ?7
-                   AND COALESCE(attempt_generation, 1) = ?8
-                   AND state NOT IN ('completed', 'failed', 'canceled')",
+                   AND (?8 IS NULL OR COALESCE(attempt_generation, 1) = ?8)
+                   AND state IN ('queued', 'running', 'paused')",
                 params![
                     state,
                     progress_pct.clamp(0.0, 100.0),
@@ -575,42 +600,26 @@ impl TaskManager {
         throughput_label: Option<&str>,
         error_message: Option<&str>,
     ) -> Result<(), String> {
-        let now = Utc::now().timestamp();
-        let is_terminal = matches!(state, "completed" | "failed" | "canceled");
-        let completed_at = if is_terminal { Some(now) } else { None };
+        self.update_progress(task_id, None, state, progress_pct, throughput_label, error_message)
+            .map(|_| ())
+    }
+
+    /// Atomically arbitrate a queued repair against Pause and Stop. The worker
+    /// may retry only while the queued operation still belongs to this attempt.
+    pub fn begin_single_repair(&self, id: &str, generation: i64) -> Result<bool, String> {
         let conn = self.db.lock_conn()?;
-        // Guard against stale workers overwriting an already terminal task state
-        conn.execute(
-            "UPDATE analysis_jobs SET
-                state = ?1,
-                progress_pct = ?2,
-                throughput_label = COALESCE(?3, throughput_label),
-                error_message = ?4,
-                updated_at = ?5,
-                completed_at = COALESCE(?6, completed_at)
-             WHERE id = ?7
-               AND state NOT IN ('completed', 'failed', 'canceled')",
-            params![
-                state,
-                progress_pct.clamp(0.0, 100.0),
-                throughput_label,
-                error_message,
-                now,
-                completed_at,
-                task_id
-            ],
-        )
-        .map_err(|e| e.to_string())?;
-        if is_terminal {
-            if let Ok(mut cf) = self.cancel_flags.lock() {
-                cf.remove(task_id);
-            }
-            if let Ok(mut pf) = self.pause_flags.lock() {
-                pf.remove(task_id);
-            }
-            self.notify_waiters();
-        }
-        Ok(())
+        let changed = conn.execute(
+            "UPDATE analysis_jobs SET state='running', throughput_label='Diagnosing and recovering…', updated_at=?1
+             WHERE id=?2 AND task_type='video_repair' AND attempt_generation=?3 AND state='queued'",
+            params![Utc::now().timestamp(), id, generation],
+        ).map_err(|e| e.to_string())?;
+        if changed > 0 { return Ok(true); }
+        let paused = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM analysis_jobs WHERE id=?1 AND attempt_generation=?2
+             AND task_type='video_repair' AND state='paused')", params![id, generation],
+            |row| row.get::<_, bool>(0),
+        ).map_err(|e| e.to_string())?;
+        if paused { Ok(false) } else { Err("Repair is no longer queued.".into()) }
     }
 
     fn row_to_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRecord> {
@@ -739,13 +748,14 @@ impl TaskManager {
             let conn = self.db.lock_conn()?;
             conn.execute(
                 "UPDATE analysis_jobs SET state = 'paused', updated_at = ?1
-                 WHERE id = ?2 AND state IN ('queued', 'running')",
+                 WHERE id = ?2 AND state IN ('queued', 'running')
+                   AND NOT (task_type='video_repair' AND state='running')",
                 params![Utc::now().timestamp(), task_id],
             )
             .map_err(|e| e.to_string())?
         };
         if changed == 0 {
-            return Err("Task is not running or queued and cannot be paused.".to_string());
+            return Err("Task has finished or cannot be paused.".to_string());
         }
         if let Ok(pf) = self.pause_flags.lock() {
             if let Some(flag) = pf.get(task_id) {
@@ -760,8 +770,8 @@ impl TaskManager {
         let changed = {
             let conn = self.db.lock_conn()?;
             conn.execute(
-                "UPDATE analysis_jobs SET state = 'running', updated_at = ?1
-                 WHERE id = ?2 AND state = 'paused'",
+                "UPDATE analysis_jobs SET state = CASE WHEN task_type='video_repair' THEN 'queued' ELSE 'running' END,
+                   updated_at = ?1 WHERE id = ?2 AND state = 'paused'",
                 params![Utc::now().timestamp(), task_id],
             )
             .map_err(|e| e.to_string())?
@@ -784,40 +794,51 @@ impl TaskManager {
             let conn = self.db.lock_conn()?;
             conn.execute(
                 "UPDATE analysis_jobs SET state = 'canceled', updated_at = ?1, completed_at = COALESCE(completed_at, ?1)
-                 WHERE id = ?2 AND state NOT IN ('completed', 'failed', 'canceled')",
+                 WHERE id = ?2 AND state IN ('queued', 'running', 'paused', 'interrupted')
+                   AND NOT (task_type='video_repair' AND state='running')",
                 params![now, task_id],
             )
             .map_err(|e| e.to_string())?
         };
         if changed == 0 {
-            return Err("Task is already finished or could not be found.".to_string());
+            return Err("Task has finished or can no longer be stopped.".to_string());
         }
-        if let Ok(cf) = self.cancel_flags.lock() {
-            if let Some(flag) = cf.get(task_id) {
-                flag.store(true, Ordering::Relaxed);
-            }
-        }
+        self.signal_stopped(task_id);
         self.notify_waiters();
         Ok(())
     }
 
-    pub fn cancel_all_tasks(&self) -> Result<usize, String> {
-        if let Ok(cf) = self.cancel_flags.lock() {
-            for flag in cf.values() {
+    fn signal_stopped(&self, id: &str) {
+        if let Ok(mut cf) = self.cancel_flags.lock() {
+            if let Some(flag) = cf.remove(id) {
                 flag.store(true, Ordering::Relaxed);
             }
         }
-        let now = Utc::now().timestamp();
-        let conn = self.db.lock_conn()?;
-        let updated = conn
-            .execute(
-                "UPDATE analysis_jobs SET state = 'canceled', updated_at = ?1, completed_at = COALESCE(completed_at, ?1)
-                 WHERE state NOT IN ('completed', 'failed', 'canceled')",
-                params![now],
-            )
-            .map_err(|e| e.to_string())?;
+        if let Ok(mut pf) = self.pause_flags.lock() {
+            pf.remove(id);
+        }
+    }
+
+    pub fn cancel_all_tasks(&self) -> Result<usize, String> {
+        // Notify only workers whose transition committed. A previous partial
+        // result, interrupted job or now-running one-shot repair is not a target.
+        let stopped = {
+            let conn = self.db.lock_conn()?;
+            let mut stmt = conn.prepare(
+                "UPDATE analysis_jobs SET state='canceled', updated_at=?1, completed_at=?1
+                 WHERE state IN ('queued','running','paused')
+                   AND NOT (task_type='video_repair' AND state='running')
+                 RETURNING id"
+            ).map_err(|e| e.to_string())?;
+            let ids = stmt.query_map([Utc::now().timestamp()], |row| row.get::<_, String>(0))
+                .map_err(|e| e.to_string())?;
+            ids.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+        };
+        for id in &stopped {
+            self.signal_stopped(id);
+        }
         self.notify_waiters();
-        Ok(updated)
+        Ok(stopped.len())
     }
 
     pub fn set_task_priority(&self, task_id: &str, priority: i32) -> Result<(), String> {
@@ -980,6 +1001,68 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let db = Database::open(&dir).unwrap();
         (TaskManager::new(db), dir)
+    }
+
+    #[test]
+    fn legacy_progress_and_unrelated_preferences_cannot_resume_a_paused_job() {
+        let (tm, dir) = temp_manager();
+        let item = tm.enqueue_task("integrity_verification", "integrity", vec![], 4, "disk_io", serde_json::json!({})).unwrap();
+        assert_eq!(item.display_name(), "Verify file integrity");
+        let (cancel, pause) = tm.register_control_flags(&item.id);
+        tm.pause_task(&item.id).unwrap();
+        tm.update_task_progress(&item.id, "running", 25., Some("1/4 verified"), None).unwrap();
+        let mut policy = tm.get_background_policy().unwrap();
+        policy.previews_enabled = false;
+        tm.save_background_policy(policy).unwrap();
+        assert!(pause.load(Ordering::Relaxed));
+        let waiting = tm.get_task(&item.id).unwrap().unwrap();
+        assert_eq!((waiting.state.as_str(), waiting.progress_pct), ("paused", 25.));
+        assert!(!waiting.has_measured_progress());
+        tm.resume_task(&item.id).unwrap();
+        assert!(tm.get_task(&item.id).unwrap().unwrap().has_measured_progress());
+        tm.cancel_task(&item.id).unwrap();
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(!tm.update_task_progress_for_attempt(&item.id, 1, "completed", 100., None, None).unwrap());
+        assert!(tm.cancel_flags.lock().unwrap().is_empty());
+        assert!(tm.pause_flags.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_all_preserves_partial_and_interrupted_outcomes_and_a_running_repair() {
+        let (tm, dir) = temp_manager();
+        let enqueue = |kind: &str| tm.enqueue_task(kind, "analysis", vec![], 2, "cpu", serde_json::json!({})).unwrap();
+        let partial = enqueue("ocr_watermark_analysis");
+        let interrupted = enqueue("semantic_embedding_index");
+        tm.register_control_flags(&partial.id);
+        assert!(tm.update_task_progress_for_attempt(&partial.id, 1, "partial", 100., None, Some("1 failed")).unwrap());
+        assert!(tm.get_task(&partial.id).unwrap().unwrap().completed_at.is_some());
+        assert_eq!(tm.reconcile_interrupted_tasks_on_launch().unwrap(), 1);
+        let repair = enqueue("video_repair");
+        let (repair_cancel, _) = tm.register_control_flags(&repair.id);
+        assert!(repair.is_controllable());
+        tm.pause_task(&repair.id).unwrap();
+        assert!(!tm.begin_single_repair(&repair.id, 1).unwrap());
+        tm.resume_task(&repair.id).unwrap();
+        assert!(tm.begin_single_repair(&repair.id, 1).unwrap());
+        let live = tm.get_task(&repair.id).unwrap().unwrap();
+        assert!(!live.is_controllable() && !live.has_measured_progress());
+        assert!(tm.pause_task(&repair.id).is_err());
+        assert!(tm.cancel_task(&repair.id).is_err());
+        let queued = enqueue("video_repair");
+        let (queued_cancel, _) = tm.register_control_flags(&queued.id);
+        assert_eq!(tm.cancel_all_tasks().unwrap(), 1);
+        assert!(queued_cancel.load(Ordering::Relaxed));
+        assert!(!repair_cancel.load(Ordering::Relaxed));
+        assert!(tm.begin_single_repair(&queued.id, 1).is_err());
+        assert_eq!(tm.cancel_all_tasks().unwrap(), 0);
+        for (id, state) in [(&partial.id, "partial"), (&interrupted.id, "interrupted")] {
+            tm.update_task_progress(id, "running", 20., None, None).unwrap();
+            assert_eq!(tm.get_task(id).unwrap().unwrap().state, state);
+        }
+        assert!(tm.cancel_task(&partial.id).is_err());
+        assert!(tm.update_task_progress_for_attempt(&repair.id, 1, "completed", 100., None, None).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

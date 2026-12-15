@@ -185,7 +185,7 @@ impl MediaShackApp {
         let active_tasks_cnt = tu
             .tasks
             .iter()
-            .filter(|t| matches!(t.state.as_str(), "queued" | "running" | "paused"))
+            .filter(|t| t.is_controllable())
             .count();
 
         div()
@@ -244,7 +244,7 @@ impl MediaShackApp {
                                             }
                                             this.refresh_tasks_and_cache(cx);
                                         }))
-                                        .child(format!("Stop All ({active_tasks_cnt})")),
+                                        .child(format!("Stop tasks ({active_tasks_cnt})")),
                                 )
                             })
                             .child(modal_btn(
@@ -485,14 +485,13 @@ impl MediaShackApp {
                                 let tid_r = t.id.clone();
                                 let tid_c = t.id.clone();
                                 let is_paused = t.state == "paused";
-                                let is_active =
-                                    matches!(t.state.as_str(), "queued" | "running" | "paused");
+                                let can_control = t.is_controllable();
                                 let is_recoverable = matches!(
                                     t.state.as_str(),
-                                    "failed" | "interrupted" | "canceled"
+                                    "failed" | "partial" | "interrupted" | "canceled"
                                 );
                                 let is_error_state =
-                                    matches!(t.state.as_str(), "failed" | "interrupted");
+                                    matches!(t.state.as_str(), "failed" | "partial" | "interrupted");
                                 let is_library_task = t.task_type.contains("scan_library")
                                     || t.category == "scan"
                                     || t.category == "catalog";
@@ -531,10 +530,11 @@ impl MediaShackApp {
                                                 div()
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(Palette::text())
-                                                    .child(format!(
-                                                        "{} [{}] · {:.0}%",
-                                                        t.display_name(), t.state, t.progress_pct
-                                                    )),
+                                                    .child(if t.has_measured_progress() {
+                                                        format!("{} [{}] · {:.0}%", t.display_name(), t.state, t.progress_pct)
+                                                    } else {
+                                                        format!("{} [{}]", t.display_name(), t.state)
+                                                    }),
                                             )
                                             .when_some(t.throughput_label.as_ref().filter(|_| !is_recoverable), |d2, lbl| {
                                                 d2.child(
@@ -555,7 +555,8 @@ impl MediaShackApp {
                                                 )
                                             }),
                                     )
-                                    .when(is_active, |d| {
+                                    .when(t.is_active() && !can_control, |d| d.child("Cannot stop after launch"))
+                                    .when(can_control, |d| {
                                         d.child(
                                             div()
                                                 .flex()

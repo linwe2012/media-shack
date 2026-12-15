@@ -18,6 +18,16 @@ export function isLiveTask(task: TaskRecord): boolean {
   return ['running', 'queued', 'paused'].includes(task.state);
 }
 
+export function canControlTask(task: TaskRecord): boolean {
+  return isLiveTask(task) && !(task.task_type === "video_repair" && task.state === "running");
+}
+
+export function taskPercent(task: TaskRecord): number | null {
+  if (task.state !== "running" || !(task.progress_pct > 0)
+      || ["scan_library_root", "duplicate_scan", "video_repair"].includes(task.task_type)) return null;
+  return Math.min(100, Math.round(task.progress_pct));
+}
+
 export function isPreviewConversion(task: TaskRecord): boolean {
   return task.task_type === 'cache_encryption_migration';
 }
@@ -42,7 +52,7 @@ export function taskName(task: TaskRecord): string {
   const labels: Record<string, string> = {
     duplicate_scan: 'Find duplicates', duplicate_similarity_scan: 'Find duplicates',
     scan_library: 'Scan library', scan_library_root: 'Scan library',
-    integrity_verify: 'Verify file integrity', verify_integrity_batch: 'Verify file integrity',
+    integrity_verify: 'Verify file integrity', verify_integrity_batch: 'Verify file integrity', integrity_verification: 'Verify file integrity',
     ocr_watermark_analysis: 'Read text and watermarks', semantic_embedding_index: 'Index semantic search',
     video_repair: 'Repair video', face_grouping: 'Group faces', face_analysis: 'Group faces',
   };

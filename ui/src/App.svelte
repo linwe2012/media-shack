@@ -39,7 +39,7 @@
   import { chromeState, clearMessages, dismissMessage, markAllMessagesRead } from './chrome/chrome.svelte';
   import { emitAppEvent } from './chrome/events';
   import { settingsView } from './settings-view.svelte';
-  import { isLiveTask, isPreviewConversion, taskName, tasksView } from './tasks-view.svelte';
+  import { canControlTask, isLiveTask, isPreviewConversion, taskName, taskPercent, tasksView } from './tasks-view.svelte';
   import type { BackgroundTaskPolicy } from './tasks-view.svelte';
   import { MODES } from './chrome/modes';
 
@@ -108,7 +108,8 @@
     }
     return rows;
   });
-  const bgControllable = $derived(bgManagedTasks.length > 1);
+  const bgControllableCount = $derived(bgManagedTasks.filter(canControlTask).length);
+  const bgControllable = $derived(bgControllableCount > 1);
   const bgRunningCount = $derived(
     bgLocalTasks.length
     + bgManagedTasks.filter((t) => t.state === 'running').length,
@@ -118,7 +119,7 @@
   );
   const bgActiveCount = $derived(bgRunningCount + bgQueuedCount);
   const bgPausedCount = $derived(bgManagedTasks.filter((t) => t.state === 'paused').length);
-  const bgAllPaused = $derived(bgControllable && bgPausedCount === bgManagedTasks.length);
+  const bgAllPaused = $derived(bgControllable && bgPausedCount === bgControllableCount);
   const bgSummaryLabel = $derived.by(() => {
     if (bgRunningCount > 0) {
       return bgQueuedCount > 0
@@ -1294,24 +1295,29 @@
                         </div>
                       {/each}
                       {#each bgManagedTasks as task (task.id)}
+                        {@const percent = taskPercent(task)}
                         <div class="bg-task-item">
                           <div class="bg-task-item-top">
                             <span class="bg-task-item-name truncate" title={taskName(task)}>{taskName(task)}</span>
                             <span class="bg-task-item-actions tabular-nums">
-                              <span class="muted">{task.state === 'queued' ? 'Queued' : task.state === 'paused' ? 'Paused' : Math.round(task.progress_pct) + '%'}</span>
-                              {#if task.state === 'paused'}
-                                <button type="button" class="btn btn-sm btn-ghost" onclick={() => emitAppEvent('ms-task-resume', { taskId: task.id })}>Resume</button>
+                              <span class="muted">{task.state === 'queued' ? 'Queued' : task.state === 'paused' ? 'Paused' : percent === null ? 'Running' : percent + '%'}</span>
+                              {#if canControlTask(task)}
+                                {#if task.state === 'paused'}
+                                  <button type="button" class="btn btn-sm btn-ghost" onclick={() => emitAppEvent('ms-task-resume', { taskId: task.id })}>Resume</button>
+                                {:else}
+                                  <button type="button" class="btn btn-sm btn-ghost" onclick={() => emitAppEvent('ms-task-pause', { taskId: task.id })}>Pause</button>
+                                {/if}
+                                <button type="button" class="btn btn-sm btn-danger-outline" title={isPreviewConversion(task) ? "Stop after the current preview. Retry in Settings to continue." : undefined} onclick={() => emitAppEvent('ms-task-cancel', { taskId: task.id })}>Stop</button>
                               {:else}
-                                <button type="button" class="btn btn-sm btn-ghost" onclick={() => emitAppEvent('ms-task-pause', { taskId: task.id })}>Pause</button>
+                                <span class="muted">Cannot stop after launch</span>
                               {/if}
-                              <button type="button" class="btn btn-sm btn-danger-outline" title={isPreviewConversion(task) ? "Stop after the current preview. Retry in Settings to continue." : undefined} onclick={() => emitAppEvent('ms-task-cancel', { taskId: task.id })}>Stop</button>
                             </span>
                           </div>
-                          {#if isPreviewConversion(task) && task.throughput_label && task.state === 'running'}
+                          {#if task.throughput_label && task.state === 'running'}
                             <div class="check-sub tabular-nums">{task.throughput_label}</div>
                           {/if}
-                          {#if task.progress_pct > 0}
-                            <ProgressBar pct={Math.min(100, task.progress_pct)} height={4} ariaLabel={taskName(task) + ' progress'} className="status-encode-item-bar" />
+                          {#if percent !== null}
+                            <ProgressBar pct={percent} height={4} ariaLabel={taskName(task) + ' progress'} className="status-encode-item-bar" />
                           {/if}
                         </div>
                       {/each}

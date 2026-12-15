@@ -8,7 +8,7 @@ use crate::duplicates::{
     run_full_duplicate_scan_with_progress_controlled, DuplicateGroup, DuplicateProgressCb,
     SimilarioSettings,
 };
-use crate::integrity::{verify_file_integrity, IntegrityCheckRecord};
+use crate::integrity::{verify_file_integrity_with_cancel, IntegrityBatchOutcome, IntegrityCheckRecord};
 use crate::intelligence::{
     download_face_models_with_progress, download_ppocrv6_models_with_progress,
     download_vision_model_with_progress, index_semantic_embeddings, label_face_group,
@@ -851,6 +851,7 @@ pub async fn integrity_verify_files(
     file_keys: Vec<String>,
     full_decode: bool,
 ) -> Result<TaskRecord, String> {
+    if file_keys.is_empty() { return Err("Select at least one file to verify.".into()); }
     let (ffmpeg_opt, ffprobe_opt) = state.service.tool_paths();
     let (task, created) = state.task_manager.enqueue_task_or_get(
         "integrity_verification",
@@ -869,50 +870,49 @@ pub async fn integrity_verify_files(
     let tm = state.task_manager.clone();
     let sched = state.scheduler.clone();
     let tid = task.id.clone();
+    let generation = task.attempt_generation;
 
     let _ = app.emit("tasks_changed", ());
     let worker_app = app.clone();
     tokio::task::spawn_blocking(move || {
         let total = file_keys.len().max(1);
-        let mut out = Vec::new();
-        let mut failures = Vec::new();
+        let mut result = IntegrityBatchOutcome::default();
         let mut last_emit = std::time::Instant::now() - std::time::Duration::from_secs(1);
-        let _ = tm.update_task_progress(&tid, "running", 0.0, Some("Starting integrity check"), None);
+        let _ = tm.update_task_progress_for_attempt(&tid, generation, "running", 0.0, Some("Starting integrity check"), None);
         let _ = worker_app.emit("tasks_changed", ());
         for (i, fk) in file_keys.iter().enumerate() {
             tm.wait_for_budget_or_pause(&sched, Some(&pause), Some(&cancel));
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                let _ = tm.update_task_progress(
+                let _ = tm.update_task_progress_for_attempt(
                     &tid,
+                    generation,
                     "canceled",
                     (i as f64 / total as f64) * 100.0,
                     None,
                     None,
                 );
                 let _ = worker_app.emit("tasks_changed", ());
-                let _ = worker_app.emit("background_task_finished", serde_json::json!({
-                    "task_id": tid,
-                    "task_type": "integrity_verification",
-                    "state": "canceled",
-                    "message": "Integrity verification canceled"
-                }));
                 return;
             }
-            match verify_file_integrity(
+            match verify_file_integrity_with_cancel(
                 &db,
                 ffmpeg_opt.as_deref(),
                 ffprobe_opt.as_deref(),
                 fk,
                 full_decode,
+                None,
+                None,
+                Some(&cancel),
             ) {
-                Ok(rec) => out.push(rec),
-                Err(err) => failures.push(format!("{fk}: {err}")),
+                Ok(rec) => result.observe(Ok(&rec.status)),
+                Err(err) => result.observe(Err(&err)),
             }
-            let _ = tm.update_task_progress(
+            let _ = tm.update_task_progress_for_attempt(
                 &tid,
+                generation,
                 "running",
                 ((i + 1) as f64 / total as f64) * 100.0,
-                Some(&format!("{}/{} verified", i + 1, total)),
+                Some(&format!("{}/{} checked", i + 1, total)),
                 None,
             );
             if last_emit.elapsed() >= std::time::Duration::from_millis(500) || i + 1 == total {
@@ -920,40 +920,27 @@ pub async fn integrity_verify_files(
                 let _ = worker_app.emit("tasks_changed", ());
             }
         }
-        let terminal_state = if !failures.is_empty() && out.is_empty() {
-            "failed"
-        } else if !failures.is_empty() {
-            "partial"
-        } else {
-            "completed"
-        };
-        let summary_err = if failures.is_empty() {
-            None
-        } else {
-            Some(format!(
-                "{} verified, {} failed (first: {})",
-                out.len(),
-                failures.len(),
-                failures[0]
-            ))
-        };
-        let _ = tm.update_task_progress(
+        let (terminal_state, summary) = result.result();
+        let recorded = tm.update_task_progress_for_attempt(
             &tid,
+            generation,
             terminal_state,
             100.0,
-            Some(&format!("{} verified, {} failed", out.len(), failures.len())),
-            summary_err.as_deref(),
+            Some(&summary),
+            (terminal_state != "completed").then_some(summary.as_str()),
         );
         let _ = worker_app.emit("tasks_changed", ());
+        // Stop or a newer attempt owns this row. Never announce a late
+        // success, including from a final uninterruptible inference call.
+        if recorded != Ok(true) { return; }
         let _ = worker_app.emit("background_task_finished", serde_json::json!({
             "task_id": tid,
             "task_type": "integrity_verification",
             "state": terminal_state,
-            "succeeded": out.len(),
-            "failed": failures.len(),
-            "message": summary_err.unwrap_or_else(|| format!("{} files verified", out.len()))
+            "succeeded": result.valid,
+            "failed": result.errors + result.flagged,
+            "message": summary
         }));
-        let _ = out;
     });
     Ok(task)
 }
@@ -1038,20 +1025,16 @@ pub async fn repair_execute(
     let sched = state.scheduler.clone();
     let tid = task.id.clone();
 
+    let _ = app.emit("tasks_changed", ());
     tokio::task::spawn_blocking(move || {
-        tm.wait_for_budget_or_pause(&sched, Some(&pause), Some(&cancel));
-        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            let _ = tm.update_task_progress(&tid, "canceled", 0.0, None, None);
-            let _ = app.emit("tasks_changed", ());
-            return Err("Video repair canceled.".to_string());
+        loop {
+            tm.wait_for_budget_or_pause(&sched, Some(&pause), Some(&cancel));
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = app.emit("tasks_changed", ());
+                return Err("Video repair canceled before launch.".to_string());
+            }
+            if tm.begin_single_repair(&tid, task.attempt_generation)? { break; }
         }
-        let _ = tm.update_task_progress(
-            &tid,
-            "running",
-            15.0,
-            Some("Diagnosing & recovering…"),
-            None,
-        );
         let _ = app.emit("tasks_changed", ());
         let res = repair_damaged_video(
             &db,
@@ -1062,11 +1045,6 @@ pub async fn repair_execute(
             output_dir.as_deref().map(Path::new),
             source_file_key.as_deref(),
         );
-        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            let _ = tm.update_task_progress(&tid, "canceled", 0.0, None, None);
-            let _ = app.emit("tasks_changed", ());
-            return Err("Video repair canceled.".to_string());
-        }
         match &res {
             Ok(r) => {
                 let _ =
@@ -1278,6 +1256,7 @@ pub async fn ocr_analyze_files(
     let tm = state.task_manager.clone();
     let sched = state.scheduler.clone();
     let tid = task.id.clone();
+    let generation = task.attempt_generation;
 
     let _ = app.emit("tasks_changed", ());
     let worker_app = app.clone();
@@ -1286,33 +1265,29 @@ pub async fn ocr_analyze_files(
         let mut all = Vec::new();
         let mut failures = Vec::new();
         let mut last_emit = std::time::Instant::now() - std::time::Duration::from_secs(1);
-        let _ = tm.update_task_progress(&tid, "running", 0.0, Some("Starting OCR"), None);
+        let _ = tm.update_task_progress_for_attempt(&tid, generation, "running", 0.0, Some("Starting OCR"), None);
         let _ = worker_app.emit("tasks_changed", ());
         for (i, fk) in file_keys.iter().enumerate() {
             tm.wait_for_budget_or_pause(&sched, Some(&pause), Some(&cancel));
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                let _ = tm.update_task_progress(
+                let _ = tm.update_task_progress_for_attempt(
                     &tid,
+                    generation,
                     "canceled",
                     (i as f64 / total as f64) * 100.0,
                     None,
                     None,
                 );
                 let _ = worker_app.emit("tasks_changed", ());
-                let _ = worker_app.emit("background_task_finished", serde_json::json!({
-                    "task_id": tid,
-                    "task_type": "ocr_watermark_analysis",
-                    "state": "canceled",
-                    "message": "OCR & watermark analysis canceled"
-                }));
                 return;
             }
             match run_ocr_and_watermark_analysis(&db, &ff, fk) {
                 Ok(mut dets) => all.append(&mut dets),
                 Err(err) => failures.push(format!("{fk}: {err}")),
             }
-            let _ = tm.update_task_progress(
+            let _ = tm.update_task_progress_for_attempt(
                 &tid,
+                generation,
                 "running",
                 ((i + 1) as f64 / total as f64) * 100.0,
                 Some(&format!("{}/{} OCR", i + 1, total)),
@@ -1341,14 +1316,18 @@ pub async fn ocr_analyze_files(
                 failures[0]
             ))
         };
-        let _ = tm.update_task_progress(
+        let recorded = tm.update_task_progress_for_attempt(
             &tid,
+            generation,
             terminal_state,
             100.0,
             Some(&format!("{} detections, {} failed", all.len(), failures.len())),
             summary_err.as_deref(),
         );
         let _ = worker_app.emit("tasks_changed", ());
+        // Stop or a newer attempt owns this row. Never announce a late
+        // success, including from a final uninterruptible inference call.
+        if recorded != Ok(true) { return; }
         let _ = worker_app.emit("background_task_finished", serde_json::json!({
             "task_id": tid,
             "task_type": "ocr_watermark_analysis",
@@ -1522,6 +1501,7 @@ pub async fn semantic_index_files(
     let tm = state.task_manager.clone();
     let sched = state.scheduler.clone();
     let tid = task.id.clone();
+    let generation = task.attempt_generation;
 
     let _ = app.emit("tasks_changed", ());
     let worker_app = app.clone();
@@ -1530,33 +1510,29 @@ pub async fn semantic_index_files(
         let mut count = 0usize;
         let mut failures = Vec::new();
         let mut last_emit = std::time::Instant::now() - std::time::Duration::from_secs(1);
-        let _ = tm.update_task_progress(&tid, "running", 0.0, Some("Starting semantic indexing"), None);
+        let _ = tm.update_task_progress_for_attempt(&tid, generation, "running", 0.0, Some("Starting semantic indexing"), None);
         let _ = worker_app.emit("tasks_changed", ());
         for (i, fk) in file_keys.iter().enumerate() {
             tm.wait_for_budget_or_pause(&sched, Some(&pause), Some(&cancel));
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                let _ = tm.update_task_progress(
+                let _ = tm.update_task_progress_for_attempt(
                     &tid,
+                    generation,
                     "canceled",
                     (i as f64 / total as f64) * 100.0,
                     None,
                     None,
                 );
                 let _ = worker_app.emit("tasks_changed", ());
-                let _ = worker_app.emit("background_task_finished", serde_json::json!({
-                    "task_id": tid,
-                    "task_type": "semantic_embedding_index",
-                    "state": "canceled",
-                    "message": "Semantic indexing canceled"
-                }));
                 return;
             }
             match index_semantic_embeddings(&db, &ff, fk) {
                 Ok(n) => count += n,
                 Err(err) => failures.push(format!("{fk}: {err}")),
             }
-            let _ = tm.update_task_progress(
+            let _ = tm.update_task_progress_for_attempt(
                 &tid,
+                generation,
                 "running",
                 ((i + 1) as f64 / total as f64) * 100.0,
                 Some(&format!("{}/{} indexed", i + 1, total)),
@@ -1584,14 +1560,18 @@ pub async fn semantic_index_files(
                 failures[0]
             ))
         };
-        let _ = tm.update_task_progress(
+        let recorded = tm.update_task_progress_for_attempt(
             &tid,
+            generation,
             terminal_state,
             100.0,
             Some(&format!("{count} vectors, {} failed", failures.len())),
             summary_err.as_deref(),
         );
         let _ = worker_app.emit("tasks_changed", ());
+        // Stop or a newer attempt owns this row. Never announce a late
+        // success, including from a final uninterruptible inference call.
+        if recorded != Ok(true) { return; }
         let _ = worker_app.emit("background_task_finished", serde_json::json!({
             "task_id": tid,
             "task_type": "semantic_embedding_index",
@@ -1678,6 +1658,7 @@ pub async fn faces_run_grouping(
     app: tauri::AppHandle,
     file_keys: Vec<String>,
 ) -> Result<usize, String> {
+    if file_keys.is_empty() { return Err("Choose at least one video to group faces.".into()); }
     let (ffmpeg_opt, _) = state.service.tool_paths();
     let ff = ffmpeg_opt.ok_or_else(|| "FFmpeg not configured.".to_string())?;
     let task = state.task_manager.enqueue_task(
@@ -1694,43 +1675,45 @@ pub async fn faces_run_grouping(
     let sched = state.scheduler.clone();
     let tid = task.id.clone();
 
+    let _ = app.emit("tasks_changed", ());
     tokio::task::spawn_blocking(move || {
-        tm.wait_for_budget_or_pause(&sched, Some(&pause), Some(&cancel));
-        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            let _ = tm.update_task_progress(&tid, "canceled", 0.0, None, None);
-            let _ = app.emit("tasks_changed", ());
-            return Err("Face grouping canceled.".to_string());
-        }
-        let _ = tm.update_task_progress(
-            &tid,
-            "running",
-            15.0,
-            Some("Detecting & grouping faces…"),
-            None,
-        );
-        let _ = app.emit("tasks_changed", ());
-        let res = run_face_grouping_for_files(&db, &ff, &file_keys);
-        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            let _ = tm.update_task_progress(&tid, "canceled", 0.0, None, None);
-            let _ = app.emit("tasks_changed", ());
-            return Err("Face grouping canceled.".to_string());
-        }
-        match &res {
-            Ok(n) => {
-                let _ = tm.update_task_progress(
-                    &tid,
-                    "completed",
-                    100.0,
-                    Some(&format!("{n} observations")),
-                    None,
-                );
+        // Same cooperative file boundary as tab grouping. A Stop does not
+        // undo observations that were already saved for earlier files.
+        let generation = task.attempt_generation;
+        let mut observations = 0usize;
+        let mut last_emit = std::time::Instant::now();
+        let total = file_keys.len();
+        for (idx, key) in file_keys.iter().enumerate() {
+            tm.wait_for_budget_or_pause(&sched, Some(&pause), Some(&cancel));
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = app.emit("tasks_changed", ());
+                return Err("Face grouping stopped. Saved observations were kept.".into());
             }
-            Err(e) => {
-                let _ = tm.update_task_progress(&tid, "failed", 0.0, None, Some(e));
+            let pct = idx as f64 * 100.0 / total as f64;
+            let label = format!("Checking video {} of {total}", idx + 1);
+            if !tm.update_task_progress_for_attempt(&tid, generation, "running", pct, Some(&label), None)? {
+                return Err("Face grouping is no longer active.".into());
+            }
+            if idx == 0 || last_emit.elapsed().as_millis() >= 500 {
+                let _ = app.emit("tasks_changed", ());
+                last_emit = std::time::Instant::now();
+            }
+            match run_face_grouping_for_files(&db, &ff, std::slice::from_ref(key)) {
+                Ok(n) => observations += n,
+                Err(err) => {
+                    let _ = tm.update_task_progress_for_attempt(&tid, generation, "failed", pct, None, Some(&err));
+                    let _ = app.emit("tasks_changed", ());
+                    return Err(err);
+                }
             }
         }
+        let applied = tm.update_task_progress_for_attempt(
+            &tid, generation, "completed", 100.0,
+            Some(&format!("{observations} observations")), None,
+        )?;
         let _ = app.emit("tasks_changed", ());
-        res
+        if !applied { return Err("Face grouping stopped. Saved observations were kept.".into()); }
+        Ok(observations)
     })
     .await
     .map_err(|e| e.to_string())?

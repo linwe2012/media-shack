@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tasksView, taskName, isPreviewConversion } from './tasks-view.svelte';
+  import { tasksView, taskName, canControlTask, isLiveTask, isPreviewConversion, taskPercent } from './tasks-view.svelte';
   import type { ResourceBudgets } from './tasks-view.svelte';
   import { emitAppEvent as emit } from './chrome/events';
 
@@ -11,7 +11,7 @@
     return mb >= 1024 ? `${(mb / 1024).toFixed(mb % 1024 === 0 ? 0 : 1)} GB` : `${mb} MB`;
   }
   const activeTasksCount = $derived(
-    tasksView.tasks.filter((t) => ['queued', 'running', 'paused'].includes(t.state)).length,
+    tasksView.tasks.filter(canControlTask).length,
   );
 
   function recoveryWorkspaceFor(task: { task_type: string; category: string }): string {
@@ -112,7 +112,7 @@
     <div class="inline-row" style="justify-content:space-between;align-items:center;margin-bottom:8px;">
       <h3 style="margin:0;">Background Tasks</h3>
       {#if activeTasksCount > 0}
-        <button id="btn-stop-all-tasks" class="btn btn-danger-outline btn-sm" type="button" onclick={() => emit('ms-task-cancel-all')}>Stop All ({activeTasksCount})</button>
+        <button id="btn-stop-all-tasks" class="btn btn-danger-outline btn-sm" type="button" onclick={() => emit('ms-task-cancel-all')}>Stop tasks ({activeTasksCount})</button>
       {/if}
     </div>
     {#if tasksView.actionMessage}
@@ -128,9 +128,10 @@
         <thead><tr><th>Task</th><th>Category</th><th>Priority</th><th>State</th><th>Progress / Throughput</th><th>Controls</th></tr></thead>
         <tbody>
           {#each tasksView.tasks as task (task.id)}
-            {@const isStoppable = ['queued', 'running', 'paused'].includes(task.state)}
-            {@const isRecoverable = ['failed', 'interrupted', 'canceled'].includes(task.state)}
-            {@const isErrorState = task.state === 'failed' || task.state === 'interrupted'}
+            {@const isStoppable = canControlTask(task)}
+            {@const percent = taskPercent(task)}
+            {@const isRecoverable = ['failed', 'partial', 'interrupted', 'canceled'].includes(task.state)}
+            {@const isErrorState = ['failed', 'partial', 'interrupted'].includes(task.state)}
             {@const detail = taskDetailMessage(task)}
             <tr>
               <td>{taskName(task)}</td>
@@ -140,7 +141,7 @@
                 <strong style={isErrorState ? 'color:var(--err);' : ''}>{task.state}</strong>
                 {#if detail}<div style={isErrorState ? 'color:var(--err);font-size:11.5px;' : 'font-size:11.5px;'} class:muted={!isErrorState}>{detail}</div>{/if}
               </td>
-              <td>{Math.round(task.progress_pct)}% {#if task.throughput_label && (!isRecoverable || !isPreviewConversion(task))}· {task.throughput_label}{/if}</td>
+              <td>{#if percent !== null}{percent}%{/if}{#if task.throughput_label && !isRecoverable}{percent !== null ? ' · ' : ''}{task.throughput_label}{/if}</td>
               <td>
                 {#if isStoppable}
                   {#if task.state === 'paused'}
@@ -149,6 +150,8 @@
                     <button class="btn btn-ghost btn-sm" data-tpause={task.id} type="button" title="Pause task" onclick={() => emit('ms-task-pause', { taskId: task.id })}>Pause</button>
                   {/if}
                   <button class="btn btn-danger-outline btn-sm" data-tcancel={task.id} type="button" title="Stop and cancel task" onclick={() => emit('ms-task-cancel', { taskId: task.id })}>Stop</button>
+                {:else if isLiveTask(task)}
+                  <span class="muted">Cannot stop after launch</span>
                 {:else if isRecoverable}
                   <span class="muted" style="font-size:11.5px;">Re-run in {recoveryWorkspaceFor(task)}</span>
                 {:else}
