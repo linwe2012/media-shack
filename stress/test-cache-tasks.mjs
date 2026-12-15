@@ -145,6 +145,7 @@ async function verify(width, height) {
       if (f.items.length) assert.deepEqual(f.items, ["Downloading FFmpeg", "Encrypting preview cache"]);
       if (f.checked.length) assert.ok(f.checked.every(Boolean) && f.disabled.every(Boolean));
     }
+    assert.equal(await popup.getByText(/Running now|Last ran: Never/).count(), 0);
     const row = popup.locator(".bg-task-item").filter({ hasText: "Encrypting preview cache" });
     assert.equal(await popup.locator(".bg-task-item").filter({ hasText: "Downloading FFmpeg" }).getByRole("button").count(), 0);
     await row.getByRole("button", { name: "Pause", exact: true }).click();
@@ -157,6 +158,8 @@ async function verify(width, height) {
     await settings();
     const privacyRow = page.locator(".settings-toggle-stack").filter({ has: privacy });
     await privacyRow.getByText("Temporary fixture read error").waitFor();
+    assert.equal(await page.locator(".settings-toggle-stack [role=alert]").count(), 1);
+
     if (process.env.MS_SHOT_DIR) {
       await privacy.scrollIntoViewIfNeeded();
       await page.screenshot({ path: process.env.MS_SHOT_DIR + "/privacy-" + width + ".png" });
@@ -171,10 +174,12 @@ async function verify(width, height) {
     await tray.click();
     await popup.locator(".bg-task-item").filter({ hasText: "Decrypting preview cache" }).getByRole("button", { name: "Stop", exact: true }).click();
     await tray.click();
-    await privacyRow.getByText(/previous setting/).waitFor();
+    const cacheRow = page.locator(".settings-toggle-stack").filter({ has: cache });
+    await cacheRow.getByText(/previous setting/).waitFor();
     await page.evaluate(() => { window.cacheLab.failWrite = true; });
-    await privacyRow.getByRole("button", { name: "Retry" }).click();
-    await privacyRow.getByText("Error: Fixture key unavailable").waitFor();
+    await cacheRow.getByRole("button", { name: "Retry" }).click();
+    await cacheRow.getByText("Error: Fixture key unavailable").waitFor();
+    assert.equal(await page.locator(".settings-toggle-stack [role=alert]").count(), 1);
     assert.deepEqual((await sample()).checked, [false, false]);
     assert.equal(await writes(), 4);
     assert.equal(await page.getByText(/Background generation is independent|cache encryption migration \(cache\)|Loading tab/i).count(), 0);

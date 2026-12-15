@@ -19,6 +19,7 @@ pub struct TasksUiState {
     pub refresh_again: bool,
     pub stats_refreshing: bool,
     pub encryption_saving: bool,
+    pub encryption_from_privacy: bool,
     pub checking_conversion: bool,
     pub encryption_error: Option<String>,
     pub budgets: Option<ResourceBudgets>,

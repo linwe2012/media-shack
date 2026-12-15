@@ -68,6 +68,9 @@
     }
     return opts;
   });
+  // These two entry points share one scrolling page. Keep a single live
+  // region and retry action beside the switch the user actually operated.
+  let encryptionOrigin = $state("cache");
   const conversion = $derived(previewConversion());
   const conversionBusy = $derived(Boolean(conversion && isLiveTask(conversion)));
   const savingEncryption = $derived(settingsView.cacheBusyId === 'encrypt_image_caches');
@@ -84,29 +87,34 @@
         id={'st-' + place + '-encrypt-images'}
         variant="row"
         title="Encrypt preview cache"
-        subtitle="Protect saved thumbnails, storyboards, analysis frames and 480p preview clips on this device."
+        subtitle={place === 'cache' ? 'Protect saved thumbnails, storyboards, analysis frames and 480p preview clips on this device.' : undefined}
         checked={enabled}
         disabled={encryptionLocked}
         deferChange
-        onchange={(enabled) => emit('ms-settings-cache-toggle', { id: 'encrypt_image_caches', enabled })}
+        onchange={(enabled) => {
+          encryptionOrigin = place;
+          emit('ms-settings-cache-toggle', { id: 'encrypt_image_caches', enabled });
+        }}
       />
-      {#if savingEncryption}
-        <div role="status" class="check-sub">Saving preview setting…</div>
-      {:else if tasksView.refreshError || !tasksView.loaded}
-        <div role="status" class="check-sub">{tasksView.refreshError || 'Checking preview cache…'}</div>
-      {:else if conversionBusy && conversion}
-        <div role="status" class="check-sub tabular-nums">{previewStatus(conversion)}</div>
-      {:else if settingsView.encryptionError || retry}
-        <div role="alert" class="check-sub" style="color:var(--err);overflow-wrap:anywhere">
-          {settingsView.encryptionError || (conversion ? previewStatus(conversion) : '')}
-          {#if retry}
-            <button type="button" class="btn btn-ghost btn-sm" disabled={encryptionLocked}
-              onclick={() => emit('ms-settings-cache-toggle', { id: 'encrypt_image_caches', enabled, retry: true })}>Retry</button>
-          {/if}
-        </div>
+      {#if place === encryptionOrigin}
+        {#if savingEncryption}
+          <div role="status" class="check-sub">Saving preview setting…</div>
+        {:else if tasksView.refreshError || !tasksView.loaded}
+          <div role="status" class="check-sub">{tasksView.refreshError || 'Checking preview cache…'}</div>
+        {:else if conversionBusy && conversion}
+          <div role="status" class="check-sub tabular-nums">{previewStatus(conversion)}</div>
+        {:else if settingsView.encryptionError || retry}
+          <div role="alert" class="check-sub" style="color:var(--err);overflow-wrap:anywhere">
+            {settingsView.encryptionError || (conversion ? previewStatus(conversion) : '')}
+            {#if retry}
+              <button type="button" class="btn btn-ghost btn-sm" disabled={encryptionLocked}
+                onclick={() => emit('ms-settings-cache-toggle', { id: 'encrypt_image_caches', enabled, retry: true })}>Retry</button>
+            {/if}
+          </div>
+        {/if}
       {/if}
     </div>
-  {:else}
+  {:else if place === 'privacy'}
     <div class="settings-empty-inline">{settingsView.cacheLoading ? 'Loading preview settings…' : 'Preview settings unavailable. Refresh Cache Management to try again.'}</div>
   {/if}
 {/snippet}

@@ -11,10 +11,10 @@ use gpui_kit::*;
 
 fn format_bg_last_run(ts_secs: Option<i64>, running_now: bool) -> String {
     if running_now {
-        return "Running now".to_string();
+        return String::new();
     }
     let Some(ts) = ts_secs.filter(|&v| v > 0) else {
-        return "Last ran: Never".to_string();
+        return String::new();
     };
     let now = Utc::now().timestamp();
     let diff = (now - ts).max(0);
@@ -882,6 +882,7 @@ impl MediaShackApp {
                                                                     .child(
                                                                         div()
                                                                             .id(SharedString::from(format!("bg-t-st-{}", t.id)))
+                                                                            .when(t.is_preview_conversion(), |el| el.tooltip(shell_tooltip("Stop after the current preview. Retry in Settings to continue.")))
                                                                             .px(px(6.0))
                                                                             .py(px(2.0))
                                                                             .rounded(px(5.0))
@@ -1005,13 +1006,13 @@ impl MediaShackApp {
                                                                     .truncate()
                                                                     .child(desc),
                                                             )
-                                                            .child(
+                                                            .when(!last_run_lbl.is_empty(), |el| el.child(
                                                                 div()
                                                                     .text_size(px(10.0))
                                                                     .text_color(Palette::muted())
                                                                     .truncate()
                                                                     .child(last_run_lbl),
-                                                            ),
+                                                            )),
                                                     )
                                                     .child(
                                                         div()
@@ -1025,7 +1026,7 @@ impl MediaShackApp {
                                                                     cx.notify();
                                                                 })))
                                                             })
-                                                            .when(enabled, |d| {
+                                                            .when(enabled && (paused || running_now), |d| {
                                                                 d.child(
                                                                     div()
                                                                         .id(SharedString::from(format!("bg-pol-pause-{key}")))

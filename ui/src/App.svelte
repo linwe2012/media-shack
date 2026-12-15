@@ -164,7 +164,7 @@
   }
 
   function formatBgLastRun(key: 'previews' | 'probing' | 'analysis' | 'ocr' | 'scan', runningNow: boolean): string {
-    if (runningNow) return 'Running now';
+    if (runningNow) return '';
     let best = chromeState.bgLastRunAt[key] ?? 0;
     for (const t of tasksView.tasks) {
       if (taskGroupForManagedTask(t.task_type, t.category) === key) {
@@ -172,7 +172,7 @@
         if (ts > best) best = ts;
       }
     }
-    if (!best) return 'Last ran: Never';
+    if (!best) return '';
     const now = Math.floor(Date.now() / 1000);
     const diff = Math.max(0, now - best);
     const d = new Date(best * 1000);
@@ -1304,7 +1304,7 @@
                               {:else}
                                 <button type="button" class="btn btn-sm btn-ghost" onclick={() => emitAppEvent('ms-task-pause', { taskId: task.id })}>Pause</button>
                               {/if}
-                              <button type="button" class="btn btn-sm btn-danger-outline" onclick={() => emitAppEvent('ms-task-cancel', { taskId: task.id })}>Stop</button>
+                              <button type="button" class="btn btn-sm btn-danger-outline" title={isPreviewConversion(task) ? "Stop after the current preview. Retry in Settings to continue." : undefined} onclick={() => emitAppEvent('ms-task-cancel', { taskId: task.id })}>Stop</button>
                             </span>
                           </div>
                           {#if isPreviewConversion(task) && task.throughput_label && task.state === 'running'}
@@ -1333,13 +1333,15 @@
                             <span class="bg-state-pill" class:is-running={enabled && !paused && isRunningNow} class:is-paused={enabled && paused} class:is-disabled={!enabled}>{!enabled ? 'Disabled' : paused ? 'Paused' : isRunningNow ? 'Running' : isQueuedNow ? 'Queued' : 'Idle'}</span>
                           </div>
                           <div class="bg-policy-desc truncate">{item.desc}</div>
-                          <div class="bg-policy-desc truncate" style="font-size:10px;opacity:0.8;">{formatBgLastRun(item.key, isRunningNow)}</div>
+                          {#if formatBgLastRun(item.key, isRunningNow)}
+                            <div class="bg-policy-desc truncate" style="font-size:10px;opacity:0.8;">{formatBgLastRun(item.key, isRunningNow)}</div>
+                          {/if}
                         </div>
                         <div class="bg-policy-controls">
                           {#if item.key === 'previews' && chromeState.posterWarming}
                             <button type="button" class="btn btn-sm btn-danger-outline" onclick={() => emitAppEvent('ms-bg-stop-category', { category: 'previews' })}>Stop</button>
                           {/if}
-                          {#if enabled}
+                          {#if enabled && (paused || isRunningNow || isQueuedNow)}
                             <button type="button" class="btn btn-sm btn-ghost" onclick={() => updateBgPolicy({ [item.pausedKey]: !paused })}>{paused ? 'Resume' : 'Pause'}</button>
                           {/if}
                           <input

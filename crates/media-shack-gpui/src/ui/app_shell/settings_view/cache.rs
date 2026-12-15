@@ -9,7 +9,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 impl MediaShackApp {
-    fn change_preview_encryption(&mut self, next: bool, retry: bool, cx: &mut Context<Self>) {
+    fn change_preview_encryption(&mut self, next: bool, retry: bool, from_privacy: bool, cx: &mut Context<Self>) {
         let Some(overview) = &self.settings.cache_overview else { return; };
         let enabled = overview.preferences.encrypt_image_caches;
         let tasks = &mut self.tasks_ui;
@@ -22,6 +22,7 @@ impl MediaShackApp {
             return;
         }
         tasks.encryption_saving = true;
+        tasks.encryption_from_privacy = from_privacy;
         tasks.encryption_error = None;
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
@@ -89,23 +90,29 @@ impl SettingsView {
             (false, String::new())
         };
         let can_retry = retry.is_some() && can_change;
+        // The two switches share a setting on one page. Only the originating
+        // row should present progress, errors or a recovery action.
+        let privacy = place == "privacy";
+        let show_detail = !detail.is_empty() && privacy == tasks.encryption_from_privacy;
         let id = if place == "privacy" { "st-privacy-encrypt-images" } else { "st-cache-encrypt-images" };
         div().flex().flex_col().gap(px(4.)).py(px(7.)).child(
             switch_row(id, "Encrypt preview cache", enabled, can_change)
                 .when(can_change, |row| row.on_click(self.app_listener_shell(cx, move |app, _, _, cx| {
-                    app.change_preview_encryption(!enabled, false, cx);
+                    app.change_preview_encryption(!enabled, false, privacy, cx);
                 })))
                 .child(div().flex().flex_col().flex_1().min_w_0().gap(px(2.)).text_xs()
                     .child("Encrypt preview cache")
-                    .child(div().text_color(Palette::muted()).child("Protect saved thumbnails, storyboards, analysis frames and 480p preview clips on this device.")))
+                    .when(!privacy, |el| el.child(div().text_color(Palette::muted())
+                        .child("Protect saved thumbnails, storyboards, analysis frames and 480p preview clips on this device."))))
                 .when(ready, |row| row.child(render_toggle_pill(enabled))),
-        ).when(!detail.is_empty(), |row| row.child(
-            div().flex().items_center().gap(px(6.)).text_xs()
+        ).when(show_detail, |row| row.child(
+            div().debug_selector(|| if privacy { "privacy-conversion-status".into() } else { "cache-conversion-status".into() })
+                .flex().items_center().gap(px(6.)).text_xs()
                 .child(div().flex_1().min_w_0().text_color(if error { Palette::danger() } else { Palette::muted() }).child(detail))
                 .when(can_retry, |el| el.child(modal_btn(
                     if place == "privacy" { "privacy-retry-preview-cache" } else { "cache-retry-preview-cache" },
                     "Retry", false,
-                    self.app_listener_shell(cx, move |app, _, _, cx| app.change_preview_encryption(enabled, true, cx)),
+                    self.app_listener_shell(cx, move |app, _, _, cx| app.change_preview_encryption(enabled, true, privacy, cx)),
                 ))),
         ))
     }

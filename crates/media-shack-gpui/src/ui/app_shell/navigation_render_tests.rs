@@ -1160,6 +1160,8 @@ fn native_cache_switch_uses_real_worker_and_one_background_snapshot() {
     let writer = cache_writer(db).unwrap();
     click(cx, "st-privacy-encrypt-images");
     poll(cx, "running");
+    assert!(cx.debug_bounds("privacy-conversion-status").is_some());
+    assert!(cx.debug_bounds("cache-conversion-status").is_none());
     // Repeated pointer/Space and the second entry point cannot start a second operation.
     click(cx, "st-cache-encrypt-images");
     cx.simulate_keystrokes("space");
@@ -1206,6 +1208,8 @@ fn native_cache_switch_uses_real_worker_and_one_background_snapshot() {
         assert!(app.settings.cache_overview.as_ref().unwrap().preferences.encrypt_image_caches);
     });
     assert!(protected.is_file() && !poster.exists());
+    assert!(cx.debug_bounds("privacy-conversion-status").is_none());
+    assert!(cx.debug_bounds("cache-conversion-status").is_some());
     std::fs::rename(&saved, &key).unwrap();
     click(cx, "st-cache-encrypt-images");
     poll(cx, "completed");
