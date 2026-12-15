@@ -14,7 +14,8 @@ use media_shack_lib::intelligence::{
     index_semantic_embeddings, is_face_grouping_enabled, label_face_group, list_face_groups,
     purge_all_biometric_data, review_ocr_detections_batch, run_face_grouping_for_files,
     run_ocr_and_watermark_analysis, save_creator_alias, semantic_media_search,
-    set_face_grouping_enabled,
+    set_face_engine_mode, set_face_grouping_enabled, set_ocr_engine_mode, FACE_MODE_CLASSICAL,
+    OCR_MODE_HEURISTIC_ONLY,
 };
 use media_shack_lib::metadata_interop::{
     discover_exiftool, export_sidecars_for_file, import_sidecar_for_file, sync_os_tags_for_file,
@@ -554,6 +555,16 @@ fn test_metadata_interop_sidecars_exiftool_and_os_tags() {
 
 #[test]
 fn test_integrity_repair_ocr_semantic_faces_and_1000_perf() {
+    exercise_integrity_workflow(false);
+}
+
+#[test]
+#[ignore = "requires network access to download the optional OCR and YuNet/MobileFaceNet models"]
+fn test_integrity_workflow_with_default_downloadable_models() {
+    exercise_integrity_workflow(true);
+}
+
+fn exercise_integrity_workflow(use_downloadable_models: bool) {
     let (ff, fp) = require_tools();
     let dir = TempDir::new().unwrap();
     let lib = dir.path().join("media");
@@ -612,6 +623,13 @@ fn test_integrity_repair_ocr_semantic_faces_and_1000_perf() {
     );
 
     let db = Database::in_memory().unwrap();
+    // This local workflow checks subtitle/watermark extraction and opt-in/purge,
+    // not availability of third-party model hosts. Keep the original model path
+    // as an explicit opt-in test over the very same media and assertions.
+    if !use_downloadable_models {
+        set_ocr_engine_mode(&db, OCR_MODE_HEURISTIC_ONLY).unwrap();
+        set_face_engine_mode(&db, FACE_MODE_CLASSICAL).unwrap();
+    }
     let root = add_library_root(&db, &lib, None, true, vec![], false, 1).unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
     scan_library_root(&db, &root.id, Some(&fp), Some(1), &cancel, None).unwrap();
