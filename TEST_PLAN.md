@@ -184,6 +184,21 @@ instead of 8 MiB total (including 6 MiB of needless original sampling).
 
 ## Package and overnight sign-off
 
+**v0.5.13 workspace navigation and notification checks.** Run the core queue
+test filtered by stale_runtime_write and the mounted GPUI suite filtered by
+mounted_ (queue-benchmark with native test selectors). The regression clicks
+Queue → Playground, completes a delayed scheduler metadata write, and checks
+that the accepted refresh stays on Playground. An explicit return to Transcode
+must keep its existing Queue subview. Run stress/test-mode-notices.mjs against
+the production Svelte build and synthetic IPC at normal and compact sizes.
+Test early/late snapshots, rapid mode changes, real enqueue, overlapping
+notifications, focus, reduced motion, one history entry and Retry after a
+failed workspace refresh, including Message Center with the footer hidden.
+TEST_BASELINE=1 replays the confirmed obsolete DB mode into the previous
+renderer, rather than pretending the browser harness uses the native database.
+These checks do not replace the tagged packaging workflow or physical desktop
+sign-off.
+
 **v0.5.12 menu and Queue Edit checks.** Run the mounted GPUI tests filtered by
 native_queue_ with queue-benchmark and GPUI test selectors enabled, and
 stress/test-context-menus.mjs plus stress/test-recipe-help.mjs against the
