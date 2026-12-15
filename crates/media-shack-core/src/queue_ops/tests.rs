@@ -182,17 +182,205 @@ fn dequeue_progress_counts_hash_bytes_and_preserves_review_guards() {
     assert_eq!(run().unwrap(), 1);
     let events = events.lock().unwrap();
     assert!(events.windows(2).all(|w| w[0].bytes_read <= w[1].bytes_read));
-    // The original is sampled (3 x 2 MiB), not hashed in full. Only the
-    // encoded output is read in full; cumulative callbacks are not deltas.
-    assert!(events.iter().any(|p| p.status == "Verifying original…"
-        && p.pass_read == (6 * MIB) as u64 && p.pass_total == Some(p.pass_read)));
+    // The source has a sampled fingerprint, but output-only removal never
+    // reads its bytes; cumulative callbacks count only the encoded output.
+    assert!(events.iter().all(|p| !p.status.contains("original")));
     assert!(events.iter().any(|p| p.status == "Verifying encoded output…"
         && p.pass_read == (2 * MIB) as u64 && p.pass_total == Some(p.pass_read)));
-    assert_eq!(events.last().unwrap().bytes_read, (8 * MIB) as u64);
+    assert_eq!(events.last().unwrap().bytes_read, (2 * MIB) as u64);
     assert!(events.last().unwrap().pass_total.is_none());
     assert!(!dst.exists());
     assert_eq!(std::fs::read(src).unwrap(), vec![b'S'; 8 * MIB]);
     assert_eq!(db.get_job(&job.id).unwrap().unwrap().status, JobStatus::Listed);
+}
+
+fn seed_completed_output(db: &Database, dir: &Path, queue: &QueueTab, name: &str) -> JobRecord {
+    let mut job = seed_job(db, dir, &queue.id, name, JobStatus::Completed);
+    let src = Path::new(&job.source_path);
+    let out = Path::new(&job.destination_path);
+    std::fs::write(out, b"Known encoded output").unwrap();
+    job.source_fingerprint = Some(capture_file_identity_with_blake3(src).unwrap());
+    let output = capture_file_identity_with_blake3(out).unwrap();
+    job.output_bytes = Some(output.size_bytes);
+    job.output_fingerprint = Some(output);
+    db.upsert_job(&job).unwrap();
+    job
+}
+
+#[test]
+fn delete_output_and_dequeue_do_not_depend_on_original_availability_or_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = crate::app_service::AppService::new_for_test(dir.path().to_owned()).unwrap();
+    let db = &service.scheduler.db;
+    let queue = seed_queue(db, dir.path());
+    // Use the same service method taken by both desktop dequeue entry points.
+    for (name, original) in [("absent.mp4", None), ("changed.mp4", Some(&b"edited original"[..]))] {
+        let job = seed_completed_output(db, dir.path(), &queue, name);
+        let src = Path::new(&job.source_path);
+        let out = Path::new(&job.destination_path);
+        match original {
+            Some(data) => std::fs::write(src, data).unwrap(),
+            None => std::fs::remove_file(src).unwrap(),
+        }
+        let events = std::sync::Mutex::new(Vec::new());
+        assert_eq!(service.dequeue_jobs_with_progress(
+            std::slice::from_ref(&job.id), Some(false), |event| events.lock().unwrap().push(event.clone()),
+        ).unwrap(), 1);
+        assert!(!out.exists());
+        assert_eq!(std::fs::read(src).ok().as_deref(), original);
+        let events = events.lock().unwrap();
+        assert!(events.iter().all(|e| !e.status.contains("original")));
+        assert_eq!(events.last().unwrap().bytes_read, job.output_bytes.unwrap());
+        assert_eq!(db.get_job(&job.id).unwrap().unwrap().status, JobStatus::Listed);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn delete_output_needs_only_original_path_identity_not_data_permission() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::in_memory().unwrap();
+    let queue = seed_queue(&db, dir.path());
+    let job = seed_completed_output(&db, dir.path(), &queue, "data-no-read.mp4");
+    let src = Path::new(&job.source_path);
+    let before = std::fs::read(src).unwrap();
+    let perm = std::fs::metadata(src).unwrap().permissions();
+    std::fs::set_permissions(src, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // Root CI can read regardless of permission bits; this check still
+    // requires that a permitted attribute lookup was sufficient.
+    let result = super::file_ops::delete_single_job_output_in_db(&db, &job.id, false);
+    std::fs::set_permissions(src, perm).unwrap();
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(std::fs::read(src).unwrap(), before);
+    assert!(!Path::new(&job.destination_path).exists());
+}
+
+#[test]
+fn output_deletion_rejects_original_aliases_even_with_no_saved_source_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::in_memory().unwrap();
+    let queue = seed_queue(&db, dir.path());
+    let mut job = seed_completed_output(&db, dir.path(), &queue, "alias.mp4");
+    let src = PathBuf::from(&job.source_path);
+    let out = PathBuf::from(&job.destination_path);
+    let original = std::fs::read(&src).unwrap();
+    std::fs::remove_file(&out).unwrap();
+    std::fs::hard_link(&src, &out).unwrap();
+    job.source_fingerprint = None;
+    // Even a matching saved output fingerprint does not authorize alias deletion.
+    let alias = capture_file_identity_with_blake3(&out).unwrap();
+    job.output_bytes = Some(alias.size_bytes);
+    job.output_fingerprint = Some(alias);
+    db.upsert_job(&job).unwrap();
+    for trash in [false, true] {
+        let events = std::sync::Mutex::new(Vec::new());
+        let log = |e: &OutputRemovalProgress| events.lock().unwrap().push(e.clone());
+        let tracker = RemovalTracker::new(1, &log);
+        let error = super::file_ops::delete_single_job_output_with_progress(
+            &db, &job.id, trash, None, Some(&tracker),
+        ).unwrap_err();
+        assert!(error.contains("same file"), "{error}");
+        assert!(events.lock().unwrap().iter().all(|e| e.bytes_read == 0));
+        assert_eq!(std::fs::read(&src).unwrap(), original);
+        assert_eq!(std::fs::read(&out).unwrap(), original);
+    }
+
+    job.destination_path = job.source_path.clone();
+    db.upsert_job(&job).unwrap();
+    assert!(super::file_ops::delete_single_job_output_in_db(&db, &job.id, false)
+        .unwrap_err().contains("matches the original"));
+    assert_eq!(std::fs::read(src).unwrap(), original);
+}
+
+#[cfg(unix)]
+#[test]
+fn output_deletion_checks_linked_paths_and_indeterminate_source_metadata() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::in_memory().unwrap();
+    let queue = seed_queue(&db, dir.path());
+
+    let job = seed_completed_output(&db, dir.path(), &queue, "link-to-output.mp4");
+    let src = Path::new(&job.source_path);
+    let out = Path::new(&job.destination_path);
+    std::fs::remove_file(src).unwrap();
+    symlink(out, src).unwrap();
+    assert!(super::file_ops::delete_single_job_output_in_db(&db, &job.id, false)
+        .unwrap_err().contains("same file"));
+    assert!(out.exists());
+
+    let job = seed_completed_output(&db, dir.path(), &queue, "not-a-target-link.mp4");
+    let src = Path::new(&job.source_path);
+    let out = Path::new(&job.destination_path);
+    std::fs::remove_file(out).unwrap();
+    symlink(src, out).unwrap();
+    assert!(super::file_ops::delete_single_job_output_in_db(&db, &job.id, false)
+        .unwrap_err().contains("regular non-symlink file"));
+    assert!(src.exists() && out.is_symlink());
+
+    // Unlike a missing original, an unsearchable directory is not proof of
+    // a distinct target. Restoring search access allows a safe retry.
+    let mut job = seed_completed_output(&db, dir.path(), &queue, "cannot-search.mp4");
+    let unavailable = dir.path().join("restricted");
+    std::fs::create_dir(&unavailable).unwrap();
+    let src = unavailable.join("source.mp4");
+    std::fs::rename(&job.source_path, &src).unwrap();
+    job.source_path = src.to_string_lossy().into_owned();
+    db.upsert_job(&job).unwrap();
+    let perm = std::fs::metadata(&unavailable).unwrap().permissions();
+    std::fs::set_permissions(&unavailable, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let lookup = std::fs::metadata(&src);
+    if matches!(lookup, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied) {
+        let error = super::file_ops::delete_single_job_output_in_db(&db, &job.id, false);
+        std::fs::set_permissions(&unavailable, perm).unwrap();
+        assert!(error.unwrap_err().contains("Cannot tell whether the output points to the original"));
+        assert!(Path::new(&job.destination_path).exists());
+    } else {
+        std::fs::set_permissions(&unavailable, perm).unwrap();
+    }
+    assert!(super::file_ops::delete_single_job_output_in_db(&db, &job.id, false).is_ok());
+    assert!(src.exists());
+}
+
+#[test]
+fn output_deletion_review_and_final_metadata_bind_to_the_same_target() {
+    use super::file_ops::delete_single_job_output_with_progress as delete;
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::in_memory().unwrap();
+    let queue = seed_queue(&db, dir.path());
+    let job = seed_completed_output(&db, dir.path(), &queue, "changes.mp4");
+    let out = Path::new(&job.destination_path);
+    let src = Path::new(&job.source_path);
+    let original = std::fs::read(src).unwrap();
+    let substituted = b"changed content that must be reviewed";
+    std::fs::write(out, substituted).unwrap();
+    let mtime = std::fs::metadata(out).unwrap().modified().unwrap();
+    let token = parse_review_token(&delete(&db, &job.id, false, None, None).unwrap_err()).to_owned();
+    std::fs::rename(out, dir.path().join("old-output")).unwrap();
+    std::fs::write(out, substituted).unwrap();
+    std::fs::File::options().write(true).open(out).unwrap().set_modified(mtime).unwrap();
+    let retry = delete(&db, &job.id, false, Some(&token), None).unwrap_err();
+    let fresh = parse_review_token(&retry);
+    assert_ne!(token, fresh, "same length/mtime/content cannot transfer approval to a different file");
+    let log = |event: &OutputRemovalProgress| {
+        if event.status == "Deleting encoded output…" {
+            // Simulate a parallel editor moving the reviewed output away.
+            std::fs::rename(out, dir.path().join("reviewed-output")).unwrap();
+            std::fs::write(out, b"new file").unwrap();
+        }
+    };
+    let tracker = RemovalTracker::new(1, &log);
+    assert!(delete(&db, &job.id, false, Some(fresh), Some(&tracker))
+        .unwrap_err().contains("changed before deletion"));
+    assert_eq!(std::fs::read(out).unwrap(), b"new file");
+    assert_eq!(std::fs::read(src).unwrap(), original);
+    assert_eq!(db.get_job(&job.id).unwrap().unwrap().status, JobStatus::Completed);
+    let new_error = delete(&db, &job.id, false, None, None).unwrap_err();
+    let new_token = parse_review_token(&new_error);
+    assert!(delete(&db, &job.id, false, Some(new_token), None).is_ok());
+    assert!(!out.exists());
+    assert_eq!(std::fs::read(src).unwrap(), original);
 }
 
 #[test]
@@ -314,14 +502,20 @@ fn review_progress_reports_real_bytes_without_weakening_direct_action_guards() {
         let log = events.lock().unwrap();
         assert_eq!(log.first().unwrap().status, "Waiting for file cleanup…");
         assert!(log.windows(2).all(|w| w[0].bytes_read <= w[1].bytes_read));
-        for (stage, size) in [
-            ("Verifying original…", src_bytes.len() as u64),
-            ("Verifying encoded output…", out_bytes.len() as u64),
-        ] {
-            assert!(log.iter().any(|p| p.status == stage && p.pass_read == size
-                && p.pass_total == Some(size)), "{action}: {stage}");
-        }
-        assert_eq!(log.last().unwrap().bytes_read, (src_bytes.len() + out_bytes.len()) as u64);
+        let originals = log.iter().filter(|p| p.status == "Verifying original…");
+        let source_read = if action == "delete" {
+            assert_eq!(originals.count(), 0, "output-only deletion never reads original bytes");
+            0
+        } else {
+            let size = src_bytes.len() as u64;
+            assert!(originals.into_iter().any(|p| p.pass_read == size && p.pass_total == Some(size)),
+                "{action} still verifies the original");
+            size
+        };
+        let size = out_bytes.len() as u64;
+        assert!(log.iter().any(|p| p.status == "Verifying encoded output…"
+            && p.pass_read == size && p.pass_total == Some(size)), "{action}: output pass");
+        assert_eq!(log.last().unwrap().bytes_read, source_read + size);
         assert_eq!(std::fs::read(src).unwrap(), src_bytes);
         assert_eq!(std::fs::read(dst).unwrap(), out_bytes);
         assert_eq!(db.get_job(&job.id).unwrap().unwrap().status, JobStatus::Completed);

@@ -11,8 +11,9 @@ use crate::planner::{
     apply_output_regex_to_stem, derive_destination_root_from_job,
     resolve_destination_path_with_config,
 };
+use crate::platform::common::{followed_file_id, FileStatIdentity};
 use crate::platform::{
-    capture_file_identity,
+    capture_file_identity, capture_file_stat_identity,
     capture_file_identity_with_sampled_blake3, destination_capabilities,
     fault_tolerant_replace_file, move_to_recoverable_trash_verified, publish_staged_file,
     PublishOutcome,
@@ -1359,25 +1360,19 @@ fn same_physical_file_identity(a: &SourceFingerprint, b: &SourceFingerprint) -> 
         && a.file_id == b.file_id
 }
 
-#[allow(clippy::too_many_arguments)]
-fn verify_manual_source_and_output_for_removal(
+fn verify_revert_source_and_output(
     job: &JobRecord,
-    operation: &str,
-    same_path_msg: &str,
-    same_resolved_msg: &str,
-    src_changed_prefix: &str,
-    alias_msg: &str,
     review_token: Option<&str>,
     progress: Option<&RemovalTracker<'_>>,
 ) -> Result<Option<SourceFingerprint>, String> {
     let src_p = Path::new(&job.source_path);
     let dst_p = Path::new(&job.destination_path);
     if src_p == dst_p {
-        return Err(same_path_msg.to_string());
+        return Err("Original and destination paths are identical; refusing to remove file.".into());
     }
     if let (Ok(sc), Ok(dc)) = (src_p.canonicalize(), dst_p.canonicalize()) {
         if sc == dc {
-            return Err(same_resolved_msg.to_string());
+            return Err("Original and destination resolve to the same file; keeping file safely.".into());
         }
     }
 
@@ -1396,7 +1391,7 @@ fn verify_manual_source_and_output_for_removal(
         Some(recorded_src) => {
             if !manual_content_matches(recorded_src, &current_src) {
                 review_reasons.push(format!(
-                    "{src_changed_prefix} ({})",
+                    "Original source file changed or was replaced since import ({})",
                     describe_fingerprint_diff(recorded_src, &current_src)
                 ));
             }
@@ -1434,32 +1429,9 @@ fn verify_manual_source_and_output_for_removal(
 
             // Live-to-live alias guard (hardlink/symlink/same physical file on disk).
             if same_physical_file_identity(&current_src, &current_out) {
-                return Err(alias_msg.to_string());
+                return Err("Original and encoded file share the same file identity (hardlink/alias); keeping file safely.".into());
             }
-            if let Some(expected_bytes) = job.output_bytes {
-                if current_out.size_bytes != expected_bytes {
-                    review_reasons.push(format!(
-                        "Destination file size changed since publication (expected {expected_bytes} bytes, found {} bytes)",
-                        current_out.size_bytes
-                    ));
-                }
-            }
-            match job.output_fingerprint.as_ref() {
-                Some(recorded_out) => {
-                    if !manual_content_matches(recorded_out, &current_out) {
-                        review_reasons.push(format!(
-                            "Destination file identity or content changed since publication ({})",
-                            describe_fingerprint_diff(recorded_out, &current_out)
-                        ));
-                    }
-                }
-                None => {
-                    review_reasons.push(
-                        "Missing recorded output fingerprint; refusing to remove destination file without proof."
-                            .to_string(),
-                    );
-                }
-            }
+            output_review_reasons(job, &current_out, &mut review_reasons);
             current_out_opt = Some(current_out);
         }
     }
@@ -1467,7 +1439,7 @@ fn verify_manual_source_and_output_for_removal(
     if !review_reasons.is_empty() {
         let expected_token = compute_review_token(
             &job.id,
-            operation,
+            "revert",
             src_p,
             dst_p,
             &current_src,
@@ -1519,16 +1491,7 @@ pub(crate) fn revert_single_job_with_progress(
         return Err("Original was already deleted/trashed; cannot switch back.".to_string());
     }
 
-    let current_out_opt = verify_manual_source_and_output_for_removal(
-        &job,
-        "revert",
-        "Original and destination paths are identical; refusing to remove file.",
-        "Original and destination resolve to the same file; keeping file safely.",
-        "Original source file changed or was replaced since import",
-        "Original and encoded file share the same file identity (hardlink/alias); keeping file safely.",
-        review_token,
-        progress,
-    )?;
+    let current_out_opt = verify_revert_source_and_output(&job, review_token, progress)?;
 
     if current_out_opt.is_some() {
         if let Some(p) = progress {
@@ -1546,6 +1509,174 @@ pub(crate) fn revert_single_job_with_progress(
     job.updated_at = Utc::now().timestamp();
     db.upsert_job(&job)?;
     Ok("Kept original & removed encoded output".to_string())
+}
+
+fn output_review_reasons(
+    job: &JobRecord,
+    live: &SourceFingerprint,
+    reasons: &mut Vec<String>,
+) {
+    if let Some(expected_bytes) = job.output_bytes {
+        if live.size_bytes != expected_bytes {
+            reasons.push(format!(
+                "Destination file size changed since publication (expected {expected_bytes} bytes, found {} bytes)",
+                live.size_bytes
+            ));
+        }
+    }
+    match job.output_fingerprint.as_ref() {
+        Some(recorded_out) if !manual_content_matches(recorded_out, live) => {
+            reasons.push(format!(
+                "Destination file identity or content changed since publication ({})",
+                describe_fingerprint_diff(recorded_out, live)
+            ));
+        }
+        Some(_) => {}
+        None => reasons.push(
+            "Missing recorded output fingerprint; refusing to remove destination file without proof."
+                .to_string(),
+        ),
+    }
+}
+
+fn stat_matches_fingerprint(stat: &FileStatIdentity, fp: &SourceFingerprint) -> bool {
+    stat.volume_id == fp.volume_id
+        && stat.file_id == fp.file_id
+        && stat.size_bytes == fp.size_bytes
+        && stat.mtime_ns == fp.mtime_ns
+        && stat.link_count == fp.link_count
+}
+
+fn ensure_output_not_original(job: &JobRecord, output: &FileStatIdentity) -> Result<(), String> {
+    const ALIAS: &str = "Output and original are the same file; nothing was deleted.";
+    if job.source_fingerprint.as_ref().is_some_and(|source| {
+        !source.file_id.is_empty()
+            && source.volume_id == output.volume_id
+            && source.file_id == output.file_id
+    }) {
+        return Err(ALIAS.to_string());
+    }
+    match followed_file_id(Path::new(&job.source_path)) {
+        Ok((volume, id)) if output.volume_id == volume && output.file_id == id => {
+            Err(ALIAS.to_string())
+        }
+        Ok(_) => Ok(()),
+        // An absent path currently cannot alias a present output. The recorded
+        // original identity was checked above; permission/IO errors are not absence.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "Cannot tell whether the output points to the original ({e}); nothing was deleted."
+        )),
+    }
+}
+
+fn inspect_removal_target(job: &JobRecord, path: &Path) -> Result<Option<FileStatIdentity>, String> {
+    if path == Path::new(&job.source_path) {
+        return Err("Output path matches the original; nothing was deleted.".to_string());
+    }
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("Cannot inspect output '{}': {e}", path.display())),
+        Ok(_) => {
+            let stat = capture_file_stat_identity(path)
+                .map_err(|e| format!("Cannot inspect output '{}': {e}", path.display()))?;
+            ensure_output_not_original(job, &stat)?;
+            Ok(Some(stat))
+        }
+    }
+}
+
+fn require_unchanged_removal_target(
+    job: &JobRecord,
+    path: &Path,
+    inspected: &FileStatIdentity,
+) -> Result<(), String> {
+    // Guard the target again after potentially lengthy verification and
+    // progress callbacks. Do not substitute or re-confirm a different file.
+    let stat = capture_file_stat_identity(path)
+        .map_err(|e| format!("Cannot check output '{}': {e}", path.display()))?;
+    if &stat != inspected {
+        return Err("Output changed before deletion; nothing was deleted.".to_string());
+    }
+    ensure_output_not_original(job, &stat)
+}
+
+fn remove_partial_output(
+    job: &JobRecord,
+    path: &Path,
+    move_to_trash: bool,
+    progress: Option<&RemovalTracker<'_>>,
+) -> Result<(), String> {
+    if let Some(stat) = inspect_removal_target(job, path)? {
+        if let Some(p) = progress {
+            p.stage(if move_to_trash { "Moving partial output to Trash…" } else { "Deleting partial output…" });
+        }
+        let fingerprint = move_to_trash.then(|| capture_file_identity(path)).transpose()?;
+        if fingerprint.as_ref().is_some_and(|fp| !stat_matches_fingerprint(&stat, fp)) {
+            return Err("Partial output changed before deletion; nothing was deleted.".to_string());
+        }
+        require_unchanged_removal_target(job, path, &stat)?;
+        if let Some(fp) = fingerprint {
+            move_to_recoverable_trash_verified(path, &fp)?;
+        } else {
+            std::fs::remove_file(path)
+                .map_err(|e| format!("Failed deleting partial output {}: {e}", path.display()))?;
+        }
+        if let Some(parent) = path.parent().filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(".ffq-staging"))
+        }) {
+            // A staging directory can contain other data. Only remove it if empty.
+            let _ = std::fs::remove_dir(parent);
+        }
+    }
+    Ok(())
+}
+
+fn verify_output_for_deletion(
+    job: &JobRecord,
+    path: &Path,
+    operation: &str,
+    review_token: Option<&str>,
+    progress: Option<&RemovalTracker<'_>>,
+) -> Result<Option<(FileStatIdentity, SourceFingerprint)>, String> {
+    if let Some(p) = progress {
+        p.stage("Checking encoded output…");
+    }
+    let Some(inspected) = inspect_removal_target(job, path)? else {
+        return Ok(None);
+    };
+    let live = capture_review_identity(
+        path, job.output_fingerprint.as_ref(), "Verifying encoded output…", progress,
+    )
+    .map_err(|e| format!("Failed verifying encoded output '{}': {e}", path.display()))?;
+    if !stat_matches_fingerprint(&inspected, &live) {
+        return Err("Output changed during verification; nothing was deleted.".to_string());
+    }
+    let mut reasons = Vec::new();
+    output_review_reasons(job, &live, &mut reasons);
+    if !reasons.is_empty() {
+        // Review authorizes only this job, operation and live output. A new
+        // file at the same path needs new approval, even with identical bytes.
+        let payload = (
+            "output_deletion_v1",
+            &job.id,
+            operation,
+            path.to_string_lossy(),
+            &live.volume_id,
+            &live.file_id,
+            crate::cleanup::review_content_key(&live),
+            &reasons,
+        );
+        let encoded = serde_json::to_vec(&payload)
+            .expect("output deletion review payload is a simple serializable tuple");
+        let expected = blake3::hash(&encoded).to_hex().to_string();
+        if review_token.map(str::trim) != Some(expected.as_str()) {
+            return Err(format!("REPLACE_REVIEW:{expected}:{}", reasons.join("; ")));
+        }
+    }
+    Ok(Some((inspected, live)))
 }
 
 /// Safely deletes a job's unused encoded output file (or canceled partial staging file),
@@ -1591,31 +1722,7 @@ pub(crate) fn delete_single_job_output_with_progress(
     // Case 1: Preserved partial file from a stopped/canceled encode.
     if let Some(staged_str) = job.staged_path.clone().filter(|s| !s.trim().is_empty()) {
         let staged_p = Path::new(&staged_str);
-        if staged_p.is_file() {
-            if let Some(p) = progress {
-                p.stage(if move_to_trash { "Moving partial output to Trash…" } else { "Deleting partial output…" });
-            }
-            if move_to_trash {
-                let fp = capture_file_identity(staged_p).map_err(|e| {
-                    format!("Failed inspecting partial output {}: {e}", staged_p.display())
-                })?;
-                move_to_recoverable_trash_verified(staged_p, &fp)?;
-            } else {
-                std::fs::remove_file(staged_p).map_err(|e| {
-                    format!("Failed deleting partial output {}: {e}", staged_p.display())
-                })?;
-            }
-            if let Some(parent) = staged_p.parent() {
-                if parent
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .map(|n| n.contains("ffq-staging"))
-                    .unwrap_or(false)
-                {
-                    let _ = std::fs::remove_dir(parent);
-                }
-            }
-        }
+        remove_partial_output(&job, staged_p, move_to_trash, progress)?;
         job.staged_path = None;
         job.staged_bytes = None;
         job.status_reason = Some(
@@ -1647,24 +1754,16 @@ pub(crate) fn delete_single_job_output_with_progress(
     } else {
         "delete_output_permanent"
     };
-    let current_out_opt = verify_manual_source_and_output_for_removal(
-        &job,
-        operation,
-        "Output path matches source path; refusing to delete.",
-        "Output and source resolve to the same file; refusing to delete.",
-        "Source file changed since import/replacement",
-        "Source and encoded file share the same file identity; keeping file safely.",
-        review_token,
-        progress,
-    )?;
-
-    if let Some(current_out) = current_out_opt.as_ref() {
+    let dst_p = Path::new(&job.destination_path);
+    if let Some((inspected, current_out)) =
+        verify_output_for_deletion(&job, dst_p, operation, review_token, progress)?
+    {
         if let Some(p) = progress {
             p.stage(if move_to_trash { "Moving encoded output to Trash…" } else { "Deleting encoded output…" });
         }
-        let dst_p = Path::new(&job.destination_path);
+        require_unchanged_removal_target(&job, dst_p, &inspected)?;
         if move_to_trash {
-            move_to_recoverable_trash_verified(dst_p, current_out)?;
+            move_to_recoverable_trash_verified(dst_p, &current_out)?;
         } else {
             std::fs::remove_file(dst_p)
                 .map_err(|e| format!("Failed removing encoded output {}: {e}", dst_p.display()))?;

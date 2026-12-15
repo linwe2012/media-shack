@@ -151,6 +151,43 @@ pub fn capture_file_stat_identity_impl(path: &Path) -> Result<FileStatIdentity, 
     })
 }
 
+// Unlike a cleanup fingerprint, this follows links and requests no media
+// data access. It answers only whether a path aliases a deletion target.
+// Keep IO errors typed so absent paths and indeterminate identity differ.
+#[cfg(unix)]
+pub(crate) fn followed_file_id(path: &Path) -> std::io::Result<(String, String)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path)?;
+    Ok((
+        format!("dev:{}", meta.dev()),
+        format!("dev:{}:ino:{}", meta.dev(), meta.ino()),
+    ))
+}
+
+#[cfg(windows)]
+pub(crate) fn followed_file_id(path: &Path) -> std::io::Result<(String, String)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
+    };
+
+    // CreateFileW with desired access 0 queries attributes without asking
+    // for GENERIC_READ. Follow reparse points here to catch aliases.
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let index = ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64;
+    let volume = format!("vol:{:08x}", info.dwVolumeSerialNumber);
+    let file_id = format!("{volume}:idx:{index}");
+    Ok((volume, file_id))
+}
+
 pub fn verify_no_symlink_ancestors_impl(path: &Path) -> Result<(), String> {
     if !path.is_absolute() {
         return Err("Path must be absolute for identity verification.".to_string());
