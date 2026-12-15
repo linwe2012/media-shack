@@ -3,7 +3,7 @@
 use super::AppService;
 use crate::video_ops::{
     analyze_merge_inputs, inspect_video_chapters, run_chapters_operation, run_merge_operation,
-    run_rotate_operation, ChaptersRequest, MergePreflightReport, MergeRequest, RotateRequest,
+    ChaptersRequest, MergePreflightReport, MergeRequest,
     VideoChaptersInspection, VideoOpProgress, VideoOpResult,
 };
 use std::path::PathBuf;
@@ -44,24 +44,6 @@ impl AppService {
             map.insert(op_id.clone(), cancel_flag.clone());
         }
         let res = run_merge_operation(&ffmpeg, &ffprobe, &op_id, &req, &cancel_flag, &on_progress);
-        if let Ok(mut map) = self.active_video_ops.lock() {
-            map.remove(&op_id);
-        }
-        res
-    }
-
-    pub fn edit_run_rotate(
-        &self,
-        req: RotateRequest,
-        on_progress: impl Fn(VideoOpProgress) + Send + Sync,
-    ) -> Result<VideoOpResult, String> {
-        let (ffmpeg, ffprobe) = self.require_ffmpeg_and_ffprobe()?;
-        let op_id = Uuid::new_v4().to_string();
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-        if let Ok(mut map) = self.active_video_ops.lock() {
-            map.insert(op_id.clone(), cancel_flag.clone());
-        }
-        let res = run_rotate_operation(&ffmpeg, &ffprobe, &op_id, &req, &cancel_flag, &on_progress);
         if let Ok(mut map) = self.active_video_ops.lock() {
             map.remove(&op_id);
         }

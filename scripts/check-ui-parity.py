@@ -61,7 +61,8 @@ SHARED_CAPABILITIES = [
     ("face_engine", ["faces_set_engine_mode", "faces_purge_all_biometrics"], ["faces_set_engine_mode", "faces_purge_all_biometrics"]),
     ("ocr_review_queue", ["ocr_list_detections"], ["ocr_list_detections"]),
     ("persisted_ui_filters", ["save_ui_filters", "get_ui_filters"], ["save_ui_filters", "get_ui_filters"]),
-    ("edit_video_ops", ["edit_analyze_merge", "edit_run_merge", "edit_run_rotate", "edit_inspect_chapters", "edit_write_chapters", "edit_cancel_op"], ["edit_analyze_merge", "edit_run_merge", "edit_run_rotate", "edit_inspect_chapters", "edit_write_chapters", "edit_cancel_op"]),
+    ("edit_workspace_queue", ["edit_workspace_clips", "edit_forward_jobs", "edit_add_local_clips", "edit_move_clip", "edit_queue_steps", "edit_queue_add", "edit_queue_stop", "edit_queue_retry", "edit_queue_clear"], ["edit_workspace_clips", "edit_forward_jobs", "edit_add_local_clips", "edit_move_clip", "edit_queue_steps", "edit_queue_add", "edit_queue_stop", "edit_queue_retry", "edit_queue_clear"]),
+    ("edit_video_ops", ["edit_analyze_merge", "edit_run_merge", "edit_inspect_chapters", "edit_write_chapters", "edit_cancel_op"], ["edit_analyze_merge", "edit_run_merge", "edit_inspect_chapters", "edit_write_chapters", "edit_cancel_op"]),
     ("transcode_playground", ["playground_start_run", "playground_cancel_run", "playground_clear_cache", "playground_probe_source"], ["playground_start_run", "playground_cancel_run", "playground_clear_cache", "playground_probe_source"]),
 ]
 

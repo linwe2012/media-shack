@@ -1,0 +1,123 @@
+// Actual production Svelte interactions with synthetic deterministic IPC.
+// Real media writes, ordering and safety are verified by the core fixture.
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { readFile } from "node:fs/promises";
+const require = createRequire(import.meta.url);
+const { chromium } = require("playwright-core");
+const executablePath = process.env.CHROME_PATH ?? await require("@sparticuz/chromium").default.executablePath();
+const root = process.env.TEST_DIST ?? "ui/dist";
+const html = (await readFile(root + "/index.html","utf8"))
+  .replace('<script type="module"','<script src="/stress/mock-tauri.js"></script><script type="module"');
+const mock = (await readFile("stress/mock-tauri.js","utf8")).replace('    if (command === "get_snapshot") return snapshot;', `
+    const clips = window.__editClips ||= { "queue-shared": [] };
+    const steps = window.__editSteps ||= {};
+    const calls = window.__editCalls ||= [];
+    if (command === "get_snapshot") return structuredClone(snapshot);
+    if (command === "edit_workspace_clips") return [...(clips[args.queueId] || [])];
+    if (command === "edit_queue_steps") return structuredClone(steps[args.queueId] || []);
+    if (command === "edit_forward_jobs") {
+      calls.push({ command, args });
+      const tab = args.targetQueueId ? queues.find(q => q.id === args.targetQueueId)
+          : { ...makeQueue("fixture-edit-new","New Edit",queues.length), tab_type:"edit" };
+      if (!args.targetQueueId) { queues.push(tab); snapshot.tab_meta[tab.id] = {}; }
+      clips[tab.id] = [...new Set([...(clips[tab.id] || []),...args.jobIds.map(id => mainJobs.find(j => j.id===id).source_path)])];
+      return tab;
+    }
+    if (command === "edit_move_clip") {
+      calls.push({ command,args });
+      clips[args.queueId] = clips[args.queueId].filter(p => p !== args.path);
+      clips[args.targetQueueId] = [...(clips[args.targetQueueId] || []),args.path];
+      return;
+    }
+    if (command === "edit_queue_add") {
+      calls.push({command,args});
+      const list = steps[args.req.queue_id] ||= [];
+      list.push({id:"step-"+list.length,status:list.length ? "waiting" : "running",request:args.req,result:null,error:null});
+      fire("edit_queue_changed",{queue_id:args.req.queue_id});
+      return;
+    }
+    if (command === "edit_queue_stop" || command === "edit_queue_clear" || command === "edit_queue_retry") {
+      calls.push({command,args});
+      if(command === "edit_queue_clear") steps[args.queueId] = [];
+      else for (const step of steps[args.queueId]) step.status = command === "edit_queue_stop" ? "stopped" : "waiting";
+      fire("edit_queue_changed",{queue_id:args.queueId});
+      return;
+    }
+  `);
+const browser = await chromium.launch({ executablePath, headless:true, args:["--no-sandbox"] });
+try {
+  for (const viewport of [{width:1280,height:760},{width:860,height:560}]) {
+    const page=await browser.newPage({viewport,reducedMotion:"reduce"});
+    page.setDefaultTimeout(8000);
+    const errors=[];
+    page.on("pageerror", e => errors.push(String(e)));
+    await page.route("**/*",route=>{
+      const url = new URL(route.request().url());
+      if(url.host!=="media-shack.test") return route.abort();
+      if(url.pathname==="/ui/index.html") return route.fulfill({contentType:"text/html",body:html});
+      if(url.pathname==="/stress/mock-tauri.js") return route.fulfill({contentType:"text/javascript",body:mock});
+      const file=url.pathname.replace(/^\/ui\//,"").replace(/^\/+/, "");
+      return /^[\w/-]+\.(?:js|css|woff2?|ico|svg|png)$/.test(file) ? route.fulfill({path:root+"/"+file}) : route.abort();
+    });
+    await page.goto("https://media-shack.test/ui/index.html?stress=1&size=smoke&paged=1");
+    const rail=mode=>page.locator('[data-tab-mode="'+mode+'"]');
+    const tab=id=>page.locator('[data-tab-qid="'+id+'"] [role=tab]');
+    await tab("queue-shared").click();
+    await rail("edit").click();
+    await page.getByText("Add clips here, or drag a video from Transcode onto an Edit tab.").waitFor();
+    await tab("queue-main").click();
+    const video=page.locator('[data-workspace-job="stress-000001"]:visible').first();
+    await video.waitFor();
+    const drag=async (from,to)=>{
+      const source=await from.elementHandle(), target=await to.elementHandle();
+      await page.evaluate(({source,target})=>{
+        const dataTransfer=new DataTransfer();
+        source.dispatchEvent(new DragEvent("dragstart",{bubbles:true,cancelable:true,dataTransfer}));
+        target.dispatchEvent(new DragEvent("dragover",{bubbles:true,cancelable:true,dataTransfer}));
+        target.dispatchEvent(new DragEvent("drop",{bubbles:true,cancelable:true,dataTransfer}));
+        source.dispatchEvent(new DragEvent("dragend",{bubbles:true,cancelable:true,dataTransfer}));
+      },{source,target});
+    };
+    // Text/plain and unrelated drags must not add any clip.
+    await rail("edit").evaluate(el=>{
+      const dataTransfer=new DataTransfer();
+      dataTransfer.setData("text/plain","/external/media.mkv");
+      el.dispatchEvent(new DragEvent("drop",{bubbles:true,cancelable:true,dataTransfer}));
+    });
+    assert.deepEqual(await page.evaluate(()=>window.__editCalls??[]),[]);
+    await drag(video,rail("edit"));
+    await tab("fixture-edit-new").waitFor();
+    await page.locator("#mode-view-edit:visible").getByText("Add Clips…",{exact:true}).waitFor();
+    await page.getByRole("button",{name:"Rotate / Flip",exact:true}).click();
+    const add=page.getByRole("button",{name:"Add to Edit Queue",exact:true});
+    await add.waitFor();
+    await add.focus();
+    await page.keyboard.press("Enter");
+    await page.getByRole("region",{name:"Edit queue"}).getByText(/running/).waitFor();
+    await page.getByRole("button",{name:"Flip H",exact:true}).click();
+    await add.click();
+    await page.getByRole("region",{name:"Edit queue"}).getByText(/waiting/).waitFor();
+    const calls=await page.evaluate(()=>window.__editCalls);
+    assert.deepEqual(calls[0].args.jobIds,["stress-000001"]);
+    assert.equal(calls[0].args.targetQueueId,null);
+    assert.deepEqual(calls.filter(s=>s.command==="edit_queue_add").map(s=>s.args.req.transform),["rotate_90_cw","flip_horizontal"]);
+    assert.equal(calls[1].args.req.input_path,calls[2].args.req.input_path);
+    await page.getByRole("button",{name:"Stop",exact:true}).click();
+    await page.getByRole("button",{name:"Retry",exact:true}).waitFor();
+    await page.getByRole("button",{name:"Clear queue",exact:true}).click();
+    await page.getByLabel("Move clip to Edit tab",{exact:true}).selectOption("queue-shared");
+    await page.getByRole("button",{name:"Move",exact:true}).click();
+    await page.getByText("Add clips here, or drag a video from Transcode onto an Edit tab.").waitFor();
+    await tab("queue-shared").click();
+    await page.getByRole("button",{name:"Add to Edit Queue",exact:true}).waitFor();
+    assert.equal(await page.evaluate(()=>window.__editClips["queue-shared"].length),1);
+    await tab("queue-main").click();
+    await drag(page.locator('[data-workspace-job="stress-000002"]:visible').first(),tab("queue-shared"));
+    await page.getByRole("button",{name:"Add to Edit Queue",exact:true}).waitFor();
+    assert.equal(await page.evaluate(()=>window.__editClips["queue-shared"].length),2);
+    assert.deepEqual(errors,[]);
+    console.log("Edit: empty, new/existing drop, exact source, keyboard, Rotate/Flip queue, Stop/Clear and Move passed",viewport);
+    await page.close();
+  }
+} finally { await browser.close(); }
