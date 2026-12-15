@@ -164,6 +164,8 @@ Use a disposable test account or volume. Inspect the source folder, output folde
 
 ## Package and overnight sign-off
 
+**v0.5.8 preview cache and activity checks.** Linux cloud, isolated synthetic data. Core release-profile tests and mounted GPUI tests passed. Run `cargo test --release -p media-shack-core --test cache_timing -- --ignored --nocapture` for the opt-in 517-file timing probe. With GPUI's test support and debug selectors enabled, run the `native_cache_switch_uses_real_worker` test: Settings → Privacy and Cache Management, blocked writer, simulated download, six tab switches, real encrypted/decrypted files, missing-key refusal. `npm run build`, then `CHROME_PATH=/path/to/chrome node stress/test-cache-tasks.mjs` with Playwright Core exercises the production Svelte UI against in-memory IPC at 1320×800 and 860×640. It records successive frames and checks simultaneous activities, slow/failing task reads, rapid controls, Pause/Resume/Stop, retry and failure. These are not installed-app or network tests. Recheck packaged controls with `--ui-test-window` on each supported desktop; do not import user media.
+
 Local automated evidence for `v0.4.60` (15 release-mode core tests and the 50k physical catalog/duplicate rerun) is recorded in [stress/RESULTS.md](stress/RESULTS.md#v0460-measured-outcomes); installed desktop checks remain unrun.
 
 | Test installation | Package | Build or artifact | Desktop result and evidence |

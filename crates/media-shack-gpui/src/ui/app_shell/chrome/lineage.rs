@@ -30,7 +30,7 @@ impl MediaShackApp {
             .or_else(|| sources.first().map(|s| s.path.clone()))
             .unwrap_or_else(|| "No folder attached".to_string());
         let forwarded_from = meta_info.and_then(|m| m.forwarded_from.clone());
-        let count_summary = if self.loading_tab_id.is_some() {
+        let count_summary = if self.loading_tab_id.is_some() && self.active_rows().is_none() {
             "Loading…".to_string()
         } else if source_count > 1 {
             format!(
@@ -372,7 +372,7 @@ impl MediaShackApp {
             .map(|s| s.total_bytes)
             .filter(|&b| b > 0)
             .unwrap_or(self.filter.cached_total_bytes);
-        let size_label = if self.loading_tab_id.is_some() {
+        let size_label = if self.loading_tab_id.is_some() && self.active_rows().is_none() {
             "Loading…".to_string()
         } else {
             format_bytes(total_bytes)

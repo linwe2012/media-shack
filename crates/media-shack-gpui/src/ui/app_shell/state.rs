@@ -351,7 +351,6 @@ pub(in crate::ui) struct PreviewState {
     pub(in crate::ui) inline_compare_seek_slider: Entity<MediaSlider>,
     pub(in crate::ui) preview_compare_open: bool,
     pub(in crate::ui) preview_popup_open: bool,
-    pub(in crate::ui) preview_jobs_popover_open: bool,
     pub(in crate::ui) storyboard_frames: Option<(String, Vec<(f64, std::path::PathBuf)>)>,
     pub(in crate::ui) storyboard_loading: bool,
     pub(in crate::ui) storyboard_error: Option<String>,
@@ -369,7 +368,6 @@ pub(in crate::ui) struct PreviewState {
     pub(in crate::ui) poster_warmed_tabs: HashSet<String>,
     pub(in crate::ui) poster_warm_total: usize,
     pub(in crate::ui) poster_warm_done: usize,
-    pub(in crate::ui) poster_warm_sources: Vec<String>,
     pub(in crate::ui) poster_retry_wake_at: Option<std::time::Instant>,
     pub(in crate::ui) poster_retry_wake_gen: u64,
 }

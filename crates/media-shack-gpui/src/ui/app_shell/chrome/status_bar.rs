@@ -8,7 +8,6 @@ use chrono::{DateTime, Local, Utc};
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use std::collections::HashSet;
 
 fn format_bg_last_run(ts_secs: Option<i64>, running_now: bool) -> String {
     if running_now {
@@ -40,7 +39,94 @@ fn format_bg_last_run(ts_secs: Option<i64>, running_now: bool) -> String {
     }
 }
 
+// One projection feeds both the footer and its open task manager. Routine
+// table reads, poster prefetches and selected previews live with their rows.
+pub(in crate::ui) struct BackgroundActivity {
+    pub(in crate::ui) local: Vec<(String, String)>,
+    pub(in crate::ui) running: usize,
+    pub(in crate::ui) queued: usize,
+    pub(in crate::ui) paused: usize,
+    pub(in crate::ui) summary: String,
+}
+
 impl MediaShackApp {
+    pub(in crate::ui) fn background_activity(&self) -> BackgroundActivity {
+        use crate::backend_ext::OrganizeOpKind;
+        let tasks = &self.tasks_ui;
+        let mut local = Vec::<(String, String)>::new();
+        if let Some(progress) = &self.import_progress {
+            let text = match progress.phase {
+                ImportPhase::ScanningFiles => format!("Scanning · {} files found", format_thousands(progress.files_found)),
+                ImportPhase::ProbingMetadata => format!("Probing {}/{} · {}", progress.probed_done, progress.probed_total, progress.current_item),
+                ImportPhase::SavingCatalog => "Saving imported files".to_string(),
+            };
+            local.push(("import".into(), text));
+        }
+        // CatalogDuplicates has its own registered duplicate_scan worker.
+        for (kind, key) in [
+            (OrganizeOpKind::TabDuplicates, "tab-duplicates"),
+            (OrganizeOpKind::Watermarks, "watermarks"),
+            (OrganizeOpKind::TagSuggestions, "suggestions"),
+            (OrganizeOpKind::Faces, "faces"),
+        ] {
+            if let Some(op) = self.organize_ui.active_ops.get(&kind) {
+                let mut name = op.label.clone();
+                if !op.phase.is_empty() { name.push_str(&format!(" · {}", op.phase)); }
+                if op.total > 0 { name.push_str(&format!(" {}/{}", op.done, op.total)); }
+                local.push((key.to_owned(), name));
+            }
+        }
+        if self.is_rescanning { local.push(("rescan".into(), "Rescanning folder".into())); }
+        if self.reloading_ffprobe_tab { local.push(("reload".into(), "Updating video metadata".into())); }
+        if self.is_generating_stress { local.push(("stress".into(), "Generating test videos".into())); }
+        for (active, key, label) in [
+            (self.settings.ocr_downloading, "ocr", "OCR models"),
+            (self.organize_ui.vision_downloading, "vision", "vision model"),
+            (self.organize_ui.face_downloading, "face", "face models"),
+        ] {
+            if active {
+                let pct = crate::intelligence::get_model_download_progress(key).and_then(|p| p.percent);
+                let suffix = pct.map(|p| format!(" · {p:.0}%")).unwrap_or_default();
+                local.push((format!("download-{key}"), format!("Downloading {label}{suffix}")));
+            }
+        }
+        if let Some(resource) = self.settings.resource_downloading.as_deref() {
+            let label = match resource {
+                "ffmpeg" => "FFmpeg",
+                "exiftool" => "ExifTool",
+                "par2" => "PAR2",
+                "all_missing" => "missing tools",
+                _ => "tools",
+            };
+            local.push(("download-resource".into(), format!("Downloading {label}")));
+        }
+        if tasks.updating {
+            let pct = tasks.update_progress.as_ref().and_then(|p| p.percent);
+            let suffix = pct.map(|p| format!(" · {p:.0}%")).unwrap_or_default();
+            local.push(("download-update".into(), format!("Downloading app update{suffix}")));
+        }
+        let mut replacing: Vec<_> = self.transcode.replace_in_flight_sources.iter().collect();
+        replacing.sort_unstable();
+        for source in replacing {
+            let name = std::path::Path::new(source).file_name().unwrap_or_default().to_string_lossy();
+            local.push((format!("replace-{source}"), format!("Replacing original · {name}")));
+        }
+        let count = |state: &str| tasks.tasks.iter().filter(|task| task.state == state).count();
+        let running = count("running") + local.len();
+        let queued = count("queued");
+        let paused = count("paused");
+        let summary = match (running, queued) {
+            (0, 0) if tasks.refresh_failed => "Status unavailable".into(),
+            (0, 0) if !tasks.loaded => "Checking…".into(),
+            (0, 0) if paused > 0 => format!("{paused} paused"),
+            (0, 0) => "Idle".into(),
+            (0, _) => format!("{queued} queued"),
+            (_, 0) => format!("{running} running"),
+            _ => format!("{running} running · {queued} queued"),
+        };
+        BackgroundActivity { local, running, queued, paused, summary }
+    }
+
     pub(in crate::ui) fn render_status_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let vw: f32 = window.viewport_size().width.into();
         let show_status_text = vw >= 780.0;
@@ -69,136 +155,6 @@ impl MediaShackApp {
         } else {
             "Install FFmpeg".to_string()
         };
-
-        // (label, optional_percent_0_to_100, accent_tone)
-        let mut active_tasks: Vec<(String, Option<f64>, bool)> = Vec::new();
-        if let Some(ref prog) = self.import_progress {
-            match prog.phase {
-                ImportPhase::ScanningFiles => active_tasks.push((
-                    format!(
-                        "Scanning files · {} dir(s) · {} found",
-                        format_thousands(prog.dirs_scanned),
-                        format_thousands(prog.files_found),
-                    ),
-                    None,
-                    true,
-                )),
-                ImportPhase::ProbingMetadata => {
-                    let pct = if prog.probed_total > 0 {
-                        ((prog.probed_done as f64 / prog.probed_total as f64) * 100.0)
-                            .clamp(0.0, 100.0)
-                    } else {
-                        100.0
-                    };
-                    active_tasks.push((
-                        format!(
-                            "Probing {}/{} · {}",
-                            format_thousands(prog.probed_done),
-                            format_thousands(prog.probed_total),
-                            prog.current_item
-                        ),
-                        Some(pct),
-                        true,
-                    ));
-                }
-                ImportPhase::SavingCatalog => {
-                    active_tasks.push(("Saving catalog…".to_string(), Some(98.0), true));
-                }
-            }
-        }
-        for kind in [
-            crate::backend_ext::OrganizeOpKind::TabDuplicates,
-            crate::backend_ext::OrganizeOpKind::Watermarks,
-            crate::backend_ext::OrganizeOpKind::TagSuggestions,
-            crate::backend_ext::OrganizeOpKind::Faces,
-            crate::backend_ext::OrganizeOpKind::CatalogDuplicates,
-        ] {
-            if let Some(op) = self.organize_ui.active_ops.get(&kind) {
-                let mut lbl = if op.phase.is_empty() {
-                    op.label.clone()
-                } else {
-                    format!("{}: {}", op.label, op.phase)
-                };
-                if op.total > 0 {
-                    lbl.push_str(&format!(
-                        " {}/{}",
-                        format_thousands(op.done),
-                        format_thousands(op.total)
-                    ));
-                }
-                active_tasks.push((lbl, op.pct, true));
-            }
-        }
-        if self.is_generating_stress {
-            active_tasks.push(("Generating 100k…".to_string(), None, false));
-        }
-        if self.is_rescanning {
-            active_tasks.push(("Rescanning…".to_string(), None, true));
-        }
-        if self.reloading_ffprobe_tab {
-            active_tasks.push(("Reloading ffprobe…".to_string(), None, false));
-        }
-        if self.settings.ocr_downloading {
-            let prog = crate::intelligence::get_model_download_progress("ocr");
-            let pct = prog.as_ref().and_then(|p| p.percent);
-            let lbl = match pct {
-                Some(p) => format!("Downloading PP-OCRv6 ({p:.0}%)…"),
-                None => "Downloading PP-OCRv6…".to_string(),
-            };
-            active_tasks.push((lbl, pct, false));
-        }
-        if self.organize_ui.vision_downloading {
-            let prog = crate::intelligence::get_model_download_progress("vision");
-            let pct = prog.as_ref().and_then(|p| p.percent);
-            let lbl = match pct {
-                Some(p) => format!("Downloading SigLIP 2 ({p:.0}%)…"),
-                None => "Downloading SigLIP 2…".to_string(),
-            };
-            active_tasks.push((lbl, pct, false));
-        }
-        if self.organize_ui.face_downloading {
-            let prog = crate::intelligence::get_model_download_progress("face");
-            let pct = prog.as_ref().and_then(|p| p.percent);
-            let lbl = match pct {
-                Some(p) => format!("Downloading Face Models ({p:.0}%)…"),
-                None => "Downloading Face Models…".to_string(),
-            };
-            active_tasks.push((lbl, pct, false));
-        }
-        if self.preview.preview_frame_loading {
-            let file_name = self
-                .transcode.detail_job_record
-                .as_ref()
-                .filter(|j| self.preview.preview_job_id.as_deref() == Some(j.id.as_str()))
-                .map(|j| {
-                    std::path::Path::new(&j.source_path)
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_else(|| j.source_rel_path.clone())
-                })
-                .unwrap_or_else(|| "media".to_string());
-            active_tasks.push((format!("Loading preview · {file_name}"), None, true));
-        }
-        if self.preview.poster_bg_loading_active || !self.preview.poster_inflight_keys.is_empty() {
-            let total = self.preview.poster_warm_total.max(self.preview.poster_inflight_keys.len());
-            let done = self.preview.poster_warm_done.min(total);
-            let pct = if total > 0 {
-                Some(((done as f64 / total as f64) * 100.0).clamp(0.0, 99.0))
-            } else {
-                None
-            };
-            active_tasks.push((format!("Loading previews {done}/{total}"), pct, false));
-        }
-        if self.loading_tab_id.is_some() {
-            active_tasks.push(("Loading tab…".to_string(), None, false));
-        }
-        for source in &self.transcode.replace_in_flight_sources {
-            let name = std::path::Path::new(source)
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| source.clone());
-            active_tasks.push((format!("Replacing original · {name}"), None, true));
-        }
 
         let running_encodes = self.ordered_running_encodes();
 
@@ -335,176 +291,13 @@ impl MediaShackApp {
                             .into_any_element()
                     })
 
-                    .children(active_tasks.into_iter().map(|(lbl, pct_opt, accent)| {
-                        let is_preview_batch = lbl.starts_with("Loading previews");
-                        let on_demand_preview = self.preview.preview_frame_loading.then(|| {
-                            self.transcode.detail_job_record
-                                .as_ref()
-                                .filter(|j| self.preview.preview_job_id.as_deref() == Some(j.id.as_str()))
-                                .map(|j| j.source_path.clone())
-                        }).flatten();
-                        let mut preview_jobs = self.preview.poster_warm_sources.clone();
-                        if let Some(src) = on_demand_preview.as_ref() {
-                            if !preview_jobs.contains(src) {
-                                preview_jobs.insert(0, src.clone());
-                            }
-                        }
-                        let preview_open = self.preview.preview_jobs_popover_open;
-                        let inflight = self.preview.poster_inflight_keys.clone();
-                        let cached = self.preview.poster_cache_paths.keys().cloned().collect::<HashSet<_>>();
-                        let failed = self.preview.poster_error_by_source.keys().cloned().collect::<HashSet<_>>();
-                        let failure_reasons = self.preview.poster_error_by_source.clone();
-                        let fg = if accent {
-                            Palette::accent_text()
-                        } else {
-                            Palette::text()
-                        };
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .px(px(8.0))
-                            .py(px(1.5))
-                            .rounded_full()
-                            .bg(if accent {
-                                Palette::accent_soft()
-                            } else {
-                                Palette::surface_elevated()
-                            })
-                            .border_1()
-                            .border_color(if accent {
-                                Palette::accent_border()
-                            } else {
-                                Palette::border()
-                            })
-                            .text_size(px(11.0))
-                            .text_color(fg)
-                            .when(is_preview_batch, |d| {
-                                d.cursor_pointer().on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                                    this.preview.preview_jobs_popover_open = !this.preview.preview_jobs_popover_open;
-                                    cx.notify();
-                                }))
-                            })
-                            .child(lucide_icon(IconName::RefreshCw, 10.0, fg))
-                            .child(
-                                div()
-                                    .max_w(px(220.0))
-                                    .truncate()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(lbl),
-                            )
-                            .when(is_preview_batch && preview_open, |d| {
-                                d.child(deferred(
-                                    div()
-                                        .absolute()
-                                        .bottom(px(36.0))
-                                        .left_0()
-                                        .w(px(360.0))
-                                        .max_h(px(320.0))
-                                        .p(px(8.0))
-                                        .rounded(px(9.0))
-                                        .bg(Palette::surface())
-                                        .border_1()
-                                        .border_color(Palette::border_strong())
-                                        .shadow_md()
-                                        .id("preview-jobs-list")
-                                        .overflow_y_scroll()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(3.0))
-                                        .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(Palette::text()).child(format!("Preview jobs · {}", preview_jobs.len())))
-                                        .children(preview_jobs.into_iter().enumerate().map(|(idx, src)| {
-                                            let name = std::path::Path::new(&src)
-                                                .file_name()
-                                                .map(|n| n.to_string_lossy().to_string())
-                                                .unwrap_or_else(|| src.clone());
-                                            let state = if on_demand_preview.as_deref() == Some(src.as_str()) { "Selected preview" } else if inflight.contains(&src) { "Working" } else if failed.contains(&src) { "Retry available" } else if cached.contains(&src) { "Ready" } else { "Queued" };
-                                            let retry_src = src.clone();
-                                            let error_hint = failure_reasons.get(&src).cloned().unwrap_or_else(|| src.clone());
-                                            div()
-                                                .id(SharedString::from(format!("preview-warm-job-{idx}")))
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .gap(px(8.0))
-                                                .py(px(3.0))
-                                                .text_xs()
-                                                .tooltip(shell_tooltip(error_hint.clone()))
-                                                .when(state == "Retry available", |d| {
-                                                    d.cursor_pointer().on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.retry_poster_for_source(retry_src.clone(), None, cx);
-                                                    }))
-                                                })
-                                                .child(div().flex_1().min_w_0().truncate().text_color(Palette::text()).child(name))
-                                                .child(div().flex_shrink_0().max_w(px(180.0)).truncate().text_color(if state == "Retry available" { Palette::warn() } else { Palette::muted() }).child(if state == "Retry available" { format!("Retry · {error_hint}") } else { state.to_string() }))
-                                        }))
-                                ))
-                            })
-                            .when_some(pct_opt, |d, pct| {
-                                let clamped = pct.clamp(0.0, 100.0);
-                                let ratio = (clamped / 100.0).clamp(0.03, 1.0) as f32;
-                                d.child(
-                                    progress_bar(ratio, 4.0, Palette::accent())
-                                        .w(px(44.0))
-                                        .bg(Palette::canvas()),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .text_color(Palette::muted())
-                                        .child(format!("{:.0}%", clamped)),
-                                )
-                            })
-                    }))
                     .child({
                         let bg_open = self.settings.bg_tasks_popover_open;
-                        let p = &self.settings.bg_task_policy;
-                        let managed_active = self
-                            .tasks_ui.tasks
-                            .iter()
-                            .filter(|t| matches!(t.state.as_str(), "running" | "queued"))
-                            .count();
-                        let active_cnt = managed_active
-                            + usize::from(self.preview.poster_bg_loading_active)
-                            + usize::from(self.is_rescanning)
-                            + usize::from(self.loading_tab_id.is_some())
-                            + usize::from(self.import_progress.is_some())
-                            + self.organize_ui.active_ops.len()
-                            + usize::from(self.preview.preview_frame_loading)
-                            + usize::from(self.settings.ocr_downloading)
-                            + usize::from(self.organize_ui.vision_downloading)
-                            + usize::from(self.organize_ui.face_downloading)
-                            + self.transcode.replace_in_flight_sources.len();
-                        let paused_cnt = self
-                            .tasks_ui.tasks
-                            .iter()
-                            .filter(|t| t.state == "paused")
-                            .count()
-                            + usize::from(p.previews_enabled && p.previews_paused)
-                            + usize::from(p.probing_enabled && p.probing_paused)
-                            + usize::from(p.analysis_enabled && p.analysis_paused)
-                            + usize::from(p.ocr_enabled && p.ocr_paused)
-                            + usize::from(p.scan_enabled && p.scan_paused);
-                        let disabled_cnt = usize::from(!p.previews_enabled)
-                            + usize::from(!p.probing_enabled)
-                            + usize::from(!p.analysis_enabled)
-                            + usize::from(!p.ocr_enabled)
-                            + usize::from(!p.scan_enabled);
-                        let summary = if active_cnt > 0 {
-                            if active_cnt == 1 && self.preview.poster_bg_loading_active && self.preview.poster_warm_total > 0 {
-                                format!("Previews {}/{}", self.preview.poster_warm_done, self.preview.poster_warm_total)
-                            } else {
-                                format!("{active_cnt} running")
-                            }
-                        } else if paused_cnt > 0 {
-                            "Paused".to_string()
-                        } else if disabled_cnt > 0 {
-                            format!("Idle · {disabled_cnt} off")
-                        } else {
-                            "Idle".to_string()
-                        };
+                        let activity = self.background_activity();
+                        let active_cnt = activity.running + activity.queued;
+                        let summary = activity.summary;
                         div()
+                            .debug_selector(|| "btn-status-bg-tasks".into())
                             .id("btn-status-bg-tasks")
                             .flex()
                             .items_center()
@@ -527,14 +320,14 @@ impl MediaShackApp {
                                 })
                             })
                             .tooltip(shell_tooltip(
-                                "Manage all background and asynchronous tasks (pause, stop, or disable)",
+                                "View background work and manage available controls",
                             ))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.lineage_popover_open = false;
                                 this.transcode.running_encodes_popover_open = false;
                                 this.settings.bg_tasks_popover_open = !this.settings.bg_tasks_popover_open;
                                 if this.settings.bg_tasks_popover_open {
-                                    this.refresh_tasks_and_cache(cx);
+                                    this.refresh_background_tasks(cx);
                                 }
                                 cx.notify();
                             }))
@@ -544,7 +337,7 @@ impl MediaShackApp {
                             } else {
                                 status_dot(
                                     6.0,
-                                    if paused_cnt > 0 || disabled_cnt > 0 {
+                                    if activity.paused > 0 || self.tasks_ui.refresh_failed {
                                         Palette::warn()
                                     } else {
                                         Palette::muted().opacity(0.55)
@@ -847,80 +640,16 @@ impl MediaShackApp {
 
     pub(in crate::ui) fn render_bg_tasks_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let policy = self.settings.bg_task_policy.clone();
-        let managed: Vec<media_shack_core::tasks::TaskRecord> = self
-            .tasks_ui.tasks
-            .iter()
-            .filter(|t| matches!(t.state.as_str(), "queued" | "running" | "paused"))
-            .cloned()
-            .collect();
-        let mut other_active: Vec<String> = Vec::new();
-        if let Some(progress) = &self.import_progress {
-            other_active.push(match progress.phase {
-                ImportPhase::ScanningFiles => format!("Scanning · {} file(s) found", progress.files_found),
-                ImportPhase::ProbingMetadata => format!("Probing {}/{} · {}", progress.probed_done, progress.probed_total, progress.current_item),
-                ImportPhase::SavingCatalog => "Saving imported files".to_string(),
-            });
-        }
-        other_active.extend(self.organize_ui.active_ops.values().map(|op| {
-            if op.phase.is_empty() { op.label.clone() } else { format!("{} · {}", op.label, op.phase) }
-        }));
-        if self.is_rescanning {
-            other_active.push("Rescanning folder".to_string());
-        }
-        if self.preview.preview_frame_loading {
-            other_active.push("Loading selected preview".to_string());
-        }
-        if self.settings.ocr_downloading {
-            other_active.push("Downloading OCR model".to_string());
-        }
-        if self.organize_ui.vision_downloading {
-            other_active.push("Downloading vision model".to_string());
-        }
-        if self.organize_ui.face_downloading {
-            other_active.push("Downloading face models".to_string());
-        }
-        if self.loading_tab_id.is_some() {
-            other_active.push("Loading tab".to_string());
-        }
-        for source in &self.transcode.replace_in_flight_sources {
-            let name = std::path::Path::new(source)
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| source.clone());
-            other_active.push(format!("Replacing original · {name}"));
-        }
-        let active_cnt = managed
-            .iter()
-            .filter(|t| matches!(t.state.as_str(), "running" | "queued"))
-            .count()
-            + usize::from(self.preview.poster_bg_loading_active)
-            + other_active.len();
+        let managed: Vec<_> = self.tasks_ui.tasks.iter().filter(|t| t.is_active()).collect();
+        let activity = self.background_activity();
+        let other_active = activity.local;
+        let active_cnt = activity.running + activity.queued;
         let has_cancellable_work = !managed.is_empty()
-            || self.preview.poster_bg_loading_active
             || self.import_cancel.is_some()
             || !self.organize_ui.active_op_controls.is_empty()
-            || self.is_rescanning
-            || self.has_staged_import_review();
-        let disabled_cnt = usize::from(!policy.previews_enabled)
-            + usize::from(!policy.probing_enabled)
-            + usize::from(!policy.analysis_enabled)
-            + usize::from(!policy.ocr_enabled)
-            + usize::from(!policy.scan_enabled);
-        let all_paused = (!policy.previews_enabled || policy.previews_paused)
-            && (!policy.probing_enabled || policy.probing_paused)
-            && (!policy.analysis_enabled || policy.analysis_paused)
-            && (!policy.ocr_enabled || policy.ocr_paused)
-            && (!policy.scan_enabled || policy.scan_paused)
-            && disabled_cnt < 5;
-        let summary = if active_cnt > 0 {
-            format!("{active_cnt} active")
-        } else if all_paused {
-            "Paused".to_string()
-        } else if disabled_cnt > 0 {
-            format!("Idle · {disabled_cnt} off")
-        } else {
-            "Idle".to_string()
-        };
+            || self.is_rescanning;
+        let all_paused = !managed.is_empty() && managed.iter().all(|t| t.state == "paused");
+        let summary = activity.summary;
 
         let policy_rows: [(&'static str, &'static str, &'static str, bool, bool); 5] = [
             ("previews", "Preview Thumbnails", "Background poster & preview caching", policy.previews_enabled, policy.previews_paused),
@@ -980,31 +709,22 @@ impl MediaShackApp {
                                     .flex()
                                     .items_center()
                                     .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .id("bg-pop-pause-all")
-                                            .px(px(8.0))
-                                            .py(px(3.0))
-                                            .rounded(px(6.0))
-                                            .cursor_pointer()
-                                            .bg(Palette::surface())
-                                            .border_1()
-                                            .border_color(Palette::border())
-                                            .hover(|s| s.bg(Palette::hover_bg()))
-                                            .text_xs()
-                                            .text_color(Palette::text())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                let mut next = this.settings.bg_task_policy.clone();
-                                                let pause = !all_paused;
-                                                next.previews_paused = pause;
-                                                next.probing_paused = pause;
-                                                next.analysis_paused = pause;
-                                                next.ocr_paused = pause;
-                                                next.scan_paused = pause;
-                                                this.apply_bg_task_policy(next, cx);
-                                            }))
-                                            .child(if all_paused { "Resume All" } else { "Pause All" }),
-                                    )
+                                    .when(managed.len() > 1, |el| el.child(
+                                        modal_btn(
+                                            "bg-pop-pause-all",
+                                            if all_paused { "Resume tasks" } else { "Pause tasks" },
+                                            false,
+                                            cx.listener(move |this, _, _, cx| {
+                                                let result = if all_paused {
+                                                    this.backend.tasks_resume_all()
+                                                } else {
+                                                    this.backend.tasks_pause_all()
+                                                };
+                                                if let Err(error) = result { this.set_error(error); }
+                                                this.refresh_background_tasks(cx);
+                                            }),
+                                        ),
+                                    ))
                                     .when(has_cancellable_work, |el| {
                                         el.child(
                                             div()
@@ -1019,7 +739,6 @@ impl MediaShackApp {
                                                 .text_xs()
                                                 .text_color(Palette::danger())
                                                 .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.cancel_background_poster_warming();
                                                     if let Some(cancel) = &this.import_cancel {
                                                         cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                                                     }
@@ -1032,10 +751,7 @@ impl MediaShackApp {
                                                     if let Err(err) = this.backend.tasks_cancel_all() {
                                                         this.set_error(err);
                                                     }
-                                                    if this.has_staged_import_review() {
-                                                        this.cancel_staged_import_review(cx);
-                                                    }
-                                                    this.refresh_tasks_and_cache(cx);
+                                                    this.refresh_background_tasks(cx);
                                                     cx.notify();
                                                 }))
                                                 .child("Stop cancellable tasks"),
@@ -1067,6 +783,9 @@ impl MediaShackApp {
                                             .text_color(Palette::muted())
                                             .child("ACTIVE & QUEUED"),
                                     )
+                                    .when(self.tasks_ui.refresh_failed, |el| el.child(
+                                        div().text_xs().text_color(Palette::warn()).child("Could not refresh progress. Retrying…"),
+                                    ))
                                     .child(if active_cnt == 0 && managed.is_empty() {
                                         div()
                                             .px(px(10.0))
@@ -1077,7 +796,7 @@ impl MediaShackApp {
                                             .border_color(Palette::border())
                                             .text_xs()
                                             .text_color(Palette::muted())
-                                            .child("All background tasks are idle.")
+                                            .child(if self.tasks_ui.refresh_failed { "" } else if self.tasks_ui.loaded { "No active tasks." } else { "Checking tasks…" })
                                             .into_any_element()
                                     } else {
                                         div()
@@ -1088,127 +807,9 @@ impl MediaShackApp {
                                             .border_1()
                                             .border_color(Palette::border())
                                             .overflow_hidden()
-                                            .when(!self.preview.poster_warm_sources.is_empty(), |el| {
-                                                let done = if self.preview.poster_bg_loading_active {
-                                                    self.preview.poster_warm_done
-                                                } else {
-                                                    self.preview.poster_warm_sources.iter().filter(|source| {
-                                                        self.preview.poster_cache_paths.contains_key(*source)
-                                                            || self.preview.poster_error_by_source.contains_key(*source)
-                                                    }).count()
-                                                };
-                                                let total = if self.preview.poster_bg_loading_active {
-                                                    self.preview.poster_warm_total.max(self.preview.poster_warm_sources.len()).max(1)
-                                                } else {
-                                                    self.preview.poster_warm_sources.len().max(1)
-                                                };
-                                                let pct = (done as f32 / total as f32).clamp(0.03, 1.0);
-                                                el.child(
-                                                    div()
-                                                        .flex()
-                                                        .flex_col()
-                                                        .gap(px(5.0))
-                                                        .px(px(10.0))
-                                                        .py(px(8.0))
-                                                        .child(
-                                                            div()
-                                                                .flex()
-                                                                .items_center()
-                                                                .justify_between()
-                                                                .gap(px(8.0))
-                                                                .text_xs()
-                                                                .child(
-                                                                    div()
-                                                                        .text_color(Palette::text())
-                                                                        .child(format!("Preview Thumbnails · {done}/{total}")),
-                                                                )
-                                                                .child(if self.preview.poster_bg_loading_active {
-                                                                    div()
-                                                                        .id("bg-stop-previews-live")
-                                                                        .px(px(6.0))
-                                                                        .py(px(2.0))
-                                                                        .rounded(px(5.0))
-                                                                        .cursor_pointer()
-                                                                        .bg(Palette::danger_soft())
-                                                                        .border_1()
-                                                                        .border_color(Palette::danger())
-                                                                        .text_size(px(10.5))
-                                                                        .text_color(Palette::danger())
-                                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                                            this.cancel_background_poster_warming();
-                                                                            cx.notify();
-                                                                        }))
-                                                                        .child("Stop")
-                                                                        .into_any_element()
-                                                                } else {
-                                                                    div()
-                                                                        .px(px(6.0))
-                                                                        .py(px(2.0))
-                                                                        .rounded(px(5.0))
-                                                                        .bg(Palette::surface())
-                                                                        .text_size(px(10.5))
-                                                                        .text_color(Palette::muted())
-                                                                        .child("Complete")
-                                                                        .into_any_element()
-                                                                }),
-                                                        )
-                                                        .when(self.preview.poster_bg_loading_active, |el| {
-                                                            el.child(
-                                                                progress_bar(pct, 4.0, Palette::accent())
-                                                                    .bg(Palette::canvas()),
-                                                            )
-                                                        })
-                                                        .child(
-                                                            div()
-                                                                .flex()
-                                                                .flex_col()
-                                                                .gap(px(3.0))
-                                                                .mt(px(3.0))
-                                                                .children(self.preview.poster_warm_sources.iter().cloned().enumerate().map(|(job_idx, source)| {
-                                                                    let name = std::path::Path::new(&source)
-                                                                        .file_name()
-                                                                        .map(|s| s.to_string_lossy().to_string())
-                                                                        .unwrap_or_else(|| source.clone());
-                                                                    let failed = self.preview.poster_error_by_source.get(&source).cloned();
-                                                                    let state = if failed.is_some() {
-                                                                        "Failed"
-                                                                    } else if self.preview.poster_cache_paths.contains_key(&source) {
-                                                                        "Ready"
-                                                                    } else if self.preview.poster_inflight_keys.contains(&source) {
-                                                                        "Working"
-                                                                    } else {
-                                                                        "Queued"
-                                                                    };
-                                                                    let retry_source = source.clone();
-                                                                    div()
-                                                                        .flex()
-                                                                        .items_center()
-                                                                        .gap(px(8.0))
-                                                                        .text_size(px(10.5))
-                                                                        .child(div().flex_1().truncate().text_color(Palette::text()).child(name))
-                                                                        .child(div().text_color(if failed.is_some() { Palette::danger() } else { Palette::muted() }).child(state))
-                                                                        .when_some(failed, |el, error| {
-                                                                            el.child(div().flex_1().truncate().text_color(Palette::danger()).child(error.clone()))
-                                                                                .child(
-                                                                                    div()
-                                                                                        .id(SharedString::from(format!("bg-preview-retry-{job_idx}")))
-                                                                                        .px(px(5.0))
-                                                                                        .py(px(2.0))
-                                                                                        .rounded(px(4.0))
-                                                                                        .cursor_pointer()
-                                                                                        .text_color(Palette::accent())
-                                                                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                                                                            this.retry_poster_for_source(retry_source.clone(), None, cx);
-                                                                                        }))
-                                                                                        .child("Retry"),
-                                                                                )
-                                                                        })
-                                                                }))
-                                                        ),
-                                                )
-                                            })
-                                            .children(other_active.iter().enumerate().map(|(idx, label)| {
+                                            .children(other_active.into_iter().enumerate().map(|(idx, (key, label))| {
                                                 div()
+                                                    .id(SharedString::from(format!("bg-local-{key}")))
                                                     .flex()
                                                     .items_center()
                                                     .px(px(10.0))
@@ -1222,9 +823,10 @@ impl MediaShackApp {
                                                 let tid_p = t.id.clone();
                                                 let tid_c = t.id.clone();
                                                 let is_paused = t.state == "paused";
-                                                let ratio = ((t.progress_pct / 100.0).clamp(0.03, 1.0)) as f32;
-                                                let show_sep = idx > 0 || self.preview.poster_bg_loading_active;
+                                                let ratio = ((t.progress_pct / 100.0).clamp(0.0, 1.0)) as f32;
+                                                let show_sep = idx > 0 || activity.running > 0;
                                                 div()
+                                                    .id(SharedString::from(format!("bg-task-{}", t.id)))
                                                     .flex()
                                                     .flex_col()
                                                     .gap(px(5.0))
@@ -1242,7 +844,7 @@ impl MediaShackApp {
                                                                 div()
                                                                     .text_color(Palette::text())
                                                                     .truncate()
-                                                                    .child(format!("{} ({})", t.task_type, t.category)),
+                                                                    .child(t.display_name()),
                                                             )
                                                             .child(
                                                                 div()
@@ -1250,10 +852,10 @@ impl MediaShackApp {
                                                                     .items_center()
                                                                     .gap(px(5.0))
                                                                     .flex_shrink_0()
-                                                                    .child(div().text_color(Palette::muted()).child(format!("{:.0}%", t.progress_pct)))
+                                                                    .child(div().text_color(Palette::muted()).child(match t.state.as_str() { "paused" => "Paused".to_string(), "queued" => "Queued".to_string(), _ => format!("{:.0}%", t.progress_pct) }))
                                                                     .child(
                                                                         div()
-                                                                            .id(SharedString::from(format!("bg-t-pr-{idx}")))
+                                                                            .id(SharedString::from(format!("bg-t-pr-{}", t.id)))
                                                                             .px(px(6.0))
                                                                             .py(px(2.0))
                                                                             .rounded(px(5.0))
@@ -1272,14 +874,14 @@ impl MediaShackApp {
                                                                                 if let Err(err) = res {
                                                                                     this.set_error(err);
                                                                                 }
-                                                                                this.refresh_tasks_and_cache(cx);
+                                                                                this.refresh_background_tasks(cx);
                                                                                 cx.notify();
                                                                             }))
                                                                             .child(if is_paused { "Resume" } else { "Pause" }),
                                                                     )
                                                                     .child(
                                                                         div()
-                                                                            .id(SharedString::from(format!("bg-t-st-{idx}")))
+                                                                            .id(SharedString::from(format!("bg-t-st-{}", t.id)))
                                                                             .px(px(6.0))
                                                                             .py(px(2.0))
                                                                             .rounded(px(5.0))
@@ -1293,17 +895,19 @@ impl MediaShackApp {
                                                                                 if let Err(err) = this.backend.tasks_cancel(&tid_c) {
                                                                                     this.set_error(err);
                                                                                 }
-                                                                                this.refresh_tasks_and_cache(cx);
+                                                                                this.refresh_background_tasks(cx);
                                                                                 cx.notify();
                                                                             }))
                                                                             .child("Stop"),
                                                                     ),
                                                             ),
                                                     )
-                                                    .child(
-                                                        progress_bar(ratio, 4.0, Palette::accent())
-                                                            .bg(Palette::canvas()),
-                                                    )
+                                                    .when_some(t.throughput_label.as_ref().filter(|_| t.state == "running"), |el, detail| {
+                                                        el.child(div().text_xs().text_color(Palette::muted()).child(detail.clone()))
+                                                    })
+                                                    .when(ratio > 0., |el| el.child(
+                                                        progress_bar(ratio, 4.0, Palette::accent()).bg(Palette::canvas()),
+                                                    ))
                                             }))
                                             .into_any_element()
                                     }),
@@ -1415,6 +1019,12 @@ impl MediaShackApp {
                                                             .items_center()
                                                             .gap(px(8.0))
                                                             .flex_shrink_0()
+                                                            .when(key == "previews" && self.preview.poster_bg_loading_active, |el| {
+                                                                el.child(modal_btn("bg-stop-previews-live", "Stop", false, cx.listener(|this, _, _, cx| {
+                                                                    this.cancel_background_poster_warming();
+                                                                    cx.notify();
+                                                                })))
+                                                            })
                                                             .when(enabled, |d| {
                                                                 d.child(
                                                                     div()

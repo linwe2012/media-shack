@@ -240,7 +240,7 @@ export interface SettingsViewState {
   cacheLoading: boolean;
   cacheBusyId: string | null;
   cacheMessage: string | null;
-  encryptionMessage: string | null;
+  encryptionError: string | null;
 }
 
 export const settingsView = $state<SettingsViewState>({
@@ -310,7 +310,7 @@ export const settingsView = $state<SettingsViewState>({
   cacheLoading: false,
   cacheBusyId: null,
   cacheMessage: null,
-  encryptionMessage: null,
+  encryptionError: null,
 });
 
 export function updateSettingsView(patch: Partial<SettingsViewState>): void {

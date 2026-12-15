@@ -13,6 +13,14 @@ use gpui_kit::*;
 #[derive(Clone, Default)]
 pub struct TasksUiState {
     pub tasks: Vec<TaskRecord>,
+    pub loaded: bool,
+    pub refresh_failed: bool,
+    pub refreshing: bool,
+    pub refresh_again: bool,
+    pub stats_refreshing: bool,
+    pub encryption_saving: bool,
+    pub checking_conversion: bool,
+    pub encryption_error: Option<String>,
     pub budgets: Option<ResourceBudgets>,
     pub cache_stats: Option<CacheStats>,
     pub cpu_workers_slider: Option<Entity<MediaSlider>>,
@@ -24,6 +32,21 @@ pub struct TasksUiState {
     pub update_error: Option<String>,
     pub update_downloaded_path: Option<String>,
     pub update_confirm_force: bool,
+}
+
+impl TasksUiState {
+    pub fn preview_conversion(&self) -> Option<&TaskRecord> {
+        self.tasks.iter().find(|t| t.is_preview_conversion())
+    }
+
+    pub fn conversion_busy(&self) -> bool {
+        self.encryption_saving || self.checking_conversion ||
+            self.preview_conversion().is_some_and(TaskRecord::is_active)
+    }
+
+    pub fn should_poll(&self) -> bool {
+        self.refresh_failed || self.checking_conversion || self.tasks.iter().any(TaskRecord::is_active)
+    }
 }
 
 impl MediaShackApp {
@@ -76,15 +99,56 @@ impl MediaShackApp {
         }
     }
 
-    pub(super) fn refresh_tasks_and_cache(&mut self, cx: &mut Context<Self>) {
-        if let Ok(t) = self.backend.tasks_list() {
-            self.tasks_ui.tasks = t;
+    // Read the task registry separately from the (potentially very large)
+    // cache tree. Invalidations coalesce; a slow read cannot clear newer work.
+    pub(super) fn refresh_background_tasks(&mut self, cx: &mut Context<Self>) {
+        if self.tasks_ui.refreshing {
+            self.tasks_ui.refresh_again = true;
+            return;
         }
+        self.tasks_ui.refreshing = true;
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let rows = cx.background_executor().spawn(async move { backend.tasks_list() }).await;
+            let _ = this.update(cx, |app, cx| {
+                app.tasks_ui.refreshing = false;
+                if std::mem::take(&mut app.tasks_ui.refresh_again) {
+                    app.refresh_background_tasks(cx);
+                    return;
+                }
+                match rows {
+                    Ok(rows) => {
+                        app.tasks_ui.tasks = rows;
+                        app.tasks_ui.loaded = true;
+                        app.tasks_ui.refresh_failed = false;
+                        app.tasks_ui.checking_conversion = false;
+                    }
+                    // Keep the last known snapshot instead of reporting a false Idle.
+                    Err(_) => app.tasks_ui.refresh_failed = true,
+                }
+                app.notify_settings_view(cx);
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    pub(super) fn refresh_tasks_and_cache(&mut self, cx: &mut Context<Self>) {
+        self.refresh_background_tasks(cx);
         if let Ok(b) = self.backend.tasks_get_budgets() {
             self.tasks_ui.budgets = Some(b);
         }
-        if let Ok(c) = self.backend.cache_get_stats() {
-            self.tasks_ui.cache_stats = Some(c);
+        if !self.tasks_ui.stats_refreshing {
+            self.tasks_ui.stats_refreshing = true;
+            let backend = self.backend.clone();
+            cx.spawn(async move |this, cx| {
+                let stats = cx.background_executor().spawn(async move { backend.cache_get_stats() }).await;
+                let _ = this.update(cx, |app, cx| {
+                    app.tasks_ui.stats_refreshing = false;
+                    if let Ok(stats) = stats { app.tasks_ui.cache_stats = Some(stats); }
+                    app.notify_settings_view(cx);
+                    cx.notify();
+                });
+            }).detach();
         }
         self.ensure_tasks_sliders(cx);
         cx.notify();
@@ -410,11 +474,12 @@ impl MediaShackApp {
                                         .text_xs()
                                         .text_color(Palette::muted())
                                         .child(
-                                            "No background scan/AI/integrity tasks recorded yet.",
+                                            "No background tasks recorded yet.",
                                         ),
                                 )
                             })
-                            .children(tu.tasks.iter().enumerate().map(|(i, t)| {
+                            .children(tu.tasks.iter().map(|t| {
+                                let i = &t.id;
                                 let tid_p = t.id.clone();
                                 let tid_r = t.id.clone();
                                 let tid_c = t.id.clone();
@@ -467,10 +532,10 @@ impl MediaShackApp {
                                                     .text_color(Palette::text())
                                                     .child(format!(
                                                         "{} [{}] · {:.0}%",
-                                                        t.task_type, t.state, t.progress_pct
+                                                        t.display_name(), t.state, t.progress_pct
                                                     )),
                                             )
-                                            .when_some(t.throughput_label.as_ref(), |d2, lbl| {
+                                            .when_some(t.throughput_label.as_ref().filter(|_| !is_recoverable), |d2, lbl| {
                                                 d2.child(
                                                     div()
                                                         .text_color(Palette::muted())
@@ -582,7 +647,9 @@ impl MediaShackApp {
 fn task_recovery_workspace(task_type: &str, category: &str) -> &'static str {
     let tt = task_type.to_ascii_lowercase();
     let cat = category.to_ascii_lowercase();
-    if tt.contains("duplicate") || cat == "duplicates" {
+    if tt == "cache_encryption_migration" {
+        "Settings → Cache Management"
+    } else if tt.contains("duplicate") || cat == "duplicates" {
         "Duplicates"
     } else if tt.contains("scan_library") || cat == "scan" || cat == "catalog" {
         "Library"

@@ -9,11 +9,14 @@
 - Deactivate (disable) only when the action applies to the current view and the user can unlock it here; keep table action columns aligned and explain why a button is disabled via tooltip or inline hint.
 
 ### Task Control by Duration
+- Put each state where the user can act on it. Table/tab reads belong in the table: preserve usable rows for that same view while refreshing, otherwise show local loading and then the real empty or error state. Missing previews, automatic prefetch and cache reads are not jobs or messages. Keep the column stable and offer Retry locally when useful.
+- Reserve **Background Tasks** for meaningful work that needs cross-page visibility or control. Name the action and its target, use one stable identity through all phases, and derive counts and rows from the same accepted snapshot. Show measured progress with units or a specific waiting phase, not invented percentages. A poll failure is not completion. A preference commit is not completion of the underlying work. Show controls only where they operate the real worker.
 - Bounded short tasks (under ~2–3 minutes, e.g., helper/model downloads): Must show a progress bar or active status and prevent duplicate triggers, but do not require Cancel/Pause buttons.
 - Long-running or unbounded tasks (multi-minute batch jobs, full scans, transcoding): Must provide a working Stop/Cancel control (and Pause/Resume where feasible) that actually aborts the underlying work and leaves state clean.
 
 ### Viewport-Visible & Non-Blocking Feedback
-- Every mutation (save, delete, approve) must show in-flight loading state and non-blocking completion feedback (toast or inline banner) visible within the current viewport—never silently updating an off-screen banner at the top of a scrolled page, and never using blocking native `alert()` popups for routine actions.
+- One authoritative visible surface per state. The updated control, row or list can be sufficient feedback. For persistent on/off choices use one shared switch backed by the saved value, guard pending changes, and recover on failure. Where a second settings entry is useful, reuse the same component and command, not a pair of enable/disable buttons.
+- At the message **caller**, ask what the user learns or can do. Keep decisions, safety consequences, useful failures and otherwise invisible results in the current viewport. Do not also emit a toast, banner or message-center entry for an obvious state change. Avoid internal implementation notes in user copy, blocking native alerts and off-screen-only feedback. See [the caller audit](NOTIFICATION_AUDIT.md).
 - Match semantic styling to outcome: never render error messages in success/primary green accents.
 
 ### Destructive vs. Regenerable Actions
@@ -78,6 +81,8 @@
 - **Missing Empty States:** Tables or lists with zero items render blank space instead of a clear empty-state message.
 
 ## 4. Verification Split: Code Review vs. Computer Use
+
+**Release gate for affected workflows (GPUI and Tauri):** Trace each action through its callers, events, UI state and worker. Exercise the actual controls with isolated fixtures, including concurrent work, rapid tab switches, slow/out-of-order responses, failure and retry. Capture successive frames or event transitions and emitted messages, not just the final screenshot. Reject a candidate that shows a false empty state, stale action, spurious count change, duplicate notice or fake completion. Record exactly which entry points ran and distinguish real backend, simulated IPC and untested desktop targets.
 
 | Check Area | Inspect via Code Review | Inspect via Computer Use |
 | --- | --- | --- |

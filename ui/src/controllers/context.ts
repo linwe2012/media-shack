@@ -134,21 +134,6 @@ export interface TabDriveStatus {
   all_offline: boolean;
 }
 
-export interface PosterWarmState {
-  queue_id: string;
-  done: number;
-  total: number;
-  current_file: string;
-  active: boolean;
-  job_files: [string, string][];
-}
-
-export interface PreviewTaskState {
-  active: boolean;
-  job_id: string;
-  file_name: string;
-}
-
 export interface RescanProgressState {
   queue_id: string;
   root_path: string | null;
@@ -268,8 +253,6 @@ export interface AppContext {
   lastOrgCheckedIdByQueue: Map<string, string>;
   posterRevByJob: Map<string, number>;
   posterErrorByJob: Map<string, string>;
-  posterWarmErrors: Map<string, string>;
-  posterWarmDoneJobs: Set<string>;
   storyboardCache: Map<string, string[]>;
   storyboardInflight: Set<string>;
   storyboardErrorByJob: Map<string, string>;
@@ -281,10 +264,6 @@ export interface AppContext {
   setPosterRev: (rev: number) => void;
   getLastWarmedPosterTabSig: () => string;
   setLastWarmedPosterTabSig: (sig: string) => void;
-  getActivePreviewTask: () => PreviewTaskState | null;
-  setActivePreviewTask: (t: PreviewTaskState | null) => void;
-  getActivePosterWarm: () => PosterWarmState | null;
-  setActivePosterWarm: (w: PosterWarmState | null) => void;
   getEncodeRowsCache: () => EncodeRowsCacheEntry | null;
   setEncodeRowsCache: (c: EncodeRowsCacheEntry | null) => void;
 
@@ -456,7 +435,6 @@ export interface AppContext {
   loadLocalImageUrl: (mediaPath: string) => Promise<string>;
   loadRealStoryboardFrames: (job: JobRecord, durSecs: number, stamps: number[], cacheKey: string) => Promise<void>;
   triggerBackgroundPosterWarm: (q: QueueTab | null, jobs: JobRecord[]) => void;
-  syncGroupedPosterWarm: () => void;
   renderStatsGraphView: (
     q: QueueTab,
     rawJobs: JobRecord[],

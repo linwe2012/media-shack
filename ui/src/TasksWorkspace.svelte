@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tasksView } from './tasks-view.svelte';
+  import { tasksView, taskName, isPreviewConversion } from './tasks-view.svelte';
   import type { ResourceBudgets } from './tasks-view.svelte';
   import { emitAppEvent as emit } from './chrome/events';
 
@@ -15,6 +15,7 @@
   );
 
   function recoveryWorkspaceFor(task: { task_type: string; category: string }): string {
+    if (task.task_type === 'cache_encryption_migration') return 'Settings → Cache Management';
     const tt = task.task_type.toLowerCase();
     const cat = task.category.toLowerCase();
     if (tt.includes('duplicate') || cat === 'duplicates') return 'Duplicates';
@@ -132,14 +133,14 @@
             {@const isErrorState = task.state === 'failed' || task.state === 'interrupted'}
             {@const detail = taskDetailMessage(task)}
             <tr>
-              <td>{task.task_type}</td>
-              <td>{task.category} ({task.resource_kind})</td>
+              <td>{taskName(task)}</td>
+              <td>{isPreviewConversion(task) ? 'Cached previews' : task.category.replaceAll('_', ' ')}</td>
               <td>{task.priority}</td>
               <td>
                 <strong style={isErrorState ? 'color:var(--err);' : ''}>{task.state}</strong>
                 {#if detail}<div style={isErrorState ? 'color:var(--err);font-size:11.5px;' : 'font-size:11.5px;'} class:muted={!isErrorState}>{detail}</div>{/if}
               </td>
-              <td>{Math.round(task.progress_pct)}% {#if task.throughput_label}· {task.throughput_label}{/if}</td>
+              <td>{Math.round(task.progress_pct)}% {#if task.throughput_label && (!isRecoverable || !isPreviewConversion(task))}· {task.throughput_label}{/if}</td>
               <td>
                 {#if isStoppable}
                   {#if task.state === 'paused'}
@@ -149,7 +150,7 @@
                   {/if}
                   <button class="btn btn-danger-outline btn-sm" data-tcancel={task.id} type="button" title="Stop and cancel task" onclick={() => emit('ms-task-cancel', { taskId: task.id })}>Stop</button>
                 {:else if isRecoverable}
-                  <span class="muted" style="font-size:11.5px;" title="No background retry runner exists for this task type; start a fresh run from its workspace.">Re-run in {recoveryWorkspaceFor(task)}</span>
+                  <span class="muted" style="font-size:11.5px;">Re-run in {recoveryWorkspaceFor(task)}</span>
                 {:else}
                   <span class="muted" style="font-size:11.5px;">Done</span>
                 {/if}

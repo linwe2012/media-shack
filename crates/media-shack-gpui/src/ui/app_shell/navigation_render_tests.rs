@@ -1079,3 +1079,145 @@ fn native_appearance_font_changes_live_survives_restart_and_keeps_table_size() {
     Palette::set_accent_key("sage", None);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn native_cache_switch_uses_real_worker_and_one_background_snapshot() {
+    use media_shack_core::cache_crypto::{cache_writer, read_cache_file_bytes};
+    use std::time::{Duration, Instant};
+    let _guard = crate::ui::theme::PALETTE_TEST_LOCK.lock().unwrap();
+    let dir = std::env::temp_dir().join(format!("media-shack-cache-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut isolated = Backend::new_for_test(dir.clone()).unwrap();
+    isolated.connect_test_events();
+    let backend = Arc::new(isolated);
+    let a = backend.create_mock_stress_tab(12, true).unwrap();
+    let b = backend.create_mock_stress_tab(14, false).unwrap();
+    backend.select_queue_tab(&a.id).unwrap();
+    let db = &backend.scheduler.db;
+    let poster = media_shack_core::cache::posters_dir(db).join("sample.jpg");
+    let protected = poster.with_extension("msenc");
+    let bytes = [0xff, 0xd8, 0xff, 0xdb, 1, 2, 3];
+    std::fs::create_dir_all(poster.parent().unwrap()).unwrap();
+    std::fs::write(&poster, bytes).unwrap();
+    let mut context = TestAppContext::build(TestDispatcher::new(0), None);
+    context.update(|cx| {
+        gpui_kit::init(cx);
+        crate::ui::theme::apply_warm_charcoal_theme(cx);
+    });
+    let mut mounted = None;
+    let (_, cx) = context.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MediaShackApp::new(backend.clone(), window, cx));
+        mounted = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = mounted.unwrap();
+    let draw = |cx: &mut gpui_kit::VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    let click = |cx: &mut gpui_kit::VisualTestContext, key| {
+        let area = cx.debug_bounds(key).unwrap_or_else(|| panic!("missing {key}"));
+        cx.simulate_click(area.center(), Modifiers::default());
+        draw(cx);
+    };
+    let settings = |cx: &mut gpui_kit::VisualTestContext| {
+        view.update(cx, |app, cx| {
+            app.settings.settings_tab_mounted = true;
+            app.settings.settings_open = true;
+            app.settings.ui_settings.show_status_bar = true;
+            app.notify_settings_view(cx);
+            cx.notify();
+        });
+        draw(cx);
+    };
+    let poll = |cx: &mut gpui_kit::VisualTestContext, expected: &str| {
+        let begin = Instant::now();
+        loop {
+            cx.executor().advance_clock(Duration::from_millis(130));
+            draw(cx);
+            let state = view.update(cx, |app, _| app.tasks_ui.preview_conversion()
+                .map(|t| t.state.clone()).unwrap_or_default());
+            if state == expected { break; }
+            assert!(begin.elapsed() < Duration::from_secs(5), "expected {expected}, last state: {state}, tasks: {:?}", backend.tasks_list());
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    };
+    cx.simulate_resize(size(px(1240.), px(5000.)));
+    draw(cx);
+    settings(cx);
+    view.update(cx, |app, cx| {
+        assert!(app.tasks_ui.loaded);
+        assert!(app.settings.cache_overview.is_some());
+        app.settings.resource_downloading = Some("ffmpeg".into());
+        app.preview.preview_frame_loading = true;
+        app.preview.poster_bg_loading_active = true;
+        app.loading_tab_id = Some(a.id.clone());
+        assert_eq!(app.background_activity().summary, "1 running");
+        app.loading_tab_id = None;
+        cx.notify();
+    });
+    draw(cx);
+    let writer = cache_writer(db).unwrap();
+    click(cx, "st-privacy-encrypt-images");
+    poll(cx, "running");
+    // Repeated pointer/Space and the second entry point cannot start a second operation.
+    click(cx, "st-cache-encrypt-images");
+    cx.simulate_keystrokes("space");
+    cx.simulate_event(gpui_kit::KeyUpEvent { keystroke: gpui_kit::Keystroke::parse("space").unwrap() });
+    draw(cx);
+    assert_eq!(backend.tasks_list().unwrap().len(), 1);
+    view.update(cx, |app, _| {
+        assert!(app.tasks_ui.conversion_busy());
+        assert!(app.settings.cache_overview.as_ref().unwrap().preferences.encrypt_image_caches);
+        let activity = app.background_activity();
+        assert_eq!(activity.summary, "2 running");
+        assert_eq!(activity.local, vec![("download-resource".to_owned(), "Downloading FFmpeg".to_owned())]);
+        assert_eq!(app.tasks_ui.preview_conversion().unwrap().display_name(), "Encrypting preview cache");
+    });
+    assert!(poster.is_file() && !protected.exists());
+    let keys = [&b, &a].map(|q| -> &'static str { Box::leak(format!("tab-{}", q.id).into_boxed_str()) });
+    cx.simulate_resize(size(px(1060.), px(680.)));
+    draw(cx);
+    for key in keys.into_iter().cycle().take(6) {
+        click(cx, key);
+        view.update(cx, |app, _| {
+            assert_eq!(app.background_activity().summary, "2 running");
+            assert!(!app.settings.settings_open);
+            assert!(app.status_message.is_none(), "no activity chatter");
+        });
+    }
+    click(cx, "btn-status-bg-tasks");
+    assert!(view.update(cx, |app, _| app.settings.bg_tasks_popover_open));
+    cx.simulate_keystrokes("escape");
+    draw(cx);
+    drop(writer);
+    poll(cx, "completed");
+    assert_eq!(read_cache_file_bytes(&dir, &protected).unwrap(), bytes);
+    assert!(!poster.exists());
+    assert_eq!(view.update(cx, |app, _| app.background_activity().summary), "1 running");
+    cx.simulate_resize(size(px(1240.), px(5000.)));
+    settings(cx);
+    let key = dir.join(".cache-key");
+    let saved = dir.join("saved.key");
+    std::fs::rename(&key, &saved).unwrap();
+    click(cx, "st-cache-encrypt-images");
+    view.update(cx, |app, _| {
+        assert!(app.tasks_ui.encryption_error.is_some());
+        assert!(app.settings.cache_overview.as_ref().unwrap().preferences.encrypt_image_caches);
+    });
+    assert!(protected.is_file() && !poster.exists());
+    std::fs::rename(&saved, &key).unwrap();
+    click(cx, "st-cache-encrypt-images");
+    poll(cx, "completed");
+    assert_eq!(backend.tasks_list().unwrap().len(), 2);
+    assert_eq!(std::fs::read(&poster).unwrap(), bytes);
+    assert!(!protected.exists());
+    view.update(cx, |app, _| {
+        assert!(!app.settings.cache_overview.as_ref().unwrap().preferences.encrypt_image_caches);
+        app.settings.resource_downloading = None;
+        assert_eq!(app.background_activity().summary, "Idle");
+    });
+    drop(context);
+    drop(backend);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

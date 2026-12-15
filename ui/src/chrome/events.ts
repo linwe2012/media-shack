@@ -81,7 +81,7 @@ export interface AppEventMap {
   "ms-settings-face-mode": { mode: FaceEngineMode };
   "ms-settings-face-download": { profile?: string };
   "ms-settings-cache-refresh": void;
-  "ms-settings-cache-toggle": { id: keyof SettingsCachePreferences; enabled: boolean };
+  "ms-settings-cache-toggle": { id: keyof SettingsCachePreferences; enabled: boolean; retry?: boolean };
   "ms-settings-cache-clear": { id: string; label?: string };
   "ms-settings-cache-clear-all": void;
 
@@ -93,7 +93,6 @@ export interface AppEventMap {
   "ms-face-engine-changed": EngineChangedDetail<SettingsFaceEngineStatus>;
   "ms-catalog-dup-status": CatalogDupStatusDetail;
   "ms-reload-ffprobe": { scope?: "tab" | "selected" | string };
-  "ms-retry-poster": { jobId: string };
   "ms-dev-create-mock-organize-50k": { count?: number };
 
   // Background tasks

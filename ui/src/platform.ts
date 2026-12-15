@@ -53,7 +53,7 @@ import {
 } from './settings-view.svelte';
 import { duplicateView, setDuplicateFrame, setDuplicateGroups, setDuplicateLoadError, clearDuplicateFrames } from './duplicate-view.svelte';
 import { setIntegrityHistory, setRepairDiagnosis, setRepairResult, type IntegrityHistory as IntegrityHistoryRecord, type RepairDiagnosis, type RepairResult as RepairResultData } from './repair-view.svelte';
-import { setBackgroundPolicy, setTasksView, tasksView, type BackgroundTaskPolicy, type CacheStats, type ResourceBudgets, type TaskRecord } from './tasks-view.svelte';
+import { isLiveTask, previewConversion, previewInterrupted, setBackgroundPolicy, setTaskResources, tasksView, type BackgroundTaskPolicy, type CacheStats, type ResourceBudgets, type TaskRecord } from './tasks-view.svelte';
 
 type AccentName = 'neutral' | 'amber' | 'sage' | 'custom';
 interface WindowMaterialInfo {
@@ -1858,27 +1858,66 @@ export function startPlatform() {
     }
   };
 
+  // All task events and refreshes share one writer. A slow overview scan
+  // must never put an old task list back or suppress a more recent terminal row.
   let tasksRefreshSequence = 0;
+  let taskFlight: Promise<void> | null = null;
+  let taskDirty = false;
+  let taskPoll: ReturnType<typeof setTimeout> | undefined;
+
+  function refreshTaskRows(): Promise<void> {
+    if (taskFlight) {
+      taskDirty = true;
+      return taskFlight;
+    }
+    clearTimeout(taskPoll);
+    taskFlight = (async () => {
+      do {
+        taskDirty = false;
+        try {
+          const tasks = await invoke<TaskRecord[]>("tasks_list");
+          if (taskDirty) continue;
+          const before = previewConversion();
+          state.tasks = tasks;
+          tasksView.tasks = tasks;
+          tasksView.loaded = true;
+          tasksView.refreshError = null;
+          const after = previewConversion();
+          if (before && isLiveTask(before) && (!after || !isLiveTask(after))) {
+            void refreshCacheOverview();
+          }
+          const count = tasks.filter((task) => task.state === "running" || task.state === "queued").length;
+          emitAppEvent("ms-tasks-count-changed", { count });
+        } catch {
+          if (!taskDirty) tasksView.refreshError = "Task status unavailable. Retrying…";
+        }
+      } while (taskDirty);
+    })().finally(() => {
+      taskFlight = null;
+      if (tasksView.refreshError || tasksView.tasks.some(isLiveTask)) {
+        taskPoll = setTimeout(() => void refreshTaskRows(), 1800);
+      }
+    });
+    return taskFlight;
+  }
+
   async function refreshTasksView() {
     const requestSequence = ++tasksRefreshSequence;
-    const [tasks, budgets, cache, policy] = await Promise.all([
-      invoke<TaskRecord[]>("tasks_list"),
+    const [budgets, cache, policy] = await Promise.all([
       invoke<ResourceBudgets>("tasks_get_budgets"),
       invoke<CacheStats>("cache_get_stats"),
-      invoke<import("./tasks-view.svelte").BackgroundTaskPolicy>("tasks_get_policy").catch(() => undefined),
+      invoke<BackgroundTaskPolicy>("tasks_get_policy").catch(() => undefined),
+      refreshTaskRows(),
     ]);
     if (requestSequence !== tasksRefreshSequence) return;
-    state.tasks = tasks;
     state.budgets = budgets;
-    setTasksView(tasks, budgets, cache, policy);
-    const activeCount = tasks.filter((task) => task.state === "running" || task.state === "queued").length;
-    emitAppEvent("ms-tasks-count-changed", { count: activeCount });
+    setTaskResources(budgets, cache, policy);
   }
 
   void refreshTasksView().catch(() => {});
 
   onAppEvent("ms-bg-refresh-tasks", () => {
-    void refreshTasksView().catch(() => {});
+    void refreshTaskRows();
   });
   onAppEvent("ms-bg-policy-update", async ({ policy: nextPolicy }) => {
     try {
@@ -1895,60 +1934,22 @@ export function startPlatform() {
       showToast(String(err), "warn");
     }
   });
-  onAppEvent("ms-bg-pause-all", async () => {
-    try {
-      const next = {
-        ...tasksView.policy,
-        previews_paused: true,
-        probing_paused: true,
-        analysis_paused: true,
-        ocr_paused: true,
-        scan_paused: true,
-      };
-      const saved = await invoke<BackgroundTaskPolicy>("tasks_save_policy", { policy: next });
-      setBackgroundPolicy(saved);
-      await invoke("stop_tab_poster_warm").catch(() => {});
-      emitAppEvent("ms-bg-previews-paused");
-      await invoke("tasks_pause_all");
-      await refreshTasksView();
-    } catch (err) {
-      showToast(String(err), "warn");
-    }
+  // Bulk controls affect only the visible registered tasks, never the
+  // persistent policy for future work or a hidden automatic preview request.
+  onAppEvent("ms-bg-pause-all", () => {
+    void invoke("tasks_pause_all").then(refreshTaskRows).catch((err) => showToast(String(err), "warn"));
   });
-  onAppEvent("ms-bg-resume-all", async () => {
-    try {
-      const next = {
-        ...tasksView.policy,
-        previews_paused: false,
-        probing_paused: false,
-        analysis_paused: false,
-        ocr_paused: false,
-        scan_paused: false,
-      };
-      const saved = await invoke<BackgroundTaskPolicy>("tasks_save_policy", { policy: next });
-      setBackgroundPolicy(saved);
-      await invoke("tasks_resume_all");
-      if (saved.previews_enabled) {
-        emitAppEvent("ms-bg-previews-resumed");
-      }
-      await refreshTasksView();
-    } catch (err) {
-      showToast(String(err), "warn");
-    }
+  onAppEvent("ms-bg-resume-all", () => {
+    void invoke("tasks_resume_all").then(refreshTaskRows).catch((err) => showToast(String(err), "warn"));
   });
-  onAppEvent("ms-bg-stop-all", async () => {
-    try {
-      await invoke("stop_tab_poster_warm").catch(() => {});
-      await invoke("tasks_cancel_all");
-      await refreshTasksView();
-    } catch (err) {
-      showToast(String(err), "warn");
-    }
+  onAppEvent("ms-bg-stop-all", () => {
+    void invoke("tasks_cancel_all").then(refreshTaskRows).catch((err) => showToast(String(err), "warn"));
   });
   onAppEvent("ms-bg-stop-category", async ({ category }) => {
     try {
       await invoke("tasks_stop_category", { category });
-      await refreshTasksView();
+      if (category === "previews") emitAppEvent("ms-bg-previews-paused");
+      await refreshTaskRows();
     } catch (err) {
       showToast(String(err), "warn");
     }
@@ -1963,16 +1964,16 @@ export function startPlatform() {
     }
   });
   onAppEvent("ms-task-pause", ({ taskId }) => {
-    void invoke("tasks_pause", { taskId }).then(refreshTasksView).catch((err) => showToast(String(err), "warn"));
+    void invoke("tasks_pause", { taskId }).then(refreshTaskRows).catch((err) => showToast(String(err), "warn"));
   });
   onAppEvent("ms-task-resume", ({ taskId }) => {
-    void invoke("tasks_resume", { taskId }).then(refreshTasksView).catch((err) => showToast(String(err), "warn"));
+    void invoke("tasks_resume", { taskId }).then(refreshTaskRows).catch((err) => showToast(String(err), "warn"));
   });
   onAppEvent("ms-task-cancel", ({ taskId }) => {
-    void invoke("tasks_cancel", { taskId }).then(refreshTasksView).catch((err) => showToast(String(err), "warn"));
+    void invoke("tasks_cancel", { taskId }).then(refreshTaskRows).catch((err) => showToast(String(err), "warn"));
   });
   onAppEvent("ms-task-cancel-all", () => {
-    void invoke("tasks_cancel_all").then(refreshTasksView).catch((err) => showToast(String(err), "warn"));
+    void invoke("tasks_cancel_all").then(refreshTaskRows).catch((err) => showToast(String(err), "warn"));
   });
 
   // =========================================================================
@@ -2358,19 +2359,28 @@ export function startPlatform() {
     });
   }
 
+  let cacheRead = 0;
+  function cacheLocked(): boolean {
+    const task = previewConversion();
+    return settingsRune.cacheBusyId !== null || Boolean(task && isLiveTask(task));
+  }
+
   async function refreshCacheOverview() {
+    if (settingsRune.cacheBusyId !== null) return;
+    const epoch = ++cacheRead;
     updateSettingsView({ cacheLoading: true });
     try {
       const cacheOverview = await invoke<SettingsCacheOverview>("cache_get_overview");
-      updateSettingsView({ cacheOverview, cacheLoading: false });
+      if (epoch === cacheRead) updateSettingsView({ cacheOverview, cacheLoading: false });
     } catch (err) {
-      updateSettingsView({ cacheLoading: false, cacheMessage: String(err) });
+      if (epoch === cacheRead) updateSettingsView({ cacheLoading: false, cacheMessage: String(err) });
     }
   }
 
   async function refreshSettingsView() {
-    updateSettingsView({ cacheLoading: true });
-    const [tools, ocrEngine, visionEngine, faceEngine, faceEnabled, llm, ocr, aliases, cacheOverview, recovery, resourceCatalog, ffmpegSourceMode] = await Promise.all([
+    void refreshCacheOverview();
+    void refreshTaskRows();
+    const [tools, ocrEngine, visionEngine, faceEngine, faceEnabled, llm, ocr, aliases, recovery, resourceCatalog, ffmpegSourceMode] = await Promise.all([
       invoke<{ exiftool_path: string | null; par2_path: string | null }>("metadata_check_tools"),
       invoke<SettingsOcrEngineStatus>("ocr_get_engine_status").catch(() => null),
       invoke<SettingsVisionEngineStatus>("vision_get_engine_status").catch(() => null),
@@ -2379,7 +2389,6 @@ export function startPlatform() {
       invoke<SettingsLlmConfig>("llm_get_config"),
       invoke<SettingsOcrDetection[]>("ocr_list_detections", { reviewStatus: "pending" }),
       invoke<Record<string, string>>("ocr_list_creator_aliases"),
-      invoke<SettingsCacheOverview>("cache_get_overview").catch(() => null),
       invoke<[boolean, boolean]>("get_queue_recovery_settings").catch((): [boolean, boolean] => [false, false]),
       invoke<ResourceCatalogStatus>("get_resource_catalog").catch(() => null),
       invoke<"auto" | "managed" | "custom">("get_ffmpeg_source_mode").catch((): "auto" => "auto"),
@@ -2394,8 +2403,6 @@ export function startPlatform() {
       llm,
       ocr,
       aliasCount: Object.keys(aliases).length,
-      cacheOverview,
-      cacheLoading: false,
       autoRetryInterrupted: Boolean(recovery?.[0]),
       autoResumeQueue: Boolean(recovery?.[1]),
       resourceCatalog,
@@ -2743,17 +2750,31 @@ export function startPlatform() {
   onAppEvent("ms-settings-cache-refresh", () => {
     updateSettingsView({ cacheMessage: null });
     void refreshCacheOverview();
+    void refreshTaskRows();
   });
-  onAppEvent("ms-settings-cache-toggle", async ({ id, enabled }) => {
-    if (settingsRune.cacheBusyId !== null) return;
+  onAppEvent("ms-settings-cache-toggle", async ({ id, enabled, retry }) => {
+    if (cacheLocked() || typeof enabled !== "boolean") return;
     const current = settingsRune.cacheOverview;
     if (!current) return;
-    updateSettingsView({ cacheBusyId: id, cacheMessage: null });
+    const encryption = id === "encrypt_image_caches";
+    if (encryption) {
+      if (!tasksView.loaded || tasksView.refreshError) return;
+      const task = previewConversion();
+      if (retry ? (!task || !previewInterrupted(task, enabled) || enabled !== current.preferences[id])
+        : enabled === current.preferences[id]) return;
+    }
+    ++cacheRead;
+    updateSettingsView({
+      cacheBusyId: id, cacheMessage: null, cacheLoading: false,
+      ...(encryption ? { encryptionError: null } : {}),
+    });
     try {
-      if (id === "encrypt_image_caches") {
+      if (encryption) {
         const preferences = await invoke<SettingsCachePreferences>("cache_set_encryption", { encrypt: enabled });
         updateSettingsView({ cacheOverview: { ...current, preferences } });
-        void refreshTasksView().catch(() => {});
+        // The command confirms a preference, not the conversion. Keep both
+        // entry points locked until a post-command task snapshot is current.
+        await refreshTaskRows();
       } else {
         const preferences = { ...current.preferences, [id]: enabled };
         const cacheOverview = await invoke<SettingsCacheOverview>("cache_save_preferences", { preferences });
@@ -2761,15 +2782,19 @@ export function startPlatform() {
         if (id === "posters" && !enabled) void invoke("stop_tab_poster_warm").catch(() => {});
       }
     } catch (err) {
-      updateSettingsView(id === "encrypt_image_caches" ? { encryptionMessage: String(err) } : { cacheMessage: String(err) });
-      void refreshTasksView().catch(() => {});
+      updateSettingsView(encryption ? { encryptionError: String(err) } : { cacheMessage: String(err) });
+      if (encryption) await refreshTaskRows();
     } finally {
       updateSettingsView({ cacheBusyId: null });
+      // A very short task (or worker startup error after the preference
+      // commit) may finish before the command reply.
+      if (encryption && !cacheLocked()) void refreshCacheOverview();
     }
   });
   onAppEvent("ms-settings-cache-clear", async ({ id, label }) => {
-    if (settingsRune.cacheBusyId !== null) return;
-    updateSettingsView({ cacheBusyId: id, cacheMessage: null });
+    if (cacheLocked()) return;
+    ++cacheRead;
+    updateSettingsView({ cacheLoading: false, cacheBusyId: id, cacheMessage: null });
     try {
       const res = await invoke<{ freed_bytes: number; removed_items: number; overview: SettingsCacheOverview }>("cache_clear_category", { categoryId: id });
       const detail = res.freed_bytes > 0
@@ -2785,8 +2810,9 @@ export function startPlatform() {
     }
   });
   onAppEvent("ms-settings-cache-clear-all", async () => {
-    if (settingsRune.cacheBusyId !== null) return;
-    updateSettingsView({ cacheBusyId: "all", cacheMessage: null });
+    if (cacheLocked()) return;
+    ++cacheRead;
+    updateSettingsView({ cacheLoading: false, cacheBusyId: "all", cacheMessage: null });
     try {
       const res = await invoke<{ freed_bytes: number; removed_items: number; overview: SettingsCacheOverview }>("cache_clear_all");
       updateSettingsView({
@@ -2803,20 +2829,11 @@ export function startPlatform() {
   event.listen("catalog_changed", () => { if (state.currentView === "transcode" && state.activeOrgTool === "library") refreshLibrary(); });
   event.listen("duplicates_changed", () => { if (state.currentView === "transcode" && state.activeOrgTool === "catalog_dups") refreshDuplicates(); });
   event.listen<{ state: string; pct: number; phase?: string; done?: number; total?: number; current_file?: string; label?: string }>("catalog_dup_progress", (e) => renderDupScanProgress(e.payload));
-  event.listen<{ state: string; message: string }>("cache_migration", ({ payload }) => {
-    updateSettingsView({ encryptionMessage: payload.message });
-    if (payload.state !== "running") {
-      void refreshCacheOverview();
-      void refreshTasksView().catch(() => {});
-    } else {
-      // Progress must not walk the analysis directory again every five percent.
-      void invoke<TaskRecord[]>("tasks_list").then(tasks => {
-        state.tasks = tasks;
-        tasksView.tasks = tasks;
-      }).catch(() => {});
-    }
-  });
-  event.listen("tasks_changed", () => { void refreshTasksView().catch((err) => showToast(String(err), "warn")); });
+  // Progress notifications invalidate a snapshot; a delayed event cannot
+  // directly overwrite the active task or its message.
+  for (const name of ["cache_migration", "task_updated", "tasks_updated", "tasks_changed"]) {
+    event.listen(name, () => { void refreshTaskRows(); });
+  }
   event.listen<{ task_type?: string; state?: string; message?: string; failed?: number }>("background_task_finished", (e) => {
     const label = e.payload.task_type === "ocr_watermark_analysis"
       ? "OCR & watermark analysis"

@@ -153,6 +153,53 @@ pub struct TaskRecord {
     pub completed_at: Option<i64>,
 }
 
+impl TaskRecord {
+    pub fn is_active(&self) -> bool {
+        matches!(self.state.as_str(), "running" | "queued" | "paused")
+    }
+
+    pub fn is_preview_conversion(&self) -> bool {
+        self.task_type == "cache_encryption_migration"
+    }
+
+    pub fn preview_direction(&self) -> Option<bool> {
+        if !self.is_preview_conversion() {
+            return None;
+        }
+        let payload = serde_json::from_str::<serde_json::Value>(&self.payload_json).ok();
+        if let Some(encrypt) = payload.as_ref().and_then(|p| p["encrypt"].as_bool()) {
+            return Some(encrypt);
+        }
+        let hint = payload.as_ref().and_then(|p| p["label"].as_str())
+            .or(self.throughput_label.as_deref()).unwrap_or_default().to_ascii_lowercase();
+        if hint.starts_with("decrypt") { Some(false) }
+        else if hint.starts_with("encrypt") { Some(true) }
+        else { None }
+    }
+
+    pub fn display_name(&self) -> String {
+        if self.is_preview_conversion() {
+            return match (self.preview_direction(), self.state.as_str()) {
+                (Some(true), "running") => "Encrypting preview cache",
+                (Some(false), "running") => "Decrypting preview cache",
+                (Some(true), _) => "Encrypt preview cache",
+                (Some(false), _) => "Decrypt preview cache",
+                _ => "Preview cache encryption",
+            }.to_owned();
+        }
+        match self.task_type.as_str() {
+            "duplicate_scan" | "duplicate_similarity_scan" => "Find duplicates".into(),
+            "scan_library" | "scan_library_root" => "Scan library".into(),
+            "integrity_verify" | "verify_integrity_batch" => "Verify file integrity".into(),
+            "ocr_watermark_analysis" => "Read text and watermarks".into(),
+            "semantic_embedding_index" => "Index semantic search".into(),
+            "video_repair" => "Repair video".into(),
+            "face_analysis" | "face_grouping" => "Group faces".into(),
+            other => other.replace('_', " "),
+        }
+    }
+}
+
 /// RAII resource permit guard that always releases its slot and wakes waiting workers on Drop.
 pub struct ResourcePermitGuard {
     kind: String,
@@ -270,6 +317,11 @@ impl TaskManager {
                     continue;
                 }
                 let group = policy_group_for_task(&t.task_type, &t.category);
+                // Changing preview generation or analysis is not a request
+                // to resume a separately paused, explicit privacy operation.
+                if group == "cache" {
+                    continue;
+                }
                 if !policy.is_group_enabled(group) {
                     let _ = self.cancel_task(&t.id);
                 } else if policy.is_group_paused(group) && t.state != "paused" {
@@ -481,7 +533,7 @@ impl TaskManager {
             let conn = self.db.lock_conn()?;
             conn.execute(
                 "UPDATE analysis_jobs SET
-                    state = ?1,
+                    state = CASE WHEN state='paused' AND ?1='running' THEN state ELSE ?1 END,
                     progress_pct = ?2,
                     throughput_label = COALESCE(?3, throughput_label),
                     error_message = ?4,
@@ -601,7 +653,28 @@ impl TaskManager {
     }
 
     pub fn list_tasks(&self) -> Result<Vec<TaskRecord>, String> {
-        Ok(self.list_tasks_paged(0, 200)?.0)
+        // Never let history paging hide a live job from its controls
+        // (including Stop All). Keep the last preview conversion available
+        // for Settings after restart, even behind a large unrelated backlog.
+        let conn = self.db.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, task_type, category, target_file_keys_json, priority, state,
+                    progress_pct, throughput_label, retry_count, max_retries, resource_kind,
+                    payload_json, error_message, created_at, updated_at, completed_at,
+                    COALESCE(attempt_generation, 1)
+             FROM analysis_jobs
+             WHERE state IN ('running','queued','paused')
+                OR rowid IN (SELECT rowid FROM analysis_jobs
+                             WHERE state NOT IN ('running','queued','paused')
+                             ORDER BY created_at DESC, rowid DESC LIMIT 200)
+                OR rowid = (SELECT rowid FROM analysis_jobs
+                            WHERE task_type='cache_encryption_migration'
+                            ORDER BY created_at DESC, rowid DESC LIMIT 1)
+             ORDER BY CASE WHEN state IN ('running','queued','paused') THEN 0 ELSE 1 END,
+                      created_at DESC, rowid DESC",
+        ).map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([], Self::row_to_task).map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
     }
 
     pub fn list_tasks_paged(
@@ -639,8 +712,19 @@ impl TaskManager {
     }
 
     pub fn register_control_flags(&self, task_id: &str) -> (Arc<AtomicBool>, Arc<AtomicBool>) {
-        let cancel = Arc::new(AtomicBool::new(false));
-        let pause = Arc::new(AtomicBool::new(false));
+        self.register_worker_controls(task_id, None, None)
+    }
+
+    /// Register the flags the worker actually watches, including GUI-owned
+    /// flags. A second, disconnected pair would only stop the task on paper.
+    pub(crate) fn register_worker_controls(
+        &self,
+        task_id: &str,
+        cancel: Option<Arc<AtomicBool>>,
+        pause: Option<Arc<AtomicBool>>,
+    ) -> (Arc<AtomicBool>, Arc<AtomicBool>) {
+        let cancel = cancel.unwrap_or_default();
+        let pause = pause.unwrap_or_default();
         if let Ok(mut cf) = self.cancel_flags.lock() {
             cf.insert(task_id.to_string(), cancel.clone());
         }
@@ -1073,6 +1157,64 @@ mod tests {
         assert!((cur.progress_pct - 12.0).abs() < 0.01);
         assert_eq!(cur.throughput_label.as_deref(), Some("attempt B"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_scan_controls_reach_the_frontend_worker_flags() {
+        let (tm, dir) = temp_manager();
+        let task = tm.enqueue_task("duplicate_scan", "duplicates", vec![], 2, "disk_io", serde_json::json!({})).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let pause = Arc::new(AtomicBool::new(false));
+        tm.register_worker_controls(&task.id, Some(cancel.clone()), Some(pause.clone()));
+        tm.pause_task(&task.id).unwrap();
+        assert!(pause.load(Ordering::Relaxed));
+        tm.update_task_progress_for_attempt(&task.id, task.attempt_generation, "running", 5.0, None, None).unwrap();
+        assert_eq!(tm.get_task(&task.id).unwrap().unwrap().state, "paused");
+        tm.resume_task(&task.id).unwrap();
+        assert!(!pause.load(Ordering::Relaxed));
+        tm.cancel_task(&task.id).unwrap();
+        assert!(cancel.load(Ordering::Relaxed));
+        drop(tm);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn active_tasks_and_last_preview_result_survive_a_large_backlog() {
+        let (tm, dir) = temp_manager();
+        let first = tm.enqueue_task(
+            "cache_encryption_migration", "cache", vec![], 2, "disk_io",
+            serde_json::json!({"encrypt": false}),
+        ).unwrap();
+        tm.update_task_progress(&first.id, "failed", 17., None, Some("disk full")).unwrap();
+        let last = tm.enqueue_task(
+            "cache_encryption_migration", "cache", vec![], 2, "disk_io",
+            serde_json::json!({"encrypt": true}),
+        ).unwrap();
+        tm.pause_task(&last.id).unwrap();
+        tm.update_task_progress_for_attempt(&last.id, 1, "running", 25., None, None).unwrap();
+        tm.save_background_policy(BackgroundTaskPolicy { previews_enabled: false, ..Default::default() }).unwrap();
+        let paused = tm.get_task(&last.id).unwrap().unwrap();
+        assert_eq!(paused.state, "paused");
+        assert_eq!(paused.preview_direction(), Some(true));
+        tm.update_task_progress(&last.id, "failed", 25., None, Some("cache error")).unwrap();
+        for i in 0..210 {
+            let task = tm.enqueue_task("scan", "catalog", vec![], 5, "cpu", serde_json::json!({})).unwrap();
+            tm.update_task_progress(&task.id, "completed", 100., None, None).unwrap();
+            tm.enqueue_task("scan", "catalog", vec![], 5, "cpu", serde_json::json!({"i": i})).unwrap();
+        }
+        let tasks = tm.list_tasks().unwrap();
+        assert_eq!(tasks.iter().filter(|t| t.is_active()).count(), 210);
+        let result = tasks.iter().find(|t| t.is_preview_conversion()).unwrap();
+        assert_eq!(result.id, last.id);
+        assert_eq!(result.error_message.as_deref(), Some("cache error"));
+        let mut legacy = first;
+        legacy.payload_json = "{}".into();
+        legacy.throughput_label = Some("Decrypting cached previews (3/10)".into());
+        legacy.state = "running".into();
+        assert_eq!(legacy.display_name(), "Decrypting preview cache");
+        legacy.throughput_label = None;
+        assert_eq!(legacy.display_name(), "Preview cache encryption");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

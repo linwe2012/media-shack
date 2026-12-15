@@ -371,72 +371,62 @@ impl AppService {
                     Some("Canceled before start"),
                     None,
                 );
-                notify("canceled", "Cache migration canceled. Run again to resume.");
+                notify("canceled", "Preview conversion stopped. Retry in Settings.");
                 return;
             };
-            let start_msg = if encrypt {
-                "Encrypting preview cache…"
-            } else {
-                "Decrypting preview cache…"
-            };
-            let _ = tm.update_task_progress_for_attempt(
-                &tid,
-                attempt_gen,
-                "running",
-                5.0,
-                Some(start_msg),
-                None,
-            );
-            notify("running", start_msg);
-            let verb = if encrypt { "Encrypting" } else { "Decrypting" };
-            let mut last_pct = 5usize;
-            match crate::cache_crypto::migrate_image_caches(&db, encrypt, Some(&cancel), |done, total| {
-                while pause.load(std::sync::atomic::Ordering::Relaxed) && !cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                    std::thread::sleep(std::time::Duration::from_millis(100));
+            use crate::cache_crypto::migrate_previews;
+            let mut last_pct = 0.0;
+            let mut last_phase = None;
+            let mut last_update = std::time::Instant::now();
+            let result = migrate_previews(&db, encrypt, Some(&cancel), Some(&pause), |progress| {
+                // Progress counts source bytes only after the verified copy, DB
+                // commit and retirement of the old file. Avoid per-item DB writes.
+                last_pct = progress.percent();
+                let phase = progress.phase;
+                if last_phase == Some(phase) && last_update.elapsed().as_millis() < 300 {
+                    return;
                 }
-                if let Some(raw_pct) = (done * 100).checked_div(total) {
-                    let pct = raw_pct.clamp(5, 99);
-                    if pct >= last_pct + 5 || done == total {
-                        last_pct = pct;
-                        let msg = format!("{verb} cached previews ({done}/{total})…");
-                        let _ = tm.update_task_progress_for_attempt(
-                            &tid,
-                            attempt_gen,
-                            "running",
-                            pct as f64,
-                            Some(&msg),
-                            None,
-                        );
-                        notify("running", &msg);
-                    }
+                last_phase = Some(phase);
+                last_update = std::time::Instant::now();
+                let msg = progress.summary();
+                if tm.update_task_progress_for_attempt(
+                    &tid, attempt_gen, "running", last_pct, Some(&msg), None,
+                ) == Ok(true) {
+                    notify("running", &msg);
                 }
-            }) {
+            });
+            match result {
                 Ok(rep) => {
                     let verb_past = if encrypt { "Encrypted" } else { "Decrypted" };
                     let summary = if rep.cancelled {
                         format!(
-                            "Cache migration stopped after {} preview(s). Run again to resume.",
+                            "Stopped after {} previews. Retry in Settings.",
                             rep.converted
                         )
                     } else if rep.converted == 0 {
                         "All cached previews already match the setting".to_string()
                     } else {
-                        format!("{verb_past} {} cached preview(s)", rep.converted)
+                        format!("{verb_past} {} cached preview{}", rep.converted, if rep.converted == 1 { "" } else { "s" })
                     };
                     let st = if rep.cancelled {
                         "canceled"
                     } else {
                         "completed"
                     };
-                    let _ = tm.update_task_progress_for_attempt(
+                    let recorded = tm.update_task_progress_for_attempt(
                         &tid,
                         attempt_gen,
                         st,
-                        if rep.cancelled { last_pct as f64 } else { 100.0 },
+                        if rep.cancelled { last_pct } else { 100.0 },
                         Some(&summary),
                         None,
                     );
-                    notify(st, &summary);
+                    // A concurrent Stop wins over a worker's late completion.
+                    if recorded == Ok(true) {
+                        notify(st, &summary);
+                    } else {
+                        sched.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
+                    }
                     sched.emit_snapshot_changed();
                 }
                 Err(e) => {
@@ -444,14 +434,14 @@ impl AppService {
                         &tid,
                         attempt_gen,
                         "failed",
-                        0.0,
+                        last_pct,
                         None,
                         Some(&e),
                     );
                     notify("failed", &e);
                 }
             }
-        }).map_err(|e| fail(format!("Could not start cache migration: {e}")))?;
+        }).map_err(|e| fail(format!("Could not update cached previews: {e}")))?;
         Ok(prefs)
     }
 

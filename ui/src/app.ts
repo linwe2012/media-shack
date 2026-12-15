@@ -40,8 +40,6 @@ import type {
   OrganizeSideTab,
   PagedDedupeCache,
   PagedJobsCache,
-  PosterWarmState,
-  PreviewTaskState,
   RescanProgressState,
   TabDriveStatus,
   TabTagExtractProgress,
@@ -2292,11 +2290,6 @@ export function startApp() {
   const tabDriveStatusByQueue = new Map<string, TabDriveStatus>();
   const tabDriveCheckInFlight = new Set<string>();
   let lastWarmedPosterTabSig = "";
-  let activePreviewTask: PreviewTaskState | null = null;
-  let activePosterWarm: PosterWarmState | null = null;
-  let lastPosterWarmState: typeof chromeState.posterWarm = null;
-  const posterWarmErrors = new Map<string, string>();
-  const posterWarmDoneJobs = new Set<string>();
 
   const ctx: AppContext = {
     invoke,
@@ -2370,8 +2363,6 @@ export function startApp() {
     lastOrgCheckedIdByQueue,
     posterRevByJob,
     posterErrorByJob,
-    posterWarmErrors,
-    posterWarmDoneJobs,
     storyboardCache,
     storyboardInflight,
     storyboardErrorByJob,
@@ -2383,10 +2374,6 @@ export function startApp() {
     setPosterRev: (rev) => { posterRev = rev; },
     getLastWarmedPosterTabSig: () => lastWarmedPosterTabSig,
     setLastWarmedPosterTabSig: (sig) => { lastWarmedPosterTabSig = sig; },
-    getActivePreviewTask: () => activePreviewTask,
-    setActivePreviewTask: (t) => { activePreviewTask = t; },
-    getActivePosterWarm: () => activePosterWarm,
-    setActivePosterWarm: (w) => { activePosterWarm = w; },
     getEncodeRowsCache: () => encodeRowsCache,
     setEncodeRowsCache: (c) => { encodeRowsCache = c; },
 
@@ -2558,7 +2545,6 @@ export function startApp() {
     loadRealStoryboardFrames: (job, durSecs, stamps, cacheKey) =>
       previewCtrl.loadRealStoryboardFrames(job, durSecs, stamps, cacheKey),
     triggerBackgroundPosterWarm: (q, jobs) => previewCtrl.triggerBackgroundPosterWarm(q, jobs),
-    syncGroupedPosterWarm: () => previewCtrl.syncGroupedPosterWarm(),
     renderStatsGraphView: (q, rawJobs, opts) => statsCtrl.renderStatsGraphView(q, rawJobs, opts),
 
     encodeFilters,
@@ -2623,7 +2609,6 @@ export function startApp() {
     triggerBackgroundPosterWarm,
     getJobPosterForJob,
     recordJobPosterError,
-    syncGroupedPosterWarm,
   } = previewCtrl;
   const {
     renderImportScanBanner,
@@ -3346,76 +3331,16 @@ export function startApp() {
       }
     }
   });
-  event.listen<{ active: boolean; job_id: string; file_name: string }>("preview_task_status", (e) => {
-    const p = e.payload;
-    if (!p) return;
-    activePreviewTask = p.active ? p : null;
-    chromeState.previewTask = activePreviewTask;
-    syncFooterTasks();
-    // Idle signals fire for errors and canceled requests too. Only successful
-    // generation may invalidate a cached image or clear its Retry state.
-  });
-  onAppEvent("ms-retry-poster", (detail) => {
-    const jobId = detail?.jobId;
-    if (!jobId) return;
-    posterErrorByJob.delete(jobId);
-    posterWarmErrors.delete(jobId);
-    posterWarmDoneJobs.delete(jobId);
-    syncGroupedPosterWarm();
-    void getJobPosterForJob(jobId)
-      .then(() => {
-        posterWarmDoneJobs.add(jobId);
-        bumpJobPoster(jobId);
-        syncGroupedPosterWarm();
-      })
-      .catch((err) => {
-        posterWarmErrors.set(jobId, String(err));
-        syncGroupedPosterWarm();
-      });
-  });
   event.listen<{ queue_id: string; done: number; total: number; current_file: string; active: boolean; job_files: [string, string][]; completed_job_id?: string | null; error_job_id?: string | null; error_message?: string | null }>("poster_warm_progress", (e) => {
     const p = e.payload;
     if (!p) return;
     if (p.completed_job_id || p.error_job_id || !p.active) {
       chromeState.bgLastRunAt = { ...chromeState.bgLastRunAt, previews: Math.floor(Date.now() / 1000) };
     }
-    if (!tasksView.policy.previews_enabled || tasksView.policy.previews_paused) {
-      activePosterWarm = null;
-      if (chromeState.posterWarm?.active) {
-        chromeState.posterWarm = { ...chromeState.posterWarm, active: false };
-      }
-      syncFooterTasks();
-      return;
-    }
-    if (p.job_files.length && lastPosterWarmState?.queue_id !== p.queue_id) {
-      posterWarmErrors.clear();
-      posterWarmDoneJobs.clear();
-    }
-    if (p.completed_job_id) {
-      posterWarmErrors.delete(p.completed_job_id);
-      posterWarmDoneJobs.add(p.completed_job_id);
-    }
-    if (p.error_job_id && p.error_message) {
-      posterWarmErrors.set(p.error_job_id, p.error_message);
-      posterWarmDoneJobs.delete(p.error_job_id);
-    }
-    const jobFiles = p.job_files.length ? p.job_files : lastPosterWarmState?.job_files ?? [];
-    if (!p.active && p.done >= p.total) {
-      for (const [jobId] of jobFiles) {
-        if (!posterWarmErrors.has(jobId)) posterWarmDoneJobs.add(jobId);
-      }
-    }
-    if (jobFiles.length) {
-      lastPosterWarmState = {
-        ...p,
-        job_files: jobFiles,
-        error_jobs: Array.from(posterWarmErrors.entries()),
-        done_job_ids: Array.from(posterWarmDoneJobs),
-      };
-      chromeState.posterWarm = lastPosterWarmState;
-    }
-    activePosterWarm = p.active && p.done < p.total ? { ...p, job_files: jobFiles } : null;
-    syncFooterTasks();
+    // Poster prefetch is a cache optimization, not a user job. Do not copy
+    // thousands of filenames and rescan the whole task footer for every frame.
+    chromeState.posterWarming = tasksView.policy.previews_enabled
+      && !tasksView.policy.previews_paused && p.active && p.done < p.total;
     const q = activeQueue();
     if (!q || q.id !== p.queue_id) return;
     if (p.completed_job_id) {
@@ -3457,21 +3382,13 @@ export function startApp() {
   });
   onAppEvent("ms-bg-previews-paused", () => {
     lastWarmedPosterTabSig = "";
-    activePosterWarm = null;
-    if (chromeState.posterWarm?.active) {
-      chromeState.posterWarm = { ...chromeState.posterWarm, active: false };
-    }
-    syncFooterTasks();
+    chromeState.posterWarming = false;
   });
   onAppEvent("ms-settings-show-inline-preview", (detail) => {
     const enabled = detail?.enabled !== false;
     if (!enabled) {
       lastWarmedPosterTabSig = "";
-      activePosterWarm = null;
-      activePreviewTask = null;
-      posterWarmErrors.clear();
-      chromeState.posterWarm = null;
-      chromeState.previewTask = null;
+      chromeState.posterWarming = false;
       void invoke("stop_tab_poster_warm").catch(() => {});
     } else {
       triggerBackgroundPosterWarm(activeQueue(), activeQueueJobs());
@@ -3499,6 +3416,14 @@ export function startApp() {
     } else {
       statsProgressByQueue.set(p.queue_id, p);
     }
+    // A missing field in a visible row is not evidence of an active
+    // background probe. Track only real worker events, keyed by queue.
+    chromeState.probeTasks = Array.from(statsProgressByQueue, ([queueId, progress]) => ({
+      id: "probe-" + queueId,
+      label: "Reading media info " + progress.done.toLocaleString() + "/" + progress.total.toLocaleString(),
+      detail: progress.current_file,
+      percent: progress.total ? Math.min(99, Math.floor(100 * progress.done / progress.total)) : null,
+    }));
     if (activeQueue()?.id === p.queue_id) {
       renderLineageBar();
       if (finished) {

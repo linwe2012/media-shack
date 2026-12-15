@@ -158,7 +158,10 @@ pub fn decrypt_bytes(master_key: &[u8; 32], ciphertext: &[u8]) -> Result<Vec<u8>
             &mut buf,
         )
         .map_err(|_| "Cache decryption failed (wrong key or tampered file)".to_string())?;
-    Ok(plain.to_vec())
+    // The authenticated plaintext is already in this buffer.
+    let len = plain.len();
+    buf.truncate(len);
+    Ok(buf)
 }
 
 #[cfg(target_os = "windows")]
@@ -408,19 +411,23 @@ pub(crate) fn migration_lease(db: &Database) -> Result<std::fs::File, String> {
     cache_file_lock(db, ".cache-migration", false, true)
 }
 
+fn open_cache_lock(db: &Database, name: &str) -> Result<std::fs::File, String> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(db.app_data_dir.join(name))
+        .map_err(|e| format!("Cannot open cache lock: {e}"))
+}
+
 fn cache_file_lock(
     db: &Database,
     name: &str,
     shared: bool,
     nonblocking: bool,
 ) -> Result<std::fs::File, String> {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(db.app_data_dir.join(name))
-        .map_err(|e| format!("Cannot open cache lock: {e}"))?;
+    let file = open_cache_lock(db, name)?;
     if nonblocking {
         file.try_lock().map_err(|e| {
             format!("Another cache operation is in progress or the cache lock is unavailable: {e}")
@@ -451,8 +458,8 @@ fn collect_migration_files(
     dir: &Path,
     encrypt: bool,
     proxies: bool,
-    out: &mut Vec<PathBuf>,
-    cancel: Option<&AtomicBool>,
+    out: &mut Vec<(PathBuf, u64)>,
+    should_stop: &impl Fn() -> bool,
 ) -> Result<(), String> {
     if !dir.try_exists().map_err(|e| e.to_string())? {
         return Ok(());
@@ -464,7 +471,7 @@ fn collect_migration_files(
         ));
     }
     for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
-        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        if should_stop() {
             break;
         }
         let entry = entry.map_err(|e| e.to_string())?;
@@ -477,7 +484,7 @@ fn collect_migration_files(
             ));
         }
         if kind.is_dir() {
-            collect_migration_files(&path, encrypt, proxies, out, cancel)?;
+            collect_migration_files(&path, encrypt, proxies, out, should_stop)?;
         } else if kind.is_file() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
@@ -490,7 +497,8 @@ fn collect_migration_files(
                 is_encrypted_path(&path)
             };
             if relevant && !name.contains(".tmp.") {
-                out.push(path);
+                let size = entry.metadata().map_err(|e| e.to_string())?.len();
+                out.push((path, size));
             }
         }
     }
@@ -612,8 +620,110 @@ pub fn migrate_image_caches(
     cancel: Option<&AtomicBool>,
     mut on_progress: impl FnMut(usize, usize),
 ) -> Result<CacheMigrationReport, String> {
-    // Wait out pre-toggle writers on the migration worker, never the UI.
-    drop(cache_file_lock(db, ".cache-writers", false, false)?);
+    migrate_previews(db, encrypt, cancel, None, |progress| {
+        if progress.phase == MigrationPhase::Committed {
+            on_progress(progress.done, progress.total);
+        }
+    })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MigrationPhase {
+    Waiting,
+    Scanning,
+    Converting,
+    LargePreview,
+    Committed,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MigrationProgress {
+    pub phase: MigrationPhase,
+    pub done: usize,
+    pub total: usize,
+    pub bytes: u64,
+    pub total_bytes: u64,
+}
+
+impl MigrationProgress {
+    pub fn percent(self) -> f64 {
+        if self.total_bytes == 0 {
+            return 0.0;
+        }
+        // Do not show completion until the task reaches its terminal state.
+        (100.0 * self.bytes as f64 / self.total_bytes as f64).min(99.0)
+    }
+
+    pub fn summary(self) -> String {
+        fn size(n: u64) -> String {
+            if n < 1024 {
+                format!("{n} B")
+            } else if n < 1024 * 1024 {
+                format!("{:.1} KiB", n as f64 / 1024.)
+            } else {
+                crate::scheduler::format_bytes_short(n)
+            }
+        }
+        let phase = match self.phase {
+            MigrationPhase::Waiting => "Waiting for an active preview to finish writing",
+            MigrationPhase::Scanning => "Counting cached previews…",
+            MigrationPhase::LargePreview => "Processing a large preview",
+            _ => "",
+        };
+        if self.total == 0 {
+            return phase.to_owned();
+        }
+        let counts = format!(
+            "{}/{} files · {} of {}",
+            self.done, self.total, size(self.bytes), size(self.total_bytes)
+        );
+        if phase.is_empty() { counts } else { format!("{phase} · {counts}") }
+    }
+}
+
+pub(crate) fn migrate_previews(
+    db: &Database,
+    encrypt: bool,
+    cancel: Option<&AtomicBool>,
+    pause: Option<&AtomicBool>,
+    mut on_progress: impl FnMut(MigrationProgress),
+) -> Result<CacheMigrationReport, String> {
+    let cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
+    let should_stop = || {
+        while pause.is_some_and(|flag| flag.load(Ordering::Relaxed)) && !cancelled() {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        cancelled()
+    };
+    let mut progress = MigrationProgress {
+        phase: MigrationPhase::Scanning, done: 0, total: 0, bytes: 0, total_bytes: 0,
+    };
+    let mut report = CacheMigrationReport::default();
+    // Never block Stop indefinitely behind a decoder with an outstanding writer.
+    // No SQLite lock or publication lock is held while waiting or paused.
+    let wait_for_writers = |mut at: MigrationProgress, notify: &mut dyn FnMut(MigrationProgress)| {
+        let file = open_cache_lock(db, ".cache-writers")?;
+        let started = std::time::Instant::now();
+        while !should_stop() {
+            match file.try_lock() {
+                Ok(()) => return Ok::<_, String>(Some(file)),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if at.phase != MigrationPhase::Waiting && started.elapsed().as_millis() >= 150 {
+                        at.phase = MigrationPhase::Waiting;
+                        notify(at);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                }
+                Err(std::fs::TryLockError::Error(e)) => return Err(format!("Cannot lock preview cache: {e}")),
+            }
+        }
+        Ok(None)
+    };
+    if wait_for_writers(progress, &mut on_progress)?.is_none() {
+        report.cancelled = true;
+        return Ok(report);
+    }
+    on_progress(progress);
     let mut candidates = Vec::new();
     let previews = db.app_data_dir.join("previews");
     if previews.is_symlink() {
@@ -626,11 +736,16 @@ pub fn migrate_image_caches(
         db.app_data_dir.join("analysis_cache"),
         proxies.clone(),
     ] {
-        collect_migration_files(&dir, encrypt, dir == proxies, &mut candidates, cancel)?;
+        collect_migration_files(&dir, encrypt, dir == proxies, &mut candidates, &should_stop)?;
     }
-    let mut report = CacheMigrationReport::default();
     let total = candidates.len();
-    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+    progress.total = total;
+    progress.total_bytes = candidates.iter().map(|(_, bytes)| *bytes).sum();
+    progress.phase = MigrationPhase::Converting;
+    if total > 0 {
+        on_progress(progress);
+    }
+    if should_stop() {
         report.cancelled = true;
         return Ok(report);
     }
@@ -643,42 +758,46 @@ pub fn migrate_image_caches(
     if unwrap_key_from_disk(&stored)? != key {
         return Err("The preview encryption key changed.".into());
     }
-    for (idx, src) in candidates.into_iter().enumerate() {
-        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+    for (idx, (src, expected_size)) in candidates.into_iter().enumerate() {
+        if should_stop() {
             report.cancelled = true;
             break;
         }
         {
+            if expected_size >= 8 * 1024 * 1024 {
+                on_progress(MigrationProgress { phase: MigrationPhase::LargePreview, ..progress });
+            }
             // Conversion and authentication can be slow for large legacy proxies.
             // Do not hold the publication lock or SQLite mutex during this work.
             let meta = std::fs::symlink_metadata(&src).map_err(|e| e.to_string())?;
-            if !meta.is_file() || meta.len() > 256 * 1024 * 1024 {
+            if !meta.is_file() || meta.len() != expected_size || meta.len() > 256 * 1024 * 1024 {
                 return Err(format!(
                     "Unsafe or oversized preview cache entry: {}",
                     src.display()
                 ));
             }
             let raw = std::fs::read(&src).map_err(|e| e.to_string())?;
-            let dest = if encrypt {
+            // Authenticate a source once, and compare the separately re-read
+            // publication to those very bytes before changing any references.
+            let (dest, plain) = if encrypt {
                 if is_encrypted_bytes(&raw) {
                     return Err("Unexpected encrypted data in plaintext cache".into());
                 }
-                src.with_extension(ENCRYPTED_EXT)
-            } else if src.starts_with(&proxies) {
-                src.with_extension("mp4")
+                (src.with_extension(ENCRYPTED_EXT), raw)
             } else {
-                src.with_extension(sniff_image_ext(&decrypt_bytes(&key, &raw)?))
+                let plain = decrypt_bytes(&key, &raw)?;
+                let ext = if src.starts_with(&proxies) { "mp4" } else { sniff_image_ext(&plain) };
+                (src.with_extension(ext), plain)
             };
             if dest.is_symlink() {
                 return Err("Refusing linked cache destination.".into());
             }
             if !dest.try_exists().map_err(|e| e.to_string())? {
-                let data = if encrypt {
-                    encrypt_bytes(&key, &raw)?
+                if encrypt {
+                    publish_cache_bytes(&dest, &encrypt_bytes(&key, &plain)?, true)?;
                 } else {
-                    decrypt_bytes(&key, &raw)?
-                };
-                publish_cache_bytes(&dest, &data, true)?;
+                    publish_cache_bytes(&dest, &plain, true)?;
+                }
             }
             let published = std::fs::metadata(&dest).map_err(|e| e.to_string())?;
             let bytes = published.len();
@@ -686,14 +805,19 @@ pub fn migrate_image_caches(
                 return Err("Unexpected cache destination size.".into());
             }
             let matches = if encrypt {
-                read_cache_file_bytes(&db.app_data_dir, &dest)? == raw
+                read_cache_file_bytes(&db.app_data_dir, &dest)? == plain
             } else {
-                std::fs::read(&dest).map_err(|e| e.to_string())? == decrypt_bytes(&key, &raw)?
+                std::fs::read(&dest).map_err(|e| e.to_string())? == plain
             };
             if !matches {
                 return Err(format!("Conflicting cached preview: {}", dest.display()));
             }
-            let _exclusive = cache_file_lock(db, ".cache-writers", false, false)?;
+            // If interrupted here the source and its DB references remain
+            // intact. A retry authenticates the second copy before reuse.
+            let Some(_exclusive) = wait_for_writers(progress, &mut on_progress)? else {
+                report.cancelled = true;
+                break;
+            };
             for (path, before) in [(&src, &meta), (&dest, &published)] {
                 let now = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
                 if !now.is_file()
@@ -710,7 +834,10 @@ pub fn migrate_image_caches(
                 .map_err(|e| format!("Could not retire previous cached preview: {e}"))?;
             report.converted += 1;
         }
-        on_progress(idx + 1, total);
+        progress.done = idx + 1;
+        progress.bytes += expected_size;
+        progress.phase = MigrationPhase::Committed;
+        on_progress(progress);
     }
     Ok(report)
 }
@@ -957,5 +1084,43 @@ mod tests {
         assert!(migrate_image_caches(&db, false, None, |_, _| {}).is_err());
         assert!(dest.exists() && !src.exists());
         assert!(!dir.path().join(KEY_FILE_NAME).exists());
+    }
+
+    #[test]
+    fn preview_progress_counts_only_verified_files_and_cancels_during_writer_wait() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let app = crate::AppService::new_for_test(dir.path().to_owned()).unwrap();
+        let db = &app.scheduler.db;
+        let posters = posters_dir(db);
+        std::fs::create_dir_all(&posters).unwrap();
+        std::fs::write(posters.join("a.jpg"), [1; 100]).unwrap();
+        let board = dir.path().join("previews/storyboards");
+        std::fs::create_dir_all(&board).unwrap();
+        std::fs::write(board.join("b.jpg"), [2; 900]).unwrap();
+
+        let writer = cache_writer(db).unwrap();
+        let stop = AtomicBool::new(false);
+        let before = Instant::now();
+        let report = migrate_previews(db, true, Some(&stop), None, |p| {
+            assert_eq!(p.phase, MigrationPhase::Waiting);
+            assert_eq!(p.percent(), 0.0);
+            stop.store(true, Ordering::Relaxed);
+        }).unwrap();
+        assert!(before.elapsed() < Duration::from_secs(3));
+        assert!(report.cancelled);
+        assert!(posters.join("a.jpg").is_file());
+        drop(writer);
+
+        let mut committed = vec![];
+        let report = migrate_previews(db, true, None, None, |p| {
+            if p.phase == MigrationPhase::Committed {
+                committed.push((p.done, p.total, p.bytes, p.total_bytes, p.percent()));
+            }
+        }).unwrap();
+        assert_eq!(report.converted, 2);
+        assert_eq!(committed, vec![(1, 2, 100, 1000, 10.0), (2, 2, 1000, 1000, 99.0)]);
+        assert!(migrate_image_caches(db, false, None, |_, _| {}).is_ok());
+        assert_eq!(std::fs::read(board.join("b.jpg")).unwrap(), vec![2; 900]);
     }
 }

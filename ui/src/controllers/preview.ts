@@ -1,5 +1,5 @@
 import type { JobProgressEvent, JobRecord, QueueTab } from "../app-domain";
-import { chromeState, showToast } from "../chrome/chrome.svelte";
+import { showToast } from "../chrome/chrome.svelte";
 import { encodeState } from "../encode/encode-state.svelte";
 import type { StagedOutputInfo } from "../file-commands";
 import { formatBytes as fmtBytes } from "../format-media";
@@ -24,7 +24,6 @@ export interface PreviewController {
   getJobPosterForJob: (jobId: string, retry?: boolean) => Promise<{ url: string; sizeBytes: number; cached: boolean }>;
   prepareInlinePreviewForJob: (jobId: string) => Promise<{ url: string; sizeBytes: number; cached: boolean }>;
   triggerBackgroundPosterWarm: (q: QueueTab | null, jobs: JobRecord[], showEncodePreviewCol?: boolean) => void;
-  syncGroupedPosterWarm: () => void;
   loadRealStoryboardFrames: (job: JobRecord, durSecs: number, stamps: number[], cacheKey: string) => Promise<void>;
   openSamplePreviewModal: (job: JobRecord) => void;
   openStagedCompareModal: (info: StagedOutputInfo) => Promise<void>;
@@ -132,15 +131,6 @@ export function createPreviewController(ctx: AppContext): PreviewController {
     if (sig === ctx.getLastWarmedPosterTabSig()) return;
     ctx.setLastWarmedPosterTabSig(sig);
     void ctx.invoke("warm_tab_posters", { queueId: q.id }).catch(() => {});
-  }
-
-  function syncGroupedPosterWarm(): void {
-    if (!chromeState.posterWarm) return;
-    chromeState.posterWarm = {
-      ...chromeState.posterWarm,
-      error_jobs: Array.from(ctx.posterWarmErrors.entries()),
-      done_job_ids: Array.from(ctx.posterWarmDoneJobs),
-    };
   }
 
   async function loadRealStoryboardFrames(job: JobRecord, durSecs: number, stamps: number[], cacheKey: string): Promise<void> {
@@ -265,7 +255,6 @@ export function createPreviewController(ctx: AppContext): PreviewController {
     getJobPosterForJob,
     prepareInlinePreviewForJob,
     triggerBackgroundPosterWarm,
-    syncGroupedPosterWarm,
     loadRealStoryboardFrames,
     openSamplePreviewModal,
     openStagedCompareModal,

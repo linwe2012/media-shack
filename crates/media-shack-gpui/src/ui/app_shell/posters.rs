@@ -82,7 +82,6 @@ impl MediaShackApp {
         self.preview.poster_prewarm_active_qid = (!qid.is_empty()).then(|| qid.clone());
         self.preview.poster_warm_total = 0;
         self.preview.poster_warm_done = 0;
-        self.preview.poster_warm_sources.clear();
 
         let active_priority_indices: Vec<usize> = if active_rows_arc.is_some()
             && !active_already_warmed
@@ -191,8 +190,6 @@ impl MediaShackApp {
                             }
                             app.preview.poster_warm_total =
                                 app.preview.poster_warm_total.saturating_add(candidates.len());
-                            app.preview.poster_warm_sources
-                                .extend(candidates.iter().map(|(src, _)| src.clone()));
                             cx.notify();
                             true
                         })
@@ -485,12 +482,9 @@ impl MediaShackApp {
         if self.preview.poster_inflight_keys.len() == to_warm.len() {
             self.preview.poster_warm_total = to_warm.len();
             self.preview.poster_warm_done = 0;
-            self.preview.poster_warm_sources.clear();
         } else {
             self.preview.poster_warm_total = self.preview.poster_warm_total.saturating_add(to_warm.len());
         }
-        self.preview.poster_warm_sources
-            .extend(to_warm.iter().map(|(src, _)| src.clone()));
         cx.notify();
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {

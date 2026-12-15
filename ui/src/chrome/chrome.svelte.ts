@@ -425,6 +425,7 @@ interface ChromeState {
   lineage: LineageView | null;
   encodeStrip: EncodeStripView | null;
   probeProgress: ProbeProgressView | null;
+  probeTasks: FooterTaskItem[];
   runningEncodes: RunningEncodeItem[];
   replacingOriginalJobIds: string[];
   replacingOriginalSourcePaths: string[];
@@ -434,9 +435,8 @@ interface ChromeState {
     progress: import("../controllers/output-removal").OutputRemovalProgress;
   }>;
   footerTasks: FooterTaskItem[];
-  posterWarm: { queue_id: string; done: number; total: number; current_file: string; active: boolean; job_files: [string, string][]; completed_job_id?: string | null; error_job_id?: string | null; error_message?: string | null; error_jobs?: [string, string][]; done_job_ids?: string[] } | null;
+  posterWarming: boolean;
   bgLastRunAt: Record<string, number>;
-  previewTask: { active: boolean; job_id: string; file_name: string } | null;
   importScan: { queueName: string; label: string; file: string; percent: number; cancel: () => void } | null;
   actions: ActionBarView;
   emptyWorkspace: EmptyWorkspaceView | null;
@@ -476,15 +476,15 @@ export const chromeState: ChromeState = $state({
   lineage: null,
   encodeStrip: null,
   probeProgress: null,
+  probeTasks: [],
   runningEncodes: [],
   replacingOriginalJobIds: [],
   replacingOriginalSourcePaths: [],
   queueLaunch: null,
   fileVerifications: {},
   footerTasks: [],
-  posterWarm: null,
+  posterWarming: false,
   bgLastRunAt: {},
-  previewTask: null,
   importScan: null,
   queueSetup: null,
   jobDetails: null,

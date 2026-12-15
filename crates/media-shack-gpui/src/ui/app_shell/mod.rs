@@ -398,12 +398,19 @@ impl MediaShackApp {
         let last_load_ms = 0.0;
 
         let backend_poll = backend.clone();
+        let mut task_ticks: u8 = 0;
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
                 .timer(Duration::from_millis(120))
                 .await;
             let events = backend_poll.drain_events();
+            task_ticks = (task_ticks + 1) % 15;
             if events.is_empty() {
+                if task_ticks == 0 && this.update(cx, |app, cx| {
+                    if app.tasks_ui.should_poll() && !app.tasks_ui.refreshing {
+                        app.refresh_background_tasks(cx);
+                    }
+                }).is_err() { break; }
                 continue;
             }
             let mut needs_meta = false;
@@ -420,6 +427,7 @@ impl MediaShackApp {
                     BackendEvent::Other(name, _) => {
                         if name == "task_updated"
                             || name == "tasks_updated"
+                            || name == "tasks_changed"
                             || name == "catalog_updated"
                         {
                             needs_tasks = true;
@@ -550,17 +558,8 @@ impl MediaShackApp {
                     app.transcode.active_progress = Some(prog);
                 }
                 if let Some(event) = migration {
-                    if app.tasks_modal_open {
-                        if let Ok(tasks) = app.backend.tasks_list() { app.tasks_ui.tasks = tasks; }
-                        needs_tasks = false;
-                    }
-                    let message = event["message"].as_str().unwrap_or_default();
+                    needs_tasks = true;
                     let state = event["state"].as_str().unwrap_or_default();
-                    if state == "failed" {
-                        app.settings.set_error_banner(message);
-                    } else {
-                        app.settings.set_banner(message);
-                    }
                     if matches!(state, "completed" | "failed" | "canceled") {
                         app.preview.poster_cache_paths.clear();
                         app.preview.poster_last_visible_range = 0..0;
@@ -569,8 +568,8 @@ impl MediaShackApp {
                     }
                     app.notify_settings_view(cx);
                 }
-                if needs_tasks && app.tasks_modal_open {
-                    app.refresh_tasks_and_cache(cx);
+                if needs_tasks || (task_ticks == 0 && app.tasks_ui.should_poll() && !app.tasks_ui.refreshing) {
+                    app.refresh_background_tasks(cx);
                 }
                 cx.notify();
             });
@@ -929,7 +928,6 @@ impl MediaShackApp {
                 inline_compare_seek_slider,
                 preview_compare_open: false,
                 preview_popup_open: false,
-                preview_jobs_popover_open: false,
                 storyboard_frames: None,
                 storyboard_loading: false,
                 storyboard_error: None,
@@ -947,7 +945,6 @@ impl MediaShackApp {
                 poster_warmed_tabs: HashSet::new(),
                 poster_warm_total: 0,
                 poster_warm_done: 0,
-                poster_warm_sources: Vec::new(),
                 poster_retry_wake_at: None,
                 poster_retry_wake_gen: 0,
             },
@@ -1033,6 +1030,7 @@ impl MediaShackApp {
             app.rebuild_filtered_cache();
         }
         app.spawn_deferred_startup_tasks(cx);
+        app.refresh_background_tasks(cx);
         if app.settings.ui_settings.show_cpu_usage && app.settings.ui_settings.show_status_bar {
             app.ensure_cpu_usage_poll_timer(cx);
         }
@@ -1198,17 +1196,18 @@ impl MediaShackApp {
         cx.spawn(async move |this, cx| {
             let ov = cx
                 .background_executor()
-                .spawn(async move { backend_cache.get_cache_overview().ok() })
+                .spawn(async move { backend_cache.get_cache_overview() })
                 .await;
-            if let Some(ov) = ov {
-                let _ = this.update(cx, |app, cx| {
-                    if app.settings.cache_overview.is_none() {
-                        app.settings.cache_overview = Some(ov);
-                        app.notify_settings_view(cx);
-                        cx.notify();
+            let _ = this.update(cx, |app, cx| {
+                if app.settings.cache_overview.is_none() {
+                    match ov {
+                        Ok(overview) => app.settings.cache_overview = Some(overview),
+                        Err(err) => app.tasks_ui.encryption_error = Some(err),
                     }
-                });
-            }
+                    app.notify_settings_view(cx);
+                    cx.notify();
+                }
+            });
         })
         .detach();
     }
@@ -1999,7 +1998,6 @@ impl MediaShackApp {
         if self.preview.poster_inflight_keys.is_empty() {
             self.preview.poster_warm_total = 0;
             self.preview.poster_warm_done = 0;
-            self.preview.poster_warm_sources.clear();
         }
     }
 

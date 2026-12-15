@@ -70,6 +70,31 @@ impl Backend {
         })
     }
 
+    fn event_receiver(scheduler: &Scheduler) -> Receiver<BackendEvent> {
+        let (tx, rx): (Sender<BackendEvent>, Receiver<BackendEvent>) = mpsc::channel();
+        scheduler.set_event_sink(move |name, payload| {
+            let ev = match name {
+                "snapshot_changed" => BackendEvent::SnapshotChanged,
+                "job_progress" => match serde_json::from_value::<JobProgressEvent>(payload.clone())
+                {
+                    Ok(prog) => BackendEvent::JobProgress(prog),
+                    Err(_) => BackendEvent::Other(name.to_string(), payload),
+                },
+                other => BackendEvent::Other(other.to_string(), payload),
+            };
+            let _ = tx.send(ev);
+        });
+
+        rx
+    }
+
+    /// Exercise the production event bridge in an isolated test, without
+    /// starting background services or taking the user's instance lock.
+    #[cfg(all(test, feature = "queue-benchmark"))]
+    pub(crate) fn connect_test_events(&mut self) {
+        self.events_rx = Mutex::new(Self::event_receiver(&self.scheduler));
+    }
+
     pub fn acquire_startup_lock() -> Result<(PathBuf, InstanceLock), String> {
         let app_data_dir = resolve_app_data_dir();
         std::fs::create_dir_all(&app_data_dir)
@@ -91,20 +116,7 @@ impl Backend {
         let scheduler = service.scheduler.clone();
         let task_manager = service.task_manager.clone();
 
-        let (tx, rx): (Sender<BackendEvent>, Receiver<BackendEvent>) = mpsc::channel();
-        scheduler.set_event_sink(move |name, payload| {
-            let ev = match name {
-                "snapshot_changed" => BackendEvent::SnapshotChanged,
-                "job_progress" => match serde_json::from_value::<JobProgressEvent>(payload.clone())
-                {
-                    Ok(prog) => BackendEvent::JobProgress(prog),
-                    Err(_) => BackendEvent::Other(name.to_string(), payload),
-                },
-                other => BackendEvent::Other(other.to_string(), payload),
-            };
-            let _ = tx.send(ev);
-        });
-
+        let rx = Self::event_receiver(&scheduler);
         service.start_background_services(500);
 
         Ok(Arc::new(Self {

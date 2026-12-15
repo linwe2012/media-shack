@@ -39,7 +39,7 @@
   import { chromeState, clearMessages, dismissMessage, markAllMessagesRead } from './chrome/chrome.svelte';
   import { emitAppEvent } from './chrome/events';
   import { settingsView } from './settings-view.svelte';
-  import { tasksView } from './tasks-view.svelte';
+  import { isLiveTask, isPreviewConversion, taskName, tasksView } from './tasks-view.svelte';
   import type { BackgroundTaskPolicy } from './tasks-view.svelte';
   import { MODES } from './chrome/modes';
 
@@ -88,59 +88,47 @@
     }
   }
 
-  const bgManagedTasks = $derived(
-    tasksView.tasks.filter((t) => ['queued', 'running', 'paused'].includes(t.state)),
-  );
+  const bgManagedTasks = $derived(tasksView.tasks.filter(isLiveTask));
+  const bgLocalTasks = $derived.by(() => {
+    const rows = [...chromeState.footerTasks];
+    for (const probe of chromeState.probeTasks) {
+      if (!rows.some(row => row.id === probe.id.replace(/^probe-/, 'import-'))) rows.push(probe);
+    }
+    const download = (id: string, label: string, percent?: number | null) => {
+      rows.push({ id: 'download-' + id, label: 'Downloading ' + label, percent: percent ?? null });
+    };
+    if (settingsView.ocrDownloading) download('ocr', 'OCR models', settingsView.ocrDownloadProgress?.percent);
+    if (settingsView.visionDownloading) download('vision', 'vision model', settingsView.visionDownloadProgress?.percent);
+    if (settingsView.faceDownloading) download('faces', 'face models', settingsView.faceDownloadProgress?.percent);
+    if (settingsView.updateDownloading) download('update', 'app update', settingsView.updateProgress?.percent);
+    const tool = settingsView.resourceDownloadingId;
+    if (tool) {
+      const label = settingsView.resourceCatalog?.items.find(item => item.id === tool)?.name;
+      download('resource', label || (tool === 'ffmpeg' ? 'FFmpeg' : 'tools'), settingsView.resourceDownloadProgress?.percent);
+    }
+    return rows;
+  });
+  const bgControllable = $derived(bgManagedTasks.length > 1);
   const bgRunningCount = $derived(
-    (chromeState.probeProgress ? 1 : 0)
-    + (chromeState.posterWarm?.active ? 1 : 0)
-    + (chromeState.previewTask ? 1 : 0)
-    + chromeState.footerTasks.length
-    + (chromeState.footer.bgLoadingText ? 1 : 0)
+    bgLocalTasks.length
     + bgManagedTasks.filter((t) => t.state === 'running').length,
   );
   const bgQueuedCount = $derived(
     bgManagedTasks.filter((t) => t.state === 'queued').length,
   );
   const bgActiveCount = $derived(bgRunningCount + bgQueuedCount);
-  const bgPausedCount = $derived(
-    bgManagedTasks.filter((t) => t.state === 'paused').length
-    + (tasksView.policy.previews_enabled && tasksView.policy.previews_paused ? 1 : 0)
-    + (tasksView.policy.probing_enabled && tasksView.policy.probing_paused ? 1 : 0)
-    + (tasksView.policy.analysis_enabled && tasksView.policy.analysis_paused ? 1 : 0)
-    + (tasksView.policy.ocr_enabled && tasksView.policy.ocr_paused ? 1 : 0)
-    + (tasksView.policy.scan_enabled && tasksView.policy.scan_paused ? 1 : 0),
-  );
-  const bgDisabledCount = $derived(
-    (!tasksView.policy.previews_enabled ? 1 : 0)
-    + (!tasksView.policy.probing_enabled ? 1 : 0)
-    + (!tasksView.policy.analysis_enabled ? 1 : 0)
-    + (!tasksView.policy.ocr_enabled ? 1 : 0)
-    + (!tasksView.policy.scan_enabled ? 1 : 0),
-  );
-  const bgAllPaused = $derived(
-    (!tasksView.policy.previews_enabled || tasksView.policy.previews_paused)
-    && (!tasksView.policy.probing_enabled || tasksView.policy.probing_paused)
-    && (!tasksView.policy.analysis_enabled || tasksView.policy.analysis_paused)
-    && (!tasksView.policy.ocr_enabled || tasksView.policy.ocr_paused)
-    && (!tasksView.policy.scan_enabled || tasksView.policy.scan_paused)
-    && bgDisabledCount < 5,
-  );
+  const bgPausedCount = $derived(bgManagedTasks.filter((t) => t.state === 'paused').length);
+  const bgAllPaused = $derived(bgControllable && bgPausedCount === bgManagedTasks.length);
   const bgSummaryLabel = $derived.by(() => {
     if (bgRunningCount > 0) {
-      if (bgRunningCount === 1 && bgQueuedCount === 0 && chromeState.posterWarm?.active) {
-        return `Previews ${chromeState.posterWarm.done}/${chromeState.posterWarm.total}`;
-      }
-      if (bgRunningCount === 1 && bgQueuedCount === 0 && chromeState.probeProgress) {
-        return `${chromeState.probeProgress.label} ${chromeState.probeProgress.percent}%`;
-      }
       return bgQueuedCount > 0
         ? `${bgRunningCount} running · ${bgQueuedCount} queued`
         : `${bgRunningCount} running`;
     }
     if (bgQueuedCount > 0) return `${bgQueuedCount} queued`;
-    if (bgPausedCount > 0) return 'Paused';
-    if (bgDisabledCount > 0) return `Idle · ${bgDisabledCount} off`;
+    if (tasksView.refreshError) return 'Status unavailable';
+    if (!tasksView.loaded) return 'Checking…';
+    if (bgPausedCount > 0) return `${bgPausedCount} paused`;
     return 'Idle';
   });
 
@@ -1241,7 +1229,7 @@
             class:active={bgTasksPopoverOpen}
             aria-expanded={bgTasksPopoverOpen}
             aria-haspopup="dialog"
-            title="Manage all background and asynchronous tasks (pause, stop, or disable)"
+            title="View background work and control supported tasks"
             onclick={(e) => {
               e.stopPropagation();
               runningEncodesPopoverOpen = false;
@@ -1255,7 +1243,7 @@
             {#if bgActiveCount > 0}
               <svg class="ms-spinner" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.219-8.56" stroke-linecap="round" /></svg>
             {:else}
-              <span class="status-bar-dot" class:is-idle={bgPausedCount === 0 && bgDisabledCount === 0} class:warn={bgPausedCount > 0 || bgDisabledCount > 0} aria-hidden="true"></span>
+              <span class="status-bar-dot" class:is-idle={bgPausedCount === 0 && !tasksView.refreshError} class:warn={bgPausedCount > 0 || Boolean(tasksView.refreshError)} aria-hidden="true"></span>
             {/if}
             <span>Background Tasks</span>
             <span class="muted">· {bgSummaryLabel}</span>
@@ -1277,100 +1265,40 @@
                 </div>
                 <div class="status-lineage-pop-actions">
                   {#if bgAllPaused}
-                    <button type="button" class="btn btn-sm btn-secondary" onclick={() => emitAppEvent('ms-bg-resume-all')}>Resume All</button>
-                  {:else}
-                    <button type="button" class="btn btn-sm btn-secondary" onclick={() => emitAppEvent('ms-bg-pause-all')}>Pause All</button>
+                    <button type="button" class="btn btn-sm btn-secondary" onclick={() => emitAppEvent('ms-bg-resume-all')}>Resume tasks</button>
+                  {:else if bgControllable}
+                    <button type="button" class="btn btn-sm btn-secondary" onclick={() => emitAppEvent('ms-bg-pause-all')}>Pause tasks</button>
                   {/if}
-                  {#if bgActiveCount > 0 || bgManagedTasks.length > 0}
-                    <button type="button" class="btn btn-sm btn-danger-outline" onclick={() => emitAppEvent('ms-bg-stop-all')}>Stop All</button>
+                  {#if bgControllable}
+                    <button type="button" class="btn btn-sm btn-danger-outline" onclick={() => emitAppEvent('ms-bg-stop-all')}>Stop tasks</button>
                   {/if}
                 </div>
               </div>
               <div class="bg-tasks-body">
                 <div class="bg-tasks-section">
                   <div class="bg-tasks-sec-head">Active &amp; Queued</div>
-                  {#if bgActiveCount === 0 && bgManagedTasks.length === 0 && !chromeState.posterWarm}
-                    <div class="bg-tasks-empty muted">All background tasks are idle.</div>
+                  {#if tasksView.refreshError}
+                    <div role="status" class="bg-tasks-empty muted">{tasksView.refreshError}</div>
+                  {/if}
+                  {#if bgActiveCount === 0 && bgManagedTasks.length === 0}
+                    {#if !tasksView.refreshError}<div class="bg-tasks-empty muted">{tasksView.loaded ? 'No active tasks.' : 'Checking tasks…'}</div>{/if}
                   {:else}
                     <div class="bg-tasks-active-list">
-                      {#if chromeState.posterWarm}
-                        {@const pwPct = Math.max(3, Math.min(100, Math.round((chromeState.posterWarm.done / Math.max(1, chromeState.posterWarm.total)) * 100)))}
-                        <div class="bg-task-item">
-                          <div class="bg-task-item-top">
-                            <span class="bg-task-item-name truncate">Preview Thumbnails · {chromeState.posterWarm.current_file || `${chromeState.posterWarm.done}/${chromeState.posterWarm.total}`}</span>
-                            <span class="bg-task-item-actions tabular-nums">
-                              <span class="muted">{chromeState.posterWarm.done}/{chromeState.posterWarm.total}</span>
-                              {#if chromeState.posterWarm.active}
-                                <button type="button" class="btn btn-sm btn-ghost" onclick={() => updateBgPolicy({ previews_paused: !tasksView.policy.previews_paused })}>{tasksView.policy.previews_paused ? 'Resume' : 'Pause'}</button>
-                                <button type="button" class="btn btn-sm btn-danger-outline" onclick={() => emitAppEvent('ms-bg-stop-category', { category: 'previews' })}>Stop</button>
-                              {:else}
-                                <span class="bg-state-pill">Complete</span>
-                              {/if}
-                            </span>
-                          </div>
-                          {#if chromeState.posterWarm.active}<ProgressBar pct={pwPct} height={4} ariaLabel="Preview thumbnails progress" className="status-encode-item-bar" />{/if}
-                          <div class="bg-preview-job-list" aria-label="All preview jobs">
-                            {#each chromeState.posterWarm.job_files as [jobId, fileName] (jobId)}
-                              {@const failure = chromeState.posterWarm.error_jobs?.find(([id]) => id === jobId)?.[1]}
-                              {@const isDone = chromeState.posterWarm.done_job_ids?.includes(jobId) ?? false}
-                              {@const isCurrent = !failure && !isDone && chromeState.posterWarm.current_file === fileName}
-                              <div class="bg-preview-job-row" title={failure || fileName}>
-                                <span class="bg-task-item-name truncate">{fileName}</span>
-                                {#if failure}
-                                  <span class="bg-state-pill is-error" title={failure}>Failed</span>
-                                  <button type="button" class="btn btn-sm btn-ghost" onclick={() => emitAppEvent('ms-retry-poster', { jobId })}>Retry</button>
-                                {:else if isDone}
-                                  <span class="bg-state-pill is-done">Ready</span>
-                                {:else if isCurrent}
-                                  <span class="bg-state-pill is-running">Working</span>
-                                {:else}
-                                  <span class="bg-state-pill">Queued</span>
-                                {/if}
-                              </div>
-                            {/each}
-                          </div>
-                        </div>
-                      {/if}
-                      {#if chromeState.previewTask}
-                        <div class="bg-task-item">
-                          <div class="bg-task-item-top">
-                            <span class="bg-task-item-name truncate">Loading Preview · {chromeState.previewTask.file_name}</span>
-                            <span class="bg-task-item-actions"><span class="bg-state-pill is-running">Running</span></span>
-                          </div>
-                        </div>
-                      {/if}
-                      {#if chromeState.probeProgress}
-                        <div class="bg-task-item">
-                          <div class="bg-task-item-top">
-                            <span class="bg-task-item-name truncate">{chromeState.probeProgress.label}{chromeState.probeProgress.file ? ` · ${chromeState.probeProgress.file}` : ''}</span>
-                            <span class="bg-task-item-actions tabular-nums"><span class="muted">{chromeState.probeProgress.percent}%</span></span>
-                          </div>
-                          <ProgressBar pct={Math.max(3, chromeState.probeProgress.percent)} height={4} ariaLabel="Media probing progress" className="status-encode-item-bar" />
-                        </div>
-                      {/if}
-                      {#each chromeState.footerTasks as ftask (ftask.id)}
+                      {#each bgLocalTasks as ftask (ftask.id)}
                         <div class="bg-task-item">
                           <div class="bg-task-item-top">
                             <span class="bg-task-item-name truncate">{ftask.label}{ftask.detail ? ` · ${ftask.detail}` : ''}</span>
                             {#if ftask.percent !== null}<span class="bg-task-item-actions tabular-nums"><span class="muted">{Math.round(ftask.percent)}%</span></span>{/if}
                           </div>
-                          {#if ftask.percent !== null}<ProgressBar pct={Math.max(3, Math.min(100, ftask.percent))} height={4} ariaLabel={`${ftask.label} progress`} className="status-encode-item-bar" />{/if}
+                          {#if ftask.percent !== null}<ProgressBar pct={Math.max(0, Math.min(100, ftask.percent))} height={4} ariaLabel={`${ftask.label} progress`} className="status-encode-item-bar" />{/if}
                         </div>
                       {/each}
-                      {#if chromeState.footer.bgLoadingText}
-                        <div class="bg-task-item">
-                          <div class="bg-task-item-top">
-                            <span class="bg-task-item-name truncate">{chromeState.footer.bgLoadingText}</span>
-                            <span class="bg-task-item-actions"><span class="bg-state-pill is-running">Loading</span></span>
-                          </div>
-                        </div>
-                      {/if}
                       {#each bgManagedTasks as task (task.id)}
                         <div class="bg-task-item">
                           <div class="bg-task-item-top">
-                            <span class="bg-task-item-name truncate">{task.task_type} <span class="muted">({task.category})</span></span>
+                            <span class="bg-task-item-name truncate" title={taskName(task)}>{taskName(task)}</span>
                             <span class="bg-task-item-actions tabular-nums">
-                              <span class="muted">{Math.round(task.progress_pct)}%</span>
+                              <span class="muted">{task.state === 'queued' ? 'Queued' : task.state === 'paused' ? 'Paused' : Math.round(task.progress_pct) + '%'}</span>
                               {#if task.state === 'paused'}
                                 <button type="button" class="btn btn-sm btn-ghost" onclick={() => emitAppEvent('ms-task-resume', { taskId: task.id })}>Resume</button>
                               {:else}
@@ -1379,7 +1307,12 @@
                               <button type="button" class="btn btn-sm btn-danger-outline" onclick={() => emitAppEvent('ms-task-cancel', { taskId: task.id })}>Stop</button>
                             </span>
                           </div>
-                          <ProgressBar pct={Math.max(3, Math.min(100, task.progress_pct))} height={4} ariaLabel={`${task.task_type} progress`} className="status-encode-item-bar" />
+                          {#if isPreviewConversion(task) && task.throughput_label && task.state === 'running'}
+                            <div class="check-sub tabular-nums">{task.throughput_label}</div>
+                          {/if}
+                          {#if task.progress_pct > 0}
+                            <ProgressBar pct={Math.min(100, task.progress_pct)} height={4} ariaLabel={taskName(task) + ' progress'} className="status-encode-item-bar" />
+                          {/if}
                         </div>
                       {/each}
                     </div>
@@ -1391,7 +1324,7 @@
                     {#each BG_POLICY_ITEMS as item (item.key)}
                       {@const enabled = Boolean(tasksView.policy[item.enabledKey])}
                       {@const paused = Boolean(tasksView.policy[item.pausedKey])}
-                      {@const isRunningNow = (item.key === 'previews' && Boolean(chromeState.posterWarm?.active || chromeState.previewTask)) || (item.key === 'probing' && Boolean(chromeState.probeProgress)) || bgManagedTasks.some((t) => t.state === 'running' && taskGroupForManagedTask(t.task_type, t.category) === item.key)}
+                      {@const isRunningNow = (item.key === 'previews' && chromeState.posterWarming) || (item.key === 'probing' && chromeState.probeTasks.length > 0) || bgManagedTasks.some((t) => t.state === 'running' && taskGroupForManagedTask(t.task_type, t.category) === item.key)}
                       {@const isQueuedNow = !isRunningNow && bgManagedTasks.some((t) => t.state === 'queued' && taskGroupForManagedTask(t.task_type, t.category) === item.key)}
                       <div class="bg-policy-row">
                         <div class="bg-policy-info min-w-0">
@@ -1403,6 +1336,9 @@
                           <div class="bg-policy-desc truncate" style="font-size:10px;opacity:0.8;">{formatBgLastRun(item.key, isRunningNow)}</div>
                         </div>
                         <div class="bg-policy-controls">
+                          {#if item.key === 'previews' && chromeState.posterWarming}
+                            <button type="button" class="btn btn-sm btn-danger-outline" onclick={() => emitAppEvent('ms-bg-stop-category', { category: 'previews' })}>Stop</button>
+                          {/if}
                           {#if enabled}
                             <button type="button" class="btn btn-sm btn-ghost" onclick={() => updateBgPolicy({ [item.pausedKey]: !paused })}>{paused ? 'Resume' : 'Pause'}</button>
                           {/if}

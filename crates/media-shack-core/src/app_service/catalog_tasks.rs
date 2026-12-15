@@ -299,9 +299,9 @@ impl AppService {
             "cpu",
             serde_json::json!({ "also_sha256": also_sha256, "include_perceptual": include_perceptual }),
         )?;
-        let (tm_cancel, tm_pause) = self.task_manager.register_control_flags(&task.id);
-        let cancel = cancel_override.unwrap_or(tm_cancel);
-        let pause = pause_override.unwrap_or(tm_pause);
+        let (cancel, pause) = self.task_manager.register_worker_controls(
+            &task.id, cancel_override, pause_override,
+        );
         let attempt_gen = task.attempt_generation;
         let tid = task.id.clone();
         self.scheduler

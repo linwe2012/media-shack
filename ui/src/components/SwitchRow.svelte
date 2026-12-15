@@ -7,6 +7,8 @@
     subtitle?: string;
     checked: boolean;
     disabled?: boolean;
+    // For settings that must remain at the confirmed value during an async save.
+    deferChange?: boolean;
     variant?: 'tile' | 'row' | 'card';
     className?: string;
     style?: string;
@@ -22,6 +24,7 @@
     subtitle,
     checked,
     disabled = false,
+    deferChange = false,
     variant = 'tile',
     className = '',
     style,
@@ -65,7 +68,11 @@
     class="switch-chk"
     {checked}
     {disabled}
-    onchange={(event) => onchange(event.currentTarget.checked)}
+    onchange={(event) => {
+      const next = event.currentTarget.checked;
+      if (deferChange) event.currentTarget.checked = checked;
+      onchange(next);
+    }}
   />
 {/snippet}
 

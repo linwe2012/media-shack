@@ -990,9 +990,6 @@ export function createSidebarController(ctx: AppContext): SidebarController {
         tone: "accent",
       });
     }
-    if (ctx.removingSourceTargets.size > 0) {
-      tasks.push({ id: "remove-source", label: "Removing source from tab…", percent: null, tone: "neutral" });
-    }
     for (const qid of ctx.dedupeScanningQueues) {
       const dp = ctx.tabDedupeProgressByQueue.get(qid);
       const pct = dp && typeof dp.pct === "number" ? Math.round(dp.pct) : null;
@@ -1036,25 +1033,8 @@ export function createSidebarController(ctx: AppContext): SidebarController {
         tone: "accent",
       });
     }
-    if (settingsView.ocrDownloading) {
-      const pct = settingsView.ocrDownloadProgress?.percent ?? null;
-      tasks.push({ id: "ocr-dl", label: "Downloading OCR models…", percent: pct, tone: "accent" });
-    }
-    if (settingsView.visionDownloading) {
-      const pct = settingsView.visionDownloadProgress?.percent ?? null;
-      tasks.push({ id: "vision-dl", label: "Downloading Vision model…", percent: pct, tone: "accent" });
-    }
-    if (settingsView.faceDownloading) {
-      const pct = settingsView.faceDownloadProgress?.percent ?? null;
-      tasks.push({ id: "face-dl", label: "Downloading Face AI models…", percent: pct, tone: "accent" });
-    }
-    if (settingsView.updateChecking) {
-      tasks.push({ id: "update-chk", label: "Checking for updates…", percent: null, tone: "neutral" });
-    }
-    if (settingsView.updateDownloading) {
-      const pct = settingsView.updateProgress?.percent ?? null;
-      tasks.push({ id: "update-dl", label: "Downloading update…", percent: pct, tone: "accent" });
-    }
+    // Download lifetimes are reactive settings state, not snapshots of
+    // whichever table happens to have rendered most recently.
     chromeState.footerTasks = tasks;
   }
 

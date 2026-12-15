@@ -524,7 +524,7 @@ fn clear_storyboard_and_samples(db: &Database) -> (u64, usize) {
 }
 
 pub fn get_cache_overview(db: &Database) -> Result<CacheOverview, String> {
-    let prefs = get_cache_preferences(db);
+    let prefs = db.get_setting::<CachePreferences>(CACHE_PREFS_KEY)?.unwrap_or_default();
 
     let (p1_b, p1_f) = walk_dir_stats(&posters_dir(db));
     let (p2_b, p2_f) = walk_dir_stats(&legacy_gpui_preview_cache_dir());

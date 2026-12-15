@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { interfaceFonts, settingsView, type SettingsCachePreferences } from './settings-view.svelte';
+  import { isLiveTask, previewConversion, previewInterrupted, previewStatus, tasksView } from './tasks-view.svelte';
   import SwitchRow from './components/SwitchRow.svelte';
   import SegmentedControl from './components/SegmentedControl.svelte';
   import ProgressBar from './components/ProgressBar.svelte';
@@ -67,28 +68,46 @@
     }
     return opts;
   });
+  const conversion = $derived(previewConversion());
+  const conversionBusy = $derived(Boolean(conversion && isLiveTask(conversion)));
+  const savingEncryption = $derived(settingsView.cacheBusyId === 'encrypt_image_caches');
+  const cacheLocked = $derived(settingsView.cacheBusyId !== null || conversionBusy);
+  const encryptionLocked = $derived(cacheLocked || !tasksView.loaded || Boolean(tasksView.refreshError));
 </script>
 
 {#snippet cacheEncryption(place: string)}
   {#if settingsView.cacheOverview}
     {@const enabled = settingsView.cacheOverview.preferences.encrypt_image_caches}
-    <div class="settings-status-row" style="flex-wrap:wrap;gap:8px">
-      <div style="min-width:0;flex:1 1 180px">
-        <strong>Preview cache encryption · {enabled ? 'On' : 'Off'}</strong>
-        <div class="muted" style="font-size:12px">Protect existing and new previews on disk with a local key. Background generation is independent.</div>
-      </div>
-      <div class="inline-row" style="flex-wrap:wrap;gap:6px">
-        {#if enabled}
-          <button type="button" class="btn btn-ghost btn-sm" disabled={settingsView.cacheBusyId !== null}
-            onclick={() => emit('ms-settings-cache-toggle', { id: 'encrypt_image_caches', enabled: false })}>Decrypt cache</button>
-        {/if}
-        <button type="button" class="btn btn-sm" id={'st-' + place + '-encrypt-images'} disabled={settingsView.cacheBusyId !== null}
-          onclick={() => emit('ms-settings-cache-toggle', { id: 'encrypt_image_caches', enabled: true })}>{enabled ? 'Encrypt remaining' : 'Encrypt cache'}</button>
-      </div>
+    {@const retry = conversion && previewInterrupted(conversion, enabled)}
+    <div class="settings-toggle-stack">
+      <SwitchRow
+        id={'st-' + place + '-encrypt-images'}
+        variant="row"
+        title="Encrypt preview cache"
+        subtitle="Protect saved thumbnails, storyboards, analysis frames and 480p preview clips on this device."
+        checked={enabled}
+        disabled={encryptionLocked}
+        deferChange
+        onchange={(enabled) => emit('ms-settings-cache-toggle', { id: 'encrypt_image_caches', enabled })}
+      />
+      {#if savingEncryption}
+        <div role="status" class="check-sub">Saving preview setting…</div>
+      {:else if tasksView.refreshError || !tasksView.loaded}
+        <div role="status" class="check-sub">{tasksView.refreshError || 'Checking preview cache…'}</div>
+      {:else if conversionBusy && conversion}
+        <div role="status" class="check-sub tabular-nums">{previewStatus(conversion)}</div>
+      {:else if settingsView.encryptionError || retry}
+        <div role="alert" class="check-sub" style="color:var(--err);overflow-wrap:anywhere">
+          {settingsView.encryptionError || (conversion ? previewStatus(conversion) : '')}
+          {#if retry}
+            <button type="button" class="btn btn-ghost btn-sm" disabled={encryptionLocked}
+              onclick={() => emit('ms-settings-cache-toggle', { id: 'encrypt_image_caches', enabled, retry: true })}>Retry</button>
+          {/if}
+        </div>
+      {/if}
     </div>
-    {#if settingsView.encryptionMessage}
-      <div class="muted" role="status">{settingsView.encryptionMessage}</div>
-    {/if}
+  {:else}
+    <div class="settings-empty-inline">{settingsView.cacheLoading ? 'Loading preview settings…' : 'Preview settings unavailable. Refresh Cache Management to try again.'}</div>
   {/if}
 {/snippet}
 
@@ -850,8 +869,8 @@
       <button
         class="btn btn-secondary btn-sm"
         type="button"
-        disabled={settingsView.cacheBusyId !== null || !settingsView.cacheOverview || (settingsView.cacheOverview.total_bytes === 0 && settingsView.cacheOverview.total_items === 0)}
-        title={settingsView.cacheBusyId !== null ? 'Wait for current cache operation to finish' : (!settingsView.cacheOverview || (settingsView.cacheOverview.total_bytes === 0 && settingsView.cacheOverview.total_items === 0)) ? 'All caches are already empty' : 'Clear all disk and database caches'}
+        disabled={cacheLocked || !settingsView.cacheOverview || (settingsView.cacheOverview.total_bytes === 0 && settingsView.cacheOverview.total_items === 0)}
+        title={cacheLocked ? 'Wait for current cache operation to finish' : (!settingsView.cacheOverview || (settingsView.cacheOverview.total_bytes === 0 && settingsView.cacheOverview.total_items === 0)) ? 'All caches are already empty' : 'Clear all disk and database caches'}
         onclick={() => emit('ms-settings-cache-clear-all')}
       >
         <span>{settingsView.cacheBusyId === 'all' ? 'Clearing…' : 'Clear All Caches'}</span>
@@ -896,7 +915,7 @@
                   type="checkbox"
                   class="switch-chk"
                   checked={cat.enabled}
-                  disabled={settingsView.cacheBusyId !== null}
+                  disabled={cacheLocked}
                   onchange={(event) => emit('ms-settings-cache-toggle', { id: cat.id as keyof SettingsCachePreferences, enabled: event.currentTarget.checked })}
                 />
               </label>
@@ -904,8 +923,8 @@
             <button
               class="btn btn-ghost btn-sm settings-cache-del-btn"
               type="button"
-              disabled={isEmpty || isBusy}
-              title={isBusy ? 'Clearing cache…' : isEmpty ? `${cat.label} is already empty` : `Clear ${cat.label}`}
+              disabled={isEmpty || cacheLocked}
+              title={isBusy ? 'Clearing cache…' : cacheLocked ? 'Wait for the preview cache to finish' : isEmpty ? `${cat.label} is already empty` : `Clear ${cat.label}`}
               onclick={() => emit('ms-settings-cache-clear', { id: cat.id, label: cat.label })}
             >{isBusy ? 'Clearing…' : isEmpty ? 'Empty' : 'Delete'}</button>
           </div>
@@ -915,7 +934,7 @@
     <div class="hairline-h settings-divider"></div>
     {@render cacheEncryption("cache")}
   {:else}
-    <div class="settings-empty-inline">Loading cache statistics…</div>
+    <div class="settings-empty-inline">{settingsView.cacheLoading ? 'Loading cache statistics…' : 'Cache statistics unavailable. Refresh to retry.'}</div>
   {/if}
 </div>
 
