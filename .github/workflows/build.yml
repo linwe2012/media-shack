@@ -35,6 +35,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
+      macos_arm_runner: ${{ steps.set-matrix.outputs.macos_arm_runner }}
+      include_intel: ${{ steps.set-matrix.outputs.include_intel }}
     steps:
       - name: Build target matrix (optional Windows cache warm-up; macOS Intel on .0 releases or normal dispatch)
         id: set-matrix
@@ -62,10 +64,14 @@ jobs:
                   or bool(re.match(r"^refs/tags/v\d+\.\d+\.0$", ref))
               )
           )
+          # The host image and Rust target are independent. Keep both
+          # Apple Silicon jobs on one image with image-scoped native caches.
+          macos_arm_runner = "macos-15"
           entries = [
               {
                   "name": "macos-arm64",
-                  "os": "macos-26",
+                  "os": macos_arm_runner,
+                  "cache_name": f"macos-arm64-{macos_arm_runner}",
                   "rust_target": "aarch64-apple-darwin",
                   "build_gpui": True,
                   "bundle_glob": "target/aarch64-apple-darwin/release/bundle/dmg/*.dmg\ntarget/aarch64-apple-darwin/release/bundle/gpui/*.zip",
@@ -89,6 +95,8 @@ jobs:
                   "bundle_glob": "target/x86_64-apple-darwin/release/bundle/dmg/*.dmg",
               })
           print("matrix=" + json.dumps({"include": entries}))
+          print(f"macos_arm_runner={macos_arm_runner}")
+          print(f"include_intel={str(include_intel).lower()}")
           PY
 
   build:
@@ -167,6 +175,11 @@ jobs:
         shell: pwsh
         run: Add-Content -Path $env:GITHUB_ENV -Value 'CARGO_PROFILE_RELEASE_LTO=off' -Encoding utf8
 
+      - name: Select Apple Silicon Xcode toolchain
+        if: matrix.rust_target == 'aarch64-apple-darwin'
+        shell: bash
+        run: bash scripts/select-macos-arm-ci-toolchain.sh
+
       - name: Set Apple Silicon release LTO mode
         if: matrix.rust_target == 'aarch64-apple-darwin'
         shell: bash
@@ -175,7 +188,7 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "${{ matrix.name }}"
+          shared-key: "${{ matrix.cache_name || matrix.name }}"
           key: ${{ (runner.os == 'Windows' || matrix.rust_target == 'aarch64-apple-darwin') && 'release-lto-off' || '' }}
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -185,7 +198,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cargo/bin/cargo-tauri*
-          key: tauri-cli-2.12.6-${{ matrix.name }}
+          key: tauri-cli-2.12.6-${{ matrix.cache_name || matrix.name }}
 
       - name: Install cargo-binstall
         if: steps.tauri-cli-cache.outputs.cache-hit != 'true'
@@ -205,9 +218,9 @@ jobs:
         uses: actions/cache@v6
         with:
           path: src-tauri/binaries
-          key: media-tools-${{ matrix.name }}-v2-${{ steps.media-cache-date.outputs.month }}
+          key: media-tools-${{ matrix.cache_name || matrix.name }}-v2-${{ steps.media-cache-date.outputs.month }}
           restore-keys: |
-            media-tools-${{ matrix.name }}-v2-
+            media-tools-${{ matrix.cache_name || matrix.name }}-v2-
 
       - name: Install FFmpeg & libmpv (macOS)
         if: runner.os == 'macOS' && steps.media-tools-cache.outputs.cache-hit != 'true'
@@ -463,8 +476,9 @@ jobs:
           if-no-files-found: error
 
   test:
+    needs: plan
     if: (github.event_name != 'workflow_dispatch' || (inputs.warm_windows_cache_only != true && inputs.warm_release_caches != true)) && !(github.event_name == 'push' && github.ref == 'refs/heads/main')
-    runs-on: macos-26
+    runs-on: ${{ needs.plan.outputs.macos_arm_runner }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -484,10 +498,14 @@ jobs:
       - name: Install Rust 1.93.0
         uses: dtolnay/rust-toolchain@1.93.0
 
+      - name: Select Apple Silicon Xcode toolchain
+        shell: bash
+        run: bash scripts/select-macos-arm-ci-toolchain.sh
+
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "test-macos-arm64"
+          shared-key: "test-macos-arm64-${{ needs.plan.outputs.macos_arm_runner }}"
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -501,9 +519,9 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: src-tauri/binaries
-          key: media-tools-macos-arm64-v2-${{ steps.media-cache-date.outputs.month }}
+          key: media-tools-macos-arm64-${{ needs.plan.outputs.macos_arm_runner }}-v2-${{ steps.media-cache-date.outputs.month }}
           restore-keys: |
-            media-tools-macos-arm64-v2-
+            media-tools-macos-arm64-${{ needs.plan.outputs.macos_arm_runner }}-v2-
 
       - name: Ensure FFmpeg tools exist (macOS tests)
         shell: bash
@@ -546,7 +564,7 @@ jobs:
           python3 scripts/check-ui-parity.py
 
   release:
-    needs: [test, build]
+    needs: [plan, test, build]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -560,8 +578,10 @@ jobs:
         with:
           path: artifacts
 
-      - name: Normalize release asset filenames
+      - name: Normalize and verify release assets
         shell: bash
+        env:
+          INCLUDE_INTEL: ${{ needs.plan.outputs.include_intel }}
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
@@ -594,6 +614,24 @@ jobs:
           copy_asset "$MAC_GPUI_ZIP" "Media-Shack-GPUI-v${VER}-Apple-Silicon-macos-arm64.zip"
           copy_asset "$WIN_GPUI_ZIP" "Media-Shack-GPUI-v${VER}-Windows-x64.zip"
 
+          required_assets=(
+            "Media-Shack-v${VER}-macOS-Apple-Silicon-arm64.dmg"
+            "Media-Shack-v${VER}-Windows-x64-setup.exe"
+            "Media-Shack-v${VER}-Windows-x64-portable.zip"
+            "Media-Shack-GPUI-v${VER}-Apple-Silicon-macos-arm64.zip"
+            "Media-Shack-GPUI-v${VER}-Windows-x64.zip"
+          )
+          case "$INCLUDE_INTEL" in
+            true) required_assets+=("Media-Shack-v${VER}-macOS-Intel-x86_64.dmg") ;;
+            false) ;;
+            *) echo "::error::Could not determine the required release targets."; exit 1 ;;
+          esac
+          for asset in "${required_assets[@]}"; do
+            if [[ ! -s "release-assets/$asset" ]]; then
+              echo "::error::Required release asset is missing or empty: $asset"
+              exit 1
+            fi
+          done
           ls -lh release-assets
 
       - name: Generate release notes from commits
