@@ -184,6 +184,18 @@ instead of 8 MiB total (including 6 MiB of needless original sampling).
 
 ## Package and overnight sign-off
 
+**v0.5.12 menu and Queue Edit checks.** Run the mounted GPUI tests filtered by
+native_queue_ with queue-benchmark and GPUI test selectors enabled, and
+stress/test-context-menus.mjs plus stress/test-recipe-help.mjs against the
+production Svelte build with synthetic IPC. The long Queue fixture (24 named
+presets) exits the old viewport; the revised context menu scrolls independently,
+keeps the table still, and restores focus on Escape. Exercise quick-action
+keyboard activation and Cancel before destructive mutation. Check both modal
+sizes and a constrained offscreen viewport, including the four-option denoise
+table, one scroll body, reachable footer, draft preservation, and two-stage
+Escape. These checks are not installed WebView or physical desktop input
+sign-off; release packaging still follows the tagged workflow.
+
 **v0.5.11 hosted runner fallback.** Both Apple Silicon jobs use GitHub's macOS 15 ARM64 image and explicitly select Xcode 26.3 (macOS 26.2 SDK), with Metal checked before Rust work and image-specific native caches. This changes the CI host, not the Apple Silicon target, deployment setting, installed-app capability rules, test suite or signing process. Validation covers complete patch and minor release asset sets and rejects missing/empty assets; native builds must still pass the tagged workflow.
 
 **v0.5.10 output-only checks.** The Linux cloud core suite passed all 269 standard tests, with eight opt-in cases skipped. The real GPUI test window exercised Cancel and Delete Permanently & Remove with a synthetic unavailable original; the output was removed and the job returned to the Video List. The production Svelte fixture passed comparison, cancel, matching output progress, failure and retry at 1320×800 and 860×640 with simulated IPC. Type checks, 27 frontend tests and 60 parity checks passed. Installed desktop and OS Trash sign-off are separate.
