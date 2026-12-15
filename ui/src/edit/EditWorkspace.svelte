@@ -1,5 +1,6 @@
 <script lang="ts">
-  import type { ContainerFormat, JobRecord, VideoTransform } from "../app-domain";
+  import type { ContainerFormat, VideoTransform } from "../app-domain";
+  import { beginDrag } from "./workspace-drag";
   import { showToast } from "../chrome/chrome.svelte";
   import { formatBytes, formatDuration } from "../format-media";
   import ProgressBar from "../components/ProgressBar.svelte";
@@ -14,6 +15,8 @@
     parseChapterLines,
     parseChapterTimestamp,
     type ChapterMarker,
+    type EditClip,
+    type EditWorkspaceHooks,
     type EditSubTool,
     type MergeMode,
     type MergePreflightReport,
@@ -80,7 +83,7 @@
   let lastError = $state<string | null>(null);
 
   const jobById = $derived.by(() => {
-    const map = new Map<string, JobRecord>();
+    const map = new Map<string, EditClip>();
     for (const j of jobs) map.set(j.id, j);
     return map;
   });
@@ -92,6 +95,8 @@
 
     if (qid !== lastQueueId) {
       lastQueueId = qid;
+      worksetError = null;
+      moveTarget = "";
       const naturallySorted = [...jobs]
         .sort((a, b) => naturalCompareStrings(a.source_path, b.source_path))
         .map((j) => j.id);
@@ -156,7 +161,7 @@
   });
 
   const orderedClips = $derived(
-    orderedIds.map((id) => jobById.get(id)).filter((j): j is JobRecord => Boolean(j)),
+    orderedIds.map((id) => jobById.get(id)).filter((j): j is EditClip => Boolean(j)),
   );
 
   const selectedMergeClips = $derived(
@@ -414,7 +419,7 @@
   }
 
   async function startMerge(): Promise<void> {
-    if (!hooks || !queue || runningKind || selectedMergePaths.length < 2) return;
+    if (!hooks || !queue || runningKind || selectedMergePaths.length < 2 || queueActive || queueWaiting) return;
     runningKind = "merge";
     canceling = false;
     lastResult = null;
@@ -453,48 +458,58 @@
     }
   }
 
-  async function startRotate(): Promise<void> {
-    if (!hooks || !queue || !rotateJob || runningKind || rotateTransform === "none") return;
-    runningKind = "rotate";
-    canceling = false;
-    lastResult = null;
-    lastError = null;
-    editWorkspaceState.progress = {
-      op_id: "",
-      queue_id: queue.id,
-      kind: "rotate",
-      stage: rotateMode === "lossless_metadata" && !rotateIsFlip ? "Updating rotation metadata…" : "Baking video transform…",
-      percent: 0,
-      out_time_secs: 0,
-      total_duration_secs: rotateJob.probe?.format.duration_secs ?? null,
-      bytes_written: 0,
-    };
+  let submitting = $state(false);
+  let moveTarget = $state("");
+  let worksetError = $state<string | null>(null);
+  const queueActive = $derived(editWorkspaceState.steps.some(s => s.status === "running"));
+  const queueWaiting = $derived(editWorkspaceState.steps.some(s => s.status === "waiting"));
+  const canRetry = $derived(!queueActive && !editWorkspaceState.steps.some(s => s.status === "interrupted")
+    && editWorkspaceState.steps.some(s => s.status === "stopped" || s.status === "failed" || s.status === "waiting"));
+  const targets = $derived(hooks?.targets() ?? []);
+  const queueProgress = $derived(editWorkspaceState.steps.some(s => s.status === "running" && s.id === liveProgress?.op_id) ? liveProgress : null);
+
+  async function editAction(action: (h: EditWorkspaceHooks, tab: string) => Promise<unknown>) {
+    if (!queue || !hooks || submitting) return;
+    const {id} = queue;
+    const h = hooks;
+    submitting = true;
+    worksetError = null;
     try {
-      const res = await hooks.invoke<VideoOpResult>("edit_run_rotate", {
-        req: {
-          queue_id: queue.id,
-          input_path: rotateJob.source_path,
-          output_path: rotateOutputPath.trim() ? rotateOutputPath.trim() : null,
-          transform: rotateTransform,
-          mode: rotateIsFlip ? "bake_pixels" : rotateMode,
-          container: rotateContainer,
-        },
-      });
-      lastResult = res;
-      showToast(`Saved ${fileNameOf(res.output_path)}`, "success");
-    } catch (err) {
-      const msg = String(err);
-      lastError = msg;
-      showToast(msg, msg.toLowerCase().includes("cancel") ? "info" : "warn");
-    } finally {
-      runningKind = null;
-      canceling = false;
-      editWorkspaceState.progress = null;
-    }
+      await action(h,id);
+      if (queue?.id === id) await h.refresh();
+    } catch (error) {
+      if (queue?.id === id) worksetError = String(error);
+    } finally { submitting = false; }
   }
 
+  function addClips() {
+    void editAction(async (h,id) => {
+      const paths = await h.pickFiles();
+      if (paths.length && queue?.id === id) await h.invoke("edit_add_local_clips", {queueId:id, paths});
+    });
+  }
+
+  function moveSelected() {
+    const path = editWorkspaceState.selectedJobId, targetQueueId = moveTarget;
+    if (path && targetQueueId) void editAction((h,id) => h.invoke("edit_move_clip", { queueId:id,targetQueueId,path }));
+  }
+
+  function startRotate() {
+    if (!rotateJob || runningKind || rotateTransform === "none") return;
+    const req = {
+      input_path: rotateJob.source_path, output_path: rotateOutputPath.trim() || null,
+      transform: rotateTransform, mode: rotateIsFlip ? "bake_pixels" : rotateMode, container: rotateContainer,
+    };
+    void editAction((h,id) => h.invoke("edit_queue_add", { req:{ ...req, queue_id:id } }));
+  }
+
+  const transformLabels: Record<string,string> = {
+    rotate_90_cw:"90° clockwise", rotate_90_ccw:"90° counterclockwise", rotate_180:"180° rotation",
+    flip_horizontal:"Horizontal flip", flip_vertical:"Vertical flip",
+  };
+
   async function startWriteChapters(): Promise<void> {
-    if (!hooks || !queue || !chaptersJob || runningKind) return;
+    if (!hooks || !queue || !chaptersJob || runningKind || queueActive || queueWaiting) return;
     chapterFormError = null;
     const { markers, error } = collectValidChapters();
     if (error) {
@@ -568,7 +583,7 @@
     <div>
       <h2 class="edit-ws-title">Edit Videos</h2>
       <p class="muted edit-ws-sub">
-        Fast, lossless stream merging, instant rotation or flip, and chapter marker editing for MKV/MP4/TS clips.
+        Merge clips, queue rotations and flips, or edit chapter markers. Originals stay unchanged.
       </p>
     </div>
     <SegmentedControl
@@ -584,6 +599,63 @@
       }}
     />
   </div>
+
+  <div class="edit-row-between edit-workset-actions">
+    <button type="button" class="btn btn-sm btn-secondary" disabled={submitting} onclick={addClips}>Add Clips…</button>
+    {#if targets.length && editWorkspaceState.selectedJobId}
+      <div class="inline-row" style="gap:6px;">
+        <select aria-label="Move clip to Edit tab" bind:value={moveTarget}>
+          <option value="">Move selected clip to…</option>
+          {#each targets as target (target.id)}<option value={target.id}>{target.name}</option>{/each}
+        </select>
+        <button type="button" class="btn btn-sm btn-secondary" disabled={!moveTarget || submitting} onclick={moveSelected}>Move</button>
+      </div>
+    {/if}
+  </div>
+
+  {#if editWorkspaceState.loading}
+    <p role="status">Loading Edit clips…</p>
+  {:else if editWorkspaceState.error}
+    <p role="alert">{editWorkspaceState.error}
+      <button type="button" class="btn btn-sm" onclick={() => void hooks?.refresh()}>Retry</button>
+    </p>
+  {:else if !jobs.length}
+    <p class="muted">Add clips here, or drag a video from Transcode onto an Edit tab.</p>
+  {/if}
+  {#if worksetError}<p role="alert" class="edit-error-card">{worksetError}</p>{/if}
+  {#if editWorkspaceState.steps.length}
+    <section class="edit-card" aria-label="Edit queue">
+      <div class="edit-row-between">
+        <strong>Edit queue</strong>
+        <div class="inline-row" style="gap:6px;">
+          {#if queueActive || queueWaiting}
+            <button type="button" class="btn btn-sm" disabled={submitting} onclick={() => void editAction((h,id) => h.invoke("edit_queue_stop",{queueId:id}))}>Stop</button>
+          {/if}
+          {#if canRetry}
+            <button type="button" class="btn btn-sm" disabled={submitting} onclick={() => void editAction((h,id) => h.invoke("edit_queue_retry",{queueId:id}))}>Retry</button>
+          {/if}
+          {#if !queueActive}
+            <button type="button" class="btn btn-sm" disabled={submitting} onclick={() => void editAction((h,id) => h.invoke("edit_queue_clear",{queueId:id}))}>Clear queue</button>
+          {/if}
+        </div>
+      </div>
+      {#if queueProgress}<ProgressBar pct={queueProgress.percent} indeterminate={queueProgress.percent <= 0} ariaLabel="Edit queue progress" />{/if}
+      <ol class="edit-step-list">
+        {#each editWorkspaceState.steps as step (step.id)}
+          <li>
+            <strong>{transformLabels[step.request.transform] ?? "Transform"}</strong>
+            <span class="muted"> · {fileNameOf(step.request.input_path)} · {step.status}</span>
+            {#if step.error}<div role="status">{step.error}</div>{/if}
+            {#if step.result}
+              {@const output = step.result.output_path}
+              <span class="muted"> · {fileNameOf(output)}</span>
+              <button type="button" class="btn btn-sm btn-ghost" onclick={() => openInPlayer(output)}>Open output</button>
+            {/if}
+          </li>
+        {/each}
+      </ol>
+    </section>
+  {/if}
 
   {#if liveProgress && runningKind}
     <div class="edit-card edit-progress-card" role="status" aria-live="polite">
@@ -660,7 +732,9 @@
     </div>
   {/if}
 
-  {#if editWorkspaceState.activeTool === "merge"}
+  {#if !jobs.length}
+    <!-- Workset must be explicitly populated. -->
+  {:else if editWorkspaceState.activeTool === "merge"}
     <div class="edit-grid">
       <div class="edit-card edit-clips-card">
         <div class="edit-row-between" style="gap:8px;flex-wrap:wrap;">
@@ -701,11 +775,13 @@
               <button
                 type="button"
                 class="edit-clip-main"
+              draggable="true"
+              ondragstart={e => { if (queue) beginDrag(e,{kind:"clip",queueId:queue.id,path:clip.source_path}); }}
                 onclick={() => hooks?.selectJob(clip.id)}
               >
                 <span class="truncate" style="font-weight:600;font-size:12.5px;">{fileNameOf(clip.source_path)}</span>
                 <span class="muted tabular-nums" style="font-size:11px;">
-                  {formatBytes(clip.input_bytes)}
+                  {clip.input_bytes ? formatBytes(clip.input_bytes) : ""}
                   {#if clip.probe?.format.duration_secs} · {formatDuration(clip.probe.format.duration_secs)}{/if}
                   {#if vid?.codec_name} · {vid.codec_name.toUpperCase()}{/if}
                   {#if vid?.width && vid?.height} · {vid.width}×{vid.height}{/if}
@@ -868,6 +944,8 @@
               aria-selected={isSel}
               class="edit-clip-row edit-clip-pick"
               class:is-selected={isSel}
+              draggable="true"
+              ondragstart={e => { if (queue) beginDrag(e,{kind:"clip",queueId:queue.id,path:clip.source_path}); }}
               onclick={() => {
                 rotateJobId = clip.id;
                 rotateOutputPath = "";
@@ -877,7 +955,7 @@
               <span class="edit-clip-main">
                 <span class="truncate" style="font-weight:600;font-size:12.5px;">{fileNameOf(clip.source_path)}</span>
                 <span class="muted tabular-nums" style="font-size:11px;">
-                  {formatBytes(clip.input_bytes)}
+                  {clip.input_bytes ? formatBytes(clip.input_bytes) : ""}
                   {#if vid?.width && vid?.height} · {vid.width}×{vid.height}{/if}
                   {#if vid?.codec_name} · {vid.codec_name.toUpperCase()}{/if}
                   {#if vid?.rotation} · Current rot {vid.rotation}°{/if}
@@ -912,7 +990,7 @@
             options={[
               { value: "rotate_90_cw", label: "90° CW" },
               { value: "rotate_180", label: "180°" },
-              { value: "rotate_90_ccw", label: "270° CCW" },
+              { value: "rotate_90_ccw", label: "90° CCW" },
               { value: "flip_horizontal", label: "Flip H" },
               { value: "flip_vertical", label: "Flip V" },
             ]}
@@ -980,10 +1058,10 @@
           type="button"
           class="btn btn-primary"
           style="width:100%;justify-content:center;margin-top:4px;"
-          disabled={Boolean(runningKind) || !rotateJob}
+          disabled={Boolean(runningKind) || !rotateJob || submitting}
           onclick={() => { void startRotate(); }}
         >
-          {runningKind === "rotate" ? "Applying…" : "Apply Rotation"}
+          {submitting ? "Adding…" : "Add to Edit Queue"}
         </button>
       </div>
     </div>
@@ -1017,6 +1095,8 @@
               aria-selected={isSel}
               class="edit-clip-row edit-clip-pick"
               class:is-selected={isSel}
+              draggable="true"
+              ondragstart={e => { if (queue) beginDrag(e,{kind:"clip",queueId:queue.id,path:clip.source_path}); }}
               onclick={() => {
                 chaptersJobId = clip.id;
                 chaptersOutputPath = "";
@@ -1026,7 +1106,7 @@
               <span class="edit-clip-main">
                 <span class="truncate" style="font-weight:600;font-size:12.5px;">{fileNameOf(clip.source_path)}</span>
                 <span class="muted tabular-nums" style="font-size:11px;">
-                  {formatBytes(clip.input_bytes)}
+                  {clip.input_bytes ? formatBytes(clip.input_bytes) : ""}
                   {#if clip.probe?.format.duration_secs} · {formatDuration(clip.probe.format.duration_secs)}{/if}
                   {#if vid?.codec_name} · {vid.codec_name.toUpperCase()}{/if}
                 </span>
@@ -1237,6 +1317,9 @@
 </div>
 
 <style>
+  .edit-workset-actions { flex-wrap: wrap; gap: 8px; }
+  .edit-step-list { margin: 0; padding-inline-start: 1.5em; overflow-wrap:anywhere; }
+  .edit-step-list li { margin-block: 4px; }
   .edit-ws {
     display: flex;
     flex-direction: column;
