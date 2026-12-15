@@ -17,7 +17,7 @@ Reviewed the two desktop source trees and their common backend from `b737c33` (v
 
 The index distinguishes a literal toast tone from a conditional caller. Totals count **source calls**, not messages per session. A single call may run zero or many times. No dispatcher filters English strings.
 
-| Source | v0.5.8 → current | Result |
+| Source | v0.5.8 → initial audit | Result |
 | --- | ---: | --- |
 | Tauri `showToast`: info / success or ok | 45 / 52 → 39 / 48 | Fewer routine starts and echoes. |
 | Tauri warn / err / conditional | 225 / 20 / 17 → 241 / 20 / 17 | Newly caught rejected operations, partial OCR results and unavailable destinations now have feedback. Total direct calls 359 → 365; adding needed errors is deliberate. |
@@ -25,7 +25,7 @@ The index distinguishes a literal toast tone from a conditional caller. Totals c
 | GPUI `set_status` / settings `set_banner` | 191 / 25 → 163 / 15 | Removed 38 non-error call sites net. The main banner also enters history. Settings banners stay in Settings. |
 | GPUI `set_error` / `set_error_banner` | 262 / 27 → 263 / 27 | Preserve admission failures, localize model and update details and expose missing OCR/scan failures. |
 
-Tauri `chrome/chrome.svelte.ts` is the toast and 200-message history writer. `chrome/Overlays.svelte` renders that queue, local pending operations and dialogs. Native `app_shell/mod.rs` writes history only through `set_status` / `set_error`; `app_shell/state.rs` owns the separate settings banner. The inline settings, inspector, task and preview states, live regions, direct platform startup failures and native crash dialogs are distinct routes. No OS notification feeder or separate message-center writer was found. The index includes seven fatal routes (including platform dispatch) and the Windows MessageBoxW sink, not seven simultaneous dialogs.
+Tauri `chrome/chrome.svelte.ts` writes the toast and 200-message history. `chrome/Overlays.svelte` renders that queue, local pending operations and dialogs. Native `app_shell/mod.rs` owns the main history and persistent workspace refresh issue; `app_shell/state.rs` owns the separate settings banner. The inline settings, inspector, task and preview states, live regions, direct platform startup failures and native crash dialogs are distinct routes. No OS notification feeder or separate message-center writer was found. The index includes seven fatal routes (including platform dispatch) and the Windows MessageBoxW sink, not seven simultaneous dialogs.
 
 | Caller groups in the index | Retain, move or remove |
 | --- | --- |
@@ -37,6 +37,21 @@ Tauri `chrome/chrome.svelte.ts` is the toast and 200-message history writer. `ch
 | Settings, engines, resource installer, FFmpeg Tools, updater, cache, Appearance, local assistant | Visible installed badges, controls and model rows own normal success. Settings and Tools share a per-item installer report: partial failure is not a green success. A closed Tools window stays closed. No “Up to date” before a check, and an update error stays readable even without an available release. Keep forced replacement, manual installation, paths, cache byte counts, alias mapping if not visible, sandbox and privilege consequences. |
 | Repair and Integrity | Keep the in-place busy state, real outcomes and non-destructive recovery reports, not a second admission banner. A missing, changed, offline or damaged record is not a valid verification. Preserve separate failed vs flagged counts. |
 | Edit, Explore, Playground, frame preview and comparison | Keep explicit errors, limits, exports and clip/chapter counts, off-screen recipe destinations and cancellation with material consequences. No tab or Forward activation notice. Playback, seeks, poster warming and waveform redraws are not task admissions. |
+
+## Result lifetime and source-owned issues (after v0.5.12)
+
+| Caller or state | Visible surface and clearing rule |
+| --- | --- |
+| Queue admission, clipboard, export/completion and other useful one-off results | The existing caller publishes one 4-second overlay and one Message Center entry. If the center is open, record there only. Do not add success feedback for visible tab, preset, settings, selection, or sort changes. |
+| Completed rejection, failure or partial result | Still visible for 8 seconds and retained in Message Center. The style and error filter remain distinct from success; report important details and scope accurately. This is not a sticky indicator that work is still blocked. |
+| Explicit Retry/decision, or a currently unresolved problem | Do not auto-expire a live action. Tauri's guarded Replace Retry remains operable until dismissed or used. A failed workspace refresh leaves the last loaded view available and shows one Retry notice until an accepted refresh, with repeated identical failures recorded once for that unresolved period. A failed tab selection still uses the table-local error and retry. Keep settings/resource errors, offline files, paused jobs and destructive confirmations with their owners. |
+| Reading history | The footer button and Open Message Center command reach the same history, even with the status bar hidden. Opening history advances plain transient notices into the already-recorded entry, not a second message. |
+
+GPUI's general status/error calls no longer reserve a row above the workspace.
+The passive overlay does not capture focus; later results take precedence over
+older timers. Tauri pauses a passive notice while its Copy/Dismiss controls
+are hovered or focused, bounds its passive stack, and preserves an explicit
+action. Both use paint-only motion and respect Reduce Motion.
 
 ## All persisted job producers and control ownership
 

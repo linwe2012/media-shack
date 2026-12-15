@@ -1448,7 +1448,7 @@ impl MediaShackApp {
                 message: text,
                 is_error,
                 timestamp_label,
-                read: false,
+                read: self.message_center_open,
             },
         );
         if self.message_history.len() > 200 {
@@ -1461,6 +1461,7 @@ impl MediaShackApp {
         // never appends another entry or clears a newer notice.
         self.status_notice_id = self.next_message_id;
         self.push_message(text.clone(), is_error);
+        if self.message_center_open { return; }
         self.status_message = Some(text);
         self.status_is_error = is_error;
         self.status_notice_fading = false;

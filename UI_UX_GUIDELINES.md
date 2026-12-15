@@ -17,6 +17,7 @@
 ### Viewport-Visible & Non-Blocking Feedback
 - One authoritative visible surface per state. The updated control, row or list can be sufficient feedback. For persistent on/off choices use one shared switch backed by the saved value, guard pending changes, and recover on failure. Where a second settings entry is useful, reuse the same component and command, not a pair of enable/disable buttons.
 - At the message **caller**, ask what the user learns or can do. Keep decisions, safety consequences, useful failures and otherwise invisible results in the current viewport. Do not also emit a toast, banner or message-center entry for an obvious state change. Avoid internal implementation notes in user copy, blocking native alerts and off-screen-only feedback. See [the caller audit](NOTIFICATION_AUDIT.md).
+- A useful one-off confirmation (for example, admission to an off-screen queue) belongs in a brief overlay, never a sticky header. Show completed failures or partial outcomes long enough to read without treating them as active incidents. Keep one entry in Message Center; when that center is open, do not also show the plain overlay. Only an unresolved condition that needs cross-page attention or a supported action such as Retry may persist; prefer a local surface when it is visible, and clear it when its source recovers. Do not auto-dismiss a live action while a user can still act on it.
 - Match semantic styling to outcome: never render error messages in success/primary green accents.
 
 ### Destructive vs. Regenerable Actions

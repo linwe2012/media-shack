@@ -33,6 +33,12 @@ const mock = (await readFile("stress/mock-tauri.js", "utf8"))
       }
       return response;
     }
+    if (command === "edit_analyze_merge") {
+      return { clips: [], all_compatible: false, all_mpeg_ts: false,
+        recommended_mode: "auto", recommended_container: "mkv", suggested_output_path: "",
+        total_duration_secs: 0, total_bytes: 0, warnings: [],
+        blocking_errors: ["Synthetic preview: source clips are not mounted."] };
+    }
     if (command === "set_queue_tab_type") {
       lab.modeWrites.push(args.tabType);
       if (lab.failNextMode) {
@@ -150,6 +156,19 @@ try {
     await history.click();
     assert.equal(await page.locator(".msg-center-text").filter({ hasText: /Could not refresh the workspace\. .*Synthetic snapshot unavailable/ }).count(), 1);
     assert.equal(await page.locator(".msg-center-text").filter({ hasText: /Synthetic mode write refused/ }).count(), 1);
+    await page.getByRole("button", { name: "Close Message Center" }).click();
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    await page.getByRole("switch", { name: "Show bottom status bar" }).uncheck();
+    await history.waitFor({ state: "hidden" });
+    await page.keyboard.press("Control+p");
+    const palette = page.getByRole("dialog", { name: "Command Palette" });
+    await palette.locator("input").fill("message center");
+    await palette.getByRole("option", { name: /Open Message Center/ }).click();
+    const hiddenFooterCenter = page.getByRole("dialog", { name: "Message Center" });
+    await hiddenFooterCenter.waitFor();
+    assert.equal(await hiddenFooterCenter.locator(".msg-center-text").filter({ hasText: /^Queued 1 video\.$/ }).count(), 1);
+    await page.keyboard.press("Escape");
+    await hiddenFooterCenter.waitFor({ state: "hidden" });
     console.log("PASS", viewport, reducedMotion, "Queue → Playground, explicit return, timed overlay + history, real retry");
     await page.close();
   }

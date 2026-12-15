@@ -442,6 +442,7 @@ interface ChromeState {
   actions: ActionBarView;
   emptyWorkspace: EmptyWorkspaceView | null;
   workspaceLoad: { queueName: string; error: string | null; retry: () => void } | null;
+  messageCenterOpen: boolean;
   workspaceRefreshIssue: { message: string; retry: () => void } | null;
   toasts: Toast[];
   messages: MessageEntry[];
@@ -504,6 +505,7 @@ export const chromeState: ChromeState = $state({
     bgLoadingText: "",
     cpuUsagePct: null,
   },
+  messageCenterOpen: false,
   workspaceRefreshIssue: null,
   toasts: [],
   messages: [],
@@ -564,6 +566,15 @@ export function dismissToast(id: number) {
   chromeState.toasts = chromeState.toasts.filter((toast) => toast.id !== id);
 }
 
+export function setMessageCenterOpen(open: boolean) {
+  chromeState.messageCenterOpen = open;
+  if (open) {
+    for (const toast of chromeState.toasts) {
+      if (!toast.action) dismissToast(toast.id);
+    }
+  }
+}
+
 export function markAllMessagesRead() {
   chromeState.messages = chromeState.messages.map((m) => (m.read ? m : { ...m, read: true }));
 }
@@ -583,7 +594,7 @@ function recordMessage(message: string, tone: string): number {
     minute: "2-digit",
     second: "2-digit",
   });
-  chromeState.messages = [{ id, message, tone, timestamp, read: false }, ...chromeState.messages].slice(0, 200);
+  chromeState.messages = [{ id, message, tone, timestamp, read: chromeState.messageCenterOpen }, ...chromeState.messages].slice(0, 200);
   return id;
 }
 
@@ -598,6 +609,7 @@ export function reportWorkspaceRefreshIssue(error: unknown, retry: () => void) {
 
 export function showToast(message: string, tone = "info", action: ToastAction | null = null) {
   const id = recordMessage(message, tone);
+  if (chromeState.messageCenterOpen && !action) return;
   // Explicit Retry is not a countdown. Ordinary outcomes, including completed
   // failures/partial results, have a short overlay and one history entry.
   chromeState.toasts.push({ id, message, tone, action, fading: false });

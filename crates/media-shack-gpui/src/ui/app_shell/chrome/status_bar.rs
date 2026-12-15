@@ -1109,6 +1109,7 @@ impl MediaShackApp {
         self.transcode.running_encodes_popover_open = false;
         self.settings.bg_tasks_popover_open = false;
         self.message_center_open = true;
+        self.clear_transient_notice();
         for message in &mut self.message_history { message.read = true; }
         cx.notify();
     }

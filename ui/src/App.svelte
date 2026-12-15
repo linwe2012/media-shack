@@ -36,7 +36,7 @@
   import LibraryContextMenu from './platform/LibraryContextMenu.svelte';
   import BatchOrganizePanel from './platform/BatchOrganizePanel.svelte';
   import { encodeState, type EncodeRowsControllerHandle } from './encode/encode-state.svelte';
-  import { chromeState, clearMessages, dismissMessage, markAllMessagesRead } from './chrome/chrome.svelte';
+  import { chromeState, clearMessages, dismissMessage, markAllMessagesRead, setMessageCenterOpen } from './chrome/chrome.svelte';
   import { emitAppEvent, onAppEvent } from './chrome/events';
   import { settingsView } from './settings-view.svelte';
   import { canControlTask, isLiveTask, isPreviewConversion, taskName, taskPercent, tasksView } from './tasks-view.svelte';
@@ -62,7 +62,7 @@
   let lineagePopoverOpen = $state(false);
   let runningEncodesPopoverOpen = $state(false);
   let bgTasksPopoverOpen = $state(false);
-  let messageCenterOpen = $state(false);
+  const messageCenterOpen = $derived(chromeState.messageCenterOpen);
   let messageFilter = $state<'all' | 'errors'>('all');
   let copiedMessageId = $state<number | null>(null);
 
@@ -70,12 +70,12 @@
     runningEncodesPopoverOpen = false;
     bgTasksPopoverOpen = false;
     lineagePopoverOpen = false;
-    messageCenterOpen = true;
+    setMessageCenterOpen(true);
     markAllMessagesRead();
     if (focus) queueMicrotask(() => document.getElementById('status-message-center-popover')?.focus({ preventScroll: true }));
   }
 
-  $effect(() => onAppEvent('ms-open-message-center', () => openMessageCenter(true)));
+  $effect(() => onAppEvent('ms-open-message-center', () => queueMicrotask(() => openMessageCenter(true))));
 
 
   const unreadMessagesCount = $derived(chromeState.messages.filter((m) => !m.read).length);
@@ -213,7 +213,6 @@
   $effect(() => {
     if (!settingsView.showStatusBar) {
       bgTasksPopoverOpen = false;
-      messageCenterOpen = false;
     }
   });
 
@@ -236,7 +235,7 @@
     aria-label="Message Center"
     tabindex="-1"
     onclick={(e) => e.stopPropagation()}
-    onkeydown={(e) => { if (e.key === 'Escape') messageCenterOpen = false; }}
+    onkeydown={(e) => { if (e.key === 'Escape') setMessageCenterOpen(false); }}
   >
     <div class="status-lineage-pop-head">
       <div class="status-lineage-pop-title">
@@ -261,7 +260,7 @@
           type="button"
           class="btn btn-sm btn-ghost"
           aria-label="Close Message Center"
-          onclick={() => { messageCenterOpen = false; }}
+          onclick={() => { setMessageCenterOpen(false); }}
         >×</button>
       </div>
     </div>
@@ -315,7 +314,7 @@
     if (lineagePopoverOpen) lineagePopoverOpen = false;
     if (runningEncodesPopoverOpen) runningEncodesPopoverOpen = false;
     if (bgTasksPopoverOpen) bgTasksPopoverOpen = false;
-    if (messageCenterOpen) messageCenterOpen = false;
+    if (messageCenterOpen) setMessageCenterOpen(false);
   }}
   onkeydown={(e) => {
     if (e.key === 'Escape') {
@@ -325,7 +324,7 @@
       if (lineagePopoverOpen) lineagePopoverOpen = false;
       if (runningEncodesPopoverOpen) runningEncodesPopoverOpen = false;
       if (bgTasksPopoverOpen) bgTasksPopoverOpen = false;
-      if (messageCenterOpen) messageCenterOpen = false;
+      if (messageCenterOpen) setMessageCenterOpen(false);
     }
   }}
 />
@@ -1586,7 +1585,7 @@
               title="Open Message Center"
               onclick={(e) => {
                 e.stopPropagation();
-                if (messageCenterOpen) messageCenterOpen = false;
+                if (messageCenterOpen) setMessageCenterOpen(false);
                 else openMessageCenter(false);
               }}
             >

@@ -1734,8 +1734,14 @@ fn mounted_status_results_expire_into_history_without_displacing_workspace() {
     assert_eq!(cx.debug_bounds("btn-strip-queue").unwrap(), before);
     click(cx, "btn-status-messages");
     assert!(cx.debug_bounds("status-message-center-popover").is_some());
+    view.update(cx, |app, cx| {
+        app.set_status("A result arrived while Message Center was open.");
+        cx.notify();
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("transient-notice").is_none());
     view.update(cx, |app, _| {
-        for text in ["Queued 1 video.", "Synthetic refusal", "Synthetic database refresh failure"] {
+        for text in ["Queued 1 video.", "Synthetic refusal", "Synthetic database refresh failure", "A result arrived while Message Center was open."] {
             assert_eq!(app.message_history.iter().filter(|entry| entry.message.contains(text)).count(), 1);
         }
     });

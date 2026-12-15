@@ -428,7 +428,12 @@
               class="cmdk-item"
               class:active={idx === activeIndex}
               onmouseenter={() => { activeIndex = idx; }}
-              onclick={() => runItem(item)}
+              onclick={(event) => {
+                // This command opens a separate popover. Its initiating click
+                // must not immediately reach that popover's outside-click handler.
+                if (item.id === 'message-center') event.stopPropagation();
+                runItem(item);
+              }}
             >
               <span class="cmdk-item-main">
                 <span class="cmdk-item-cat">{item.category}</span>

@@ -16,7 +16,7 @@ ROOTS = [
 DIRECT = re.compile(
     r"\b(showToast|showRetryToast|set_status|set_error|set_banner|set_error_banner|push_message"
     r"|openModalEl|chooseInAppModal|confirmInAppModal|promptInAppModal|show_fatal_error|MessageBoxW"
-    r"|setDuplicateLoadError|show_removal_dialog|render_\w+_banner|render_\w+_modal"
+    r"|setDuplicateLoadError|reportWorkspaceRefreshIssue|report_workspace_refresh_issue|recordMessage|show_removal_dialog|render_\w+_banner|render_\w+_modal"
     r"|enqueue_task(?:_or_get)?|startLibraryAnalysis|verify_catalog_selection|resourceReport"
     r"|reportEnqueue|withQueueLaunch|withFileVerification|start_organize_op_poller)\s*\("
 )
@@ -25,7 +25,7 @@ EVENT = re.compile(r"""[.](?:emit_event|emit|listen)(?:<[^\n]*?>)?\(\s*(?:["']([
 WRITES = re.compile(
     r"\b(status_message|settings_banner|resource_download_error|vision_download_error|face_download_error"
     r"|update_error|ocr_download_error|resourceDownloadError|updateError|updateStatusMessage"
-    r"|refreshError|visionDownloadError|faceDownloadError|ocrDownloadError|queueLaunch|messages|probeTasks|footerTasks)"
+    r"|refreshError|workspaceRefreshIssue|workspace_refresh_issue|visionDownloadError|faceDownloadError|ocrDownloadError|queueLaunch|messages|probeTasks|footerTasks)"
     r"\s*(?::|=(?!=))\s*(?![ \t]*(?:null|None|undefined|string\b|boolean\b|\[\]))"
 )
 TONE = re.compile(r""",\s*(["'])(warn|err|danger|error|success|ok|info)\1\s*(?:,|$)""")
