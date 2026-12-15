@@ -1,3 +1,4 @@
+import { organizeSizeBar, readOrganizeSizeScale, ORGANIZE_SIZE_SCALE_KEY } from "../organize/size-scale";
 import type {
   JobRecord,
   QueueTab,
@@ -49,6 +50,7 @@ export interface OrganizeController {
     j: JobRecord,
     rank: number,
     maxBytes: number,
+    totalBytes: number,
     orgSel: Set<string>,
     jobTags: Record<string, string[]>
   ) => OrganizeLargestEntry;
@@ -72,10 +74,15 @@ export interface OrganizeController {
 }
 
 export function createOrganizeController(ctx: AppContext): OrganizeController {
+  let sizeScale = (() => {
+    try { return readOrganizeSizeScale(localStorage.getItem(ORGANIZE_SIZE_SCALE_KEY)); }
+    catch { return "relative_to_largest" as const; }
+  })();
   function buildOrgLargestRow(
     j: JobRecord,
     rank: number,
     maxBytes: number,
+    totalBytes: number,
     orgSel: Set<string>,
     jobTags: Record<string, string[]>
   ): OrganizeLargestEntry {
@@ -92,7 +99,7 @@ export function createOrganizeController(ctx: AppContext): OrganizeController {
       sourcePath: j.source_path,
       sizeLabel: fmtBytes(j.input_bytes),
       inputBytes: j.input_bytes || 0,
-      pct: Math.max(3, Math.round(((j.input_bytes || 0) / maxBytes) * 100)),
+      ...organizeSizeBar(j.input_bytes, maxBytes, totalBytes, sizeScale),
       formatBadge: isImg ? "Image" : (info.codec || "MEDIA"),
       subLine: subParts.join(" · "),
       protected: ctx.isProtectedSource(j.source_path),
@@ -173,7 +180,7 @@ export function createOrganizeController(ctx: AppContext): OrganizeController {
     for (let i = start; i < end; i++) {
       const j = buf.largestSlots[i];
       if (j) {
-        rows.push(buildOrgLargestRow(j, i + 1, maxBytes, orgSel, jobTags));
+        rows.push(buildOrgLargestRow(j, i + 1, maxBytes, buf.totalBytes, orgSel, jobTags));
       } else {
         hasMissing = true;
         rows.push({ kind: "placeholder", rank: i + 1 });
@@ -452,7 +459,7 @@ export function createOrganizeController(ctx: AppContext): OrganizeController {
         const page = sorted.length > 200 ? buildOrgPager("largest", sorted.length, 100, "files") : { start: 0, end: sorted.length, pager: null };
         pager = page.pager;
         rows = sorted.slice(page.start, page.end).map((j, idx) =>
-          buildOrgLargestRow(j, page.start + idx + 1, maxBytes, orgSel, ov.job_tags || {})
+          buildOrgLargestRow(j, page.start + idx + 1, maxBytes, totalTabBytes, orgSel, ov.job_tags || {})
         );
       }
 
@@ -460,6 +467,13 @@ export function createOrganizeController(ctx: AppContext): OrganizeController {
         jobById.get(id)?.input_bytes ?? bgBuf?.jobsById.get(id)?.input_bytes ?? 0;
 
       organizeState.largest = {
+        sizeScale,
+        onScale: (next) => {
+          if (next === sizeScale || ctx.activeQueue()?.id !== q.id || ctx.getOrganizeSideTab() !== "largest") return;
+          sizeScale = next;
+          try { localStorage.setItem(ORGANIZE_SIZE_SCALE_KEY, next); } catch {}
+          renderOrganizeView(q, ctx.activeQueueJobs());
+        },
         selectedCount: orgSel.size,
         selectedBytesLabel: fmtBytes(selectedTrashBytes),
         pager,

@@ -288,6 +288,12 @@
   opacity: 0.75;
 }
 
+:root[data-accent] .org-size-fill.org-size-share,
+.org-size-fill.org-size-share {
+  background: color-mix(in srgb, var(--muted) 14%, transparent);
+  opacity: 1;
+}
+
 .org-largest-inner {
   position: relative;
   z-index: 1;

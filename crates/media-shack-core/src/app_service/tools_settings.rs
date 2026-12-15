@@ -20,6 +20,14 @@ use chrono::Utc;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrganizeSizeScale {
+    #[default]
+    RelativeToLargest,
+    ShareOfTotal,
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct AppUiSettings {
@@ -41,6 +49,7 @@ pub struct AppUiSettings {
     pub preview_player: String,
     /// Configurable table font size in pixels (default 11px)
     pub table_font_size: u8,
+    pub organize_size_scale: OrganizeSizeScale,
     pub auto_update_check: bool,
     pub allow_external_files: bool,
     pub faces_enabled: bool,
@@ -74,6 +83,7 @@ impl Default for AppUiSettings {
             confirm_replace_larger: true,
             preview_player: "internal_mpv".to_string(),
             table_font_size: 11,
+            organize_size_scale: OrganizeSizeScale::default(),
             auto_update_check: true,
             allow_external_files: !cfg!(debug_assertions),
             faces_enabled: false,

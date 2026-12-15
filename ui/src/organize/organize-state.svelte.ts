@@ -1,3 +1,4 @@
+import type { OrganizeSizeScale } from "./size-scale";
 export type OrganizeSideTabId =
   | "largest"
   | "duplicates"
@@ -57,6 +58,7 @@ export interface OrganizeLargestRow {
   sizeLabel: string;
   inputBytes: number;
   pct: number;
+  share: string | null;
   formatBadge: string;
   subLine: string;
   protected: boolean;
@@ -73,6 +75,8 @@ export interface OrganizeLargestPlaceholderRow {
 export type OrganizeLargestEntry = OrganizeLargestRow | OrganizeLargestPlaceholderRow;
 
 export interface OrganizeLargestView {
+  sizeScale: OrganizeSizeScale;
+  onScale: (mode: OrganizeSizeScale) => void;
   selectedCount: number;
   selectedBytesLabel: string;
   pager: OrganizePagerView | null;

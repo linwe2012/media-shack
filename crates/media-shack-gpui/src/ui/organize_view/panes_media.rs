@@ -4,7 +4,7 @@ use crate::backend_ext::{OrganizeOpKind, OrganizeOpProgress};
 use crate::db::JobRowSummary;
 use crate::models::{RemovalReason, TabOrganizeOverview, TrashPreviewPlan};
 use crate::ui::app_shell::{format_bitrate, format_bytes_pub, format_thousands, MediaShackApp, SidebarTab};
-use crate::ui::components::{checkbox, dismissible_pill, modal_btn, pill_badge};
+use crate::ui::components::{checkbox, choice_pill, dismissible_pill, modal_btn, pill_badge};
 use crate::ui::theme::Palette;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement;
@@ -14,6 +14,22 @@ use gpui_kit::*;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+
+use media_shack_core::app_service::tools_settings::OrganizeSizeScale;
+
+fn size_bar(bytes: u64, largest: u64, total: u128, scale: OrganizeSizeScale) -> (f32, Option<String>) {
+    match scale {
+        OrganizeSizeScale::RelativeToLargest =>
+            ((bytes as f64 / largest.max(1) as f64).clamp(0.03, 1.0) as f32, None),
+        OrganizeSizeScale::ShareOfTotal if bytes > 0 && u128::from(bytes) <= total => {
+            let ratio = bytes as f64 / total as f64;
+            let pct = ratio * 100.0;
+            let label = if pct < 0.1 { "<0.1%".to_owned() } else { format!("{pct:.1}%") };
+            (ratio as f32, Some(label))
+        }
+        OrganizeSizeScale::ShareOfTotal => (0.0, None),
+    }
+}
 
 impl MediaShackApp {
     // =========================================================================
@@ -33,6 +49,10 @@ impl MediaShackApp {
             .and_then(|&i| rows.get(i))
             .map(|r| r.input_bytes.max(1))
             .unwrap_or(1);
+        let scale = self.settings.ui_settings.organize_size_scale;
+        let total = if scale == OrganizeSizeScale::ShareOfTotal {
+            rows.iter().map(|row| u128::from(row.input_bytes)).sum()
+        } else { 0 };
         let sel_ids: Vec<String> = self.selected_ids.iter().cloned().collect();
         let sel_bytes: u64 = rows
             .iter()
@@ -42,6 +62,7 @@ impl MediaShackApp {
 
         let qid_trash = qid.to_string();
         let sel_for_trash = sel_ids.clone();
+        let ordered_ids_arc: Arc<Vec<String>> = Arc::new(sorted_indices.iter().map(|&ix| rows[ix].id.clone()).collect());
         let sorted_arc = Arc::new(sorted_indices);
         let job_tags_arc: Arc<HashMap<String, Vec<String>>> =
             Arc::new(ov.map(|o| o.job_tags.clone()).unwrap_or_default());
@@ -52,6 +73,19 @@ impl MediaShackApp {
             .flex_col()
             .size_full()
             .gap(px(8.0))
+            .child(div().flex().items_center().flex_wrap().gap(px(8.0)).text_xs()
+                .child(div().text_color(Palette::muted()).child("Size bars"))
+                .children([
+                    (OrganizeSizeScale::RelativeToLargest, "org-size-largest", "Relative to largest"),
+                    (OrganizeSizeScale::ShareOfTotal, "org-size-share", "Share of total size"),
+                ].into_iter().map(|(value, id, label)| choice_pill(id, label, scale == value,
+                    cx.listener(move |app, _, _, cx| {
+                        if app.settings.ui_settings.organize_size_scale != value {
+                            app.settings.ui_settings.organize_size_scale = value;
+                            app.persist_settings();
+                            cx.notify();
+                        }
+                    })))))
             .when(!sel_ids.is_empty(), |d| {
                 d.child(
                     div()
@@ -145,12 +179,6 @@ impl MediaShackApp {
                             "org-largest-list",
                             item_count,
                             cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
-                                let ordered_ids_arc: Arc<Vec<String>> = Arc::new(
-                                    sorted_arc
-                                        .iter()
-                                        .filter_map(|&ix| rows.get(ix).map(|j| j.id.clone()))
-                                        .collect(),
-                                );
                                 let mut out = Vec::with_capacity(range.len());
                                 for pos in range {
                                     let Some(&row_ix) = sorted_arc.get(pos) else {
@@ -162,9 +190,7 @@ impl MediaShackApp {
                                     let is_selected =
                                         this.selected_job_id.as_deref() == Some(job.id.as_str());
                                     let is_checked = this.selected_ids.contains(&job.id);
-                                    let ratio = ((job.input_bytes as f64) / (max_bytes as f64))
-                                        .clamp(0.03, 1.0)
-                                        as f32;
+                                    let (ratio, share) = size_bar(job.input_bytes, max_bytes, total, scale);
                                     let jid_chk = job.id.clone();
                                     let jid_sel = job.id.clone();
                                     let jid_ctx = job.id.clone();
@@ -182,6 +208,7 @@ impl MediaShackApp {
                                     out.push(
                                         div()
                                             .id(SharedString::from(format!("org-lg-row-{pos}")))
+                                            .debug_selector(|| format!("org-lg-row-{pos}"))
                                             .relative()
                                             .overflow_hidden()
                                             .w_full()
@@ -228,12 +255,16 @@ impl MediaShackApp {
                                             // Accent-tinted full-height background fill indicating relative file size
                                             .child(
                                                 div()
+                                                    .id(SharedString::from(format!("org-size-bar-{pos}")))
+                                                    .debug_selector(|| format!("org-size-bar-{pos}"))
                                                     .absolute()
                                                     .top_0()
                                                     .bottom_0()
                                                     .left_0()
                                                     .w(relative(ratio))
-                                                    .bg(Palette::accent_bar_fill()),
+                                                    .bg(if scale == OrganizeSizeScale::ShareOfTotal {
+                                                        Rgba { a: 0.14, ..Palette::muted() }
+                                                    } else { Palette::accent_bar_fill() }),
                                             )
                                             .child(
                                                 checkbox(
@@ -355,7 +386,8 @@ impl MediaShackApp {
                                                     .text_xs()
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(Palette::text())
-                                                    .child(format_bytes_pub(job.input_bytes)),
+                                                    .child(format_bytes_pub(job.input_bytes))
+                                                    .when_some(share, |el, pct| el.child(div().text_color(Palette::muted()).child(pct))),
                                             ),
                                     );
                                 }
@@ -1709,4 +1741,18 @@ impl MediaShackApp {
             .overflow_y_scrollbar()
     }
 
+}
+
+#[cfg(test)]
+mod organize_size_tests {
+    use super::{size_bar, OrganizeSizeScale::*};
+    #[test]
+    fn ratio_uses_the_selected_denominator_and_never_fakes_missing_bytes() {
+        assert_eq!(size_bar(200, 400, 700, RelativeToLargest), (0.5, None));
+        assert_eq!(size_bar(200, 400, 700, ShareOfTotal).1.as_deref(), Some("28.6%"));
+        assert_eq!(size_bar(1, 400, 100_000, ShareOfTotal).1.as_deref(), Some("<0.1%"));
+        assert_eq!(size_bar(0, 0, 0, ShareOfTotal), (0.0, None));
+        assert_eq!(size_bar(10, 10, 5, ShareOfTotal), (0.0, None));
+        assert_eq!(size_bar(u64::MAX, u64::MAX, u128::from(u64::MAX) * 2, ShareOfTotal), (0.5, Some("50.0%".into())));
+    }
 }

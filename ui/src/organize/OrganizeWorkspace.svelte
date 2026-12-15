@@ -1,4 +1,5 @@
 <script lang="ts">
+  import SegmentedControl from "../components/SegmentedControl.svelte";
   import {
     organizeState,
     type OrganizePagerView,
@@ -379,7 +380,8 @@
         organizeState.largest?.onSelectCard(entry.id, ev.shiftKey, getOrderedLargestIds());
       }}
     >
-      <div class="org-size-fill" style="width:{entry.pct}%"></div>
+      <div class="org-size-fill" class:org-size-share={organizeState.largest.sizeScale === "share_of_total"}
+        style:width={entry.pct + "%"} aria-hidden="true"></div>
       <div class="org-largest-inner">
         <input
           type="checkbox"
@@ -421,6 +423,9 @@
         </div>
         <div class="org-largest-right">
           <div class="org-largest-size tabular-nums">{entry.sizeLabel}</div>
+          {#if entry.share}
+            <div class="tabular-nums muted" style="font-size:11px" title="Share of total size of these results">{entry.share}</div>
+          {/if}
         </div>
       </div>
     </article>
@@ -441,6 +446,13 @@
     </div>
   {:else if organizeState.activeSubtab === "largest" && organizeState.largest}
     {@const l = organizeState.largest}
+    <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
+      <span class="muted" style="font-size:12px;">Size bars</span>
+      <SegmentedControl ariaLabel="Size bars" options={[
+        { value: "relative_to_largest", label: "Relative to largest" },
+        { value: "share_of_total", label: "Share of total size" },
+      ]} value={l.sizeScale} onchange={l.onScale} size="sm" />
+    </div>
     {#if l.selectedCount > 0}
       <div class="org-largest-sel-bar">
         <strong class="tabular-nums" style="font-size:12.5px;">{l.selectedCount.toLocaleString()} selected · {l.selectedBytesLabel}</strong>
