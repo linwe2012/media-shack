@@ -719,6 +719,12 @@ impl MediaShackApp {
     ) {
         if self.handle_context_menu_key(ev, window, cx) { return; }
         let key = ev.keystroke.key.as_str();
+        if key == "escape" && self.message_center_open {
+            self.message_center_open = false;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if key == "escape" && self.transcode.job_edit_id.is_some() {
             if let Some((_, _, focus)) = self.transcode.job_edit_help.take() {
                 window.focus(&focus, cx);

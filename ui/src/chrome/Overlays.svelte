@@ -13,7 +13,7 @@
   import BatchResolveModal from './modals/BatchResolveModal.svelte';
   import SavePresetModal from './modals/SavePresetModal.svelte';
   import JobRecipeModal from './modals/JobRecipeModal.svelte';
-  import { chromeState, dismissToast } from './chrome.svelte';
+  import { chromeState, dismissToast, setToastInteraction } from './chrome.svelte';
 
   const modal = $derived(chromeState.modal);
   let modalBoxEl: HTMLDivElement | null = $state(null);
@@ -143,7 +143,16 @@
   {/if}
   {#each chromeState.toasts as toast (toast.id)}
     {@const action = toast.action}
-    <div class={`toast-item ${toast.tone}`} role="status" aria-atomic="true">
+    <div class={`toast-item ${toast.tone}`} data-notice-id={toast.id}
+      role="group" aria-label="Notification" class:is-expiring={toast.fading}
+      onpointerenter={() => setToastInteraction(toast.id, 'hover', true)}
+      onpointerleave={() => setToastInteraction(toast.id, 'hover', false)}
+      onfocusin={() => setToastInteraction(toast.id, 'focus', true)}
+      onfocusout={(event) => {
+        if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) {
+          setToastInteraction(toast.id, 'focus', false);
+        }
+      }}>
       <span class="toast-msg">{toast.message}</span>
       <div class="toast-actions">
         {#if action}

@@ -95,6 +95,13 @@
       run: () => clickEl('#btn-new-queue'),
     },
     {
+      id: 'message-center',
+      label: 'Open Message Center',
+      category: 'Workspace',
+      keywords: 'messages notifications history alerts',
+      run: () => emit('ms-open-message-center'),
+    },
+    {
       id: 'open-settings',
       label: 'Open Settings',
       category: 'Workspace',

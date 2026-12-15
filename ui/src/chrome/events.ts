@@ -37,6 +37,7 @@ export interface AppEventMap {
   "ms-open-settings-tab": void;
   "ms-settings-back": void;
   "ms-open-tools-modal": void;
+  "ms-open-message-center": undefined;
   "ms-open-command-palette": void;
   "ms-open-organize-subtab": { subtab: string };
   "ms-open-tab-encode": void;

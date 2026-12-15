@@ -2179,100 +2179,46 @@ impl MediaShackApp {
             )
     }
 
-    pub(in crate::ui) fn render_status_banner(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(ref msg) = self.status_message else {
-            return div().into_any_element();
-        };
-        let is_err = self.status_is_error;
-        let banner_bg = if is_err {
-            Palette::danger_soft()
+    pub(super) fn render_workspace_refresh_notice(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let detail = self.workspace_refresh_issue.clone().unwrap_or_default();
+        div().id("workspace-refresh-notice").debug_selector(|| "workspace-refresh-notice".into())
+            .role(Role::Alert)
+            .flex().items_center().justify_between().flex_shrink_0().gap(px(8.))
+            .px(px(12.)).py(px(4.))
+            .bg(Palette::surface()).border_b_1().border_color(Palette::border())
+            .text_xs().text_color(Palette::warn())
+            .child(div().id("workspace-refresh-detail").min_w_0().truncate()
+                .tooltip(shell_tooltip(detail)).child("Could not refresh the workspace. Showing the last loaded data."))
+            .child(toolbar_control_btn("retry-workspace-refresh", false)
+                .debug_selector(|| "retry-workspace-refresh".into())
+                .role(Role::Button).aria_label("Retry refreshing the workspace")
+                .tab_index(0).focus_visible(|s| s.shadow(Palette::focus_ring()))
+                .px(px(9.)).child("Retry")
+                .on_click(cx.listener(|app, _, _, cx| app.reload_meta_only(cx))))
+    }
+
+    pub(super) fn render_transient_notice(&self, window: &Window) -> impl IntoElement {
+        let message = self.status_message.clone().unwrap_or_default();
+        let color = if self.status_is_error { Palette::danger() } else { Palette::text() };
+        let notice = div().id(SharedString::from(format!("notice-{}", self.status_notice_id)))
+            .debug_selector(|| "transient-notice".into())
+            .role(Role::Status).aria_label(message.clone())
+            .absolute().right(px(16.))
+            .bottom(px(if self.settings.ui_settings.show_status_bar { 36. } else { 12. }))
+            .max_w((window.viewport_size().width - px(32.)).clamp(px(1.), px(450.)))
+            .px(px(12.)).py(px(9.))
+            .rounded(px(9.)).bg(Palette::surface_elevated())
+            .border_1().border_color(Palette::border_strong()).shadow_md()
+            .text_xs().text_color(color)
+            .child(message);
+        // Paint only. The overlay never occupies a workspace row or captures
+        // keyboard focus; copy/dismiss remains in Message Center.
+        if self.status_notice_fading {
+            notice.with_animation("notice-exit", Animation::new(std::time::Duration::from_millis(Motion::Notice as u64)),
+                |el, progress| el.opacity(1. - progress)).into_any_element()
         } else {
-            Palette::accent_soft()
-        };
-        let banner_border = if is_err {
-            Palette::danger()
-        } else {
-            Palette::accent_border()
-        };
-        let banner_fg = if is_err {
-            Palette::danger()
-        } else {
-            Palette::accent_text()
-        };
-        let msg_for_copy = msg.clone();
-        div()
-            .w_full()
-            .flex_shrink_0()
-            .bg(Palette::canvas())
-            .px(px(12.0))
-            .pt(px(6.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .px(px(12.0))
-                    .py(px(7.0))
-                    .rounded(px(9.0))
-                    .bg(banner_bg)
-                    .border_1()
-                    .border_color(banner_border)
-                    .text_xs()
-                    .text_color(banner_fg)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .when(is_err, |el| {
-                                el.child(lucide_icon(IconName::X, 12.5, banner_fg))
-                            })
-                            .child(msg.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .flex_shrink_0()
-                            .child(
-                                div()
-                                    .id("copy-banner")
-                                    .cursor_pointer()
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(5.0))
-                                    .border_1()
-                                    .border_color(banner_border)
-                                    .text_size(px(10.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(banner_fg)
-                                    .on_click(cx.listener(move |_this, _, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            msg_for_copy.clone(),
-                                        ));
-                                    }))
-                                    .child("Copy"),
-                            )
-                            .child(
-                                div()
-                                    .id("dismiss-banner")
-                                    .cursor_pointer()
-                                    .p(px(2.0))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.status_message = None;
-                                        this.status_is_error = false;
-                                        cx.notify();
-                                    }))
-                                    .child(lucide_icon(IconName::X, 12.0, banner_fg)),
-                            ),
-                    ),
-            )
-            .enter("ms-status-notice", Motion::Notice)
-            .into_any_element()
+            notice.enter("notice-enter", Motion::Notice).into_any_element()
+        }
     }
 
     fn render_missing_ffmpeg_banner(&self, cx: &mut Context<Self>) -> AnyElement {

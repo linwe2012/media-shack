@@ -1661,3 +1661,86 @@ fn mounted_queue_to_playground_stays_active_through_a_delayed_scheduler_write() 
     drop(backend);
     let _ = std::fs::remove_dir_all(directory);
 }
+
+#[test]
+fn mounted_status_results_expire_into_history_without_displacing_workspace() {
+    use gpui_kit::VisualTestContext;
+    use std::time::Duration;
+    let _guard = crate::ui::theme::PALETTE_TEST_LOCK.lock().unwrap();
+    let directory = std::env::temp_dir().join(format!("media-shack-notices-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&directory).unwrap();
+    let backend = Arc::new(Backend::new_for_test(directory.clone()).unwrap());
+    let queue = backend.create_mock_stress_tab(12, true).unwrap();
+    backend.select_queue_tab(&queue.id).unwrap();
+
+    let mut context = TestAppContext::build(TestDispatcher::new(0), None);
+    context.update(|cx| {
+        gpui_kit::init(cx);
+        crate::ui::theme::apply_warm_charcoal_theme(cx);
+    });
+    let mut mounted = None;
+    let (_, cx) = context.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MediaShackApp::new(backend.clone(), window, cx));
+        mounted = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = mounted.unwrap();
+    let draw = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    let tick = |cx: &mut VisualTestContext, milliseconds| {
+        cx.executor().advance_clock(Duration::from_millis(milliseconds));
+        draw(cx);
+    };
+    let click = |cx: &mut VisualTestContext, selector| {
+        let area = cx.debug_bounds(selector).unwrap_or_else(|| panic!("missing {selector}"));
+        cx.simulate_click(area.center(), Modifiers::default());
+        draw(cx);
+    };
+
+    cx.simulate_resize(size(px(1320.), px(760.)));
+    draw(cx);
+    let focus = view.update(cx, |app, _| app.filter.filter_focus_handle.clone());
+    cx.update(|window, cx| window.focus(&focus, cx));
+    let before = cx.debug_bounds("btn-strip-queue").unwrap();
+    view.update(cx, |app, cx| {
+        app.set_status("Queued 1 video.");
+        cx.notify();
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("transient-notice").is_some());
+    assert_eq!(cx.debug_bounds("btn-strip-queue").unwrap(), before);
+    assert!(cx.update(|window, _| focus.is_focused(window)));
+    tick(cx, 3900);
+    assert!(cx.debug_bounds("transient-notice").is_some());
+    view.update(cx, |app, cx| {
+        app.set_error("Synthetic refusal");
+        app.report_workspace_refresh_issue("Synthetic database refresh failure".into());
+        app.report_workspace_refresh_issue("Synthetic database refresh failure".into());
+        cx.notify();
+    });
+    draw(cx);
+    // The previous confirmation's deadline passes while the newer error is visible.
+    tick(cx, 1200);
+    assert_eq!(view.update(cx, |app, _| app.status_message.clone()).as_deref(), Some("Synthetic refusal"));
+    tick(cx, 8000);
+    tick(cx, 200);
+    assert!(cx.debug_bounds("transient-notice").is_none());
+    assert!(cx.debug_bounds("workspace-refresh-notice").is_some());
+
+    click(cx, "retry-workspace-refresh");
+    assert!(cx.debug_bounds("workspace-refresh-notice").is_none(), "Retry must accept a fresh snapshot");
+    assert_eq!(cx.debug_bounds("btn-strip-queue").unwrap(), before);
+    click(cx, "btn-status-messages");
+    assert!(cx.debug_bounds("status-message-center-popover").is_some());
+    view.update(cx, |app, _| {
+        for text in ["Queued 1 video.", "Synthetic refusal", "Synthetic database refresh failure"] {
+            assert_eq!(app.message_history.iter().filter(|entry| entry.message.contains(text)).count(), 1);
+        }
+    });
+    drop(view);
+    drop(context);
+    drop(backend);
+    let _ = std::fs::remove_dir_all(directory);
+}

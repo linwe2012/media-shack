@@ -1224,6 +1224,26 @@
   50% { opacity: 0.9; }
 }
 
+.message-center-without-status {
+  position: fixed;
+  right: 12px;
+  bottom: 8px;
+  z-index: 90;
+}
+
+.workspace-refresh-notice {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 12px;
+  border-bottom: 1px solid var(--border);
+  color: var(--warn);
+  background: var(--surface);
+  font-size: 12px;
+}
+
 .toast-container {
   position: fixed;
   right: 16px;
@@ -1252,7 +1272,13 @@
   font-weight: 500;
   line-height: 1.4;
   max-width: 480px;
+  transition: opacity var(--motion-notice, 180ms) var(--motion-ease, ease-out);
   user-select: text;
+}
+
+.toast-item.is-expiring { opacity: 0; }
+@media (prefers-reduced-motion: reduce) {
+  .toast-item { transition: none; }
 }
 
 .toast-msg {

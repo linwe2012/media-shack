@@ -116,6 +116,10 @@ pub struct MediaShackApp {
     pub(super) import_poll_tick: usize,
     pub(in crate::ui) status_message: Option<String>,
     pub(in crate::ui) status_is_error: bool,
+    status_notice_id: u64,
+    status_notice_arm: bool,
+    status_notice_fading: bool,
+    workspace_refresh_issue: Option<String>,
     pub(in crate::ui) message_center_open: bool,
     pub(in crate::ui) message_center_filter: MessageCenterFilter,
     pub(in crate::ui) message_history: Vec<AppMessageEntry>,
@@ -437,11 +441,15 @@ impl MediaShackApp {
             }
             let update_res = this.update(cx, |app, cx| {
                 let refreshed_meta = if needs_meta {
-                    app.backend.ui_meta_snapshot().ok()
+                    match app.backend.ui_meta_snapshot() {
+                        Ok(meta) => Some(meta),
+                        Err(error) => { app.report_workspace_refresh_issue(error); None }
+                    }
                 } else {
                     None
                 };
                 if let Some(mut m) = refreshed_meta {
+                    app.workspace_refresh_issue = None;
                     if let Some((ref p_qid, ref p_tab)) = app.transcode.pending_tab_update {
                         if let Some(tab) = m.queues.iter_mut().find(|q| q.id == *p_qid) {
                             let mode = tab.tab_type;
@@ -811,6 +819,10 @@ impl MediaShackApp {
             import_poll_tick: 0,
             status_message: None,
             status_is_error: false,
+            status_notice_id: 0,
+            status_notice_arm: false,
+            status_notice_fading: false,
+            workspace_refresh_issue: None,
             message_center_open: false,
             message_center_filter: MessageCenterFilter::All,
             message_history: Vec::new(),
@@ -1444,11 +1456,61 @@ impl MediaShackApp {
         }
     }
 
-    pub(in crate::ui) fn set_status(&mut self, msg: impl Into<String>) {
-        let text = msg.into();
-        self.push_message(text.clone(), false);
+    fn show_transient_notice(&mut self, text: String, is_error: bool) {
+        // The history owns this ID during and after the overlay; expiration
+        // never appends another entry or clears a newer notice.
+        self.status_notice_id = self.next_message_id;
+        self.push_message(text.clone(), is_error);
         self.status_message = Some(text);
+        self.status_is_error = is_error;
+        self.status_notice_fading = false;
+        self.status_notice_arm = true;
+    }
+
+    pub(in crate::ui) fn set_status(&mut self, msg: impl Into<String>) {
+        self.show_transient_notice(msg.into(), false);
+    }
+
+    fn clear_transient_notice(&mut self) {
+        self.status_message = None;
         self.status_is_error = false;
+        self.status_notice_fading = false;
+    }
+
+    fn arm_transient_notice(&mut self, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.status_notice_arm) || self.status_message.is_none() {
+            return;
+        }
+        let id = self.status_notice_id;
+        let duration = Duration::from_secs(if self.status_is_error { 8 } else { 4 });
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(duration).await;
+            let fade = this.update(cx, |app, cx| {
+                if app.status_notice_id != id || app.status_message.is_none() { return false; }
+                let fade = !cx.reduce_motion();
+                if fade { app.status_notice_fading = true; }
+                else { app.clear_transient_notice(); }
+                cx.notify();
+                fade
+            }).unwrap_or(false);
+            if fade {
+                cx.background_executor().timer(Duration::from_millis(crate::ui::components::motion::Motion::Notice as u64)).await;
+                let _ = this.update(cx, |app, cx| {
+                    if app.status_notice_id == id && app.status_notice_fading {
+                        app.clear_transient_notice();
+                        cx.notify();
+                    }
+                });
+            }
+        }).detach();
+    }
+
+    fn report_workspace_refresh_issue(&mut self, error: String) {
+        if self.workspace_refresh_issue.as_deref() == Some(error.as_str()) {
+            return;
+        }
+        self.push_message(format!("Could not refresh the workspace. {error}"), true);
+        self.workspace_refresh_issue = Some(error);
     }
 
     /// Test windows must never enter a system file dialog: even its default
@@ -1463,10 +1525,7 @@ impl MediaShackApp {
     }
 
     pub(in crate::ui) fn set_error(&mut self, msg: impl Into<String>) {
-        let text = msg.into();
-        self.push_message(text.clone(), true);
-        self.status_message = Some(text);
-        self.status_is_error = true;
+        self.show_transient_notice(msg.into(), true);
     }
 
     pub(in crate::ui) fn notify_settings_view(&self, cx: &mut Context<Self>) {
@@ -1486,6 +1545,7 @@ impl MediaShackApp {
         });
         match self.backend.ui_meta_snapshot() {
             Ok(mut m) => {
+                self.workspace_refresh_issue = None;
                 if let Some((ref p_qid, ref p_tab)) = self.transcode.pending_tab_update {
                     if let Some(tab) = m.queues.iter_mut().find(|q| q.id == *p_qid) {
                         let mode = tab.tab_type;
@@ -1538,7 +1598,7 @@ impl MediaShackApp {
                 }
             }
             Err(err) => {
-                self.set_error(err);
+                self.report_workspace_refresh_issue(err);
             }
         }
         self.notify_settings_view(cx);
@@ -2240,6 +2300,7 @@ impl Render for MediaShackApp {
             }
         }
         self.sync_taskbar_progress(window);
+        self.arm_transient_notice(cx);
         div()
             .font(crate::ui::typography::interface(cx))
             .relative()
@@ -2324,8 +2385,8 @@ impl Render for MediaShackApp {
                             .flex_shrink_0().px(px(12.)).py(px(5.))
                             .text_xs().text_color(Palette::muted()).child(caption),
                     ))
-                    .when(self.status_message.is_some(), |el| {
-                        el.child(self.render_status_banner(cx))
+                    .when(self.workspace_refresh_issue.is_some(), |el| {
+                        el.child(self.render_workspace_refresh_notice(cx))
                     })
                     .child(
                         div()
@@ -2378,10 +2439,11 @@ impl Render for MediaShackApp {
             .when(self.settings.bg_tasks_popover_open && self.settings.ui_settings.show_status_bar, |el| {
                 el.child(self.render_bg_tasks_popover(cx))
             })
-            .when(self.message_center_open && self.settings.ui_settings.show_status_bar, |el| {
+            .when(self.message_center_open, |el| {
                 el.child(self.render_message_center_popover(cx))
             })
             .children(self.render_context_menu(window, cx))
+            .when(self.status_message.is_some(), |el| el.child(self.render_transient_notice(window)))
             .into_any_element()
     }
 }

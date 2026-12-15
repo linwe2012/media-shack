@@ -488,6 +488,12 @@ impl MediaShackApp {
                         };
                         div()
                             .id("btn-status-messages")
+                            .debug_selector(|| "btn-status-messages".into())
+                            .role(Role::Button)
+                            .aria_label("Open Message Center")
+                            .aria_expanded(msg_open)
+                            .tab_index(0)
+                            .focus_visible(|s| s.shadow(Palette::focus_ring()))
                             .flex()
                             .items_center()
                             .gap(px(5.0))
@@ -513,16 +519,12 @@ impl MediaShackApp {
                             })
                             .tooltip(shell_tooltip("Open Message Center"))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.lineage_popover_open = false;
-                                this.transcode.running_encodes_popover_open = false;
-                                this.settings.bg_tasks_popover_open = false;
-                                this.message_center_open = !this.message_center_open;
                                 if this.message_center_open {
-                                    for m in &mut this.message_history {
-                                        m.read = true;
-                                    }
+                                    this.message_center_open = false;
+                                    cx.notify();
+                                } else {
+                                    this.open_message_center(cx);
                                 }
-                                cx.notify();
                             }))
                             .child(status_dot(6.0, dot_color))
                             .child("Messages")
@@ -1102,6 +1104,15 @@ impl MediaShackApp {
         .pb(px(34.0))
     }
 
+    pub(in crate::ui) fn open_message_center(&mut self, cx: &mut Context<Self>) {
+        self.lineage_popover_open = false;
+        self.transcode.running_encodes_popover_open = false;
+        self.settings.bg_tasks_popover_open = false;
+        self.message_center_open = true;
+        for message in &mut self.message_history { message.read = true; }
+        cx.notify();
+    }
+
     pub(in crate::ui) fn render_message_center_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
         use super::super::state::MessageCenterFilter;
         let filter = self.message_center_filter;
@@ -1121,6 +1132,7 @@ impl MediaShackApp {
             }),
                 div()
                     .id("status-message-center-popover")
+                    .debug_selector(|| "status-message-center-popover".into())
                     .w(px(460.0))
                     .max_w(relative(0.92))
                     .rounded(px(10.0))

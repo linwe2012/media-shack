@@ -9,7 +9,7 @@ import type { BatchResolveResult, CleanupCandidate, DedupeProgress, FileBatchPro
 import type { FrameComparison } from "./preview/preview-types";
 import type { EncodeRecipe, RecoveryProgress, TabDedupeGroup } from "./app-domain";
 import { MODES as MODE_META, type WorkspaceMode } from "./chrome/modes";
-import { chromeState, defaultActions, desktopFileDialog, showToast, type ModalBody, type ModalButton } from "./chrome/chrome.svelte";
+import { chromeState, defaultActions, desktopFileDialog, reportWorkspaceRefreshIssue, showToast, type ModalBody, type ModalButton } from "./chrome/chrome.svelte";
 import { emitAppEvent, onAppEvent } from "./chrome/events";
 import { settingsView, updateSettingsView, type SettingsModelDownloadProgress, type TagSuggestionRecord } from "./settings-view.svelte";
 import { encodingProgressPct, formatBytes as fmtBytes, formatDuration as fmtDuration } from "./format-media";
@@ -1444,7 +1444,7 @@ export function startApp() {
     if (snapshotDebounceTimer) clearTimeout(snapshotDebounceTimer);
     snapshotDebounceTimer = setTimeout(() => {
       snapshotDebounceTimer = null;
-      refreshSnapshot();
+      void refreshSnapshot().catch(() => {}); // The workspace or its tab already owns the error.
     }, delayMs);
   }
 
@@ -1489,6 +1489,7 @@ export function startApp() {
         queueLoadError = null;
       }
       snapshot = next;
+      chromeState.workspaceRefreshIssue = null;
       sidebarCtrl.reconcilePendingQueueSettings(snapshot, startedSeq);
       const ipcMs = performance.now() - tStart;
       resetPagedCachesForSnapshot();
@@ -1578,6 +1579,13 @@ export function startApp() {
       if (q && activeMode(q) === "organize" && !isUiInteractionBusy()) {
         loadOrganizeOverview(q.id, true);
       }
+    } catch (error) {
+      // A failed selection has its own table-local error and Retry. Only an
+      // already-open workspace with stale retained data needs a global issue.
+      if (snapshot && !pendingActiveQueueId) {
+        reportWorkspaceRefreshIssue(error, () => { void refreshSnapshot().catch(() => {}); });
+      }
+      throw error;
     } finally {
       snapshotInFlight = null;
       if (snapshotPending) {

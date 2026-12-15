@@ -307,7 +307,6 @@ impl MediaShackApp {
         self.import_progress = Some(initial);
         self.import_cancel = Some(cancel_flag.clone());
         self.import_poll_tick = 0;
-        self.status_message = None;
         cx.notify();
 
         // Poll live import progress every 80ms so phase, counters, and progress bar stay smooth

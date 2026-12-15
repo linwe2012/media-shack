@@ -336,8 +336,6 @@ impl MediaShackApp {
                                                                     // Evict closed tab from RAM cache immediately
                                                                     this.tab_rows_cache
                                                                         .remove(&qid_close);
-                                                                    this.status_message = None;
-                                                                    this.status_is_error = false;
                                                                     this.forget_table(&qid_close);
                                                                 }
                                                                 this.reload_meta_only(cx);

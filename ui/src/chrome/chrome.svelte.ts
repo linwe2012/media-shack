@@ -50,6 +50,7 @@ interface Toast {
   message: string;
   tone: string;
   action: ToastAction | null;
+  fading: boolean;
 }
 
 export interface MessageEntry {
@@ -441,6 +442,7 @@ interface ChromeState {
   actions: ActionBarView;
   emptyWorkspace: EmptyWorkspaceView | null;
   workspaceLoad: { queueName: string; error: string | null; retry: () => void } | null;
+  workspaceRefreshIssue: { message: string; retry: () => void } | null;
   toasts: Toast[];
   messages: MessageEntry[];
   modal: ModalView | null;
@@ -502,16 +504,63 @@ export const chromeState: ChromeState = $state({
     bgLoadingText: "",
     cpuUsagePct: null,
   },
+  workspaceRefreshIssue: null,
   toasts: [],
   messages: [],
   modal: null,
   modalExpanded: false,
 });
 
-let nextToastId = 0;
 let nextMessageId = 1;
+type ToastInteraction = "hover" | "focus";
+type ToastTimer = {
+  timeout: ReturnType<typeof setTimeout> | null;
+  interaction: Set<ToastInteraction>;
+  epoch: number;
+  duration: number;
+};
+const toastTimers = new Map<number, ToastTimer>();
+
+function cancelToastClock(timer: ToastTimer) {
+  if (timer.timeout !== null) clearTimeout(timer.timeout);
+  timer.timeout = null;
+  timer.epoch++;
+}
+
+function armToastClock(id: number, timer: ToastTimer) {
+  if (timer.interaction.size !== 0 || timer.timeout !== null) return;
+  const epoch = ++timer.epoch;
+  const isCurrent = () => toastTimers.get(id) === timer && timer.epoch === epoch;
+  timer.timeout = setTimeout(() => {
+    if (!isCurrent()) return;
+    const toast = chromeState.toasts.find((entry) => entry.id === id);
+    if (!toast || globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+      dismissToast(id);
+      return;
+    }
+    toast.fading = true;
+    timer.timeout = setTimeout(() => { if (isCurrent()) dismissToast(id); }, 180);
+  }, timer.duration);
+}
+
+export function setToastInteraction(id: number, interaction: ToastInteraction, active: boolean) {
+  const timer = toastTimers.get(id);
+  if (!timer) return;
+  if (active) {
+    timer.interaction.add(interaction);
+    cancelToastClock(timer);
+    const toast = chromeState.toasts.find((entry) => entry.id === id);
+    if (toast) toast.fading = false;
+  } else {
+    timer.interaction.delete(interaction);
+    armToastClock(id, timer);
+  }
+}
 
 export function dismissToast(id: number) {
+  const timer = toastTimers.get(id);
+  if (timer) cancelToastClock(timer);
+  toastTimers.delete(id);
   chromeState.toasts = chromeState.toasts.filter((toast) => toast.id !== id);
 }
 
@@ -527,21 +576,40 @@ export function clearMessages() {
   chromeState.messages = [];
 }
 
-export function showToast(message: string, tone = "info", action: ToastAction | null = null) {
-  const id = nextToastId++;
-  chromeState.toasts.push({ id, message, tone, action });
+function recordMessage(message: string, tone: string): number {
+  const id = nextMessageId++;
   const timestamp = new Date().toLocaleTimeString([], {
     hour: "2-digit",
     minute: "2-digit",
     second: "2-digit",
   });
-  chromeState.messages = [
-    { id: nextMessageId++, message, tone, timestamp, read: false },
-    ...chromeState.messages,
-  ].slice(0, 200);
-  const isSticky = tone === "warn" || tone === "err" || tone === "error" || tone === "danger";
-  if (!isSticky) {
-    setTimeout(() => dismissToast(id), action ? 6500 : 5000);
+  chromeState.messages = [{ id, message, tone, timestamp, read: false }, ...chromeState.messages].slice(0, 200);
+  return id;
+}
+
+// Only unresolved workspace refresh uses the inline global notice. Retry
+// uses the same refresh and a successful accepted snapshot clears the issue.
+export function reportWorkspaceRefreshIssue(error: unknown, retry: () => void) {
+  const message = String(error);
+  if (chromeState.workspaceRefreshIssue?.message === message) return;
+  recordMessage("Could not refresh the workspace. " + message, "err");
+  chromeState.workspaceRefreshIssue = { message, retry };
+}
+
+export function showToast(message: string, tone = "info", action: ToastAction | null = null) {
+  const id = recordMessage(message, tone);
+  // Explicit Retry is not a countdown. Ordinary outcomes, including completed
+  // failures/partial results, have a short overlay and one history entry.
+  chromeState.toasts.push({ id, message, tone, action, fading: false });
+  if (!action) {
+    const warning = ["warn", "err", "error", "danger"].includes(tone);
+    const timer: ToastTimer = { timeout: null, interaction: new Set(), epoch: 0, duration: warning ? 8000 : 4000 };
+    toastTimers.set(id, timer);
+    armToastClock(id, timer);
+    // Do not obscure the workspace when many results finish together. Keep
+    // pending actions and any notification someone is reading or operating.
+    const idle = chromeState.toasts.filter((entry) => toastTimers.get(entry.id)?.interaction.size === 0);
+    for (const older of idle.slice(0, -3)) dismissToast(older.id);
   }
 }
 

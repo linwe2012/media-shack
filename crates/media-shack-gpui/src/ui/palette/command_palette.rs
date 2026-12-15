@@ -87,6 +87,14 @@ pub(super) fn build_palette_actions(query: &str) -> Vec<PaletteAction> {
             },
         },
         PaletteAction {
+            id: "open-message-center",
+            label: "Open Message Center".to_string(),
+            category: "Workspace",
+            keywords: "messages notifications history alerts",
+            shortcut: "",
+            run: |app, _w, cx| app.open_message_center(cx),
+        },
+        PaletteAction {
             id: "open-settings",
             label: "Open Settings".to_string(),
             category: "Workspace",

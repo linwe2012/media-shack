@@ -37,7 +37,7 @@
   import BatchOrganizePanel from './platform/BatchOrganizePanel.svelte';
   import { encodeState, type EncodeRowsControllerHandle } from './encode/encode-state.svelte';
   import { chromeState, clearMessages, dismissMessage, markAllMessagesRead } from './chrome/chrome.svelte';
-  import { emitAppEvent } from './chrome/events';
+  import { emitAppEvent, onAppEvent } from './chrome/events';
   import { settingsView } from './settings-view.svelte';
   import { canControlTask, isLiveTask, isPreviewConversion, taskName, taskPercent, tasksView } from './tasks-view.svelte';
   import type { BackgroundTaskPolicy } from './tasks-view.svelte';
@@ -65,6 +65,18 @@
   let messageCenterOpen = $state(false);
   let messageFilter = $state<'all' | 'errors'>('all');
   let copiedMessageId = $state<number | null>(null);
+
+  function openMessageCenter(focus: boolean) {
+    runningEncodesPopoverOpen = false;
+    bgTasksPopoverOpen = false;
+    lineagePopoverOpen = false;
+    messageCenterOpen = true;
+    markAllMessagesRead();
+    if (focus) queueMicrotask(() => document.getElementById('status-message-center-popover')?.focus({ preventScroll: true }));
+  }
+
+  $effect(() => onAppEvent('ms-open-message-center', () => openMessageCenter(true)));
+
 
   const unreadMessagesCount = $derived(chromeState.messages.filter((m) => !m.read).length);
   const unreadErrorCount = $derived(
@@ -216,6 +228,85 @@
   });
 </script>
 
+{#snippet messageCenterPanel()}
+  <div
+    id="status-message-center-popover"
+    class="status-message-center-popover"
+    role="dialog"
+    aria-label="Message Center"
+    tabindex="-1"
+    onclick={(e) => e.stopPropagation()}
+    onkeydown={(e) => { if (e.key === 'Escape') messageCenterOpen = false; }}
+  >
+    <div class="status-lineage-pop-head">
+      <div class="status-lineage-pop-title">
+        <strong>Message Center</strong>
+        <span class="muted tabular-nums">{chromeState.messages.length}</span>
+      </div>
+      <div class="status-lineage-pop-actions">
+        <SegmentedControl
+          size="sm"
+          ariaLabel="Filter messages"
+          options={[
+            { value: 'all', label: 'All' },
+            { value: 'errors', label: 'Errors' },
+          ]}
+          value={messageFilter}
+          onchange={(v) => { messageFilter = v; }}
+        />
+        {#if chromeState.messages.length > 0}
+          <button type="button" class="btn btn-sm btn-ghost" onclick={clearMessages}>Clear</button>
+        {/if}
+        <button
+          type="button"
+          class="btn btn-sm btn-ghost"
+          aria-label="Close Message Center"
+          onclick={() => { messageCenterOpen = false; }}
+        >×</button>
+      </div>
+    </div>
+    <div class="msg-center-body">
+      {#if filteredMessages.length === 0}
+        <div class="msg-center-empty muted">
+          {messageFilter === 'errors' ? 'No errors or warnings recorded.' : 'No messages yet. Errors, warnings, and status updates appear here.'}
+        </div>
+      {:else}
+        {#each filteredMessages as entry (entry.id)}
+          {@const isWarnOrErr = ['warn', 'err', 'error', 'danger'].includes(entry.tone)}
+          <div class="msg-center-item" class:is-error={isWarnOrErr}>
+            <div class="msg-center-item-head">
+              <span
+                class="status-bar-dot"
+                class:err={entry.tone === 'err' || entry.tone === 'error' || entry.tone === 'danger'}
+                class:warn={entry.tone === 'warn'}
+                class:ok={entry.tone === 'success'}
+                class:accent={entry.tone === 'info'}
+                aria-hidden="true"
+              ></span>
+              <span class="msg-center-time tabular-nums">{entry.timestamp}</span>
+              <div class="msg-center-actions">
+                <button
+                  type="button"
+                  class="btn btn-sm btn-ghost"
+                  onclick={() => void copyCenterMessage(entry.id, entry.message)}
+                >{copiedMessageId === entry.id ? 'Copied' : 'Copy'}</button>
+                <button
+                  type="button"
+                  class="btn btn-sm btn-ghost"
+                  aria-label="Dismiss message"
+                  onclick={() => dismissMessage(entry.id)}
+                >×</button>
+              </div>
+            </div>
+            <div class="msg-center-text">{entry.message}</div>
+          </div>
+        {/each}
+      {/if}
+    </div>
+  </div>
+{/snippet}
+
+
 <svelte:window
   onclick={() => {
     if (encActionsMenuOpen) encActionsMenuOpen = false;
@@ -278,6 +369,13 @@
       </div>
       <div id="window-controls-slot" class="window-controls-slot" data-tauri-decorum-tb></div>
     </header>
+
+    {#if chromeState.workspaceRefreshIssue}
+      <div class="workspace-refresh-notice" role="alert">
+        <span class="truncate" title={chromeState.workspaceRefreshIssue.message}>Could not refresh the workspace. Showing the last loaded data.</span>
+        <button type="button" class="btn btn-secondary btn-sm" onclick={chromeState.workspaceRefreshIssue.retry}>Retry</button>
+      </div>
+    {/if}
 
     <!-- ================================================================== -->
     <!-- HERO VIEW: FIRST-CLASS RESOURCE TABS (Explore / Transcode / Organize / Repair) -->
@@ -1488,13 +1586,8 @@
               title="Open Message Center"
               onclick={(e) => {
                 e.stopPropagation();
-                runningEncodesPopoverOpen = false;
-                bgTasksPopoverOpen = false;
-                lineagePopoverOpen = false;
-                messageCenterOpen = !messageCenterOpen;
-                if (messageCenterOpen) {
-                  markAllMessagesRead();
-                }
+                if (messageCenterOpen) messageCenterOpen = false;
+                else openMessageCenter(false);
               }}
             >
               <span
@@ -1510,81 +1603,7 @@
               {/if}
             </button>
             {#if messageCenterOpen}
-              <div
-                id="status-message-center-popover"
-                class="status-message-center-popover"
-                role="dialog"
-                aria-label="Message Center"
-                tabindex="-1"
-                onclick={(e) => e.stopPropagation()}
-                onkeydown={(e) => { if (e.key === 'Escape') messageCenterOpen = false; }}
-              >
-                <div class="status-lineage-pop-head">
-                  <div class="status-lineage-pop-title">
-                    <strong>Message Center</strong>
-                    <span class="muted tabular-nums">{chromeState.messages.length}</span>
-                  </div>
-                  <div class="status-lineage-pop-actions">
-                    <SegmentedControl
-                      size="sm"
-                      ariaLabel="Filter messages"
-                      options={[
-                        { value: 'all', label: 'All' },
-                        { value: 'errors', label: 'Errors' },
-                      ]}
-                      value={messageFilter}
-                      onchange={(v) => { messageFilter = v; }}
-                    />
-                    {#if chromeState.messages.length > 0}
-                      <button type="button" class="btn btn-sm btn-ghost" onclick={clearMessages}>Clear</button>
-                    {/if}
-                    <button
-                      type="button"
-                      class="btn btn-sm btn-ghost"
-                      aria-label="Close Message Center"
-                      onclick={() => { messageCenterOpen = false; }}
-                    >×</button>
-                  </div>
-                </div>
-                <div class="msg-center-body">
-                  {#if filteredMessages.length === 0}
-                    <div class="msg-center-empty muted">
-                      {messageFilter === 'errors' ? 'No errors or warnings recorded.' : 'No messages yet. Errors, warnings, and status updates appear here.'}
-                    </div>
-                  {:else}
-                    {#each filteredMessages as entry (entry.id)}
-                      {@const isWarnOrErr = ['warn', 'err', 'error', 'danger'].includes(entry.tone)}
-                      <div class="msg-center-item" class:is-error={isWarnOrErr}>
-                        <div class="msg-center-item-head">
-                          <span
-                            class="status-bar-dot"
-                            class:err={entry.tone === 'err' || entry.tone === 'error' || entry.tone === 'danger'}
-                            class:warn={entry.tone === 'warn'}
-                            class:ok={entry.tone === 'success'}
-                            class:accent={entry.tone === 'info'}
-                            aria-hidden="true"
-                          ></span>
-                          <span class="msg-center-time tabular-nums">{entry.timestamp}</span>
-                          <div class="msg-center-actions">
-                            <button
-                              type="button"
-                              class="btn btn-sm btn-ghost"
-                              onclick={() => void copyCenterMessage(entry.id, entry.message)}
-                            >{copiedMessageId === entry.id ? 'Copied' : 'Copy'}</button>
-                            <button
-                              type="button"
-                              class="btn btn-sm btn-ghost"
-                              aria-label="Dismiss message"
-                              onclick={() => dismissMessage(entry.id)}
-                            >×</button>
-                          </div>
-                        </div>
-                        <div class="msg-center-text">{entry.message}</div>
-                      </div>
-                    {/each}
-                  {/if}
-                </div>
-              </div>
+              {@render messageCenterPanel()}
             {/if}
           </div>
           <span class="status-bar-sep" aria-hidden="true"></span>
@@ -1620,6 +1639,12 @@
 
   <!-- Context Menu -->
   <LibraryContextMenu />
+
+  {#if messageCenterOpen && !settingsView.showStatusBar}
+    <div class="message-center-without-status">
+      {@render messageCenterPanel()}
+    </div>
+  {/if}
 
   <ColFilterPopover />
   <Overlays />
