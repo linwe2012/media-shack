@@ -37,6 +37,35 @@ impl Database {
         Ok(())
     }
 
+    /// Both switches are one preference. Read a single SQLite snapshot and
+    /// publish both values in one statement, even when replacing existing rows.
+    pub(crate) fn read_queue_recovery(&self) -> Result<(bool, bool), String> {
+        let (retry, resume): (String, String) = self
+            .lock_conn()?
+            .query_row(
+                "SELECT COALESCE((SELECT value_json FROM app_settings WHERE key='auto_retry_interrupted_jobs'), 'false'),
+                        COALESCE((SELECT value_json FROM app_settings WHERE key='auto_resume_queue_on_launch'), 'false')",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok((
+            serde_json::from_str(&retry).map_err(|e| e.to_string())?,
+            serde_json::from_str(&resume).map_err(|e| e.to_string())?,
+        ))
+    }
+
+    pub(crate) fn write_queue_recovery(&self, retry: bool, resume: bool) -> Result<(), String> {
+        self.lock_conn()?
+            .execute(
+                "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES
+                 ('auto_retry_interrupted_jobs', ?1), ('auto_resume_queue_on_launch', ?2)",
+                params![retry.to_string(), resume.to_string()],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn delete_setting(&self, key: &str) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute("DELETE FROM app_settings WHERE key = ?1", params![key])

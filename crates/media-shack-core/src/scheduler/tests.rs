@@ -549,6 +549,30 @@ fn reconcile_on_launch_respects_auto_retry_and_auto_resume_settings() {
 }
 
 #[test]
+fn queue_recovery_pair_is_preserved_when_second_write_fails() {
+    let db = Database::in_memory().unwrap();
+    let scheduler = Scheduler::new(db.clone());
+    assert_eq!(db.read_queue_recovery().unwrap(), (false, false));
+    scheduler.set_queue_recovery_settings(true, false).unwrap();
+    db.lock_conn()
+        .unwrap()
+        .execute_batch(
+            "CREATE TEMP TRIGGER reject_resume BEFORE INSERT ON app_settings
+             WHEN NEW.key = 'auto_resume_queue_on_launch'
+             BEGIN SELECT RAISE(ABORT, 'synthetic rejected second switch'); END;",
+        )
+        .unwrap();
+    assert!(scheduler.set_queue_recovery_settings(false, true).is_err());
+    assert_eq!(db.read_queue_recovery().unwrap(), (true, false));
+    db.lock_conn().unwrap().execute_batch("DROP TRIGGER reject_resume;").unwrap();
+    scheduler.set_queue_recovery_settings(true, true).unwrap();
+    assert_eq!(db.read_queue_recovery().unwrap(), (true, true));
+    db.set_setting("auto_retry_interrupted_jobs", &"bad bool").unwrap();
+    assert!(db.read_queue_recovery().is_err());
+    assert_eq!(scheduler.get_queue_recovery_settings(), (false, false));
+}
+
+#[test]
 fn targeted_launch_reconcile_queries_filter_unrelated_jobs() {
     let dir = temp_sched_dir("targeted_launch_reconcile");
     let db = Database::open(&dir).unwrap();

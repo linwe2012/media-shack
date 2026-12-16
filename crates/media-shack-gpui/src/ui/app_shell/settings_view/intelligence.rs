@@ -1,4 +1,5 @@
 use super::SettingsView;
+use crate::ui::components::toggles::switch_row;
 use crate::ui::app_shell::MediaShackApp;
 use crate::ui::components::{lucide_icon, modal_btn, render_toggle_pill, seg_option, seg_track_bar};
 use crate::ui::theme::Palette;
@@ -97,29 +98,24 @@ impl SettingsView {
                             )
                             .child(div().h(px(1.0)).w_full().bg(Palette::border()))
                             .child(
-                                div()
-                                    .id("st-llm-toggle")
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .cursor_pointer()
-                                    .on_click(self.app_listener_local(cx, |this, _, _, cx| {
+                                switch_row("st-llm-toggle", "Local LLM Assistant", s.llm_enabled, true)
+                                    .on_click(self.app_listener_local(cx, |this, _, _, _cx| {
                                         let next = !this.settings.ui_settings.llm_enabled;
-                                        this.settings.ui_settings.llm_enabled = next;
-                                        this.persist_settings();
                                         if !next {
-                                            let key_raw = this.settings.llm_api_key_input.read(cx).value().trim().to_string();
-                                            let cfg = crate::intelligence::LlmConfig {
-                                                enabled: false,
-                                                provider: this.settings.ui_settings.llm_provider.clone(),
-                                                endpoint_url: this.settings.ui_settings.llm_endpoint.clone(),
-                                                model_name: this.settings.ui_settings.llm_model.clone(),
-                                                api_key: if key_raw.is_empty() { None } else { Some(key_raw) },
-                                            };
-                                            if let Err(e) = this.backend.llm_save_config(&cfg) {
-                                                this.settings.set_error_banner(format!("Failed to disable Local LLM: {e}"));
+                                            // Disable the saved configuration, not unsaved editor fields.
+                                            let result = this.backend.llm_get_config().and_then(|mut cfg| {
+                                                if !cfg.enabled { return Ok(()); }
+                                                cfg.enabled = false;
+                                                this.backend.llm_save_config(&cfg)
+                                            });
+                                            if let Err(error) = result {
+                                                this.settings.set_error_banner(format!("Could not turn off the assistant: {error}"));
+                                                return;
                                             }
                                         }
+                                        // Enabling only opens the draft. Explicit Save activates it.
+                                        this.settings.ui_settings.llm_enabled = next;
+                                        if !next { this.persist_settings(); }
                                     }))
                                     .child(
                                         div()
@@ -216,11 +212,7 @@ impl SettingsView {
                                             .child(
                                                 div()
                                                     .text_color(Palette::muted())
-                                                    .child(if s.llm_enabled {
-                                                        "Active — persisted to SQLite."
-                                                    } else {
-                                                        "Enable the toggle above and save to activate."
-                                                    }),
+                                                    .child("Changes take effect after saving."),
                                             )
                                             .child(
                                                 div()
@@ -233,23 +225,28 @@ impl SettingsView {
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(Palette::accent_fg())
                                                     .on_click(self.app_listener_local(cx, |this, _, _, cx| {
+                                                        if !this.settings.ui_settings.llm_enabled { return; }
                                                         let ep = this.settings.llm_endpoint_input.read(cx).value().trim().to_string();
                                                         let mdl = this.settings.llm_model_input.read(cx).value().trim().to_string();
                                                         let key_raw = this.settings.llm_api_key_input.read(cx).value().trim().to_string();
-                                                        this.settings.ui_settings.llm_endpoint = ep;
-                                                        this.settings.ui_settings.llm_model = mdl;
-                                                        this.persist_settings();
                                                         let cfg = crate::intelligence::LlmConfig {
-                                                            enabled: this.settings.ui_settings.llm_enabled,
+                                                            enabled: true,
                                                             provider: this.settings.ui_settings.llm_provider.clone(),
-                                                            endpoint_url: this.settings.ui_settings.llm_endpoint.clone(),
-                                                            model_name: this.settings.ui_settings.llm_model.clone(),
+                                                            endpoint_url: ep,
+                                                            model_name: mdl,
                                                             api_key: if key_raw.is_empty() { None } else { Some(key_raw) },
                                                         };
-                                                        if let Err(e) = this.backend.llm_save_config(&cfg) {
-                                                            this.settings.set_error_banner(format!("Failed to save Local LLM config: {e}"));
+                                                        if let Err(error) = this.backend.llm_save_config(&cfg) {
+                                                            if let Ok(saved) = this.backend.llm_get_config() {
+                                                                this.settings.ui_settings.llm_enabled = saved.enabled;
+                                                            }
+                                                            this.settings.set_error_banner(format!("Could not save assistant settings: {error}"));
+                                                            return;
                                                         }
-                                                                    }))
+                                                        this.settings.ui_settings.llm_endpoint = cfg.endpoint_url;
+                                                        this.settings.ui_settings.llm_model = cfg.model_name;
+                                                        this.persist_settings();
+                                                    }))
                                                     .child("Save LLM Config"),
                                             ),
                                     ),

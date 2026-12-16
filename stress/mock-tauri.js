@@ -306,6 +306,9 @@
       tags: [],
     };
   }
+  let recoveryPreferences = [false, false];
+  let assistantPreferences = { enabled: false, provider: "ollama", endpoint_url: "", model_name: "", api_key: null };
+  const creatorAliases = new Map();
   async function invoke(command, args = {}) {
     commandCalls.push({ command, args });
     if (command === "get_snapshot") return snapshot;
@@ -354,6 +357,22 @@
     if (["collections_list", "tags_list", "semantic_search"].includes(command))
       return [];
     if (command === "faces_get_enabled") return false;
+    if (command === "get_queue_recovery_settings") return [...recoveryPreferences];
+    if (command === "set_queue_recovery_settings") {
+      recoveryPreferences = [args.autoRetryInterrupted, args.autoResumeQueue];
+      return [...recoveryPreferences];
+    }
+    if (command === "llm_get_config") return { ...assistantPreferences };
+    if (command === "llm_save_config") {
+      assistantPreferences = { ...args.config };
+      return null;
+    }
+    if (command === "ocr_list_detections") return [];
+    if (command === "ocr_list_creator_aliases") return Object.fromEntries(creatorAliases);
+    if (command === "ocr_save_creator_alias") {
+      creatorAliases.set(args.alias, args.canonical);
+      return null;
+    }
     if (command === "catalog_query") {
       const filter = args.filter || {};
       const query = (filter.search_text || "").trim().toLowerCase();

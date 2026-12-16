@@ -180,19 +180,9 @@ impl Scheduler {
     }
 
     pub fn get_queue_recovery_settings(&self) -> (bool, bool) {
-        let auto_retry = self
-            .db
-            .get_setting::<bool>("auto_retry_interrupted_jobs")
-            .ok()
-            .flatten()
-            .unwrap_or(false);
-        let auto_resume = self
-            .db
-            .get_setting::<bool>("auto_resume_queue_on_launch")
-            .ok()
-            .flatten()
-            .unwrap_or(false);
-        (auto_retry, auto_resume)
+        // Launch safely with automatic work off on read failure. Settings
+        // must instead distinguish a failed read from two saved "off" values.
+        self.db.read_queue_recovery().unwrap_or_default()
     }
 
     pub fn set_queue_recovery_settings(
@@ -201,9 +191,7 @@ impl Scheduler {
         auto_resume_queue: bool,
     ) -> Result<(bool, bool), String> {
         self.db
-            .set_setting("auto_retry_interrupted_jobs", &auto_retry_interrupted)?;
-        self.db
-            .set_setting("auto_resume_queue_on_launch", &auto_resume_queue)?;
+            .write_queue_recovery(auto_retry_interrupted, auto_resume_queue)?;
         self.emit_snapshot_changed();
         Ok((auto_retry_interrupted, auto_resume_queue))
     }

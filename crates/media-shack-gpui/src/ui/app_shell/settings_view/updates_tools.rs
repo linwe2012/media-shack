@@ -1,4 +1,5 @@
 use super::SettingsView;
+use crate::ui::components::toggles::switch_row;
 use crate::ui::app_shell::helpers::{format_bytes, format_thousands, settings_tool_status_row};
 use crate::ui::app_shell::MediaShackApp;
 use crate::ui::components::{lucide_icon, modal_btn, render_toggle_pill, seg_option, seg_track_bar};
@@ -26,6 +27,29 @@ fn classify_update_badge_tone(checking: bool, badge_text: &str) -> UpdateBadgeTo
         UpdateBadgeTone::Available
     } else {
         UpdateBadgeTone::UpToDate
+    }
+}
+
+impl MediaShackApp {
+    fn toggle_queue_recovery(&mut self, retry: bool, cx: &mut Context<Self>) {
+        // Never combine a fresh click with a sibling value captured during render.
+        let result = self.backend.read_queue_recovery_settings().and_then(|(a, b)| {
+            let pair = if retry { (!a, b) } else { (a, !b) };
+            self.backend.set_queue_recovery_settings(pair.0, pair.1)
+        });
+        match result {
+            Ok((retry, resume)) => {
+                if let Some(meta) = self.meta.as_mut() {
+                    meta.auto_retry_interrupted_jobs = retry;
+                    meta.auto_resume_queue_on_launch = resume;
+                } else {
+                    self.reload_meta_only(cx);
+                }
+            }
+            Err(error) => self.settings.set_error_banner(format!(
+                "Could not save queue recovery settings: {error}"
+            )),
+        }
     }
 }
 
@@ -458,22 +482,9 @@ impl SettingsView {
                             )
                             .child(div().h(px(1.0)).w_full().bg(Palette::border()))
                             .child({
-                                let auto_retry = auto_retry_interrupted;
-                                let auto_resume = auto_resume_queue;
-                                div()
-                                    .id("st-auto-retry-interrupted")
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .cursor_pointer()
-                                    .on_click(self.app_listener_local(cx, move |this, _, _, cx| {
-                                        if this
-                                            .backend
-                                            .set_queue_recovery_settings(!auto_retry, auto_resume)
-                                            .is_ok()
-                                        {
-                                            this.reload_meta_only(cx);
-                                        }
+                                switch_row("st-auto-retry-interrupted", "Auto-retry interrupted queue tasks", auto_retry_interrupted, true)
+                                    .on_click(self.app_listener_local(cx, |this, _, _, cx| {
+                                        this.toggle_queue_recovery(true, cx);
                                     }))
                                     .child(
                                         div()
@@ -494,26 +505,13 @@ impl SettingsView {
                                                     .child("Move interrupted encoding tasks back to Ready on app restart"),
                                             ),
                                     )
-                                    .child(render_toggle_pill(auto_retry))
+                                    .child(render_toggle_pill(auto_retry_interrupted))
                             })
                             .child(div().h(px(1.0)).w_full().bg(Palette::border()))
                             .child({
-                                let auto_retry = auto_retry_interrupted;
-                                let auto_resume = auto_resume_queue;
-                                div()
-                                    .id("st-auto-resume-queue")
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .cursor_pointer()
-                                    .on_click(self.app_listener_local(cx, move |this, _, _, cx| {
-                                        if this
-                                            .backend
-                                            .set_queue_recovery_settings(auto_retry, !auto_resume)
-                                            .is_ok()
-                                        {
-                                            this.reload_meta_only(cx);
-                                        }
+                                switch_row("st-auto-resume-queue", "Auto-resume queue on launch", auto_resume_queue, true)
+                                    .on_click(self.app_listener_local(cx, |this, _, _, cx| {
+                                        this.toggle_queue_recovery(false, cx);
                                     }))
                                     .child(
                                         div()
@@ -534,7 +532,7 @@ impl SettingsView {
                                                     .child("Continue active or waiting encode queues automatically when Media Shack starts"),
                                             ),
                                     )
-                                    .child(render_toggle_pill(auto_resume))
+                                    .child(render_toggle_pill(auto_resume_queue))
                             })
     }
 

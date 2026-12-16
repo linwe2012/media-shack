@@ -16,6 +16,8 @@ Open [the stress harness](http://127.0.0.1:4173/stress/). Select **50,000** and 
 
 ## Browser automation
 
+For the Settings save/retry regression, run `CHROME_PATH=/path/to/chrome node stress/test-settings-persistence.mjs` after `npm run build` with `playwright-core` available. No server is needed. It holds and rejects in-memory IPC requests at two viewport sizes to check assistant toggles and drafts, paired queue recovery settings, and OCR alias retries. It does not call a model or a native backend.
+
 The app lives in the `#app` iframe. After its `load` event, wait for `await frame.evaluate(() => window.__stressHarness.ready)` before measuring. The wrapper also exposes `window.__stressHarness` at the top level and proxies the inner methods.
 
 - `metrics()` reports fixture count and bytes, visible/rendered row count, number of records loaded into the UI, queue ID, dataset, load time, and last search latency.

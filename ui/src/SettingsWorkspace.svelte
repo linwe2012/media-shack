@@ -295,17 +295,22 @@
     <SwitchRow
       id="st-auto-retry-interrupted"
       title="Auto-retry interrupted queue items"
-      subtitle="Move interrupted tasks back to Ready after app restart"
+      subtitle={!settingsView.recoveryLoaded ? 'Waiting for saved recovery settings' : settingsView.recoverySaving ? 'Saving queue recovery settings…' : 'Move interrupted tasks back to Ready after app restart'}
+      disabled={!settingsView.recoveryLoaded}
       checked={settingsView.autoRetryInterrupted}
       onchange={(enabled) => emit('ms-settings-queue-recovery', { autoRetryInterrupted: enabled, autoResumeQueue: settingsView.autoResumeQueue })}
     />
     <SwitchRow
       id="st-auto-resume-queue"
       title="Auto-resume queue on launch"
-      subtitle="Automatically continue running/waiting queues on startup"
+      subtitle={settingsView.recoveryLoaded ? 'Automatically continue running/waiting queues on startup' : 'Waiting for saved recovery settings'}
+      disabled={!settingsView.recoveryLoaded}
       checked={settingsView.autoResumeQueue}
       onchange={(enabled) => emit('ms-settings-queue-recovery', { autoRetryInterrupted: settingsView.autoRetryInterrupted, autoResumeQueue: enabled })}
     />
+    {#if settingsView.recoveryError}
+      <div role="alert" class="check-sub" style="color:var(--err)">{settingsView.recoveryError}</div>
+    {/if}
     <SwitchRow
       id="st-confirm-replace-original"
       title="Confirm before replacing original"
@@ -961,15 +966,18 @@
 
       <SwitchRow
         title="Local LLM Assistant"
-        subtitle="Connect Ollama, LM Studio, or OpenAI-compat server"
+        subtitle={!settingsView.llmLoaded ? 'Waiting for saved assistant settings' : 'Connect Ollama, LM Studio, or OpenAI-compat server'}
         checked={settingsView.llm.enabled}
-        onchange={(enabled) => {
-          settingsView.llm.enabled = enabled;
-          if (!enabled) emit('ms-settings-save-llm', { config: { ...settingsView.llm, enabled: false } });
-        }}
+        disabled={!settingsView.llmLoaded}
+        onchange={(enabled) => emit('ms-settings-toggle-llm', { enabled })}
       />
     </div>
 
+    {#if settingsView.llmError}
+      <div role="alert" class="check-sub" style="color:var(--err);overflow-wrap:anywhere">{settingsView.llmError}</div>
+    {:else if settingsView.llmSaving && !settingsView.llm.enabled}
+      <div role="status" class="check-sub">Turning off the assistant…</div>
+    {/if}
     {#if settingsView.llm.enabled}
       <div class="settings-subpanel">
         <div class="settings-llm-grid">
@@ -1032,16 +1040,19 @@
   </div>
 
   <div class="settings-alias-bar">
-    <input id="settings-alias-from" class="full-input" type="text" placeholder="OCR alias (e.g. @user_old)" bind:value={aliasFrom} />
+    <input id="settings-alias-from" aria-label="OCR alias" class="full-input" type="text" placeholder="OCR alias (e.g. @user_old)" bind:value={aliasFrom} />
     <span class="settings-alias-arrow" aria-hidden="true">→</span>
-    <input id="settings-alias-to" class="full-input" type="text" placeholder="Canonical creator (e.g. UserName)" bind:value={aliasTo} />
+    <input id="settings-alias-to" aria-label="Canonical creator" class="full-input" type="text" placeholder="Canonical creator (e.g. UserName)" bind:value={aliasTo} />
     <button class="btn btn-secondary btn-sm" type="button" disabled={settingsView.aliasSaving} title={settingsView.aliasSaving ? 'Saving alias…' : 'Save OCR creator alias'} onclick={() => {
       const alias = aliasFrom.trim();
       const canonical = aliasTo.trim();
-      if (!alias || !canonical) return;
-      emit('ms-settings-add-alias', { alias, canonical });
-      aliasFrom = '';
-      aliasTo = '';
+      emit('ms-settings-add-alias', { alias, canonical, saved: () => {
+        // Do not clear a new draft typed while the previous save was pending.
+        if (aliasFrom.trim() === alias && aliasTo.trim() === canonical) {
+          aliasFrom = '';
+          aliasTo = '';
+        }
+      } });
     }}>{settingsView.aliasSaving ? 'Saving…' : 'Save Alias'}</button>
   </div>
 

@@ -1,5 +1,6 @@
 import { formatBytesBinary, formatDurationOrDash } from './format-media';
 import { mount, tick, type Component } from 'svelte';
+import { createLatestWrite } from './controllers/latest-write';
 import { chromeState, desktopFileDialog, showToast } from './chrome/chrome.svelte';
 import { emitAppEvent, onAppEvent } from './chrome/events';
 import { platformUi, type AssetDetail, type CatalogEntry, type FileOperationPreview, type OrganizationHistory } from './platform/platform-ui.svelte';
@@ -578,7 +579,7 @@ export function startPlatform() {
     });
     emitAppEvent("ms-view-changed", { view: next });
     if (next === "settings") {
-      refreshSettingsView();
+      void refreshSettingsView().catch((err) => showToast(`Could not refresh Settings: ${err}`, "warn"));
       if (!window.__MEDIA_SHACK_UI_TEST__ && !state.updateDownloading) {
         runUpdateCheck({ silent: false });
       }
@@ -2407,21 +2408,99 @@ export function startPlatform() {
     }
   }
 
+  // The recovery switches share one persisted pair. Publish the entire latest
+  // pair immediately, but serialize writes and only roll back to acknowledged data.
+  const writePreference = createLatestWrite();
+  let recoveryEpoch = 0;
+  let savedRecovery = { autoRetryInterrupted: false, autoResumeQueue: false };
+
+  async function refreshRecovery() {
+    if (settingsRune.recoverySaving) return;
+    const epoch = ++recoveryEpoch;
+    try {
+      const [autoRetryInterrupted, autoResumeQueue] = await invoke<[boolean, boolean]>("get_queue_recovery_settings");
+      if (epoch !== recoveryEpoch) return;
+      savedRecovery = { autoRetryInterrupted, autoResumeQueue };
+      updateSettingsView({ ...savedRecovery, recoveryLoaded: true, recoveryError: null });
+    } catch (err) {
+      if (epoch === recoveryEpoch) updateSettingsView({
+        recoveryError: `Could not read queue recovery settings. Reopen Settings to retry: ${err}`,
+      });
+    }
+  }
+
+  let llmEpoch = 0;
+  let savedLlm: SettingsLlmConfig | undefined;
+  let requestedLlm: SettingsLlmConfig | undefined;
+
+  function hasLlmDraft() {
+    const saved = savedLlm;
+    if (!saved) return false;
+    return (Object.keys(saved) as (keyof SettingsLlmConfig)[])
+      .some(key => saved[key] !== settingsRune.llm[key]);
+  }
+
+  async function refreshLlm() {
+    if (settingsRune.llmSaving || hasLlmDraft()) return;
+    const epoch = ++llmEpoch;
+    try {
+      const llm = await invoke<SettingsLlmConfig>("llm_get_config");
+      if (epoch !== llmEpoch || hasLlmDraft()) return;
+      savedLlm = { ...llm };
+      updateSettingsView({ llm, llmLoaded: true, llmError: null });
+    } catch (err) {
+      if (epoch === llmEpoch) updateSettingsView({
+        llmError: `Could not read assistant settings. Reopen Settings to retry: ${err}`,
+      });
+    }
+  }
+
+  async function saveLlm(config: SettingsLlmConfig) {
+    const epoch = ++llmEpoch;
+    requestedLlm = config;
+    updateSettingsView({ llmSaving: true, llmError: null });
+    try {
+      await writePreference("llm", async () => {
+        await invoke("llm_save_config", { config });
+        savedLlm = config;
+      });
+    } catch (err) {
+      if (epoch !== llmEpoch) return;
+      // Keep the editable fields for retry, not the rejected enabled state.
+      settingsRune.llm.enabled = Boolean(savedLlm?.enabled);
+      updateSettingsView({ llmError: `Could not save assistant settings. The assistant is still ${savedLlm?.enabled ? "on" : "off"}: ${err}` });
+    } finally {
+      if (epoch === llmEpoch) {
+        requestedLlm = undefined;
+        updateSettingsView({ llmSaving: false });
+      }
+    }
+  }
+
+  let reviewEpoch = 0;
+  async function refreshOcrReview() {
+    const epoch = ++reviewEpoch;
+    const [aliases, ocr] = await Promise.all([
+      invoke<Record<string, string>>("ocr_list_creator_aliases"),
+      invoke<SettingsOcrDetection[]>("ocr_list_detections", { reviewStatus: "pending" }),
+    ]);
+    if (epoch === reviewEpoch) updateSettingsView({ aliasCount: Object.keys(aliases).length, ocr });
+  }
+
   async function refreshSettingsView() {
     void refreshCacheOverview();
     void refreshTaskRows();
-    const [tools, ocrEngine, visionEngine, faceEngine, faceEnabled, llm, ocr, aliases, recovery, resourceCatalog, ffmpegSourceMode] = await Promise.all([
+    void refreshRecovery();
+    void refreshLlm();
+    const [tools, ocrEngine, visionEngine, faceEngine, faceEnabled, resourceCatalog, ffmpegSourceMode] = await Promise.all([
       invoke<{ exiftool_path: string | null; par2_path: string | null }>("metadata_check_tools"),
       invoke<SettingsOcrEngineStatus>("ocr_get_engine_status").catch(() => null),
       invoke<SettingsVisionEngineStatus>("vision_get_engine_status").catch(() => null),
       invoke<SettingsFaceEngineStatus>("faces_get_engine_status").catch(() => null),
       invoke<boolean>("faces_get_enabled"),
-      invoke<SettingsLlmConfig>("llm_get_config"),
-      invoke<SettingsOcrDetection[]>("ocr_list_detections", { reviewStatus: "pending" }),
-      invoke<Record<string, string>>("ocr_list_creator_aliases"),
-      invoke<[boolean, boolean]>("get_queue_recovery_settings").catch((): [boolean, boolean] => [false, false]),
       invoke<ResourceCatalogStatus>("get_resource_catalog").catch(() => null),
       invoke<"auto" | "managed" | "custom">("get_ffmpeg_source_mode").catch((): "auto" => "auto"),
+      refreshOcrReview(),
     ]);
     updateSettingsView({
       tools,
@@ -2430,11 +2509,6 @@ export function startPlatform() {
       visionEngine,
       faceEngine,
       facesEnabled: faceEnabled,
-      llm,
-      ocr,
-      aliasCount: Object.keys(aliases).length,
-      autoRetryInterrupted: Boolean(recovery?.[0]),
-      autoResumeQueue: Boolean(recovery?.[1]),
       resourceCatalog,
     });
     refreshSettingsCardUpdatesOnly();
@@ -2514,16 +2588,22 @@ export function startPlatform() {
     localStorage.setItem("ms_show_inline_preview", state.showInlinePreview ? "true" : "false");
     updateSettingsView({ showInlinePreview: state.showInlinePreview });
   });
-  onAppEvent("ms-settings-queue-recovery", async (detail) => {
+  onAppEvent("ms-settings-queue-recovery", async (next) => {
+    if (!settingsRune.recoveryLoaded) return;
+    const epoch = ++recoveryEpoch;
+    updateSettingsView({ ...next, recoverySaving: true, recoveryError: null });
     try {
-      const [retry, resume] = await invoke<[boolean, boolean]>("set_queue_recovery_settings", {
-        autoRetryInterrupted: Boolean(detail?.autoRetryInterrupted),
-        autoResumeQueue: Boolean(detail?.autoResumeQueue),
+      const latest = await writePreference("recovery", async () => {
+        const [autoRetryInterrupted, autoResumeQueue] = await invoke<[boolean, boolean]>("set_queue_recovery_settings", next);
+        savedRecovery = { autoRetryInterrupted, autoResumeQueue };
       });
-      updateSettingsView({ autoRetryInterrupted: retry, autoResumeQueue: resume });
+      if (latest && epoch === recoveryEpoch) updateSettingsView(savedRecovery);
     } catch (err) {
-      showToast(`Failed to save queue recovery settings: ${String(err)}`, "warn");
-      void refreshSettingsView();
+      if (epoch === recoveryEpoch) updateSettingsView({
+        ...savedRecovery, recoveryError: `Could not save queue recovery settings. Previous settings restored: ${err}`,
+      });
+    } finally {
+      if (epoch === recoveryEpoch) updateSettingsView({ recoverySaving: false });
     }
   });
   onAppEvent("ms-settings-preview-muted", ({ enabled }) => {
@@ -2640,16 +2720,18 @@ export function startPlatform() {
       showToast(`Failed to update Face Grouping setting: ${String(err)}`, "warn");
     }
   });
-  onAppEvent("ms-settings-save-llm", async ({ config }) => {
-    if (settingsRune.llmSaving) return;
-    updateSettingsView({ llmSaving: true });
-    try {
-      await invoke("llm_save_config", { config });
-    } catch (err) {
-      showToast(`Failed to save LLM config: ${String(err)}`, "warn");
-    } finally {
-      updateSettingsView({ llmSaving: false });
+  onAppEvent("ms-settings-toggle-llm", ({ enabled }) => {
+    if (!savedLlm) return;
+    settingsRune.llm.enabled = enabled;
+    settingsRune.llmError = null;
+    // Enabling from rest still opens the draft for an explicit Save. Turning
+    // off, or reversing a pending toggle, never commits unrelated draft edits.
+    if (requestedLlm || (!enabled && savedLlm.enabled)) {
+      void saveLlm({ ...(requestedLlm ?? savedLlm), enabled });
     }
+  });
+  onAppEvent("ms-settings-save-llm", ({ config }) => {
+    if (!settingsRune.llmSaving && savedLlm) void saveLlm(config);
   });
   onAppEvent("ms-settings-ocr-approve-all", async () => {
     if (settingsRune.ocrReviewBusy) return;
@@ -2678,8 +2760,15 @@ export function startPlatform() {
     updateSettingsView({ aliasSaving: true });
     try {
       await invoke("ocr_save_creator_alias", { alias, canonical });
-      showToast(`Saved alias ${alias} → ${canonical}.`, "success");
-      await refreshSettingsView();
+      raw.saved();
+      // Persisting an alias and reading the review list are separate results.
+      // Give one receipt, never a second message contradicting the first.
+      try {
+        await refreshOcrReview();
+        showToast(`Saved alias ${alias} → ${canonical}.`, "success");
+      } catch (err) {
+        showToast(`Saved alias ${alias} → ${canonical}. Could not refresh OCR review: ${err}`, "warn");
+      }
     } catch (err) {
       showToast(`Failed to save alias: ${String(err)}`, "warn");
     } finally {
@@ -2923,14 +3012,8 @@ export function startPlatform() {
   invoke<{ exiftool_path: string | null; par2_path: string | null }>("metadata_check_tools")
     .then((tools) => updateSettingsView({ tools }))
     .catch(() => {});
-  invoke<SettingsLlmConfig>("llm_get_config")
-    .then((llm) => updateSettingsView({ llm }))
-    .catch(() => {});
-  invoke<[boolean, boolean]>("get_queue_recovery_settings")
-    .then(([autoRetryInterrupted, autoResumeQueue]) => {
-      updateSettingsView({ autoRetryInterrupted, autoResumeQueue });
-    })
-    .catch(() => {});
+  void refreshLlm();
+  void refreshRecovery();
   invoke<ResourceCatalogStatus>("get_resource_catalog")
     .then((resourceCatalog) => updateSettingsView({ resourceCatalog }))
     .catch(() => {});

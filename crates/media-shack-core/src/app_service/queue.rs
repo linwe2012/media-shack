@@ -1257,6 +1257,10 @@ impl AppService {
         self.scheduler.set_parallel_encode_limit(limit)
     }
 
+    pub fn read_queue_recovery_settings(&self) -> Result<(bool, bool), String> {
+        self.scheduler.db.read_queue_recovery()
+    }
+
     pub fn get_queue_recovery_settings(&self) -> (bool, bool) {
         self.scheduler.get_queue_recovery_settings()
     }

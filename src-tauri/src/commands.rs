@@ -801,8 +801,8 @@ pub fn set_parallel_encode_limit(
 }
 
 #[tauri::command]
-pub fn get_queue_recovery_settings(state: State<'_, AppState>) -> (bool, bool) {
-    state.service.get_queue_recovery_settings()
+pub fn get_queue_recovery_settings(state: State<'_, AppState>) -> Result<(bool, bool), String> {
+    state.service.read_queue_recovery_settings()
 }
 
 #[tauri::command]

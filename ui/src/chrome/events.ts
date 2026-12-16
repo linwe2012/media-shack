@@ -71,9 +71,10 @@ export interface AppEventMap {
   "ms-settings-resource-download": { id: string; force?: boolean };
   "ms-settings-backup-catalog": void;
   "ms-settings-faces-enabled": { enabled: boolean };
+  "ms-settings-toggle-llm": { enabled: boolean };
   "ms-settings-save-llm": { config: SettingsLlmConfig };
   "ms-settings-ocr-approve-all": void;
-  "ms-settings-add-alias": { alias: string; canonical: string };
+  "ms-settings-add-alias": { alias: string; canonical: string; saved: () => void };
   "ms-settings-ocr-review": { id: string; approve: boolean };
   "ms-settings-ocr-mode": { mode: OcrEngineMode };
   "ms-settings-ocr-download": void;

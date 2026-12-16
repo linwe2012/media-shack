@@ -218,6 +218,9 @@ export interface SettingsViewState {
   autoUpdateCheck: boolean;
   autoRetryInterrupted: boolean;
   autoResumeQueue: boolean;
+  recoveryLoaded: boolean;
+  recoverySaving: boolean;
+  recoveryError: string | null;
   showStatusBar: boolean;
   showCpuUsage: boolean;
   showInlinePreview: boolean;
@@ -251,7 +254,9 @@ export interface SettingsViewState {
   faceDownloadProgress: SettingsModelDownloadProgress | null;
   facesEnabled: boolean;
   llm: SettingsLlmConfig;
+  llmLoaded: boolean;
   llmSaving: boolean;
+  llmError: string | null;
   aliasSaving: boolean;
   ocrReviewBusy: boolean;
   ocr: SettingsOcrDetection[];
@@ -288,6 +293,9 @@ export const settingsView = $state<SettingsViewState>({
   autoUpdateCheck: true,
   autoRetryInterrupted: false,
   autoResumeQueue: false,
+  recoveryLoaded: false,
+  recoverySaving: false,
+  recoveryError: null,
   showStatusBar: true,
   showCpuUsage: false,
   showInlinePreview: true,
@@ -321,7 +329,9 @@ export const settingsView = $state<SettingsViewState>({
   faceDownloadProgress: null,
   facesEnabled: false,
   llm: { enabled: false, provider: 'ollama', endpoint_url: '', model_name: '', api_key: null },
+  llmLoaded: false,
   llmSaving: false,
+  llmError: null,
   aliasSaving: false,
   ocrReviewBusy: false,
   ocr: [],
