@@ -123,6 +123,56 @@ fn verified_staged_file(
     Ok(fp)
 }
 
+// A separate save must not repurpose a missing original's name. Compare
+// canonical parents as well as live file IDs, including a path containing "..".
+fn reserved_original_path(candidate: &Path, source: &Path) -> bool {
+    if crate::platform::paths_refer_to_same_file(candidate, source) {
+        return true;
+    }
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    if let (Some(candidate_name), Some(source_name), Some(a), Some(b)) =
+        (candidate.file_name(), source.file_name(), candidate.parent(), source.parent())
+    {
+        return candidate_name.eq_ignore_ascii_case(source_name)
+            && crate::platform::paths_refer_to_same_file(a, b);
+    }
+    false
+}
+
+fn separate_output_path(
+    proposed: &Path, source: &Path, encoded_extension: &str,
+) -> Result<PathBuf, String> {
+    let original_name = reserved_original_path(proposed, source);
+    if !original_name && !crate::platform::path_exists_no_follow(proposed)? {
+        return Ok(proposed.to_owned());
+    }
+    let stem = proposed.file_stem().ok_or("Choose a destination filename.")?.to_string_lossy();
+    let ext = if original_name {
+        encoded_extension
+    } else {
+        proposed.extension().and_then(|s| s.to_str()).unwrap_or(encoded_extension)
+    };
+    // Prefer readable names, then avoid thousands of round trips to a busy
+    // network share. A collision is never a reason to reuse the original.
+    for n in 1..=16 {
+        let name = if n == 1 {
+            format!("{stem}.encoded.{ext}")
+        } else {
+            format!("{stem}.encoded ({n}).{ext}")
+        };
+        let path = proposed.with_file_name(name);
+        if !crate::platform::path_exists_no_follow(&path)? && !reserved_original_path(&path, source) {
+            return Ok(path);
+        }
+    }
+    let path = proposed.with_file_name(format!("{stem}.encoded-{}.{ext}", Uuid::new_v4()));
+    if reserved_original_path(&path, source) {
+        return Err("Choose a separate filename. The staged output was kept.".into());
+    }
+    // The final no-replace publication is authoritative, also for late arrivals.
+    Ok(path)
+}
+
 /// Resolves a single staged or needs-attention job publication outcome.
 pub fn execute_single_job_resolution(
     sched: &Scheduler,
@@ -236,6 +286,9 @@ pub fn execute_single_job_resolution(
 
     match action {
         "publish_no_replace" => {
+            if reserved_original_path(&final_dest, Path::new(&job.source_path)) {
+                return Err("Choose a different filename or Keep Both to save a separate copy. The staged output was kept.".into());
+            }
             let staged_str =
                 staged_str.ok_or_else(|| "No staged output file found to move.".to_string())?;
             let staged_p = Path::new(&staged_str);
@@ -528,36 +581,14 @@ pub fn execute_single_job_resolution(
         "keep_both" => {
             if let Some(ref sp_str) = staged_str {
                 let staged_p = Path::new(sp_str);
-                let mut chosen = if video_review {
+                let proposed = if video_review {
                     final_dest.with_extension(job.recipe.container.ext())
                 } else {
                     final_dest.clone()
                 };
-                if chosen == Path::new(&job.source_path) || chosen.exists() {
-                    let parent = chosen
-                        .parent()
-                        .unwrap_or_else(|| Path::new("."))
-                        .to_path_buf();
-                    let stem = chosen
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_else(|| "video".to_string());
-                    let ext = chosen
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .unwrap_or(job.recipe.container.ext());
-                    for n in 1u32..1000 {
-                        let cand = if n == 1 {
-                            parent.join(format!("{stem}.encoded.{ext}"))
-                        } else {
-                            parent.join(format!("{stem}.encoded ({n}).{ext}"))
-                        };
-                        if !cand.exists() && cand != Path::new(&job.source_path) {
-                            chosen = cand;
-                            break;
-                        }
-                    }
-                }
+                let chosen = separate_output_path(
+                    &proposed, Path::new(&job.source_path), job.recipe.container.ext(),
+                )?;
                 let out_bytes = verified_staged_file(&job, intent.as_ref(), staged_p, false)?.size_bytes;
                 match publish_staged_file(staged_p, &chosen, true) {
                     PublishOutcome::Published => {

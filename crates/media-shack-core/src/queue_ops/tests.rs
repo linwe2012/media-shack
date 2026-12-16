@@ -845,6 +845,65 @@ fn staged_resolution_only_removes_the_verified_attempt_not_its_neighbors() {
 }
 
 #[test]
+fn keep_both_never_falls_back_to_an_absent_original_after_name_collisions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let service = crate::AppService::new_for_test(dir.to_owned()).unwrap();
+    let db = &service.scheduler.db;
+    let queue = seed_queue(db, dir);
+    let (mut job, stage, neighbor) = staged_attempt_fixture(db, dir, &queue, "crowded");
+    job.destination_path = job.source_path.clone();
+    job.recipe.container = ContainerFormat::Mp4;
+    job.output_mode = OutputMode::ReplaceOriginal;
+    db.upsert_job(&job).unwrap();
+    db.update_publish_intent_state(&job.id, "needs_attention", Some(&job.source_path)).unwrap();
+    let source = Path::new(&job.source_path);
+    let moved = source.with_extension("moved");
+    let source_bytes = std::fs::read(source).unwrap();
+    std::fs::rename(source, &moved).unwrap();
+    for n in 1..=999 {
+        let name = if n == 1 { "crowded.encoded.mp4".into() } else { format!("crowded.encoded ({n}).mp4") };
+        std::fs::write(source.with_file_name(name), b"existing").unwrap();
+    }
+    let result = service.resolve_staged_publish(&job.id, "keep_both", None, true).unwrap();
+    assert_eq!(result.status, JobStatus::Completed);
+    assert_ne!(result.destination_path, job.source_path);
+    assert!(!source.exists());
+    assert_eq!(std::fs::read(&moved).unwrap(), source_bytes);
+    assert_eq!(std::fs::read(result.destination_path).unwrap(), b"verified output");
+    assert_eq!(std::fs::read(source.with_file_name("crowded.encoded.mp4")).unwrap(), b"existing");
+    assert_eq!(std::fs::read(source.with_file_name("crowded.encoded (999).mp4")).unwrap(), b"existing");
+    assert_eq!(std::fs::read(neighbor).unwrap(), b"keep me");
+    assert!(!stage.exists());
+}
+
+#[test]
+fn save_separately_never_claims_the_original_path_even_when_vacant() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let service = crate::AppService::new_for_test(dir.to_owned()).unwrap();
+    let db = &service.scheduler.db;
+    let queue = seed_queue(db, dir);
+    let (job, stage, _) = staged_attempt_fixture(db, dir, &queue, "separate");
+    let source = Path::new(&job.source_path);
+    std::fs::rename(source, source.with_extension("moved")).unwrap();
+    let alias = source.parent().unwrap().join(".ffq-staging/..").join(source.file_name().unwrap());
+    for target in [source, alias.as_path()] {
+        let result = service.resolve_staged_publish(
+            &job.id, "publish_no_replace", target.to_str(), true,
+        );
+        assert!(result.is_err());
+        assert!(!source.exists());
+        assert_eq!(std::fs::read(&stage).unwrap(), b"verified output");
+    }
+    let separate = dir.join("other.mkv");
+    let result = service.resolve_staged_publish(&job.id, "publish_no_replace", separate.to_str(), true).unwrap();
+    assert_eq!(result.status, JobStatus::Completed);
+    assert_eq!(std::fs::read(separate).unwrap(), b"verified output");
+    assert!(!source.exists());
+}
+
+#[test]
 fn staged_comparison_and_reveal_do_not_need_a_writable_destination() {
     let dir = tempfile::tempdir().unwrap();
     let service = crate::app_service::AppService::new_for_test(dir.path().to_owned()).unwrap();
