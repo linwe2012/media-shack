@@ -915,15 +915,16 @@ fn integration_multi_queue_profile_deletion_and_recovery_transitions() {
     )
     .unwrap();
 
-    // Simulate stale Encoding attempt + crash across cleanup boundary
+    // A running attempt records a planned path, not ownership of whatever
+    // occupies it after a crash. Even a matching attempt must preserve it.
     let mut job_stale = job_pub.clone();
     job_stale.id = "job-stale".to_string();
     job_stale.position = 1;
     job_stale.status = JobStatus::Encoding;
+    job_stale.current_attempt_id = Some("att-stale".into());
     db.upsert_job(&job_stale).unwrap();
     let orphan_partial = app_dir.path().join(".ffq-staging/att-stale/part.ffq-part");
     std::fs::create_dir_all(orphan_partial.parent().unwrap()).unwrap();
-    std::fs::write(&orphan_partial, b"partial").unwrap();
     db.record_attempt_start(
         "att-stale",
         &job_stale.id,
@@ -932,6 +933,10 @@ fn integration_multi_queue_profile_deletion_and_recovery_transitions() {
         orphan_partial.to_str().unwrap(),
     )
     .unwrap();
+
+    std::fs::write(&orphan_partial, b"unverified occupant").unwrap();
+    let neighbor = orphan_partial.with_file_name("unrelated.txt");
+    std::fs::write(&neighbor, b"unrelated").unwrap();
 
     db.save_cleanup_intent(&CleanupIntentRecord {
         action_id: "cln-crash".to_string(),
@@ -955,12 +960,20 @@ fn integration_multi_queue_profile_deletion_and_recovery_transitions() {
 
     let rec_pub = db.get_job(&job_pub.id).unwrap().unwrap();
     assert_eq!(rec_pub.status, JobStatus::Completed);
-    assert!(final_file.exists());
+    // The publish intent, unlike record_attempt_start, identifies a file.
+    assert_eq!(std::fs::read(&final_file).unwrap(), b"staged-bytes");
+    assert!(!staged_file.exists());
     assert_eq!(rec_pub.cleanup_outcome, CleanupOutcome::Uncertain);
 
     let rec_stale = db.get_job(&job_stale.id).unwrap().unwrap();
     assert_eq!(rec_stale.status, JobStatus::Interrupted);
-    assert!(!orphan_partial.exists());
+    assert_eq!(std::fs::read(&orphan_partial).unwrap(), b"unverified occupant");
+    assert_eq!(std::fs::read(&neighbor).unwrap(), b"unrelated");
+    assert!(rec_stale
+        .diagnostics
+        .as_deref()
+        .is_some_and(|s| s.contains(orphan_partial.to_str().unwrap())));
+    assert!(db.list_stale_attempts().unwrap().is_empty());
 }
 
 #[test]
