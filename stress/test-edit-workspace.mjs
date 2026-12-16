@@ -21,10 +21,13 @@ const mock = (await readFile("stress/mock-tauri.js","utf8")).replace('    if (co
     }
     if (command === "edit_workspace_clips") return [...(clips[args.queueId] || [])];
     if (command === "edit_queue_steps") return structuredClone(steps[args.queueId] || []);
-    if (command === "edit_forward_jobs") {
+    if (command === "edit_forward_jobs" || command === "forward_resources_to_tab") {
       calls.push({ command, args });
+      const throughModal = command === "forward_resources_to_tab";
+      if (throughModal && args.newTabMode !== "edit") throw Error("Wrong modal destination");
       const tab = args.targetQueueId ? queues.find(q => q.id === args.targetQueueId)
-          : { ...makeQueue("fixture-edit-new","New Edit",queues.length), tab_type:"edit" };
+          : { ...makeQueue(throughModal ? "fixture-edit-forward" : "fixture-edit-new",
+              throughModal ? args.newTabName : "New Edit",queues.length), tab_type:"edit" };
       if (!args.targetQueueId) { queues.push(tab); snapshot.tab_meta[tab.id] = {}; }
       clips[tab.id] = [...new Set([...(clips[tab.id] || []),...args.jobIds.map(id => mainJobs.find(j => j.id===id).source_path)])];
       return tab;
@@ -139,8 +142,24 @@ try {
     assert.equal(await activated.getAttribute("title"),sourcePath);
     assert.equal(await tab("queue-main").getAttribute("aria-selected"),"true");
     assert.equal(await page.evaluate(()=>window.__editCalls.length),countBefore);
+    await rail("encode").click();
+    const fourth=page.locator('[data-workspace-job="stress-000004"]:visible').first();
+    await fourth.click({button:"right"});
+    await page.getByRole("menuitem",{name:/^Forward/}).first().click();
+    const modal=page.locator(".modal-box:visible");
+    await modal.getByRole("radio",{name:/New Tab/}).click();
+    await modal.getByRole("button",{name:"Edit",exact:true}).click();
+    await modal.getByLabel("New Tab Name").fill("Forwarded exact clip");
+    await modal.getByRole("button",{name:"Forward",exact:true}).click();
+    await tab("fixture-edit-forward").waitFor();
+    await page.getByRole("button",{name:"Add to Edit Queue",exact:true}).waitFor();
+    const forwarded=await page.evaluate(()=>window.__editCalls.find(call=>call.command==="forward_resources_to_tab"));
+    assert.equal(forwarded.args.newTabMode,"edit");
+    assert.deepEqual(forwarded.args.jobIds,["stress-000004"]);
+    assert.equal(await tab("fixture-edit-forward").getAttribute("aria-selected"),"true");
+    assert.equal(await page.evaluate(()=>window.__editClips["fixture-edit-forward"].length),1);
     assert.deepEqual(errors,[]);
-    console.log("Edit: empty, new/existing drop, exact source, keyboard, Rotate/Flip queue, Stop/Clear, Move, canceled and completed Playground drops passed",viewport);
+    console.log("Edit: empty, new/existing drop, exact source, keyboard, Rotate/Flip queue, Stop/Clear, Move, canceled completed Playground drops, and modal Forward to Edit passed",viewport);
     await page.close();
   }
 } finally { await browser.close(); }
