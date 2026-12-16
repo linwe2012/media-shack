@@ -632,7 +632,7 @@ impl MediaShackApp {
         };
         let subtitle = if is_review_mode {
             format!(
-                "Replace original \"{}\" with encoded \"{}\"?",
+                "Replace original \"{}\" with the current output \"{}\"?",
                 state.src_name, state.dest_name
             )
         } else if is_larger {
@@ -642,18 +642,14 @@ impl MediaShackApp {
             )
         } else {
             format!(
-                "Replace original \"{}\" with encoded \"{}\"?",
+                "Replace original \"{}\" with the current output \"{}\"?",
                 state.src_name, state.dest_name
             )
         };
         let consequence = if keep_backup {
             "If you continue, a backup of the original file will be kept and this output will replace it in the original folder."
         } else if permanent_delete {
-            if is_larger && !is_review_mode {
-                "The original will be permanently deleted. Replace checks samples, not every byte."
-            } else {
-                "The original will be permanently deleted. Replace checks samples, not every byte."
-            }
+            "The original will be permanently deleted. Replace checks samples of the original, not every byte."
         } else if is_larger && !is_review_mode {
             "If you continue, the original file will be moved to OS Trash and replaced by this larger output in the original folder."
         } else {

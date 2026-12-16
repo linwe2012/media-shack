@@ -266,7 +266,7 @@
             <div class="replace-warn-summary">
               {#if isReviewMode}
                 <p style="margin:0;">
-                  Replace original <strong>{rl.srcName}</strong> with encoded <strong>{rl.destName}</strong>?
+                  Replace original <strong>{rl.srcName}</strong> with the current output <strong>{rl.destName}</strong>?
                 </p>
                 {#if rl.reviewReason}
                   <div class="replace-warn-callout">
@@ -283,7 +283,7 @@
                 </div>
               {:else}
                 <p style="margin:0;">
-                  Replace original <strong>{rl.srcName}</strong> with encoded <strong>{rl.destName}</strong>?
+                  Replace original <strong>{rl.srcName}</strong> with the current output <strong>{rl.destName}</strong>?
                 </p>
                 {#if rl.hasSizes}
                   <div class="replace-warn-callout" style="border-color:var(--border-subtle);background:var(--surface-2);">
@@ -304,7 +304,7 @@
                 {/if}
               </p>
               {#if effectivePerm && !isReviewMode}
-                <p class="muted">Replace checks samples of the files, not every byte.</p>
+                <p class="muted">Replace checks samples of the original, not every byte.</p>
               {/if}
               {#if !isReviewMode}
                 <div class="replace-warn-pref" style="display:flex;flex-direction:column;gap:8px;">

@@ -47,6 +47,12 @@ const mock = (await readFile("stress/mock-tauri.js", "utf8"))
       return;
     }
     if (command === "replace_original_with_completed_output") {
+      if (localStorage.getItem("current-output-test")) {
+        if (!args.reviewToken) throw "REPLACE_REVIEW:aa11:Use the current output at '/mock/current.mkv' (128 bytes)?";
+        if (args.reviewToken==="aa11") throw "REPLACE_REVIEW:bb22:Use the current output at '/mock/current.mkv' (256 bytes)?";
+        if (args.reviewToken!=="bb22") throw Error("Wrong output review token");
+        localStorage.removeItem("current-output-test");
+      }
       const scope=args.backupScope;
       if (scope) {
         if (args.keepBackup || !args.permanentDelete || !scope.permanent_confirmation)
@@ -296,6 +302,28 @@ try {
       await settle();
     };
     await settle();
+    // The normal confirmation was disabled. A distinct file arriving between
+    // selection and staging needs an actionable, file-bound choice in place.
+    await page.evaluate(()=>localStorage.setItem("current-output-test","true"));
+    const beforeCurrent = await count();
+    await openReplace();
+    await dialog.getByText(/Use the current output.*128 bytes/).waitFor();
+    await cancel.click();
+    await settle();
+    assert.equal(await count(),beforeCurrent+1);
+    await openReplace();
+    const acceptCurrent = dialog.getByRole("button",{name:"Replace anyway",exact:true});
+    await acceptCurrent.click();
+    await dialog.getByText(/Use the current output.*256 bytes/).waitFor();
+    assert.equal((await latest()).reviewToken,"aa11");
+    await acceptCurrent.click();
+    await page.waitForFunction(()=>localStorage.getItem("current-output-test")===null);
+    assert.equal((await latest()).reviewToken,"bb22");
+    assert.equal((await latest()).permanentDelete,false);
+    assert.equal((await latest()).keepBackup,false);
+    assert.equal(await count(),beforeCurrent+4);
+    await settle();
+    console.log("Current-output override: cancel, stale choice, fresh choice and exact disposition OK",viewport);
     await setMode("smb");
     await page.evaluate(()=>localStorage.setItem("share-a:normal","legacy-backup"));
     await openReplace(); await permanent.waitFor();

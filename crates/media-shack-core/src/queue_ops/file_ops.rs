@@ -921,19 +921,27 @@ pub(crate) fn replace_original_with_progress(
     } else {
         quick_check_replace_file(&src_p, "Quick-checking original…", progress)
     }.map_err(|e| format!("Failed inspecting original source '{}': {e}", src_p.display()))?;
-    let live_out_fp = quick_check_replace_file(&cur_out_p, "Quick-checking encoded output…", progress)
-        .map_err(|e| format!("Failed inspecting completed output '{}': {e}", cur_out_p.display()))?;
-
+    // Manual Replace means the current file at this output path. It is not an
+    // automatic publish of a particular encode attempt. Never gate that choice
+    // on the encode-time hash, size, clock, or file ID; stat only to exclude
+    // aliases, non-files and a different occupant arriving during this action.
+    let inspect_output = || -> Result<FileStatIdentity, String> {
+        let current = capture_file_stat_identity(&cur_out_p)
+            .map_err(|e| format!("Cannot use output '{}': {e}", cur_out_p.display()))?;
+        if current.size_bytes == 0 {
+            return Err("The selected output is empty. Choose a finished output or encode it again.".into());
+        }
+        if !live_src_fp.volume_id.is_empty() && !live_src_fp.file_id.is_empty()
+            && live_src_fp.volume_id == current.volume_id && live_src_fp.file_id == current.file_id
+        {
+            return Err("Original source and completed output refer to the same file; no files were replaced.".into());
+        }
+        Ok(current)
+    };
+    if let Some(p) = progress { p.stage("Locating encoded output…"); }
+    let current_output = inspect_output()?;
     if let Some(p) = progress {
         p.stage("Checking other jobs and destination…");
-    }
-    // Hard non-overridable guards: same physical file, active siblings, and unrelated target conflict.
-    if !live_src_fp.volume_id.is_empty()
-        && !live_src_fp.file_id.is_empty()
-        && live_src_fp.volume_id == live_out_fp.volume_id
-        && live_src_fp.file_id == live_out_fp.file_id
-    {
-        return Err("Original source and completed output refer to the same file; no files were replaced.".into());
     }
 
     let all_jobs = db.list_all_jobs()?;
@@ -949,7 +957,7 @@ pub(crate) fn replace_original_with_progress(
         return Err(reason);
     }
 
-    let out_bytes = live_out_fp.size_bytes;
+    let out_bytes = current_output.size_bytes;
     let src_dir = src_p
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -977,18 +985,13 @@ pub(crate) fn replace_original_with_progress(
         ));
     }
 
-    // Collect reviewable warnings (device/inode drift with matching size+head_hash+mtime passes silently).
+    // The original is still the destructive target. Its protections do not change.
     let mut review_reasons = Vec::new();
     if is_file_protected(db, Some(&src_p), Some(&live_src_fp))? {
         review_reasons.push("Original source file is protected".to_string());
     }
     if let Some(reason) = replace_quick_review(
         "Original source", job.source_fingerprint.as_ref(), Some(job.input_bytes), &live_src_fp,
-    ) {
-        review_reasons.push(reason);
-    }
-    if let Some(reason) = replace_quick_review(
-        "Completed output", job.output_fingerprint.as_ref(), job.output_bytes, &live_out_fp,
     ) {
         review_reasons.push(reason);
     }
@@ -1006,41 +1009,54 @@ pub(crate) fn replace_original_with_progress(
         // Only genuinely weaker evidence needs an additional review.
         let ordinary_confirmation_is_enough = review_reasons.is_empty()
             && known_storage(&src_p) && known_storage(&cur_out_p)
-            && has_quick_evidence(job.source_fingerprint.as_ref(), &live_src_fp)
-            && has_quick_evidence(job.output_fingerprint.as_ref(), &live_out_fp);
+            && has_quick_evidence(job.source_fingerprint.as_ref(), &live_src_fp);
         if !ordinary_confirmation_is_enough {
             review_reasons.push(
-                "This comparison checked sampled bytes, not the entire files. Keep a backup to avoid permanently losing the original.".into(),
+                "Only samples of the original were checked. Keep a backup to avoid permanently losing it.".into(),
             );
         }
     }
 
-    if !review_reasons.is_empty() {
-        // Bind approval to these live file identities, not to a previous
-        // path occupant with the same sample. POSIX ctime also detects local
-        // writes that restore mtime; it is not trusted as historical SMB proof.
+    // A review is scoped to this target, this disposition, and the selected
+    // output at the moment of that choice. Never follow an earlier approval
+    // to a different path occupant. No output bytes are read to build a token.
+    let token_for = |output: &FileStatIdentity, current_choice: bool| {
         let operation = format!(
-            "replace_original_quick:perm={permanent_delete}:backup={keep_backup}:{:?}",
+            "replace_current:perm={permanent_delete}:backup={keep_backup}:choice={current_choice}:{:?}",
             (&live_src_fp.volume_id, &live_src_fp.file_id, replace_observed_change(&src_p),
-             &live_out_fp.volume_id, &live_out_fp.file_id, replace_observed_change(&cur_out_p)),
+             output, replace_observed_change(&cur_out_p)),
         );
-        let expected_token = compute_review_token(
-            &job.id,
-            &operation,
-            &src_p,
-            &cur_out_p,
-            &live_src_fp,
-            Some(&live_out_fp),
-            &review_reasons,
-        );
-        let authorized = review_token
-            .map(str::trim)
-            .is_some_and(|tok| !tok.is_empty() && tok == expected_token);
-        if !authorized {
-            return Err(format!(
-                "REPLACE_REVIEW:{expected_token}:{}",
-                review_reasons.join("; ")
-            ));
+        compute_review_token(
+            &job.id, &operation, &src_p, &cur_out_p, &live_src_fp, None, &review_reasons,
+        )
+    };
+    let review_current = || {
+        let current = match inspect_output() {
+            Ok(current) => current,
+            Err(error) => return error,
+        };
+        let origin_warning = if review_reasons.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", review_reasons.join("; "))
+        };
+        format!(
+            "REPLACE_REVIEW:{}:Use the current output at '{}' ({} bytes)?{}",
+            token_for(&current, true), cur_out_p.display(), current.size_bytes, origin_warning,
+        )
+    };
+    let approval = review_token.map(str::trim).filter(|token| !token.is_empty());
+    let use_current = approval.is_some_and(|token| token == token_for(&current_output, true));
+    if !use_current {
+        if !review_reasons.is_empty() {
+            let expected_token = token_for(&current_output, false);
+            if approval != Some(expected_token.as_str()) {
+                return Err(format!(
+                    "REPLACE_REVIEW:{expected_token}:{}", review_reasons.join("; ")
+                ));
+            }
+        } else if approval.is_some() {
+            return Err(review_current());
         }
     }
 
@@ -1068,25 +1084,19 @@ pub(crate) fn replace_original_with_progress(
     }
 
     let prefer_trash = !permanent_delete && !keep_backup;
-    // Pass the freshly verified live source fingerprint so the final replace and Trash
-    // guards match remounted/retimestamped/re-inoded sources while still rejecting concurrent mutations.
-    let src_fp_for_replace = Some(live_src_fp.clone());
-    if let Some(p) = progress {
-        p.stage("Staging & quick-checking encoded output…");
-    }
-    let staged_read = |read, total| {
-        if let Some(p) = progress { p.read(read, total); }
+    if let Some(p) = progress { p.stage("Staging encoded output…"); }
+    let staged = || {
+        if let Some(p) = progress { p.stage("Publishing encoded output…"); }
+    };
+    let selected = crate::platform::SelectedOutput {
+        live: &current_output,
+        reviewed: use_current,
+        review_current: &review_current,
+        staged: &staged,
     };
     let preserved_source_backup = crate::platform::fault_tolerant_replace_file_with_staged_check(
-        &cur_out_p,
-        &src_p,
-        &replace_dest,
-        out_bytes,
-        src_fp_for_replace.as_ref(),
-        prefer_trash,
-        keep_backup,
-        Some(&live_out_fp),
-        progress.map(|_| &staged_read as &(dyn Fn(u64, u64) + Sync)),
+        &cur_out_p, &src_p, &replace_dest, out_bytes, Some(&live_src_fp),
+        prefer_trash, keep_backup, None, Some(&selected),
     )?;
 
     let now = Utc::now().timestamp();
@@ -1094,13 +1104,9 @@ pub(crate) fn replace_original_with_progress(
         p.stage("Refreshing media information…");
     }
     let new_dest_str = replace_dest.to_string_lossy().to_string();
-    let mut new_out_fp = capture_file_identity(&replace_dest).ok();
-    if let Some(actual) = new_out_fp.as_mut() {
-        if actual.size_bytes == live_out_fp.size_bytes && actual.head_hash == live_out_fp.head_hash {
-            // Staging checked the bounded sample before replacing the original.
-            actual.sampled_blake3 = live_out_fp.sampled_blake3.clone();
-        }
-    }
+    // Catalog the published file, not the historical encode. Never carry
+    // forward the old hash or claim a sample that was not computed.
+    let new_out_fp = capture_file_identity(&replace_dest).ok();
     let new_probe = ffprobe_path.and_then(|fp| crate::planner::probe_file(fp, &replace_dest).ok());
     let replaced_name = replace_dest
         .file_name()

@@ -494,6 +494,22 @@ pub fn fault_tolerant_replace_file(
     )
 }
 
+/// Only a direct manual Replace may select the current completed output.
+/// Automatic, staged recovery and exact-copy actions still require their receipts.
+pub(crate) struct SelectedOutput<'a> {
+    pub live: &'a common::FileStatIdentity,
+    pub reviewed: bool,
+    pub review_current: &'a dyn Fn() -> String,
+    pub staged: &'a dyn Fn(),
+}
+
+impl SelectedOutput<'_> {
+    fn matches(&self, actual: &common::FileStatIdentity) -> bool {
+        self.live.volume_id == actual.volume_id && self.live.file_id == actual.file_id
+            && self.live.size_bytes == actual.size_bytes && self.live.link_count == actual.link_count
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fault_tolerant_replace_file_with_staged_check(
     staged_path: &Path,
@@ -504,11 +520,11 @@ pub(crate) fn fault_tolerant_replace_file_with_staged_check(
     prefer_trash: bool,
     keep_backup: bool,
     expected_staged_fp: Option<&SourceFingerprint>,
-    staged_read: Option<&(dyn Fn(u64, u64) + Sync)>,
+    selected_output: Option<&SelectedOutput<'_>>,
 ) -> Result<Option<PathBuf>, String> {
     fault_tolerant_replace_impl(
         staged_path, source_path, final_path, expected_staged_bytes, expected_source_fp,
-        prefer_trash, keep_backup, expected_staged_fp, staged_read, false,
+        prefer_trash, keep_backup, expected_staged_fp, selected_output, false,
     )
 }
 
@@ -522,7 +538,7 @@ pub(crate) fn fault_tolerant_replace_impl(
     prefer_trash: bool,
     keep_backup: bool,
     expected_staged_fp: Option<&SourceFingerprint>,
-    staged_read: Option<&(dyn Fn(u64, u64) + Sync)>,
+    selected_output: Option<&SelectedOutput<'_>>,
     exact_path: bool,
 ) -> Result<Option<PathBuf>, String> {
     // A user may explicitly approve a changed or remounted original at
@@ -566,6 +582,9 @@ pub(crate) fn fault_tolerant_replace_impl(
         .map_err(|e| format!("Cannot stat staged output: {e}"))?
         .len();
     if expected_staged_bytes > 0 && staged_len != expected_staged_bytes {
+        if let Some(selected) = selected_output {
+            return Err((selected.review_current)());
+        }
         return Err(format!(
             "Staged file size mismatch ({staged_len} != expected {expected_staged_bytes}); aborted safely."
         ));
@@ -591,7 +610,18 @@ pub(crate) fn fault_tolerant_replace_impl(
     }
 
     let tmp_new = dest_parent.join(format!(".ffq-new-{}.tmp", uuid::Uuid::new_v4()));
-    let moved_from_staged = if rename_with_sharing_retry(staged_path, &tmp_new).is_ok() {
+    if let Some(selected) = selected_output {
+        if expected_staged_fp.is_some() || exact_path || expected_source_fp.is_none() {
+            return Err("Invalid manual replacement scope.".into());
+        }
+        if !selected.matches(&capture_file_stat_identity(staged_path)?) {
+            return Err((selected.review_current)());
+        }
+    }
+    // Some shares assign a new file ID on rename. After an explicit choice
+    // use a destination-side copy so another rename cannot loop that review.
+    let copy_current = selected_output.is_some_and(|s| s.reviewed) && !staged_is_final;
+    let moved_from_staged = if !copy_current && rename_with_sharing_retry(staged_path, &tmp_new).is_ok() {
         true
     } else if staged_is_final {
         return Err(format!(
@@ -618,9 +648,33 @@ pub(crate) fn fault_tolerant_replace_impl(
         }
     };
 
+    let mut current_staged = None;
+    if let Some(selected) = selected_output {
+        (selected.staged)();
+        let private = capture_file_stat_identity(&tmp_new);
+        let still_selected = if moved_from_staged {
+            private.as_ref().is_ok_and(|st| selected.matches(st))
+        } else {
+            capture_file_stat_identity(staged_path).is_ok_and(|st| selected.matches(&st))
+        };
+        if !still_selected || !private.as_ref().is_ok_and(|st| st.size_bytes == staged_len) {
+            if moved_from_staged {
+                if !matches!(publish_staged_file(&tmp_new, staged_path, true), PublishOutcome::Published) {
+                    return Err(format!(
+                        "Could not restore output without overwriting another file. Original kept; output retained at '{}'.",
+                        tmp_new.display()
+                    ));
+                }
+            } else {
+                restore_staged(false);
+            }
+            return Err((selected.review_current)());
+        }
+        current_staged = Some(private?);
+    }
     let mut verified_output = None;
     if let Some(expected) = expected_staged_fp {
-        verified_output = capture_file_identity_with_sampled_blake3(&tmp_new, None, staged_read).ok();
+        verified_output = capture_file_identity_with_sampled_blake3(&tmp_new, None, None).ok();
         let verified = verified_output.as_ref().is_some_and(|actual| {
                 actual.size_bytes == expected.size_bytes
                     && actual.head_hash == expected.head_hash
@@ -642,7 +696,7 @@ pub(crate) fn fault_tolerant_replace_impl(
             } else {
                 restore_staged(false);
             }
-            return Err("Encoded output changed before replacement; the original was kept.".into());
+            return Err("Cannot verify the staged encode. Review the staged file or encode again.".into());
         }
     }
 
@@ -793,7 +847,13 @@ pub(crate) fn fault_tolerant_replace_impl(
     // replaced the freshly published file with an unrelated same-size file.
     let final_ok = match verified_output.as_ref() {
         Some(expected) => still_current(final_path, expected),
-        None => std::fs::metadata(final_path).map(|m| m.len()).ok() == Some(staged_len),
+        None => match current_staged.as_ref() {
+            Some(expected) => capture_file_stat_identity(final_path).is_ok_and(|st| {
+                st.file_id == expected.file_id && st.volume_id == expected.volume_id
+                    && st.size_bytes == expected.size_bytes && st.link_count == expected.link_count
+            }),
+            None => std::fs::metadata(final_path).map(|m| m.len()).ok() == Some(staged_len),
+        },
     };
     if !final_ok {
         let failed_tmp = dest_parent.join(format!(".ffq-failed-{}.tmp", uuid::Uuid::new_v4()));
@@ -819,6 +879,9 @@ pub(crate) fn fault_tolerant_replace_impl(
     // Replacement verified on disk! Clean up staged source (if copied) and previous target backup.
     if !moved_from_staged && !staged_is_final
         && expected_staged_fp.is_none_or(|expected| still_current(staged_path, expected))
+        && selected_output.is_none_or(|selected| {
+            capture_file_stat_identity(staged_path).is_ok_and(|st| &st == selected.live)
+        })
     {
         let _ = std::fs::remove_file(staged_path);
     }
@@ -1257,7 +1320,7 @@ mod mount_tests {
         let error = fault_tolerant_replace_file_with_staged_check(
             &staged, &src, &src, saved.size_bytes, None, false, true, Some(&saved), None,
         ).unwrap_err();
-        assert!(error.contains("output changed before replacement"), "{error}");
+        assert!(error.contains("Cannot verify the staged encode"), "{error}");
         assert_eq!(std::fs::read(&src).unwrap(), b"original-content");
         assert_eq!(std::fs::read(&staged).unwrap(), changed);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
