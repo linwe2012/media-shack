@@ -89,10 +89,10 @@ Note: If a read-only command must run AFTER a mutating command, submit it to
 
 Request file format (.dev-executor/requests/<id>.req or .dev-executor/readonly/<id>.req):
   Plain single-line command:
-    cargo test --lib bundled_theme_icons_decode_to_rgba
     gh run list --limit 5
     git status --short
     release -m "Fix Windows CI icon decoding"   (sequential queue only, with -a)
+    @override npm run build                     (bypass release-first guardrail when needed)
 
   Or key-value lines:
     ID=agentA-check-01
@@ -638,7 +638,32 @@ for p in parts:
     return 0
   fi
 
+  local override_guard=0
+  if [[ "${argv[0]}" == "@override" ]]; then
+    if [[ "${#argv[@]}" -lt 2 ]]; then
+      write_error_response "$req_id" "$req_cmd" "'@override' requires a command (e.g. '@override npm run build')." "$queue_mode"
+      return 0
+    fi
+    override_guard=1
+    argv=("${argv[@]:1}")
+  fi
+
   local bin="${argv[0]}"
+
+  # Enforce release-first workflow unless explicitly bypassed with '@override <cmd>'
+  if [[ "$override_guard" -eq 0 ]]; then
+    local sub1="${argv[1]:-}"
+    local sub2="${argv[2]:-}"
+    if [[ "$bin" == "cargo" && "$sub1" == "test" ]]; then
+      write_error_response "$req_id" "$req_cmd" "Do not run tests locally; let CI run tests. Use 'release -m \"<summary>\" --files <changed files>' to push immediately and let CI run tests while the local build runs concurrently. If the user explicitly allows it or a local test run is genuinely needed, prefix with '@override' (e.g., '@override ${argv[*]}')." "$queue_mode"
+      return 0
+    elif [[ ("$bin" == "npm" && ("$sub1" == "check" || "$sub1" == "build" || ("$sub1" == "run" && ("$sub2" == "check" || "$sub2" == "build")))) || 
+            ("$bin" == "git" && "$sub1" == "push") || 
+            ("$bin" == "cargo" && "$sub1" == "build") ]]; then
+      write_error_response "$req_id" "$req_cmd" "It is recommended to use the release script ('release -m \"<summary>\" --files <changed files>') instead of running '${argv[*]}' separately — release.sh handles all of these at once, pushing changes immediately and running the local build concurrently with CI. If the user specifically allows it or a separate run/push is genuinely needed, prefix with '@override' (e.g., '@override ${argv[*]}')." "$queue_mode"
+      return 0
+    fi
+  fi
 
   if [[ "$queue_mode" == "background" && "$bin" == "stop" ]]; then
     local ts
@@ -732,7 +757,14 @@ for p in parts:
           write_error_response "$req_id" "$req_cmd" "'dev-app' must be submitted to the sequential queue (.dev-executor/requests/), not the background queue." "$queue_mode"
           return 0
         fi
-        argv=("$ROOT_DIR/scripts/dev-app.sh" "${argv[@]:1}")
+        if [[ -f "$ROOT_DIR/scripts/dev-app.sh" && ! -x "$ROOT_DIR/scripts/dev-app.sh" ]]; then
+          chmod +x "$ROOT_DIR/scripts/dev-app.sh" 2>/dev/null || true
+        fi
+        if [[ -x "$ROOT_DIR/scripts/dev-app.sh" ]]; then
+          argv=("$ROOT_DIR/scripts/dev-app.sh" "${argv[@]:1}")
+        else
+          argv=(bash "$ROOT_DIR/scripts/dev-app.sh" "${argv[@]:1}")
+        fi
         req_cwd="."
         ;;
       release)
@@ -744,7 +776,14 @@ for p in parts:
           write_error_response "$req_id" "$req_cmd" "'release' is disabled. Restart with ./scripts/dev-executor.sh -a to allow releases." "$queue_mode"
           return 0
         fi
-        argv=("$ROOT_DIR/scripts/release.sh" "${argv[@]:1}")
+        if [[ -f "$ROOT_DIR/scripts/release.sh" && ! -x "$ROOT_DIR/scripts/release.sh" ]]; then
+          chmod +x "$ROOT_DIR/scripts/release.sh" 2>/dev/null || true
+        fi
+        if [[ -x "$ROOT_DIR/scripts/release.sh" ]]; then
+          argv=("$ROOT_DIR/scripts/release.sh" "${argv[@]:1}")
+        else
+          argv=(bash "$ROOT_DIR/scripts/release.sh" "${argv[@]:1}")
+        fi
         req_cwd="."
         ;;
       *)
@@ -802,7 +841,8 @@ for p in parts:
       cand_norm_cmd="$(printf '%s' "$cand_cmd" | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//')"
       [[ "$cand_norm_cmd" != "$norm_cmd" ]] && continue
       if [[ -z "$cand_cwd" ]]; then
-        cand_bin="${cand_norm_cmd%% *}"
+        local cand_stripped="${cand_norm_cmd#@override }"
+        cand_bin="${cand_stripped%% *}"
         if [[ "$cand_bin" == "cargo" ]]; then cand_cwd="src-tauri"; else cand_cwd="."; fi
       fi
       cand_resolved_cwd="$(resolve_cwd "$cand_cwd" 2>/dev/null || true)"
@@ -1081,6 +1121,7 @@ printf 'idle\n' > "$STATE_FILE"
   printf 'AUTO_RESTART_SUPPORTED=1\n'
   printf 'REQUEST_COALESCING=1\n'
   printf 'CANCEL_SEQ_SUPPORTED=1\n'
+  printf 'OVERRIDE_PREFIX_SUPPORTED=1\n'
   printf 'MAX_READONLY_JOBS=%s\n' "$MAX_READONLY_JOBS"
   printf 'MAX_BG_JOBS=%s\n' "$MAX_BG_JOBS"
 } > "$CAPABILITIES_FILE"
