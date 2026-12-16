@@ -9,7 +9,7 @@ use crate::planner::{
 };
 use crate::platform::{
     capture_file_identity, capture_file_identity_with_blake3, capture_full_blake3_for_path,
-    destination_capabilities, disk_space_for_path, fault_tolerant_replace_file,
+    destination_capabilities, disk_space_for_path, fault_tolerant_replace_file_with_staged_check,
     publish_staged_file, validate_destination_volume_mount, PowerAssertion, PublishOutcome,
 };
 use crate::runner::{
@@ -1137,7 +1137,16 @@ impl Scheduler {
         }
 
         // Persist staged output intent immediately after verification so staged file is always recoverable
-        let staged_fp = match capture_file_identity(partial_path) {
+        // Automatic Replace can wait on duplicate checks after verification.
+        // Bind the output now, not to whatever occupies this path later.
+        let staged_identity = if job.output_mode == OutputMode::ReplaceOriginal
+            && job.replace_behavior != ReplaceBehavior::KeepForComparison
+        {
+            crate::platform::capture_file_identity_with_sampled_blake3(partial_path, None, None)
+        } else {
+            capture_file_identity(partial_path)
+        };
+        let staged_fp = match staged_identity {
             Ok(fp) => fp,
             Err(e) => {
                 self.mark_job_failed(
@@ -1313,6 +1322,7 @@ impl Scheduler {
             &intent_id,
             staging_dir,
             partial_path,
+            &staged_fp,
             &mut final_dest,
             report.output_bytes,
             report.full_decode_verified,
@@ -1346,6 +1356,7 @@ impl Scheduler {
         intent_id: &str,
         staging_dir: &Path,
         partial_path: &Path,
+        staged_fp: &SourceFingerprint,
         final_dest: &mut PathBuf,
         output_bytes: u64,
         full_decode_verified: bool,
@@ -1504,15 +1515,22 @@ impl Scheduler {
 
             let prefer_trash =
                 matches!(destination_capabilities(final_dest), Ok(c) if c.supports_trash);
-            match fault_tolerant_replace_file(
-                partial_path,
-                &src_path,
-                final_dest,
-                output_bytes,
-                job.source_fingerprint.as_ref(),
-                prefer_trash,
-                false,
-            ) {
+            let replacement = job.source_fingerprint.as_ref()
+                .ok_or_else(|| "Cannot verify the original. Keep Both to save the encoded copy separately.".to_string())
+                .and_then(|original| {
+                    fault_tolerant_replace_file_with_staged_check(
+                        partial_path,
+                        &src_path,
+                        final_dest,
+                        output_bytes,
+                        Some(original),
+                        prefer_trash,
+                        false,
+                        Some(staged_fp),
+                        None,
+                    )
+                });
+            match replacement {
                 Ok(_) => {
                     let _ = self
                         .db
@@ -2290,6 +2308,7 @@ impl Scheduler {
             &intent_id,
             &staging_dir,
             &partial_path,
+            &staged_fp,
             &mut final_dest,
             output_bytes,
             full_decode_verified,
@@ -2452,6 +2471,63 @@ mod duplicate_reuse_tests {
             created_at: now,
             updated_at: now,
             completed_at: None,
+        }
+    }
+
+    #[test]
+    fn auto_replace_rechecks_the_exact_source_and_verified_stage() {
+        for case in ["missing", "no-identity", "new-source", "new-stage", "changed-stage"] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = Database::open(dir.path()).unwrap();
+            let sched = Scheduler::new(db.clone());
+            let queue = db.list_queues().unwrap().remove(0);
+            let source = dir.path().join("original.mkv");
+            std::fs::write(&source, b"original").unwrap();
+            let mut job = make_job(
+                &queue.id, case, 0, &source, &source,
+                OutputMode::ReplaceOriginal, JobStatus::Publishing,
+            );
+            job.current_attempt_id = Some("attempt".into());
+            let staging_dir = dir.path().join(".ffq-staging").join("attempt");
+            std::fs::create_dir_all(&staging_dir).unwrap();
+            let stage = staging_dir.join("output.ffq-part");
+            std::fs::write(&stage, b"encoded").unwrap();
+            let saved = crate::platform::capture_file_identity_with_sampled_blake3(
+                &stage, None, None,
+            ).unwrap();
+            let moved = dir.path().join("moved.mkv");
+            match case {
+                "missing" => std::fs::rename(&source, &moved).unwrap(),
+                "no-identity" => job.source_fingerprint = None,
+                "new-source" | "new-stage" => {
+                    let path = if case == "new-source" { &source } else { &stage };
+                    let modified = std::fs::metadata(path).unwrap().modified().unwrap();
+                    std::fs::rename(path, &moved).unwrap();
+                    std::fs::copy(&moved, path).unwrap();
+                    std::fs::File::options().write(true).open(path).unwrap()
+                        .set_times(std::fs::FileTimes::new().set_modified(modified)).unwrap();
+                }
+                "changed-stage" => std::fs::write(&stage, b"foreign").unwrap(),
+                _ => unreachable!(),
+            }
+            let before_source = capture_file_identity(&source).ok();
+            let before_stage = capture_file_identity(&stage).unwrap();
+            db.upsert_job(&job).unwrap();
+            db.save_publish_intent_with_hash(
+                "intent", &job.id, "attempt", &stage.to_string_lossy(),
+                &saved.volume_id, &saved.file_id, saved.size_bytes, &job.destination_path,
+                Some(&saved.head_hash),
+            ).unwrap();
+            let mut dest = source.clone();
+            let published = sched.publish_staged_to_destination(
+                &queue, &mut job, "intent", &staging_dir, &stage, &saved, &mut dest,
+                saved.size_bytes, true, "Encoded".into(), None, false, None, None,
+            );
+            assert!(!published, "{case}");
+            assert_eq!(job.status, JobStatus::NeedsAttention, "{case}");
+            assert_eq!(capture_file_identity(&source).ok(), before_source, "{case}");
+            assert_eq!(capture_file_identity(&stage).unwrap(), before_stage, "{case}");
+            assert_eq!(db.get_latest_publish_intent_for_job(&job.id).unwrap().unwrap().state, "failed");
         }
     }
 

@@ -528,7 +528,7 @@ pub(crate) fn fault_tolerant_replace_impl(
     // A user may explicitly approve a changed or remounted original at
     // preflight. That approval follows the observed live file, never the
     // next occupant. Staging can take minutes and can run progress callbacks.
-    let bind_live_target = exact_path || (expected_staged_fp.is_some() && expected_source_fp.is_some());
+    let bind_live_target = exact_path || expected_source_fp.is_some();
     if bind_live_target {
         let expected = expected_source_fp.ok_or("Reviewed original has no recorded identity.")?;
         if (exact_path && expected.link_count != 1)
@@ -608,7 +608,7 @@ pub(crate) fn fault_tolerant_replace_impl(
             if staged_is_final && path_exists_no_follow(staged_path).unwrap_or(true) {
                 return;
             }
-            if exact_path {
+            if bind_live_target {
                 let _ = atomic_publish_no_replace(&tmp_new, staged_path);
             } else {
                 let _ = rename_with_sharing_retry(&tmp_new, staged_path);
@@ -618,9 +618,10 @@ pub(crate) fn fault_tolerant_replace_impl(
         }
     };
 
+    let mut verified_output = None;
     if let Some(expected) = expected_staged_fp {
-        let verified = capture_file_identity_with_sampled_blake3(&tmp_new, None, staged_read)
-            .is_ok_and(|actual| {
+        verified_output = capture_file_identity_with_sampled_blake3(&tmp_new, None, staged_read).ok();
+        let verified = verified_output.as_ref().is_some_and(|actual| {
                 actual.size_bytes == expected.size_bytes
                     && actual.head_hash == expected.head_hash
                     && actual.sampled_blake3.is_some()
@@ -645,13 +646,15 @@ pub(crate) fn fault_tolerant_replace_impl(
         }
     }
 
-    if let Some(expected) = expected_source_fp.filter(|_| bind_live_target) {
-        let still_current = capture_file_stat_identity(source_path).is_ok_and(|stat| {
+    let still_current = |path: &Path, expected: &SourceFingerprint| {
+        capture_file_stat_identity(path).is_ok_and(|stat| {
             stat.file_id == expected.file_id && stat.volume_id == expected.volume_id
                 && stat.size_bytes == expected.size_bytes && stat.mtime_ns == expected.mtime_ns
                 && stat.link_count == expected.link_count
-        });
-        if !still_current {
+        })
+    };
+    if let Some(expected) = expected_source_fp {
+        if !still_current(source_path, expected) {
             // If someone also occupied the encoded path, never roll back
             // over them. Report the retained private copy instead.
             if moved_from_staged {
@@ -729,7 +732,7 @@ pub(crate) fn fault_tolerant_replace_impl(
                 .is_ok_and(|actual| matches_original(expected, &actual));
             if !matches {
                 if !path_exists_no_follow(source_path).unwrap_or(true) {
-                    if exact_path {
+                    if bind_live_target {
                         let _ = atomic_publish_no_replace(&bak, source_path);
                     } else {
                         let _ = rename_with_sharing_retry(&bak, source_path);
@@ -743,7 +746,7 @@ pub(crate) fn fault_tolerant_replace_impl(
     }
     if !same_path && path_exists_no_follow(final_path).unwrap_or(false) {
         if let Some(ref b) = orig_backup {
-            if exact_path {
+            if bind_live_target {
                 let _ = atomic_publish_no_replace(b, source_path);
             } else {
                 let _ = rename_with_sharing_retry(b, source_path);
@@ -758,7 +761,7 @@ pub(crate) fn fault_tolerant_replace_impl(
     }
 
     // Move staged tmp_new into final_path
-    let publish_result = if exact_path {
+    let publish_result = if bind_live_target {
         match atomic_publish_no_replace(&tmp_new, final_path) {
             PublishOutcome::Published => Ok(()),
             PublishOutcome::DestinationExists => Err("Target path is already occupied".to_string()),
@@ -769,7 +772,7 @@ pub(crate) fn fault_tolerant_replace_impl(
     };
     if let Err(e) = publish_result {
         if let Some(ref b) = orig_backup {
-            if exact_path {
+            if bind_live_target {
                 let _ = atomic_publish_no_replace(b, source_path);
             } else {
                 let _ = rename_with_sharing_retry(b, source_path);
@@ -786,10 +789,15 @@ pub(crate) fn fault_tolerant_replace_impl(
     }
     sync_parent_dir(final_path);
 
-    let final_ok = std::fs::metadata(final_path).map(|m| m.len()).ok() == Some(staged_len);
+    // Never release a backup on the strength of length alone if somebody
+    // replaced the freshly published file with an unrelated same-size file.
+    let final_ok = match verified_output.as_ref() {
+        Some(expected) => still_current(final_path, expected),
+        None => std::fs::metadata(final_path).map(|m| m.len()).ok() == Some(staged_len),
+    };
     if !final_ok {
         let failed_tmp = dest_parent.join(format!(".ffq-failed-{}.tmp", uuid::Uuid::new_v4()));
-        if exact_path {
+        if bind_live_target {
             return Err(format!(
                 "Could not verify output at '{}'. No further files were removed; check the preserved original or backup.",
                 final_path.display()
@@ -809,7 +817,9 @@ pub(crate) fn fault_tolerant_replace_impl(
     }
 
     // Replacement verified on disk! Clean up staged source (if copied) and previous target backup.
-    if !moved_from_staged && !staged_is_final {
+    if !moved_from_staged && !staged_is_final
+        && expected_staged_fp.is_none_or(|expected| still_current(staged_path, expected))
+    {
         let _ = std::fs::remove_file(staged_path);
     }
     if let Some(pb) = prev_backup {
