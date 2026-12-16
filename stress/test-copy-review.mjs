@@ -10,6 +10,9 @@ const html = (await readFile("ui/dist/index.html", "utf8"))
   .replace('<script type="module"', '<script src="/stress/mock-tauri.js"></script><script type="module"');
 const mock = (await readFile("stress/mock-tauri.js", "utf8")).replace("smoke: 1000", "smoke: 20")
   .replace("if (replaceFixture && N > 0)", `
+    if (N > 1) Object.assign(jobs[0],{
+      status:"completed",cleanup_outcome:"kept",output_bytes:4096,destination_path:"/mock/encoded/clip.mkv",
+    });
     if (N > 1) Object.assign(jobs[1],{
       status:"needs_attention",error_stage:"exact_copy_review",error_message:"Matching copies found",
       staged_path:"/mock/staged/clip.mkv",staged_bytes:4096,
@@ -19,8 +22,8 @@ const mock = (await readFile("stress/mock-tauri.js", "utf8")).replace("smoke: 10
     if (command === "get_staged_output_info") {
       const job=jobs.find(j=>j.id===args.jobId);
       return {job_id:job.id,source_path:job.source_path,source_exists:true,
-        destination_path:job.destination_path,target_exists:false,error_stage:job.error_stage,
-        error_message:job.error_message,staged_path:job.staged_path,staged_exists:true,staged_bytes:4096};
+        destination_path:job.destination_path,target_exists:job.status==="completed",error_stage:job.error_stage,
+        error_message:job.error_message,staged_path:job.staged_path,staged_exists:Boolean(job.staged_path),staged_bytes:4096};
     }
     if (command === "prepare_staged_copy_review") {
       return {token:"synthetic-plan",rows:["/mock/a/clip.mkv","/mock/b/clip.mkv"].map(path=>({
@@ -90,6 +93,18 @@ try {
     await b.selectOption("delete"); await apply.click();
     await dialog.getByText(/Moved to Trash/).waitFor();
     assert.deepEqual((await calls()).at(-1),[{path:"/mock/b/clip.mkv",disposition:"delete"}]);
+    await dialog.getByRole("button",{name:"Close",exact:true}).click();
+    const completed=page.locator('tr[data-job-id="stress-000001"]:visible');
+    const replace=completed.getByRole("button",{name:"Replace",exact:true});
+    if (await replace.isVisible()) await replace.click();
+    else {
+      await completed.locator(".qp-row-menu-trigger").press("Enter");
+      await page.getByRole("menuitem",{name:"Replace",exact:true}).click();
+    }
+    await a.waitFor();
+    assert.equal(await a.inputValue(),"keep");
+    assert.equal(await dialog.getByRole("button",{name:/Delete Permanently/}).count(),0,
+      "completed duplicate uses the same chooser without a second legacy prompt");
     assert.deepEqual(errors,[]);
     console.log("Per-copy defaults, cancel, replace one, replace both and explicit Delete",viewport);
     await page.close();

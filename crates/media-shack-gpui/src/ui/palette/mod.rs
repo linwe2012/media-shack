@@ -132,6 +132,9 @@ impl MediaShackApp {
         if self.transcode.pending_cleanup_consent.is_some() {
             overlays.push(self.render_cleanup_consent_modal(cx).into_any_element());
         }
+        if self.transcode.copy_review.is_some() {
+            overlays.push(self.render_copy_review_modal(cx));
+        }
         if self.transcode.replace_larger_modal.is_some() {
             overlays.push(self.render_replace_larger_modal(cx).into_any_element());
         }

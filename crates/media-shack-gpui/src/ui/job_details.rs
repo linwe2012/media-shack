@@ -5,7 +5,7 @@ use crate::models::{
     JobRecord, JobStatus, OutputConfig, PresetFamily, TrackAction,
 };
 use crate::queue_ops::PendingJobPatch;
-use crate::ui::components::{detail_pill_btn, lucide_icon};
+use crate::ui::components::{detail_pill_btn, lucide_icon, modal_backdrop, modal_btn, modal_scroll_region};
 use crate::ui::palette::PendingCleanupConsent;
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
@@ -23,6 +23,7 @@ pub(in crate::ui) struct CopyReviewPanel {
     results: Option<Vec<CopyActionResult>>,
     error: Option<String>,
     busy: bool,
+    scroll: ScrollHandle,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -251,7 +252,7 @@ impl MediaShackApp {
     fn load_copy_review(&mut self, job_id: String, cx: &mut Context<Self>) {
         self.transcode.copy_review = Some(CopyReviewPanel {
             job_id: job_id.clone(), review: None, choices: Default::default(),
-            results: None, error: None, busy: true,
+            results: None, error: None, busy: true, scroll: ScrollHandle::new(),
         });
         let backend = self.backend.clone();
         cx.spawn(async move |app, cx| {
@@ -272,6 +273,47 @@ impl MediaShackApp {
             });
         }).detach();
         cx.notify();
+    }
+
+    pub(in crate::ui) fn open_prepared_copy_review(
+        &mut self, job_id: String, review: CopyReview, cx: &mut Context<Self>,
+    ) {
+        self.transcode.copy_review = Some(CopyReviewPanel {
+            job_id, review: Some(review), choices: Default::default(), results: None,
+            error: None, busy: false, scroll: ScrollHandle::new(),
+        });
+        cx.notify();
+    }
+
+    pub(in crate::ui) fn close_copy_review(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(panel) = self.transcode.copy_review.as_ref() {
+            if !panel.busy || panel.review.is_none() {
+                self.transcode.copy_review = None;
+                cx.notify();
+            }
+            return true;
+        }
+        false
+    }
+
+    pub(in crate::ui) fn render_copy_review_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(panel) = self.transcode.copy_review.as_ref() else { return div().into_any_element() };
+        modal_backdrop(
+            "review-exact-copies-backdrop",
+            cx.listener(|this, _, _, cx| { this.close_copy_review(cx); }),
+            div()
+                .w(px(580.0)).max_w(relative(0.96)).h(px(510.0)).max_h(relative(0.90))
+                .p(px(16.0)).flex().flex_col().gap(px(8.0)).rounded(px(10.0))
+                .bg(Palette::surface()).border_1().border_color(Palette::border_strong())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(div().font_weight(FontWeight::SEMIBOLD).child("Review Matching Copies"))
+                .child(modal_scroll_region(&panel.scroll, div().id("review-exact-copies-scroll")
+                    .child(self.render_copy_review(&panel.job_id, cx))))
+                .child(div().flex().justify_end().child(modal_btn(
+                    "close-exact-copy-review", "Close", false,
+                    cx.listener(|this, _, _, cx| { this.close_copy_review(cx); }),
+                ))),
+        ).into_any_element()
     }
 
     fn apply_copy_review(&mut self, job_id: String, cx: &mut Context<Self>) {
@@ -1181,7 +1223,11 @@ impl MediaShackApp {
         let mut output_staging_btns: Vec<AnyElement> = Vec::new();
         if has_staged {
             if full_job.is_some_and(|job| job.error_stage.as_deref() == Some("exact_copy_review")) {
-                output_staging_btns.push(self.render_copy_review(&job_id, cx));
+                let review_job_id = job_id.clone();
+                output_staging_btns.push(detail_pill_btn(
+                    "open-copy-review", IconName::Layers, "Review Matching Copies", true,
+                    cx.listener(move |this, _, _, cx| this.load_copy_review(review_job_id.clone(), cx)),
+                ).into_any_element());
                 let id = job_id.clone();
                 output_staging_btns.push(detail_pill_btn(
                     "copy-review-save-separate", IconName::FileCheck, "Save encoded output separately", false,

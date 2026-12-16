@@ -718,7 +718,7 @@ export function createModalsController(ctx: AppContext): ModalsController {
     );
   }
 
-  async function openResolveStagedModal(jobId: string) {
+  async function openResolveStagedModal(jobId: string, preparedCopyReview?: import("../chrome/chrome.svelte").CopyReview) {
     let info: StagedOutputInfo;
     try {
       info = await ctx.invoke<StagedOutputInfo>("get_staged_output_info", { jobId });
@@ -727,9 +727,9 @@ export function createModalsController(ctx: AppContext): ModalsController {
       return;
     }
 
-    let copyReview: import("../chrome/chrome.svelte").CopyReview | null = null;
+    let copyReview: import("../chrome/chrome.svelte").CopyReview | null = preparedCopyReview ?? null;
     let copyReviewError: string | undefined;
-    if (info.error_stage === "exact_copy_review") {
+    if (!copyReview && info.error_stage === "exact_copy_review") {
       try {
         copyReview = await ctx.invoke<import("../chrome/chrome.svelte").CopyReview | null>(
           "prepare_staged_copy_review", { jobId }
@@ -747,7 +747,7 @@ export function createModalsController(ctx: AppContext): ModalsController {
       : "Unknown destination filesystem";
 
     openModalEl(
-      "Resolve Encoded Output",
+      preparedCopyReview ? "Review Matching Copies" : "Resolve Encoded Output",
       {
         kind: "resolveStaged",
         state: {
@@ -1537,6 +1537,15 @@ export function createModalsController(ctx: AppContext): ModalsController {
     const destName = job.destination_path.split(/[\\/]/).pop() || job.destination_path;
     const isLarger = isJobOutputLargerThanOriginal(job);
 
+    if (!forceBackupReview) {
+      const copyReview = await ctx.invoke<import("../chrome/chrome.svelte").CopyReview | null>(
+        "prepare_staged_copy_review", { jobId: job.id }
+      );
+      if (copyReview) {
+        await openResolveStagedModal(job.id, copyReview);
+        return;
+      }
+    }
     let trashSupported = false;
     let trashNote: string | null = null;
     let backupScopeKey: string | null = null;

@@ -458,12 +458,31 @@ impl MediaShackApp {
         let jid = job_id.clone();
         let src = src_name.clone();
         cx.spawn(async move |this, cx| {
-            let caps_res = cx
+            let (copy_review, caps_res) = cx
                 .background_executor()
-                .spawn(async move { backend.get_replace_original_capabilities(&jid) })
+                .spawn(async move {
+                    let review = backend.prepare_staged_copy_review(&jid);
+                    let caps = if matches!(&review, Ok(None)) {
+                        Some(backend.get_replace_original_capabilities(&jid))
+                    } else { None };
+                    (review, caps)
+                })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.transcode.replace_in_flight_sources.remove(&lock_key);
+                match copy_review {
+                    Ok(Some(review)) => {
+                        app.open_prepared_copy_review(job_id, review, cx);
+                        return;
+                    }
+                    Err(err) => {
+                        app.set_error(err);
+                        cx.notify();
+                        return;
+                    }
+                    Ok(None) => {}
+                }
+                let Some(caps_res) = caps_res else { return };
                 let caps = match caps_res {
                     Ok(caps) => Some(caps),
                     Err(err) => {

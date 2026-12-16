@@ -901,6 +901,9 @@ impl MediaShackApp {
                     if self.transcode.pending_cleanup_consent.take().is_some() {
                         changed = true;
                     }
+                    if self.close_copy_review(cx) {
+                        return;
+                    }
                     if self.transcode.replace_larger_modal.take().is_some() {
                         changed = true;
                     }

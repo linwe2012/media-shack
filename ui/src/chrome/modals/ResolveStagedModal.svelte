@@ -105,7 +105,7 @@
                 {#if row.replace_blocked}<small style="display:block">Replace: {row.replace_blocked}</small>{/if}
                 {#if row.delete_blocked}<small style="display:block">Delete: {row.delete_blocked}</small>{/if}
               </span>
-              <select aria-label={`Disposition for ${row.path}`} value={selected[row.path] || "keep"} disabled={busy}
+              <select data-native-select aria-label={`Disposition for ${row.path}`} value={selected[row.path] || "keep"} disabled={busy}
                 onchange={(event) => { selected[row.path] = event.currentTarget.value as CopyDisposition; }}>
                 <option value="keep">Keep</option>
                 <option value="replace" disabled={Boolean(row.replace_blocked)}>Replace</option>

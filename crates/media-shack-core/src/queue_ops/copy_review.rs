@@ -51,7 +51,7 @@ pub(crate) struct CopyReviewSnapshot {
     pub(crate) job_id: String,
     view: CopyReview,
     source_path: String,
-    intent_id: String,
+    intent_id: Option<String>,
     stage: PathBuf,
     staged: SourceFingerprint,
     targets: BTreeMap<String, SourceFingerprint>,
@@ -188,24 +188,44 @@ pub(crate) fn needs_copy_review(
 
 pub(crate) fn prepare(sched: &Scheduler, job_id: &str) -> Result<Option<(CopyReview, CopyReviewSnapshot)>, String> {
     let owner = sched.db.get_job(job_id)?.ok_or("Job is not available.")?;
-    let Some(intent) = sched.db.get_latest_publish_intent_for_job(job_id)? else { return Ok(None) };
-    if owner.status != JobStatus::NeedsAttention || intent.state != "awaiting_exact_path_review" {
+    let intent = sched.db.get_latest_publish_intent_for_job(job_id)?
+        .filter(|intent| intent.state == "awaiting_exact_path_review");
+    let completed = owner.status == JobStatus::Completed;
+    if !completed && (owner.status != JobStatus::NeedsAttention || intent.is_none()) {
         return Ok(None);
     }
-    let stage = PathBuf::from(&intent.staged_path);
-    let staged = capture_live(&stage)?;
-    if intent.staged_volume_id != staged.volume_id || intent.staged_file_id != staged.file_id
-        || intent.staged_size != staged.size_bytes || intent.staged_head_hash.as_ref() != Some(&staged.head_hash)
-    {
-        return Err("Staged output changed. No originals were modified.".into());
+    if completed && crate::platform::paths_refer_to_same_file(
+        Path::new(&owner.source_path), Path::new(&owner.destination_path),
+    ) {
+        return Ok(None);
     }
     let source = Path::new(&owner.source_path);
-    let source_fp = owner.source_fingerprint.as_ref().ok_or("Original has no recorded file identity.")?;
+    let Some(source_fp) = owner.source_fingerprint.as_ref() else {
+        return if completed { Ok(None) } else { Err("Original has no recorded file identity.".into()) };
+    };
     let original_still_present = capture_live(source).is_ok_and(|live| physically_matches(source_fp, &live));
     if !original_still_present && source_fp.full_blake3.is_none() {
-        return Err("Original location changed and there is no exact content record for the remaining copies.".into());
+        return if completed { Ok(None) } else {
+            Err("Original location changed and there is no exact content record for the remaining copies.".into())
+        };
     }
     let targets = matching_paths(sched, &owner.source_path, source_fp, original_still_present)?;
+    if completed && targets.len() < 2 { return Ok(None); }
+    let stage = PathBuf::from(intent.as_ref().map(|intent| intent.staged_path.as_str())
+        .unwrap_or(&owner.destination_path));
+    let staged = capture_live(&stage)?;
+    let verified = if let Some(intent) = &intent {
+        intent.staged_volume_id == staged.volume_id && intent.staged_file_id == staged.file_id
+            && intent.staged_size == staged.size_bytes && intent.staged_head_hash.as_ref() == Some(&staged.head_hash)
+    } else {
+        owner.output_fingerprint.as_ref().is_some_and(|fp| physically_matches(fp, &staged))
+    };
+    if !verified {
+        return Err("Encoded output changed or could not be verified. No originals were modified.".into());
+    }
+    if targets.values().any(|fp| fp.volume_id == staged.volume_id && fp.file_id == staged.file_id) {
+        return Err("The encoded output aliases an original. No originals were modified.".into());
+    }
     let paths: Vec<String> = targets.keys().cloned().collect();
     let ids: Vec<String> = targets.values().map(|fp| fp.file_id.clone()).collect();
     let jobs = sched.db.list_jobs_referencing_sources(&paths, &ids)?;
@@ -214,7 +234,7 @@ pub(crate) fn prepare(sched: &Scheduler, job_id: &str) -> Result<Option<(CopyRev
     let view = CopyReview { token: uuid::Uuid::new_v4().to_string(), rows };
     let saved = CopyReviewSnapshot {
         job_id: job_id.to_string(), view: view.clone(), source_path: owner.source_path,
-        intent_id: intent.intent_id, stage, staged, targets,
+        intent_id: intent.map(|saved| saved.intent_id), stage, staged, targets,
     };
     Ok(Some((view, saved)))
 }
@@ -230,9 +250,15 @@ pub(crate) fn apply(
     }
     let _guard = sched.cleanup_lock.lock().map_err(|e| e.to_string())?;
     let owner = sched.db.get_job(&saved.job_id)?.ok_or("Job is no longer available.")?;
-    let intent = sched.db.get_latest_publish_intent_for_job(&saved.job_id)?.ok_or("Staged output is no longer available.")?;
-    if owner.status != JobStatus::NeedsAttention || owner.source_path != saved.source_path
-        || intent.intent_id != saved.intent_id || intent.state != "awaiting_exact_path_review"
+    let output_still_bound = match saved.intent_id.as_deref() {
+        Some(expected) => owner.status == JobStatus::NeedsAttention
+            && sched.db.get_latest_publish_intent_for_job(&saved.job_id)?.is_some_and(|intent| {
+                intent.intent_id == expected && intent.state == "awaiting_exact_path_review"
+                    && Path::new(&intent.staged_path) == saved.stage
+            }),
+        None => owner.status == JobStatus::Completed && Path::new(&owner.destination_path) == saved.stage,
+    };
+    if !output_still_bound || owner.source_path != saved.source_path
         || !physically_matches(&saved.staged, &capture_live(&saved.stage)?)
     {
         return Err("The job or its output changed. No originals were modified.".into());
