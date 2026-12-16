@@ -847,8 +847,8 @@ pub(crate) fn replace_original_with_progress(
         crate::verify::require_existing_coverage(&job, ffprobe_path, &cur_out_p)?;
     }
     let old_src_fp = job.source_fingerprint.clone();
-    let live_src_fp = capture_review_identity(
-        &src_p, job.source_fingerprint.as_ref(), "Verifying original…", progress,
+    let (live_src_fp, original_quick_match) = capture_manual_replace_original(
+        &src_p, job.source_fingerprint.as_ref(), progress,
     )
     .map_err(|e| {
         format!(
@@ -925,8 +925,10 @@ pub(crate) fn replace_original_with_progress(
     if is_file_protected(db, Some(&src_p), Some(&live_src_fp))? {
         review_reasons.push("Original source file is protected".to_string());
     }
-    if let Some(reason) = evaluate_manual_replace_source_review(&job, &live_src_fp) {
-        review_reasons.push(reason);
+    if !original_quick_match {
+        if let Some(reason) = evaluate_manual_replace_source_review(&job, &live_src_fp) {
+            review_reasons.push(reason);
+        }
     }
     if let Some(reason) = evaluate_manual_replace_output_review(&job, &live_out_fp) {
         review_reasons.push(reason);
@@ -978,7 +980,15 @@ pub(crate) fn replace_original_with_progress(
     let new_dest_str = replace_dest.to_string_lossy().to_string();
     let mut new_out_fp = capture_file_identity(&replace_dest).ok();
     if let Some(actual) = new_out_fp.as_mut() {
-        actual.sampled_blake3 = live_out_fp.sampled_blake3.clone();
+        let same_published_head = actual.size_bytes == live_out_fp.size_bytes
+            && actual.head_hash == live_out_fp.head_hash;
+        actual.sampled_blake3 = same_published_head.then(|| live_out_fp.sampled_blake3.clone().or_else(|| {
+            job.output_fingerprint.as_ref().filter(|saved| {
+                saved.full_blake3.is_some() && saved.full_blake3 == live_out_fp.full_blake3
+                    && saved.size_bytes == live_out_fp.size_bytes
+                    && saved.head_hash == live_out_fp.head_hash
+            }).and_then(|saved| saved.sampled_blake3.clone())
+        })).flatten();
         actual.full_blake3 = live_out_fp.full_blake3.clone();
     }
     let new_probe = ffprobe_path.and_then(|fp| crate::planner::probe_file(fp, &replace_dest).ok());
@@ -1278,6 +1288,38 @@ fn replace_identity_metadata_matches(expected: &SourceFingerprint, actual: &Sour
         && (expected.file_id.is_empty()
             || actual.file_id.is_empty()
             || expected.file_id == actual.file_id)
+}
+
+/// Only the manual Replace original check can opt into this shortcut. An old
+/// full digest is not comparable with a newly computed sample. Metadata drift
+/// and sample disagreement preserve the previous full verification/review path.
+fn capture_manual_replace_original(
+    path: &Path,
+    saved: Option<&SourceFingerprint>,
+    progress: Option<&RemovalTracker<'_>>,
+) -> Result<(SourceFingerprint, bool), String> {
+    if let Some(expected) = saved.filter(|fp| {
+        fp.full_blake3.is_some() && fp.sampled_blake3.is_some()
+            && !fp.volume_id.is_empty() && !fp.file_id.is_empty()
+            && !fp.head_hash.is_empty()
+    }) {
+        if let Some(p) = progress {
+            p.stage("Quick-checking original…");
+        }
+        let report = |read, total| {
+            if let Some(p) = progress { p.read(read, total); }
+        };
+        let live = capture_file_identity_with_sampled_blake3(
+            path, None, progress.map(|_| &report as &(dyn Fn(u64, u64) + Sync)),
+        )?;
+        if live.volume_id == expected.volume_id && live.file_id == expected.file_id
+            && replace_identity_metadata_matches(expected, &live)
+            && expected.sampled_blake3 == live.sampled_blake3
+        {
+            return Ok((live, true));
+        }
+    }
+    capture_review_identity(path, saved, "Verifying original…", progress).map(|fp| (fp, false))
 }
 
 fn capture_review_identity(

@@ -2695,3 +2695,74 @@ fn update_pending_job_reuses_cached_probe_and_preserves_planning_error_stage() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn replace_original_quick_sample_and_full_only_guard() {
+    use super::file_ops::replace_original_with_progress;
+    use super::removal_progress::{OutputRemovalProgress, RemovalTracker};
+    use std::sync::Mutex;
+    use std::time::Instant;
+    let dir = temp_test_dir("replace_paired_original");
+    let db = Database::open(&dir).unwrap();
+    let queue = seed_queue(&db, &dir);
+    let src_len = 32 * 1024 * 1024;
+    let out_len = 8 * 1024 * 1024;
+    for paired in [false, true] {
+        let suffix = if paired { "quick" } else { "legacy" };
+        let mut job = seed_job(&db, &dir, &queue.id, &format!("{suffix}.mkv"), JobStatus::Completed);
+        let src = PathBuf::from(&job.source_path);
+        let out = dir.join(format!("{suffix}-encoded.mkv"));
+        let original = vec![37; src_len];
+        let encoded = vec![61; out_len];
+        std::fs::write(&src, &original).unwrap();
+        std::fs::write(&out, &encoded).unwrap();
+        let output = crate::platform::common::capture_paired_output_identity(&out).unwrap();
+        let mut saved = crate::platform::common::capture_paired_output_identity(&src).unwrap();
+        assert_eq!(saved.full_blake3, capture_file_identity_with_blake3(&src).unwrap().full_blake3);
+        assert_eq!(saved.sampled_blake3, crate::platform::capture_file_identity_with_sampled_blake3(&src,None,None).unwrap().sampled_blake3);
+        if !paired { saved.sampled_blake3 = None; }
+        job.source_fingerprint = Some(saved);
+        job.output_fingerprint = Some(output.clone());
+        job.output_bytes = Some(out_len as u64);
+        job.input_bytes = src_len as u64;
+        job.destination_path = out.to_string_lossy().into_owned();
+        db.upsert_job(&job).unwrap();
+        if paired {
+            use std::io::{Seek, SeekFrom, Write};
+            let original_mtime = std::fs::metadata(&src).unwrap().modified().unwrap();
+            let mut file = std::fs::OpenOptions::new().write(true).open(&src).unwrap();
+            file.seek(SeekFrom::Start((src_len / 2) as u64)).unwrap();
+            file.write_all(&[38]).unwrap();
+            file.set_times(std::fs::FileTimes::new().set_modified(original_mtime)).unwrap();
+            let e = replace_original_with_progress(&db,&job.id,None,true,true,None,None)
+                .expect_err("changed middle sample must require a source review");
+            assert!(e.contains("Original source changed"), "{e}");
+            assert_eq!(std::fs::read(&out).unwrap(), encoded);
+            assert_eq!(std::fs::metadata(&src).unwrap().len(), src_len as u64);
+            file.seek(SeekFrom::Start((src_len / 2) as u64)).unwrap();
+            file.write_all(&[37]).unwrap();
+            file.set_times(std::fs::FileTimes::new().set_modified(original_mtime)).unwrap();
+        }
+        let events = Mutex::new(Vec::new());
+        let send = |p: &OutputRemovalProgress| events.lock().unwrap().push((p.clone(), Instant::now()));
+        let tracker = RemovalTracker::new(1,&send);
+        tracker.begin_item(1);
+        let start=Instant::now();
+        let result = replace_original_with_progress(&db,&job.id,None,true,true,None,Some(&tracker)).unwrap();
+        let elapsed=start.elapsed();
+        let events = events.into_inner().unwrap();
+        let source = if paired { "Quick-checking original…" } else { "Verifying original…" };
+        let (_, source_start) = events.iter().find(|(p,_)| p.status == source).unwrap();
+        let (src_event, output_start) = events.iter().find(|(p,_)| p.status == "Verifying encoded output…").unwrap();
+        let (out_event, after_hash) = events.iter().find(|(p,_)| p.status == "Checking other jobs and destination…").unwrap();
+        assert_eq!(src_event.bytes_read, if paired {6*1024*1024} else {src_len as u64});
+        assert_eq!(out_event.bytes_read - src_event.bytes_read, out_len as u64);
+        assert_eq!(result.source_fingerprint.unwrap().sampled_blake3, output.sampled_blake3);
+        assert_eq!(std::fs::read(&src).unwrap(), encoded);
+        assert!(std::fs::read_dir(&dir).unwrap().filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().contains(".orig")
+                && std::fs::read(entry.path()).is_ok_and(|bytes| bytes == original)));
+        eprintln!("{suffix}: src {:?}, output {:?}, total {:?}", *output_start-*source_start,*after_hash-*output_start,elapsed);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

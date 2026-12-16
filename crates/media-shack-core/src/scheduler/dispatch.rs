@@ -1630,7 +1630,7 @@ impl Scheduler {
         job.output_fingerprint = if replaced_original {
             capture_file_identity(final_dest).ok()
         } else {
-            capture_file_identity_with_blake3(final_dest).ok()
+            crate::platform::common::capture_paired_output_identity(final_dest).ok()
         };
         job.full_decode_verified = full_decode_verified;
         job.error_stage = None;

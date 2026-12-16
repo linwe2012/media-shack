@@ -280,6 +280,42 @@ pub fn compute_full_blake3_with_progress(
 pub const SAMPLED_BLAKE3_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 pub const SAMPLED_BLAKE3_MAX_FULL_BYTES: u64 = (SAMPLED_BLAKE3_CHUNK_BYTES * 3) as u64;
 
+/// Produce the canonical full and sampled digests from the same sequential
+/// read. The sampled digest includes the length and exactly the same windows
+/// as compute_sampled_blake3.
+fn compute_paired_blake3(file: &mut File, size: u64) -> Result<(String, String), String> {
+    let mut full = blake3::Hasher::new();
+    let mut sample = blake3::Hasher::new();
+    sample.update(&size.to_le_bytes());
+    let chunk = SAMPLED_BLAKE3_CHUNK_BYTES as u64;
+    let windows = if size <= chunk * 3 {
+        [(0, size), (0, 0), (0, 0)]
+    } else {
+        let mid = (size - chunk) / 2;
+        [(0, chunk), (mid, mid + chunk), (size - chunk, size)]
+    };
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut offset = 0;
+    loop {
+        let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 { break; }
+        let end = offset + n as u64;
+        full.update(&buf[..n]);
+        for (lo, hi) in windows {
+            let a = lo.max(offset);
+            let b = hi.min(end);
+            if a < b { sample.update(&buf[(a-offset) as usize..(b-offset) as usize]); }
+        }
+        offset = end;
+    }
+    if offset != size { return Err("File size changed while hashing output.".into()); }
+    Ok((full.finalize().to_hex().to_string(), sample.finalize().to_hex().to_string()))
+}
+
+pub(crate) fn capture_paired_output_identity(path: &Path) -> Result<SourceFingerprint, String> {
+    capture_digests_impl(path, None, None, true)
+}
+
 pub fn compute_sampled_blake3(
     file: &mut File,
     size: u64,
@@ -337,11 +373,20 @@ pub fn compute_sampled_blake3(
     Ok(hasher.finalize().to_hex().to_string())
 }
 
-#[cfg(unix)]
 pub fn capture_file_identity_with_sampled_blake3_impl(
     path: &Path,
     cancel_flag: Option<&AtomicBool>,
     progress: Option<&(dyn Fn(u64, u64) + Sync)>,
+) -> Result<SourceFingerprint, String> {
+    capture_digests_impl(path, cancel_flag, progress, false)
+}
+
+#[cfg(unix)]
+fn capture_digests_impl(
+    path: &Path,
+    cancel_flag: Option<&AtomicBool>,
+    progress: Option<&(dyn Fn(u64, u64) + Sync)>,
+    paired: bool,
 ) -> Result<SourceFingerprint, String> {
     use std::os::unix::fs::MetadataExt;
     use std::os::unix::io::{AsRawFd, FromRawFd};
@@ -389,7 +434,17 @@ pub fn capture_file_identity_with_sampled_blake3_impl(
         .map(|d| d.as_nanos() as i64)
         .unwrap_or(0);
     let head_hash = compute_head_tail_hash(&mut file, size_bytes)?;
-    let sampled = compute_sampled_blake3(&mut file, size_bytes, cancel_flag, progress)?;
+    let (full, sampled) = if paired {
+        file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+        let (full, sampled) = compute_paired_blake3(&mut file, size_bytes)?;
+        let after = file.metadata().map_err(|e| e.to_string())?;
+        if after.len() != size_bytes || after.modified().ok() != meta.modified().ok() {
+            return Err("Output changed while recording its fingerprint.".into());
+        }
+        (Some(full), sampled)
+    } else {
+        (None, compute_sampled_blake3(&mut file, size_bytes, cancel_flag, progress)?)
+    };
 
     Ok(SourceFingerprint {
         volume_id: format!("dev:{}", st.st_dev),
@@ -399,15 +454,16 @@ pub fn capture_file_identity_with_sampled_blake3_impl(
         head_hash,
         link_count: meta.nlink(),
         sampled_blake3: Some(sampled),
-        full_blake3: None,
+        full_blake3: full,
     })
 }
 
 #[cfg(target_os = "windows")]
-pub fn capture_file_identity_with_sampled_blake3_impl(
+fn capture_digests_impl(
     path: &Path,
     cancel_flag: Option<&AtomicBool>,
     progress: Option<&(dyn Fn(u64, u64) + Sync)>,
+    paired: bool,
 ) -> Result<SourceFingerprint, String> {
     use std::os::windows::fs::MetadataExt;
     use std::os::windows::io::AsRawHandle;
@@ -447,7 +503,17 @@ pub fn capture_file_identity_with_sampled_blake3_impl(
         .map(|d| d.as_nanos() as i64)
         .unwrap_or(0);
     let head_hash = compute_head_tail_hash(&mut file, size_bytes)?;
-    let sampled = compute_sampled_blake3(&mut file, size_bytes, cancel_flag, progress)?;
+    let (full, sampled) = if paired {
+        file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+        let (full, sampled) = compute_paired_blake3(&mut file, size_bytes)?;
+        let after = file.metadata().map_err(|e| e.to_string())?;
+        if after.len() != size_bytes || after.modified().ok() != meta.modified().ok() {
+            return Err("Output changed while recording its fingerprint.".into());
+        }
+        (Some(full), sampled)
+    } else {
+        (None, compute_sampled_blake3(&mut file, size_bytes, cancel_flag, progress)?)
+    };
 
     Ok(SourceFingerprint {
         volume_id: format!("vol:{:08x}", info.dwVolumeSerialNumber),
@@ -457,7 +523,7 @@ pub fn capture_file_identity_with_sampled_blake3_impl(
         head_hash,
         link_count: info.nNumberOfLinks as u64,
         sampled_blake3: Some(sampled),
-        full_blake3: None,
+        full_blake3: full,
     })
 }
 
