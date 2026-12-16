@@ -1801,15 +1801,17 @@ impl MediaShackApp {
                     let mut orig_parts = vec![format_bytes_pub(j.input_bytes)];
                     if let Some(ref p) = j.original_probe {
                         if let Some(vs) = p.streams.iter().find(|s| s.codec_type == "video") {
-                            if let Some(ref codec) = vs.codec_name {
-                                orig_parts.push(codec.to_ascii_uppercase());
+                            if !vs.codec_name.is_empty() {
+                                orig_parts.push(vs.codec_name.to_ascii_uppercase());
                             }
                             if let (Some(w), Some(h)) = (vs.width, vs.height) {
                                 orig_parts.push(format!("{w}×{h}"));
                             }
                         }
-                        if p.format.duration_secs > 0.0 {
-                            orig_parts.push(format_duration_pub(p.format.duration_secs));
+                        if let Some(dur) = p.format.duration_secs {
+                            if dur > 0.0 {
+                                orig_parts.push(format_duration_pub(Some(dur)));
+                            }
                         }
                         if let Some(br) = p.format.bit_rate {
                             if br > 0 {
