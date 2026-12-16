@@ -727,7 +727,8 @@ export function createModalsController(ctx: AppContext): ModalsController {
       return;
     }
 
-    const isConfirmSideBySide = info.error_stage === "confirm_replace" && !info.staged_exists && info.target_exists;
+    const isConfirmSideBySide = info.error_stage === "confirm_replace" && !info.staged_exists
+      && info.target_exists && info.destination_path !== info.source_path;
     const capTxt = info.capabilities
       ? `${info.capabilities.fs_type.toUpperCase()} · ${info.capabilities.mount_point}${info.capabilities.supports_atomic_no_replace ? " · Atomic move" : " · Fault-tolerant fallback"}${info.capabilities.supports_trash ? " · Trash OK" : " · No OS Trash"}`
       : "Unknown destination filesystem";

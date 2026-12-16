@@ -408,6 +408,41 @@ impl Scheduler {
                 }
             }
 
+            if intent.state == "awaiting_exact_path_review" {
+                if let Some(mut job) = self.db.get_job(&intent.job_id)? {
+                    if job.status == JobStatus::NeedsAttention
+                        && job.staged_path.as_deref() == Some(intent.staged_path.as_str())
+                    {
+                        continue;
+                    }
+                    if capture_file_identity(staged_p)
+                        .is_ok_and(|fp| publish_intent_matches(&fp, &intent))
+                    {
+                        job.status = JobStatus::NeedsAttention;
+                        job.staged_path = Some(intent.staged_path.clone());
+                        job.staged_bytes = Some(intent.staged_size);
+                        job.output_bytes = Some(intent.staged_size);
+                        job.error_stage = Some("confirm_replace".to_string());
+                        job.error_message = Some(
+                            "Encoded output is staged. Review this exact original path before replacing it."
+                                .to_string(),
+                        );
+                        job.updated_at = Utc::now().timestamp();
+                        self.db.upsert_job(&job)?;
+                        continue;
+                    }
+                    job.status = JobStatus::NeedsAttention;
+                    job.error_stage = Some("confirm_replace".to_string());
+                    job.error_message = Some(
+                        "The staged output is unavailable or changed. No original was replaced."
+                            .to_string(),
+                    );
+                    job.updated_at = Utc::now().timestamp();
+                    self.db.upsert_job(&job)?;
+                }
+                continue;
+            }
+
             if final_p.exists() {
                 if let Ok(fp) = capture_file_identity(final_p) {
                     if publish_intent_matches(&fp, &intent) {
@@ -433,20 +468,6 @@ impl Scheduler {
             if !handled && staged_p.exists() {
                 if let Ok(fp) = capture_file_identity(staged_p) {
                     if publish_intent_matches(&fp, &intent) {
-                        if intent.state == "awaiting_confirmation" {
-                            if let Ok(Some(mut job)) = self.db.get_job(&intent.job_id) {
-                                job.status = JobStatus::NeedsAttention;
-                                job.output_bytes = Some(intent.staged_size);
-                                job.error_stage = Some("confirm_replace".to_string());
-                                job.error_message = Some(
-                                    "Encoded & verified before restart. Compare and confirm how to finalize."
-                                        .to_string(),
-                                );
-                                job.updated_at = Utc::now().timestamp();
-                                let _ = self.db.upsert_job(&job);
-                            }
-                            continue;
-                        }
                         match publish_staged_file(staged_p, final_p, true) {
                             PublishOutcome::Published => {
                                 let _ = self.db.update_publish_intent_state(

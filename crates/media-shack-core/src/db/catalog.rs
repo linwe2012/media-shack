@@ -433,6 +433,27 @@ impl Database {
         staged_head_hash: Option<&str>,
         review_only: bool,
     ) -> Result<(), String> {
+        self.save_encode_intent_with_state(
+            intent_id, job_id, attempt_id, staged_path, staged_volume_id,
+            staged_file_id, staged_size, final_path, staged_head_hash,
+            if review_only { "needs_attention" } else { "pending" },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn save_encode_intent_with_state(
+        &self,
+        intent_id: &str,
+        job_id: &str,
+        attempt_id: &str,
+        staged_path: &str,
+        staged_volume_id: &str,
+        staged_file_id: &str,
+        staged_size: u64,
+        final_path: &str,
+        staged_head_hash: Option<&str>,
+        state: &'static str,
+    ) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let now = Utc::now().timestamp();
         conn.execute(
@@ -451,7 +472,7 @@ impl Database {
                 final_path,
                 staged_head_hash,
                 now,
-                if review_only { "needs_attention" } else { "pending" }
+                state
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -488,7 +509,7 @@ impl Database {
             .prepare(
                 "SELECT intent_id, job_id, attempt_id, staged_path, staged_volume_id,
                         staged_file_id, staged_size, final_path, state, staged_head_hash
-                 FROM publish_intents WHERE state = 'pending'",
+                 FROM publish_intents WHERE state IN ('pending', 'awaiting_exact_path_review')",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt

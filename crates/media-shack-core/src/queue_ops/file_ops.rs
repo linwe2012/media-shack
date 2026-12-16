@@ -109,6 +109,12 @@ pub fn execute_single_job_resolution(
         .ok_or_else(|| "Job not found".to_string())?;
     let intent = sched.db.get_latest_publish_intent_for_job(job_id)?;
 
+    if intent.as_ref().is_some_and(|saved| saved.state == "awaiting_exact_path_review")
+        && matches!(action, "confirm_delete_original" | "mark_completed_manual")
+    {
+        return Err("This reused output is still staged. No original was removed.".to_string());
+    }
+
     let staged_str = recorded_staged_path(&job, intent.as_ref());
     if action == "discard_staged" {
         if matches!(

@@ -1356,7 +1356,11 @@ impl Scheduler {
                 }
                 let _ = self
                     .db
-                    .update_publish_intent_state(intent_id, "awaiting_confirmation", None);
+                    .update_publish_intent_state(
+                        intent_id,
+                        if is_reuse { "awaiting_exact_path_review" } else { "awaiting_confirmation" },
+                        None,
+                    );
                 job.status = JobStatus::NeedsAttention;
                 job.staged_path = Some(partial_path.to_string_lossy().to_string());
                 job.staged_bytes = Some(output_bytes);
@@ -2202,7 +2206,7 @@ impl Scheduler {
         let intent_id = Uuid::new_v4().to_string();
         if self
             .db
-            .save_publish_intent_with_hash(
+            .save_encode_intent_with_state(
                 &intent_id,
                 &job.id,
                 &attempt_id,
@@ -2212,6 +2216,11 @@ impl Scheduler {
                 output_bytes,
                 &final_dest.to_string_lossy(),
                 Some(&staged_fp.head_hash),
+                if job.output_mode == OutputMode::ReplaceOriginal {
+                    "awaiting_exact_path_review"
+                } else {
+                    "pending"
+                },
             )
             .is_err()
         {
@@ -2761,6 +2770,20 @@ mod duplicate_reuse_tests {
             std::fs::read(after.staged_path.as_ref().unwrap()).unwrap(),
             encoded_payload
         );
+
+        let intent = db.get_latest_publish_intent_for_job("job-2").unwrap().unwrap();
+        assert_eq!(intent.state, "awaiting_exact_path_review");
+        // Persisted intent, but the worker did not finish saving its UI state.
+        late_dup.status = JobStatus::Publishing;
+        late_dup.staged_path = None;
+        late_dup.staged_bytes = None;
+        db.upsert_job(&late_dup).unwrap();
+        sched.reconcile_on_launch().unwrap();
+        let recovered = db.get_job("job-2").unwrap().unwrap();
+        assert_eq!(recovered.status, JobStatus::NeedsAttention);
+        assert_eq!(recovered.staged_path.as_deref(), Some(intent.staged_path.as_str()));
+        assert_eq!(std::fs::read(&dst_b).unwrap(), same_payload);
+        assert_eq!(std::fs::read(&intent.staged_path).unwrap(), encoded_payload);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

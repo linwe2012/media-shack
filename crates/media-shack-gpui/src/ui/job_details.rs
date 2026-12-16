@@ -729,7 +729,15 @@ impl MediaShackApp {
         // retained as recovery metadata, so only the two meaningful resolutions are
         // offered here; publish/discard/fault-tolerant actions target a nonexistent stage.
         let staged_confirm_replace =
-            full_job.and_then(|j| j.error_stage.as_deref()) == Some("confirm_replace");
+            full_job.is_some_and(|job| {
+                job.error_stage.as_deref() == Some("confirm_replace")
+                    && job.staged_path.as_ref().is_none_or(|path| !std::path::Path::new(path).is_file())
+                    && std::path::Path::new(&job.destination_path).is_file()
+                    && !media_shack_core::platform::paths_refer_to_same_file(
+                        std::path::Path::new(&job.source_path),
+                        std::path::Path::new(&job.destination_path),
+                    )
+            });
         let is_completed = effective_status == JobStatus::Completed;
         let can_replace = is_completed
             && full_job
