@@ -1632,6 +1632,56 @@ mod tests {
         assert_eq!(variants.last().unwrap().recipe.effort, "slower");
     }
 
+    #[test]
+    #[ignore = "requires local FFmpeg with libx265; synthetic clips only"]
+    fn playground_real_sweep_finishes_twenty_four_and_can_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("synthetic.mp4");
+        let (ffmpeg, ffprobe) = crate::tools::find_tool_pair(None, None, None).unwrap();
+        let made = std::process::Command::new(&ffmpeg)
+            .args(["-v", "error", "-nostdin", "-f", "lavfi", "-i",
+                   "testsrc2=size=96x64:rate=8:duration=1", "-c:v", "mpeg4"])
+            .arg(&source).output().unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        let original = std::fs::read(&source).unwrap();
+        let mut request = experiment();
+        request.source_path = source.to_string_lossy().into_owned();
+        request.batch_source_paths.clear();
+        request.start_secs = Some(0.0);
+        request.base_recipe.effort = "ultrafast".into();
+        request.base_recipe.custom_flags = Some("-x265-params pools=1:frame-threads=1".into());
+        request.axis_a.as_mut().unwrap().values = (16..40).map(|value| value.to_string()).collect();
+        request.axis_b = None;
+        request.extra_axes.clear();
+        let manager = PlaygroundManager::new(dir.path().join("cache"));
+        for stop in [false, true] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let worker = manager.clone();
+            let run = manager.start_run(ffmpeg.clone(), Some(ffprobe.clone()), request.clone(), move |session| {
+                if stop && session.completed_count == 2 && session.running {
+                    worker.cancel_run();
+                }
+                if !session.running {
+                    let _ = tx.send(session.clone());
+                }
+            }).unwrap();
+            assert_eq!(run.total_count, 24);
+            let final_session = rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+            assert_eq!(final_session.canceled, stop);
+            assert_eq!(final_session.completed_count, if stop { 2 } else { 24 });
+            assert!(final_session.error.is_none(), "{:?}", final_session.error);
+            if stop {
+                assert!(final_session.variants[2..].iter().all(|v| v.status == PlaygroundVariantStatus::Canceled));
+            } else {
+                assert!(final_session.variants.iter().all(|v| {
+                    v.status == PlaygroundVariantStatus::Ready
+                        && v.output_path.as_ref().is_some_and(|path| Path::new(path).is_file())
+                }));
+            }
+        }
+        assert_eq!(std::fs::read(source).unwrap(), original);
+    }
+
     fn experiment() -> PlaygroundRunRequest {
         let mut base = EncodeRecipe::archive_balanced_default();
         base.preset_name = Some("My archived film".into());

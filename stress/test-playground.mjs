@@ -211,10 +211,18 @@ try {
   assert.match(await count.innerText(), /24 clips = 144 outputs/);
   assert(await all.isEnabled() && await perClip.isEnabled());
   assert.equal((await requests()).length, 5);
+  await page.evaluate(() => { window.pgAudit.eventFirst = false; });
   await all.click();
+  await page.waitForFunction(() => window.pgAudit.requests.length===6);
+  await page.locator('[data-tab-qid="queue-shared"] .tab-select-btn').first().evaluate(el => el.click());
+  await page.locator('.tab-item.active[data-tab-qid="queue-shared"]').waitFor();
+  await page.evaluate(() => { window.pgAudit.eventFirst = true; window.pgAudit.finish(); });
   await page.waitForFunction(() => window.pgAudit.requests.length===29);
+  await page.locator('[data-tab-qid="queue-main"] .tab-select-btn').first().evaluate(el => el.click());
+  await page.locator('.tab-item.active[data-tab-qid="queue-main"]').waitFor();
+  await mode("playground");
   await page.waitForFunction(() => document.querySelectorAll(".pg-clip-dot.is-ready").length===24);
-  console.log("PASS: 24-clip batch starts every chosen clip and retains every result");
+  console.log("PASS: 24-clip batch survives queue-tab navigation, starts all 24 and retains every result");
 
   await page.evaluate(() => { window.pgAudit.unavailable = true; });
   await mode("encode");

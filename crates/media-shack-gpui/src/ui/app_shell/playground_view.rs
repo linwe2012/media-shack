@@ -22,7 +22,7 @@ use media_shack_core::playground::{
     PlaygroundVariantStatus, MAX_PLAYGROUND_AXES, RECENT_PLAYGROUND_SESSIONS,
 };
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -256,7 +256,7 @@ pub(in crate::ui) struct PlaygroundUiState {
     result_page: usize,
     result_retention: usize,
     pub(in crate::ui) sessions_by_source: HashMap<String, PlaygroundSession>,
-    run_all_queue: Vec<PlaygroundRunRequest>,
+    run_all_queue: VecDeque<(String, Arc<PlaygroundRunRequest>)>,
     owner_id: String,
     parked_sources: HashMap<String, (Vec<String>, String)>,
     run_owner: String,
@@ -339,7 +339,7 @@ impl PlaygroundUiState {
             result_page: 0,
             result_retention: RECENT_PLAYGROUND_SESSIONS,
             sessions_by_source: HashMap::new(),
-            run_all_queue: Vec::new(),
+            run_all_queue: VecDeque::new(),
             owner_id: String::new(),
             parked_sources: HashMap::new(),
             run_owner: String::new(),
@@ -876,13 +876,13 @@ impl MediaShackApp {
         pg.run_owner = pg.owner_id.clone();
         pg.run_focus = pg.source_path.clone();
         pg.stop_requested = false;
+        // Share the frozen matrix instead of cloning it and the whole clip list
+        // once per queued clip; only the next IPC/worker request needs a copy.
+        let experiment = Arc::new(first.clone());
         pg.run_all_queue = paths
             .into_iter()
             .skip(1)
-            .map(|source_path| PlaygroundRunRequest {
-                source_path,
-                ..first.clone()
-            })
+            .map(|source_path| (source_path, Arc::clone(&experiment)))
             .collect();
         self.playground_launch_clip(first, cx);
     }
@@ -1064,9 +1064,16 @@ impl MediaShackApp {
                                     details
                                 });
                             }
-                        } else if !app.playground_ui.run_all_queue.is_empty() {
-                            let next = app.playground_ui.run_all_queue.remove(0);
-                            app.playground_launch_clip(next, cx);
+                        } else if let Some((source_path, experiment)) =
+                            app.playground_ui.run_all_queue.pop_front()
+                        {
+                            app.playground_launch_clip(
+                                PlaygroundRunRequest {
+                                    source_path,
+                                    ..(*experiment).clone()
+                                },
+                                cx,
+                            );
                         }
                     }
                     cx.notify();

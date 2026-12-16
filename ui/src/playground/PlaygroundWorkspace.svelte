@@ -306,8 +306,7 @@
         stopRequested = false;
         return;
       }
-      const [next, ...rest] = runAllQueue;
-      runAllQueue = rest;
+      const next = runAllQueue.pop();
       if (next) void launchClip(next);
     });
   });
@@ -710,7 +709,7 @@
     activeRunOwner = playgroundWorkspaceState.ownerId;
     runFocus = selectedSourcePath;
     stopRequested = false;
-    runAllQueue = paths.slice(1).map((source_path) => ({ ...frozen, source_path }));
+    runAllQueue = paths.slice(1).reverse().map((source_path) => ({ ...frozen, source_path }));
     await launchClip(frozen);
   }
 
