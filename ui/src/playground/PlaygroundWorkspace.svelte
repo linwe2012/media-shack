@@ -1854,7 +1854,7 @@
     <div class="pg-empty-hint">
       <h3>Transcode Playground</h3>
       <p class="muted">
-        Pick one or more video clips, choose multiple <strong>Presets</strong> or sweep <strong>up to four parameters</strong>, and run a fast sample shootout. Play all outputs or live deltas simultaneously, drag the shared timeline to scrub every tile together, or pin any two videos for Side-by-Side, Wipe, and A-vs-B diff inspection.
+        Pick one or more video clips, choose multiple <strong>Presets</strong> or choose <strong>Fixed</strong> values or <strong>Parameterized</strong> settings for each encoder, and run a fast sample shootout. Play all outputs or live deltas simultaneously, drag the shared timeline to scrub every tile together, or pin any two videos for Side-by-Side, Wipe, and A-vs-B diff inspection.
       </p>
     </div>
   {/if}

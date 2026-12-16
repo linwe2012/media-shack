@@ -219,7 +219,6 @@ export const PLAYGROUND_AXES: PlaygroundAxisOption[] = [
   },
 ];
 
-export const MAX_AXES = 4;
 const RECENT_SESSIONS = 8;
 let sessionRetention = RECENT_SESSIONS;
 export function setPlaygroundResultRetention(clipCount: number) {

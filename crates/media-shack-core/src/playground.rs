@@ -1773,6 +1773,71 @@ mod tests {
         assert_eq!(std::fs::read(source).unwrap(), original);
     }
 
+    #[test]
+    #[ignore = "requires local FFmpeg with libx265 and libsvtav1; synthetic clips only"]
+    fn playground_real_explicit_settings_use_hevc_and_av1() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ffmpeg, ffprobe) = crate::tools::find_tool_pair(None, None, None).unwrap();
+        let source = dir.path().join("first.mp4");
+        let status = std::process::Command::new(&ffmpeg)
+            .args(["-v", "error", "-nostdin", "-f", "lavfi", "-i",
+                   "testsrc2=size=192x128:rate=12:duration=1", "-c:v", "mpeg4"])
+            .arg(&source).status().unwrap();
+        assert!(status.success());
+        let second = dir.path().join("second.mp4");
+        std::fs::copy(&source, &second).unwrap();
+        let original = std::fs::read(&source).unwrap();
+        let mut req = experiment();
+        req.axis_a = None;
+        req.axis_b = None;
+        req.extra_axes.clear();
+        req.start_secs = Some(0.0);
+        req.batch_source_paths = [&source, &second].map(|p| p.to_string_lossy().into_owned()).into();
+        let axis = |kind, vals: &[&str]| PlaygroundAxis { kind, values: vals.iter().map(|s| s.to_string()).collect() };
+        let mut hevc = req.base_recipe.clone();
+        hevc.custom_flags = None;
+        hevc.preset_name = Some("Synthetic archive preset".into());
+        let mut av1 = hevc.clone();
+        av1.codec = VideoCodec::Av1;
+        av1.effort = "8".into();
+        req.codec_matrices = vec![
+            PlaygroundCodecMatrix {
+                base_recipe: hevc,
+                fixed: vec![],
+                axes: vec![
+                    axis(PlaygroundAxisKind::Crf, &["20", "28"]),
+                    axis(PlaygroundAxisKind::Effort, &["fast"]),
+                    axis(PlaygroundAxisKind::TenBit, &["8", "10"]),
+                ],
+            },
+            PlaygroundCodecMatrix {
+                base_recipe: av1,
+                fixed: vec![PlaygroundFixedSetting { kind: PlaygroundAxisKind::Crf, value: "36".into() }],
+                axes: vec![axis(PlaygroundAxisKind::Effort, &["7", "8"])],
+            },
+        ];
+        let manager = PlaygroundManager::new(dir.path().join("cache"));
+        for path in req.batch_source_paths.clone() {
+            req.source_path = path.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            manager.start_run(ffmpeg.clone(), Some(ffprobe.clone()), req.clone(), move |session| {
+                if !session.running { let _ = tx.send(session.clone()); }
+            }).unwrap();
+            let finished = rx.recv_timeout(std::time::Duration::from_secs(90)).unwrap();
+            assert_eq!(finished.source_path, path);
+            assert_eq!(finished.completed_count, 6, "{:?}", finished.variants.iter().filter_map(|v| v.error.as_deref()).collect::<Vec<_>>());
+            for (i, variant) in finished.variants.iter().enumerate() {
+                let media = probe_file(&ffprobe, Path::new(variant.output_path.as_ref().unwrap())).unwrap();
+                let v = media.streams.iter().find(|s| s.codec_type == "video").unwrap();
+                assert_eq!(v.codec_name, if i < 4 { "hevc" } else { "av1" });
+                assert_eq!(variant.recipe.preset_name.as_deref(), Some("Synthetic archive preset"));
+                if i >= 4 { assert_eq!(variant.recipe.crf, 36); }
+            }
+        }
+        assert_eq!(std::fs::read(source).unwrap(), original);
+        assert_eq!(std::fs::read(second).unwrap(), original);
+    }
+
     fn experiment() -> PlaygroundRunRequest {
         let mut base = EncodeRecipe::archive_balanced_default();
         base.preset_name = Some("My archived film".into());
