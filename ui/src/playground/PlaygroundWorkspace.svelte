@@ -1450,7 +1450,7 @@
             <div class="pg-axes-grid">
               {#each matrixSettingOptions(codec) as option (option.kind)}
                 {@const draft = matrixSetting(base, codec, option.kind, settingDrafts)}
-                {@const name = codec.toUpperCase() + " " + option.label}
+                {@const name = option.label.startsWith(codec.toUpperCase() + " ") ? option.label : codec.toUpperCase() + " " + option.label}
                 <div class="pg-axis-box">
                   <div class="pg-axis-head">
                     <span class="pg-label">{option.label}</span>

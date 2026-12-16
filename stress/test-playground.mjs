@@ -61,7 +61,7 @@ await page.route("**/stress/mock-tauri.js", async (intercept) => {
       const r = structuredClone(args.req);
       a.requests.push(r);
       const n = r.mode === "presets" ? r.presets.length :
-        [r.axis_a, r.axis_b, ...r.extra_axes].filter(Boolean).reduce((n, x) => n*x.values.length, 1);
+        r.codec_matrices.reduce((total, group) => total + group.axes.reduce((n, axis) => n*axis.values.length, 1), 0);
       const run = {
         session_id: "session-" + a.requests.length, source_path: r.source_path,
         source_name: r.source_path.split("/").pop(), source_bytes: 1000, duration_secs: r.duration_secs,
@@ -111,19 +111,27 @@ try {
 
   await pg.getByText("Parameterize", { exact: true }).click();
   await select("Base preset", "Preset: Archive film");
-  await select("Axis B parameter", "HEVC AQ mode");
-  await pg.getByLabel("Axis B values").fill("1, 3");
-  await pgButton("+ Add parameter").click();
+  const setMode = async (field, mode) => select(field + " mode", mode);
+  await setMode("HEVC CRF (Quality)", "Parameterized");
+  await setMode("HEVC AQ mode", "Parameterized");
+  await pg.getByLabel("HEVC AQ mode values", { exact:true }).fill("1, 3");
+  await setMode("HEVC Bit Depth", "Parameterized");
+  const hevcCrf = pg.getByLabel("HEVC CRF (Quality) values", { exact:true });
+  await pg.getByLabel("HEVC Effort / Preset fixed value", { exact:true }).fill("slower");
+  await setMode("HEVC Effort / Preset", "Parameterized");
+  await pg.getByLabel("HEVC Effort / Preset values", { exact:true }).fill("fast, medium");
+  await setMode("HEVC Effort / Preset", "Fixed");
+  assert.equal(await pg.getByLabel("HEVC Effort / Preset fixed value", { exact:true }).inputValue(), "slower");
   const all = pgButton(/Run All Clips/);
   const perClip = pgButton(/Run Playground/);
   const count = pg.locator(".pg-experiment-count");
-  await pg.getByLabel("Axis A values").fill("18, 22, 26, 28, 30, 32");
+  await hevcCrf.fill("18, 22, 26, 28, 30, 32");
   assert.match(await count.innerText(), /24 variants × 2 clips = 48 outputs/);
-  await pg.getByLabel("Axis A values").fill(Array.from({length:12},(_,i)=>String(16+i)).join(", "));
+  await hevcCrf.fill(Array.from({length:12},(_,i)=>String(16+i)).join(", "));
   assert(await all.isEnabled() && await perClip.isEnabled());
   assert.match(await count.innerText(), /48 variants × 2 clips = 96 outputs/);
   assert.equal((await requests()).length, 0);
-  await pg.getByLabel("Axis A values").fill("18, 20, 22, 24, 26, 28, 30, 32, 34");
+  await hevcCrf.fill("18, 20, 22, 24, 26, 28, 30, 32, 34");
   assert.match(await count.innerText(), /36 variants × 2 clips = 72 outputs/);
   for (const width of [1320, 1080, 820]) {
     await page.setViewportSize({ width, height: 520 });
@@ -144,7 +152,7 @@ try {
   await page.waitForFunction(()=>window.pgAudit.requests.length===1);
   assert(await all.isDisabled() && await perClip.isDisabled() && await stop.isEnabled());
   assert.deepEqual(await controlBoxes(),idleBoxes);
-  await pg.getByLabel("Axis A values").fill("11");
+  await hevcCrf.fill("11");
   await pg.locator(".pg-clip-pill-btn").nth(1).click();
   await page.evaluate(() => window.pgAudit.finish());
   await page.waitForFunction(() => window.pgAudit.requests.length === 2);
@@ -152,9 +160,10 @@ try {
   assert.deepEqual(a.batch_source_paths, [second, first]);
   assert.deepEqual(b, { ...a, source_path: first });
   assert.equal(a.source_path, second);
-  assert.deepEqual(a.axis_a, { kind: "crf", values: ["18", "20", "22", "24", "26", "28", "30", "32", "34"] });
-  assert.deepEqual(a.axis_b, { kind: "hevc_aq", values: ["1", "3"] });
-  assert.equal(a.extra_axes[0].kind, "ten_bit");
+  assert.deepEqual(a.codec_matrices[0].axes.find(x=>x.kind==="crf"), { kind: "crf", values: ["18", "20", "22", "24", "26", "28", "30", "32", "34"] });
+  assert.deepEqual(a.codec_matrices[0].axes.find(x=>x.kind==="hevc_aq"), { kind: "hevc_aq", values: ["1", "3"] });
+  assert(a.codec_matrices[0].axes.some(x=>x.kind==="ten_bit"));
+  assert.deepEqual(a.codec_matrices[0].fixed, [{kind:"effort",value:"slower"}]);
   assert.equal(a.base_recipe.container, "mkv");
   assert.equal(a.base_recipe.max_height, 720);
   assert.equal(a.base_recipe.compat_overrides.selected_video_stream, 1);
@@ -172,24 +181,31 @@ try {
   await pg.getByText("Synthetic 36",{exact:true}).waitFor();
   console.log("PASS: 72 requested outputs, frozen variants, stale event ignored, first and last outputs reachable");
 
-  await pg.locator('[aria-label="Base Codec"]').getByText("AV1", { exact: true }).click();
-  await select("Axis A parameter", "AV1 Film Grain");
+  await select("Fixed encoder", "AV1");
+  await setMode("AV1 Film Grain", "Parameterized");
+  await setMode("AV1 Effort / Preset", "Parameterized");
+  await pg.getByLabel("AV1 Effort / Preset values", { exact:true }).fill("5, 8");
   await page.evaluate(() => { window.pgAudit.delay = 200; });
   await all.click();
   await pgButton(/Stop Run/).click();
   await page.waitForFunction(() => [...document.querySelectorAll("button")].some(b => b.textContent.includes("Run All Clips") && !b.disabled));
   assert.equal((await requests()).length, 3);
   const av1 = (await requests())[2];
-  assert.equal(av1.base_recipe.codec, "av1");
-  assert.equal(av1.base_recipe.max_height, 720);
-  assert.equal(av1.axis_a.kind, "film_grain");
+  assert.equal(av1.codec_matrices[0].base_recipe.codec, "av1");
+  assert.equal(av1.codec_matrices[0].base_recipe.max_height, 720);
+  assert(av1.codec_matrices[0].axes.some(x=>x.kind==="film_grain"));
+  assert.deepEqual(av1.codec_matrices[0].axes.find(x=>x.kind==="effort").values, ["5", "8"]);
   assert.equal(await page.evaluate(() => window.pgAudit.canceled), 1);
   await page.evaluate(() => { window.pgAudit.delay = 0; window.pgAudit.eventFirst = true; });
+  await select("Codec mode", "Parameterized");
+  assert.equal(await pg.getByLabel("HEVC Effort / Preset fixed value", { exact:true }).inputValue(), "slower");
+  assert.match(await count.innerText(), /10 variants × 2 clips = 20 outputs/);
   await all.click();
   await page.waitForFunction(() => window.pgAudit.requests.length === 5);
   await page.waitForFunction(() => [...document.querySelectorAll("button")].some(b => b.textContent.includes("Run All Clips") && !b.disabled));
   assert.equal(await pg.locator(".pg-clip-dot.is-ready").count(), 2);
-  console.log("PASS: AV1-specific sweep, stop during startup skips subsequent clips, terminal events preceding invoke resolution");
+  assert.deepEqual((await requests())[3].codec_matrices.map(group=>group.base_recipe.codec), ["hevc", "av1"]);
+  console.log("PASS: scoped HEVC/AV1 Effort and CRF, fixed draft restored, stop and early completion preserved");
 
   await page.setViewportSize({ width: 1320, height: 780 });
   await mode("encode");
@@ -201,14 +217,10 @@ try {
   assert.equal(await pg.locator(".pg-clip-dot.is-ready").count(), 2);
   console.log("PASS: returning via Forward retains comparison clips and cached results, activates selected existing/new source only");
 
-  const effort = pgButton("Base effort");
-  await effort.focus();
-  await effort.press("ArrowDown");
-  assert.equal(await effort.innerText(), "6");
   await picker.click();
   await dialog.getByRole("button", { name: /Select All/ }).click();
   await dialog.getByRole("button", { name: /Add to Playground/ }).click();
-  assert.match(await count.innerText(), /24 clips = 144 outputs/);
+  assert.match(await count.innerText(), /24 clips = 240 outputs/);
   assert(await all.isEnabled() && await perClip.isEnabled());
   assert.equal((await requests()).length, 5);
   await page.evaluate(() => { window.pgAudit.eventFirst = false; });

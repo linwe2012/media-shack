@@ -317,30 +317,32 @@ fn run_workflow(playground: bool) {
         draw(cx);
         click(cx, "pg-mode-matrix");
         click(cx, key(format!("pg-base-named-{}", preset.id)));
-        click(cx, "pg-add-axis");
-        click(cx, "pg-add-axis");
-        let prior_values = view.update(cx, |app, cx| {
-            let values = std::mem::take(&mut app.playground_ui.axes[0].values);
-            cx.notify();
-            values
-        });
-        draw(cx);
+        click(cx, "pg-setting-hevc-Crf-Parameterized");
+        for n in [18, 22, 26, 30] {
+            click(cx, key(format!("pg-setting-hevc-Crf-value-{n}")));
+        }
         click(cx, "pg-run-all-clips");
-        assert!(backend.playground_get_session().is_none(), "a batch without CRF values must not run");
-        view.update(cx, |app, cx| { app.playground_ui.axes[0].values = prior_values; cx.notify(); });
-        draw(cx);
-        click(cx, "pg-axis-A-value-30");
-        click(cx, "pg-axis-C-value-medium");
-        click(cx, "pg-axis-C-value-slow");
+        assert!(backend.playground_get_session().is_none(), "an empty CRF sweep must not run");
+        for n in [18, 22, 26] {
+            click(cx, key(format!("pg-setting-hevc-Crf-value-{n}")));
+        }
+        click(cx, "pg-setting-hevc-TenBit-Parameterized");
+        click(cx, "pg-setting-hevc-Effort-Parameterized");
+        click(cx, "pg-setting-hevc-Effort-value-medium");
+        click(cx, "pg-setting-hevc-Effort-value-slow");
+        click(cx, "pg-setting-hevc-Effort-Fixed");
+        click(cx, "pg-setting-hevc-Effort-Parameterized");
         view.update(cx, |app, _| {
             let pg = &app.playground_ui;
             assert_eq!(pg.base_recipe.max_height, Some(720));
             assert_eq!(pg.base_recipe.aq_mode, Some(3));
-            assert_eq!(pg.axes.len(), 3);
-            assert_eq!(pg.axes[0].values, ["18", "22", "26"]);
-            assert_eq!(pg.axes[2].values, ["fast"]);
+            let matrices = pg.codec_matrices();
+            assert_eq!(matrices[0].axes.len(), 3);
+            assert_eq!(matrices[0].axes[0].values, ["18", "22", "26"]);
+            assert_eq!(matrices[0].axes[1].kind, PlaygroundAxisKind::Effort);
+            assert_eq!(matrices[0].axes[1].values, ["fast"]);
         });
-        eprintln!("PASS: preset base, empty parameter blocked, three axes and three CRFs selected by actual GPUI controls");
+        eprintln!("PASS: preset base, empty parameter blocked, fixed/sweep restored, three settings parameterized by GPUI controls");
         cx.simulate_resize(size(px(820.), px(520.)));
         draw(cx);
         for id in ["pg-mode-matrix", "pg-run-all-clips", "pg-start-run"] {
@@ -356,7 +358,7 @@ fn run_workflow(playground: bool) {
         assert_eq!(cx.debug_bounds("pg-start-run").unwrap(), before, "Run must keep its position while busy");
         assert!(cx.debug_bounds("pg-stop-run").is_some());
         // Change the controls *and* the displayed clip while the first job is running.
-        click(cx, "pg-axis-A-value-18");
+        click(cx, "pg-setting-hevc-Crf-value-18");
         click(cx, "pg-clip-sel-1");
         let await_count = |cx: &mut gpui_kit::VisualTestContext, count, codec, clips: &[String]| {
             let start = Instant::now();
@@ -468,19 +470,16 @@ fn run_workflow(playground: bool) {
             assert!(app.playground_ui.session.is_none());
         });
         eprintln!("PASS: forwarding a previous or new video preserved the explicit working set and activated the exact source");
-        click(cx, "pg-remove-C");
-        click(cx, "pg-remove-B");
-        click(cx, "pg-base-codec-AV1");
-        click(cx, "pg-base-effort-8");
-        click(cx, "pg-axis-A-FilmGrain");
-        click(cx, "pg-axis-A-value-0");
-        click(cx, "pg-axis-A-value-4");
+        click(cx, "pg-codec-av1");
+        click(cx, "pg-setting-av1-Effort-value-8");
+        click(cx, "pg-setting-av1-FilmGrain-Parameterized");
+        click(cx, "pg-setting-av1-FilmGrain-value-0");
+        click(cx, "pg-setting-av1-FilmGrain-value-4");
         view.update(cx, |app, _| {
-            assert_eq!(
-                app.playground_ui.axes[0].kind,
-                PlaygroundAxisKind::FilmGrain
-            );
-            assert_eq!(app.playground_ui.axes[0].values, ["8"]);
+            let matrices = app.playground_ui.codec_matrices();
+            assert_eq!(matrices[0].axes[0].kind, PlaygroundAxisKind::FilmGrain);
+            assert_eq!(matrices[0].axes[0].values, ["8"]);
+            assert_eq!(matrices[0].fixed[0].value, "8");
         });
         click(cx, "pg-start-run");
         await_count(cx, 1, VideoCodec::Av1, &sources[2..3]);
