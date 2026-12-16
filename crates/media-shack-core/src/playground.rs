@@ -92,7 +92,17 @@ pub struct PlaygroundPresetItem {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlaygroundCodecMatrix {
     pub base_recipe: EncodeRecipe,
+    /// Explicit changes to the preset, applied once, using the same value
+    /// parser and encoder compatibility checks as the corresponding sweep.
+    #[serde(default)]
+    pub fixed: Vec<PlaygroundFixedSetting>,
     pub axes: Vec<PlaygroundAxis>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaygroundFixedSetting {
+    pub kind: PlaygroundAxisKind,
+    pub value: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -599,7 +609,24 @@ pub fn expand_playground_variants(
             if matrix.axes.iter().any(|axis| axis.kind == PlaygroundAxisKind::Codec) {
                 return Err("Select encoders in the Codec setting, not inside an encoder's matrix.".into());
             }
-            expand_matrix(&matrix.base_recipe, matrix.axes.iter(), Some(codec.display_name()), clip_count, &mut out)
+            let mut base = matrix.base_recipe.clone();
+            let mut fixed = Vec::new();
+            for setting in &matrix.fixed {
+                if setting.kind == PlaygroundAxisKind::Codec
+                    || fixed.contains(&setting.kind)
+                    || matrix.axes.iter().any(|axis| axis.kind == setting.kind)
+                {
+                    return Err(format!("{}: choose either Fixed or Parameterized for {}.",
+                        codec.display_name(), setting.kind.display_name()));
+                }
+                apply_axis_value(&mut base, setting.kind, &setting.value)
+                    .map_err(|error| format!("{}: {error}", codec.display_name()))?;
+                fixed.push(setting.kind);
+            }
+            if !base.film_grain_denoise {
+                fixed.retain(|kind| *kind != PlaygroundAxisKind::GrainDenoise);
+            }
+            expand_matrix(&base, matrix.axes.iter(), &fixed, Some(codec.display_name()), clip_count, &mut out)
                 .map_err(|error| format!("{}: {error}", codec.display_name()))?;
         }
         validate_playground_size(out.len(), clip_count)?;
@@ -614,6 +641,7 @@ pub fn expand_playground_variants(
     expand_matrix(
         &req.base_recipe,
         req.axis_a.iter().chain(&req.axis_b).chain(&req.extra_axes),
+        &[],
         None,
         clip_count,
         &mut out,
@@ -625,6 +653,7 @@ pub fn expand_playground_variants(
 fn expand_matrix<'a>(
     base_recipe: &EncodeRecipe,
     axes: impl IntoIterator<Item = &'a PlaygroundAxis>,
+    fixed_checks: &[PlaygroundAxisKind],
     group_label: Option<&str>,
     clip_count: usize,
     out: &mut Vec<PlaygroundVariant>,
@@ -660,6 +689,8 @@ fn expand_matrix<'a>(
         .ok_or("The variant count cannot be represented on this system.")?;
     validate_playground_size(cumulative, clip_count)?;
     out.try_reserve_exact(count).map_err(|_| format!("Not enough memory to prepare {count} Playground variants."))?;
+    let mut checked_settings = kinds.clone();
+    checked_settings.extend_from_slice(fixed_checks);
     let mut labels_seen = HashSet::new();
     labels_seen.try_reserve(count).map_err(|_| format!("Not enough memory to validate {count} Playground variants."))?;
     for n in 0..count {
@@ -678,7 +709,7 @@ fn expand_matrix<'a>(
                 }
             }
         }
-        validate_experiment_recipe(&recipe, &kinds)?;
+        validate_experiment_recipe(&recipe, &checked_settings)?;
         if !labels_seen.insert(labels.clone()) {
             return Err(format!(
                 "Duplicate combination: {}. Remove equivalent axis values.",
@@ -1793,6 +1824,7 @@ mod tests {
         req.codec_matrices = vec![
             PlaygroundCodecMatrix {
                 base_recipe: hevc,
+                fixed: vec![PlaygroundFixedSetting { kind: PlaygroundAxisKind::Crf, value: "25".into() }],
                 axes: vec![
                     axis(PlaygroundAxisKind::Effort, &["fast", "slow"]),
                     axis(PlaygroundAxisKind::HevcAq, &["1", "2", "3"]),
@@ -1803,12 +1835,13 @@ mod tests {
             },
             PlaygroundCodecMatrix {
                 base_recipe: av1,
+                fixed: Vec::new(),
                 axes: vec![axis(PlaygroundAxisKind::Crf, &["32", "34", "36"])],
             },
         ];
         let variants = expand_playground_variants(&req).unwrap();
         assert_eq!(variants.len(), 51);
-        assert!(variants[..48].iter().all(|v| v.recipe.crf == 24 && v.recipe.codec == VideoCodec::Hevc));
+        assert!(variants[..48].iter().all(|v| v.recipe.crf == 25 && v.recipe.codec == VideoCodec::Hevc));
         assert!(variants[48..].iter().all(|v| v.recipe.effort == "7" && v.recipe.codec == VideoCodec::Av1));
         assert_eq!(variants[50].id, "v-50");
         assert_eq!(variants[50].recipe.crf, 36);
@@ -1818,6 +1851,8 @@ mod tests {
         assert!(expand_playground_variants(&req).unwrap_err().contains("AV1"));
         req.codec_matrices[1].axes.clear();
         assert_eq!(expand_playground_variants(&req).unwrap().len(), 49);
+        req.codec_matrices[0].axes.push(axis(PlaygroundAxisKind::Crf, &["18"]));
+        assert!(expand_playground_variants(&req).unwrap_err().contains("either Fixed or Parameterized"));
     }
 
     #[test]
