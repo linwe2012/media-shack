@@ -848,8 +848,17 @@ pub(crate) fn replace_original_with_progress(
         crate::verify::require_existing_coverage(&job, ffprobe_path, &cur_out_p)?;
     }
     let old_src_fp = job.source_fingerprint.clone();
-    let live_src_fp = quick_check_replace_file(&src_p, "Quick-checking original…", progress)
-        .map_err(|e| format!("Failed inspecting original source '{}': {e}", src_p.display()))?;
+    let original_quick_only = keep_backup && job.source_fingerprint.as_ref().is_some_and(|saved|
+        saved.sampled_blake3.is_none() && saved.full_blake3.is_none());
+    let live_src_fp = if original_quick_only {
+        // The saved record contains only a head/tail quick hash. For an
+        // explicitly recoverable replacement, an unmatched additional
+        // sample of this original cannot add historical evidence.
+        if let Some(p) = progress { p.stage("Quick-checking original…"); }
+        capture_file_identity(&src_p)
+    } else {
+        quick_check_replace_file(&src_p, "Quick-checking original…", progress)
+    }.map_err(|e| format!("Failed inspecting original source '{}': {e}", src_p.display()))?;
     let live_out_fp = quick_check_replace_file(&cur_out_p, "Quick-checking encoded output…", progress)
         .map_err(|e| format!("Failed inspecting completed output '{}': {e}", cur_out_p.display()))?;
 
