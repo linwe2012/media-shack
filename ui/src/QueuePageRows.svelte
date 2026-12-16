@@ -481,7 +481,7 @@
               onkeydown={(event) => { if (contextMenuKey(event)) openContextMenu(event, row); }}
               oncontextmenu={(event) => openContextMenu(event, row)}
               onclick={(event) => {
-                if (event.target instanceof Element && event.target.closest('button, input, a, .col-chk, .qp-row-menu-wrap, .qp-merged-video-cell')) return;
+                if (event.target instanceof Element && event.target.closest('button, input, a, .col-chk, .qp-row-menu-wrap, .qp-merged-video-cell, .tc-error-msg, .tc-tolerant-advice, .tc-error-log-wrap')) return;
                 props.onSelect(row.id);
               }}
             >
@@ -561,14 +561,14 @@
                 <td data-column="compression" data-q-ratio-cell>
                   {#if row.error && compression.kind === 'empty'}
                     <div class="qp-inline-err-row">
-                      <span class="truncate tc-error-msg" style:font-size="11.5px" style:font-weight="600" style:color={row.error.isFailed ? 'var(--danger, var(--err))' : 'var(--warn)'} title={row.error.message} onmousedown={(event) => event.stopPropagation()} onclick={(event) => event.stopPropagation()}>{row.error.message}</span>
+                      <span class="truncate tc-error-msg" style:font-size="11.5px" style:font-weight="600" style:color={row.error.isFailed ? 'var(--danger, var(--err))' : 'var(--warn)'} title={row.error.message}>{row.error.message}</span>
                       <button type="button" class="btn btn-sm btn-ghost qp-inline-log-btn" title="Copy error message" onclick={(event) => { event.stopPropagation(); row.error && copyErrorMessage(row.error.message); }}>Copy</button>
                       {#if row.error.diagnostics || row.error.command}
                         <button type="button" class="btn btn-sm btn-ghost qp-inline-log-btn" onclick={(event) => { event.stopPropagation(); toggleLogRow(row.id); }}>&gt;_ {logOpen ? 'Hide' : 'Log'}</button>
                       {/if}
                     </div>
                     {#if row.error.tolerantAdvice}
-                      <div class="tc-tolerant-advice" class:likely-safe={row.error.tolerantAdvice.safety === 'likely_safe'} class:caution={row.error.tolerantAdvice.safety === 'caution'} class:unlikely={row.error.tolerantAdvice.safety === 'unlikely_to_help'} onmousedown={(event) => event.stopPropagation()} onclick={(event) => event.stopPropagation()}>
+                      <div class="tc-tolerant-advice" class:likely-safe={row.error.tolerantAdvice.safety === 'likely_safe'} class:caution={row.error.tolerantAdvice.safety === 'caution'} class:unlikely={row.error.tolerantAdvice.safety === 'unlikely_to_help'}>
                         <span class="tc-tolerant-advice-badge">{row.error.tolerantAdvice.headline}:</span>
                         <span class="muted">{row.error.tolerantAdvice.reason}</span>
                       </div>
@@ -585,14 +585,14 @@
                     </div>
                     {#if row.error}
                       <div class="qp-inline-err-row" style="margin-top:3px;">
-                        <span class="truncate tc-error-msg" style:font-size="11px" style:color={row.error.isFailed ? 'var(--danger, var(--err))' : 'var(--warn)'} title={row.error.message} onmousedown={(event) => event.stopPropagation()} onclick={(event) => event.stopPropagation()}>{row.error.message}</span>
+                        <span class="truncate tc-error-msg" style:font-size="11px" style:color={row.error.isFailed ? 'var(--danger, var(--err))' : 'var(--warn)'} title={row.error.message}>{row.error.message}</span>
                         <button type="button" class="btn btn-sm btn-ghost qp-inline-log-btn" title="Copy error message" onclick={(event) => { event.stopPropagation(); row.error && copyErrorMessage(row.error.message); }}>Copy</button>
                         {#if row.error.diagnostics || row.error.command}
                           <button type="button" class="btn btn-sm btn-ghost qp-inline-log-btn" onclick={(event) => { event.stopPropagation(); toggleLogRow(row.id); }}>&gt;_ {logOpen ? 'Hide' : 'Log'}</button>
                         {/if}
                       </div>
                       {#if row.error.tolerantAdvice}
-                        <div class="tc-tolerant-advice" class:likely-safe={row.error.tolerantAdvice.safety === 'likely_safe'} class:caution={row.error.tolerantAdvice.safety === 'caution'} class:unlikely={row.error.tolerantAdvice.safety === 'unlikely_to_help'} onmousedown={(event) => event.stopPropagation()} onclick={(event) => event.stopPropagation()}>
+                        <div class="tc-tolerant-advice" class:likely-safe={row.error.tolerantAdvice.safety === 'likely_safe'} class:caution={row.error.tolerantAdvice.safety === 'caution'} class:unlikely={row.error.tolerantAdvice.safety === 'unlikely_to_help'}>
                           <span class="tc-tolerant-advice-badge">{row.error.tolerantAdvice.headline}:</span>
                           <span class="muted">{row.error.tolerantAdvice.reason}</span>
                         </div>
@@ -633,7 +633,7 @@
       {@const bitrateDiff = bitrateById.get(row.id) ?? row.bitrateDiff}
       <tbody>
         <tr class="tc-row" class:selected={row.selected} class:qp-row-highlight={Boolean(row.highlighted)} class:menu-open={openMenuRowId === row.id || ctxMenu?.rowId === row.id} hidden={!row.visible} data-job-id={row.id} style="cursor:pointer;" tabindex="-1" onkeydown={(event) => { if (contextMenuKey(event)) openContextMenu(event, row); }} oncontextmenu={(event) => openContextMenu(event, row)} onclick={(event) => {
-          if (event.target instanceof Element && event.target.closest('button, input, a, .col-chk, .qp-row-menu-wrap')) return;
+          if (event.target instanceof Element && event.target.closest('button, input, a, .col-chk, .qp-row-menu-wrap, .tc-error-msg, .tc-tolerant-advice, .tc-error-log-wrap')) return;
           props.onSelect(row.id);
         }}>
           <td class="col-chk" data-column="chk" onclick={(event) => {
@@ -703,14 +703,14 @@
             {@render rowActions(row)}
           </td>
         </tr>
-        {#if row.error}{@const logOpen = openLogRowIds.has(row.id)}<tr class="tc-subrow" hidden={!row.visible}><td colspan={visibleColCount}><div class="inline-row" style="justify-content:space-between;gap:8px;flex-wrap:wrap;"><span class="tc-error-msg" style:font-size="11.5px" style:color={row.error.isFailed ? 'var(--danger, var(--err))' : 'var(--warn)'} onmousedown={(event) => event.stopPropagation()} onclick={(event) => event.stopPropagation()}><strong>{row.error.message}</strong></span><div class="inline-row" style="gap:6px;">
+        {#if row.error}{@const logOpen = openLogRowIds.has(row.id)}<tr class="tc-subrow" hidden={!row.visible}><td colspan={visibleColCount}><div class="inline-row" style="justify-content:space-between;gap:8px;flex-wrap:wrap;"><span class="tc-error-msg" style:font-size="11.5px" style:color={row.error.isFailed ? 'var(--danger, var(--err))' : 'var(--warn)'}><strong>{row.error.message}</strong></span><div class="inline-row" style="gap:6px;">
           <button type="button" class="btn btn-sm btn-ghost" title="Copy error message to clipboard" onclick={() => row.error && copyErrorMessage(row.error.message)}>Copy Error</button>
           {#if row.error.diagnostics || row.error.command}<button type="button" class="btn btn-sm btn-ghost" onclick={() => toggleLogRow(row.id)}>{logOpen ? 'Hide FFmpeg Log' : 'FFmpeg Log'}</button>{/if}
           {#if row.error.canRetryTolerant}<button type="button" class="btn btn-sm btn-secondary" disabled={inFlightRowActions.has(`${row.id}::retry-tolerant`)} title="Retry omitting -xerror and adding -err_detect ignore_err -fflags +discardcorrupt+genpts" onclick={() => triggerRowAction(row.id, 'retry-tolerant')}>Retry Tolerant</button>{/if}
           {#if row.error.recoverable}<button type="button" class="btn btn-sm btn-secondary" onclick={() => triggerRowAction(row.id, 'open-staged')}>Open Staged Folder</button>{#if row.error.sameCount > 1}<button type="button" class="btn btn-sm btn-secondary" disabled={inFlightRowActions.has(`${row.id}::resolve-same`)} onclick={() => triggerRowAction(row.id, 'resolve-same')}>Resolve All {row.error.sameCount} Same…</button>{/if}{/if}
         </div></div>
         {#if row.error.tolerantAdvice}
-          <div class="tc-tolerant-advice" class:likely-safe={row.error.tolerantAdvice.safety === 'likely_safe'} class:caution={row.error.tolerantAdvice.safety === 'caution'} class:unlikely={row.error.tolerantAdvice.safety === 'unlikely_to_help'} onmousedown={(event) => event.stopPropagation()} onclick={(event) => event.stopPropagation()}>
+          <div class="tc-tolerant-advice" class:likely-safe={row.error.tolerantAdvice.safety === 'likely_safe'} class:caution={row.error.tolerantAdvice.safety === 'caution'} class:unlikely={row.error.tolerantAdvice.safety === 'unlikely_to_help'}>
             <span class="tc-tolerant-advice-badge">{row.error.tolerantAdvice.headline}:</span>
             <span class="muted">{row.error.tolerantAdvice.reason}</span>
           </div>

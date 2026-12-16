@@ -76,6 +76,11 @@ export type QueuePageRow = {
     sameCount: number;
     diagnostics: string | null;
     command: string | null;
+    tolerantAdvice?: {
+      safety: "likely_safe" | "caution" | "unlikely_to_help";
+      headline: string;
+      reason: string;
+    } | null;
   } | null;
 };
 
