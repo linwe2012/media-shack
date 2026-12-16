@@ -35,7 +35,7 @@
 - **Release-only local builds & tests (required):** Always pass `--release` for local `cargo check`, `cargo test`, `cargo build`, and `cargo run` commands (`scripts/dev-app.sh` also defaults to `--release`). Do not build a separate `target/debug/` tree — reuse `target/release/` for both installing and testing.
 
 ## Versioning, Tagging & GitHub Releases
-- **Get the repository owner’s explicit approval of the exact version before changing any version number or creating a release tag.** A fix, feature, push or general request for an update does not approve a version. When asked for an update, propose the next patch unless the owner explicitly chooses a different increment. Never bump a patch, minor or major version automatically.
+- **Only the patch number may advance automatically.** Routine fixes and features use the next patch on the latest release line without separate version approval. Changing the minor or major number requires the repository owner’s explicit permission.
 - Keep the three package manifests, workspace `Cargo.lock` and `src-tauri/tauri.conf.json` synchronized when releasing. Record candidate evidence in the [package sign-off matrix](TEST_PLAN.md#package-and-overnight-sign-off).
 - **Tagging & deleting bad releases:**
   - Tags (`v*`) trigger `.github/workflows/build.yml` to build `.dmg` / `.exe` installers and publish a GitHub Release.
@@ -45,9 +45,13 @@
 - **GitHub Actions workflow edits:** Pushing changes to `.github/workflows/*.yml` requires a token with `workflow` scope (`gh auth refresh -s workflow`) or SSH push access.
 
 ## Git Sync & Release Autonomy
-- Coordinate code changes and ordinary Git sync separately from releases. A commit or push does not authorize a version bump, tag, release trigger or publication. Apply the exact-version approval rule above even after a rejected push or a rebase.
-- Keep **one active release** across agents and CI. Agree on one coordinator and one owner-approved target, integrate the changes, and verify the candidate commit. Before tagging or publishing, confirm the target is still current and no earlier run can publish afterward. Stop superseded publication jobs when authorized, or wait for them to finish and recheck. Do not start a competing release, move an existing tag or invent a new version to resolve a conflict.
-- If `origin/main` advances, fetch it, reconcile changes, and re-verify the integrated commit before pushing. Recheck the approved release target and active runs before any release step.
+- **Before every tag**, the release owner must reread and apply the Versioning and Git Sync & Release Autonomy rules, including the parallel-agent handoff below.
+- Apply the patch-only rule even after a rejected push or a rebase. Ordinary Git sync is not itself a release; coordinate tagging and publication with the release owner.
+- Keep **one active release** across agents and CI, with one coordinator. Each candidate must include the newest release code plus the combined changes. Versions must increase monotonically. Never publish an earlier candidate after a newer one, move an existing tag or invent a version to resolve a conflict.
+- When one agent finishes and another has substantially more work ahead, the finished agent tags its verified changes immediately; the other agent pulls the latest changes and continues on top of them.
+- If a newer cumulative candidate is ready while an older release is pending, check actual progress. Let the older run finish first if it is within roughly two minutes of completion or genuinely about halfway through a typical ten-minute build or further along. Queue time is not build progress. Otherwise cancel the queued or early superseded run and replace it with the newer candidate. Confirm the older run has finished or stopped, including publication, before starting the newer release.
+- Push and tag the cumulative candidate first, then run the local release build and tests alongside GitHub CI on the **same combined commit**, not as a pre-tag gate. Verify the version follows the rule above, confirm the commit and check for competing publication jobs before tagging or publishing. Record which local and CI checks actually ran.
+- If `origin/main` advances, fetch it, reconcile changes, and re-verify the integrated commit before pushing. Recheck the release target and active runs before any release step.
 
 ## Host-Side Dev Executor & Release Watcher
 - **Sandboxed agents only:** If `cargo` or `gh` is unavailable in your shell, use the host-side allowlisted executor (`scripts/dev-executor.sh`, or `./scripts/dev-executor.sh -a` to also allow `release`). See `task_mode.md` and `scripts/DEV_EXECUTOR.md` for the multi-agent queue directories (`.dev-executor/requests/<id>.req`, `.dev-executor/readonly/<id>.req`, `.dev-executor/background/<id>.req` → `.dev-executor/responses/<id>.{state,log}`).
