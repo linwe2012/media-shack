@@ -1323,8 +1323,12 @@ impl Scheduler {
     ) -> bool {
         if job.output_mode == OutputMode::ReplaceOriginal {
             let src_path = PathBuf::from(&job.source_path);
-            if job.replace_behavior == ReplaceBehavior::KeepForComparison {
-                if !crate::platform::paths_refer_to_same_file(&src_path, final_dest)
+            // A byte match makes the encode reusable, not the authority to
+            // replace a second path. Keep the reused output for this exact
+            // job's explicit confirmation, including late/completed reuse.
+            if is_reuse || job.replace_behavior == ReplaceBehavior::KeepForComparison {
+                if !is_reuse
+                    && !crate::platform::paths_refer_to_same_file(&src_path, final_dest)
                     && !final_dest.exists()
                     && publish_staged_file(partial_path, final_dest, true)
                         == PublishOutcome::Published
@@ -1337,17 +1341,11 @@ impl Scheduler {
                     job.output_bytes = Some(output_bytes);
                     job.output_fingerprint = capture_file_identity_with_blake3(final_dest).ok();
                     job.full_decode_verified = full_decode_verified;
-                    if is_reuse {
-                        job.status_reason = Some(status_summary);
-                    }
                     job.error_stage = Some("confirm_replace".to_string());
-                    job.error_message = Some(if is_reuse {
-                        "Reused encoded output saved alongside original. Compare quality before removing original."
-                            .to_string()
-                    } else {
+                    job.error_message = Some(
                         "Encoded output saved alongside original. Compare quality before removing original."
-                            .to_string()
-                    });
+                            .to_string(),
+                    );
                     job.cleanup_outcome = CleanupOutcome::Pending;
                     if let Some(diag) = diagnostics {
                         job.diagnostics = Some(diag.to_string());
@@ -1369,7 +1367,7 @@ impl Scheduler {
                 }
                 job.error_stage = Some("confirm_replace".to_string());
                 job.error_message = Some(if is_reuse {
-                    "Reused verified encode. Compare Original vs Encoded before replacing (staged file preserved)."
+                    "Reused encode is staged. Review this exact original path before replacing it; other copies have not been changed by this action."
                         .to_string()
                 } else {
                     "Encoded & verified. Compare Original vs Encoded before replacing (staged file preserved)."
@@ -2474,7 +2472,7 @@ mod duplicate_reuse_tests {
     }
 
     #[test]
-    fn fan_out_replaces_all_duplicate_copies_without_reencoding() {
+    fn fan_out_stages_duplicate_for_exact_path_review_without_reencoding() {
         let dir = std::env::temp_dir().join(format!("ms-dup-fanout-{}", Uuid::new_v4()));
         let dir_a = dir.join("a");
         let dir_b = dir.join("b");
@@ -2550,12 +2548,18 @@ mod duplicate_reuse_tests {
         );
 
         let after_b = db.get_job("job-b").unwrap().unwrap();
-        assert_eq!(after_b.status, JobStatus::Completed);
+        assert_eq!(after_b.status, JobStatus::NeedsAttention);
+        assert_eq!(after_b.error_stage.as_deref(), Some("confirm_replace"));
         assert_eq!(
             after_b.status_reason.as_deref(),
             Some("Reused encode from clip.mkv")
         );
-        assert_eq!(std::fs::read(&src_b).unwrap(), encoded_payload);
+        assert_eq!(std::fs::read(&src_b).unwrap(), same_payload);
+        assert_eq!(
+            std::fs::read(after_b.staged_path.as_ref().unwrap()).unwrap(),
+            encoded_payload
+        );
+        assert_eq!(std::fs::read(&src_a).unwrap(), encoded_payload);
 
         let after_c = db.get_job("job-c").unwrap().unwrap();
         assert_eq!(after_c.status, JobStatus::Ready);
@@ -2689,6 +2693,74 @@ mod duplicate_reuse_tests {
             Some("Reused encode from one.mp4")
         );
         assert_eq!(std::fs::read(&dst_b).unwrap(), encoded_payload);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn try_reuse_completed_duplicate_encode_stages_late_replace_for_exact_path_review() {
+        let dir = std::env::temp_dir().join(format!("ms-dup-reuse-replace-{}", Uuid::new_v4()));
+        let src_dir = dir.join("src");
+        let out_dir = dir.join("out");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let db = Database::open(&dir).unwrap();
+        let sched = Scheduler::new(db.clone());
+        let mut queue = db.list_queues().unwrap().remove(0);
+        queue.destination_root = Some(out_dir.to_string_lossy().to_string());
+        db.upsert_queue(&queue).unwrap();
+
+        let same_payload = vec![0x77u8; 4096];
+        let encoded_payload = b"encoded-template-output".to_vec();
+
+        let src_a = src_dir.join("one.mp4");
+        let src_b = src_dir.join("two.mp4");
+        let dst_a = out_dir.join("one.hevc.mkv");
+        let dst_b = src_b.clone();
+        std::fs::write(&src_a, &same_payload).unwrap();
+        std::fs::write(&src_b, &same_payload).unwrap();
+        std::fs::write(&dst_a, &encoded_payload).unwrap();
+
+        let mut primary = make_job(
+            &queue.id,
+            "job-1",
+            0,
+            &src_a,
+            &dst_a,
+            OutputMode::TemplateFolder,
+            JobStatus::Completed,
+        );
+        primary.output_bytes = Some(encoded_payload.len() as u64);
+        primary.output_fingerprint = capture_file_identity(&dst_a).ok();
+        primary.full_decode_verified = true;
+
+        let mut late_dup = make_job(
+            &queue.id,
+            "job-2",
+            1,
+            &src_b,
+            &dst_b,
+            OutputMode::ReplaceOriginal,
+            JobStatus::Probing,
+        );
+        db.upsert_job(&primary).unwrap();
+        db.upsert_job(&late_dup).unwrap();
+
+        assert!(sched.try_reuse_completed_duplicate_encode(&queue, &mut late_dup, None, None));
+        let after = db.get_job("job-2").unwrap().unwrap();
+        assert_eq!(after.status, JobStatus::NeedsAttention);
+        assert_eq!(after.error_stage.as_deref(), Some("confirm_replace"));
+        assert_eq!(
+            after.status_reason.as_deref(),
+            Some("Reused encode from one.mp4")
+        );
+        assert_eq!(std::fs::read(&dst_b).unwrap(), same_payload);
+        assert_eq!(std::fs::read(&src_a).unwrap(), same_payload);
+        assert_eq!(
+            std::fs::read(after.staged_path.as_ref().unwrap()).unwrap(),
+            encoded_payload
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
