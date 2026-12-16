@@ -2139,7 +2139,7 @@ impl AppService {
                     active: true,
                 });
             };
-            let identity = crate::queue_rescan::reconcile_queue_rescan_identities_with_skips(
+            let mut identity = crate::queue_rescan::reconcile_queue_rescan(
                 &self.scheduler.db,
                 queue_id,
                 &dedup_roots,
@@ -2148,6 +2148,7 @@ impl AppService {
                 None,
                 Some(&identity_progress),
                 skipped_paths.as_slice(),
+                true,
             )?;
             skipped_paths.extend_refs(identity.skipped_paths.iter());
             if cancel_flag.load(Ordering::Relaxed) {
@@ -2334,13 +2335,8 @@ impl AppService {
                     completed_at: None,
                 });
             }
-            if !new_jobs.is_empty() {
-                if cancel_flag.load(Ordering::Relaxed) {
-                    return Err("Rescan canceled.".to_string());
-                }
-                self.scheduler.db.upsert_jobs_batch(&new_jobs)?;
-            }
-            let mut reprobed_stale = 0usize;
+            let added_count = new_jobs.len().saturating_sub(modified_count);
+            let mut refreshed_jobs = Vec::new();
             if !identity.stale_probe_job_ids.is_empty() {
                 if cancel_flag.load(Ordering::Relaxed) {
                     return Err("Rescan canceled.".to_string());
@@ -2401,20 +2397,24 @@ impl AppService {
                             }
                         })
                         .collect();
-                    reprobed_stale = refreshed.len();
-                    if !refreshed.is_empty() {
-                        self.scheduler.db.upsert_jobs_batch(&refreshed)?;
-                    }
+                    refreshed_jobs = refreshed;
                 }
             }
+            let reprobed_stale = refreshed_jobs.len();
+            new_jobs.extend(refreshed_jobs);
+            let removed = self.scheduler.db.commit_rescan_rows(
+                &existing_rows, &identity.pruned_missing_job_ids, &new_jobs, cancel_flag,
+            )?;
+            identity.preserved_missing_job_ids.extend(
+                identity.pruned_missing_job_ids.difference(&removed).cloned(),
+            );
             let _ = self
                 .scheduler
                 .db
                 .upsert_dir_scan_cache(queue_id, &updated_dirs);
             self.scheduler.emit_snapshot_changed();
 
-            let added_count = new_jobs.len().saturating_sub(modified_count);
-            let removed_count = identity.pruned_missing_job_ids.len();
+            let removed_count = removed.len();
             on_progress(&RescanProgressEvent {
                 queue_id: queue_id.to_string(),
                 root_path: dedup_roots.first().map(|p| p.to_string_lossy().to_string()),

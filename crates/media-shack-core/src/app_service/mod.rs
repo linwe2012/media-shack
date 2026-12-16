@@ -508,6 +508,40 @@ mod tests {
         .expect("commit");
 
         std::fs::remove_file(&gone_file).expect("delete gone");
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let canceled = svc.delta_rescan_tab_source_with_control(&q.id, None, &cancel, |event| {
+            if event.stage == "Probing changed videos" {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        assert!(canceled.is_err(), "the Stop request should cancel the rescan");
+        assert!(svc.scheduler.db.get_job(&imported[1].id).unwrap().is_some(),
+            "canceling before commit must not prune the deleted source's row");
+
+        let staging = media_dir.join("review-output.mkv");
+        std::fs::write(&staging, b"synthetic staged output").unwrap();
+        let mut staged_job = svc.scheduler.db.get_job(&imported[1].id).unwrap().unwrap();
+        staged_job.status = JobStatus::BelowSavingsTarget;
+        svc.scheduler.db.upsert_job(&staged_job).unwrap();
+        let stage_path = staging.to_string_lossy().into_owned();
+        svc.scheduler.db.save_publish_intent(
+            "rescan-staged", &staged_job.id, "synthetic-attempt", &stage_path,
+            "synthetic-volume", "synthetic-file", 23, &staged_job.destination_path,
+        ).unwrap();
+        svc.scheduler.db.update_publish_intent_state("rescan-staged", "awaiting_confirmation", None).unwrap();
+        let preserved = svc.delta_rescan_tab_source(&q.id, None).unwrap();
+        assert_eq!(preserved.removed, 0);
+        assert!(preserved.preserved_missing_job_ids.contains(&staged_job.id));
+        assert_eq!(svc.scheduler.db.get_job(&staged_job.id).unwrap().unwrap().staged_path,
+            Some(stage_path));
+        assert!(staging.exists());
+
+        // Simulate separately resolving/discarding the staged output before
+        // testing retirement of the now-unneeded queue row.
+        svc.scheduler.db.update_publish_intent_state("rescan-staged", "canceled", None).unwrap();
+        staged_job.status = JobStatus::Listed;
+        svc.scheduler.db.upsert_job(&staged_job).unwrap();
+        std::fs::remove_file(&staging).unwrap();
         let report = svc
             .delta_rescan_tab(&q.id)
             .expect("rescan should succeed when tracked file was deleted");

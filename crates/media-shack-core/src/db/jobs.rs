@@ -1803,6 +1803,47 @@ impl Database {
         tx.commit().map_err(err)
     }
 
+    pub(crate) fn commit_rescan_rows(
+        &self,
+        existing: &[JobRecord],
+        prune: &HashSet<String>,
+        upsert: &[JobRecord],
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<HashSet<String>, String> {
+        use std::sync::atomic::Ordering;
+        let mut removed = HashSet::new();
+        {
+            let mut conn = self.lock_conn()?;
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            {
+                let mut stmt = tx.prepare(
+                    "DELETE FROM jobs WHERE id = ?1 AND source_path = ?2
+                       AND status = ?3 AND destination_path = ?4
+                       AND NOT EXISTS (SELECT 1 FROM publish_intents pi WHERE pi.job_id = jobs.id
+                            AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation'))
+                       AND NOT EXISTS (SELECT 1 FROM job_attempts ja WHERE ja.job_id = jobs.id
+                            AND ja.status = 'encoded')",
+                ).map_err(|e| e.to_string())?;
+                for job in existing.iter().filter(|job| prune.contains(&job.id)) {
+                    if stmt.execute(params![job.id, job.source_path, job.status.as_str(), job.destination_path])
+                        .map_err(|e| e.to_string())? != 0
+                    {
+                        removed.insert(job.id.clone());
+                    }
+                }
+            }
+            Self::upsert_jobs_in(&tx, upsert)?;
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Rescan canceled.".to_string());
+            }
+            tx.commit().map_err(|e| e.to_string())?;
+        }
+        for id in &removed {
+            let _ = crate::cache::purge_owner(self, "job", id);
+        }
+        Ok(removed)
+    }
+
     pub fn delete_jobs_batch(&self, job_ids: &[String]) -> Result<(), String> {
         if job_ids.is_empty() {
             return Ok(());

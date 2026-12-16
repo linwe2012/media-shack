@@ -161,6 +161,21 @@ pub fn reconcile_queue_rescan_identities_with_skips(
     status: Option<&(dyn Fn(&RescanIdentityProgress) + Sync)>,
     skipped_paths: &[PathBuf],
 ) -> Result<QueueRescanIdentityReport, String> {
+    reconcile_queue_rescan(db, queue_id, scanned_roots, discovered_paths, cancel_flag, progress, status, skipped_paths, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reconcile_queue_rescan(
+    db: &Database,
+    queue_id: &str,
+    scanned_roots: &[PathBuf],
+    discovered_paths: &[PathBuf],
+    cancel_flag: Option<&AtomicBool>,
+    progress: Option<&(dyn Fn(u64, u64) + Sync)>,
+    status: Option<&(dyn Fn(&RescanIdentityProgress) + Sync)>,
+    skipped_paths: &[PathBuf],
+    defer_pruning: bool,
+) -> Result<QueueRescanIdentityReport, String> {
     let jobs = db.list_jobs_for_queue(queue_id)?;
     let all_jobs = db.list_all_jobs()?;
     let mut report = QueueRescanIdentityReport::default();
@@ -960,6 +975,26 @@ pub fn reconcile_queue_rescan_identities_with_skips(
             continue;
         }
         let (old_path, source_group, _) = &displaced_groups[idx];
+        let mut explicit_location = false;
+        for job in &source_group.jobs {
+            if job.output_mode == crate::models::OutputMode::ReplaceOriginal
+                || job.destination_path == job.source_path
+                || job_has_staged_work(job)
+                || db.get_latest_publish_intent_for_job(&job.id)?.is_some_and(|intent| {
+                    matches!(intent.state.as_str(), "pending" | "failed" | "needs_attention" | "awaiting_confirmation")
+                })
+            {
+                explicit_location = true;
+                break;
+            }
+        }
+        if explicit_location {
+            // Equal bytes do not authorize moving a replacement or its staged
+            // output to a different pathname. Leave the old reference for review.
+            report.preserved_missing_job_ids.extend(source_group.jobs.iter().map(|job| job.id.clone()));
+            resolved_displaced[idx] = true;
+            continue;
+        }
         relink_displaced_group(
             old_path,
             source_group,
@@ -1212,7 +1247,7 @@ pub fn reconcile_queue_rescan_identities_with_skips(
     let mut ids_to_delete: Vec<String> = Vec::new();
     for jid in prunable_ids {
         match db.get_job(&jid)? {
-            Some(current_job) if is_active(&current_job.status) => {
+            Some(current_job) if is_active(&current_job.status) || job_has_staged_work(&current_job) => {
                 report.preserved_missing_job_ids.insert(jid);
             }
             Some(_) => {
@@ -1225,9 +1260,14 @@ pub fn reconcile_queue_rescan_identities_with_skips(
         if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             return Err("Canceled while reconciling rescan identities.".to_string());
         }
-        db.delete_jobs_batch(&ids_to_delete)?;
-        for jid in ids_to_delete {
-            report.pruned_missing_job_ids.insert(jid);
+        if defer_pruning {
+            report.pruned_missing_job_ids.extend(ids_to_delete);
+        } else {
+            let proposed: HashSet<_> = ids_to_delete.into_iter().collect();
+            let never_cancel = AtomicBool::new(false);
+            let removed = db.commit_rescan_rows(&jobs, &proposed, &[], cancel_flag.unwrap_or(&never_cancel))?;
+            report.preserved_missing_job_ids.extend(proposed.difference(&removed).cloned());
+            report.pruned_missing_job_ids.extend(removed);
         }
     }
 
@@ -1574,12 +1614,18 @@ fn native_and_metadata_match(a: &SourceFingerprint, b: &SourceFingerprint) -> bo
         && a.head_hash == b.head_hash
 }
 
+fn job_has_staged_work(job: &JobRecord) -> bool {
+    // Keep the reference even if the staging device is temporarily unavailable.
+    job.status == JobStatus::BelowSavingsTarget
+        || job.staged_path.as_deref().is_some_and(|path| !path.is_empty())
+}
+
 fn job_has_existing_output(job: &JobRecord, skipped_keys: &HashSet<String>) -> bool {
-    job.status == JobStatus::Completed
+    job_has_staged_work(job) || (job.status == JobStatus::Completed
         && !job.destination_path.is_empty()
         && job.destination_path != job.source_path
         && !path_is_under_skipped(Path::new(&job.destination_path), skipped_keys)
-        && Path::new(&job.destination_path).exists()
+        && Path::new(&job.destination_path).exists())
 }
 
 fn is_active(status: &JobStatus) -> bool {
@@ -2775,6 +2821,31 @@ mod tests {
         assert_eq!(loaded_a.status_reason.as_deref(), Some("history A"));
         assert_eq!(loaded_b.source_path, crate::catalog::normalize_display_path(&a));
         assert_eq!(loaded_b.status_reason.as_deref(), Some("history B"));
+    }
+
+    #[test]
+    fn content_only_match_cannot_retarget_a_replace_job() {
+        let (temp, db, queue_id) = db();
+        let root = temp.path().join("media");
+        std::fs::create_dir_all(&root).unwrap();
+        let old = root.join("original.mp4");
+        let copy = root.join("other-copy.mp4");
+        std::fs::write(&old, b"synthetic bytes").unwrap();
+        std::fs::copy(&old, &copy).unwrap();
+        let fingerprint = capture_file_identity_with_hash_cache(&db, &old, None, None).unwrap();
+        let mut row = job(&queue_id, &old, fingerprint, JobStatus::Listed);
+        row.output_mode = OutputMode::ReplaceOriginal;
+        row.destination_path = crate::catalog::normalize_display_path(&old);
+        db.upsert_job(&row).unwrap();
+        std::fs::remove_file(&old).unwrap();
+        let report = reconcile_queue_rescan_identities(
+            &db, &queue_id, &[root], &[copy.clone()], None, None,
+        ).unwrap();
+        assert!(report.preserved_missing_job_ids.contains(&row.id));
+        assert!(!report.suppress_new_import_paths.contains(&crate::catalog::normalize_display_path(&copy)));
+        let kept = db.get_job(&row.id).unwrap().unwrap();
+        assert_eq!(kept.destination_path, row.destination_path);
+        assert!(copy.exists());
     }
 
     #[test]

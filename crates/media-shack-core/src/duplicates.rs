@@ -381,6 +381,49 @@ pub fn detect_exact_duplicates_with_progress_controlled(
     Ok((exact_groups, bytes_hashed.load(Ordering::Relaxed)))
 }
 
+/// An exact group is stored as a star, not as all pairwise edges. If its
+/// pivot disappears, preserve the relation between the known surviving copies.
+pub(crate) fn reanchor_retired_exact_members(
+    tx: &rusqlite::Transaction<'_>,
+    retired: &[String],
+    now: i64,
+) -> Result<(), String> {
+    let err = |e: rusqlite::Error| e.to_string();
+    let mut neighbors = tx.prepare(
+        "SELECT DISTINCT peer.file_key, peer.blake3_hash, peer.volume_id, peer.os_file_id
+         FROM similarity_edges edge
+         JOIN media_files lost ON lost.file_key = ?1
+         JOIN media_files peer ON peer.file_key =
+             CASE WHEN edge.file_key_a = ?1 THEN edge.file_key_b ELSE edge.file_key_a END
+         WHERE (edge.file_key_a = ?1 OR edge.file_key_b = ?1)
+           AND edge.match_kind = 'exact' AND edge.review_status != 'dismissed'
+           AND peer.blake3_hash = lost.blake3_hash AND peer.size_bytes = lost.size_bytes
+           AND EXISTS (SELECT 1 FROM file_locations WHERE file_key = peer.file_key AND is_current = 1)
+         ORDER BY peer.file_key",
+    ).map_err(err)?;
+    let mut insert = tx.prepare(
+        "INSERT INTO similarity_edges
+            (id, file_key_a, file_key_b, match_kind, confidence, details_json, created_at)
+         VALUES (?1, ?2, ?3, 'exact', 1.0, ?4, ?5)
+         ON CONFLICT(file_key_a, file_key_b, match_kind) DO NOTHING",
+    ).map_err(err)?;
+    for key in retired {
+        let members = neighbors.query_map(params![key], |row| Ok((
+            row.get::<_, String>(0)?, row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?, row.get::<_, String>(3)?,
+        ))).map_err(err)?.collect::<Result<Vec<_>, _>>().map_err(err)?;
+        let Some((anchor, hash, volume, file)) = members.first() else { continue };
+        for (peer, _, peer_volume, peer_file) in &members[1..] {
+            let details = serde_json::json!({
+                "blake3": hash,
+                "hard_linked": volume == peer_volume && file == peer_file,
+            }).to_string();
+            insert.execute(params![Uuid::new_v4().to_string(), anchor, peer, details, now]).map_err(err)?;
+        }
+    }
+    Ok(())
+}
+
 /// Re-stat online catalog entries before reusing cached exact hashes. If a file's
 /// native identity or metadata changed since the last catalog scan, refresh its
 /// cheap head/tail signature and invalidate byte-derived duplicate caches/edges.

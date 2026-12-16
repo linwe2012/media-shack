@@ -1397,6 +1397,7 @@ pub fn scan_library_root(
             }
         }
         retired_file_keys.sort_unstable();
+        crate::duplicates::reanchor_retired_exact_members(&tx, &retired_file_keys, now)?;
         if cancel_flag.load(Ordering::Relaxed) {
             marked_offline = 0; // Transaction rolls back on drop.
             retired_file_keys.clear();
@@ -2815,7 +2816,7 @@ pub fn start_catalog_reconciler(
             let fp = ffprobe_provider();
             if let Ok(roots) = list_library_roots(&db) {
                 for r in roots {
-                    if r.is_enabled && Path::new(&r.path).exists() {
+                    if r.is_enabled {
                         let _ =
                             scan_library_root(&db, &r.id, fp.as_deref(), Some(1), &cancel, None);
                     }
@@ -3221,6 +3222,38 @@ mod tests {
         assert_eq!(db.lock_conn().unwrap().query_row(
             "SELECT COUNT(*) FROM file_locations WHERE is_current = 0", [], |row| row.get::<_,i64>(0)
         ).unwrap(), 2);
+    }
+
+    #[test]
+    fn rescan_reanchors_the_two_survivors_of_a_deleted_exact_pivot() {
+        let dir = tempfile::tempdir().unwrap();
+        for file in ["copy-a.mp4", "copy-b.mp4", "copy-c.mp4"] {
+            std::fs::write(dir.path().join(file), b"same synthetic video").unwrap();
+        }
+        let db = Database::in_memory().unwrap();
+        let root = add_library_root(&db, dir.path(), None, true, vec![], false, 0).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let scan = || scan_library_root(&db, &root.id, None, Some(0), &cancel, None).unwrap();
+        scan();
+        crate::duplicates::detect_exact_duplicates(&db, false, 2, &cancel).unwrap();
+        let groups = crate::duplicates::list_duplicate_groups(&db, Some("exact")).unwrap();
+        let edges = &groups[0].edges;
+        assert_eq!(edges.len(), 2);
+        let pivot = [&edges[0].file_key_a, &edges[0].file_key_b]
+            .into_iter().find(|key| **key == edges[1].file_key_a || **key == edges[1].file_key_b)
+            .unwrap();
+        let path = get_current_path_for_file(&db, pivot).unwrap().unwrap();
+        std::fs::remove_file(path).unwrap();
+        scan();
+        let groups = crate::duplicates::list_duplicate_groups(&db, Some("exact")).unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].members.len(), 2);
+        let remaining = query_catalog(&db, &CatalogFilter { only_duplicates: true, ..Default::default() }).unwrap();
+        assert_eq!(remaining.total_count, 2);
+        assert!(remaining.items.iter().all(|item| item.duplicate_group_count == 1));
+        crate::duplicates::dismiss_similarity_edge(&db, &groups[0].edges[0].id).unwrap();
+        scan();
+        assert!(crate::duplicates::list_duplicate_groups(&db, Some("exact")).unwrap().is_empty());
     }
 
     fn temp_catalog_dir(tag: &str) -> PathBuf {

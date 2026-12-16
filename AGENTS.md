@@ -6,6 +6,8 @@
 >
 > **Required for design and workflow reviews:** Read [Design Documents for AI-Assisted Development](./docs/design-review.md). Trace each consequential behavior and hard gate to an approved decision, then verify the user-visible outcome and recovery path across GPUI, Tauri and the shared core. Report untested paths explicitly.
 >
+> **Rescan, relocation and replacement:** Read the [content and location contract](./docs/rescan-contract.md) before changing how jobs, scans or file actions resolve paths.
+
 > **Sandboxed / Task-Mode Agents Only:** If your shell cannot run `cargo`, `gh`, or `git push` directly on the host, read [`task_mode.md`](./task_mode.md) for the `.dev-executor` host-runner workflow and multi-agent coordination rules. If you already have direct host shell access (e.g., Antigravity or a local CLI agent), **skip `task_mode.md`** and run commands directly.
 
 > **Before parity or deduplication changes:** check the [Intentional Design Differences registry](./UI_UX_GUIDELINES.md#intentional-design-differences-parity-exceptions). Preserve approved presentation differences while reusing behavioral logic and shared primitives.
