@@ -322,6 +322,8 @@ pub fn build_mock_job(
         status,
         status_reason: None,
         probe: Some(probe),
+        original_probe: None,
+        original_source_path: None,
         plan: None,
         input_bytes,
         output_bytes,
