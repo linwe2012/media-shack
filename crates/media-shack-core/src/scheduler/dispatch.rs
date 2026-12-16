@@ -1170,20 +1170,31 @@ impl Scheduler {
             return;
         }
 
+        let mut verification_override_reason: Option<String> = None;
         if !report.passed && review.is_none() {
-            job.status_reason = None;
-            job.full_decode_verified = false;
-            job.cleanup_outcome = CleanupOutcome::Kept;
-            let _ = std::fs::remove_file(partial_path);
-            let _ = std::fs::remove_dir(staging_dir);
-            self.mark_job_failed(
-                queue,
-                job,
-                "verifying",
-                &format!("{}: {}", report.summary, report.details),
-                diagnostics,
-            );
-            return;
+            let is_overridable_warning = job.recipe.tolerant_decode
+                && report.output_bytes > 0
+                && partial_path.is_file()
+                && (report.details.contains("Video coverage check failed")
+                    || report.details.contains("Incomplete moving-video coverage")
+                    || report.details.contains("Duration mismatch"));
+            if is_overridable_warning {
+                verification_override_reason = Some(format!("{}: {}", report.summary, report.details));
+            } else {
+                job.status_reason = None;
+                job.full_decode_verified = false;
+                job.cleanup_outcome = CleanupOutcome::Kept;
+                let _ = std::fs::remove_file(partial_path);
+                let _ = std::fs::remove_dir(staging_dir);
+                self.mark_job_failed(
+                    queue,
+                    job,
+                    "verifying",
+                    &format!("{}: {}", report.summary, report.details),
+                    diagnostics,
+                );
+                return;
+            }
         }
 
         // Minimum size reduction check (evaluated after verification and before publication)
@@ -1246,13 +1257,16 @@ impl Scheduler {
 
         let intent_id = Uuid::new_v4().to_string();
         let mut final_dest = PathBuf::from(&job.destination_path);
-        let copy_review = if review.is_none() && job.output_mode == OutputMode::ReplaceOriginal {
+        let copy_review = if review.is_none()
+            && verification_override_reason.is_none()
+            && job.output_mode == OutputMode::ReplaceOriginal
+        {
             crate::queue_ops::copy_review::needs_copy_review(self, job)
         } else {
             Ok(false)
         };
         let defer_to_copy_review = !matches!(&copy_review, Ok(false));
-        let initial_state = if review.is_some() {
+        let initial_state = if review.is_some() || verification_override_reason.is_some() {
             "needs_attention"
         } else if defer_to_copy_review {
             "awaiting_exact_path_review"
@@ -1290,6 +1304,27 @@ impl Scheduler {
             job.updated_at = Utc::now().timestamp();
             if let Err(e) = self.upsert_job_with_retry(job) {
                 eprintln!("[scheduler::dispatch] failed to persist pre-review job {}: {e}", job.id);
+            }
+            self.emit_snapshot_changed();
+            return;
+        }
+
+        if let Some(reason) = verification_override_reason {
+            let message = format!("{reason}. Staged output preserved — inspect it and click Resolve / Save… to override and use it, or Discard.");
+            job.status = JobStatus::NeedsAttention;
+            job.cleanup_outcome = CleanupOutcome::Kept;
+            job.full_decode_verified = false;
+            job.staged_path = Some(partial_path.to_string_lossy().into_owned());
+            job.staged_bytes = Some(report.output_bytes);
+            job.output_bytes = Some(report.output_bytes);
+            job.status_reason = Some(message.clone());
+            job.error_message = Some(message);
+            job.error_stage = Some("verification_override".into());
+            job.diagnostics = Some(diagnostics.into());
+            job.updated_at = Utc::now().timestamp();
+            if let Err(e) = self.upsert_job_with_retry(job) {
+                eprintln!("[scheduler::dispatch] failed to persist verification_override job {}: {e}", job.id);
+                self.mark_publish_intent_needs_attention(&intent_id, "verification_override upsert failure");
             }
             self.emit_snapshot_changed();
             return;

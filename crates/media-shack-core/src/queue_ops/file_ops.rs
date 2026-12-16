@@ -292,7 +292,9 @@ pub fn execute_single_job_resolution(
         });
         job.cleanup_policy = CleanupPolicy::KeepOriginals;
         job.consent_id = None;
-    } else if crate::verify::needs_coverage(&job) {
+    } else if crate::verify::needs_coverage(&job)
+        && job.error_stage.as_deref() != Some("verification_override")
+    {
         let output = match action {
             "confirm_delete_original" | "mark_completed_manual" => &final_dest,
             _ => staged_str.as_deref().map(Path::new).filter(|p| p.is_file()).unwrap_or(&final_dest),

@@ -316,14 +316,35 @@ fn compare(
                 pos == b.len() || b[pos] > target + 125_000
             })
         };
-        if uncovered(&src.video, &out.video, o0 - s0)
-            || uncovered(&out.video, &src.video, s0 - o0)
-            || (last - out_last).abs() > 250_000
-            || src.video.len().saturating_sub(out.video.len()) > (src.video.len() / 200).max(1)
-        {
-            return Err(format!("Incomplete moving-video coverage ({counts}); audio/container duration alone is not sufficient"));
+        let src_span = last - s0;
+        let span_diff = (last - out_last).abs();
+        let missing_pkts = src.video.len().saturating_sub(out.video.len());
+        let strict_ok = !uncovered(&src.video, &out.video, o0 - s0)
+            && !uncovered(&out.video, &src.video, s0 - o0)
+            && span_diff <= 250_000
+            && missing_pkts <= (src.video.len() / 200).max(1);
+        if strict_ok {
+            return Ok(None);
         }
-        return Ok(None);
+        // Tolerant decode commonly skips a few seconds of corrupt leading NALs
+        // before the first clean keyframe (shifting output timestamps by the
+        // skipped pre-roll under `-avoid_negative_ts make_zero`) or a truncated
+        // final GOP. Allow small boundary losses (<= 5s and <= 1% of duration,
+        // with <= 2% packet loss) when all output frames still map cleanly onto
+        // the source timeline.
+        let small_boundary_loss = src_span > 30_000_000
+            && span_diff <= 5_000_000
+            && (span_diff as f64 / src_span as f64) <= 0.01
+            && missing_pkts <= (src.video.len() / 50).max(150);
+        if small_boundary_loss {
+            let tail_shift = (last - *out.video.last().unwrap()) - (s0 - o0);
+            let out_aligned = !uncovered(&out.video, &src.video, s0 - o0)
+                || !uncovered(&out.video, &src.video, s0 - o0 + tail_shift);
+            if out_aligned {
+                return Ok(None);
+            }
+        }
+        return Err(format!("Incomplete moving-video coverage ({counts}); audio/container duration alone is not sufficient"));
     }
 
     // Indeo5 AVI has one picture per non-null packet (2-byte null/repeat
@@ -612,6 +633,18 @@ mod tests {
             vec![167_000_000, 168_000_000, 169_000_000]
         );
         assert!(compare(&src, &out, false).is_err());
+    }
+
+    #[test]
+    fn tolerant_decode_small_leading_loss_passes_coverage() {
+        // 29-minute 24fps video (~41,986 frames) where tolerant decode skips 3s (72 frames) of corrupt leading NALs
+        // and `-avoid_negative_ts make_zero` shifts the output start back to 0.
+        let frame_us = 41_667i64;
+        let total = 41_986usize;
+        let skipped = 72usize;
+        let src = timeline_of((0..total).map(|i| i as i64 * frame_us));
+        let out = timeline_of((0..(total - skipped)).map(|i| i as i64 * frame_us));
+        assert_eq!(compare(&src, &out, false), Ok(None));
     }
 
     #[test]
