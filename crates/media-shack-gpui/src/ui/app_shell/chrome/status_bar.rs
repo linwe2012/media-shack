@@ -623,7 +623,7 @@ impl MediaShackApp {
                             .tooltip(shell_tooltip("Open Settings Tab (Theme, Updates, FFmpeg, Privacy)"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.settings.settings_tab_mounted = true;
-                                this.settings.settings_open = true;
+                                this.open_settings_and_refresh_review(cx);
                                 this.library_view_active = false;
                                 cx.notify();
                             }))

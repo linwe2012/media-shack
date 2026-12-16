@@ -101,7 +101,7 @@ pub(super) fn build_palette_actions(query: &str) -> Vec<PaletteAction> {
             keywords: "preferences theme updates ffmpeg privacy",
             shortcut: "",
             run: |app, _w, cx| {
-                app.settings.settings_open = true;
+                app.open_settings_and_refresh_review(cx);
                 app.library_view_active = false;
                 app.notify_settings_view(cx);
                 cx.notify();
@@ -366,7 +366,7 @@ pub(super) fn build_palette_actions(query: &str) -> Vec<PaletteAction> {
             keywords: "release version github download",
             shortcut: "",
             run: |app, _w, cx| {
-                app.settings.settings_open = true;
+                app.open_settings_and_refresh_review(cx);
                 app.library_view_active = false;
                 app.trigger_update_check(cx);
             },

@@ -7,12 +7,12 @@ use super::{file_identity_for_cache, OcrDetectionRecord};
 use crate::analysis::{apply_no_window, extract_sampled_frames, SamplingMode};
 use crate::catalog::to_long_fs_path;
 use crate::db::Database;
-use crate::organize::assign_tags_bulk;
+use crate::organize::{assign_tag_tx, create_or_get_tag_id_locked};
 use chrono::Utc;
 use regex::Regex;
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -377,52 +377,7 @@ pub fn list_ocr_detections_for_file(
     db: &Database,
     file_key: &str,
 ) -> Result<Vec<OcrDetectionRecord>, String> {
-    let conn = db.lock_conn()?;
-    let mut stmt = conn
-        .prepare(
-            "SELECT o.id, o.file_key, COALESCE(fl.path, ''), o.raw_text, o.normalized_text,
-                    o.confidence, o.timestamp_secs, o.bbox_json, o.frequency, o.classification, o.review_status
-             FROM ocr_detections o
-             LEFT JOIN file_locations fl ON fl.file_key = o.file_key AND fl.is_current = 1
-             WHERE o.file_key = ?1
-             ORDER BY o.frequency DESC, o.confidence DESC",
-        )
-        .map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map(params![file_key], |r| {
-            let raw: String = r.get(3)?;
-            let norm_stored: String = r.get(4)?;
-            let norm = strip_subtitle_markup(&norm_stored);
-            let cls: String = r.get(9)?;
-            let conf: f64 = r.get(5)?;
-            let suggested = if cls == "watermark"
-                && !raw.starts_with("[persistent_overlay")
-                && conf >= 0.65
-                && !norm.is_empty()
-            {
-                Some(format!("creator:{}", norm.trim_start_matches('@')))
-            } else {
-                None
-            };
-            Ok(OcrDetectionRecord {
-                id: r.get(0)?,
-                file_key: r.get(1)?,
-                path: r.get(2)?,
-                raw_text: raw,
-                normalized_text: norm,
-                confidence: conf,
-                timestamp_secs: r.get(6)?,
-                bbox_json: r.get(7)?,
-                frequency: r.get(8)?,
-                classification: cls,
-                review_status: r.get(10)?,
-                suggested_creator_tag: suggested,
-            })
-        })
-        .map_err(|e| e.to_string())?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())?;
-    Ok(rows)
+    list_ocr_detections_for_keys(db, &[file_key])
 }
 
 pub fn run_ocr_and_watermark_analysis(
@@ -577,16 +532,7 @@ pub fn run_ocr_and_watermark_analysis(
         };
 
         // Never fabricate creator names when no reliable evidence exists
-        let suggested_creator_tag = if classification == "watermark"
-            && !raw.starts_with("[persistent_overlay")
-            && conf >= 0.65
-            && norm.len() >= 2
-            && norm.len() <= 40
-        {
-            Some(format!("creator:{}", norm.trim_start_matches('@')))
-        } else {
-            None
-        };
+        let suggested_creator_tag = creator_suggestion(classification, &raw, conf, &norm);
 
         let id = Uuid::new_v4().to_string();
         let bbox_s = bbox.to_string();
@@ -761,41 +707,46 @@ fn detect_persistent_corner_overlay(
     best
 }
 
-pub fn list_ocr_detections(
-    db: &Database,
-    review_status: Option<&str>,
+fn creator_suggestion(
+    classification: &str,
+    raw: &str,
+    confidence: f64,
+    norm: &str,
+) -> Option<String> {
+    let creator = norm.trim_start_matches('@').trim();
+    (classification == "watermark"
+        && !raw.starts_with("[persistent_overlay")
+        && confidence >= 0.65
+        && (2..=40).contains(&norm.len())
+        && !creator.is_empty())
+    .then(|| format!("creator:{creator}"))
+}
+
+// Never join one detection into multiple receipts when a file has multiple locations.
+// Predicates below are fixed SQL fragments; all identifiers and statuses are bound.
+fn read_ocr_rows(
+    conn: &rusqlite::Connection,
+    predicate: &str,
+    args: impl rusqlite::Params,
 ) -> Result<Vec<OcrDetectionRecord>, String> {
-    let conn = db.lock_conn()?;
-    let sql = if review_status.is_some() {
-        "SELECT o.id, o.file_key, COALESCE(fl.path, ''), o.raw_text, o.normalized_text,
-                o.confidence, o.timestamp_secs, o.bbox_json, o.frequency, o.classification, o.review_status
-         FROM ocr_detections o
-         LEFT JOIN file_locations fl ON fl.file_key = o.file_key AND fl.is_current = 1
-         WHERE o.review_status = ?1
-         ORDER BY o.frequency DESC, o.confidence DESC LIMIT 500"
-    } else {
-        "SELECT o.id, o.file_key, COALESCE(fl.path, ''), o.raw_text, o.normalized_text,
-                o.confidence, o.timestamp_secs, o.bbox_json, o.frequency, o.classification, o.review_status
-         FROM ocr_detections o
-         LEFT JOIN file_locations fl ON fl.file_key = o.file_key AND fl.is_current = 1
-         ORDER BY o.frequency DESC, o.confidence DESC LIMIT 500"
-    };
-    let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+    let sql = format!(
+        "SELECT o.id, o.file_key,
+                COALESCE((SELECT fl.path FROM file_locations fl
+                          WHERE fl.file_key=o.file_key AND fl.is_current=1
+                          ORDER BY fl.is_online DESC, fl.path LIMIT 1), ''),
+                o.raw_text, o.normalized_text, o.confidence, o.timestamp_secs,
+                o.bbox_json, o.frequency, o.classification, o.review_status
+         FROM ocr_detections o {predicate}
+         ORDER BY o.frequency DESC, o.confidence DESC, o.id"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
     let mapper = |r: &rusqlite::Row<'_>| -> rusqlite::Result<OcrDetectionRecord> {
         let raw: String = r.get(3)?;
         let norm_stored: String = r.get(4)?;
         let norm = strip_subtitle_markup(&norm_stored);
         let cls: String = r.get(9)?;
         let conf: f64 = r.get(5)?;
-        let suggested = if cls == "watermark"
-            && !raw.starts_with("[persistent_overlay")
-            && conf >= 0.65
-            && !norm.is_empty()
-        {
-            Some(format!("creator:{}", norm.trim_start_matches('@')))
-        } else {
-            None
-        };
+        let suggested = creator_suggestion(&cls, &raw, conf, &norm);
         Ok(OcrDetectionRecord {
             id: r.get(0)?,
             file_key: r.get(1)?,
@@ -811,18 +762,50 @@ pub fn list_ocr_detections(
             suggested_creator_tag: suggested,
         })
     };
-    let rows = if let Some(rs) = review_status {
-        stmt.query_map(params![rs], mapper)
-            .map_err(|e| e.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-    } else {
-        stmt.query_map([], mapper)
-            .map_err(|e| e.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-    };
-    rows.map_err(|e| e.to_string())
+    let rows = stmt.query_map(args, mapper).map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
 }
 
+pub fn list_ocr_detections(
+    db: &Database,
+    review_status: Option<&str>,
+) -> Result<Vec<OcrDetectionRecord>, String> {
+    let conn = db.lock_conn()?;
+    if let Some(status) = review_status {
+        read_ocr_rows(&conn, "WHERE o.review_status = ?1", params![status])
+    } else {
+        read_ocr_rows(&conn, "", [])
+    }
+}
+
+pub(crate) fn list_ocr_detections_for_keys(
+    db: &Database,
+    file_keys: &[&str],
+) -> Result<Vec<OcrDetectionRecord>, String> {
+    let mut out = Vec::new();
+    for keys in file_keys.chunks(200) {
+        let conn = db.lock_conn()?;
+        let placeholders = vec!["?"; keys.len()].join(",");
+        out.extend(read_ocr_rows(
+            &conn,
+            &format!("WHERE o.file_key IN ({placeholders})"),
+            rusqlite::params_from_iter(keys.iter()),
+        )?);
+    }
+    if file_keys.len() > 200 {
+        out.sort_by(|a, b| {
+            b.frequency
+                .cmp(&a.frequency)
+                .then_with(|| b.confidence.total_cmp(&a.confidence))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    }
+    Ok(out)
+}
+
+/// Each submitted batch is atomic. A stale, ineligible or manually rejected
+/// suggestion can't overwrite the earlier decision or count as a fresh grant.
 pub fn review_ocr_detections_batch(
     db: &Database,
     detection_ids: &[String],
@@ -830,49 +813,221 @@ pub fn review_ocr_detections_batch(
     tag_prefix: Option<&str>,
 ) -> Result<usize, String> {
     let status = if approve { "approved" } else { "rejected" };
-    let mut updated = 0usize;
-    let mut tag_ops: Vec<(String, String, f64)> = Vec::new();
-    {
-        let conn = db.lock_conn()?;
-        for id in detection_ids {
-            if let Ok((fkey, norm, conf)) = conn.query_row(
-                "SELECT file_key, normalized_text, confidence FROM ocr_detections WHERE id = ?1",
-                params![id],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, f64>(2)?,
-                    ))
-                },
-            ) {
-                conn.execute(
-                    "UPDATE ocr_detections SET review_status = ?1 WHERE id = ?2",
-                    params![status, id],
+    let mut updated = 0;
+    let mut changed_assets = HashSet::new();
+    let mut conn = db.lock_conn()?;
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let now = Utc::now().timestamp();
+    let creator_prefix = tag_prefix.filter(|p| approve && !p.trim().is_empty());
+    for id in detection_ids {
+        if let Some(prefix) = creator_prefix {
+            let Some((key, raw, norm, confidence, class)) = tx
+                .query_row(
+                    "SELECT file_key, raw_text, normalized_text, confidence, classification
+                 FROM ocr_detections WHERE id=?1 AND review_status='pending'",
+                    params![id],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, f64>(3)?,
+                            row.get::<_, String>(4)?,
+                        ))
+                    },
                 )
-                .map_err(|e| e.to_string())?;
-                updated += 1;
-                if approve && !norm.starts_with('[') {
-                    if let Ok(asset_id) = conn.query_row(
-                        "SELECT asset_id FROM media_files WHERE file_key = ?1",
-                        params![fkey],
-                        |r| r.get::<_, String>(0),
-                    ) {
-                        let tag_name = match tag_prefix {
-                            Some(pfx) if !pfx.is_empty() => {
-                                format!("{pfx}:{}", norm.trim_start_matches('@'))
-                            }
-                            _ => format!("creator:{}", norm.trim_start_matches('@')),
-                        };
-                        tag_ops.push((asset_id, tag_name, conf));
-                    }
+                .optional()
+                .map_err(|e| e.to_string())?
+            else {
+                continue;
+            };
+            let Some(creator) =
+                creator_suggestion(&class, &raw, confidence, &strip_subtitle_markup(&norm))
+            else {
+                continue;
+            };
+            let tag = creator.replacen("creator:", &format!("{prefix}:"), 1);
+            let asset_id = tx
+                .query_row(
+                    "SELECT asset_id FROM media_files WHERE file_key=?1",
+                    params![key],
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(|e| format!("Cannot find the asset for OCR detection {id}: {e}"))?;
+            let tag_id = create_or_get_tag_id_locked(&tx, &tag, None)?;
+            if assign_tag_tx(&tx, &asset_id, &tag_id, "ocr_watermark", confidence, now)? {
+                changed_assets.insert(asset_id);
+            } else {
+                let active: bool = tx
+                    .query_row(
+                        "SELECT status='active' FROM media_tags WHERE asset_id=?1 AND tag_id=?2",
+                        params![asset_id, tag_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| e.to_string())?;
+                if !active {
+                    continue;
                 }
             }
         }
+        let changed = tx.execute(
+            "UPDATE ocr_detections SET review_status=?1 WHERE id=?2 AND review_status='pending'",
+            params![status, id],
+        ).map_err(|e| e.to_string())?;
+        if creator_prefix.is_some() && changed != 1 {
+            return Err(format!("Could not save review status for detection {id}."));
+        }
+        updated += changed;
     }
-    for (aid, tname, conf) in tag_ops {
-        let _ = assign_tags_bulk(db, &[aid], &[tname], "ocr_watermark", conf);
+    for asset in changed_assets {
+        crate::catalog::refresh_fts_row_tx(&tx, &asset)?;
     }
+    tx.commit().map_err(|e| e.to_string())?;
     Ok(updated)
 }
 
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+    fn seed() -> Database {
+        let db = Database::in_memory().unwrap();
+        db.lock_conn().unwrap().execute_batch("
+        INSERT INTO media_assets (asset_id,created_at,updated_at) VALUES ('a',1,1);
+        INSERT INTO media_files (file_key,asset_id,volume_id,os_file_id,size_bytes,mtime_ns,head_hash,last_seen_at,created_at,updated_at)
+        VALUES ('f','a','v','f',1,1,'hash',1,1,1);
+        INSERT INTO ocr_detections (id,file_key,raw_text,normalized_text,confidence,timestamp_secs,frequency,classification,created_at)
+        VALUES ('candidate','f','@candidate','@candidate',0.9,0,1,'watermark',1);
+    ").unwrap();
+        db
+    }
+
+    #[test]
+    fn earlier_unrelated_text_must_not_hide_the_only_actionable_creator() {
+        let db = seed();
+        db.lock_conn().unwrap().execute_batch("
+        WITH RECURSIVE numbers(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM numbers WHERE n < 500)
+        INSERT INTO ocr_detections (id,file_key,raw_text,normalized_text,confidence,timestamp_secs,frequency,classification,created_at)
+        SELECT 'subtitle-' || n,'f','subtitle','subtitle',0.9,0,20,'subtitle',1 FROM numbers;
+    ").unwrap();
+        let returned = list_ocr_detections(&db, Some("pending")).unwrap();
+        let eligible = returned
+            .iter()
+            .filter(|d| d.suggested_creator_tag.is_some())
+            .count();
+        assert_eq!(
+            eligible, 1,
+            "the only eligible suggestion must remain accessible"
+        );
+    }
+
+    #[test]
+    fn approval_must_not_succeed_if_tags_cannot_be_saved() {
+        let db = seed();
+        db.lock_conn().unwrap().execute_batch("CREATE TRIGGER fail_tag BEFORE INSERT ON media_tags BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END;").unwrap();
+        let result = review_ocr_detections_batch(&db, &["candidate".into()], true, Some("creator"));
+        let pending = list_ocr_detections(&db, Some("pending")).unwrap().len();
+        let tags: i64 = db
+            .lock_conn()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM media_tags", [], |r| r.get(0))
+            .unwrap();
+        assert!(
+            result.is_err() && pending == 1 && tags == 0,
+            "rejected tag must be recoverable, not a false approval"
+        );
+    }
+
+    #[test]
+    fn stale_approval_must_not_override_a_rejection() {
+        let db = seed();
+        let ids = ["candidate".into()];
+        assert_eq!(
+            review_ocr_detections_batch(&db, &ids, false, None).unwrap(),
+            1
+        );
+        assert_eq!(
+            review_ocr_detections_batch(&db, &ids, true, Some("creator")).unwrap(),
+            0
+        );
+        let rejected = list_ocr_detections(&db, Some("rejected")).unwrap().len();
+        let tags: i64 = db
+            .lock_conn()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM media_tags", [], |r| r.get(0))
+            .unwrap();
+        assert!(
+            rejected == 1 && tags == 0,
+            "a stale approval should not override a later decision"
+        );
+    }
+
+    #[test]
+    fn batch_must_not_report_a_whole_failure_after_silently_committing_one_row() {
+        let db = seed();
+        db.lock_conn().unwrap().execute_batch("
+        INSERT INTO ocr_detections (id,file_key,raw_text,normalized_text,confidence,timestamp_secs,frequency,classification,created_at)
+        VALUES ('other','f','@other','@other',0.9,0,1,'watermark',1);
+        CREATE TRIGGER fail_second BEFORE UPDATE ON ocr_detections WHEN NEW.id='other' BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END;
+    ").unwrap();
+        let result = review_ocr_detections_batch(
+            &db,
+            &["candidate".into(), "other".into()],
+            true,
+            Some("creator"),
+        );
+        let pending = list_ocr_detections(&db, Some("pending")).unwrap().len();
+        let tags: i64 = db
+            .lock_conn()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM media_tags", [], |r| r.get(0))
+            .unwrap();
+        assert!(
+            result.is_err() && pending == 2 && tags == 0,
+            "atomic batch rollback is necessary unless a partial receipt is returned"
+        );
+    }
+
+    #[test]
+    fn creator_batches_only_grant_eligible_pending_rows_and_never_override_manual_tags() {
+        let db = seed();
+        db.lock_conn().unwrap().execute_batch("
+        INSERT INTO ocr_detections (id,file_key,raw_text,normalized_text,confidence,timestamp_secs,frequency,classification,created_at)
+        VALUES ('weak','f','@weak','@weak',0.2,0,2,'watermark',1),
+               ('subtitle','f','@ordinary','@ordinary',1,0,3,'subtitle',1),
+               ('placeholder','f','[persistent_overlay]','placeholder',1,0,4,'watermark',1),
+               ('empty','f','@@','@@',1,0,5,'watermark',1);
+    ").unwrap();
+        let pending = list_ocr_detections(&db, Some("pending")).unwrap();
+        let mut ids: Vec<String> = pending.iter().map(|d| d.id.clone()).collect();
+        ids.push("candidate".into());
+        assert_eq!(
+            review_ocr_detections_batch(&db, &ids, true, Some("creator")).unwrap(),
+            1
+        );
+        assert_eq!(
+            review_ocr_detections_batch(&db, &["subtitle".into()], true, None).unwrap(),
+            1
+        );
+        let tags = crate::organize::list_tags(&db).unwrap();
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0].name, "creator:candidate");
+        assert_eq!(tags[0].usage_count, 1);
+        crate::organize::remove_tags_bulk(&db, &["a".into()], &[tags[0].id.clone()], true).unwrap();
+        db.lock_conn()
+            .unwrap()
+            .execute(
+                "UPDATE ocr_detections SET review_status='pending' WHERE id='candidate'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            review_ocr_detections_batch(&db, &ids, true, Some("creator")).unwrap(),
+            0
+        );
+        assert_eq!(crate::organize::list_tags(&db).unwrap()[0].usage_count, 0);
+        assert_eq!(list_ocr_detections_for_keys(&db, &["f"]).unwrap().len(), 5);
+        assert!(list_ocr_detections_for_keys(&db, &["other"])
+            .unwrap()
+            .is_empty());
+    }
+}

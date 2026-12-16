@@ -2480,11 +2480,21 @@ export function startPlatform() {
   let reviewEpoch = 0;
   async function refreshOcrReview() {
     const epoch = ++reviewEpoch;
-    const [aliases, ocr] = await Promise.all([
-      invoke<Record<string, string>>("ocr_list_creator_aliases"),
-      invoke<SettingsOcrDetection[]>("ocr_list_detections", { reviewStatus: "pending" }),
-    ]);
-    if (epoch === reviewEpoch) updateSettingsView({ aliasCount: Object.keys(aliases).length, ocr });
+    try {
+      const [aliases, ocr] = await Promise.all([
+        invoke<Record<string, string>>("ocr_list_creator_aliases"),
+        invoke<SettingsOcrDetection[]>("ocr_list_detections", { reviewStatus: "pending" }),
+      ]);
+      if (epoch === reviewEpoch) updateSettingsView({
+        aliasCount: Object.keys(aliases).length,
+        ocr: ocr.filter(item => item.review_status === "pending"),
+        ocrReviewError: null,
+      });
+    } catch (err) {
+      if (epoch !== reviewEpoch) return;
+      updateSettingsView({ ocrReviewError: `Could not refresh OCR review: ${err}` });
+      throw err;
+    }
   }
 
   async function refreshSettingsView() {
@@ -2500,7 +2510,8 @@ export function startPlatform() {
       invoke<boolean>("faces_get_enabled"),
       invoke<ResourceCatalogStatus>("get_resource_catalog").catch(() => null),
       invoke<"auto" | "managed" | "custom">("get_ffmpeg_source_mode").catch((): "auto" => "auto"),
-      refreshOcrReview(),
+      // OCR read failures have their own Retry. Keep unrelated Settings available.
+      refreshOcrReview().catch(() => undefined),
     ]);
     updateSettingsView({
       tools,
@@ -2733,18 +2744,73 @@ export function startPlatform() {
   onAppEvent("ms-settings-save-llm", ({ config }) => {
     if (!settingsRune.llmSaving && savedLlm) void saveLlm(config);
   });
-  onAppEvent("ms-settings-ocr-approve-all", async () => {
+  let stopOcrReview = false;
+  async function reviewOcr(ids: string[], approve: boolean, creator: boolean) {
+    if (settingsRune.ocrReviewBusy || !ids.length) return;
+    const requested = [...new Set(ids)];
+    let saved = 0;
+    let failure = "";
+    stopOcrReview = false;
+    ++reviewEpoch;
+    updateSettingsView({
+      ocrReviewBusy: true, ocrReviewProgress: `0 / ${requested.length}`,
+      ocrReviewStoppable: requested.length > 100,
+    });
+    try {
+      for (let start = 0; start < requested.length && !stopOcrReview; start += 100) {
+        const detectionIds = requested.slice(start, start + 100);
+        updateSettingsView({ ocrReviewStoppable: start + detectionIds.length < requested.length });
+        const count = await invoke<number>("ocr_review_batch", {
+          detectionIds, approve, tagPrefix: creator ? "creator" : null,
+        });
+        if (!Number.isInteger(count) || count < 0 || count > detectionIds.length) {
+          throw Error("Unexpected OCR review receipt. Refresh to check the remaining items.");
+        }
+        saved += count;
+        ++reviewEpoch;
+        // A count can't identify which rows changed in a short receipt.
+        // Never remove individual rows speculatively if refresh also fails.
+        if (count === detectionIds.length) {
+          const done = new Set(detectionIds);
+          updateSettingsView({ ocr: settingsRune.ocr.filter(item => !done.has(item.id)) });
+        }
+        updateSettingsView({ ocrReviewProgress: `${saved} / ${requested.length}` });
+      }
+    } catch (err) {
+      failure = String(err);
+    }
+    updateSettingsView({ ocrReviewStoppable: false });
+    try {
+      await refreshOcrReview();
+    } catch {
+      // The read has its own inline Retry and does not undo the committed write.
+    } finally {
+      updateSettingsView({ ocrReviewBusy: false, ocrReviewProgress: "" });
+    }
+    const outcome = `${approve ? "Approved" : "Rejected"} ${saved} of ${requested.length} ${creator ? "creator suggestions" : "OCR detections"}.`;
+    if (failure || saved !== requested.length) {
+      const reason = failure || (stopOcrReview ? "Stopped." : "Some detections are no longer eligible. Review the remaining items.");
+      showToast(`${outcome} ${reason}`, "warn");
+    } else if (requested.length > 1 || settingsRune.ocrReviewError) {
+      showToast(outcome, "success");
+    }
+  }
+  onAppEvent("ms-settings-ocr-approve-all", () => {
+    const ids = settingsRune.ocr.filter(item => item.suggested_creator_tag).map(item => item.id);
+    void reviewOcr(ids, true, true);
+  });
+  onAppEvent("ms-settings-ocr-stop", () => {
+    if (!settingsRune.ocrReviewStoppable) return;
+    stopOcrReview = true;
+    updateSettingsView({ ocrReviewStoppable: false, ocrReviewProgress: "Stopping…" });
+  });
+  onAppEvent("ms-settings-ocr-refresh", async () => {
     if (settingsRune.ocrReviewBusy) return;
-    const ids = settingsRune.ocr.filter((item) => item.suggested_creator_tag).map((item) => item.id);
-    if (!ids.length) return showToast("No pending detections have reliable creator tag suggestions.", "info");
     updateSettingsView({ ocrReviewBusy: true });
     try {
-      const count = await invoke<number>("ocr_review_batch", { detectionIds: ids, approve: true, tagPrefix: "creator" });
-      if (count !== ids.length) showToast(`Approved ${count} of ${ids.length} selected suggestions. Review the remaining items.`, "warn");
-      else showToast(`Approved ${count} creator suggestion(s).`, "success");
-      await refreshSettingsView();
-    } catch (err) {
-      showToast(`Failed to approve creator suggestions: ${String(err)}`, "warn");
+      await refreshOcrReview();
+    } catch {
+      // Scoped error and Retry remain on the review card.
     } finally {
       updateSettingsView({ ocrReviewBusy: false });
     }
@@ -2775,18 +2841,9 @@ export function startPlatform() {
       updateSettingsView({ aliasSaving: false });
     }
   });
-  onAppEvent("ms-settings-ocr-review", async ({ id, approve }) => {
-    if (settingsRune.ocrReviewBusy) return;
-    updateSettingsView({ ocrReviewBusy: true });
-    try {
-      const count = await invoke<number>("ocr_review_batch", { detectionIds: [id], approve, tagPrefix: approve ? "creator" : null });
-      if (count !== 1) showToast("That detection is no longer available. Check the refreshed list.", "warn");
-      await refreshSettingsView();
-    } catch (err) {
-      showToast(`Failed to review OCR detection: ${String(err)}`, "warn");
-    } finally {
-      updateSettingsView({ ocrReviewBusy: false });
-    }
+  onAppEvent("ms-settings-ocr-review", ({ id, approve }) => {
+    const detection = settingsRune.ocr.find(item => item.id === id);
+    if (detection) void reviewOcr([id], approve, approve && Boolean(detection.suggested_creator_tag));
   });
   onAppEvent("ms-settings-ocr-mode", async ({ mode }) => {
     try {

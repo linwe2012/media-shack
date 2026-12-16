@@ -153,11 +153,25 @@ pub fn create_or_get_tag(
     name: &str,
     color: Option<&str>,
 ) -> Result<TagRecord, String> {
+    let id = {
+        let conn = db.lock_conn()?;
+        create_or_get_tag_id_locked(&conn, name, color)?
+    };
+    list_tags(db)?
+        .into_iter()
+        .find(|t| t.id == id)
+        .ok_or_else(|| "Failed to read created tag".to_string())
+}
+
+pub(crate) fn create_or_get_tag_id_locked(
+    conn: &rusqlite::Connection,
+    name: &str,
+    color: Option<&str>,
+) -> Result<String, String> {
     let (norm_name, namespace, leaf_name) = parse_tag_parts(name);
     if norm_name.is_empty() {
         return Err("Tag name cannot be empty.".to_string());
     }
-    let conn = db.lock_conn()?;
     let now = Utc::now().timestamp();
 
     // Check exact tag or alias match
@@ -185,7 +199,8 @@ pub fn create_or_get_tag(
         let rows = stmt
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
             .map_err(|e| e.to_string())?;
-        for row in rows.flatten() {
+        for row in rows {
+            let row = row.map_err(|e| e.to_string())?;
             let aliases: Vec<String> = serde_json::from_str(&row.1).unwrap_or_default();
             if aliases.iter().any(|a| a.eq_ignore_ascii_case(&norm_name)) {
                 alias_hit = Some(row.0);
@@ -207,11 +222,7 @@ pub fn create_or_get_tag(
             nid
         }
     };
-    drop(conn);
-    list_tags(db)?
-        .into_iter()
-        .find(|t| t.id == id)
-        .ok_or_else(|| "Failed to read created tag".to_string())
+    Ok(id)
 }
 
 pub fn list_tags(db: &Database) -> Result<Vec<TagRecord>, String> {
@@ -363,6 +374,45 @@ pub fn merge_tags(
 /// Assign tag to multiple assets.
 /// Enforces manual override precedence: automated (`ai_suggested` / `imported`) assignments
 /// never overwrite an existing `manual` tag or resurrect a user-`rejected` tag.
+/// Returns false when an earlier manual correction or rejection takes precedence.
+pub(crate) fn assign_tag_tx(
+    tx: &rusqlite::Transaction<'_>,
+    aid: &str,
+    tid: &str,
+    source: &str,
+    confidence: f64,
+    now: i64,
+) -> Result<bool, String> {
+    let existing: Option<(String, String)> = tx
+        .query_row(
+            "SELECT source, status FROM media_tags WHERE asset_id = ?1 AND tag_id = ?2",
+            params![aid, tid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+
+    if let Some((cur_src, cur_status)) = existing {
+        if source != "manual" && (cur_src == "manual" || cur_status == "rejected") {
+            // Manual user corrections take precedence over later automated analysis
+            return Ok(false);
+        }
+    }
+
+    tx.execute(
+                    "INSERT INTO media_tags (asset_id, tag_id, source, confidence, status, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?5)
+                     ON CONFLICT(asset_id, tag_id) DO UPDATE SET
+                        source = excluded.source,
+                        confidence = excluded.confidence,
+                        status = 'active',
+                        updated_at = excluded.updated_at",
+                    params![aid, tid, source, confidence, now],
+                )
+                .map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
 pub fn assign_tags_bulk(
     db: &Database,
     asset_ids: &[String],
@@ -389,34 +439,9 @@ pub fn assign_tags_bulk(
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         for aid in asset_ids {
             for tid in &tag_ids {
-                let existing: Option<(String, String)> = tx
-                    .query_row(
-                        "SELECT source, status FROM media_tags WHERE asset_id = ?1 AND tag_id = ?2",
-                        params![aid, tid],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()
-                    .map_err(|e| e.to_string())?;
-
-                if let Some((cur_src, cur_status)) = existing {
-                    if source != "manual" && (cur_src == "manual" || cur_status == "rejected") {
-                        // Manual user corrections take precedence over later automated analysis
-                        continue;
-                    }
+                if assign_tag_tx(&tx, aid, tid, source, confidence, now)? {
+                    assigned += 1;
                 }
-
-                tx.execute(
-                    "INSERT INTO media_tags (asset_id, tag_id, source, confidence, status, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?5)
-                     ON CONFLICT(asset_id, tag_id) DO UPDATE SET
-                        source = excluded.source,
-                        confidence = excluded.confidence,
-                        status = 'active',
-                        updated_at = excluded.updated_at",
-                    params![aid, tid, source, confidence, now],
-                )
-                .map_err(|e| e.to_string())?;
-                assigned += 1;
             }
         }
         tx.commit().map_err(|e| e.to_string())?;
@@ -2760,11 +2785,10 @@ pub fn tab_get_organize_overview_in_db(
         }
     }
 
-    let ocr_detections = crate::intelligence::list_ocr_detections(db, None)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|o| fkey_to_job.contains_key(&o.file_key) || path_to_job.contains_key(&o.path))
-        .collect();
+    let ocr_detections = crate::intelligence::ocr::list_ocr_detections_for_keys(
+        db,
+        &fkey_to_job.keys().map(String::as_str).collect::<Vec<_>>(),
+    )?;
 
     let mut face_groups = Vec::new();
     if let Ok(all_groups) = crate::intelligence::list_face_groups(db) {
@@ -2804,8 +2828,7 @@ pub fn tab_get_organize_overview_in_db(
                  JOIN media_files mf ON mf.asset_id = mt.asset_id
                  JOIN file_locations fl ON fl.file_key = mf.file_key AND fl.is_current = 1
                  WHERE mt.status = 'candidate'
-                 ORDER BY mt.confidence DESC
-                 LIMIT 500",
+                 ORDER BY mt.confidence DESC, mt.asset_id, t.name, fl.path",
             )
             .map_err(|e| e.to_string())?;
         let mut seen_cand: HashSet<(String, String)> = HashSet::new();
@@ -2821,9 +2844,8 @@ pub fn tab_get_organize_overview_in_db(
                 ))
             })
             .map_err(|e| e.to_string())?
-            .flatten()
         {
-            let (aid, tname, source, conf, path, filename) = row;
+            let (aid, tname, source, conf, path, filename) = row.map_err(|e| e.to_string())?;
             if let Some(jid) = path_to_job.get(&path) {
                 if seen_cand.insert((jid.clone(), tname.clone())) {
                     candidate_tags.push(crate::models::AiCandidateTagRecord {

@@ -1,7 +1,7 @@
 use super::SettingsView;
 use crate::ui::components::toggles::switch_row;
 use crate::ui::app_shell::MediaShackApp;
-use crate::ui::components::{lucide_icon, modal_btn, render_toggle_pill, seg_option, seg_track_bar};
+use crate::ui::components::{lucide_icon, modal_btn, modal_btn_when, render_toggle_pill, seg_option, seg_track_bar};
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
@@ -484,24 +484,11 @@ impl SettingsView {
         app_entity: &Entity<MediaShackApp>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (
-            aliases,
-            ocr_pending_count,
-            ocr_alias_from_input,
-            ocr_alias_to_input,
-            pending_detections,
-        ) = {
-            let app = app_entity.read(cx);
-            (
-                app.settings.ui_settings.ocr_aliases.clone(),
-                app.settings.ocr_pending_count,
-                app.settings.ocr_alias_from_input.clone(),
-                app.settings.ocr_alias_to_input.clone(),
-                app.backend
-                    .ocr_list_detections(Some("pending"))
-                    .unwrap_or_default(),
-            )
-        };
+        let app = app_entity.read(cx);
+        let aliases = app.settings.ui_settings.ocr_aliases.clone();
+        let ocr_alias_from_input = app.settings.ocr_alias_from_input.clone();
+        let ocr_alias_to_input = app.settings.ocr_alias_to_input.clone();
+        let ocr_pending_count = app.settings.ocr_review.items.len();
         let alias_count = aliases.len();
 
                                 div()
@@ -643,131 +630,333 @@ impl SettingsView {
                                         })),
                                 )
                             })
-                            .child({
-                                let pending = pending_detections;
-                                let cnt = pending.len();
-                                let ids_app: Vec<String> = pending.iter().map(|d| d.id.clone()).collect();
-                                let ids_rej = ids_app.clone();
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(6.0))
-                                    .when(cnt == 0, |d| {
-                                        d.child(
-                                            div()
-                                                .py(px(4.0))
-                                                .text_xs()
-                                                .text_color(Palette::muted())
-                                                .child("No pending OCR or watermark detections to review."),
-                                        )
-                                    })
-                                    .when(cnt > 0, |d| {
-                                        d.child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .text_xs()
-                                                .child(div().text_color(Palette::text()).child(format!("{cnt} pending detection(s)")))
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .gap(px(5.0))
-                                                        .child(modal_btn(
-                                                            "st-ocr-approve-all",
-                                                            "Approve All",
-                                                            true,
-                                                            self.app_listener_local(cx, move |this, _, _, _cx| {
-                                                                match this.backend.ocr_review_batch(&ids_app, true, Some("creator")) {
-                                                                    Ok(n) if n != ids_app.len() => this.settings.set_error_banner(format!("Approved {n} of {} selected detections. Refresh and review the rest.", ids_app.len())),
-                                                                    Ok(n) => this.settings.set_banner(format!("Approved {n} OCR detection(s).")),
-                                                                    Err(e) => this.settings.set_error_banner(format!("Could not review the selected text detections: {e}")),
-                                                                }
-                                                                            }),
-                                                        ))
-                                                        .child(modal_btn(
-                                                            "st-ocr-reject-all",
-                                                            "Reject All",
-                                                            false,
-                                                            self.app_listener_local(cx, move |this, _, _, _cx| {
-                                                                match this.backend.ocr_review_batch(&ids_rej, false, None) {
-                                                                    Ok(n) if n != ids_rej.len() => this.settings.set_error_banner(format!("Rejected {n} of {} selected detections. Refresh and review the rest.", ids_rej.len())),
-                                                                    Ok(n) => this.settings.set_banner(format!("Rejected {n} OCR detection(s).")),
-                                                                    Err(e) => this.settings.set_error_banner(format!("Could not review the selected text detections: {e}")),
-                                                                }
-                                                                            }),
-                                                        )),
-                                                ),
-                                        )
+                            .child(self.render_ocr_review_rows(app_entity, cx))
+    }
+
+    fn render_ocr_review_rows(
+        &self,
+        app_entity: &Entity<MediaShackApp>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        const PAGE_SIZE: usize = 50;
+        let review = &app_entity.read(cx).settings.ocr_review;
+        let pending = review.items.clone();
+        let approve_rows = pending.clone();
+        let reject_rows = pending.clone();
+        let count = pending.len();
+        let eligible = review.eligible_count;
+        let page = review.page.min(count.saturating_sub(1) / PAGE_SIZE);
+        let first = page * PAGE_SIZE;
+        let last = (first + PAGE_SIZE).min(count);
+        let busy = review.busy.then_some("Updating OCR review…");
+        let progress = review.progress.clone();
+        let can_stop = review.can_stop;
+        let error = review.error.clone();
+        let retry = error.is_some();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(modal_btn_when(
+                        "st-ocr-approve-all",
+                        format!("Approve All Creator Tags ({eligible})"),
+                        true,
+                        busy.or((eligible == 0).then_some("No pending creator suggestions")),
+                        self.app_listener_local(cx, move |app, _, _, cx| {
+                            let ids = approve_rows
+                                .iter()
+                                .filter(|d| d.suggested_creator_tag.is_some())
+                                .map(|d| d.id.clone())
+                                .collect();
+                            app.run_ocr_review(ids, true, true, cx);
+                        }),
+                    ))
+                    .child(modal_btn_when(
+                        "st-ocr-reject-all",
+                        format!("Reject All ({count})"),
+                        false,
+                        busy.or((count == 0).then_some("No pending detections")),
+                        self.app_listener_local(cx, move |app, _, _, cx| {
+                            let ids = reject_rows.iter().map(|d| d.id.clone()).collect();
+                            app.run_ocr_review(ids, false, false, cx);
+                        }),
+                    ))
+                    .when(can_stop, |row| {
+                        row.child(modal_btn(
+                            "st-ocr-stop",
+                            "Stop",
+                            false,
+                            self.app_listener_local(cx, |app, _, _, _| {
+                                app.settings.ocr_review.stop = true;
+                                app.settings.ocr_review.can_stop = false;
+                                app.settings.ocr_review.progress = Some("Stopping…".into());
+                            }),
+                        ))
+                    })
+                    .when(!can_stop, |row| {
+                        row.child(modal_btn_when(
+                            "st-ocr-refresh",
+                            if retry {
+                                "Retry OCR review"
+                            } else {
+                                "Refresh OCR review"
+                            },
+                            false,
+                            busy,
+                            self.app_listener_local(cx, |app, _, _, cx| {
+                                app.run_ocr_review(Vec::new(), false, false, cx);
+                            }),
+                        ))
+                    })
+                    .when_some(progress, |row, message| {
+                        row.child(div().text_xs().text_color(Palette::muted()).child(message))
+                    }),
+            )
+            .when_some(error, |el, err| {
+                el.child(div().text_xs().text_color(Palette::danger()).child(err))
+            })
+            .when(count > PAGE_SIZE, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(modal_btn_when(
+                            "st-ocr-prev",
+                            "Prev",
+                            false,
+                            (first == 0).then_some("First page"),
+                            self.app_listener_local(cx, move |app, _, _, _| {
+                                app.settings.ocr_review.page = page.saturating_sub(1);
+                            }),
+                        ))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(Palette::muted())
+                                .child(format!("{}–{last} / {count}", first + 1)),
+                        )
+                        .child(modal_btn_when(
+                            "st-ocr-next",
+                            "Next",
+                            false,
+                            (last == count).then_some("Last page"),
+                            self.app_listener_local(cx, move |app, _, _, _| {
+                                app.settings.ocr_review.page = page + 1;
+                            }),
+                        )),
+                )
+            })
+            .when(count > 0, |el| {
+                el.child(
+                    div()
+                        .id("st-ocr-pending-scroll")
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .max_h(px(250.0))
+                        .children(pending[first..last].iter().map(|det| {
+                            let approve_id = det.id.clone();
+                            let reject_id = det.id.clone();
+                            let creator = det.suggested_creator_tag.is_some();
+                            let display = det
+                                .suggested_creator_tag
+                                .as_deref()
+                                .unwrap_or(&det.normalized_text);
+                            let file = std::path::Path::new(&det.path)
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or(&det.path);
+                            div()
+                                .id(SharedString::from(format!("st-ocr-det-{}", det.id)))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .px(px(8.0))
+                                .py(px(4.0))
+                                .rounded(px(6.0))
+                                .bg(Palette::canvas())
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .overflow_hidden()
+                                        .child(div().truncate().text_color(Palette::text()).child(
+                                            format!("{display} ({:.0}%)", det.confidence * 100.0),
+                                        ))
                                         .child(
                                             div()
-                                                .id("st-ocr-pending-scroll")
-                                                .flex()
-                                                .flex_col()
-                                                .gap(px(4.0))
-                                                .max_h(px(200.0))
-                                                .children(pending.into_iter().enumerate().map(|(di, det)| {
-                                                    let did_app = det.id.clone();
-                                                    let did_rej = det.id.clone();
-                                                    div()
-                                                        .id(SharedString::from(format!("st-ocr-det-{di}")))
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_between()
-                                                        .gap(px(6.0))
-                                                        .px(px(8.0))
-                                                        .py(px(4.0))
-                                                        .rounded(px(6.0))
-                                                        .bg(Palette::canvas())
-                                                        .text_xs()
-                                                        .child(
-                                                            div()
-                                                                .text_color(Palette::text())
-                                                                .truncate()
-                                                                .child(format!(
-                                                                    "{} → {} ({:.0}%)",
-                                                                    det.raw_text,
-                                                                    det.normalized_text,
-                                                                    det.confidence * 100.0
-                                                                )),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .flex()
-                                                                .items_center()
-                                                                .gap(px(4.0))
-                                                                .flex_shrink_0()
-                                                                .child(modal_btn(
-                                                                    SharedString::from(format!("st-ocr-app-{di}")),
-                                                                    "Approve",
-                                                                    false,
-                                                                    self.app_listener_local(cx, move |this, _, _, _cx| {
-                                                                        match this.backend.ocr_review_batch(std::slice::from_ref(&did_app), true, Some("creator")) {
-                                                                            Ok(_) => {
-                                                                                this.settings.ocr_pending_count = this.backend.ocr_list_detections(Some("pending")).map(|v| v.len()).unwrap_or(0);
-                                                                            }
-                                                                            Err(e) => this.settings.set_error_banner(format!("Failed to review OCR detection: {e}")),
-                                                                        }
-                                                                                            }),
-                                                                ))
-                                                                .child(modal_btn(
-                                                                    SharedString::from(format!("st-ocr-rej-{di}")),
-                                                                    "Reject",
-                                                                    false,
-                                                                    self.app_listener_local(cx, move |this, _, _, _cx| {
-                                                                        match this.backend.ocr_review_batch(std::slice::from_ref(&did_rej), false, None) {
-                                                                            Ok(_) => {
-                                                                                this.settings.ocr_pending_count = this.backend.ocr_list_detections(Some("pending")).map(|v| v.len()).unwrap_or(0);
-                                                                            }
-                                                                            Err(e) => this.settings.set_error_banner(format!("Failed to review OCR detection: {e}")),
-                                                                        }
-                                                                                            }),
-                                                                )),
-                                                        )
-                                                }))
-                                                .overflow_y_scrollbar(),
-                                        )
-                                    })
-                            })
+                                                .truncate()
+                                                .text_color(Palette::muted())
+                                                .child(format!("{} · {file}", det.classification)),
+                                        ),
+                                )
+                                .child(modal_btn_when(
+                                    SharedString::from(format!("st-ocr-app-{}", det.id)),
+                                    if creator { "Approve" } else { "Approve Text" },
+                                    false,
+                                    busy,
+                                    self.app_listener_local(cx, move |app, _, _, cx| {
+                                        app.run_ocr_review(
+                                            vec![approve_id.clone()],
+                                            true,
+                                            creator,
+                                            cx,
+                                        );
+                                    }),
+                                ))
+                                .child(modal_btn_when(
+                                    SharedString::from(format!("st-ocr-rej-{}", det.id)),
+                                    "Reject",
+                                    false,
+                                    busy,
+                                    self.app_listener_local(cx, move |app, _, _, cx| {
+                                        app.run_ocr_review(
+                                            vec![reject_id.clone()],
+                                            false,
+                                            false,
+                                            cx,
+                                        );
+                                    }),
+                                ))
+                        }))
+                        .overflow_y_scrollbar(),
+                )
+            })
+    }
+}
+
+impl MediaShackApp {
+    pub(in crate::ui) fn open_settings_and_refresh_review(&mut self, cx: &mut Context<Self>) {
+        self.settings.settings_open = true;
+        if !media_shack_core::ui_test_window::is_active() {
+            self.run_ocr_review(Vec::new(), false, false, cx);
+        }
+    }
+
+    fn run_ocr_review(
+        &mut self,
+        ids: Vec<String>,
+        approve: bool,
+        creator: bool,
+        cx: &mut Context<Self>,
+    ) {
+        const BATCH: usize = 100;
+        let review = &mut self.settings.ocr_review;
+        if review.busy {
+            return;
+        }
+        let total = ids.len();
+        review.busy = true;
+        review.can_stop = total > BATCH;
+        review.stop = false;
+        review.progress = (total != 0).then(|| format!("0 / {total}"));
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let mut saved = 0;
+            let mut failure = None;
+            let mut stopped = false;
+            let mut committed = std::collections::HashSet::new();
+            for (index, batch) in ids.chunks(BATCH).enumerate() {
+                let go = this.update(cx, |app, cx| {
+                    let review = &mut app.settings.ocr_review;
+                    review.can_stop = !review.stop && (index + 1) * BATCH < total;
+                    let go = !review.stop;
+                    app.notify_settings_view(cx);
+                    go
+                });
+                match go {
+                    Err(_) => return,
+                    Ok(false) => {
+                        stopped = true;
+                        break;
+                    }
+                    Ok(true) => {}
+                }
+                let worker = backend.clone();
+                let slice = batch.to_vec();
+                let receipt = cx
+                    .background_executor()
+                    .spawn(async move {
+                        worker.ocr_review_batch(&slice, approve, creator.then_some("creator"))
+                    })
+                    .await;
+                match receipt {
+                    Ok(count) => {
+                        saved += count;
+                        if count == batch.len() {
+                            committed.extend(batch.iter().cloned());
+                        }
+                    }
+                    Err(e) => {
+                        failure = Some(e);
+                        break;
+                    }
+                }
+                if this
+                    .update(cx, |app, cx| {
+                        let review = &mut app.settings.ocr_review;
+                        if !review.stop {
+                            review.progress = Some(format!("{saved} / {total}"));
+                        }
+                        app.notify_settings_view(cx);
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            let rows = cx
+                .background_executor()
+                .spawn(async move { backend.ocr_list_detections(Some("pending")) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                let review = &mut app.settings.ocr_review;
+                review.progress = None;
+                review.can_stop = false;
+                review.busy = false;
+                match rows {
+                    Ok(items) => {
+                        review.items = std::sync::Arc::new(items);
+                        review.error = None;
+                    }
+                    Err(err) => {
+                        // Keep ambiguous receipts visible until refresh is successful.
+                        std::sync::Arc::make_mut(&mut review.items)
+                            .retain(|d| !committed.contains(&d.id));
+                        review.error = Some(format!("Could not refresh OCR review: {err}"));
+                    }
+                }
+                review.eligible_count = review
+                    .items
+                    .iter()
+                    .filter(|d| d.suggested_creator_tag.is_some())
+                    .count();
+                if total > 0 {
+                    let verb = if approve { "Approved" } else { "Rejected" };
+                    let outcome = format!("{verb} {saved} of {total} OCR detections.");
+                    if let Some(err) = failure {
+                        app.settings.set_error_banner(format!("{outcome} {err}"));
+                    } else if stopped {
+                        app.settings.set_banner(format!("Stopped. {outcome}"));
+                    } else if saved != total {
+                        app.settings
+                            .set_error_banner(format!("{outcome} Review the remaining items."));
+                    } else if total > 1 || review.error.is_some() {
+                        app.settings.set_banner(outcome);
+                    }
+                }
+                app.notify_settings_view(cx);
+            });
+        })
+        .detach();
     }
 }

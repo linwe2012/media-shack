@@ -9,6 +9,8 @@ function preferences() {
     llm: { enabled: true, provider: "ollama", endpoint_url: "http://localhost:11434", model_name: "fixture", api_key: null },
     recovery: [false, false],
     aliases: {},
+    pending: [],
+    reviewed: [],
     writes: [],
     holds: {},
     fail: null,
@@ -20,10 +22,11 @@ function preferences() {
         llm_get_config: { ...this.llm },
         get_queue_recovery_settings: [...this.recovery],
         ocr_list_creator_aliases: { ...this.aliases },
-        ocr_list_detections: [],
+        ocr_list_detections: [...this.pending],
       };
       const write = ["llm_save_config", "set_queue_recovery_settings", "ocr_save_creator_alias"].includes(command);
       if (write) this.writes.push({ command, args });
+      if (command === "ocr_review_batch") this.reviewed.push(args);
       const hold = this.holds[command];
       if (hold) {
         delete this.holds[command];
@@ -31,6 +34,12 @@ function preferences() {
       }
       if (this.fail === command) throw Error("Synthetic rejection: " + command);
       if (command in snapshot) return snapshot[command];
+      if (command === "ocr_review_batch") {
+        const ids = new Set(args.detectionIds);
+        const before = this.pending.length;
+        this.pending = this.pending.filter(item => !ids.has(item.id) || (args.tagPrefix && !item.suggested_creator_tag));
+        return before - this.pending.length;
+      }
       if (command === "set_queue_recovery_settings") {
         this.recovery = [args.autoRetryInterrupted, args.autoResumeQueue];
         return [...this.recovery];
@@ -50,6 +59,66 @@ const mock = "(" + preferences.toString() + ")();\n" + (await readFile("stress/m
 
 const { chromium } = createRequire(import.meta.url)("playwright-core");
 const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH, headless: true });
+async function verifyOcrReview(page, { hold, fail, release, waitFor }) {
+  const card = page.locator(".settings-card").filter({ hasText: "OCR & Watermark Review Queue" });
+  const btn = name => card.getByRole("button", { name, exact: true });
+  const all = btn("Approve All Creator Tags");
+  const refresh = btn("Refresh OCR review");
+  const next = btn("Next OCR detections");
+  const receipt = () => page.evaluate(() => window.preferencesLab.reviewed);
+  const pending = n => card.getByText(`${n} pending`, { exact: true }).waitFor();
+  assert.equal(await all.isDisabled(), true);
+  await page.evaluate(() => {
+    window.preferencesLab.pending = Array.from({ length: 703 }, (_, i) => ({
+      id: `id-${i}`, path: `/synthetic/clip-${i}.mp4`, classification: i < 500 ? "subtitle" : "watermark",
+      normalized_text: `label-${i}`, confidence: 0.9, frequency: 3, review_status: "pending",
+      suggested_creator_tag: i < 500 ? null : `creator:label-${i}`,
+    }));
+  });
+  await refresh.click();
+  await pending(703);
+  assert.equal(await card.locator("tbody tr").count(), 50);
+  await next.click();
+  await card.getByText("clip-50.mp4", { exact: true }).waitFor();
+
+  await hold("ocr_review_batch");
+  await all.click();
+  await waitFor(() => window.preferencesLab.reviewed.length === 1);
+  assert.equal(await all.isDisabled(), true);
+  await btn("Stop").click();
+  await release();
+  await pending(603);
+  assert.equal((await receipt()).length, 1);
+  await all.click();
+  await pending(500);
+  const batches = await receipt();
+  assert.deepEqual(batches.map(b => b.detectionIds.length), [100, 100, 3]);
+  assert.deepEqual(batches.flatMap(b => b.detectionIds), Array.from({ length: 203 }, (_, i) => `id-${i + 500}`));
+  assert.ok(batches.every(b => b.approve && b.tagPrefix === "creator"));
+  assert.equal(await all.isDisabled(), true);
+
+  await fail("ocr_review_batch");
+  await btn("Reject").first().click();
+  await waitFor(() => window.preferencesLab.reviewed.length === 4);
+  await pending(500);
+  await fail("ocr_list_detections");
+  await btn("Reject").first().click();
+  await pending(499);
+  await btn("Retry OCR review").waitFor();
+  assert.deepEqual((await receipt()).slice(-2), [
+    { detectionIds: ["id-50"], approve: false, tagPrefix: null },
+    { detectionIds: ["id-50"], approve: false, tagPrefix: null },
+  ]);
+  assert.equal(await card.getByText("clip-50.mp4", { exact: true }).count(), 0);
+  await fail(null);
+  await btn("Retry OCR review").click();
+  await refresh.waitFor();
+  await btn("Approve Text").first().click();
+  await pending(498);
+  assert.deepEqual((await receipt()).at(-1), { detectionIds: ["id-51"], approve: true, tagPrefix: null });
+  console.log("PASS: 703 OCR detections, exact tail creator IDs, Stop/retry, text-only approval and failed refresh");
+}
+
 async function verify(width, height) {
   const page = await browser.newPage({ viewport: { width, height }, reducedMotion: "reduce" });
   page.setDefaultTimeout(8000);
@@ -185,6 +254,7 @@ async function verify(width, height) {
     assert.equal(await page.evaluate(() => window.preferencesLab.llm.enabled), false);
     await save.click();
     await waitFor(() => window.preferencesLab.llm.enabled && window.preferencesLab.llm.model_name === "failed draft");
+    await verifyOcrReview(page, { hold, fail, release, waitFor });
     assert.deepEqual(errors, []);
     console.log("PASS", width, height, "assistant reversal + rejection, paired recovery + stale read, alias retry + refresh + newer draft");
   } finally {

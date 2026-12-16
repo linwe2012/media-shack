@@ -259,6 +259,9 @@ export interface SettingsViewState {
   llmError: string | null;
   aliasSaving: boolean;
   ocrReviewBusy: boolean;
+  ocrReviewProgress: string;
+  ocrReviewStoppable: boolean;
+  ocrReviewError: string | null;
   ocr: SettingsOcrDetection[];
   aliasCount: number;
   cacheOverview: SettingsCacheOverview | null;
@@ -334,6 +337,9 @@ export const settingsView = $state<SettingsViewState>({
   llmError: null,
   aliasSaving: false,
   ocrReviewBusy: false,
+  ocrReviewProgress: '',
+  ocrReviewStoppable: false,
+  ocrReviewError: null,
   ocr: [],
   aliasCount: 0,
   cacheOverview: null,

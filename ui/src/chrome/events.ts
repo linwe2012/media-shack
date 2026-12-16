@@ -74,6 +74,8 @@ export interface AppEventMap {
   "ms-settings-toggle-llm": { enabled: boolean };
   "ms-settings-save-llm": { config: SettingsLlmConfig };
   "ms-settings-ocr-approve-all": void;
+  "ms-settings-ocr-refresh": void;
+  "ms-settings-ocr-stop": void;
   "ms-settings-add-alias": { alias: string; canonical: string; saved: () => void };
   "ms-settings-ocr-review": { id: string; approve: boolean };
   "ms-settings-ocr-mode": { mode: OcrEngineMode };

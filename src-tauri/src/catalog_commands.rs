@@ -1342,23 +1342,29 @@ pub async fn ocr_analyze_files(
 }
 
 #[tauri::command]
-pub fn ocr_list_detections(
+pub async fn ocr_list_detections(
     state: State<'_, AppState>,
     review_status: Option<String>,
 ) -> Result<Vec<OcrDetectionRecord>, String> {
-    state.service.ocr_list_detections(review_status.as_deref())
+    let svc = state.service.clone();
+    tokio::task::spawn_blocking(move || svc.ocr_list_detections(review_status.as_deref()))
+        .await
+        .map_err(|e| format!("OCR list task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn ocr_review_batch(
+pub async fn ocr_review_batch(
     state: State<'_, AppState>,
     detection_ids: Vec<String>,
     approve: bool,
     tag_prefix: Option<String>,
 ) -> Result<usize, String> {
-    state
-        .service
-        .ocr_review_batch(&detection_ids, approve, tag_prefix.as_deref())
+    let svc = state.service.clone();
+    tokio::task::spawn_blocking(move || {
+        svc.ocr_review_batch(&detection_ids, approve, tag_prefix.as_deref())
+    })
+    .await
+    .map_err(|e| format!("OCR review task failed: {e}"))?
 }
 
 #[tauri::command]

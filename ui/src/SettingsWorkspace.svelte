@@ -2,12 +2,14 @@
   import { onMount } from 'svelte';
   import { interfaceFonts, settingsView, type SettingsCachePreferences } from './settings-view.svelte';
   import { isLiveTask, previewConversion, previewInterrupted, previewStatus, tasksView } from './tasks-view.svelte';
+  import ReviewPages from './components/ReviewPages.svelte';
   import SwitchRow from './components/SwitchRow.svelte';
   import SegmentedControl from './components/SegmentedControl.svelte';
   import ProgressBar from './components/ProgressBar.svelte';
   import DropdownMenu from './components/DropdownMenu.svelte';
   import { emitAppEvent as emit } from './chrome/events';
 
+  const creatorCount = $derived(settingsView.ocr.filter(item => item.suggested_creator_tag).length);
   const swatches = ['#3B82F6', '#8B5CF6', '#EC4899', '#14B8A6'];
   let updateMenuOpen = $state(false);
   let toolsAdvancedOpen = $state(false);
@@ -1033,8 +1035,16 @@
     </div>
     <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
       <span class="badge">{settingsView.aliasCount} {settingsView.aliasCount === 1 ? 'alias' : 'aliases'}</span>
-      {#if settingsView.ocr.length}
-        <button class="btn btn-primary btn-sm" type="button" disabled={settingsView.ocrReviewBusy} title={settingsView.ocrReviewBusy ? 'Processing OCR review…' : 'Approve all pending creator tag suggestions'} onclick={() => emit('ms-settings-ocr-approve-all')}>{settingsView.ocrReviewBusy ? 'Approving…' : 'Approve All Creator Tags'}</button>
+      <span class="muted tabular-nums" aria-live="polite">{settingsView.ocrReviewProgress || `${creatorCount} suggested`}</span>
+      <button class="btn btn-primary btn-sm" type="button" disabled={settingsView.ocrReviewBusy || creatorCount === 0}
+        title={settingsView.ocrReviewBusy ? 'Updating OCR review…' : creatorCount ? `Approve ${creatorCount} creator suggestions across all pages` : 'No pending creator suggestions'}
+        onclick={() => emit('ms-settings-ocr-approve-all')}>Approve All Creator Tags</button>
+      {#if settingsView.ocrReviewStoppable}
+        <button class="btn btn-ghost btn-sm" type="button" title="Stop after the current batch"
+          onclick={() => emit('ms-settings-ocr-stop')}>Stop</button>
+      {:else}
+        <button class="btn btn-ghost btn-sm" type="button" disabled={settingsView.ocrReviewBusy}
+          onclick={() => emit('ms-settings-ocr-refresh')}>{settingsView.ocrReviewError ? 'Retry OCR review' : 'Refresh OCR review'}</button>
       {/if}
     </div>
   </div>
@@ -1056,29 +1066,38 @@
     }}>{settingsView.aliasSaving ? 'Saving…' : 'Save Alias'}</button>
   </div>
 
+  {#if settingsView.ocrReviewError}
+    <div class="settings-empty-inline" role="alert">{settingsView.ocrReviewError}</div>
+  {/if}
   {#if settingsView.ocr.length === 0}
     <div class="settings-empty-inline">
-      No pending OCR or watermark detections to review.
+      {settingsView.ocrReviewError ? '' : 'No pending OCR or watermark detections to review.'}
     </div>
   {:else}
-    <div class="settings-table-wrap">
-      <table class="table-simple">
-        <thead><tr><th>Text (Normalized)</th><th>Class</th><th>Conf / Freq</th><th>Suggested Tag</th><th style="text-align:right;">Review</th></tr></thead>
-        <tbody>
-          {#each settingsView.ocr as detection (detection.id)}
-            <tr>
-              <td class="mono">{detection.normalized_text}</td>
-              <td><span class="badge">{detection.classification}</span></td>
-              <td class="tabular-nums">{(detection.confidence * 100).toFixed(0)}% · {detection.frequency}×</td>
-              <td>{detection.suggested_creator_tag ?? '—'}</td>
-              <td style="text-align:right;white-space:nowrap;">
-                <button class="btn btn-secondary btn-sm" type="button" disabled={settingsView.ocrReviewBusy} onclick={() => emit('ms-settings-ocr-review', { id: detection.id, approve: true })}>Approve</button>
-                <button class="btn btn-ghost btn-sm" type="button" disabled={settingsView.ocrReviewBusy} onclick={() => emit('ms-settings-ocr-review', { id: detection.id, approve: false })}>Reject</button>
-              </td>
-            </tr>
-          {/each}
-        </tbody>
-      </table>
-    </div>
+    <ReviewPages label="OCR detections" items={settingsView.ocr}>
+      {#snippet children(rows)}
+        <div class="settings-table-wrap">
+          <table class="table-simple">
+            <thead><tr><th>Text (Normalized)</th><th>Class</th><th>Conf / Freq</th><th>Suggested Tag</th><th style="text-align:right;">Review</th></tr></thead>
+            <tbody>
+              {#each rows as detection (detection.id)}
+                <tr>
+                  <td class="mono" title={detection.path}>{detection.normalized_text}
+                    <div class="muted" style="font-size:11px;overflow-wrap:anywhere">{detection.path.split(/[\\/]/).pop()}</div>
+                  </td>
+                  <td><span class="badge">{detection.classification}</span></td>
+                  <td class="tabular-nums">{(detection.confidence * 100).toFixed(0)}% · {detection.frequency}×</td>
+                  <td>{detection.suggested_creator_tag ?? '—'}</td>
+                  <td style="text-align:right;white-space:nowrap;">
+                    <button class="btn btn-secondary btn-sm" type="button" disabled={settingsView.ocrReviewBusy} title={detection.suggested_creator_tag ? `Apply ${detection.suggested_creator_tag}` : 'Approve detected text'} onclick={() => emit('ms-settings-ocr-review', { id: detection.id, approve: true })}>{detection.suggested_creator_tag ? 'Approve' : 'Approve Text'}</button>
+                    <button class="btn btn-ghost btn-sm" type="button" disabled={settingsView.ocrReviewBusy} onclick={() => emit('ms-settings-ocr-review', { id: detection.id, approve: false })}>Reject</button>
+                  </td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      {/snippet}
+    </ReviewPages>
   {/if}
 </div>

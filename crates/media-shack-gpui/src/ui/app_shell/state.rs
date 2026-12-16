@@ -374,6 +374,19 @@ pub(in crate::ui) struct PreviewState {
     pub(in crate::ui) poster_retry_wake_gen: u64,
 }
 
+/// The review queue is fetched on entry/Refresh, never synchronously during a render.
+#[derive(Default)]
+pub(in crate::ui) struct OcrReviewState {
+    pub(in crate::ui) items: Arc<Vec<crate::intelligence::OcrDetectionRecord>>,
+    pub(in crate::ui) eligible_count: usize,
+    pub(in crate::ui) page: usize,
+    pub(in crate::ui) busy: bool,
+    pub(in crate::ui) can_stop: bool,
+    pub(in crate::ui) stop: bool,
+    pub(in crate::ui) progress: Option<String>,
+    pub(in crate::ui) error: Option<String>,
+}
+
 /// Settings tab UI state, appearance sliders, AI engine status, cache overview, and background task policy.
 pub(in crate::ui) struct SettingsState {
     pub(in crate::ui) settings_open: bool,
@@ -399,7 +412,7 @@ pub(in crate::ui) struct SettingsState {
     pub(in crate::ui) ocr_alias_from_input: Entity<InputState>,
     pub(in crate::ui) ocr_alias_to_input: Entity<InputState>,
     pub(in crate::ui) ocr_engine: Option<crate::intelligence::OcrEngineStatus>,
-    pub(in crate::ui) ocr_pending_count: usize,
+    pub(in crate::ui) ocr_review: OcrReviewState,
     pub(in crate::ui) vision_engine: Option<crate::intelligence::VisionEngineStatus>,
     pub(in crate::ui) face_engine: Option<crate::intelligence::FaceEngineStatus>,
     pub(in crate::ui) ocr_downloading: bool,

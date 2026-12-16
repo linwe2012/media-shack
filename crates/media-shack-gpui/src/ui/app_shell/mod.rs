@@ -246,7 +246,6 @@ impl MediaShackApp {
         Palette::apply_window_appearance(window, cx);
         let optional_tools = OptionalToolsInfo::default();
         let ocr_engine = None;
-        let ocr_pending_count = 0;
         let vision_engine = None;
         let face_engine = None;
         let cache_overview = None;
@@ -1002,7 +1001,7 @@ impl MediaShackApp {
                 ocr_alias_from_input,
                 ocr_alias_to_input,
                 ocr_engine,
-                ocr_pending_count,
+                ocr_review: Default::default(),
                 vision_engine,
                 face_engine,
                 ocr_downloading: false,
@@ -1173,22 +1172,17 @@ impl MediaShackApp {
         // 2. Probe OCR/Vision/Face engines (notably avoids blocking startup on Python ml_worker.py).
         let backend_ai = self.backend.clone();
         cx.spawn(async move |this, cx| {
-            let (ocr_engine, ocr_pending_count, vision_engine, face_engine) = cx
+            let (ocr_engine, vision_engine, face_engine) = cx
                 .background_executor()
                 .spawn(async move {
                     let ocr = backend_ai.get_ocr_engine_status().ok();
-                    let pending = backend_ai
-                        .ocr_list_detections(Some("pending"))
-                        .map(|v| v.len())
-                        .unwrap_or(0);
                     let vision = backend_ai.vision_get_engine_status().ok();
                     let face = backend_ai.faces_get_engine_status().ok();
-                    (ocr, pending, vision, face)
+                    (ocr, vision, face)
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.settings.ocr_engine = ocr_engine;
-                app.settings.ocr_pending_count = ocr_pending_count;
                 app.settings.vision_engine = vision_engine;
                 app.settings.face_engine = face_engine;
                 app.notify_settings_view(cx);
