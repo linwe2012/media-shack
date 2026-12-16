@@ -1588,6 +1588,21 @@ pub fn forward_resources_to_tab(
     job_ids: Vec<String>,
     use_output_file: bool,
 ) -> Result<QueueTab, String> {
+    // Edit owns an explicit workspace, not a copy of the Transcode queue.
+    // Keep ordinary Forward behavior unchanged for the other destinations.
+    let destination_is_edit = match target_queue_id.as_deref() {
+        Some(id) => state.scheduler.db.get_queue(id)?.is_some_and(|q| q.tab_type == TabType::Edit),
+        None => new_tab_mode == Some(TabType::Edit),
+    };
+    if destination_is_edit {
+        return state.service.edit_forward_jobs(
+            &from_queue_id,
+            target_queue_id.as_deref(),
+            new_tab_name.as_deref(),
+            &job_ids,
+            use_output_file,
+        );
+    }
     let from_q = state
         .scheduler
         .db
