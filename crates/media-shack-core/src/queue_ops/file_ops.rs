@@ -931,9 +931,26 @@ pub(crate) fn replace_original_with_progress(
         review_reasons.push(reason);
     }
     if permanent_delete && !keep_backup {
-        review_reasons.push(
-            "This comparison checked sampled bytes, not the entire files. Keep a backup to avoid permanently losing the original.".into(),
-        );
+        let reliable_local = |path: &Path| {
+            destination_capabilities(path).is_ok_and(|caps| caps.is_local)
+        };
+        let has_matching_sample = |saved: Option<&SourceFingerprint>, live: &SourceFingerprint| {
+            saved.is_some_and(|fp| fp.sampled_blake3.is_some()
+                && fp.sampled_blake3 == live.sampled_blake3
+                && fp.link_count == 1 && live.link_count == 1)
+        };
+        // The user's existing permanent-disposition confirmation is enough
+        // for an ordinary local job with matching independent evidence.
+        // A share or weak/stale identity needs the separate review/recovery.
+        let confirmed_local = review_reasons.is_empty()
+            && reliable_local(&src_p) && reliable_local(&cur_out_p)
+            && has_matching_sample(job.source_fingerprint.as_ref(), &live_src_fp)
+            && has_matching_sample(job.output_fingerprint.as_ref(), &live_out_fp);
+        if !confirmed_local {
+            review_reasons.push(
+                "This comparison checked sampled bytes, not the entire files. Keep a backup to avoid permanently losing the original.".into(),
+            );
+        }
     }
 
     if !review_reasons.is_empty() {

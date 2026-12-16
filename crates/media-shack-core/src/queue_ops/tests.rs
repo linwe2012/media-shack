@@ -2700,6 +2700,39 @@ fn update_pending_job_reuses_cached_probe_and_preserves_planning_error_stage() {
 }
 
 #[test]
+fn replace_original_matching_local_quick_fingerprints_do_not_add_a_second_prompt() {
+    let dir = temp_test_dir("replace_quick_local_ordinary_confirmation");
+    let db = Database::open(&dir).unwrap();
+    let queue = seed_queue(&db, &dir);
+    let mut job = seed_job(&db, &dir, &queue.id, "ordinary.mkv", JobStatus::Completed);
+    let source = PathBuf::from(&job.source_path);
+    let output = dir.join("ordinary-encoded.mkv");
+    let old = vec![41; 8*1024*1024];
+    let encoded = vec![57; 8*1024*1024];
+    std::fs::write(&source, &old).unwrap();
+    std::fs::write(&output, &encoded).unwrap();
+    job.destination_path = output.to_string_lossy().into_owned();
+    job.input_bytes = old.len() as u64;
+    job.output_bytes = Some(encoded.len() as u64);
+    for (path, field) in [(&source, &mut job.source_fingerprint), (&output, &mut job.output_fingerprint)] {
+        *field = Some(crate::platform::capture_file_identity_with_sampled_blake3(path, None, None).unwrap());
+    }
+    db.upsert_job(&job).unwrap();
+    let local = [&source, &output].into_iter().all(|p|
+        crate::platform::destination_capabilities(p).is_ok_and(|caps| caps.is_local));
+    let result = replace_original_with_completed_output_in_db(&db, &job.id);
+    if local {
+        result.expect("the explicit local permanent-disposition request needs no duplicate confirmation");
+        assert_eq!(std::fs::read(&source).unwrap(), encoded);
+    } else {
+        let message = result.expect_err("unknown/remote filesystem must be reviewed");
+        assert!(message.contains("not the entire files"), "{message}");
+        assert_eq!(std::fs::read(&source).unwrap(), old);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn replace_original_bounds_both_quick_reads_and_reviews_legacy_without_full_hash() {
     use super::file_ops::replace_original_with_progress;
     use super::removal_progress::{OutputRemovalProgress, RemovalTracker};
