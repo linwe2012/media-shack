@@ -1252,20 +1252,24 @@ impl Scheduler {
             }
         }
 
-        // Capture exact pre-replace source BLAKE3 when any sibling in the queue shares this file
-        // size so we can fan out the verified encoded output to queued duplicates (and let
-        // late-queued duplicates reuse it) without ever re-encoding identical content.
-        let primary_source_full_blake3 = if self
-            .db
-            .has_same_size_sibling_in_queue(&queue.id, &job.id, job.input_bytes)
-            .unwrap_or(false)
-        {
-            ensure_source_full_blake3(job.source_fingerprint.as_mut(), Path::new(&job.source_path))
-        } else {
-            job.source_fingerprint
-                .as_ref()
-                .and_then(|fp| fp.full_blake3.clone())
-        };
+        // Keep the pre-replace full digest only when it already exists or a
+        // separate ready/queued source actually matches the quick fingerprint.
+        // Equal file size alone does not justify a whole-file read.
+        let saved_full = job.source_fingerprint.as_ref().and_then(|fp| fp.full_blake3.clone());
+        let primary_source_full_blake3 = saved_full.or_else(|| {
+            if !self.db.has_same_size_sibling_in_queue(&queue.id, &job.id, job.input_bytes).ok()? {
+                return None;
+            }
+            let candidates = self.db.list_ready_or_queued_jobs_for_queue(&queue.id).ok()?;
+            candidates.iter().any(|candidate| {
+                candidate.id != job.id && !needs_coverage(candidate)
+                    && candidate.plan.as_ref().is_some_and(|plan| plan.is_ready)
+                    && jobs_share_encode_settings(job, candidate)
+                    && quick_source_content_may_match(job, candidate)
+            }).then(|| {
+                ensure_source_full_blake3(job.source_fingerprint.as_mut(), Path::new(&job.source_path))
+            }).flatten()
+        });
 
         // Durable publication
         job.status = JobStatus::Publishing;
@@ -2300,20 +2304,25 @@ fn quick_source_content_may_match(a: &JobRecord, b: &JobRecord) -> bool {
     if a.input_bytes == 0 || a.input_bytes != b.input_bytes {
         return false;
     }
-    if let (Some(afp), Some(bfp)) = (a.source_fingerprint.as_ref(), b.source_fingerprint.as_ref()) {
-        if afp.head_hash != bfp.head_hash {
+    let (Some(afp), Some(bfp)) = (a.source_fingerprint.as_ref(), b.source_fingerprint.as_ref()) else {
+        return false;
+    };
+    if afp.head_hash.is_empty() || afp.head_hash != bfp.head_hash
+        || a.source_path == b.source_path
+        || afp.volume_id.is_empty() || bfp.volume_id.is_empty()
+        || afp.file_id.is_empty() || bfp.file_id.is_empty()
+        || (afp.volume_id == bfp.volume_id && afp.file_id == bfp.file_id)
+    {
+        return false;
+    }
+    if let (Some(sa), Some(sb)) = (afp.sampled_blake3.as_deref(), bfp.sampled_blake3.as_deref()) {
+        if sa != sb {
             return false;
         }
-        if let (Some(sa), Some(sb)) = (afp.sampled_blake3.as_deref(), bfp.sampled_blake3.as_deref())
-        {
-            if sa != sb {
-                return false;
-            }
-        }
-        if let (Some(fa), Some(fb)) = (afp.full_blake3.as_deref(), bfp.full_blake3.as_deref()) {
-            if fa != fb {
-                return false;
-            }
+    }
+    if let (Some(fa), Some(fb)) = (afp.full_blake3.as_deref(), bfp.full_blake3.as_deref()) {
+        if fa != fb {
+            return false;
         }
     }
     true
@@ -2548,6 +2557,11 @@ mod duplicate_reuse_tests {
             OutputMode::ReplaceOriginal,
             JobStatus::Ready,
         );
+        assert!(quick_source_content_may_match(&primary, &dup_b));
+        assert!(!quick_source_content_may_match(&primary, &diff_c));
+        let mut alias = dup_b.clone();
+        alias.source_fingerprint = primary.source_fingerprint.clone();
+        assert!(!quick_source_content_may_match(&primary, &alias));
         db.upsert_job(&primary).unwrap();
         db.upsert_job(&dup_b).unwrap();
         db.upsert_job(&diff_c).unwrap();
