@@ -840,6 +840,7 @@ impl MediaShackApp {
         cx: &mut Context<Self>,
     ) -> Div {
         let pid = plan.plan_id.clone();
+        let page = self.organize_review_page("trash-files", &pid, plan.items.len(), 40, cx);
         let eligible = plan.eligible_count;
         div()
             .flex()
@@ -907,6 +908,28 @@ impl MediaShackApp {
                             )),
                     ),
             )
+            .children(page.controls)
+            .child(
+                div().id("org-trash-file-review")
+                    .max_h(px(132.0))
+                    .overflow_y_scrollbar()
+                    .children(page.rows.map(|i| {
+                        let item = &plan.items[i];
+                        let status = if item.eligible {
+                            "Ready"
+                        } else {
+                            item.reason.as_deref().unwrap_or("Blocked")
+                        };
+                        div()
+                            .id(("org-trash-file", i))
+                            .px(px(6.0))
+                            .py(px(3.0))
+                            .text_color(if item.eligible { Palette::text() } else { Palette::warn() })
+                            .truncate()
+                            .tooltip(crate::ui::app_shell::shell_tooltip(format!("{status} · {}", item.path)))
+                            .child(format!("{status} · {} · {}", item.filename, item.parent_dir))
+                    })),
+            )
             .when_some(plan.trash_support_error.as_ref(), |d, err| {
                 d.child(div().text_color(Palette::danger()).child(err.clone()))
             })
@@ -924,6 +947,8 @@ impl MediaShackApp {
     ) -> impl IntoElement {
         let org = &self.organize_ui;
         let hits = ov.map(|o| o.ocr_detections.as_slice()).unwrap_or(&[]);
+        let watermark_page = self.organize_review_page("watermark-hits", "", hits.len(), 40, cx);
+        let files_page = self.organize_review_page("collection-tags", "", rows.len(), 60, cx);
         let job_tags = ov.map(|o| &o.job_tags);
         let job_tag_sources = ov.map(|o| &o.job_tag_sources);
         let qid_ocr = qid.to_string();
@@ -1169,6 +1194,7 @@ impl MediaShackApp {
             .when_some(
                 ov.filter(|o| !o.candidate_tags.is_empty()),
                 |d, ov_cands| {
+                    let page = self.organize_review_page("candidate-tags", "", ov_cands.candidate_tags.len(), 40, cx);
                     let q_cand = qid.to_string();
                     d.child(
                         div()
@@ -1190,7 +1216,8 @@ impl MediaShackApp {
                                         ov_cands.candidate_tags.len()
                                     )),
                             )
-                            .children(ov_cands.candidate_tags.iter().take(40).enumerate().map(
+                            .children(page.controls)
+                            .children(page.rows.map(|i| (i, &ov_cands.candidate_tags[i])).map(
                                 |(i, cand)| {
                                     let aid_acc = cand.asset_id.clone();
                                     let tag_acc = cand.tag_name.clone();
@@ -1299,6 +1326,7 @@ impl MediaShackApp {
             )
             // Learned Tag Suggestions
             .when(!org.tag_suggestions.is_empty(), |d| {
+                let page = self.organize_review_page("suggested-tags", "", org.tag_suggestions.len(), 20, cx);
                 let q_s = qid.to_string();
                 d.child(
                     div()
@@ -1320,7 +1348,8 @@ impl MediaShackApp {
                                     org.tag_suggestions.len()
                                 )),
                         )
-                        .children(org.tag_suggestions.iter().take(20).enumerate().map(|(i, s)| {
+                        .children(page.controls)
+                        .children(page.rows.map(|i| (i, &org.tag_suggestions[i])).map(|(i, s)| {
                             let tag_acc = s.tag_name.clone();
                             let tag_dis = s.tag_name.clone();
                             let aid_dis = s.asset_id.clone();
@@ -1469,7 +1498,8 @@ impl MediaShackApp {
                                 .child("No watermarks extracted for these files yet. Click \"Extract Watermarks\" above or apply custom tags below."),
                         )
                     })
-                    .children(hits.iter().take(40).enumerate().map(|(i, h)| {
+                    .children(watermark_page.controls)
+                    .children(watermark_page.rows.map(|i| (i, &hits[i])).map(|(i, h)| {
                         let suggested = h
                             .suggested_creator_tag
                             .clone()
@@ -1651,7 +1681,8 @@ impl MediaShackApp {
                                     )),
                             ),
                     )
-                    .children(rows.iter().take(60).enumerate().map(|(i, j)| {
+                    .children(files_page.controls)
+                    .children(files_page.rows.map(|i| (i, &rows[i])).map(|(i, j)| {
                         let tags = job_tags
                             .and_then(|m| m.get(&j.id))
                             .cloned()

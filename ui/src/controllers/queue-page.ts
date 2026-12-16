@@ -112,6 +112,7 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
     const buf = ctx.bgBuffersByQueue.get(q.id);
     const jobs = buf ? buf.jobsSlots.filter((job): job is JobRecord => Boolean(job)) : ctx.activeQueueJobs();
     renderTabQueueView(q, jobs);
+    ctx.renderActionBar();
   }
 
   function buildQueueCompressionView(job: JobRecord, prog: JobProgressEvent | null): QueuePageRow["compression"] {
@@ -2020,7 +2021,7 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
               ctx.setQueuePageSameVideoPath(sp);
               ctx.setQueuePageFilter("all");
             }
-            renderTabQueueView(currentQueue, ctx.activeQueueJobs());
+            renderActiveQueuePage();
             return;
           }
           if (action === "compare-group") {
@@ -2031,7 +2032,7 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
             ctx.setQueuePageFilter("actionable");
             ctx.setQueuePageActionableSubFilter("multi_codec");
             ctx.persistActiveTabFiltersIfChanged(currentQueue);
-            renderTabQueueView(currentQueue, ctx.activeQueueJobs());
+            renderActiveQueuePage();
             return;
           }
           if (action === "live") { ctx.openLivePreviewModal(id); return; }
@@ -2051,7 +2052,7 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
             ctx.setSidebarMode("job");
             queuePageHighlightedJobId = targetId;
             if (queuePageHighlightTimer) clearTimeout(queuePageHighlightTimer);
-            renderTabQueueView(currentQueue, ctx.activeQueueJobs());
+            renderActiveQueuePage();
             ctx.renderSidebar();
             requestAnimationFrame(() => {
               if (isCurrent()) queuePageState.rowsController?.scrollToRow(targetId);
@@ -2062,7 +2063,7 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
                 queuePageHighlightedJobId = null;
                 const aq = ctx.activeQueue();
                 if (aq && activeMode(aq) === "encode" && ctx.activeEncodeSubView(aq) === "queue") {
-                  renderTabQueueView(aq, ctx.activeQueueJobs());
+                  renderActiveQueuePage();
                 }
               }
             }, 2400);

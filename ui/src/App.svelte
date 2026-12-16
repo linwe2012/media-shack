@@ -396,11 +396,11 @@
             {/if}
           </div>
 
-          <button id="btn-forward-tab" class="btn btn-secondary btn-sm action-icon-btn" disabled={actions.forwardDisabled} type="button" aria-label={actions.forwardCount > 0 ? `Forward ${actions.forwardCount} selected` : "Forward selected items"} title={actions.forwardCount > 0 ? `Forward ${actions.forwardCount} selected item${actions.forwardCount === 1 ? "" : "s"} to another tab` : "Select items to forward to another tab"}>
+          <button id="btn-forward-tab" class="btn btn-secondary btn-sm action-icon-btn" disabled={actions.forwardDisabled || Boolean(chromeState.actionRead)} type="button" aria-label={actions.forwardCount > 0 ? `Forward ${actions.forwardCount} selected` : "Forward selected items"} title={actions.forwardCount > 0 ? `Forward ${actions.forwardCount} selected item${actions.forwardCount === 1 ? "" : "s"} to another tab` : "Select items to forward to another tab"}>
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z"/><path d="m21.854 2.147-10.94 10.939"/></svg>
           </button>
 
-          <button id="btn-delete-selected" class="btn btn-danger-outline btn-sm action-icon-btn" class:hidden={actions.forwardCount === 0} type="button" aria-label={`Delete ${actions.forwardCount} selected source video${actions.forwardCount === 1 ? "" : "s"}`} title={`Delete ${actions.forwardCount} selected source video${actions.forwardCount === 1 ? "" : "s"} (Trash or Permanent)`}>
+          <button id="btn-delete-selected" class="btn btn-danger-outline btn-sm action-icon-btn" class:hidden={actions.deleteCount === null} disabled={!actions.deleteCount || Boolean(chromeState.actionRead)} type="button" aria-label={actions.deleteCount ? `Delete ${actions.deleteCount} selected source video${actions.deleteCount === 1 ? "" : "s"}` : "Delete selected source videos"} title={actions.deleteCount ? `Delete ${actions.deleteCount} selected source video${actions.deleteCount === 1 ? "" : "s"} (Trash or Permanent)` : "Select videos to delete their source files"}>
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
           </button>
 
@@ -410,7 +410,7 @@
           <button id="btn-view-encode-queue" class="btn btn-secondary btn-sm" class:hidden={!actions.queueLabel || Boolean(encodeStrip)} class:active={actions.queueActive} type="button" title="Show this tab's Encode Queue">{actions.queueLabel || "Queue (0)"}</button>
           <button id="btn-pause-after" class="btn btn-sm btn-secondary" class:hidden={!actions.pauseLabel || Boolean(encodeStrip)} type="button">{actions.pauseLabel}</button>
           <button id="btn-cancel-current" class="btn btn-sm btn-danger-outline" class:hidden={!actions.pauseLabel || Boolean(encodeStrip)} type="button">Cancel file</button>
-          <button id="btn-start-queue" class="btn btn-primary btn-sm primary-cta-btn" class:hidden={actions.startHidden} disabled={actions.startDisabled || Boolean(chromeState.queueLaunch)} title={chromeState.queueLaunch || (actions.startDisabled ? (actions.startLabel.startsWith('Waiting') ? 'Waiting for video metadata (ffprobe) to finish' : 'Select one or more videos in the list to start encoding') : actions.startLabel)} type="button">{chromeState.queueLaunch ? "Preparing…" : actions.startLabel}</button>
+          <button id="btn-start-queue" class="btn btn-primary btn-sm primary-cta-btn" class:hidden={actions.startHidden} disabled={actions.startDisabled || Boolean(chromeState.queueLaunch)} title={chromeState.queueLaunch || (actions.startDisabled ? (actions.startLabel.startsWith('Waiting') ? 'Waiting for video metadata (ffprobe) to finish' : actions.mode === 'encode' ? 'Select one or more videos in the list to start encoding' : actions.startLabel) : actions.startLabel)} type="button">{chromeState.queueLaunch ? "Preparing…" : actions.startLabel}</button>
           <button id="btn-toggle-inspector" class="btn btn-secondary btn-sm action-icon-btn" type="button" title="Toggle Side Panel" aria-label="Toggle Side Panel" aria-expanded="true">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg>
           </button>
@@ -516,6 +516,12 @@
             {/if}
           </div>
 
+          {#if chromeState.actionRead}
+            <div id="action-read" class="stats-prog-banner inline-row">
+              <span role="status">{chromeState.actionRead.label}: {chromeState.actionRead.done.toLocaleString()} / {chromeState.actionRead.total.toLocaleString()}</span>
+              <button type="button" class="btn btn-ghost btn-sm" disabled={chromeState.actionRead.stopping} onclick={() => chromeState.actionRead?.cancel()}>{chromeState.actionRead.stopping ? "Stopping…" : chromeState.actionRead.writing ? "Stop after batch" : "Cancel"}</button>
+            </div>
+          {/if}
           <div id="import-scan-banner" class="stats-prog-banner" class:hidden={!chromeState.importScan}>
             <div class="inline-row" style="justify-content:space-between;gap:10px;">
               <div class="inline-row" style="gap:8px;min-width:0;flex:1;">
@@ -524,12 +530,15 @@
                 <span class="mono muted truncate" style="font-size:11px;">{chromeState.importScan?.file}</span>
               </div>
               <div class="inline-row" style="gap:8px;flex-shrink:0;">
-                <span class="tabular-nums muted" style="font-size:11.5px;font-weight:600;">{chromeState.importScan?.percent ?? 0}%</span>
-                <button type="button" class="btn btn-ghost btn-sm" onclick={() => chromeState.importScan?.cancel()}>Cancel</button>
+                {#if chromeState.importScan?.percent != null}
+                  <span class="tabular-nums muted" style="font-size:11.5px;font-weight:600;">{chromeState.importScan.percent}%</span>
+                {/if}
+                <button type="button" class="btn btn-ghost btn-sm" disabled={chromeState.importScan?.stopping} onclick={() => chromeState.importScan?.cancel()}>{chromeState.importScan?.stopping ? "Stopping…" : "Cancel"}</button>
               </div>
             </div>
             <ProgressBar
-              pct={Math.max(4, chromeState.importScan?.percent ?? 0)}
+              pct={chromeState.importScan?.percent ?? 0}
+              indeterminate={chromeState.importScan?.percent == null}
               height={4}
               ariaLabel="Import scan progress"
               className="stats-prog-track"
@@ -874,6 +883,7 @@
                         }
                       }}
                     >
+                      <button id="btn-sel-all-matching" class="qp-row-menu-item" role="menuitem" type="button" title="Select every video matching these filters, including other pages">Select all matching</button>
                       <button id="btn-sel-non-modern" class="qp-row-menu-item" role="menuitem" type="button" title="Select all ready files not yet encoded in HEVC or AV1">Select Non-HEVC/AV1</button>
                       <button id="btn-desel-all" class="qp-row-menu-item hidden" role="menuitem" type="button">Clear Selection</button>
                       <button id="btn-triage-skip-hevc" class="qp-row-menu-item is-warn hidden" role="menuitem" type="button">Remove HEVC/AV1</button>
@@ -894,6 +904,7 @@
                       bind:this={encodeRowsRef}
                       {...encodeState.rowsSurface.initialState}
                       onAction={encodeState.rowsSurface.onAction}
+                      getCheckedIds={encodeState.rowsSurface.getCheckedIds}
                       onBatchAction={encodeState.rowsSurface.onBatchAction}
                       onSelect={encodeState.rowsSurface.onSelect}
                       onToggleSelection={encodeState.rowsSurface.onToggleSelection}

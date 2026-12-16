@@ -8,16 +8,18 @@ use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-#[derive(Clone)]
-struct StagedImportUiState {
-    queue_id: String,
+#[derive(Default)]
+pub(super) struct StagedImportUiState {
+    page: usize,
+    stopping: bool,
+    selected_bytes: u64,
     scanning: bool,
     committing: bool,
     scan_result: Option<ImportScanResult>,
@@ -26,7 +28,6 @@ struct StagedImportUiState {
 
 thread_local! {
     static REVIEW_BEFORE_IMPORT: Cell<bool> = const { Cell::new(false) };
-    static STAGED_IMPORT_UI: RefCell<Option<StagedImportUiState>> = const { RefCell::new(None) };
     static RESUMING_PROBES: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -211,8 +212,8 @@ impl MediaShackApp {
             cx.notify();
             return;
         }
-        if self.import_progress.is_some() {
-            self.set_status("An import is already in progress.");
+        if self.import_progress.is_some() || self.has_staged_import_review() {
+            self.set_status("Finish or cancel the current import first.");
             cx.notify();
             return;
         }
@@ -266,8 +267,8 @@ impl MediaShackApp {
             cx.notify();
             return;
         }
-        if self.import_progress.is_some() {
-            self.set_status("An import is already in progress.");
+        if self.import_progress.is_some() || self.has_staged_import_review() {
+            self.set_status("Finish or cancel the current import first.");
             cx.notify();
             return;
         }
@@ -308,6 +309,11 @@ impl MediaShackApp {
         is_folder: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.staged_imports.contains_key(&qid) || self.import_progress.is_some() {
+            self.set_error("Finish or cancel the current import first.");
+            cx.notify();
+            return;
+        }
         let initial = ImportProgressSnapshot {
             queue_id: qid.clone(),
             source_label: source_label.clone(),
@@ -917,7 +923,7 @@ impl MediaShackApp {
     }
 
     pub(in crate::ui) fn has_staged_import_review(&self) -> bool {
-        STAGED_IMPORT_UI.with(|s| s.borrow().is_some())
+        self.staged_imports.contains_key(&self.active_queue_id())
     }
 
     pub(in crate::ui) fn start_staged_import_scan(
@@ -929,19 +935,21 @@ impl MediaShackApp {
         if qid.is_empty() || paths.is_empty() {
             return;
         }
-        let recursive = self
-            .active_tab()
-            .map(|t| t.recursive_import)
-            .unwrap_or(true);
-        let dest_override = self.active_tab().and_then(|t| t.destination_root.clone());
-        STAGED_IMPORT_UI.with(|slot| {
-            *slot.borrow_mut() = Some(StagedImportUiState {
-                queue_id: qid.clone(),
-                scanning: true,
-                committing: false,
-                scan_result: None,
-                selected_paths: HashSet::new(),
-            });
+        if self.staged_imports.contains_key(&qid) || self.import_progress.as_ref().is_some_and(|p| p.queue_id == qid) {
+            self.set_error("Finish or cancel this tab’s current import first.");
+            cx.notify();
+            return;
+        }
+        let Some(tab) = self.meta.as_ref().and_then(|m| m.queues.iter().find(|t| t.id == qid)) else {
+            self.set_error("The destination tab was closed.");
+            cx.notify();
+            return;
+        };
+        let recursive = tab.recursive_import;
+        let dest_override = tab.destination_root.clone();
+        self.staged_imports.insert(qid.clone(), StagedImportUiState {
+            scanning: true,
+            ..Default::default()
         });
         // The review card owns scan progress, counts and dismissal feedback.
         cx.notify();
@@ -961,34 +969,26 @@ impl MediaShackApp {
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
+                let Some(state) = app.staged_imports.get_mut(&qid) else { return; };
                 match res {
-                    Ok(scan) => {
-                        if scan.canceled {
-                            STAGED_IMPORT_UI.with(|s| *s.borrow_mut() = None);
-                            app.set_status("Staged import scan canceled.");
-                        } else if scan.items.is_empty() {
-                            STAGED_IMPORT_UI.with(|s| *s.borrow_mut() = None);
+                    Ok(scan) if state.stopping || scan.canceled || scan.items.is_empty() => {
+                        let stopped = state.stopping || scan.canceled;
+                        app.staged_imports.remove(&qid);
+                        if !stopped {
                             app.set_status("No new video files found in selected paths.");
-                        } else {
-                            let selected: HashSet<String> = scan
-                                .items
-                                .iter()
-                                .filter(|it| it.include && !it.duplicate_in_queue)
-                                .map(|it| it.source_path.clone())
-                                .collect();
-                            STAGED_IMPORT_UI.with(|s| {
-                                *s.borrow_mut() = Some(StagedImportUiState {
-                                    queue_id: qid.clone(),
-                                    scanning: false,
-                                    committing: false,
-                                    scan_result: Some(scan),
-                                    selected_paths: selected,
-                                });
-                            });
                         }
                     }
+                    Ok(scan) => {
+                        state.scanning = false;
+                        for item in scan.items.iter().filter(|it| it.include && !it.duplicate_in_queue) {
+                            if state.selected_paths.insert(item.source_path.clone()) {
+                                state.selected_bytes = state.selected_bytes.saturating_add(item.input_bytes);
+                            }
+                        }
+                        state.scan_result = Some(scan);
+                    }
                     Err(err) => {
-                        STAGED_IMPORT_UI.with(|s| *s.borrow_mut() = None);
+                        app.staged_imports.remove(&qid);
                         app.set_error(err);
                     }
                 }
@@ -999,18 +999,39 @@ impl MediaShackApp {
     }
 
     pub(in crate::ui) fn cancel_staged_import_review(&mut self, cx: &mut Context<Self>) {
-        self.backend.cancel_import_scan();
-        STAGED_IMPORT_UI.with(|s| *s.borrow_mut() = None);
+        let qid = self.active_queue_id();
+        let Some(state) = self.staged_imports.get_mut(&qid) else { return; };
+        if state.scanning || state.committing {
+            if state.stopping {
+                return;
+            }
+            state.stopping = true;
+            if !self.backend.cancel_tab_import(&qid) {
+                // A click can beat the background worker’s registration.
+                cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor().timer(Duration::from_millis(100)).await;
+                        let keep_waiting = this.update(cx, |app, _| {
+                            app.staged_imports.get(&qid).is_some_and(|s| s.stopping)
+                                && !app.backend.cancel_tab_import(&qid)
+                        });
+                        if !matches!(keep_waiting, Ok(true)) { break; }
+                    }
+                }).detach();
+            }
+        } else {
+            self.staged_imports.remove(&qid);
+        }
         cx.notify();
     }
 
     pub(in crate::ui) fn commit_staged_import_review(&mut self, cx: &mut Context<Self>) {
-        let payload = STAGED_IMPORT_UI.with(|slot| {
-            let mut guard = slot.borrow_mut();
-            let st = guard.as_mut()?;
-            if st.scanning || st.committing {
-                return None;
-            }
+        let qid = self.active_queue_id();
+        let Some(st) = self.staged_imports.get_mut(&qid) else { return; };
+        if st.scanning || st.committing || st.stopping {
+            return;
+        }
+        let payload = (|| {
             let scan = st.scan_result.as_ref()?;
             let items: Vec<CommitImportItem> = scan
                 .items
@@ -1032,23 +1053,17 @@ impl MediaShackApp {
             }
             st.committing = true;
             Some((
-                st.queue_id.clone(),
                 scan.destination_root.clone(),
                 scan.recipe.clone(),
                 items,
             ))
-        });
-        let Some((qid, dest_root, recipe, items)) = payload else {
+        })();
+        let Some((dest_root, recipe, items)) = payload else {
             self.set_error("Select at least one video to commit.");
             cx.notify();
             return;
         };
-        let count = items.len();
         let rows_generation = self.tab_rows_load_gen.get(&qid).copied();
-        self.set_status(format!(
-            "Importing {} reviewed video(s)…",
-            format_thousands(count)
-        ));
         cx.notify();
         let backend = self.backend.clone();
         let qid_bg = qid.clone();
@@ -1057,25 +1072,36 @@ impl MediaShackApp {
                 .background_executor()
                 .spawn(async move {
                     let added = backend.commit_staged_import(&qid_bg, &dest_root, recipe, items)?;
-                    let meta = backend.ui_meta_snapshot()?;
-                    let rows = backend.load_tab_rows(&qid_bg)?;
-                    Ok::<_, String>((added.len(), meta, rows))
+                    let refreshed = backend.ui_meta_snapshot().and_then(|meta| {
+                        backend.load_tab_rows(&qid_bg).map(|rows| (meta, rows))
+                    });
+                    Ok::<_, String>((added.len(), refreshed))
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                STAGED_IMPORT_UI.with(|s| *s.borrow_mut() = None);
                 match res {
-                    Ok((added_n, meta, rows)) => {
-                        app.finish_table_write(&qid, rows_generation, meta, rows, cx);
-                        app.transcode
-                            .dismissed_pending_probes_banner_tabs
-                            .remove(&qid);
-                        app.set_status(format!(
-                            "Committed {} reviewed video(s) to tab (background ffprobe started).",
-                            format_thousands(added_n)
-                        ));
+                    Ok((count, refreshed)) => {
+                        app.staged_imports.remove(&qid);
+                        app.transcode.dismissed_pending_probes_banner_tabs.remove(&qid);
+                        match refreshed {
+                            Ok((meta, rows)) => {
+                                app.finish_table_write(&qid, rows_generation, meta, rows, cx);
+                            }
+                            Err(error) => {
+                                app.reload_meta_only(cx);
+                                app.set_error(format!("Imported {count} videos. Could not refresh the list: {error}"));
+                            }
+                        }
                     }
-                    Err(err) => app.set_error(err),
+                    Err(error) => {
+                        let canceled = app.staged_imports.get(&qid).is_some_and(|s| s.stopping)
+                            && error.to_lowercase().contains("cancel");
+                        if let Some(state) = app.staged_imports.get_mut(&qid) {
+                            state.committing = false;
+                            state.stopping = false;
+                        }
+                        if !canceled { app.set_error(error); }
+                    }
                 }
                 cx.notify();
             });
@@ -1130,7 +1156,9 @@ impl MediaShackApp {
         &self,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let state = STAGED_IMPORT_UI.with(|s| s.borrow().clone())?;
+        let qid = self.active_queue_id();
+        let state = self.staged_imports.get(&qid)?;
+        let stopping = state.stopping;
         if state.scanning {
             return Some(
                 div()
@@ -1158,10 +1186,11 @@ impl MediaShackApp {
                             ))
                             .child("Scanning paths for staged import review…"),
                     )
-                    .child(modal_btn(
+                    .child(modal_btn_when(
                         "staged-imp-cancel-scan",
-                        "Cancel",
+                        if stopping { "Stopping…" } else { "Cancel" },
                         false,
+                        stopping.then_some("Waiting for the import to stop"),
                         cx.listener(|this, _, _, cx| {
                             this.cancel_staged_import_review(cx);
                         }),
@@ -1172,13 +1201,14 @@ impl MediaShackApp {
         let scan = state.scan_result.as_ref()?;
         let total_items = scan.items.len();
         let sel_count = state.selected_paths.len();
-        let sel_bytes: u64 = scan
-            .items
-            .iter()
-            .filter(|it| state.selected_paths.contains(&it.source_path))
-            .map(|it| it.input_bytes)
-            .sum();
+        let sel_bytes = state.selected_bytes;
         let committing = state.committing;
+        let locked = committing.then_some("Wait for this import to finish or cancel it");
+        let page = review::review_page("staged-import", total_items, state.page, 40, cx, move |app, index| {
+            if let Some(state) = app.staged_imports.get_mut(&qid) {
+                state.page = index;
+            }
+        });
 
         Some(
             div()
@@ -1219,71 +1249,68 @@ impl MediaShackApp {
                                 .flex()
                                 .items_center()
                                 .gap(px(6.0))
-                                .child(modal_btn(
+                                .child(modal_btn_when(
                                     "staged-imp-sel-all",
                                     "All",
                                     false,
-                                    cx.listener(|_this, _, _, cx| {
-                                        STAGED_IMPORT_UI.with(|slot| {
-                                            if let Some(st) = slot.borrow_mut().as_mut() {
-                                                if let Some(ref sc) = st.scan_result {
-                                                    st.selected_paths = sc
-                                                        .items
-                                                        .iter()
-                                                        .map(|i| i.source_path.clone())
-                                                        .collect();
-                                                }
+                                    locked,
+                                    cx.listener(|app, _, _, cx| {
+                                        if let Some(st) = app.staged_imports.get_mut(&app.active_queue_id()) {
+                                            if let Some(scan) = &st.scan_result {
+                                                st.selected_paths = scan.items.iter().map(|i| i.source_path.clone()).collect();
+                                                st.selected_bytes = scan.items.iter().map(|i| i.input_bytes).sum();
                                             }
-                                        });
+                                        }
                                         cx.notify();
                                     }),
                                 ))
-                                .child(modal_btn(
+                                .child(modal_btn_when(
                                     "staged-imp-sel-none",
                                     "None",
                                     false,
-                                    cx.listener(|_this, _, _, cx| {
-                                        STAGED_IMPORT_UI.with(|slot| {
-                                            if let Some(st) = slot.borrow_mut().as_mut() {
-                                                st.selected_paths.clear();
-                                            }
-                                        });
+                                    locked,
+                                    cx.listener(|app, _, _, cx| {
+                                        if let Some(st) = app.staged_imports.get_mut(&app.active_queue_id()) {
+                                            st.selected_paths.clear();
+                                            st.selected_bytes = 0;
+                                        }
                                         cx.notify();
                                     }),
                                 ))
-                                .child(modal_btn(
+                                .child(modal_btn_when(
                                     "staged-imp-cancel",
-                                    "Cancel",
+                                    if stopping { "Stopping…" } else { "Cancel" },
                                     false,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.cancel_staged_import_review(cx);
-                                    }),
+                                    stopping.then_some("Waiting for the import to stop"),
+                                    cx.listener(|this, _, _, cx| this.cancel_staged_import_review(cx)),
                                 ))
-                                .child(modal_btn(
+                                .child(modal_btn_when(
                                     "staged-imp-commit",
-                                    if committing {
-                                        "Importing…".to_string()
-                                    } else {
-                                        format!("Import {sel_count} Video(s)")
-                                    },
+                                    if committing { "Importing…".to_string() } else { format!("Import {sel_count} Videos") },
                                     true,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.commit_staged_import_review(cx);
-                                    }),
+                                    locked.or((sel_count == 0).then_some("Select at least one video")),
+                                    cx.listener(|this, _, _, cx| this.commit_staged_import_review(cx)),
                                 )),
                         ),
                 )
+                .children(page.controls)
                 .child(
                     div()
+                        .id("staged-imp-rows")
                         .flex()
                         .flex_col()
                         .gap(px(3.0))
                         .max_h(px(180.0))
-                        .overflow_hidden()
-                        .children(scan.items.iter().take(40).enumerate().map(|(i, item)| {
+                        .overflow_y_scroll()
+                        .children(page.rows.map(|i| {
+                            let item = &scan.items[i];
+                            let bytes = item.input_bytes;
                             let checked = state.selected_paths.contains(&item.source_path);
                             let sp = item.source_path.clone();
                             div()
+                                .id(("staged-imp-row", i))
+                                .tooltip(shell_tooltip(sp.clone()))
+                                .flex_shrink_0()
                                 .flex()
                                 .items_center()
                                 .justify_between()
@@ -1303,14 +1330,16 @@ impl MediaShackApp {
                                         .child(checkbox(
                                             SharedString::from(format!("staged-imp-cb-{i}")),
                                             checked,
-                                            cx.listener(move |_this, _, _, cx| {
-                                                STAGED_IMPORT_UI.with(|slot| {
-                                                    if let Some(st) = slot.borrow_mut().as_mut() {
-                                                        if !st.selected_paths.remove(&sp) {
-                                                            st.selected_paths.insert(sp.clone());
-                                                        }
+                                            cx.listener(move |app, _, _, cx| {
+                                                if let Some(st) = app.staged_imports.get_mut(&app.active_queue_id()) {
+                                                    if st.committing { return; }
+                                                    if st.selected_paths.remove(&sp) {
+                                                        st.selected_bytes = st.selected_bytes.saturating_sub(bytes);
+                                                    } else {
+                                                        st.selected_paths.insert(sp.clone());
+                                                        st.selected_bytes = st.selected_bytes.saturating_add(bytes);
                                                     }
-                                                });
+                                                }
                                                 cx.notify();
                                             }),
                                         ))
@@ -1329,14 +1358,6 @@ impl MediaShackApp {
                                 )
                         })),
                 )
-                .when(total_items > 40, |d| {
-                    d.child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(Palette::muted())
-                            .child(format!("Showing first 40 of {total_items} discovered videos.")),
-                    )
-                })
                 .into_any_element(),
         )
     }

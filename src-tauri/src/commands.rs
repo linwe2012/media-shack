@@ -622,6 +622,7 @@ pub async fn start_import_scan(
     let svc = state.service.clone();
     let path_bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
     let app_handle = app.clone();
+    let progress_queue = queue_id.clone();
     tokio::task::spawn_blocking(move || {
         svc.start_import_scan_sync(
             &queue_id,
@@ -630,7 +631,10 @@ pub async fn start_import_scan(
             destination_root_override.as_deref(),
             defer_probe,
             move |prog| {
-                let _ = app_handle.emit("import_scan_progress", prog);
+                let _ = app_handle.emit("import_scan_progress", serde_json::json!({
+                    "queue_id": progress_queue, "phase": prog.phase, "discovered": prog.discovered,
+                    "probed": prog.probed, "total": prog.total, "current_file": prog.current_file
+                }));
             },
         )
     })
@@ -639,22 +643,24 @@ pub async fn start_import_scan(
 }
 
 #[tauri::command]
-pub fn cancel_import_scan(state: State<'_, AppState>) -> Result<(), String> {
-    state.service.cancel_import_scan();
-    Ok(())
+pub fn cancel_import_scan(state: State<'_, AppState>, queue_id: String) -> bool {
+    state.service.cancel_tab_import(&queue_id)
 }
 
 #[tauri::command]
-pub fn commit_staged_import(
+pub async fn commit_staged_import(
     state: State<'_, AppState>,
     queue_id: String,
     destination_root: String,
     recipe: EncodeRecipe,
     items: Vec<CommitImportItem>,
 ) -> Result<Vec<JobRecord>, String> {
-    state
-        .service
-        .commit_staged_import(&queue_id, &destination_root, recipe, items)
+    let service = state.service.clone();
+    tokio::task::spawn_blocking(move || {
+        service.commit_staged_import(&queue_id, &destination_root, recipe, items)
+    })
+    .await
+    .map_err(|e| format!("Import task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -676,8 +682,14 @@ pub fn reorder_jobs(
 }
 
 #[tauri::command]
-pub fn remove_pending_jobs(state: State<'_, AppState>, job_ids: Vec<String>) -> Result<(), String> {
-    state.service.remove_pending_jobs(&job_ids).map(|_| ())
+pub async fn remove_pending_jobs(
+    state: State<'_, AppState>,
+    job_ids: Vec<String>,
+) -> Result<usize, String> {
+    let service = state.service.clone();
+    tokio::task::spawn_blocking(move || service.remove_pending_jobs(&job_ids))
+        .await
+        .map_err(|e| format!("remove_pending_jobs task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -817,8 +829,14 @@ pub fn set_queue_recovery_settings(
 }
 
 #[tauri::command]
-pub fn retry_jobs(state: State<'_, AppState>, job_ids: Vec<String>) -> Result<usize, String> {
-    state.service.retry_jobs(&job_ids)
+pub async fn retry_jobs(
+    state: State<'_, AppState>,
+    job_ids: Vec<String>,
+) -> Result<usize, String> {
+    let service = state.service.clone();
+    tokio::task::spawn_blocking(move || service.retry_jobs(&job_ids))
+        .await
+        .map_err(|e| format!("retry_jobs task failed: {e}"))?
 }
 
 #[tauri::command]

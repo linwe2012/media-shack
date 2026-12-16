@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ReviewPages from "../../components/ReviewPages.svelte";
   import { MODES, type WorkspaceMode } from "../modes";
   import type { ForwardModalState } from "../chrome.svelte";
 
@@ -29,14 +30,18 @@
     </span>
     <span class="muted tabular-nums">{model.totalBytesLabel}</span>
   </div>
-  <div style="max-height:140px;overflow-y:auto;padding:8px 10px;border-radius:10px;background:var(--surface-2);border:1px solid var(--border);display:flex;flex-direction:column;gap:5px;">
-    {#each model.items as item, idx (`${item.name}-${idx}`)}
-      <div class="inline-row" style="justify-content:space-between;font-size:11.5px;gap:10px;">
-        <span class="truncate" style="font-weight:500;">{item.name}</span>
-        <span class="muted tabular-nums" style="flex-shrink:0;">{item.bytesLabel}</span>
+  <ReviewPages label="forwarding files" items={model.items} size={100}>
+    {#snippet children(items)}
+      <div style="max-height:140px;overflow-y:auto;padding:8px 10px;border-radius:10px;background:var(--surface-2);border:1px solid var(--border);display:flex;flex-direction:column;gap:5px;">
+        {#each items as item, idx (`${item.name}-${idx}`)}
+          <div class="inline-row" style="justify-content:space-between;font-size:11.5px;gap:10px;">
+            <span class="truncate" title={item.name} style="font-weight:500;">{item.name}</span>
+            <span class="muted tabular-nums" style="flex-shrink:0;">{item.bytesLabel}</span>
+          </div>
+        {/each}
       </div>
-    {/each}
-  </div>
+    {/snippet}
+  </ReviewPages>
   <div class="field-block">
     <span class="field-label">Destination Tab</span>
     <div class="fwd-tab-grid" role="radiogroup" aria-label="Destination Tab">

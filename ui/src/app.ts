@@ -5,7 +5,7 @@ import { createLatestWrite, queueSnapshotDisposition } from "./controllers/lates
 import { isCustomRecipe } from "./setup/recipe";
 import type { QueueSettingsPatch } from "./setup/setup-types";
 import { asElement, controlChecked, controlValue } from "./dom-controls";
-import type { BatchResolveResult, CleanupCandidate, DedupeProgress, FileBatchProgress, ImportProgress, ImportScanResult, MoveByTagResult, ReviewResult, StagedOutputInfo, StartQueueResponse, StatsProgress, TrashBatchResult, TrashPreviewPlan } from "./file-commands";
+import type { BatchResolveResult, CleanupCandidate, DedupeProgress, FileBatchProgress, ImportProgress, ImportSession, ImportScanResult, MoveByTagResult, ReviewResult, StagedOutputInfo, StartQueueResponse, StatsProgress, TrashBatchResult, TrashPreviewPlan } from "./file-commands";
 import type { FrameComparison } from "./preview/preview-types";
 import type { EncodeRecipe, RecoveryProgress, TabDedupeGroup } from "./app-domain";
 import { MODES as MODE_META, type WorkspaceMode } from "./chrome/modes";
@@ -91,7 +91,7 @@ export function startApp() {
   const queryHtmlAll = <T extends HTMLElement = HTMLElement>(root: ParentNode, selector: string): NodeListOf<T> =>
     root.querySelectorAll(selector) as NodeListOf<T>;
   const removePendingJobs = (args: CommandArgs["remove_pending_jobs"]): Promise<void> =>
-    invoke<void>("remove_pending_jobs", args);
+    runJobBatches("Removing from tab", args.jobIds, (jobIds) => invoke<number>("remove_pending_jobs", { jobIds }));
   const deleteQueueTab = async (args: CommandArgs["delete_queue_tab"]): Promise<void> => {
     await invoke<void>("delete_queue_tab", args);
     forgetTable(args.queueId);
@@ -196,8 +196,7 @@ export function startApp() {
     return Number.isFinite(raw) ? Math.max(60, Math.min(99, Math.round(raw))) : DEFAULT_DEDUPE_PERCEPTUAL_PCT;
   })();
   const dedupeScanningQueues = new Set<string>();
-  const importScanByQueue = new Map<string, { queueId: string; queueName: string; progress: ImportProgress | null }>();
-  let activeImportScanQueueId: string | null = null;
+  const importScanByQueue = new Map<string, ImportSession>();
   type OrganizeSideTab = "largest" | "duplicates" | "watermarks" | "faces" | "folder" | "library" | "catalog_dups" | "batch" | "catalog_people" | "integrity" | "tasks";
   let organizeSideTab: OrganizeSideTab = "largest";
   let organizeSidebarCollapsed = (() => {
@@ -786,6 +785,7 @@ export function startApp() {
           await new Promise((r) => setTimeout(r, 40));
           continue;
         }
+        let nextCursor = cursor;
         const claimedOffsets: number[] = [];
         for (let p = Math.floor(cursor / visiblePageSize) * visiblePageSize; p < batchEnd; p += visiblePageSize) {
           buf.jobsInFlightOffsets.add(p);
@@ -801,19 +801,21 @@ export function startApp() {
             limit: batchSize,
           });
           if (buf.cancelled) break;
+          if (page.queue_id !== buf.queueId || page.offset !== cursor || page.total_count !== buf.totalCount ||
+              !page.items.length || page.items.some((item) => item.queue_id !== buf.queueId)) {
+            throw new Error("The file list changed. Reload this tab to continue.");
+          }
+          nextCursor = cursor + page.items.length;
           storeJobRowsPageInBuffer(buf, cursor, page);
           updateBgLoadingIndicator();
           if (lastEncodeVirtualRange && lastEncodeVirtualRange.queueId === buf.queueId && cursor < lastEncodeVirtualRange.end && batchEnd > lastEncodeVirtualRange.start) {
             scheduleVirtualWindowRender(true);
           }
-          if (page.items.length === 0) {
-            buf.jobsDone = true;
-            break;
-          }
+
         } finally {
           for (const p of claimedOffsets) buf.jobsInFlightOffsets.delete(p);
         }
-        cursor = batchEnd;
+        cursor = nextCursor;
         if (!buf.jobsDone && !buf.cancelled) {
           await new Promise((r) => setTimeout(r, 15));
         }
@@ -829,6 +831,10 @@ export function startApp() {
         if (aq && aq.id === buf.queueId && activeMode(aq) === "explore") {
           renderExploreView(aq, activeQueueJobs());
         }
+        if (aq && aq.id === buf.queueId && activeMode(aq) === "repair") {
+          renderRepairView(aq, activeQueueJobs());
+        }
+        if (aq && aq.id === buf.queueId) renderActionBar();
       }
       if (!buf.cancelled && buf.jobsDone && buf.largestLoadedCount < buf.totalCount) {
         const sorted = getLoadedJobsFromBuffer(buf).sort((a, b) => (b.input_bytes || 0) - (a.input_bytes || 0));
@@ -903,6 +909,9 @@ export function startApp() {
     const dedupeRecommendedCount = snapshot.dedupe_recommended_count ?? 0;
     const dedupeRecommendedBytes = snapshot.dedupe_recommended_bytes ?? 0;
 
+    // The snapshot appends queued rows after its first 200 ordered jobs.
+    // They are valid by ID, but are not the next positions in the list.
+    const prefix = snapshot.jobs_paged ? Math.min(200, snapJobs.length) : snapJobs.length;
     let buf = bgBuffersByQueue.get(qId);
     if (buf && !buf.cancelled && buf.totalCount === totalCount && buf.totalBytes === totalBytes) {
       for (let i = 0; i < snapJobs.length; i++) {
@@ -912,7 +921,7 @@ export function startApp() {
           Object.assign(existing, j);
           delete existing._lightweight;
         } else {
-          if (i < buf.totalCount && buf.jobsSlots[i] === undefined) {
+          if (i < prefix && i < buf.totalCount && buf.jobsSlots[i] === undefined) {
             buf.jobsSlots[i] = j;
             buf.jobsLoadedCount++;
           }
@@ -930,7 +939,7 @@ export function startApp() {
     } else {
       const jobsCopy = snapJobs.slice();
       const jobsSlots = new Array<JobRecord | undefined>(totalCount);
-      for (let i = 0; i < jobsCopy.length && i < totalCount; i++) {
+      for (let i = 0; i < prefix && i < totalCount; i++) {
         jobsSlots[i] = jobsCopy[i];
       }
       const largestSlots = new Array<JobRecord | undefined>(totalCount);
@@ -943,7 +952,7 @@ export function startApp() {
         totalBytes,
         jobs: jobsCopy,
         jobsSlots,
-        jobsLoadedCount: Math.min(jobsCopy.length, totalCount),
+        jobsLoadedCount: Math.min(prefix, totalCount),
         jobsInFlightOffsets: new Set<number>(),
         jobsById,
         largestSorted: null,
@@ -955,7 +964,7 @@ export function startApp() {
         totalDedupeGroups,
         dedupeRecommendedCount,
         dedupeRecommendedBytes,
-        jobsDone: jobsCopy.length >= totalCount,
+        jobsDone: prefix >= totalCount,
         dedupeDone: dedupeCopy.length >= totalDedupeGroups,
         running: false,
         cancelled: false,
@@ -1352,7 +1361,98 @@ export function startApp() {
     // A background encoding row is not a loaded queue. Never expose partial rows
     // (including keyboard delete targets) while selecting another resource tab.
     if (!q || !snapshot || pendingActiveQueueId === q.id) return [];
+    const buf = bgBuffersByQueue.get(q.id);
+    if (buf?.jobsDone && !buf.cancelled && (["explore", "repair"].includes(activeMode(q)) ||
+        (activeMode(q) === "encode" && activeEncodeSubView(q) === "queue"))) {
+      return getLoadedJobsFromBuffer(buf);
+    }
     return snapshot.jobs.filter((j) => j.queue_id === q.id);
+  }
+
+  function sourceSelection(q: QueueTab): Set<string> | null {
+    if (activeMode(q) !== "encode") return null;
+    switch (activeEncodeSubView(q)) {
+      case "list": return checkedJobIds;
+      case "queue": return queueCheckedIds;
+      default: return null;
+    }
+  }
+
+  // Never submit the visible prefix of a virtual table. Read bounded pages, then
+  // check the original intent again *before* opening a dialog or mutating anything.
+  async function resolveActionJobs(q: QueueTab, ids?: string[]): Promise<JobRecord[] | null> {
+    if (!snapshot || pendingActiveQueueId || activeQueue()?.id !== q.id) return null;
+    const intent = navigationVersion;
+    const mode = activeMode(q);
+    const view = activeEncodeSubView(q);
+    const platform = currentPlatformView;
+    const modal = chromeState.modal;
+    const filters = () => JSON.stringify([encodeFilters, [...encodeFilters.selectedCodecs], encodeSort]);
+    const filterKey = filters();
+    const selection = () => mode === "organize" ? getOrgSelectedSet(q.id) : sourceSelection(q);
+    const initial = [...(selection() ?? [])];
+    const total = snapshot.tab_job_summaries?.[q.id]?.total_count;
+    const requested = ids ? new Set(ids) : null;
+    const byId = new Map<string, JobRecord>();
+    const rows = snapshot.jobs.filter((job) => job.queue_id === q.id);
+    const paged = total != null && (snapshot.jobs_paged || rows.length < total);
+    const snapshotIds = new Set(rows.map((row) => row.id));
+    const current = () => !pendingActiveQueueId && navigationVersion === intent &&
+      activeQueue()?.id === q.id && activeMode(activeQueue()) === mode && activeEncodeSubView(q) === view &&
+      platform === currentPlatformView && chromeState.modal === modal;
+    const changed = "This list changed. Check your selection and try again.";
+    if (chromeState.actionRead) {
+      showToast("Still reading files. Finish or cancel that action first.", "info");
+      return null;
+    }
+    let canceled = false;
+    const cancel = () => { canceled = true; chromeState.actionRead = null; };
+    try {
+      if (paged && (!requested || [...requested].some((id) => !snapshotIds.has(id)))) {
+        chromeState.actionRead = { label: "Reading files", done: 0, total, cancel };
+        for (let offset = 0; offset < total;) {
+          const page = await invoke<TabJobRowsPage>("get_tab_job_rows_page", {
+            queueId: q.id, sortBy: "position", sortDesc: false, search: null, offset, limit: 1000,
+          });
+          if (canceled || !current()) return null;
+          if (page.queue_id !== q.id || page.offset !== offset || page.total_count !== total ||
+              !page.items.length || page.items.length + offset > total) throw new Error(changed);
+          for (const row of page.items) {
+            if (row.queue_id !== q.id || !row.id || byId.has(row.id)) throw new Error(changed);
+            byId.set(row.id, hydrateJobListRow(row));
+          }
+          offset += page.items.length;
+          if (chromeState.actionRead) chromeState.actionRead.done = offset;
+          if (offset < total) await new Promise((resolve) => setTimeout(resolve, 0));
+          if (canceled || !current()) return null;
+        }
+        const selected = selection();
+        if (filterKey !== filters() || (selected?.size ?? 0) !== initial.length ||
+            initial.some((id) => !selected?.has(id)) ||
+            snapshot?.tab_job_summaries?.[q.id]?.total_count !== total) throw new Error(changed);
+      } else {
+        for (const job of rows) byId.set(job.id, job);
+        if (!requested && total != null && total !== byId.size) throw new Error(changed);
+      }
+      if (!requested) return [...byId.values()];
+      const chosen: JobRecord[] = [];
+      for (const id of requested) {
+        const job = byId.get(id);
+        if (!job || job.queue_id !== q.id) throw new Error(changed);
+        chosen.push(job);
+      }
+      return chosen;
+    } catch (error) {
+      if (!canceled && current()) showToast(String(error), "warn");
+      return null;
+    } finally {
+      if (chromeState.actionRead?.cancel === cancel) chromeState.actionRead = null;
+    }
+  }
+
+  async function requestDeleteSources(q: QueueTab, ids: string[]) {
+    const targets = await resolveActionJobs(q, ids);
+    if (targets?.length) confirmAndDeleteJobSources(targets);
   }
 
   function jobDecision(j: JobRecord): JobDecision {
@@ -1675,8 +1775,8 @@ export function startApp() {
         status = "normal";
         progress = Math.round(chromeState.probeProgress.percent);
       } else if (chromeState.importScan) {
-        status = chromeState.importScan.percent > 0 ? "normal" : "indeterminate";
-        progress = chromeState.importScan.percent > 0 ? Math.round(chromeState.importScan.percent) : null;
+        progress = chromeState.importScan.percent;
+        status = progress === null ? "indeterminate" : "normal";
       }
     }
 
@@ -1979,11 +2079,13 @@ export function startApp() {
     const jobs = activeQueueJobs();
     const actions = defaultActions();
     actions.mode = mode;
+    actions.deleteCount = sourceSelection(q)?.size ?? null;
     actions.selectMode = (nextMode) => {
       const current = activeQueue();
       if (current?.id === q.id) void switchQueueModeOptimistic(current, nextMode);
     };
     if (pendingActiveQueueId === q.id) {
+      if (actions.deleteCount !== null) actions.deleteCount = 0;
       chromeState.actions = actions;
       return;
     }
@@ -2390,6 +2492,8 @@ export function startApp() {
     getSnapshot: () => snapshot,
     activeQueue,
     activeQueueJobs,
+    resolveActionJobs,
+    requestDeleteSources,
     activeTabMeta,
     findJobById,
     jobDecision,
@@ -2426,8 +2530,6 @@ export function startApp() {
     setEncodeJobsById: (m) => { encodeJobsById = m; },
     bgBuffersByQueue,
     importScanByQueue,
-    getActiveImportScanQueueId: () => activeImportScanQueueId,
-    setActiveImportScanQueueId: (id) => { activeImportScanQueueId = id; },
     lineageExpandedByQueue,
     rescanningQueues,
     rescanningTargets,
@@ -2595,9 +2697,12 @@ export function startApp() {
     openForwardModal: (customJobIds, targetMode, customLabel, useOutputFile) =>
       importCtrl.openForwardModal(customJobIds, targetMode, customLabel, useOutputFile),
     switchQueueModeOptimistic,
-    sendJobsToPlayground: (jobIds) => {
+    sendJobsToPlayground: async (jobIds) => {
       const q = activeQueue();
-      if (!q || !activatePlaygroundJobs(q.id, snapshot?.jobs ?? [], jobIds)) {
+      if (!q) return;
+      const jobs = await resolveActionJobs(q, jobIds);
+      if (!jobs) return;
+      if (!activatePlaygroundJobs(q.id, jobs, jobIds)) {
         showToast("The selection is no longer available. Choose local videos in this tab.", "warn");
         return;
       }
@@ -3003,37 +3108,10 @@ export function startApp() {
   $<HTMLButtonElement>("btn-empty-folder").onclick = pickFolder;
 
   $<HTMLButtonElement>("btn-forward-tab").onclick = () => openForwardModal();
-  let loadingDeleteSelection = false;
-  $<HTMLButtonElement>("btn-delete-selected").onclick = async (event) => {
-    if (loadingDeleteSelection) return;
+  $<HTMLButtonElement>("btn-delete-selected").onclick = () => {
     const q = activeQueue();
-    if (!q) return;
-    loadingDeleteSelection = true;
-    const button = event.currentTarget as HTMLButtonElement;
-    const label = button.textContent;
-    button.disabled = true;
-    try {
-      const byId = new Map<string, JobRecord>();
-      for (const job of activeQueueJobs()) if (checkedJobIds.has(job.id)) byId.set(job.id, job);
-      for (const job of bgBuffersByQueue.get(q.id)?.jobsById.values() ?? []) {
-        if (checkedJobIds.has(job.id)) byId.set(job.id, job);
-      }
-      const missing = Array.from(checkedJobIds).filter((id) => !byId.has(id));
-      for (let offset = 0; offset < missing.length; offset += 20) {
-        const batch = await Promise.all(missing.slice(offset, offset + 20).map((jobId) =>
-          invoke<JobRecord | null>("get_job_detail", { jobId }).catch(() => null)
-        ));
-        for (const job of batch) if (job?.queue_id === q.id) byId.set(job.id, job);
-        button.textContent = `Loading ${Math.min(missing.length, offset + batch.length).toLocaleString()} / ${missing.length.toLocaleString()}…`;
-      }
-      confirmAndDeleteJobSources(Array.from(checkedJobIds, (id) => byId.get(id)).filter((job): job is JobRecord => Boolean(job)));
-    } catch (err) {
-      showToast(`Could not load the selected videos: ${String(err)}`, "warn");
-    } finally {
-      loadingDeleteSelection = false;
-      button.disabled = false;
-      if (label) button.textContent = label;
-    }
+    const selected = q && sourceSelection(q);
+    if (q && selected?.size) void requestDeleteSources(q, [...selected]);
   };
 
   let startingQueueAction = false;
@@ -3045,7 +3123,9 @@ export function startApp() {
     const jobs = activeQueueJobs();
 
     if (mode === "explore") {
-      const comp = jobs.filter((j) => ["compress_balanced", "compress_compact"].includes(jobDecision(j)));
+      const rows = await resolveActionJobs(q);
+      if (!rows) return;
+      const comp = rows.filter((j) => ["compress_balanced", "compress_compact"].includes(jobDecision(j)));
       return openForwardModal(comp.map((j) => j.id), "encode", "clips tagged for compression", false);
     }
     if (mode === "organize") {
@@ -3190,89 +3270,46 @@ export function startApp() {
     const tag = activeEl?.tagName?.toLowerCase() || "";
     if (tag === "input" || tag === "textarea" || tag === "select" || activeEl?.isContentEditable) return;
     if (currentPlatformView !== "transcode") return;
-    if (e.key === "F2") {
-      const target = selectedJobId ? activeQueueJobs().find((j) => j.id === selectedJobId) : null;
-      if (target) {
-        e.preventDefault();
-        openRenameSourceVideoModal(target);
-      }
+    const q = activeQueue();
+    const selected = q && sourceSelection(q);
+    if (!q || !selected || pendingActiveQueueId) return;
+    if (e.key === "F2" && activeEncodeSubView(q) === "list" && selectedJobId) {
+      e.preventDefault();
+      void resolveActionJobs(q, [selectedJobId]).then((jobs) => {
+        if (jobs?.[0]) openRenameSourceVideoModal(jobs[0]);
+      });
       return;
     }
     if (e.key === "Delete" || ((e.metaKey || e.ctrlKey) && e.key === "Backspace")) {
-      const jobs = activeQueueJobs();
-      const targets =
-        checkedJobIds.size > 0
-          ? jobs.filter((j) => checkedJobIds.has(j.id))
-          : selectedJobId
-            ? jobs.filter((j) => j.id === selectedJobId)
-            : [];
-      if (targets.length > 0) {
+      const ids = selected.size ? [...selected] : activeEncodeSubView(q) === "list" && selectedJobId ? [selectedJobId] : [];
+      if (ids.length) {
         e.preventDefault();
-        confirmAndDeleteJobSources(targets);
+        void requestDeleteSources(q, ids);
       }
     }
   });
-  let selectingNonModern = false;
-  $<HTMLButtonElement>("btn-sel-non-modern").onclick = async (event) => {
-    if (selectingNonModern) return;
+
+  async function selectMatching(nonModern: boolean) {
     const q = activeQueue();
-    if (!q) return;
-    const selectionIntent = navigationVersion;
-    selectingNonModern = true;
-    const button = event.currentTarget as HTMLButtonElement;
-    const originalLabel = button.textContent || "Select Non-HEVC/AV1";
-    button.disabled = true;
-    try {
-      button.textContent = "Checking files…";
-      const candidates: string[] = [];
-      const summary = snapshot?.tab_job_summaries?.[q.id];
-      if (snapshot?.jobs_paged && q.id === snapshot.active_queue_id && summary) {
-        const total = summary.total_count;
-        for (let offset = 0; offset < total; offset += 5000) {
-          const page = await invoke<TabJobRowsPage>("get_tab_job_rows_page", {
-            queueId: q.id,
-            sortBy: "position",
-            sortDesc: false,
-            search: null,
-            offset,
-            limit: 5000,
-          });
-          if (navigationVersion !== selectionIntent || activeQueue()?.id !== q.id) return;
-          for (const row of page.items) {
-            const codec = row.video_codec || "";
-            if (["listed", "canceled"].includes(row.status) && codec && !isModernCodec(codec)) {
-              candidates.push(row.id);
-            }
-          }
-          button.textContent = `Checking ${Math.min(total, offset + page.items.length).toLocaleString()} / ${total.toLocaleString()}…`;
-          await new Promise((resolve) => setTimeout(resolve, 0));
-          if (page.items.length === 0) break;
-        }
-      } else {
-        for (const j of encodeCtrl.filterEncodeJobs(activeQueueJobs())) {
-          const info = jobVideoInfo(j);
-          if (isEncodeSelectableJob(j) && ["listed", "canceled"].includes(j.status) && j.probe && !isModernCodec(info.codec)) {
-            candidates.push(j.id);
-          }
-        }
-      }
-      if (navigationVersion !== selectionIntent || activeQueue()?.id !== q.id) return;
-      checkedJobIds.clear();
-      candidates.forEach((id) => checkedJobIds.add(id));
-      lastEncodeCheckedId = candidates.at(-1) ?? null;
-      persistCheckedJobsForQueue(q.id);
-      syncEncodeSelectionUi();
-      renderActionBar();
-      renderSidebar();
-      if (!candidates.length) showToast("No selectable non-HEVC/AV1 videos found.", "info");
-    } catch (err) {
-      showToast(String(err), "warn");
-    } finally {
-      selectingNonModern = false;
-      button.disabled = false;
-      button.textContent = originalLabel;
+    if (!q || sourceSelection(q) !== checkedJobIds) return;
+    const all = await resolveActionJobs(q);
+    if (!all) return;
+    const candidates = encodeCtrl.filterEncodeJobs(all).filter((j) =>
+      isEncodeSelectableJob(j) && (!nonModern || (["listed", "canceled"].includes(j.status) &&
+        Boolean(j.probe && jobVideoInfo(j).codec) && !isModernCodec(jobVideoInfo(j).codec))));
+    if (!candidates.length) {
+      showToast(nonModern ? "No matching non-HEVC/AV1 videos found." : "No matching videos found.", "info");
+      return;
     }
-  };
+    checkedJobIds.clear();
+    candidates.forEach(({ id }) => checkedJobIds.add(id));
+    lastEncodeCheckedId = candidates.at(-1)?.id ?? null;
+    syncEncodeSelectionUi();
+    renderActionBar();
+    renderSidebar();
+  }
+  $<HTMLButtonElement>("btn-sel-all-matching").onclick = () => selectMatching(false);
+  $<HTMLButtonElement>("btn-sel-non-modern").onclick = () => selectMatching(true);
   $<HTMLButtonElement>("btn-desel-all").onclick = () => {
     checkedJobIds.clear();
     lastEncodeCheckedId = null;
@@ -3280,31 +3317,78 @@ export function startApp() {
     renderActionBar();
     renderSidebar();
   };
-  let triageSkipBusy = false;
-  $<HTMLButtonElement>("btn-triage-skip-hevc").onclick = async () => {
-    if (triageSkipBusy) return;
-    const ids = activeQueueJobs().filter((j) => !isQueuedJob(j) && j.status === "listed" && isModernCodec(jobVideoInfo(j).codec)).map((j) => j.id);
-    if (ids.length > 0) {
-      triageSkipBusy = true;
-      try {
-        ids.forEach((id) => checkedJobIds.delete(id));
-        await removePendingJobs({ jobIds: ids });
-        showToast(`Removed ${ids.length} already HEVC/AV1 file${ids.length === 1 ? "" : "s"} from tab`, "info");
-      } catch (error) {
-        showToast(String(error), "warn");
-      } finally {
-        triageSkipBusy = false;
+  // Keep IPC work serial and bounded. A stopped batch has a distinct result
+  // from a completed one; never claim that missing or rejected jobs succeeded.
+  async function runJobBatches(label: string, ids: string[], submit: (batch: string[]) => Promise<number | null>) {
+    if (!ids.length) return;
+    if (chromeState.actionRead) throw new Error("Finish or cancel the current file action first.");
+    let stopping = false;
+    let changed = 0;
+    const cancel = () => {
+      stopping = true;
+      if (chromeState.actionRead) chromeState.actionRead.stopping = true;
+    };
+    if (ids.length > 100) chromeState.actionRead = { label, writing: true, done: 0, total: ids.length, cancel };
+    try {
+      for (let offset = 0; offset < ids.length && !stopping; offset += 100) {
+        const batch = ids.slice(offset, offset + 100);
+        const count = await submit(batch);
+        if (count === null || !Number.isInteger(count) || count < 0 || count > batch.length) {
+          throw new Error("No result returned for this batch.");
+        }
+        changed += count;
+        if (chromeState.actionRead) chromeState.actionRead.done = offset + batch.length;
       }
+    } catch (error) {
+      throw new Error(`${label}: ${changed} of ${ids.length} confirmed. ${String(error)}`);
+    } finally {
+      if (chromeState.actionRead?.cancel === cancel) chromeState.actionRead = null;
     }
-  };
-  $<HTMLButtonElement>("btn-retry-failed").onclick = () => {
-    const ids = activeQueueJobs().filter((j) => ["failed", "canceled", "interrupted", "needs_attention"].includes(j.status)).map((j) => j.id);
-    if (ids.length > 0) invoke("retry_jobs", { jobIds: ids }).catch((error) => showToast(String(error), "warn"));
-  };
-  $<HTMLButtonElement>("btn-clear-completed").onclick = () => {
-    const ids = activeQueueJobs().filter((j) => ["completed", "below_savings_target", "canceled"].includes(j.status)).map((j) => j.id);
-    if (ids.length > 0) dequeueWithProgress(ctx, ids, null, false).catch((error) => showToast(String(error), "warn"));
-  };
+    if (changed !== ids.length) {
+      throw new Error(`${stopping ? "Stopped" : label}: ${changed} of ${ids.length} changed. Check the remaining files before retrying.`);
+    }
+  }
+
+  let bulkBusy = false;
+  async function runTabBulkAction(action: "modern" | "retry" | "finished") {
+    const q = activeQueue();
+    if (!q || bulkBusy || sourceSelection(q) !== checkedJobIds) return;
+    bulkBusy = true;
+    try {
+      const all = await resolveActionJobs(q);
+      if (!all) return;
+      const ids = all.filter((j) => {
+        if (action === "modern") return !isQueuedJob(j) && j.status === "listed" && isModernCodec(jobVideoInfo(j).codec);
+        if (j.status_reason === "Not selected") return false;
+        return action === "retry" ? ["failed", "canceled", "interrupted", "needs_attention"].includes(j.status)
+          : ["completed", "below_savings_target", "canceled"].includes(j.status);
+      }).map((j) => j.id);
+      if (!ids.length) {
+        showToast(action === "retry" ? "No failed jobs to retry." : "No matching files to remove.", "info");
+        return;
+      }
+      if (action === "retry") {
+        await runJobBatches("Retrying", ids, (jobIds) => invoke<number>("retry_jobs", { jobIds }));
+      } else if (action === "finished") {
+        await runJobBatches("Removing from queue", ids, (jobIds) => dequeueWithProgress(ctx, jobIds, null, false));
+      } else {
+        await removePendingJobs({ jobIds: ids });
+        if (activeQueue()?.id === q.id) {
+          ids.forEach((id) => checkedJobIds.delete(id));
+          syncEncodeSelectionUi();
+          renderActionBar();
+          renderSidebar();
+        }
+      }
+    } catch (error) {
+      showToast(String(error), "warn");
+    } finally {
+      bulkBusy = false;
+    }
+  }
+  $<HTMLButtonElement>("btn-triage-skip-hevc").onclick = () => runTabBulkAction("modern");
+  $<HTMLButtonElement>("btn-retry-failed").onclick = () => runTabBulkAction("retry");
+  $<HTMLButtonElement>("btn-clear-completed").onclick = () => runTabBulkAction("finished");
 
   // Drag & Drop into active Resource Tab
   if (window.__MEDIA_SHACK_UI_TEST__) {
@@ -3420,10 +3504,10 @@ export function startApp() {
   initTitlebarChrome();
 
   event.listen<ImportProgress>("import_scan_progress", (e) => {
-    const qid = activeImportScanQueueId;
+    const qid = e.payload.queue_id;
     if (qid) {
       const st = importScanByQueue.get(qid);
-      if (st) {
+      if (st && !st.committing && !st.stopping) {
         st.progress = e.payload;
         if (activeQueue()?.id === qid) renderImportScanBanner(activeQueue());
         syncFooterTasks();

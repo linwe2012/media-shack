@@ -952,7 +952,8 @@ export function createSidebarController(ctx: AppContext): SidebarController {
       const { done, total, phase, percent } = importProgressView(p);
       tasks.push({
         id: `import-${qid}`,
-        label: total > 0 ? `${phase} ${done.toLocaleString()}/${total.toLocaleString()}` : `Scanning ${st.queueName}…`,
+        label: st.stopping ? `Stopping import: ${st.queueName}` : st.committing ? `Importing ${st.queueName}…`
+          : total > 0 ? `${phase} ${done.toLocaleString()}/${total.toLocaleString()}` : `Scanning ${st.queueName}…`,
         detail: p?.current_file || st.queueName,
         percent,
         tone: "accent",

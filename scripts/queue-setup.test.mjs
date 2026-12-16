@@ -710,6 +710,7 @@ test('Forward originals opens this Transcode tab, not another queue; explicit de
   const ctx = {
     getSnapshot: () => ({ queues: [q, other], jobs }),
     activeQueue: () => q, activeQueueJobs: () => jobs,
+    resolveActionJobs: async (tab, ids) => jobs.filter(j => j.queue_id === tab.id && (!ids || ids.includes(j.id))),
     findJobById: id => jobs.find(job => job.id === id),
     jobDecision: () => 'compress_balanced', checkedJobIds,
     activeEncodeSubView: () => 'list',
@@ -730,7 +731,7 @@ test('Forward originals opens this Transcode tab, not another queue; explicit de
     invoke: async (action, payload) => calls.push({ action, payload }),
   };
   const ctrl = createImportController(ctx);
-  ctrl.openForwardModal(['second', 'second'], 'encode', 'selected', false);
+  await ctrl.openForwardModal(['second', 'second'], 'encode', 'selected', false);
   assert.equal(chromeState.modal.body.state.selectedTargetId, q.id);
   await Promise.all([footer(), footer()]);
   assert.equal(q.tab_type, 'encode');
@@ -740,13 +741,13 @@ test('Forward originals opens this Transcode tab, not another queue; explicit de
   assert.deepEqual([...checkedJobIds], ['second']);
   assert.equal(calls.length, 0);
   assert.equal(chromeState.modal, null);
-  ctrl.openForwardModal(['second'], 'encode', 'selected', false);
+  await ctrl.openForwardModal(['second'], 'encode', 'selected', false);
   chromeState.modal.body.state.selectedTargetId = '__new__';
   chromeState.modal.body.state.newTabName = 'Another';
   await footer();
   assert.equal(calls[0].payload.newTabName, 'Another');
   assert.equal(calls[0].payload.targetQueueId, null);
-  ctrl.openForwardModal(['first'], 'encode', 'repaired', true);
+  await ctrl.openForwardModal(['first'], 'encode', 'repaired', true);
   assert.equal(chromeState.modal.body.state.selectedTargetId, other.id);
   await footer();
   assert.equal(calls[1].payload.targetQueueId, other.id);

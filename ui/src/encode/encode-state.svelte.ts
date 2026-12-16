@@ -40,6 +40,7 @@ export interface EncodeRowsSurfaceMount {
   mountKey: string;
   initialState: EncodeQueueSurfaceState;
   onAction: (id: string, action: string) => void;
+  getCheckedIds: () => string[];
   onBatchAction: (ids: string[], action: string) => void;
   onSelect: (id: string) => void;
   onToggleSelection: (id: string, checked: boolean, shiftKey?: boolean) => void;

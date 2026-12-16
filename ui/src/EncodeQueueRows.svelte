@@ -9,6 +9,7 @@
 
   type Props = EncodeQueueSurfaceState & {
     onAction: (id: string, action: string) => void;
+    getCheckedIds?: () => string[];
     onBatchAction?: (ids: string[], action: string) => void;
     onSelect: (id: string) => void;
     onToggleSelection: (id: string, checked: boolean, shiftKey?: boolean) => void;
@@ -357,7 +358,7 @@
     event.stopPropagation();
     openMenuRowId = null;
     openMenuTriggerEl = null;
-    const checkedIds = rows
+    const checkedIds = props.getCheckedIds?.() ?? rows
       .filter((r) => r.visible && r.checked && !r.data.placeholder)
       .map((r) => r.id);
     if (checkedIds.length > 1 && checkedIds.includes(row.id)) {

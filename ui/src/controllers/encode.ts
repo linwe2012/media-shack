@@ -2037,6 +2037,20 @@ export function createEncodeController(ctx: AppContext) {
     }
   }
 
+  function renderBulkCommands(jobs: JobRecord[], incomplete: boolean) {
+    // Commands operate on the entire tab, not the rendered window or a partial query.
+    const modern = jobs.filter((j) => !isQueuedJob(j) && j.status === "listed" && isModernCodec(jobVideoInfo(j).codec));
+    const skip = ctx.$("btn-triage-skip-hevc");
+    if (skip) {
+      skip.classList.toggle("hidden", !incomplete && !modern.length);
+      skip.textContent = incomplete ? "Remove HEVC/AV1" : `Remove ${modern.length} HEVC/AV1`;
+    }
+    const retryable = jobs.some((j) => ["failed", "canceled", "interrupted", "needs_attention"].includes(j.status) && j.status_reason !== "Not selected");
+    const finished = jobs.some((j) => ["completed", "below_savings_target", "canceled"].includes(j.status) && j.status_reason !== "Not selected");
+    ctx.$("btn-retry-failed")?.classList.toggle("hidden", !incomplete && !retryable);
+    ctx.$("btn-clear-completed")?.classList.toggle("hidden", !incomplete && !finished);
+  }
+
   function renderQueueList(q: QueueTab | null, allJobs: JobRecord[]): void {
     if (!q || ctx.activeQueue()?.id !== q.id) return;
     persistActiveTabFiltersIfChanged(q);
@@ -2047,7 +2061,8 @@ export function createEncodeController(ctx: AppContext) {
     if (isPaged && !bgBuf && summary && summary.total_count > 0) {
       const jobsCopy = allJobs.slice();
       const jobsSlots = new Array<JobRecord | undefined>(summary.total_count);
-      for (let i = 0; i < jobsCopy.length && i < summary.total_count; i++) {
+      const prefix = Math.min(jobsCopy.length, summary.total_count, 200);
+      for (let i = 0; i < prefix; i++) {
         jobsSlots[i] = jobsCopy[i];
       }
       bgBuf = {
@@ -2056,7 +2071,7 @@ export function createEncodeController(ctx: AppContext) {
         totalBytes: summary.total_bytes,
         jobs: jobsCopy,
         jobsSlots,
-        jobsLoadedCount: Math.min(jobsCopy.length, summary.total_count),
+        jobsLoadedCount: prefix,
         jobsInFlightOffsets: new Set<number>(),
         jobsById: new Map<string, JobRecord>(jobsCopy.map((j) => [j.id, j])),
         largestSorted: null,
@@ -2068,7 +2083,7 @@ export function createEncodeController(ctx: AppContext) {
         totalDedupeGroups: 0,
         dedupeRecommendedCount: 0,
         dedupeRecommendedBytes: 0,
-        jobsDone: jobsCopy.length >= summary.total_count,
+        jobsDone: prefix >= summary.total_count,
         dedupeDone: true,
         running: false,
         cancelled: false,
@@ -2102,17 +2117,7 @@ export function createEncodeController(ctx: AppContext) {
       syncEncodeFilterControls(searchMatcher);
       renderFilterRulesDrawer(loadedJobs, loadedJobs);
 
-      const alreadyHevc = loadedJobs.filter((j) => !isQueuedJob(j) && j.status === "listed" && isModernCodec(jobVideoInfo(j).codec));
-      const skipBtn = ctx.$("btn-triage-skip-hevc");
-      if (skipBtn) {
-        skipBtn.classList.toggle("hidden", alreadyHevc.length === 0);
-        if (alreadyHevc.length > 0) skipBtn.textContent = `Remove ${alreadyHevc.length} HEVC/AV1`;
-      }
-
-      const hasRetryable = loadedJobs.some((j) => ["failed", "canceled", "interrupted", "needs_attention"].includes(j.status) && j.status_reason !== "Not selected");
-      const hasFinished = loadedJobs.some((j) => ["completed", "below_savings_target", "canceled"].includes(j.status));
-      ctx.$("btn-retry-failed")?.classList.toggle("hidden", !hasRetryable);
-      ctx.$("btn-clear-completed")?.classList.toggle("hidden", !hasFinished);
+      renderBulkCommands(loadedJobs, !bgBuf.jobsDone);
 
       renderEncodeLoadMoreBar(q, null, null);
       renderEncodeVirtualWindow(q, bgBuf, true);
@@ -2180,17 +2185,7 @@ export function createEncodeController(ctx: AppContext) {
     syncEncodeFilterControls(searchMatcher);
     renderFilterRulesDrawer(allJobs, jobs);
 
-    const alreadyHevc = allJobs.filter((j) => !isQueuedJob(j) && j.status === "listed" && isModernCodec(jobVideoInfo(j).codec));
-    const skipBtn = ctx.$("btn-triage-skip-hevc");
-    if (skipBtn) {
-      skipBtn.classList.toggle("hidden", alreadyHevc.length === 0);
-      if (alreadyHevc.length > 0) skipBtn.textContent = `Remove ${alreadyHevc.length} HEVC/AV1`;
-    }
-
-    const hasRetryable = allJobs.some((j) => ["failed", "canceled", "interrupted", "needs_attention"].includes(j.status) && j.status_reason !== "Not selected");
-    const hasFinished = allJobs.some((j) => ["completed", "below_savings_target", "canceled"].includes(j.status));
-    ctx.$("btn-retry-failed")?.classList.toggle("hidden", !hasRetryable);
-    ctx.$("btn-clear-completed")?.classList.toggle("hidden", !hasFinished);
+    renderBulkCommands(allJobs, isPaged && allJobs.length < (summary?.total_count ?? Infinity));
 
     if (useCompactList) {
       renderCompactEncodeList(q, allJobs, jobs);
@@ -2573,11 +2568,20 @@ export function createEncodeController(ctx: AppContext) {
             renderQueueList(aq, ctx.activeQueueJobs());
           }
         },
-        onToggleSelection: (id, checked, shiftKey) => {
+        getCheckedIds: () => [...ctx.checkedJobIds],
+        onToggleSelection: async (id, checked, shiftKey) => {
           if (ctx.activeQueue()?.id !== q.id) return;
           if (shiftKey) {
             const anchor = ctx.getLastCheckedJobId() ?? ctx.getSelectedJobId();
-            const selectable = ctx.getRenderedEncodeJobs().filter(isEncodeSelectableJob);
+            let selectable = ctx.getRenderedEncodeJobs().filter(isEncodeSelectableJob);
+            if (anchor && !selectable.some((job) => job.id === anchor)) {
+              const all = await ctx.resolveActionJobs(q);
+              if (!all || ctx.activeQueue()?.id !== q.id) {
+                if (ctx.activeQueue()?.id === q.id) syncEncodeSelectionUi();
+                return;
+              }
+              selectable = sortEncodeJobs(filterEncodeJobs(all)).filter(isEncodeSelectableJob);
+            }
             const aIdx = anchor ? selectable.findIndex((j) => j.id === anchor) : -1;
             const tIdx = selectable.findIndex((j) => j.id === id);
             if (aIdx >= 0 && tIdx >= 0) {
@@ -2588,7 +2592,6 @@ export function createEncodeController(ctx: AppContext) {
                 const jid = selectable[i].id;
                 if (targetChecked) ctx.checkedJobIds.add(jid);
                 else ctx.checkedJobIds.delete(jid);
-                encodeState.rowsController?.updateSelection(jid, targetChecked);
               }
               ctx.setLastCheckedJobId(id);
               syncEncodeSelectionUi();
@@ -2674,16 +2677,18 @@ export function createEncodeController(ctx: AppContext) {
             return;
           }
           if (action === "batch-delete-sources") {
-            const byId = ctx.getEncodeJobsById();
-            const targets = ids.map((jid) => byId.get(jid)).filter((j): j is JobRecord => Boolean(j));
-            ctx.confirmAndDeleteJobSources(targets);
+            await ctx.requestDeleteSources(aq, ids);
             return;
           }
           if (action === "batch-remove") {
             try {
+              if (!await ctx.resolveActionJobs(aq, ids)) return;
               await ctx.removePendingJobs({ jobIds: ids });
+              if (ctx.activeQueue()?.id !== q.id) return;
               for (const id of ids) ctx.checkedJobIds.delete(id);
-              showToast(`Removed ${ids.length} video${ids.length === 1 ? "" : "s"} from tab.`, "info");
+              syncEncodeSelectionUi();
+              ctx.renderActionBar();
+              ctx.renderSidebar();
             } catch (error) {
               showToast(String(error), "err");
             }

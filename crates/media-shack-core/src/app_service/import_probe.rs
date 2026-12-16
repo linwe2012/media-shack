@@ -722,28 +722,48 @@ impl AppService {
         let (_, ffprobe_path) = self.tool_paths();
         let rec = recursive.unwrap_or(queue.recursive_import);
         let fast_defer = defer_probe.unwrap_or(queue.tab_type != TabType::Encode);
-        let scan_cancel = Arc::new(AtomicBool::new(false));
-        let temp_key = Uuid::new_v4().to_string();
-        if let Ok(mut map) = self.active_scans.lock() {
-            map.insert(temp_key.clone(), scan_cancel.clone());
-        }
+        self.with_import_control(queue_id, |cancel| {
+            Ok(scan_import_paths_with_progress(
+                ffprobe_path.as_deref(),
+                &queue,
+                &existing_jobs,
+                paths,
+                rec,
+                destination_root_override,
+                cancel,
+                fast_defer,
+                on_progress,
+            ))
+        })
+    }
 
-        let res = scan_import_paths_with_progress(
-            ffprobe_path.as_deref(),
-            &queue,
-            &existing_jobs,
-            paths,
-            rec,
-            destination_root_override,
-            &scan_cancel,
-            fast_defer,
-            on_progress,
-        );
-
-        if let Ok(mut map) = self.active_scans.lock() {
-            map.remove(&temp_key);
+    fn with_import_control<T>(
+        &self,
+        queue_id: &str,
+        run: impl FnOnce(&Arc<AtomicBool>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut scans = self.active_scans.lock().map_err(|e| e.to_string())?;
+            if scans.contains_key(queue_id) {
+                return Err("This tab is already importing files.".into());
+            }
+            scans.insert(queue_id.into(), cancel.clone());
         }
-        Ok(res)
+        let result = run(&cancel);
+        self.active_scans.lock().map_err(|e| e.to_string())?.remove(queue_id);
+        result
+    }
+
+    /// Stop only the import belonging to this tab. Stop All uses cancel_import_scan.
+    pub fn cancel_tab_import(&self, queue_id: &str) -> bool {
+        if let Ok(scans) = self.active_scans.lock() {
+            if let Some(cancel) = scans.get(queue_id) {
+                cancel.store(true, Ordering::Relaxed);
+                return true;
+            }
+        }
+        false
     }
 
     pub fn cancel_import_scan(&self) {
@@ -760,22 +780,31 @@ impl AppService {
         &self,
         queue_id: &str,
         destination_root: &str,
+        recipe: EncodeRecipe,
+        items: Vec<CommitImportItem>,
+    ) -> Result<Vec<JobRecord>, String> {
+        self.with_import_control(queue_id, |cancel| {
+            self.prepare_staged_import(queue_id, destination_root, recipe, items, cancel)
+        })
+    }
+
+    fn prepare_staged_import(
+        &self,
+        queue_id: &str,
+        destination_root: &str,
         mut recipe: EncodeRecipe,
         items: Vec<CommitImportItem>,
+        cancel: &AtomicBool,
     ) -> Result<Vec<JobRecord>, String> {
         if recipe.family == PresetFamily::Archive {
             let (min_crf, max_crf) = recipe.codec.crf_range();
             recipe.crf = recipe.crf.clamp(min_crf, max_crf);
         }
-        let mut queue = self
+        let queue = self
             .scheduler
             .db
             .get_queue(queue_id)?
             .ok_or_else(|| "Queue not found".to_string())?;
-        if queue.destination_root.is_none() {
-            queue.destination_root = Some(destination_root.to_string());
-            self.scheduler.db.upsert_queue(&queue)?;
-        }
 
         let mut reserved = self.scheduler.db.list_all_destination_paths()?;
         let mut reserved_prefixes = HashMap::new();
@@ -786,11 +815,14 @@ impl AppService {
         let mut added = Vec::new();
 
         for it in items {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Import canceled.".into());
+            }
             let src_path = PathBuf::from(&it.source_path);
             let fp = Some(crate::capture_file_identity_with_hash_cache(
                 &self.scheduler.db,
                 &src_path,
-                None,
+                Some(cancel),
                 None,
             )?);
             let final_dest = resolve_destination_path_with_reserved_prefix(
@@ -883,11 +915,22 @@ impl AppService {
                 completed_at: None,
             };
             next_pos += 1;
-            self.scheduler.db.upsert_job(&job)?;
             added.push(job);
         }
 
+        // A failed identity check on the last file must not leave an invisible
+        // committed prefix. Publish the prepared rows in one SQLite transaction.
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Import canceled.".into());
+        }
         if !added.is_empty() {
+            let mut current = self.scheduler.db.get_queue(queue_id)?
+                .ok_or_else(|| "The destination tab was closed.".to_string())?;
+            if current.destination_root.is_none() {
+                current.destination_root = Some(destination_root.to_string());
+                self.scheduler.db.upsert_queue(&current)?;
+            }
+            self.scheduler.db.upsert_jobs_batch(&added)?;
             let mut meta_map: HashMap<String, TabWorkspaceMeta> = self
                 .scheduler
                 .db
@@ -2421,6 +2464,49 @@ impl AppService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staged_import_cancel_is_scoped_and_failed_preparation_leaves_no_prefix() {
+        let root = tempfile::tempdir().unwrap();
+        let svc = AppService::new_for_test(root.path().join("app_data")).unwrap();
+        let q = crate::app_service::new_default_tab(
+            "stage".into(), "Import".into(), 0, TabType::Encode,
+        );
+        svc.scheduler.db.upsert_queue(&q).unwrap();
+        let item = |name: &str| CommitImportItem {
+            source_path: root.path().join(name).to_string_lossy().into_owned(),
+            source_rel_path: name.into(),
+            source_root: None,
+            destination_path: String::new(),
+            input_bytes: 5,
+            probe: None,
+            plan: None,
+            unreadable_error: Some("Synthetic fixture".into()),
+        };
+        let out = root.path().join("out").to_string_lossy().into_owned();
+        std::fs::write(root.path().join("first.mp4"), b"first").unwrap();
+
+        svc.with_import_control(&q.id, |cancel| {
+            assert!(svc.with_import_control(&q.id, |_| Ok(())).is_err());
+            svc.with_import_control("other", |other| {
+                assert!(svc.cancel_tab_import(&q.id));
+                assert!(!other.load(Ordering::Relaxed));
+                assert!(cancel.load(Ordering::Relaxed));
+                assert!(svc.prepare_staged_import(&q.id, &out, q.recipe.clone(), vec![item("first.mp4")], cancel).is_err());
+                Ok(())
+            })
+        }).unwrap();
+        assert!(!svc.cancel_tab_import(&q.id));
+        let run = || svc.commit_staged_import(&q.id, &out, q.recipe.clone(),
+            vec![item("first.mp4"), item("last.mp4")]);
+        assert!(run().is_err());
+        assert!(svc.scheduler.db.list_jobs_for_queue(&q.id).unwrap().is_empty());
+        std::fs::write(root.path().join("last.mp4"), b"last!").unwrap();
+        let added = run().unwrap();
+        assert_eq!(added.len(), 2);
+        assert!(added.iter().all(|j| j.source_fingerprint.is_some()));
+        assert_eq!(svc.scheduler.db.list_jobs_for_queue(&q.id).unwrap().len(), 2);
+    }
 
     #[test]
     fn partial_rescan_skips_offline_root_and_preserves_jobs() {

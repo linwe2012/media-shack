@@ -297,6 +297,7 @@ export interface ActionBarView {
   selectMode: (mode: WorkspaceMode) => void;
   forwardDisabled: boolean;
   forwardCount: number;
+  deleteCount: number | null;
   reviewCount: number;
   reviewActive: boolean;
   toggleReview: () => void;
@@ -438,7 +439,8 @@ interface ChromeState {
   footerTasks: FooterTaskItem[];
   posterWarming: boolean;
   bgLastRunAt: Record<string, number>;
-  importScan: { queueName: string; label: string; file: string; percent: number; cancel: () => void } | null;
+  importScan: { queueName: string; label: string; file: string; percent: number | null; stopping: boolean; cancel: () => void } | null;
+  actionRead: { label: string; writing?: boolean; stopping?: boolean; done: number; total: number; cancel: () => void } | null;
   actions: ActionBarView;
   emptyWorkspace: EmptyWorkspaceView | null;
   workspaceLoad: { queueName: string; error: string | null; retry: () => void } | null;
@@ -456,6 +458,7 @@ export function defaultActions(): ActionBarView {
     selectMode: () => {},
     forwardDisabled: true,
     forwardCount: 0,
+    deleteCount: null,
     reviewCount: 0,
     reviewActive: false,
     toggleReview: () => {},
@@ -489,6 +492,7 @@ export const chromeState: ChromeState = $state({
   posterWarming: false,
   bgLastRunAt: {},
   importScan: null,
+  actionRead: null,
   queueSetup: null,
   jobDetails: null,
   preflight: null,

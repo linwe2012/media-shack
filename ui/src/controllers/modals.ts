@@ -1044,6 +1044,11 @@ export function createModalsController(ctx: AppContext): ModalsController {
     const seen = new Set<string>();
     const targets: JobRecord[] = [];
     let skippedActive = 0;
+    const queueId = ctx.activeQueue()?.id;
+    if (!queueId || jobs.some((job) => job.queue_id !== queueId)) {
+      showToast("That selection belongs to a different tab.", "warn");
+      return;
+    }
     for (const j of jobs) {
       if (!j || seen.has(j.id)) continue;
       seen.add(j.id);
@@ -1082,6 +1087,7 @@ export function createModalsController(ctx: AppContext): ModalsController {
         {
           muted: true,
           segments: [
+            ...(seen.size > targets.length ? [{ text: `${seen.size - targets.length} active or unavailable videos excluded. ` }] : []),
             { text: "Move to Trash", bold: true },
             { text: " is recoverable. " },
             { text: "Delete Permanently", bold: true },
@@ -1093,6 +1099,11 @@ export function createModalsController(ctx: AppContext): ModalsController {
     let busy = false;
     const runDelete = async (permanent: boolean) => {
       if (busy) return;
+      if (ctx.activeQueue()?.id !== queueId) {
+        closeModal();
+        showToast("That selection belongs to a different tab.", "warn");
+        return;
+      }
       busy = true;
       closeModal();
       const deleteSet = new Set(targets.map((t) => t.id));
@@ -1126,10 +1137,14 @@ export function createModalsController(ctx: AppContext): ModalsController {
         });
         const okIds = new Set<string>();
         const errs: string[] = [];
+        const acknowledged = new Set<string>();
         for (const [jid, outcome] of res || []) {
+          if (!deleteSet.has(jid) || acknowledged.has(jid)) continue;
+          acknowledged.add(jid);
           if ("Ok" in outcome) okIds.add(jid);
           else errs.push(outcome.Err);
         }
+        if (acknowledged.size !== targets.length) errs.push("Some results are missing. Refresh before trying again.");
         for (const id of okIds) {
           ctx.checkedJobIds.delete(id);
           ctx.queueCheckedIds.delete(id);

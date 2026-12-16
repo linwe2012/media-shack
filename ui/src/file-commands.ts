@@ -1,6 +1,15 @@
 import type { CleanupOutcome, EncodeRecipe, JobRecord, ProbeResult, TrackPlan } from "./app-domain";
 
+export interface ImportSession {
+  queueId: string;
+  queueName: string;
+  progress: ImportProgress | null;
+  committing: boolean;
+  stopping: boolean;
+}
+
 export interface ImportProgress {
+  queue_id?: string;
   phase: string;
   discovered: number;
   probed: number;

@@ -24,7 +24,7 @@ mod workspace_views;
 #[cfg(test)]
 pub(crate) use helpers::reorder_visible_swap;
 pub(in crate::ui) use helpers::{
-    encoding_progress_pct, format_bitrate, format_bytes_pub, format_duration_pub, format_thousands,
+    encoding_progress_pct, format_bitrate, format_bytes_pub, format_duration_pub, format_thousands, shell_tooltip,
 };
 pub(in crate::ui) use state::SidebarTab;
 
@@ -112,6 +112,7 @@ pub struct MediaShackApp {
     pub(in crate::ui) forward_targets: Option<Vec<String>>,
     pub(super) reloading_ffprobe_tab: bool,
     pub(super) import_progress: Option<crate::backend::ImportProgressSnapshot>,
+    staged_imports: HashMap<String, import_ops::StagedImportUiState>,
     pub(super) import_cancel: Option<Arc<AtomicBool>>,
     pub(super) import_poll_tick: usize,
     pub(in crate::ui) status_message: Option<String>,
@@ -458,6 +459,7 @@ impl MediaShackApp {
                         }
                     }
                     app.navigation.reconcile(&mut m);
+                    app.staged_imports.retain(|qid, _| m.queues.iter().any(|q| &q.id == qid));
                     let active_qid = m.active_queue_id.clone();
                     let active_is_encoding = m
                         .tab_job_summaries
@@ -815,6 +817,7 @@ impl MediaShackApp {
             forward_targets: None,
             reloading_ffprobe_tab: false,
             import_progress: None,
+            staged_imports: HashMap::new(),
             import_cancel: None,
             import_poll_tick: 0,
             status_message: None,

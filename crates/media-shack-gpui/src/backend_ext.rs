@@ -221,6 +221,10 @@ impl Backend {
         )
     }
 
+    pub fn cancel_tab_import(&self, queue_id: &str) -> bool {
+        self.service.cancel_tab_import(queue_id)
+    }
+
     pub fn cancel_import_scan(&self) {
         self.service.cancel_import_scan();
     }

@@ -27,7 +27,7 @@ impl Render for ShellTooltip {
     }
 }
 
-pub(super) fn shell_tooltip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView {
+pub(in crate::ui) fn shell_tooltip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView {
     let text: SharedString = text.into();
     move |_window, cx| cx.new(|_| ShellTooltip { text: text.clone() }).into()
 }

@@ -2,7 +2,7 @@ import type { JobRecord, QueueTab } from "../app-domain";
 import { chromeState, showToast } from "../chrome/chrome.svelte";
 import { MODES as MODE_META, type WorkspaceMode } from "../chrome/modes";
 import { encodeState } from "../encode/encode-state.svelte";
-import { importProgressView, type ImportScanResult } from "../file-commands";
+import { importProgressView, type ImportScanResult, type ImportSession } from "../file-commands";
 import { formatBytes as fmtBytes } from "../format-media";
 import { settingsView } from "../settings-view.svelte";
 import type { AppContext, TabDriveStatus } from "./context";
@@ -43,14 +43,36 @@ export function createImportController(ctx: AppContext): ImportController {
     const { done, total, phase, percent } = importProgressView(p);
     chromeState.importScan = {
       queueName: st.queueName,
-      label: total > 0
+      stopping: st.stopping,
+      label: st.stopping ? `Stopping import into "${st.queueName}"…`
+        : st.committing ? `Importing files into "${st.queueName}"…`
+        : total > 0
         ? `${phase} media for "${st.queueName}" (${done.toLocaleString()} / ${total.toLocaleString()})`
         : done > 0
           ? `Scanning media into "${st.queueName}" (${done.toLocaleString()} found)…`
           : `Scanning folder into "${st.queueName}"…`,
       file: p?.current_file ? `· ${p.current_file}` : "",
-      percent: percent ?? 0,
-      cancel: () => { void ctx.invoke("cancel_import_scan"); },
+      percent,
+      cancel: async () => {
+        if (st.stopping || ctx.importScanByQueue.get(q.id) !== st) return;
+        st.stopping = true;
+        renderImportScanBanner(ctx.activeQueue());
+        ctx.syncFooterTasks();
+        try {
+          // A click can beat registration on the blocking worker. Do not
+          // cancel another tab or allow a stopped scan to enter commit.
+          while (ctx.importScanByQueue.get(q.id) === st) {
+            if (await ctx.invoke<boolean>("cancel_import_scan", { queueId: q.id })) break;
+            await new Promise((resolve) => setTimeout(resolve, 120));
+          }
+        } catch (error) {
+          if (ctx.importScanByQueue.get(q.id) !== st) return;
+          st.stopping = false;
+          renderImportScanBanner(ctx.activeQueue());
+          ctx.syncFooterTasks();
+          showToast(`Could not stop import: ${String(error)}`, "warn");
+        }
+      },
     };
   }
 
@@ -314,8 +336,11 @@ export function createImportController(ctx: AppContext): ImportController {
       if (ctx.activeQueue()?.id === queueId) {
         renderDriveOfflineBanner(queueId);
       }
-    } catch {
-      // Ignore transient IPC errors
+    } catch (error) {
+      if (force && ctx.activeQueue()?.id === queueId) {
+        if (encodeState.driveOffline) encodeState.driveOffline.checking = false;
+        showToast(`Could not check the drive. Try again: ${String(error)}`, "warn");
+      }
     }
   }
 
@@ -362,54 +387,60 @@ export function createImportController(ctx: AppContext): ImportController {
     }
     if (mode === "organize") {
       const s = ctx.getOrgSelectedSet(q.id);
-      const picked = jobs.filter((j) => s.has(j.id));
-      return { jobIds: picked.map((j) => j.id), targetMode: "encode", label: "selected items", useOutputFile: false };
+      return { jobIds: [...s], targetMode: "encode", label: "selected items", useOutputFile: false };
     }
     const subView = ctx.activeEncodeSubView(q);
     const selSet = subView === "queue" ? ctx.queueCheckedIds : ctx.checkedJobIds;
-    const picked = jobs.filter((j) => selSet.has(j.id));
-    if (picked.length === 0) {
+    if (mode !== "encode" || subView === "stats" || !selSet.size) {
       return { jobIds: [], targetMode: "explore", label: "selected videos", useOutputFile: false };
     }
-    const allCompleted = picked.every((j) => j.status === "completed");
-    const allReview = picked.every((j) => ["needs_attention", "failed"].includes(j.status));
+    const picked = jobs.filter((j) => selSet.has(j.id));
+    const allCompleted = picked.length === selSet.size && picked.every((j) => j.status === "completed");
+    const allReview = picked.length === selSet.size && picked.every((j) => ["needs_attention", "failed"].includes(j.status));
     return {
-      jobIds: picked.map((j) => j.id),
+      jobIds: [...selSet],
       targetMode: allReview ? "repair" : "explore",
       label: allCompleted ? "selected completed outputs" : "selected videos",
       useOutputFile: allCompleted,
     };
   }
 
-  function openForwardModal(
+  async function openForwardModal(
     customJobIds: string[] | null = null,
     targetMode: WorkspaceMode | null = null,
     customLabel: string | null = null,
     useOutputFile: boolean | null = null,
-  ): void {
-    const snapshot = ctx.getSnapshot();
+  ): Promise<void> {
     const q = ctx.activeQueue();
-    if (!q || !snapshot) return;
-    const jobs = ctx.activeQueueJobs();
+    if (!q) return;
+    const mode = activeMode(q);
+    const ids = customJobIds ?? (mode === "encode" || mode === "organize"
+      ? getDefaultForwardPlan(q, ctx.activeQueueJobs()).jobIds : undefined);
+    const jobs = await ctx.resolveActionJobs(q, ids);
+    const snapshot = ctx.getSnapshot();
+    if (!snapshot || !jobs || ctx.activeQueue()?.id !== q.id) return;
     const def = getDefaultForwardPlan(q, jobs);
-    const jobIds = [...new Set(customJobIds ?? def.jobIds)];
-    const destMode: WorkspaceMode = targetMode || def.targetMode;
-    const label = customLabel || def.label;
-    const useOut = useOutputFile !== null ? useOutputFile : def.useOutputFile;
-    if (!jobIds || jobIds.length === 0) {
+    const jobIds = [...new Set(ids ?? def.jobIds)];
+    if (!jobIds.length) {
       showToast("Select, tag, or finish at least one file to forward it.", "warn");
       return;
     }
-
+    const available = new Map(jobs.map((j) => [j.id, j]));
+    const chosenJobs = jobIds.map((id) => available.get(id)).filter((j): j is JobRecord => j?.queue_id === q.id);
+    if (chosenJobs.length !== jobIds.length) {
+      showToast("This selection changed. Choose the videos again.", "warn");
+      return;
+    }
+    const completed = mode === "encode" && chosenJobs.every((j) => j.status === "completed");
+    const review = mode === "encode" && chosenJobs.every((j) => ["needs_attention", "failed"].includes(j.status));
+    const destMode: WorkspaceMode = targetMode || (mode === "encode" ? (review ? "repair" : "explore") : def.targetMode);
+    const label = customLabel || (mode === "encode" ? (completed ? "selected completed outputs" : "selected videos") : def.label);
+    const useOut = useOutputFile ?? (mode === "encode" ? completed : def.useOutputFile);
     if (destMode === "playground" && !useOut) {
       ctx.sendJobsToPlayground(jobIds);
       return;
     }
 
-    const available = new Map(jobs.map((j) => [j.id, j]));
-    const chosenJobs = jobIds
-      .map((id) => available.get(id) ?? ctx.findJobById(id, q))
-      .filter((j): j is JobRecord => j?.queue_id === q.id);
     const totalFwdBytes = chosenJobs.reduce((sum, j) => sum + (j.input_bytes || 0), 0);
     const otherTabs = snapshot.queues.filter((oq) => oq.id !== q.id);
     const preferredExisting = otherTabs.find((oq) => activeMode(oq) === destMode);
@@ -471,8 +502,7 @@ export function createImportController(ctx: AppContext): ImportController {
         submitting = true;
         try {
           if (inPlace && state.selectedTargetId === q.id) {
-            const ids = new Set(ctx.activeQueueJobs().map((job) => job.id));
-            if (!jobIds.every((id) => ids.has(id) || ctx.findJobById(id, current)?.queue_id === q.id)) throw new Error("The selection changed. Choose videos again.");
+            if (!await ctx.resolveActionJobs(current, jobIds) || chromeState.modal !== modal) return;
             if (!await ctx.switchQueueModeOptimistic(current, "encode")) return;
             if (chromeState.modal !== modal || ctx.activeQueue()?.id !== q.id) return;
             ctx.setActiveEncodeSubView(current, "list");
@@ -547,9 +577,12 @@ export function createImportController(ctx: AppContext): ImportController {
     const targetQueueId = q.id;
     const targetQueueName = q.name;
     const mode = activeMode(q);
-    ctx.setActiveImportScanQueueId(targetQueueId);
-    ctx.importScanByQueue.set(targetQueueId, { queueId: targetQueueId, queueName: targetQueueName, progress: null });
+    const session: ImportSession = {
+      queueId: targetQueueId, queueName: targetQueueName, progress: null, stopping: false, committing: false,
+    };
+    ctx.importScanByQueue.set(targetQueueId, session);
     renderImportScanBanner(ctx.activeQueue());
+    ctx.syncFooterTasks();
     ctx.renderTabs();
     try {
       const scan = await ctx.invoke<ImportScanResult>("start_import_scan", {
@@ -559,7 +592,8 @@ export function createImportController(ctx: AppContext): ImportController {
         destinationRootOverride: q.destination_root,
         deferProbe: true,
       });
-      if (scan.canceled) {
+      if (scan.queue_id !== targetQueueId) throw new Error("The scan returned files for another tab.");
+      if (scan.canceled || session.stopping) {
         showToast(`Canceled scan for "${targetQueueName}".`, "info");
         return;
       }
@@ -578,27 +612,34 @@ export function createImportController(ctx: AppContext): ImportController {
         unreadable_error: i.unreadable_error,
       }));
       if (chosen.length > 0) {
-        await ctx.invoke("commit_staged_import", {
+        session.committing = true;
+        session.progress = null;
+        renderImportScanBanner(ctx.activeQueue());
+        ctx.syncFooterTasks();
+        const added = await ctx.invoke<JobRecord[]>("commit_staged_import", {
           queueId: scan.queue_id,
           destinationRoot: scan.destination_root,
           recipe: scan.recipe,
           items: chosen,
         });
-        showToast(
-          mode === "encode"
-            ? `Loaded ${chosen.length} file${chosen.length === 1 ? "" : "s"} into "${targetQueueName}".`
-            : `Loaded ${chosen.length} file${chosen.length === 1 ? "" : "s"} into "${targetQueueName}" — computing stats in background.`,
-          "success",
-        );
+        if (added.length !== chosen.length) {
+          showToast(`Imported ${added.length} of ${chosen.length} files into "${targetQueueName}".`, "warn");
+        } else if (session.stopping) {
+          showToast(`Import finished before it could stop: ${added.length} files in "${targetQueueName}".`, "info");
+        }
         return;
       }
       showToast(`No new files found for "${targetQueueName}" (${scan.skipped_count} skipped).`, "info");
     } catch (err) {
-      showToast(`Import error (${targetQueueName}): ${String(err)}`, "warn");
+      if (session.stopping && /cancel(?:ed|led)/i.test(String(err))) {
+        showToast(`Stopped import into "${targetQueueName}".`, "info");
+      } else {
+        showToast(`Import error (${targetQueueName}): ${String(err)}`, "warn");
+      }
     } finally {
       ctx.importScanByQueue.delete(targetQueueId);
-      if (ctx.getActiveImportScanQueueId() === targetQueueId) ctx.setActiveImportScanQueueId(null);
       renderImportScanBanner(ctx.activeQueue());
+      ctx.syncFooterTasks();
       ctx.renderTabs();
     }
   }

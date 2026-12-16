@@ -19,7 +19,7 @@ import type { WorkspaceMode } from "../chrome/modes";
 import type { EncodeQueueRow } from "../encode-queue-types";
 import type {
   DedupeProgress,
-  ImportProgress,
+  ImportSession,
   MoveByTagResult,
   StagedOutputInfo,
   StartQueueResponse,
@@ -193,6 +193,8 @@ export interface AppContext {
   activeQueue: () => QueueTab | null;
   activateQueueTab: (queueId: string, openQueue?: boolean, jobId?: string) => Promise<void>;
   activeQueueJobs: () => JobRecord[];
+  resolveActionJobs: (q: QueueTab, ids?: string[]) => Promise<JobRecord[] | null>;
+  requestDeleteSources: (q: QueueTab, ids: string[]) => Promise<void>;
   activeTabMeta: (q: QueueTab | null) => TabWorkspaceMeta;
   findJobById: (jobId: string | null, q?: QueueTab | null, fallbackJobs?: JobRecord[]) => JobRecord | null;
   jobDecision: (j: JobRecord) => JobDecision;
@@ -230,9 +232,7 @@ export interface AppContext {
   getEncodeJobsById: () => Map<string, JobRecord>;
   setEncodeJobsById: (m: Map<string, JobRecord>) => void;
   bgBuffersByQueue: Map<string, BgTabBuffer>;
-  importScanByQueue: Map<string, { queueId: string; queueName: string; progress: ImportProgress | null }>;
-  getActiveImportScanQueueId: () => string | null;
-  setActiveImportScanQueueId: (id: string | null) => void;
+  importScanByQueue: Map<string, ImportSession>;
   lineageExpandedByQueue: Set<string>;
   rescanningQueues: Set<string>;
   rescanningTargets: Set<string>;

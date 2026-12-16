@@ -895,6 +895,7 @@ impl MediaShackApp {
                     ),
             )
             .when_some(org.move_preview.as_ref(), |d, prev| {
+                let page = self.organize_review_page("move-preview", prev.plan_id.as_deref().unwrap_or_default(), prev.items.len(), 100, cx);
                 let valid_cnt = prev.items.iter().filter(|it| it.valid).count();
                 let pid = prev.plan_id.clone();
                 let tag = prev.tag.clone();
@@ -979,7 +980,8 @@ impl MediaShackApp {
                                         )),
                                 ),
                         )
-                        .children(prev.items.iter().take(100).map(|it| {
+                        .children(page.controls)
+                        .children(prev.items[page.rows].iter().map(|it| {
                             div()
                                 .flex()
                                 .items_center()
@@ -1607,7 +1609,8 @@ impl MediaShackApp {
             .when(mode != "history", |d| {
                 d.when_some(org.batch_preview.as_ref(), |d2, prev| {
                     let pid = prev.plan_id.clone();
-                    let valid_cnt = prev.valid_count;
+                    let page = self.organize_review_page("batch-preview", prev.plan_id.as_deref().unwrap_or_default(), prev.items.len(), 80, cx);
+                let valid_cnt = prev.valid_count;
                     d2.child(
                         div()
                             .flex()
@@ -1669,7 +1672,8 @@ impl MediaShackApp {
                                         ))
                                     }),
                             )
-                            .children(prev.items.iter().take(80).map(|it| {
+                            .children(page.controls)
+                            .children(prev.items[page.rows].iter().map(|it| {
                                 div()
                                     .flex()
                                     .items_center()

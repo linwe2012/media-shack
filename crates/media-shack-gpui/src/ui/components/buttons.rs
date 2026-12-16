@@ -49,6 +49,18 @@ pub fn modal_btn(
     primary: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    modal_btn_when(id, label, primary, None, on_click)
+}
+
+/// Keep primary controls in place while temporarily unavailable. A disabled
+/// control has a reason, no press animation and no click listener.
+pub fn modal_btn_when(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    primary: bool,
+    disabled_reason: Option<&'static str>,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
     let id = id.into();
     let button = div()
         .id(id.clone())
@@ -58,7 +70,6 @@ pub fn modal_btn(
         .px(px(12.0))
         .py(px(6.0))
         .rounded(px(7.0))
-        .cursor_pointer()
         .text_xs()
         .font_weight(FontWeight::SEMIBOLD)
         .bg(if primary {
@@ -77,9 +88,14 @@ pub fn modal_btn(
         } else {
             Palette::text()
         })
-        .on_click(on_click)
         .child(label.into());
-    super::motion::PressFeedback(id, button)
+    if let Some(reason) = disabled_reason {
+        return button
+            .opacity(0.55)
+            .tooltip(crate::ui::app_shell::shell_tooltip(reason))
+            .into_any_element();
+    }
+    super::motion::PressFeedback(id, button.cursor_pointer().on_click(on_click)).into_any_element()
 }
 
 /// Compact icon + label pill action button used in inspector / detail headers.

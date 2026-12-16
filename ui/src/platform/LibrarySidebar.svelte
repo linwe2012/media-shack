@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ReviewPages from "../components/ReviewPages.svelte";
   import { formatBytes } from '../format-media';
   import { platformUi } from './platform-ui.svelte';
 
@@ -96,18 +97,22 @@
         onclick={() => sb.onManageTags()}
       >Manage</button>
     </div>
-    <div id="lib-tags-list" class="sb-list">
-      {#each sb.tags.slice(0, 40) as t (t.name)}
-        <button
-          type="button"
-          class="sb-item"
-          class:active={sb.includeTags.includes(t.name)}
-          onclick={() => sb.onToggleTag(t.name)}
-        >
-          <span>{t.name}</span>
-          <span class="muted">{t.usage_count}</span>
-        </button>
-      {/each}
-    </div>
+    <ReviewPages label="tags" items={sb.tags} size={40}>
+      {#snippet children(tags)}
+        <div id="lib-tags-list" class="sb-list">
+          {#each tags as t (t.name)}
+            <button
+              type="button"
+              class="sb-item"
+              class:active={sb.includeTags.includes(t.name)}
+              onclick={() => sb.onToggleTag(t.name)}
+            >
+              <span>{t.name}</span>
+              <span class="muted">{t.usage_count}</span>
+            </button>
+          {/each}
+        </div>
+      {/snippet}
+    </ReviewPages>
   </div>
 </aside>

@@ -52,6 +52,7 @@ impl OrganizeSideTab {
 }
 
 pub struct OrganizeUiState {
+    review_pages: HashMap<(String, &'static str), (String, usize)>,
     pub side_tab: OrganizeSideTab,
     pub sidebar_collapsed: bool,
     pub largest_scroll_handle: UniformListScrollHandle,
@@ -170,6 +171,7 @@ impl OrganizeUiState {
         )
         .detach();
         Self {
+            review_pages: HashMap::new(),
             side_tab: OrganizeSideTab::Largest,
             sidebar_collapsed: false,
             largest_scroll_handle: UniformListScrollHandle::new(),
@@ -1432,5 +1434,28 @@ impl MediaShackApp {
                         .child(txt),
                 )
             })
+    }
+}
+
+impl MediaShackApp {
+    fn organize_review_page(
+        &self,
+        id: &'static str,
+        revision: &str,
+        total: usize,
+        size: usize,
+        cx: &mut Context<Self>,
+    ) -> crate::ui::components::review::ReviewPage {
+        let key = (self.active_queue_id(), id);
+        let requested = self.organize_ui.review_pages.get(&key)
+            .filter(|(saved, _)| saved == revision)
+            .map(|(_, page)| *page)
+            .unwrap_or_default();
+        let revision = revision.to_owned();
+        crate::ui::components::review::review_page(
+            id, total, requested, size, cx, move |app, page| {
+                app.organize_ui.review_pages.insert(key.clone(), (revision.clone(), page));
+            },
+        )
     }
 }
