@@ -2994,7 +2994,16 @@ export function startPlatform() {
   event.listen<{ retired_file_keys?: string[] }>("catalog_changed", ({ payload }) => {
     for (const key of payload?.retired_file_keys ?? []) {
       state.selectedFileKeys.delete(key);
-      if (state.activeFileKey === key) state.activeFileKey = null;
+      const retiredActive = state.activeFileKey === key;
+      if (retiredActive) {
+        state.activeFileKey = null;
+        inspectorLoadSeq += 1;
+      }
+      if (retiredActive || platformUi.inspector.detail?.entry.file_key === key) {
+        platformUi.inspector.detail = null;
+        platformUi.inspector.error = null;
+        platformUi.inspector.suggestions = [];
+      }
     }
     if (state.currentView !== "transcode") return;
     if (state.activeOrgTool === "library") void refreshLibrary();

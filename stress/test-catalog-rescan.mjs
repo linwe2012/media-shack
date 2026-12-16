@@ -54,4 +54,3 @@ console.log('PASS',viewport,'catalog event retires one row, preserves selection 
 await page.close();
 }
 }finally{await browser.close()}
-
