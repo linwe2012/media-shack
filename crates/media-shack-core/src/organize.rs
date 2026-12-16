@@ -2121,27 +2121,22 @@ fn verified_undo_move(
         capture_file_identity(path)?
     };
     let identity_matches = matches_undo_target(entry, &fp);
+    if !identity_matches {
+        return Err("the recorded file is no longer at this path".into());
+    }
     let content_matches = if let Some(hash) = &entry.blake3_hash {
         fp.full_blake3.as_ref() == Some(hash)
     } else {
         // Interrupted same-volume moves can have an ID, size and head
         // fingerprint but no completed full-hash receipt.
-        let row_matches = db.lock_conn()?.query_row(
+        db.lock_conn()?.query_row(
             "SELECT EXISTS(SELECT 1 FROM file_op_journal
              WHERE op_id = ?1 AND to_path = ?2 AND src_size = ?3 AND src_head_hash = ?4)",
             params![operation_id, entry.to_path, fp.size_bytes as i64, fp.head_hash],
             |r| r.get::<_, bool>(0),
-        ).map_err(|e| e.to_string())?;
-        if identity_matches {
-            row_matches
-        } else {
-            row_matches && fp.size_bytes > 0 && !fp.head_hash.is_empty()
-        }
+        ).map_err(|e| e.to_string())?
     };
     if !content_matches {
-        if !identity_matches {
-            return Err("the recorded file is no longer at this path".into());
-        }
         return Err("file content changed or cannot be verified".into());
     }
     Ok(fp)

@@ -803,6 +803,25 @@ pub(crate) fn fault_tolerant_replace_impl(
     }
 
     let tmp_new = dest_parent.join(format!(".ffq-new-{}.tmp", uuid::Uuid::new_v4()));
+    if let Some(expected) = expected_staged_fp {
+        if !expected.file_id.is_empty() && !expected.volume_id.is_empty() {
+            let live_stat = capture_file_stat_identity(staged_path).map_err(|e| {
+                format!(
+                    "Cannot verify the staged encode ({e}). Review the staged file or encode again."
+                )
+            })?;
+            if live_stat.volume_id != expected.volume_id
+                || live_stat.file_id != expected.file_id
+                || live_stat.size_bytes != expected.size_bytes
+                || live_stat.link_count != expected.link_count
+            {
+                return Err(
+                    "Cannot verify the staged encode. Review the staged file or encode again."
+                        .into(),
+                );
+            }
+        }
+    }
     if let Some(selected) = selected_output {
         if expected_staged_fp.is_some() || exact_path || expected_source_fp.is_none() {
             return Err("Invalid manual replacement scope.".into());

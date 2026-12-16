@@ -1852,12 +1852,6 @@ fn ensure_output_not_original(job: &JobRecord, output: &FileStatIdentity) -> Res
         }
         Ok(_) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if job.source_fingerprint.is_none() {
-                return Err(
-                    "Original fingerprint is unavailable and source path cannot be verified; nothing was deleted."
-                        .to_string(),
-                );
-            }
             if let Some((mount_root, _)) = crate::platform::extract_external_mount_root(&job.source_path) {
                 if !crate::platform::is_mount_root_online(&mount_root) {
                     return Err(
