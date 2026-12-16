@@ -431,7 +431,7 @@ impl Scheduler {
                         job.staged_path = Some(intent.staged_path.clone());
                         job.staged_bytes = Some(intent.staged_size);
                         job.output_bytes = Some(intent.staged_size);
-                        job.error_stage = Some("confirm_replace".to_string());
+                        job.error_stage = Some("exact_copy_review".to_string());
                         job.error_message = Some(
                             "Encoded output is staged. Review this exact original path before replacing it."
                                 .to_string(),
@@ -441,7 +441,7 @@ impl Scheduler {
                         continue;
                     }
                     job.status = JobStatus::NeedsAttention;
-                    job.error_stage = Some("confirm_replace".to_string());
+                    job.error_stage = Some("exact_copy_review".to_string());
                     job.error_message = Some(
                         "The staged output is unavailable or changed. No original was replaced."
                             .to_string(),

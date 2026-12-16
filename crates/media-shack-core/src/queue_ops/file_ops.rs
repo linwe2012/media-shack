@@ -138,8 +138,8 @@ pub fn execute_single_job_resolution(
     let intent = sched.db.get_latest_publish_intent_for_job(job_id)?;
 
     let exact_path_review = intent.as_ref().filter(|saved| saved.state == "awaiting_exact_path_review");
-    if exact_path_review.is_some() && matches!(action, "confirm_delete_original" | "mark_completed_manual") {
-        return Err("This reused output is still staged. No original was removed.".to_string());
+    if exact_path_review.is_some() && matches!(action, "confirm_delete_original" | "mark_completed_manual" | "fault_tolerant_replace") {
+        return Err("Choose dispositions in Review Matching Copies. No original was changed.".to_string());
     }
 
     let staged_str = recorded_staged_path(&job, intent.as_ref());
@@ -151,6 +151,10 @@ pub fn execute_single_job_resolution(
         JobStatus::Probing | JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing
     ) {
         return Err("Cannot resolve output while the job is processing. Stop it first.".into());
+    }
+    if exact_path_review.is_some() {
+        job.cleanup_policy = CleanupPolicy::KeepOriginals;
+        job.consent_id = None;
     }
     if action == "discard_staged" {
         let path = staged_str.as_deref().map(Path::new)

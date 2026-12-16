@@ -1,10 +1,28 @@
 <script lang="ts">
-  import type { ResolveStagedModalState } from "../chrome.svelte";
+  import type { CopyActionResult, CopyDisposition, ResolveStagedModalState } from "../chrome.svelte";
 
   let { state: model }: { state: ResolveStagedModalState } = $props();
 
   let keepBackup = $state(true);
   let busy = $state(false);
+  let selected = $state<Record<string, CopyDisposition>>({});
+  let outcomes = $state<CopyActionResult[] | null>(null);
+  let applyError = $state("");
+  let selectedCount = $derived(Object.values(selected).filter((action) => action !== "keep").length);
+
+  async function applyCopies() {
+    if (busy || !selectedCount || !model.copyReview || !model.onApplyCopies) return;
+    busy = true;
+    try {
+      outcomes = await model.onApplyCopies(model.copyReview, Object.entries(selected)
+        .filter(([, disposition]) => disposition !== "keep")
+        .map(([path, disposition]) => ({ path, disposition })));
+    } catch (err) {
+      applyError = String(err);
+    } finally {
+      busy = false;
+    }
+  }
 
   async function run(action: string, pickSavePath = false) {
     if (busy) return;
@@ -62,6 +80,45 @@
     </div>
   </div>
 
+  {#if model.copyReview || model.copyReviewError}
+    <div class="resolve-card">
+      <div class="setup-kicker">Review Matching Copies</div>
+      <p>Other paths stay untouched. Replace keeps a backup; Delete moves only the selected original to Trash.</p>
+      {#if model.copyReviewError || applyError}
+        <p role="alert">{model.copyReviewError || applyError}</p>
+      {:else if outcomes}
+        <ul aria-label="Results">
+          {#each outcomes as row (row.path)}
+            <li style="overflow-wrap:anywhere"><code>{row.path}</code>:
+              {row.error ? row.error : row.backup_path ? `Replaced; backup: ${row.backup_path}` : "Moved to Trash"}
+            </li>
+          {/each}
+        </ul>
+      {:else if model.copyReview}
+        <div style="max-height:32vh;overflow:auto">
+          {#each model.copyReview.rows as row (row.path)}
+            <label style="display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:8px;margin:6px 0">
+              <span style="overflow-wrap:anywhere"><code>{row.path}</code>
+                {#if row.replace_blocked}<small style="display:block">Replace: {row.replace_blocked}</small>{/if}
+                {#if row.delete_blocked}<small style="display:block">Delete: {row.delete_blocked}</small>{/if}
+              </span>
+              <select aria-label={`Disposition for ${row.path}`} value={selected[row.path] || "keep"} disabled={busy}
+                onchange={(event) => { selected[row.path] = event.currentTarget.value as CopyDisposition; }}>
+                <option value="keep">Keep</option>
+                <option value="replace" disabled={Boolean(row.replace_blocked)}>Replace</option>
+                <option value="delete" disabled={Boolean(row.delete_blocked)}>Delete</option>
+              </select>
+            </label>
+          {/each}
+        </div>
+        <button type="button" class="btn btn-sm btn-primary" disabled={busy || !selectedCount} onclick={applyCopies}>
+          {busy ? "Applying…" : "Apply choices"}
+        </button>
+      {/if}
+      <button type="button" class="btn btn-sm btn-secondary" disabled={busy || !model.stagedExists}
+        onclick={() => run("publish_no_replace", true)}>Save encoded output separately…</button>
+    </div>
+  {:else}
   <div class="resolve-card">
     <div class="setup-kicker">Choose Output Action (No Re-encoding Required)</div>
     {#if !model.videoReview}
@@ -95,4 +152,5 @@
       </div>
     {/if}
   </div>
+  {/if}
 </div>

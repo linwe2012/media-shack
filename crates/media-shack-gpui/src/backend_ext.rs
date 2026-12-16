@@ -391,6 +391,22 @@ impl Backend {
         self.service.get_staged_output_info(job_id)
     }
 
+    pub fn prepare_staged_copy_review(
+        &self,
+        job_id: &str,
+    ) -> Result<Option<media_shack_core::queue_ops::copy_review::CopyReview>, String> {
+        self.service.prepare_staged_copy_review(job_id)
+    }
+
+    pub fn apply_staged_copy_review(
+        &self,
+        job_id: &str,
+        token: &str,
+        choices: Vec<media_shack_core::queue_ops::copy_review::CopyChoice>,
+    ) -> Result<Vec<media_shack_core::queue_ops::copy_review::CopyActionResult>, String> {
+        self.service.apply_staged_copy_review(job_id, token, choices)
+    }
+
     pub fn resolve_staged_publish(
         &self,
         job_id: &str,

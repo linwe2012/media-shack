@@ -229,6 +229,17 @@ export interface StagedCompareModalState {
   ) => Promise<import("../preview/preview-types").FrameComparison>;
 }
 
+export type CopyDisposition = "keep" | "replace" | "delete";
+export interface CopyChoice { path: string; disposition: CopyDisposition }
+export interface CopyReview {
+  token: string;
+  rows: { path: string; replace_blocked: string | null; delete_blocked: string | null }[];
+}
+export interface CopyActionResult extends CopyChoice {
+  error: string | null;
+  backup_path: string | null;
+}
+
 export interface ResolveStagedModalState {
   errorMessage: string;
   sourcePath: string;
@@ -241,6 +252,9 @@ export interface ResolveStagedModalState {
   capTxt: string;
   isConfirmSideBySide: boolean;
   videoReview: boolean;
+  copyReview?: CopyReview | null;
+  copyReviewError?: string;
+  onApplyCopies?: (review: CopyReview, choices: CopyChoice[]) => Promise<CopyActionResult[]>;
   onCompare: () => void;
   onOpenStaged: () => void;
   onOpenDest: () => void;

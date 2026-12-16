@@ -313,6 +313,7 @@ pub(in crate::ui) struct TranscodeState {
     pub(in crate::ui) modal_scroll_focus_pending: bool,
     pub(in crate::ui) batch_compat_fixing: bool,
     pub(in crate::ui) detail_job_id: Option<String>,
+    pub(in crate::ui) copy_review: Option<crate::ui::job_details::CopyReviewPanel>,
     pub(in crate::ui) detail_job_record: Option<JobRecord>,
     pub(in crate::ui) pending_cleanup_consent: Option<PendingCleanupConsent>,
     pub(in crate::ui) skip_confirm_replace_original_session: bool,

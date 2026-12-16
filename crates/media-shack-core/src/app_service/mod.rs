@@ -46,6 +46,7 @@ pub struct AppService {
     pub active_video_ops: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     pub repair_items_lock: Arc<Mutex<()>>,
     pub(crate) permanent_replace_session: std::sync::atomic::AtomicBool,
+    pub(crate) staged_copy_review: Mutex<Option<crate::queue_ops::copy_review::CopyReviewSnapshot>>,
 }
 
 impl AppService {
@@ -68,6 +69,7 @@ impl AppService {
             active_video_ops: Arc::new(Mutex::new(HashMap::new())),
             repair_items_lock: Arc::new(Mutex::new(())),
             permanent_replace_session: std::sync::atomic::AtomicBool::new(false),
+            staged_copy_review: Mutex::new(None),
         }
     }
 

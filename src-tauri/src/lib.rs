@@ -558,6 +558,8 @@ pub fn run() {
             commands::get_staged_output_info,
             commands::reveal_staged_file,
             commands::reveal_folder,
+            commands::prepare_staged_copy_review,
+            commands::apply_staged_copy_review,
             commands::resolve_staged_publish,
             commands::batch_resolve_staged_publish,
             commands::get_window_material_info,

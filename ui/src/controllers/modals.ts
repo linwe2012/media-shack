@@ -727,6 +727,19 @@ export function createModalsController(ctx: AppContext): ModalsController {
       return;
     }
 
+    let copyReview: import("../chrome/chrome.svelte").CopyReview | null = null;
+    let copyReviewError: string | undefined;
+    if (info.error_stage === "exact_copy_review") {
+      try {
+        copyReview = await ctx.invoke<import("../chrome/chrome.svelte").CopyReview | null>(
+          "prepare_staged_copy_review", { jobId }
+        );
+        if (!copyReview) copyReviewError = "Matching copies could not be reviewed.";
+      } catch (err) {
+        copyReviewError = String(err);
+      }
+    }
+
     const isConfirmSideBySide = info.error_stage === "confirm_replace" && !info.staged_exists
       && info.target_exists && info.destination_path !== info.source_path;
     const capTxt = info.capabilities
@@ -749,6 +762,11 @@ export function createModalsController(ctx: AppContext): ModalsController {
           capTxt,
           isConfirmSideBySide,
           videoReview: info.error_stage === "video_gap_review",
+          copyReview,
+          copyReviewError,
+          onApplyCopies: (review, choices) => ctx.invoke("apply_staged_copy_review", {
+            jobId, token: review.token, choices,
+          }),
           onCompare: () => { void ctx.openStagedCompareModal(info); },
           onOpenStaged: () => { void ctx.invoke("reveal_staged_file", { jobId }).catch((e) => showToast(String(e), "warn")); },
           onOpenDest: () => { void ctx.invoke("reveal_folder", { path: info.destination_path }).catch((e) => showToast(String(e), "warn")); },

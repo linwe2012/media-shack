@@ -2162,6 +2162,28 @@ pub fn reveal_folder(state: State<'_, AppState>, path: String) -> Result<(), Str
 }
 
 #[tauri::command]
+pub async fn prepare_staged_copy_review(
+    state: State<'_, AppState>,
+    job_id: String,
+) -> Result<Option<media_shack_core::queue_ops::copy_review::CopyReview>, String> {
+    let svc = state.service.clone();
+    tokio::task::spawn_blocking(move || svc.prepare_staged_copy_review(&job_id))
+        .await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn apply_staged_copy_review(
+    state: State<'_, AppState>,
+    job_id: String,
+    token: String,
+    choices: Vec<media_shack_core::queue_ops::copy_review::CopyChoice>,
+) -> Result<Vec<media_shack_core::queue_ops::copy_review::CopyActionResult>, String> {
+    let svc = state.service.clone();
+    tokio::task::spawn_blocking(move || svc.apply_staged_copy_review(&job_id, &token, choices))
+        .await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub async fn resolve_staged_publish(
     state: State<'_, AppState>,
     job_id: String,

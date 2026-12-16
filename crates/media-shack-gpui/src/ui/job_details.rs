@@ -14,6 +14,17 @@ use gpui_kit::*;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use media_shack_core::queue_ops::copy_review::{CopyActionResult, CopyChoice, CopyDisposition, CopyReview};
+
+pub(in crate::ui) struct CopyReviewPanel {
+    job_id: String,
+    review: Option<CopyReview>,
+    choices: std::collections::BTreeMap<String, CopyDisposition>,
+    results: Option<Vec<CopyActionResult>>,
+    error: Option<String>,
+    busy: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::ui) enum CompatQuickFix {
     AllowPixFmtConvert,
@@ -237,6 +248,133 @@ fn storyboard_revision_key(job: &JobRecord) -> String {
 }
 
 impl MediaShackApp {
+    fn load_copy_review(&mut self, job_id: String, cx: &mut Context<Self>) {
+        self.transcode.copy_review = Some(CopyReviewPanel {
+            job_id: job_id.clone(), review: None, choices: Default::default(),
+            results: None, error: None, busy: true,
+        });
+        let backend = self.backend.clone();
+        cx.spawn(async move |app, cx| {
+            let request_job = job_id.clone();
+            let outcome = cx.background_executor().spawn(async move {
+                backend.prepare_staged_copy_review(&request_job)
+            }).await;
+            let _ = app.update(cx, |this, cx| {
+                if let Some(panel) = this.transcode.copy_review.as_mut().filter(|p| p.job_id == job_id) {
+                    panel.busy = false;
+                    match outcome {
+                        Ok(Some(review)) => panel.review = Some(review),
+                        Ok(None) => panel.error = Some("Matching copies are no longer available for review.".into()),
+                        Err(err) => panel.error = Some(err),
+                    }
+                    cx.notify();
+                }
+            });
+        }).detach();
+        cx.notify();
+    }
+
+    fn apply_copy_review(&mut self, job_id: String, cx: &mut Context<Self>) {
+        let Some(panel) = self.transcode.copy_review.as_mut().filter(|p| p.job_id == job_id && !p.busy) else { return };
+        let Some(review) = panel.review.as_ref() else { return };
+        let choices: Vec<_> = panel.choices.iter().filter(|(_, disposition)| !matches!(disposition, CopyDisposition::Keep))
+            .map(|(path, disposition)| CopyChoice { path: path.clone(), disposition: *disposition }).collect();
+        if choices.is_empty() { return; }
+        let token = review.token.clone();
+        panel.busy = true;
+        let backend = self.backend.clone();
+        cx.spawn(async move |app, cx| {
+            let request_job = job_id.clone();
+            let outcome = cx.background_executor().spawn(async move {
+                backend.apply_staged_copy_review(&request_job, &token, choices)
+            }).await;
+            let _ = app.update(cx, |this, cx| {
+                if let Some(panel) = this.transcode.copy_review.as_mut().filter(|p| p.job_id == job_id) {
+                    panel.busy = false;
+                    match outcome {
+                        Ok(results) => panel.results = Some(results),
+                        Err(err) => panel.error = Some(err),
+                    }
+                    cx.notify();
+                }
+            });
+        }).detach();
+        cx.notify();
+    }
+
+    fn render_copy_review(&self, job_id: &str, cx: &mut Context<Self>) -> AnyElement {
+        let panel = self.transcode.copy_review.as_ref().filter(|p| p.job_id == job_id);
+        let mut section = div().w_full().min_w_0().flex().flex_col().gap(px(5.0))
+            .child(div().text_xs().child("Replace keeps a backup. Delete moves only the selected original to Trash."));
+        if let Some(panel) = panel {
+            if let Some(error) = &panel.error {
+                section = section.child(div().text_xs().text_color(Palette::muted()).child(error.clone()));
+            } else if let Some(results) = &panel.results {
+                for row in results {
+                    let result = row.error.clone().unwrap_or_else(|| row.backup_path.as_ref()
+                        .map(|path| format!("Replaced; backup: {path}")).unwrap_or_else(|| "Moved to Trash".into()));
+                    section = section.child(div().text_xs().child(format!("{}: {result}", row.path)));
+                }
+                return section.into_any_element();
+            } else if let Some(review) = &panel.review {
+                for (index, row) in review.rows.iter().enumerate() {
+                    let selected = panel.choices.get(&row.path).copied().unwrap_or(CopyDisposition::Keep);
+                    let mut buttons = div().flex().flex_wrap().gap(px(4.0));
+                    for (label, icon, action, blocked) in [
+                        ("Keep", IconName::Layers, CopyDisposition::Keep, None),
+                        ("Replace", IconName::ShieldCheck, CopyDisposition::Replace, row.replace_blocked.as_deref()),
+                        ("Delete", IconName::Trash, CopyDisposition::Delete, row.delete_blocked.as_deref()),
+                    ] {
+                        if blocked.is_some() || panel.busy {
+                            buttons = buttons.child(div().px(px(8.0)).py(px(4.0)).text_xs().text_color(Palette::muted()).child(label));
+                        } else {
+                            let path = row.path.clone();
+                            let id = job_id.to_owned();
+                            buttons = buttons.child(detail_pill_btn(
+                                SharedString::from(format!("copy-review-{index}-{label}")),
+                                icon, label, std::mem::discriminant(&selected) == std::mem::discriminant(&action),
+                                cx.listener(move |this, _, _, cx| {
+                                    if let Some(p) = this.transcode.copy_review.as_mut().filter(|p| p.job_id == id && !p.busy) {
+                                        p.choices.insert(path.clone(), action);
+                                        cx.notify();
+                                    }
+                                }),
+                            ));
+                        }
+                    }
+                    let mut item = div().min_w_0().flex().flex_col().gap(px(2.0))
+                        .child(div().text_xs().child(row.path.clone())).child(buttons);
+                    if let Some(reason) = &row.replace_blocked {
+                        item = item.child(div().text_xs().text_color(Palette::muted()).child(format!("Replace: {reason}")));
+                    }
+                    if let Some(reason) = &row.delete_blocked {
+                        item = item.child(div().text_xs().text_color(Palette::muted()).child(format!("Delete: {reason}")));
+                    }
+                    section = section.child(item);
+                }
+                let has_choice = panel.choices.values().any(|d| !matches!(d, CopyDisposition::Keep));
+                if has_choice && !panel.busy {
+                    let id = job_id.to_owned();
+                    section = section.child(detail_pill_btn(
+                        "apply-copy-review", IconName::FileCheck, "Apply choices", true,
+                        cx.listener(move |this, _, _, cx| this.apply_copy_review(id.clone(), cx)),
+                    ));
+                } else {
+                    section = section.child(div().px(px(8.0)).py(px(4.0)).text_xs().text_color(Palette::muted())
+                        .child(if panel.busy { "Applying…" } else { "Apply choices" }));
+                }
+                return section.into_any_element();
+            } else if panel.busy {
+                return section.child(div().text_xs().child("Checking matching copies…")).into_any_element();
+            }
+        }
+        let id = job_id.to_owned();
+        section.child(detail_pill_btn(
+            "open-copy-review", IconName::Layers, "Review Matching Copies", true,
+            cx.listener(move |this, _, _, cx| this.load_copy_review(id.clone(), cx)),
+        )).into_any_element()
+    }
+
     pub(in crate::ui) fn reload_probe_for_job(
         &mut self,
         job_id: String,
@@ -1039,7 +1177,32 @@ impl MediaShackApp {
 
         let mut output_staging_btns: Vec<AnyElement> = Vec::new();
         if has_staged {
-            if let Some(job) = full_job.filter(|j| j.error_stage.as_deref() == Some("video_gap_review")) {
+            if full_job.is_some_and(|job| job.error_stage.as_deref() == Some("exact_copy_review")) {
+                output_staging_btns.push(self.render_copy_review(&job_id, cx));
+                let id = job_id.clone();
+                output_staging_btns.push(detail_pill_btn(
+                    "copy-review-save-separate", IconName::FileCheck, "Save encoded output separately", false,
+                    cx.listener(move |this, _, _, cx| {
+                        if this.transcode.copy_review.as_ref().is_some_and(|panel| panel.job_id == id && panel.busy) {
+                            return;
+                        }
+                        let backend = this.backend.clone();
+                        let id = id.clone();
+                        cx.spawn(async move |app, cx| {
+                            let result = cx.background_executor().spawn(async move {
+                                backend.resolve_staged_publish(&id, "keep_both", None, true)
+                            }).await;
+                            let _ = app.update(cx, |app, cx| {
+                                match result {
+                                    Ok(_) => app.reload_meta_only(cx),
+                                    Err(error) => app.set_error(error),
+                                }
+                                cx.notify();
+                            });
+                        }).detach();
+                    }),
+                ).into_any_element());
+            } else if let Some(job) = full_job.filter(|j| j.error_stage.as_deref() == Some("video_gap_review")) {
                 output_staging_btns.push(
                     div().w_full().text_xs().text_color(Palette::muted())
                         .child(job.error_message.clone().unwrap_or_else(|| "Review recovered video. Original kept.".into()))

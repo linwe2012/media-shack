@@ -1153,7 +1153,20 @@ impl Scheduler {
 
         let intent_id = Uuid::new_v4().to_string();
         let mut final_dest = PathBuf::from(&job.destination_path);
-        if let Err(e) = self.db.save_encode_intent(
+        let copy_review = if review.is_none() && job.output_mode == OutputMode::ReplaceOriginal {
+            crate::queue_ops::copy_review::needs_copy_review(self, job)
+        } else {
+            Ok(false)
+        };
+        let defer_to_copy_review = !matches!(&copy_review, Ok(false));
+        let initial_state = if review.is_some() {
+            "needs_attention"
+        } else if defer_to_copy_review {
+            "awaiting_exact_path_review"
+        } else {
+            "pending"
+        };
+        if let Err(e) = self.db.save_encode_intent_with_state(
             &intent_id,
             &job.id,
             attempt_id,
@@ -1163,7 +1176,7 @@ impl Scheduler {
             report.output_bytes,
             &final_dest.to_string_lossy(),
             Some(&staged_fp.head_hash),
-            review.is_some(),
+            initial_state,
         ) {
             if review.is_some() {
                 let _ = std::fs::remove_file(partial_path);
@@ -1250,6 +1263,23 @@ impl Scheduler {
                 let _ = self.db.upsert_job(job);
                 return;
             }
+        }
+
+        if defer_to_copy_review {
+            job.status = JobStatus::NeedsAttention;
+            job.staged_path = Some(partial_path.to_string_lossy().to_string());
+            job.staged_bytes = Some(report.output_bytes);
+            job.output_bytes = Some(report.output_bytes);
+            job.full_decode_verified = report.full_decode_verified;
+            job.error_stage = Some("exact_copy_review".into());
+            job.error_message = Some(match copy_review {
+                Ok(_) => "Matching original copies found. Choose what to do with each path; all originals are kept until you apply choices.".into(),
+                Err(err) => format!("Original paths could not be verified: {err}. Encoded output was staged; originals were not changed."),
+            });
+            job.updated_at = Utc::now().timestamp();
+            let _ = self.db.upsert_job(job);
+            self.emit_snapshot_changed();
+            return;
         }
 
         // Keep the pre-replace full digest only when it already exists or a
@@ -1373,7 +1403,9 @@ impl Scheduler {
                 if is_reuse {
                     job.status_reason = Some(status_summary);
                 }
-                job.error_stage = Some("confirm_replace".to_string());
+                job.error_stage = Some(
+                    if is_reuse { "exact_copy_review" } else { "confirm_replace" }.to_string()
+                );
                 job.error_message = Some(if is_reuse {
                     "Reused encode is staged. Review this exact original path before replacing it; other copies have not been changed by this action."
                         .to_string()
@@ -2583,7 +2615,7 @@ mod duplicate_reuse_tests {
 
         let after_b = db.get_job("job-b").unwrap().unwrap();
         assert_eq!(after_b.status, JobStatus::NeedsAttention);
-        assert_eq!(after_b.error_stage.as_deref(), Some("confirm_replace"));
+        assert_eq!(after_b.error_stage.as_deref(), Some("exact_copy_review"));
         assert_eq!(
             after_b.status_reason.as_deref(),
             Some("Reused encode from clip.mkv")
@@ -2600,6 +2632,48 @@ mod duplicate_reuse_tests {
         assert_eq!(std::fs::read(&src_c).unwrap(), other_payload);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_review_replaces_only_explicit_paths_and_reports_changed_targets() {
+        use crate::queue_ops::copy_review::{apply, prepare, CopyChoice, CopyDisposition};
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let sched = Scheduler::new(db.clone());
+        let queue = db.list_queues().unwrap().remove(0);
+        let original = b"original match";
+        let encoded = b"new encode";
+        let a = dir.path().join("a.mkv");
+        let b = dir.path().join("b.mkv");
+        let c = dir.path().join("c.mkv");
+        let published = dir.path().join("encoded.mkv");
+        for path in [&a, &b, &c] { std::fs::write(path, original).unwrap(); }
+        std::fs::write(&published, encoded).unwrap();
+        let mut primary = make_job(&queue.id, "a", 0, &a, &published, OutputMode::TemplateFolder, JobStatus::Completed);
+        primary.output_bytes = Some(encoded.len() as u64);
+        primary.output_fingerprint = capture_file_identity(&published).ok();
+        let mut owner = make_job(&queue.id, "b", 1, &b, &b, OutputMode::ReplaceOriginal, JobStatus::Probing);
+        let untouched = make_job(&queue.id, "c", 2, &c, &c, OutputMode::ReplaceOriginal, JobStatus::Listed);
+        for job in [&primary, &owner, &untouched] { db.upsert_job(job).unwrap(); }
+        assert!(sched.try_reuse_completed_duplicate_encode(&queue, &mut owner, None, None));
+
+        let (view, saved) = prepare(&sched, "b").unwrap().unwrap();
+        assert_eq!(view.rows.len(), 3);
+        assert!(view.rows.iter().all(|row| row.replace_blocked.is_none()));
+        std::fs::rename(&a, dir.path().join("renamed-a.mkv")).unwrap();
+        std::fs::write(&a, original).unwrap();
+        let results = apply(&sched, saved, &view.token, vec![
+            CopyChoice { path: a.to_string_lossy().into_owned(), disposition: CopyDisposition::Replace },
+            CopyChoice { path: c.to_string_lossy().into_owned(), disposition: CopyDisposition::Replace },
+        ]).unwrap();
+        assert!(results[0].error.as_deref().unwrap().contains("changed"));
+        let backup = results[1].backup_path.as_deref().unwrap();
+        assert_eq!(std::fs::read(backup).unwrap(), original);
+        assert_eq!(std::fs::read(&a).unwrap(), original);
+        assert_eq!(std::fs::read(&b).unwrap(), original);
+        assert_eq!(std::fs::read(&c).unwrap(), encoded);
+        let owner = db.get_job("b").unwrap().unwrap();
+        assert_eq!(std::fs::read(owner.staged_path.unwrap()).unwrap(), encoded);
     }
 
     #[test]
@@ -2788,7 +2862,7 @@ mod duplicate_reuse_tests {
         assert!(sched.try_reuse_completed_duplicate_encode(&queue, &mut late_dup, None, None));
         let after = db.get_job("job-2").unwrap().unwrap();
         assert_eq!(after.status, JobStatus::NeedsAttention);
-        assert_eq!(after.error_stage.as_deref(), Some("confirm_replace"));
+        assert_eq!(after.error_stage.as_deref(), Some("exact_copy_review"));
         assert_eq!(
             after.status_reason.as_deref(),
             Some("Reused encode from one.mp4")

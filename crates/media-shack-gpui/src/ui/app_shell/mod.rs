@@ -967,6 +967,7 @@ impl MediaShackApp {
                 modal_scroll_focus_pending: false,
                 batch_compat_fixing: false,
                 detail_job_id: None,
+                copy_review: None,
                 detail_job_record: None,
                 pending_cleanup_consent: None,
                 skip_confirm_replace_original_session: false,

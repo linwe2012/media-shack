@@ -1553,6 +1553,31 @@ impl AppService {
         crate::queue_ops::staged_output_info(&self.scheduler.db, job_id, false)
     }
 
+    pub fn prepare_staged_copy_review(
+        &self,
+        job_id: &str,
+    ) -> Result<Option<crate::queue_ops::copy_review::CopyReview>, String> {
+        let mut slot = self.staged_copy_review.lock().map_err(|e| e.to_string())?;
+        *slot = None;
+        let Some((view, saved)) = crate::queue_ops::copy_review::prepare(&self.scheduler, job_id)? else {
+            return Ok(None);
+        };
+        *slot = Some(saved);
+        Ok(Some(view))
+    }
+
+    pub fn apply_staged_copy_review(
+        &self,
+        job_id: &str,
+        token: &str,
+        choices: Vec<crate::queue_ops::copy_review::CopyChoice>,
+    ) -> Result<Vec<crate::queue_ops::copy_review::CopyActionResult>, String> {
+        let saved = self.staged_copy_review.lock().map_err(|e| e.to_string())?
+            .take().filter(|saved| saved.job_id == job_id)
+            .ok_or("This review has expired. Open it again before applying choices.")?;
+        crate::queue_ops::copy_review::apply(&self.scheduler, saved, token, choices)
+    }
+
     pub fn resolve_staged_publish(
         &self,
         job_id: &str,
