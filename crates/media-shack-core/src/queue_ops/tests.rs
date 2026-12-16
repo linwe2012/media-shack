@@ -750,15 +750,20 @@ fn review_progress_reports_real_bytes_without_weakening_direct_action_guards() {
     let mut job = cleanup_job(db, dir.path(), &queue, "clip.mp4", JobStatus::Completed);
     let src = Path::new(&job.source_path);
     let dst = Path::new(&job.destination_path);
-    let src_bytes = vec![b'S'; 1024 * 1024];
-    let out_bytes = vec![b'O'; 512 * 1024];
+    // Exceed the three-window sample so a full read cannot masquerade as a quick check.
+    let sample = crate::platform::common::SAMPLED_BLAKE3_MAX_FULL_BYTES;
+    let src_bytes = vec![b'S'; 8 * 1024 * 1024];
+    let out_bytes = vec![b'O'; 7 * 1024 * 1024];
+    assert!(sample < out_bytes.len() as u64);
     std::fs::write(src, &src_bytes).unwrap();
     std::fs::write(dst, &out_bytes).unwrap();
     job.input_bytes = src_bytes.len() as u64;
     job.output_bytes = Some(out_bytes.len() as u64);
-    job.source_fingerprint = Some(capture_file_identity_with_blake3(src).unwrap());
-    let mut stale = capture_file_identity_with_blake3(dst).unwrap();
+    job.source_fingerprint = Some(crate::platform::common::capture_paired_file_identity(src).unwrap());
+    let mut stale = crate::platform::common::capture_paired_file_identity(dst).unwrap();
+    // Mismatch the saved evidence each action actually compares.
     stale.full_blake3 = Some("0".repeat(64));
+    stale.sampled_blake3 = Some("0".repeat(64));
     job.output_fingerprint = Some(stale);
     db.upsert_job(&job).unwrap();
     let ids = std::slice::from_ref(&job.id);
@@ -777,20 +782,25 @@ fn review_progress_reports_real_bytes_without_weakening_direct_action_guards() {
         let log = events.lock().unwrap();
         assert_eq!(log.first().unwrap().status, "Waiting for file cleanup…");
         assert!(log.windows(2).all(|w| w[0].bytes_read <= w[1].bytes_read));
-        let originals = log.iter().filter(|p| p.status == "Verifying original…");
-        let source_read = if action == "delete" {
-            assert_eq!(originals.count(), 0, "output-only deletion never reads original bytes");
-            0
+        let (source_label, output_label, source_read, output_read) = if action == "replace" {
+            assert!(err.contains("Completed output changed (sampled BLAKE3 differs)"), "{err}");
+            assert!(!log.iter().any(|p| p.status.starts_with("Staging")));
+            ("Quick-checking original…", "Quick-checking encoded output…", sample, sample)
         } else {
-            let size = src_bytes.len() as u64;
-            assert!(originals.into_iter().any(|p| p.pass_read == size && p.pass_total == Some(size)),
-                "{action} still verifies the original");
-            size
+            let source = if action == "delete" { 0 } else { src_bytes.len() as u64 };
+            ("Verifying original…", "Verifying encoded output…", source, out_bytes.len() as u64)
         };
-        let size = out_bytes.len() as u64;
-        assert!(log.iter().any(|p| p.status == "Verifying encoded output…"
-            && p.pass_read == size && p.pass_total == Some(size)), "{action}: output pass");
-        assert_eq!(log.last().unwrap().bytes_read, source_read + size);
+        let completed_pass = |status: &str, bytes: u64| {
+            log.iter().any(|p| p.status == status && p.pass_read == bytes && p.pass_total == Some(bytes))
+        };
+        if action == "delete" {
+            assert!(!log.iter().any(|p| p.status.contains("original")),
+                "output-only deletion never reads original bytes");
+        } else {
+            assert!(completed_pass(source_label, source_read), "{action}: original pass");
+        }
+        assert!(completed_pass(output_label, output_read), "{action}: output pass");
+        assert_eq!(log.last().unwrap().bytes_read, source_read + output_read);
         assert_eq!(std::fs::read(src).unwrap(), src_bytes);
         assert_eq!(std::fs::read(dst).unwrap(), out_bytes);
         assert_eq!(db.get_job(&job.id).unwrap().unwrap().status, JobStatus::Completed);
