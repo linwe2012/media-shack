@@ -865,13 +865,15 @@ pub fn refresh_catalog_volumes(db: &Database) -> Result<Vec<VolumeRecord>, Strin
         upsert_volume_record(db, vol)?;
         let conn = db.lock_conn()?;
         conn.execute(
-            "UPDATE media_files SET is_online = ?1 WHERE volume_id = ?2",
+            "UPDATE media_files SET is_online = ?1 AND EXISTS(
+                SELECT 1 FROM file_locations fl WHERE fl.file_key = media_files.file_key AND fl.is_current = 1
+             ) WHERE volume_id = ?2",
             params![vol.is_online as i64, vol.volume_id],
         )
         .map_err(|e| e.to_string())?;
         conn.execute(
             "UPDATE file_locations SET is_online = ?1
-             WHERE file_key IN (SELECT file_key FROM media_files WHERE volume_id = ?2)",
+             WHERE is_current = 1 AND file_key IN (SELECT file_key FROM media_files WHERE volume_id = ?2)",
             params![vol.is_online as i64, vol.volume_id],
         )
         .map_err(|e| e.to_string())?;
@@ -892,13 +894,15 @@ pub fn mark_volume_offline_state(
     )
     .map_err(|e| e.to_string())?;
     conn.execute(
-        "UPDATE media_files SET is_online = ?1 WHERE volume_id = ?2",
+        "UPDATE media_files SET is_online = ?1 AND EXISTS(
+                SELECT 1 FROM file_locations fl WHERE fl.file_key = media_files.file_key AND fl.is_current = 1
+             ) WHERE volume_id = ?2",
         params![is_online as i64, volume_id],
     )
     .map_err(|e| e.to_string())?;
     conn.execute(
         "UPDATE file_locations SET is_online = ?1
-         WHERE file_key IN (SELECT file_key FROM media_files WHERE volume_id = ?2)",
+         WHERE is_current = 1 AND file_key IN (SELECT file_key FROM media_files WHERE volume_id = ?2)",
         params![is_online as i64, volume_id],
     )
     .map_err(|e| e.to_string())?;
@@ -3146,6 +3150,7 @@ mod tests {
         assert!(b.exists());
         assert_eq!(page.items[0].duplicate_group_count, 0);
         assert_eq!(query_catalog(&db, &CatalogFilter { only_duplicates: true, ..Default::default() }).unwrap().total_count, 0);
+        refresh_catalog_volumes(&db).unwrap();
         let conn = db.lock_conn().unwrap();
         let history: (i64, i64) = conn.query_row(
             "SELECT is_current, is_online FROM file_locations WHERE path = ?1",
