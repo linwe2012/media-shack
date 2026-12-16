@@ -965,7 +965,7 @@ pub(crate) fn replace_original_with_progress(
             &crate::platform::common::replace_backup_preference_key(&scope.key, scope.larger),
         ).unwrap_or(false);
         if permanent_delete || !keep_backup || !same_scope || scope.larger != is_larger || !remembered {
-            return Err("The share, file size, or saved backup choice changed. Open Replace again to review before proceeding.".into());
+            return Err("REPLACE_SHARE_REVIEW:The share, file size, or saved backup choice changed. Confirm before replacing.".into());
         }
     }
 

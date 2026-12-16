@@ -1422,6 +1422,12 @@ export function createModalsController(ctx: AppContext): ModalsController {
       );
       return false;
     } catch (err) {
+      const changedShare = String(err).startsWith("REPLACE_SHARE_REVIEW:");
+      if (changedShare) {
+        setReplaceJobInFlight(job, false);
+        void replaceOriginalWithCompletedJob(job, true);
+        return true;
+      }
       const review = parseReplaceReviewError(err);
       if (review && review.token !== reviewToken) {
         let submitting = false;
@@ -1468,7 +1474,7 @@ export function createModalsController(ctx: AppContext): ModalsController {
                 handedOff = true;
                 try {
                   closeModal();
-                  const reopened = await executeReplaceOriginalWithCompletedJob(job, srcName, destName, permanentDelete, keepBackup, review.token);
+                  const reopened = await executeReplaceOriginalWithCompletedJob(job, srcName, destName, permanentDelete, keepBackup, review.token, backupScope);
                   if (!reopened) setReplaceJobInFlight(job, false);
                 } catch (e) {
                   setReplaceJobInFlight(job, false);
@@ -1491,7 +1497,7 @@ export function createModalsController(ctx: AppContext): ModalsController {
     }
   }
 
-  async function replaceOriginalWithCompletedJob(job: JobRecord) {
+  async function replaceOriginalWithCompletedJob(job: JobRecord, forceBackupReview = false) {
     if (getReplaceInFlightState(job, Array.from(replacingJobIds), Array.from(replacingSourcePaths)).anyReplacing) return;
     setReplaceJobInFlight(job, true);
     let waitingForConfirmation = false;
@@ -1523,6 +1529,12 @@ export function createModalsController(ctx: AppContext): ModalsController {
       trashNote = "OS Trash support couldn't be verified. Keep a backup of the original.";
     }
 
+    if (forceBackupReview) {
+      trashSupported = false;
+      backupScopeKey = null;
+      savedBackup = false;
+      trashNote = "The share, file size, or saved choice changed. Review this replacement before proceeding.";
+    }
     const defaultPerm = trashSupported && settingsView.replaceOriginalPermanentDelete;
     const skipConfirmByPreference = isLarger
       ? (!settingsView.confirmReplaceLarger || settingsView.confirmReplaceLargerSessionMuted)

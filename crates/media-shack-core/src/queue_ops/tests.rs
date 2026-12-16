@@ -2743,6 +2743,19 @@ fn replace_original_quick_sample_and_full_only_guard() {
             file.write_all(&[37]).unwrap();
             file.set_times(std::fs::FileTimes::new().set_modified(original_mtime)).unwrap();
         }
+        if paired {
+            let scope = crate::models::ReplaceBackupRequest {
+                key: "synthetic-no-longer-mounted-share".into(),
+                larger: false,
+                remember: true,
+            };
+            let refused = replace_original_with_progress(
+                &db, &job.id, None, false, true, None, None, Some(&scope),
+            ).expect_err("unverified mount identity must not apply even a backup preference");
+            assert!(refused.contains("share, file size, or saved backup choice changed"), "{refused}");
+            assert_eq!(std::fs::read(&src).unwrap(), original);
+            assert_eq!(std::fs::read(&out).unwrap(), encoded);
+        }
         let events = Mutex::new(Vec::new());
         let send = |p: &OutputRemovalProgress| events.lock().unwrap().push((p.clone(), Instant::now()));
         let tracker = RemovalTracker::new(1,&send);

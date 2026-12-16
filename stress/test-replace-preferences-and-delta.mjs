@@ -30,9 +30,27 @@ const mock = (await readFile("stress/mock-tauri.js", "utf8"))
     if (replaceFixture && N > 0)`)
   .replaceAll("jobs[N - 1].", "jobs[0].")
   .replace('    if (command === "get_snapshot") return snapshot;', `
-    if (command === "get_replace_original_capabilities") return {supports_trash:true,trash_note:null};
+    if (command === "get_replace_original_capabilities") {
+      const mode=localStorage.getItem("smb-test-mode");
+      if (mode==="unknown") throw Error("Cannot inspect mount");
+      if (!mode) return {supports_trash:true,trash_note:null};
+      const key=mode==="elsewhere" ? "share-b" : "share-a";
+      return {supports_trash:false, replace_backup:{
+        key, smaller_or_equal:localStorage.getItem(key+":normal")==="yes",
+        larger:localStorage.getItem(key+":larger")==="yes",
+      }};
+    }
     if (command === "replace_original_with_completed_output") {
-      return { ...jobs.find(j => j.id === args.jobId), cleanup_outcome: "trashed" };
+      const scope=args.backupScope;
+      if (scope) {
+        if (!args.keepBackup || args.permanentDelete) throw Error("Invalid remembered choice");
+        if (localStorage.getItem("smb-worker-review")==="yes") {
+          localStorage.removeItem("smb-worker-review");
+          throw "REPLACE_REVIEW:abcd:Original source changed";
+        }
+        if (scope.remember) localStorage.setItem(scope.key+(scope.larger?":larger":":normal"),"yes");
+      }
+      return { ...jobs.find(j => j.id === args.jobId), cleanup_outcome: args.keepBackup ? "kept" : "trashed" };
     }
     if (command === "get_sample_comparison_pair") {
       const png="data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20width=%22200%22%20height=%22100%22%3E%3Crect%20width=%22200%22%20height=%22100%22%20fill=%22gray%22/%3E%3C/svg%3E";
@@ -51,7 +69,12 @@ const mock = (await readFile("stress/mock-tauri.js", "utf8"))
         target_exists: false, source_exists: true, error_stage: j.error_stage,
         error_message: j.error_message };
     }
-    if (command === "get_snapshot") return snapshot;`);
+    if (command === "get_snapshot") {
+      if(localStorage.getItem("smb-test-mode")==="larger") {
+        jobs[0].output_bytes=jobs[0].input_bytes+1_000_000;
+      }
+      return snapshot;
+    }`);
 
 try {
   for (const viewport of [{ width: 1320, height: 800 }, { width: 860, height: 640 }]) {
@@ -213,6 +236,62 @@ try {
     await page.waitForFunction(()=>window.__stressHarness.commandCalls.filter(c=>c.command==="replace_original_with_completed_output").length===1);
     assert.deepEqual(errors,[]);
     console.log("Compare background inert and keyboard responsive; confirmed Replace preference persisted and bypassed cold/warm",viewport);
+
+    const settle = () => page.waitForTimeout(175); // dispatch log precedes mock completion and in-flight unlock
+    const setMode = (value) => page.evaluate((value)=>localStorage.setItem("smb-test-mode",value),value);
+    const again = () => dialog.getByRole("checkbox",{name:/Don't ask again on this share/});
+    const keep = dialog.getByRole("button",{name:"Replace & Keep Backup",exact:true});
+    const latest = () => page.evaluate(() => window.__stressHarness.commandCalls.filter(c=>c.command==="replace_original_with_completed_output").at(-1).args);
+    await settle();
+    await setMode("smb");
+    await openReplace();
+    try { await keep.waitFor(); } catch (error) {
+      console.error("SMB modal/calls:", await dialog.allTextContents(), await page.evaluate(()=>window.__stressHarness.commandCalls.slice(-6))); throw error;
+    }
+    assert.equal(await again().isEnabled(),true);
+    await again().check();
+    await dialog.getByRole("button",{name:"Cancel",exact:true}).click();
+    assert.equal(await page.evaluate(()=>localStorage.getItem("share-a:normal")),null);
+    await openReplace(); await again().check(); await keep.click();
+    await page.waitForFunction(()=>localStorage.getItem("share-a:normal")==="yes");
+    assert.deepEqual((await latest()).backupScope,{key:"share-a",larger:false,remember:true});
+    assert.equal((await latest()).permanentDelete,false);
+    await settle();
+    await openReplace();
+    await page.waitForFunction(()=>window.__stressHarness.commandCalls.filter(c=>c.command==="replace_original_with_completed_output").length===3);
+    assert.deepEqual((await latest()).backupScope,{key:"share-a",larger:false,remember:false});
+    await page.reload();
+    await page.locator("#btn-strip-queue:visible").first().waitFor();
+    if (!await page.locator('#qp-table-wrap tr[data-job-id="stress-000001"]:visible').count()) {
+      await page.locator("#btn-strip-queue:visible").first().click();
+    }
+    await openReplace();
+    await page.waitForFunction(()=>window.__stressHarness.commandCalls.filter(c=>c.command==="replace_original_with_completed_output").length===1);
+    assert.equal((await latest()).keepBackup,true);
+    await settle();
+    await page.evaluate(()=>localStorage.setItem("smb-worker-review","yes"));
+    await openReplace();
+    await dialog.getByText(/Original source changed/).waitFor();
+    await dialog.getByRole("button",{name:"Cancel",exact:true}).click();
+    await setMode("elsewhere"); await openReplace(); await keep.waitFor();
+    assert.equal(await again().isChecked(),false);
+    await dialog.getByRole("checkbox",{name:"Permanently delete original"}).check();
+    assert.equal(await again().isDisabled(),true);
+    await dialog.getByRole("button",{name:"Cancel",exact:true}).click();
+    await setMode("unknown"); await openReplace(); await keep.waitFor();
+    assert.equal(await again().isDisabled(),true);
+    await dialog.getByRole("button",{name:"Cancel",exact:true}).click();
+    await setMode("larger"); await page.reload();
+    await page.locator("#btn-strip-queue:visible").first().waitFor();
+    if (!await page.locator('#qp-table-wrap tr[data-job-id="stress-000001"]:visible').count()) {
+      await page.locator("#btn-strip-queue:visible").first().click();
+    }
+    await openReplace();
+    await dialog.getByRole("button",{name:"Replace Anyway & Keep Backup",exact:true}).waitFor();
+    assert.equal(await dialog.getByRole("checkbox",{name:/larger outputs on this share/}).isChecked(),false);
+    await dialog.getByRole("button",{name:"Cancel",exact:true}).click();
+    assert.deepEqual(errors,[]);
+    console.log("SMB: backup by default; canceled consent not saved; share/restart/larger isolation, unknown capability and worker review passed",viewport);
     await page.close();
   }
 } finally { await browser.close(); }

@@ -306,6 +306,7 @@ impl MediaShackApp {
         let jid_ui = jid.clone();
         let name = src_name.to_string();
         let review_token_bg = review_token;
+        let backup_scope_bg = backup_scope.clone();
         let progress_id = uuid::Uuid::new_v4();
         self.transcode.file_verifications.insert(
             progress_id, (format!("Replacing {src_name}"), None),
@@ -320,7 +321,7 @@ impl MediaShackApp {
                         permanent_delete,
                         keep_backup,
                         review_token_bg.as_deref(),
-                        backup_scope.as_ref(),
+                        backup_scope_bg.as_ref(),
                         |p| { let _ = tx.send(p.clone()); },
                     )
                 })
@@ -350,6 +351,18 @@ impl MediaShackApp {
                         app.ensure_tab_rows_loaded(&updated_job.queue_id, true, cx);
                     }
                     Err(e) => {
+                        if let Some(message) = e.strip_prefix("REPLACE_SHARE_REVIEW:") {
+                            app.transcode.replace_larger_modal = Some(super::ReplaceLargerModalState {
+                                job_id: jid_ui, src_name: name, dest_name, input_bytes, output_bytes,
+                                permanent_delete: false, trash_supported: false,
+                                trash_note: Some(message.to_owned()), backup_scope_key: None,
+                                backup_scope_request: None, dont_ask_again: false,
+                                scope_forever: false, close_detail_on_confirm: close_detail,
+                                keep_backup: true, review_token: None, review_reason: None, caps_error: None,
+                            });
+                            cx.notify();
+                            return;
+                        }
                         if let Some((token, reason)) = parse_replace_review_error(&e) {
                             let resolved_dest = if !dest_name.is_empty() {
                                 dest_name
@@ -393,6 +406,7 @@ impl MediaShackApp {
                                     trash_supported: !permanent_delete,
                                     trash_note: None,
                                     backup_scope_key: None,
+                                    backup_scope_request: backup_scope,
                                     dont_ask_again: false,
                                     scope_forever: false,
                                     close_detail_on_confirm: close_detail,
@@ -462,6 +476,7 @@ impl MediaShackApp {
                                     "Could not verify OS Trash support ({err}). Keep a backup, explicitly choose permanent deletion, retry check, or cancel."
                                 )),
                                 backup_scope_key: None,
+                                backup_scope_request: None,
                                 dont_ask_again: false,
                                 scope_forever: false,
                                 close_detail_on_confirm,
@@ -510,6 +525,7 @@ impl MediaShackApp {
                             trash_supported,
                             trash_note,
                             backup_scope_key,
+                            backup_scope_request: None,
                             dont_ask_again: false,
                             scope_forever: false,
                             close_detail_on_confirm,
@@ -1108,7 +1124,7 @@ impl MediaShackApp {
                                     let Some(m) = this.transcode.replace_larger_modal.take() else {
                                         return;
                                     };
-                                    this.execute_replace_original_for_job_with_review(
+                                    this.execute_replace_with_scoped_backup(
                                         &m.job_id,
                                         &m.src_name,
                                         m.dest_name,
@@ -1117,6 +1133,7 @@ impl MediaShackApp {
                                         m.permanent_delete,
                                         m.keep_backup,
                                         m.review_token,
+                                        m.backup_scope_request,
                                         m.close_detail_on_confirm,
                                         cx,
                                     );

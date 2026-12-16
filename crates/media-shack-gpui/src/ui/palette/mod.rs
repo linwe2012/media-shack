@@ -36,6 +36,7 @@ pub struct ReplaceLargerModalState {
     pub trash_supported: bool,
     pub trash_note: Option<String>,
     pub backup_scope_key: Option<String>,
+    pub backup_scope_request: Option<crate::models::ReplaceBackupRequest>,
     pub dont_ask_again: bool,
     /// `false` = this session, `true` = forever (persisted in Settings).
     pub scope_forever: bool,
