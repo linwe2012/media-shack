@@ -62,11 +62,15 @@
         job &&
         !detail.isMock &&
         !detail.isImage &&
+        !detail.origReplaced &&
         (detail.inQueueView ||
           job.status === 'encoding' ||
           job.status === 'completed' ||
           Boolean(job.staged_path))
     )
+  );
+  const origVideoStream = $derived(
+    job?.original_probe?.streams?.find((s) => s.codec_type === 'video') ?? null
   );
   const canOpenLiveDelta = $derived(Boolean(cmpAvail?.can_compare));
   const showDeltaView = $derived(showPreview && isDeltaRelevant && previewTabMode === 'delta');
@@ -797,11 +801,15 @@
         </div>
       {/if}
       <div class="muted tabular-nums" style:font-size="11px">
-        {formatBytes(job.input_bytes)} · {formatDuration(detail.duration)} · {detail.codec}{detail.bitrateMbps > 0 ? ` ${detail.bitrateMbps} Mbps` : ''}
+        {formatBytes(detail.origReplaced && detail.outputBytes > 0 ? detail.outputBytes : job.input_bytes)} · {formatDuration(detail.duration)} · {detail.codec}{detail.bitrateMbps > 0 ? ` ${detail.bitrateMbps} Mbps` : ''}{#if detail.origReplaced}<span class="badge ok" style="font-size:9.5px;padding:1px 6px;margin-left:4px;">Replaced</span>{/if}
       </div>
       {#if detail.outputBytes > 0}
         <div class="tabular-nums" style="font-size:11.5px;font-weight:600;" style:color={job.status === 'completed' ? 'var(--ok)' : 'var(--warn)'}>
-          {job.staged_path && job.status !== 'completed' ? 'Staged output' : (job.status === 'canceled' || job.status === 'below_savings_target') ? 'Previous / Est. output' : 'Output'}: {formatBytes(detail.outputBytes)} · {detail.ratio}{job.encode_elapsed_secs && job.encode_elapsed_secs > 0 ? ` · ${job.encode_elapsed_secs.toFixed(1)}s` : ''}
+          {#if detail.origReplaced}
+            {job.input_bytes > detail.outputBytes ? `Saved ${formatBytes(job.input_bytes - detail.outputBytes)}` : `Replaced output: ${formatBytes(detail.outputBytes)}`} · {detail.ratio}{job.encode_elapsed_secs && job.encode_elapsed_secs > 0 ? ` · ${job.encode_elapsed_secs.toFixed(1)}s` : ''}
+          {:else}
+            {job.staged_path && job.status !== 'completed' ? 'Staged output' : (job.status === 'canceled' || job.status === 'below_savings_target') ? 'Previous / Est. output' : 'Output'}: {formatBytes(detail.outputBytes)} · {detail.ratio}{job.encode_elapsed_secs && job.encode_elapsed_secs > 0 ? ` · ${job.encode_elapsed_secs.toFixed(1)}s` : ''}
+          {/if}
         </div>
       {/if}
       <div class="inline-row" style:gap="6px">
@@ -818,7 +826,21 @@
           {/if}
         </div>
         <div class="jd-action-groups">
-          {#if detail.canRevealOriginal || detail.canRevealOutput}
+          {#if detail.origReplaced}
+            <div class="jd-action-group">
+              <span class="jd-action-group-label">Files</span>
+              <div class="inline-row" style="gap:6px;flex-wrap:wrap;">
+                <button type="button" id="jd-reveal-output" class="btn btn-sm btn-secondary" title="Reveal replaced video file in file manager" onclick={detail.revealOutput}>
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+                  Reveal Video
+                </button>
+                <button type="button" id="jd-open-default-player" class="btn btn-sm btn-secondary" title="Open replaced video in default player" onclick={detail.openExternal}>
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+                  Open in Default Player
+                </button>
+              </div>
+            </div>
+          {:else if detail.canRevealOriginal || detail.canRevealOutput}
             <div class="jd-action-group">
               <span class="jd-action-group-label">Files</span>
               <div class="inline-row" style="gap:6px;flex-wrap:wrap;">
@@ -862,6 +884,21 @@
       </div>
     {/if}
 
+    {#if detail.origReplaced && (job.original_probe || job.original_source_path || job.input_bytes > 0)}
+      <div class="setup-card">
+        <div class="setup-card-head">
+          <span class="setup-kicker">Original Video (Replaced)</span>
+          <span class="badge" style="font-size:9.5px;padding:1px 6px;">Removed</span>
+        </div>
+        {#if job.original_source_path}
+          <div class="mono muted truncate" style="font-size:10.5px;margin-bottom:4px;" title={job.original_source_path}>{job.original_source_path}</div>
+        {/if}
+        <div class="muted tabular-nums" style="font-size:11px;">
+          {formatBytes(job.input_bytes)}{#if origVideoStream?.codec_name} · {origVideoStream.codec_name.toUpperCase()}{/if}{#if origVideoStream?.width && origVideoStream?.height} · {origVideoStream.width}×{origVideoStream.height}{/if}{#if job.original_probe?.format?.duration_secs} · {formatDuration(job.original_probe.format.duration_secs)}{/if}{#if job.original_probe?.format?.bit_rate} · {(job.original_probe.format.bit_rate / 1_000_000).toFixed(1)} Mbps{/if}
+        </div>
+      </div>
+    {/if}
+
     {#if detail.recoverable}
       <div class="setup-card" style="border-color:rgba(245,158,11,0.45);background:rgba(245,158,11,0.07);">
         <span class="setup-kicker">{job.error_stage === 'confirm_replace' ? 'Ready to Compare & Finalize' : 'Staged Output Preserved'}</span>
@@ -878,7 +915,7 @@
 
     <div class="setup-card">
       <div class="setup-card-head">
-        <span class="setup-kicker">Planned Output &amp; Pending Job Overrides</span>
+        <span class="setup-kicker">{detail.origReplaced ? 'Current Video Path' : 'Planned Output & Pending Job Overrides'}</span>
         {#if editable.includes(job.status)}
           <div class="inline-row" style="gap:8px;">
             <button type="button" id="jd-edit-job" class="btn-link" onclick={() => openJobEditor(job)}>
@@ -1085,6 +1122,8 @@
           <span class="setup-kicker">FFmpeg Command</span>
           {#if job.status === 'listed'}
             <span class="badge" style="font-size:9.5px;padding:1px 6px;">Live from Queue Setup</span>
+          {:else if detail.origReplaced}
+            <span class="badge" style="font-size:9.5px;padding:1px 6px;">Past encode</span>
           {/if}
         </span>
         {#if effectiveCommand}

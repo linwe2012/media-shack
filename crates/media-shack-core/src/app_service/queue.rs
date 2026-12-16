@@ -1075,6 +1075,8 @@ impl AppService {
                 status,
                 status_reason: needs_probe.then(|| "Computing media stats…".to_string()),
                 probe: fresh_probe,
+                original_probe: None,
+                original_source_path: None,
                 plan: recomputed_plan,
                 input_bytes,
                 output_bytes: None,

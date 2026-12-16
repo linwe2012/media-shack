@@ -1246,7 +1246,7 @@ impl MediaShackApp {
                 job.video_codec.as_str()
             },
             job.resolution_label(),
-            format_bytes_pub(job.input_bytes),
+            format_bytes_pub(job.effective_bytes()),
         );
 
         let jid_stage = job.id.clone();

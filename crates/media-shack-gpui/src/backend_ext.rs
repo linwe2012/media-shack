@@ -2168,6 +2168,8 @@ mod tests {
                 }],
                 chapters: Vec::new(),
             }),
+            original_probe: None,
+            original_source_path: None,
             plan: Some(TrackPlan {
                 tracks: Vec::new(),
                 issues: Vec::new(),

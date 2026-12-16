@@ -333,6 +333,7 @@ export function createSidebarController(ctx: AppContext): SidebarController {
       ratio: fmtRatio(job.input_bytes, outputBytes),
       isImage: isImagePath(job.source_path),
       isMock,
+      origReplaced,
       mediaUrl: jobMediaStreamUrl(job.id),
       inQueueView: ctx.activeEncodeSubView(ctx.activeQueue()) === "queue",
       queueRecipeKey: JSON.stringify({
@@ -343,7 +344,7 @@ export function createSidebarController(ctx: AppContext): SidebarController {
       openLiveDelta: () => ctx.openLivePreviewModal(job.id),
       getPoster: (retry) => ctx.getJobPosterForJob(job.id, retry),
       preparePreview: () => ctx.prepareInlinePreviewForJob(job.id),
-      openExternal: () => { void ctx.invoke("open_output_player", { path: job.source_path }).catch((error) => showToast(String(error), "warn")); },
+      openExternal: () => { void ctx.invoke("open_output_player", { path: origReplaced ? (job.destination_path || job.source_path) : job.source_path }).catch((error) => showToast(String(error), "warn")); },
       reloadProbe: () => { void ctx.reloadFfprobeData({ jobIds: [job.id], label: jobFileName(job) }); },
       forward: () => ctx.openForwardModal([job.id], job.status === "needs_attention" ? "repair" : "explore", "selected file", job.status === "completed"),
       resolve: () => { void ctx.openResolveStagedModal(job.id); },
@@ -522,19 +523,22 @@ export function createSidebarController(ctx: AppContext): SidebarController {
       const isImg = isImagePath(j.source_path);
       const isMock = String(j.source_path || "").startsWith("mock://");
       const info = jobVideoInfo(j);
+      const replaced = j.status === "completed" && (j.cleanup_outcome === "trashed" || j.destination_path === j.source_path);
+      const outB = knownJobOutputBytes(j);
+      const activePath = replaced ? (j.destination_path || j.source_path) : j.source_path;
       sidebarState.modeInspect = {
         mode: "edit",
         jobId: j.id,
         fileName: jobFileName(j),
-        sourcePath: j.source_path,
-        bytesLabel: fmtBytes(j.input_bytes),
+        sourcePath: activePath,
+        bytesLabel: fmtBytes(replaced && outB > 0 ? outB : j.input_bytes),
         isImage: isImg,
         isMock,
         mediaUrl: jobMediaStreamUrl(j.id),
         metaSummary: isImg ? "Image" : `${info.res} · ${info.codec} · ${fmtDuration(info.dur)}`,
         loadPoster: (jobId, retry) => ctx.getJobPosterForJob(jobId, retry),
         onOpenExternal: () => {
-          void ctx.invoke("open_output_player", { path: j.source_path }).catch((err) => showToast(String(err), "warn"));
+          void ctx.invoke("open_output_player", { path: activePath }).catch((err) => showToast(String(err), "warn"));
         },
       };
       return;
@@ -550,12 +554,15 @@ export function createSidebarController(ctx: AppContext): SidebarController {
       const isImg = isImagePath(j.source_path);
       const isMock = String(j.source_path || "").startsWith("mock://");
       const info = jobVideoInfo(j);
+      const replaced = j.status === "completed" && (j.cleanup_outcome === "trashed" || j.destination_path === j.source_path);
+      const outB = knownJobOutputBytes(j);
+      const activePath = replaced ? (j.destination_path || j.source_path) : j.source_path;
       sidebarState.modeInspect = {
         mode: "organize",
         jobId: j.id,
         fileName: jobFileName(j),
-        sourcePath: j.source_path,
-        bytesLabel: fmtBytes(j.input_bytes),
+        sourcePath: activePath,
+        bytesLabel: fmtBytes(replaced && outB > 0 ? outB : j.input_bytes),
         isImage: isImg,
         isMock,
         mediaUrl: jobMediaStreamUrl(j.id),
@@ -563,7 +570,7 @@ export function createSidebarController(ctx: AppContext): SidebarController {
         tags,
         loadPoster: (jobId, retry) => ctx.getJobPosterForJob(jobId, retry),
         onOpenExternal: () => {
-          void ctx.invoke("open_output_player", { path: j.source_path }).catch((err) => showToast(String(err), "warn"));
+          void ctx.invoke("open_output_player", { path: activePath }).catch((err) => showToast(String(err), "warn"));
         },
         onUntag: (tagName) => {
           void (async () => {

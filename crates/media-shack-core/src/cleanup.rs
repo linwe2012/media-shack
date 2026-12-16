@@ -2470,6 +2470,8 @@ mod tests {
             status: JobStatus::Completed,
             status_reason: None,
             probe: None,
+            original_probe: None,
+            original_source_path: None,
             plan: None,
             input_bytes: 1024,
             output_bytes: Some(512),

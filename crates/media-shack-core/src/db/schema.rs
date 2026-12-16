@@ -657,6 +657,8 @@ impl Database {
             ("video_height", "INTEGER"),
             ("duration_secs", "REAL"),
             ("bitrate_bps", "INTEGER"),
+            ("original_probe_json", "TEXT"),
+            ("original_source_path", "TEXT"),
         ] {
             let has_col: i64 = conn
                 .query_row(

@@ -107,6 +107,8 @@ export interface JobRecord {
   status: JobStatus;
   status_reason: string | null;
   probe: ProbeResult | null;
+  original_probe?: ProbeResult | null;
+  original_source_path?: string | null;
   plan: TrackPlan | null;
   input_bytes: number;
   output_bytes: number | null;

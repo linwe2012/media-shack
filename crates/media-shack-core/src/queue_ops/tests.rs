@@ -88,6 +88,8 @@ fn seed_job(db: &Database, dir: &Path, qid: &str, name: &str, status: JobStatus)
             }],
             chapters: Vec::new(),
         }),
+        original_probe: None,
+        original_source_path: None,
         plan: None,
         input_bytes: 34,
         output_bytes: None,

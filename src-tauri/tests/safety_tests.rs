@@ -77,6 +77,8 @@ fn make_job(
         status,
         status_reason: None,
         probe: None,
+        original_probe: None,
+        original_source_path: None,
         plan: None,
         input_bytes: size,
         output_bytes: None,

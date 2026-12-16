@@ -41,21 +41,6 @@ impl QueueRowMenuEntry {
         }
     }
 
-    fn action_disabled(
-        id: impl Into<String>,
-        label: impl Into<String>,
-        danger: bool,
-        disabled: bool,
-        disabled_reason: Option<String>,
-    ) -> Self {
-        Self::Action {
-            id: id.into(),
-            label: label.into(),
-            danger,
-            disabled,
-            disabled_reason,
-        }
-    }
 }
 
 impl MediaShackApp {
@@ -264,7 +249,11 @@ impl MediaShackApp {
             if job.status == JobStatus::Completed && !job.destination_path.is_empty() {
                 entries.push(QueueRowMenuEntry::action(
                     "reveal-output",
-                    "Reveal Output",
+                    if is_self_replaced {
+                        "Reveal Video"
+                    } else {
+                        "Reveal Output"
+                    },
                     false,
                 ));
             } else if has_staged_partial {
@@ -279,15 +268,21 @@ impl MediaShackApp {
                 "Copy File Name",
                 false,
             ));
-            entries.push(QueueRowMenuEntry::action(
-                "copy-source-path",
-                "Copy Source Path",
-                false,
-            ));
+            if !is_self_replaced {
+                entries.push(QueueRowMenuEntry::action(
+                    "copy-source-path",
+                    "Copy Source Path",
+                    false,
+                ));
+            }
             if !job.destination_path.is_empty() {
                 entries.push(QueueRowMenuEntry::action(
                     "copy-output-path",
-                    "Copy Output Path",
+                    if is_self_replaced {
+                        "Copy Video Path"
+                    } else {
+                        "Copy Output Path"
+                    },
                     false,
                 ));
             }
@@ -322,31 +317,16 @@ impl MediaShackApp {
             ));
         }
 
-        if !is_mock && !is_busy {
-            if !is_source_replaced {
-                entries.push(QueueRowMenuEntry::action(
-                    "rename-source",
-                    "Rename Source Video…",
-                    false,
-                ));
-            }
-            let disabled_reason = if let Some((rid, rank)) = replaced_sibling {
-                if rid != &job.id {
-                    Some(format!("Already replaced by #{rank}"))
-                } else {
-                    Some("Already replaced".to_string())
-                }
-            } else if is_source_replaced {
-                Some("Already replaced".to_string())
-            } else {
-                None
-            };
-            entries.push(QueueRowMenuEntry::action_disabled(
+        if !is_mock && !is_busy && !is_source_replaced {
+            entries.push(QueueRowMenuEntry::action(
+                "rename-source",
+                "Rename Source Video…",
+                false,
+            ));
+            entries.push(QueueRowMenuEntry::action(
                 "delete-source",
                 "Delete Source Video…",
                 true,
-                is_source_replaced,
-                disabled_reason,
             ));
         }
 

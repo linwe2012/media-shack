@@ -1768,10 +1768,23 @@ impl Scheduler {
         replaced_original: bool,
     ) {
         self.invalidate_volume_info_cache();
+        let old_source_path = job.source_path.clone();
+        let final_dest_str = final_dest.to_string_lossy().to_string();
         job.status = JobStatus::Completed;
-        job.destination_path = final_dest.to_string_lossy().to_string();
+        job.destination_path = final_dest_str.clone();
         job.output_bytes = Some(output_bytes);
+        let new_fp = if replaced_original {
+            capture_file_identity(final_dest).ok()
+        } else {
+            crate::platform::common::capture_paired_file_identity(final_dest).ok()
+        };
         if replaced_original {
+            if job.original_source_path.is_none() {
+                job.original_source_path = Some(old_source_path.clone());
+            }
+            if job.original_probe.is_none() {
+                job.original_probe = job.probe.clone();
+            }
             if let Some(mut new_probe) = ffprobe_path.and_then(|fp| probe_file(fp, final_dest).ok())
             {
                 if new_probe.format.duration_secs.is_none() {
@@ -1780,12 +1793,17 @@ impl Scheduler {
                 }
                 job.probe = Some(new_probe);
             }
+            job.source_path = final_dest_str;
+            if let Some(new_name) = final_dest.file_name().and_then(|n| n.to_str()) {
+                let rel_p = Path::new(&job.source_rel_path);
+                job.source_rel_path = match rel_p.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    Some(parent) => parent.join(new_name).to_string_lossy().replace('\\', "/"),
+                    None => new_name.to_string(),
+                };
+            }
+            job.source_fingerprint = new_fp.clone();
         }
-        job.output_fingerprint = if replaced_original {
-            capture_file_identity(final_dest).ok()
-        } else {
-            crate::platform::common::capture_paired_file_identity(final_dest).ok()
-        };
+        job.output_fingerprint = new_fp;
         job.full_decode_verified = full_decode_verified;
         job.error_stage = None;
         job.error_message = None;
@@ -1819,13 +1837,30 @@ impl Scheduler {
         });
         let _ = crate::catalog::register_derived_file(
             &self.db,
-            &job.source_path,
+            &old_source_path,
             final_dest,
             rel_type,
             details,
             true,
             ffprobe_path,
         );
+
+        if replaced_original {
+            crate::cache::purge_owner(&self.db, "source", &old_source_path);
+            if let Some(fp) = job.output_fingerprint.as_ref() {
+                if let Err(e) = crate::catalog::rebind_replaced_catalog_location(
+                    &self.db,
+                    Path::new(&old_source_path),
+                    final_dest,
+                    fp,
+                ) {
+                    eprintln!(
+                        "[scheduler::dispatch] rebind_replaced_catalog_location failed for {}: {e}",
+                        final_dest.display()
+                    );
+                }
+            }
+        }
 
         if !replaced_original && job.cleanup_policy == CleanupPolicy::TrashAfterEachFile {
             let _guard = self.cleanup_lock.lock();
@@ -2557,6 +2592,8 @@ mod duplicate_reuse_tests {
             status,
             status_reason: None,
             probe: None,
+            original_probe: None,
+            original_source_path: None,
             plan: Some(make_ready_plan()),
             input_bytes: fp.size_bytes,
             output_bytes: None,
@@ -3249,6 +3286,8 @@ mod queue_blocking_tests {
             status,
             status_reason: None,
             probe: None,
+            original_probe: None,
+            original_source_path: None,
             plan: Some(make_ready_plan()),
             input_bytes: 1024,
             output_bytes: None,

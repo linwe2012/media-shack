@@ -174,6 +174,8 @@ pub async fn create_mock_organize_stress_tab(
                 status: JobStatus::Listed,
                 status_reason: None,
                 probe: Some(probe),
+                original_probe: None,
+                original_source_path: None,
                 plan: None,
                 input_bytes,
                 output_bytes: None,

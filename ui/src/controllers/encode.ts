@@ -2368,7 +2368,7 @@ export function createEncodeController(ctx: AppContext) {
       }
       if (job.source_path && !job.source_path.startsWith("mock://")) {
         // Show and Reveal Original open different targets except after an in-place replacement.
-        if (job.status !== "completed" || job.destination_path !== job.source_path) {
+        if (!isReplaced && (job.status !== "completed" || job.destination_path !== job.source_path)) {
           actions.push({ id: "reveal-source", label: "Reveal Original", title: "Reveal original source file in file manager", className: "btn btn-ghost btn-sm row-finder-btn" });
         }
         if (!["probing", "encoding", "verifying", "publishing"].includes(job.status)) {

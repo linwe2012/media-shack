@@ -1767,6 +1767,8 @@ mod tests {
             status,
             status_reason: Some("historical reason".to_string()),
             probe: None,
+            original_probe: None,
+            original_source_path: None,
             plan: None,
             input_bytes: 123,
             output_bytes: Some(42),

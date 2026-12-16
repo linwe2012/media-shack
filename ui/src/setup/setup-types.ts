@@ -48,6 +48,7 @@ export interface JobDetailsView {
   ratio: string;
   isImage: boolean;
   isMock: boolean;
+  origReplaced: boolean;
   mediaUrl: string;
   inQueueView: boolean;
   queueRecipeKey: string;

@@ -329,6 +329,7 @@ impl MediaShackApp {
         };
 
         let show_delta_card = active_mode == TabType::Encode
+            && !job.is_replaced
             && (self.transcode.queue_view_active
                 || self.preview.inline_compare.can_compare
                 || job.status == JobStatus::Encoding);
@@ -437,12 +438,32 @@ impl MediaShackApp {
                             ),
                     )
                 })
-                .child(div().text_xs().text_color(Palette::text()).child(format!(
-                    "{codec_str} · {} · {} · {}",
-                    job.resolution_label(),
-                    format_bitrate(job.bitrate_mbps()),
-                    format_bytes(job.input_bytes),
-                ))),
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .flex_wrap()
+                        .child(div().text_xs().text_color(Palette::text()).child(format!(
+                            "{codec_str} · {} · {} · {}",
+                            job.resolution_label(),
+                            format_bitrate(job.bitrate_mbps()),
+                            format_bytes(job.effective_bytes()),
+                        )))
+                        .when(job.is_replaced, |d| {
+                            d.child(
+                                div()
+                                    .px_1p5()
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(Palette::ok_soft())
+                                    .text_color(Palette::ok())
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child("Replaced"),
+                            )
+                        }),
+                ),
         );
 
         if active_mode == TabType::Organize {

@@ -941,7 +941,7 @@ impl MediaShackApp {
             j.status == JobStatus::Completed
                 && (j.cleanup_outcome == CleanupOutcome::Trashed
                     || j.destination_path == j.source_path)
-        });
+        }) || row.is_replaced;
         let can_reveal_original =
             !source_path.is_empty() && !source_path.starts_with("mock://") && !orig_replaced;
         let output_reveal_path: Option<String> = full_job.and_then(|j| {
@@ -1098,42 +1098,44 @@ impl MediaShackApp {
         let mut inspect_btns: Vec<AnyElement> = Vec::new();
         let mut files_source_btns: Vec<AnyElement> = Vec::new();
         if !source_path.starts_with("mock://") {
-            let jid_s = job_id.clone();
-            let jid_c = job_id.clone();
             let jid_pr = job_id.clone();
             let qid_pr = row.queue_id.clone();
-            inspect_btns.push(
-                detail_pill_btn(
-                    "jd-sample",
-                    IconName::Sparkles,
-                    "15s Sample",
-                    false,
-                    cx.listener(move |this, _, _, cx| {
-                        match this.backend.request_sample_preview(&jid_s, Some(0.0)) {
-                            Ok(st) => {
-                                this.preview.compare_state.sample_state = Some(st);
-                                this.preview.preview_compare_open = true;
-                                this.start_sample_poll_timer(&jid_s, cx);
+            if !orig_replaced {
+                let jid_s = job_id.clone();
+                let jid_c = job_id.clone();
+                inspect_btns.push(
+                    detail_pill_btn(
+                        "jd-sample",
+                        IconName::Sparkles,
+                        "15s Sample",
+                        false,
+                        cx.listener(move |this, _, _, cx| {
+                            match this.backend.request_sample_preview(&jid_s, Some(0.0)) {
+                                Ok(st) => {
+                                    this.preview.compare_state.sample_state = Some(st);
+                                    this.preview.preview_compare_open = true;
+                                    this.start_sample_poll_timer(&jid_s, cx);
+                                }
+                                Err(err) => this.set_error(err),
                             }
-                            Err(err) => this.set_error(err),
-                        }
-                        cx.notify();
-                    }),
-                )
-                .into_any_element(),
-            );
-            inspect_btns.push(
-                detail_pill_btn(
-                    "jd-compare",
-                    IconName::Columns2,
-                    "Live Delta Window",
-                    false,
-                    cx.listener(move |this, _, _, cx| {
-                        this.open_preview_compare_for_job(&jid_c, cx);
-                    }),
-                )
-                .into_any_element(),
-            );
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element(),
+                );
+                inspect_btns.push(
+                    detail_pill_btn(
+                        "jd-compare",
+                        IconName::Columns2,
+                        "Live Delta Window",
+                        false,
+                        cx.listener(move |this, _, _, cx| {
+                            this.open_preview_compare_for_job(&jid_c, cx);
+                        }),
+                    )
+                    .into_any_element(),
+                );
+            }
             inspect_btns.push(
                 detail_pill_btn(
                     "jd-reprobe",
@@ -1147,40 +1149,79 @@ impl MediaShackApp {
                 .into_any_element(),
             );
 
-            if can_reveal_original {
-                let sp_rev = source_path.clone();
-                files_source_btns.push(
-                    detail_pill_btn(
-                        "jd-reveal-original",
-                        IconName::FolderOpen,
-                        "Reveal Original",
-                        false,
-                        cx.listener(move |this, _, _, cx| {
-                            if let Err(err) = this.backend.reveal_output(&sp_rev) {
-                                this.set_error(err);
-                            }
-                            cx.notify();
-                        }),
-                    )
-                    .into_any_element(),
-                );
-            }
-            if let Some(out_path) = output_reveal_path.clone() {
-                files_source_btns.push(
-                    detail_pill_btn(
-                        "jd-reveal-output",
-                        IconName::ExternalLink,
-                        "Reveal Output",
-                        false,
-                        cx.listener(move |this, _, _, cx| {
-                            if let Err(err) = this.backend.reveal_output(&out_path) {
-                                this.set_error(err);
-                            }
-                            cx.notify();
-                        }),
-                    )
-                    .into_any_element(),
-                );
+            if orig_replaced {
+                if let Some(out_path) = output_reveal_path
+                    .clone()
+                    .or_else(|| (!source_path.is_empty()).then(|| source_path.clone()))
+                {
+                    let open_path = out_path.clone();
+                    files_source_btns.push(
+                        detail_pill_btn(
+                            "jd-reveal-output",
+                            IconName::FolderOpen,
+                            "Reveal Video",
+                            false,
+                            cx.listener(move |this, _, _, cx| {
+                                if let Err(err) = this.backend.reveal_output(&out_path) {
+                                    this.set_error(err);
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .into_any_element(),
+                    );
+                    files_source_btns.push(
+                        detail_pill_btn(
+                            "jd-open-default-player",
+                            IconName::ExternalLink,
+                            "Open in Default Player",
+                            false,
+                            cx.listener(move |this, _, _, cx| {
+                                if let Err(err) = this.backend.open_in_default_player(&open_path) {
+                                    this.set_error(err);
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .into_any_element(),
+                    );
+                }
+            } else {
+                if can_reveal_original {
+                    let sp_rev = source_path.clone();
+                    files_source_btns.push(
+                        detail_pill_btn(
+                            "jd-reveal-original",
+                            IconName::FolderOpen,
+                            "Reveal Original",
+                            false,
+                            cx.listener(move |this, _, _, cx| {
+                                if let Err(err) = this.backend.reveal_output(&sp_rev) {
+                                    this.set_error(err);
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .into_any_element(),
+                    );
+                }
+                if let Some(out_path) = output_reveal_path.clone() {
+                    files_source_btns.push(
+                        detail_pill_btn(
+                            "jd-reveal-output",
+                            IconName::ExternalLink,
+                            "Reveal Output",
+                            false,
+                            cx.listener(move |this, _, _, cx| {
+                                if let Err(err) = this.backend.reveal_output(&out_path) {
+                                    this.set_error(err);
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .into_any_element(),
+                    );
+                }
             }
             if !orig_replaced
                 && !matches!(
@@ -1750,6 +1791,90 @@ impl MediaShackApp {
                 .into_any_element(),
         );
 
+        // 1b. Archived Original Video (Replaced) read-only card
+        if orig_replaced {
+            if let Some(j) = full_job {
+                if j.original_probe.is_some()
+                    || j.original_source_path.is_some()
+                    || j.input_bytes > 0
+                {
+                    let mut orig_parts = vec![format_bytes_pub(j.input_bytes)];
+                    if let Some(ref p) = j.original_probe {
+                        if let Some(vs) = p.streams.iter().find(|s| s.codec_type == "video") {
+                            if let Some(ref codec) = vs.codec_name {
+                                orig_parts.push(codec.to_ascii_uppercase());
+                            }
+                            if let (Some(w), Some(h)) = (vs.width, vs.height) {
+                                orig_parts.push(format!("{w}×{h}"));
+                            }
+                        }
+                        if p.format.duration_secs > 0.0 {
+                            orig_parts.push(format_duration_pub(p.format.duration_secs));
+                        }
+                        if let Some(br) = p.format.bit_rate {
+                            if br > 0 {
+                                orig_parts.push(format!("{:.1} Mbps", br as f64 / 1_000_000.0));
+                            }
+                        }
+                    }
+                    let orig_meta_line = orig_parts.join(" · ");
+                    let orig_path_opt = j.original_source_path.clone();
+                    cards.push(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .p(px(12.0))
+                            .rounded(px(10.0))
+                            .bg(Palette::surface())
+                            .border_1()
+                            .border_color(Palette::border())
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Palette::text())
+                                            .child("Original Video (Replaced)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(1.0))
+                                            .rounded_full()
+                                            .bg(Palette::border())
+                                            .text_size(px(9.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(Palette::muted())
+                                            .child("Removed"),
+                                    ),
+                            )
+                            .when_some(orig_path_opt, |d, p| {
+                                d.child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(Palette::muted())
+                                        .truncate()
+                                        .child(p),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(Palette::muted())
+                                    .child(orig_meta_line),
+                            )
+                            .into_any_element(),
+                    );
+                }
+            }
+        }
+
         // 2. Real 6-Frame Storyboard Card
         let story_key = full_job.map(storyboard_revision_key).unwrap_or_else(|| source_path.clone());
         let cached_frames = self
@@ -1950,6 +2075,19 @@ impl MediaShackApp {
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(Palette::accent_text())
                                                 .child("Live"),
+                                        )
+                                    })
+                                    .when(orig_replaced && !is_live_plan, |d| {
+                                        d.child(
+                                            div()
+                                                .px(px(5.0))
+                                                .py(px(1.0))
+                                                .rounded_full()
+                                                .bg(Palette::border())
+                                                .text_size(px(9.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(Palette::muted())
+                                                .child("Past encode"),
                                         )
                                     }),
                             )
@@ -2398,6 +2536,8 @@ mod tests {
             status: JobStatus::NeedsAttention,
             status_reason: None,
             probe: None,
+            original_probe: None,
+            original_source_path: None,
             plan: None,
             input_bytes: 1000,
             output_bytes: None,

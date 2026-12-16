@@ -1076,6 +1076,10 @@ pub struct JobRecord {
     pub status: JobStatus,
     pub status_reason: Option<String>,
     pub probe: Option<ProbeResult>,
+    #[serde(default)]
+    pub original_probe: Option<ProbeResult>,
+    #[serde(default)]
+    pub original_source_path: Option<String>,
     pub plan: Option<TrackPlan>,
     pub input_bytes: u64,
     pub output_bytes: Option<u64>,

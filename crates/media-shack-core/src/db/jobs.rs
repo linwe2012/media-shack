@@ -34,7 +34,8 @@ const JOB_SELECT: &str =
                    AND NOT EXISTS (SELECT 1 FROM publish_intents pi
                                    WHERE pi.job_id = jobs.id AND pi.attempt_id = ja.attempt_id))
             ) AS active_staged_path,
-            NULL AS active_staged_size, min_savings_mb, encode_elapsed_secs
+            NULL AS active_staged_size, min_savings_mb, encode_elapsed_secs,
+            original_probe_json, original_source_path
      FROM jobs";
 
 // Narrow by the indexed candidate paths before resolving the live receipt.
@@ -236,7 +237,9 @@ impl Database {
                         NULL AS active_staged_path,
                         NULL AS active_staged_size,
                         min_savings_mb,
-                        encode_elapsed_secs
+                        encode_elapsed_secs,
+                        original_probe_json,
+                        original_source_path
                  FROM jobs
                  WHERE LOWER(source_path) IN ({placeholders})"
             );
@@ -268,7 +271,9 @@ impl Database {
                         NULL AS active_staged_path,
                         NULL AS active_staged_size,
                         min_savings_mb,
-                        encode_elapsed_secs
+                        encode_elapsed_secs,
+                        original_probe_json,
+                        original_source_path
                  FROM jobs
                  WHERE source_fingerprint_json IS NOT NULL
                    AND json_extract(source_fingerprint_json, '$.file_id') IN ({placeholders})"
@@ -306,7 +311,9 @@ impl Database {
                         NULL AS active_staged_path,
                         NULL AS active_staged_size,
                         min_savings_mb,
-                        encode_elapsed_secs
+                        encode_elapsed_secs,
+                        original_probe_json,
+                        original_source_path
                  FROM jobs
                  WHERE queue_id = ?1 AND status IN ('ready', 'queued')
                  ORDER BY position ASC, created_at ASC, id ASC",
@@ -892,6 +899,8 @@ impl Database {
                 let staged_raw: Option<String> = r.get(36)?;
                 let min_savings_mb: f64 = r.get::<_, Option<f64>>(38)?.unwrap_or(0.0);
                 let encode_elapsed_secs: Option<f64> = r.get(39)?;
+                let orig_probe_s: Option<String> = r.get(40)?;
+                let original_source_path: Option<String> = r.get(41)?;
                 let staged_fs_len = staged_raw.as_deref().and_then(|p| {
                     std::fs::metadata(p)
                         .ok()
@@ -926,6 +935,8 @@ impl Database {
                     status: JobStatus::from_str(&st_s),
                     status_reason: r.get(13)?,
                     probe: probe_s.and_then(|s| serde_json::from_str(&s).ok()),
+                    original_probe: orig_probe_s.and_then(|s| serde_json::from_str(&s).ok()),
+                    original_source_path,
                     plan: plan_s.and_then(|s| serde_json::from_str(&s).ok()),
                     input_bytes: r.get::<_, i64>(16)? as u64,
                     output_bytes: r.get::<_, Option<i64>>(17)?.map(|v| v as u64),
@@ -977,6 +988,12 @@ impl Database {
             .map(serde_json::to_string)
             .transpose()
             .map_err(|e| e.to_string())?;
+        let orig_probe_s = j
+            .original_probe
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| e.to_string())?;
         let plan_s = j
             .plan
             .as_ref()
@@ -1001,14 +1018,16 @@ impl Database {
                 cleanup_error, consent_id, full_decode_verified, min_savings_enabled,
                 min_savings_pct, min_savings_mb, tool_versions, current_attempt_id, encode_elapsed_secs, created_at,
                 updated_at, completed_at, output_fingerprint_json,
-                video_codec, video_width, video_height, duration_secs, bitrate_bps
+                video_codec, video_width, video_height, duration_secs, bitrate_bps,
+                original_probe_json, original_source_path
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
                 ?11, ?12,
                 ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22,
                 ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32,
                 ?33, ?34, ?35, ?36, ?37, ?38,
-                ?39, ?40, ?41, ?42, ?43
+                ?39, ?40, ?41, ?42, ?43,
+                ?44, ?45
             )
             ON CONFLICT(id) DO UPDATE SET
                 queue_id = excluded.queue_id,
@@ -1051,7 +1070,9 @@ impl Database {
                 video_width = excluded.video_width,
                 video_height = excluded.video_height,
                 duration_secs = excluded.duration_secs,
-                bitrate_bps = excluded.bitrate_bps",
+                bitrate_bps = excluded.bitrate_bps,
+                original_probe_json = excluded.original_probe_json,
+                original_source_path = excluded.original_source_path",
             params![
                 j.id,
                 j.queue_id,
@@ -1096,6 +1117,8 @@ impl Database {
                 video_height,
                 duration_secs,
                 bitrate_bps,
+                orig_probe_s,
+                j.original_source_path,
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -1324,14 +1347,16 @@ impl Database {
                         cleanup_error, consent_id, full_decode_verified, min_savings_enabled,
                         min_savings_pct, min_savings_mb, tool_versions, current_attempt_id, encode_elapsed_secs, created_at,
                         updated_at, completed_at, output_fingerprint_json,
-                        video_codec, video_width, video_height, duration_secs, bitrate_bps
+                        video_codec, video_width, video_height, duration_secs, bitrate_bps,
+                        original_probe_json, original_source_path
                     ) VALUES (
                         ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
                         ?11, ?12,
                         ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22,
                         ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32,
                         ?33, ?34, ?35, ?36, ?37, ?38,
-                        ?39, ?40, ?41, ?42, ?43
+                        ?39, ?40, ?41, ?42, ?43,
+                        ?44, ?45
                     )
                     ON CONFLICT(id) DO UPDATE SET
                         queue_id = excluded.queue_id,
@@ -1374,7 +1399,9 @@ impl Database {
                         video_width = excluded.video_width,
                         video_height = excluded.video_height,
                         duration_secs = excluded.duration_secs,
-                        bitrate_bps = excluded.bitrate_bps",
+                        bitrate_bps = excluded.bitrate_bps,
+                        original_probe_json = excluded.original_probe_json,
+                        original_source_path = excluded.original_source_path",
                 )
                 .map_err(|e| e.to_string())?;
             for j in jobs {
@@ -1396,6 +1423,12 @@ impl Database {
                 let ov_s = serde_json::to_string(&j.compat_overrides).map_err(|e| e.to_string())?;
                 let probe_s = j
                     .probe
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()
+                    .map_err(|e| e.to_string())?;
+                let orig_probe_s = j
+                    .original_probe
                     .as_ref()
                     .map(serde_json::to_string)
                     .transpose()
@@ -1454,6 +1487,8 @@ impl Database {
                     video_height,
                     duration_secs,
                     bitrate_bps,
+                    orig_probe_s,
+                    j.original_source_path,
                 ])
                 .map_err(|e| e.to_string())?;
             }
@@ -1873,6 +1908,8 @@ mod media_path_tests {
             status: JobStatus::Completed,
             status_reason: None,
             probe: None,
+            original_probe: None,
+            original_source_path: None,
             plan: None,
             input_bytes: 1024,
             output_bytes: Some(512),

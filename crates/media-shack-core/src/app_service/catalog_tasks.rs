@@ -574,6 +574,8 @@ impl AppService {
                 status,
                 status_reason: None,
                 probe,
+                original_probe: None,
+                original_source_path: None,
                 plan,
                 input_bytes: entry.size_bytes,
                 output_bytes: None,

@@ -1240,6 +1240,15 @@ pub(crate) fn replace_selected_output_with_progress(
         }
     };
 
+    // Archive original metadata before promoting the replaced file to primary.
+    if !keep_backup {
+        if job.original_source_path.is_none() {
+            job.original_source_path = Some(src_p.to_string_lossy().to_string());
+        }
+        if job.original_probe.is_none() {
+            job.original_probe = job.probe.clone();
+        }
+    }
     // The selected output is now the current source too. Rebinding this row keeps
     // all variants grouped under the current on-disk file without requiring a rescan.
     job.source_path = new_dest_str.clone();
@@ -1263,7 +1272,7 @@ pub(crate) fn replace_selected_output_with_progress(
     };
     job.cleanup_error = None;
     job.probe = merge_probe(job.probe.take());
-    job.plan = None;
+    // Keep job.plan intact so the historical FFmpeg command remains visible.
     job.output_bytes = Some(out_bytes);
     job.output_fingerprint = new_out_fp.clone();
     job.status_reason = Some(if missing {
@@ -2320,7 +2329,9 @@ pub fn rename_job_source_in_scheduler(
         return Err(format!("Could not save the rename ({e}). The original name was restored."));
     }
 
-    let _ = crate::catalog::rebind_replaced_catalog_location(db, &src_p, &new_path, &src_fp);
+    if let Err(e) = crate::catalog::rebind_replaced_catalog_location(db, &src_p, &new_path, &src_fp) {
+        eprintln!("[media-shack] rebind_replaced_catalog_location failed for {}: {e}", new_path.display());
+    }
     crate::cache::purge_owner(db, "source", &old_src_str);
     sched.previews.mark_sample_stale_if_matching(&job.id);
     sched.emit_snapshot_changed();
@@ -2458,7 +2469,9 @@ pub fn delete_job_sources_in_scheduler(
                 q.is_running = false;
                 q.pause_after_current = false;
                 q.waiting_reason = None;
-                let _ = db.upsert_queue(&q);
+                if let Err(e) = db.upsert_queue(&q) {
+                    eprintln!("[media-shack] upsert_queue failed for {}: {e}", q.id);
+                }
             }
         }
     }

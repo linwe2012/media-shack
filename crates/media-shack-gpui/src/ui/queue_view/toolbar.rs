@@ -56,6 +56,8 @@ mod large_queue_render_benchmark {
             status: JobStatus::Queued,
             status_reason: None,
             probe: None,
+            original_probe: None,
+            original_source_path: None,
             plan: None,
             input_bytes: 1_000_000,
             output_bytes: None,

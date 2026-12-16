@@ -1179,7 +1179,8 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
           overflowActions.push({ id: "reveal-source", label: "Reveal Original", title: "Reveal original source file in file manager", className: "btn btn-sm btn-ghost" });
         }
         if (job.destination_path && !job.source_path?.startsWith("mock://")) {
-          overflowActions.push({ id: "show", label: "Reveal Output", title: "Reveal encoded output file in file manager", className: "btn btn-sm btn-ghost" });
+          const isSelfReplaced = job.cleanup_outcome === "trashed" || job.output_mode === "replace_original" || job.destination_path === job.source_path;
+          overflowActions.push({ id: "show", label: isSelfReplaced ? "Reveal Video" : "Reveal Output", title: isSelfReplaced ? "Reveal replaced video in file manager" : "Reveal encoded output file in file manager", className: "btn btn-sm btn-ghost" });
         }
         overflowActions.push({
           id: "requeue",
@@ -1221,20 +1222,14 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
         const isSourceReplaced = isSelfReplaced || Boolean(replacedSibling);
         if (!isSourceReplaced) {
           overflowActions.push({ id: "rename-source", label: "Rename Source Video…", title: "Rename the source video file on disk (F2)", className: "btn btn-sm btn-ghost" });
+          overflowActions.push({
+            id: "delete-source",
+            label: "Delete Source Video…",
+            title: "Move source video to Trash or permanently delete from disk",
+            className: "btn btn-sm btn-danger-outline",
+            danger: true,
+          });
         }
-        const deleteSourceTitle = replacedSibling && replacedSibling.jobId !== job.id
-          ? `Disabled: source video was already replaced by #${replacedSibling.rank}`
-          : isSourceReplaced
-            ? "Disabled: source video was already replaced"
-            : "Move source video to Trash or permanently delete from disk";
-        overflowActions.push({
-          id: "delete-source",
-          label: "Delete Source Video…",
-          title: deleteSourceTitle,
-          className: "btn btn-sm btn-danger-outline",
-          danger: true,
-          disabled: isSourceReplaced,
-        });
       }
 
       const presetOverflowItems: QueuePageRow["actions"] = [];
