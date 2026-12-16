@@ -256,7 +256,7 @@ impl MediaShackApp {
         {
             self.library_ui.selected_file_keys()
         } else {
-            self.library_ui.active_location = location_id;
+            self.library_ui.active_location = location_id.clone();
             self.library_ui.active_key = Some(file_key.clone());
             self.library_ui.active_detail = None;
             let backend = self.backend.clone();
@@ -268,9 +268,15 @@ impl MediaShackApp {
                     .spawn(async move { backend.catalog_get_asset_detail(&fk_bg) })
                     .await;
                 let _ = this.update(cx, |app, cx| {
-                    if app.library_ui.active_key.as_deref() == Some(fk_check.as_str()) {
+                    if app.library_ui.active_key.as_deref() == Some(fk_check.as_str())
+                        && app.library_ui.active_location == location_id
+                    {
                         match res {
-                            Ok(detail) => app.library_ui.active_detail = Some(detail),
+                            Ok(detail) => {
+                                app.library_ui.active_detail = Some(crate::ui::library_view::LibraryUiState::detail_at_location(
+                                    detail, location_id.as_deref(),
+                                ));
+                            }
                             Err(e) => app.set_error(format!("Failed to load library item details: {e}")),
                         }
                         cx.notify();

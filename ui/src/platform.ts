@@ -890,6 +890,18 @@ export function startPlatform() {
     try {
       const detail = await invoke<AssetDetail>("catalog_get_asset_detail", { fileKey });
       if (seq !== inspectorLoadSeq) return;
+      const rowKey = state.activeRowKey;
+      const row = rowKey && (state.selectedRows.get(rowKey)
+        ?? libraryViewItems().find((item) => libraryRowKey(item) === rowKey));
+      if (row && row.file_key === fileKey) {
+        // Asset metadata is shared; the displayed locator and Reveal/Play
+        // still belong to the exact row the user selected.
+        Object.assign(detail.entry, {
+          location_id: row.location_id, root_id: row.root_id,
+          path: row.path, filename: row.filename, parent_dir: row.parent_dir,
+          extension: row.extension, is_online: row.is_online,
+        });
+      }
       const e = detail.entry;
       platformUi.inspector = {
         detail,

@@ -105,6 +105,19 @@ impl LibraryUiState {
 }
 
 impl LibraryUiState {
+    pub(in crate::ui) fn detail_at_location(mut detail: AssetDetail, id: Option<&str>) -> AssetDetail {
+        if let Some(location) = detail.locations.iter().find(|loc| id == Some(loc.location_id.as_str())) {
+            detail.entry.location_id.clone_from(&location.location_id);
+            detail.entry.root_id.clone_from(&location.root_id);
+            detail.entry.path.clone_from(&location.path);
+            detail.entry.filename.clone_from(&location.filename);
+            detail.entry.parent_dir.clone_from(&location.parent_dir);
+            detail.entry.extension.clone_from(&location.extension);
+            detail.entry.is_online = location.is_online;
+        }
+        detail
+    }
+
     pub(in crate::ui) fn selected_file_keys(&self) -> Vec<String> {
         self.selected_keys.iter()
             .filter_map(|loc| self.selected_location_files.get(loc).cloned())
@@ -979,7 +992,8 @@ impl MediaShackApp {
                                             }
                                             this.library_ui.active_location = Some(loc_row.clone());
                                             this.library_ui.active_key = Some(fk_row.clone());
-                                            this.library_ui.active_detail = this.backend.catalog_get_asset_detail(&fk_row).ok();
+                                            this.library_ui.active_detail = this.backend.catalog_get_asset_detail(&fk_row).ok()
+                                                .map(|detail| LibraryUiState::detail_at_location(detail, Some(&loc_row)));
                                             cx.notify();
                                         }))
                                         .child(

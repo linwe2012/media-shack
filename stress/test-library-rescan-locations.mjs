@@ -29,7 +29,7 @@ const fixture = (await readFile('stress/mock-tauri.js', 'utf8'))
 const browser = await chromium.launch({ executablePath, headless: true });
 try {
   for (const width of (process.env.TEST_VIEWPORT ? [Number(process.env.TEST_VIEWPORT)] : [1320, 860])) {
-    for (const scenario of ['empty last page', 'retired shift anchor', 'hard links']) {
+    for (const scenario of (process.env.TEST_SCENARIO ? [process.env.TEST_SCENARIO] : ['empty last page', 'retired shift anchor', 'hard links'])) {
       const aliases = scenario === 'hard links';
       const paged = scenario === 'empty last page';
       const page = await browser.newPage({ viewport: { width, height: 740 } });
@@ -68,8 +68,10 @@ try {
         await checks.first().click();
         assert(await checks.first().isChecked());
         assert(!(await checks.last().isChecked()), 'checking one alias must not check the other');
+        const lastName = (await checks.last().getAttribute('aria-label')).replace(/^Select /, '');
         await checks.last().click();
         assert.equal(await pill.textContent(), '2 selected');
+        await page.locator('#lib-inspector').getByText(lastName, { exact: true }).first().waitFor();
       } else {
         await rows.last().click({ position: { x: 20, y: 10 } });
       }
