@@ -1,5 +1,7 @@
 # UI/UX Design & Validation Guidelines
 
+> Review companion: [Design Documents for AI-Assisted Development](docs/design-review.md) covers behavior contracts, user choice and evidence. This guide owns the visual and interaction rules, parity exceptions and release gate.
+
 ## 1. Guidelines (Expected Standards)
 
 ### Hide vs. Deactivate (with State Preservation)

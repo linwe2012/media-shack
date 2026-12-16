@@ -4,6 +4,8 @@
 >
 > **Every coding agent must read and follow [`UI_UX_GUIDELINES.md`](./UI_UX_GUIDELINES.md) before changing or reviewing GPUI, Tauri, or task-control code.** Include Typography, Motion, and Visual & Interaction Principles. Verify every change against its expected standards, hard failures, flags, and Code Review vs. Computer Use verification split (Hide vs. Deactivate with state preservation, working Stop/Cancel for long-running tasks, viewport-visible non-blocking feedback, destructive vs. regenerable actions, draft-safe forms & double-submit guards, visual hierarchy with at most one primary CTA per card/section, and <150 ms local responsiveness).
 >
+> **Required for design and workflow reviews:** Read [Design Documents for AI-Assisted Development](./docs/design-review.md). Trace each consequential behavior and hard gate to an approved decision, then verify the user-visible outcome and recovery path across GPUI, Tauri and the shared core. Report untested paths explicitly.
+>
 > **Sandboxed / Task-Mode Agents Only:** If your shell cannot run `cargo`, `gh`, or `git push` directly on the host, read [`task_mode.md`](./task_mode.md) for the `.dev-executor` host-runner workflow and multi-agent coordination rules. If you already have direct host shell access (e.g., Antigravity or a local CLI agent), **skip `task_mode.md`** and run commands directly.
 
 > **Before parity or deduplication changes:** check the [Intentional Design Differences registry](./UI_UX_GUIDELINES.md#intentional-design-differences-parity-exceptions). Preserve approved presentation differences while reusing behavioral logic and shared primitives.
@@ -33,10 +35,7 @@
 - **Release-only local builds & tests (required):** Always pass `--release` for local `cargo check`, `cargo test`, `cargo build`, and `cargo run` commands (`scripts/dev-app.sh` also defaults to `--release`). Do not build a separate `target/debug/` tree — reuse `target/release/` for both installing and testing.
 
 ## Versioning, Tagging & GitHub Releases
-- **Use SemVer conservatively:**
-  - **Patch (`0.3.1`, `0.3.2`):** bug fixes, compiler warning cleanups, CI/small UI tweaks.
-  - **Minor (`0.4.0`, `0.5.0`):** new user-facing features.
-  - **Major (`1.0.0`):** milestone or breaking changes.
+- **Default to the next patch release** for routine fixes, maintenance, UI changes and new features (for example, `0.5.19` → `0.5.20`). Use a minor or major version only when the repository owner explicitly requests it.
 - Keep the three package manifests, workspace `Cargo.lock` and `src-tauri/tauri.conf.json` synchronized when releasing. Record candidate evidence in the [package sign-off matrix](TEST_PLAN.md#package-and-overnight-sign-off).
 - **Tagging & deleting bad releases:**
   - Tags (`v*`) trigger `.github/workflows/build.yml` to build `.dmg` / `.exe` installers and publish a GitHub Release.
