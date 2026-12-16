@@ -453,6 +453,7 @@ pub fn run() {
             catalog_commands::organize_undo,
             catalog_commands::duplicates_run_scan,
             catalog_commands::duplicates_list_groups,
+            catalog_commands::duplicate_comparison_frame,
             catalog_commands::duplicates_dismiss_edge,
             catalog_commands::duplicates_merge_tags,
             catalog_commands::duplicates_trash_copies,

@@ -246,6 +246,13 @@
   padding: 12px;
 }
 
+#view-organize .compact-filter-row,
+#view-organize .compact-filter-row > * {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
 .org-preview-wrap {
   flex: 1;
   overflow: auto;

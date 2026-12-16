@@ -1,11 +1,11 @@
 use gpui_kit::component::Sizable;
-use super::OrganizeSideTab;
+use super::{CatalogScanStatus, OrganizeSideTab, HISTORY_PAGE_SIZE};
 use crate::backend_ext::{OrganizeOpKind, OrganizeOpProgress};
 use crate::db::JobRowSummary;
 use crate::models::TabOrganizeOverview;
 use crate::organize::RenameOptions;
 use crate::ui::app_shell::{format_bytes_pub, MediaShackApp, SidebarTab};
-use crate::ui::components::{choice_pill, lucide_icon, modal_btn};
+use crate::ui::components::{choice_pill, lucide_icon, modal_btn, modal_btn_when};
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
@@ -1067,8 +1067,59 @@ impl MediaShackApp {
     // =========================================================================
     // LIBRARY & TOOLS — Catalog Duplicates
     // =========================================================================
+    // At most one read and one queued refresh. Finishing a scan must
+    // use the filter the person sees now, not the one used to start it.
+    pub(in crate::ui) fn refresh_catalog_duplicate_groups(&mut self, cx: &mut Context<Self>) {
+        if self.organize_ui.catalog_dup_loading {
+            self.organize_ui.catalog_dup_queued = true;
+            return;
+        }
+        self.organize_ui.catalog_dup_loading = true;
+        let filter = self.organize_ui.catalog_dup_filter;
+        let backend = self.backend.clone();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move {
+                backend.duplicates_list_groups((filter != "all").then_some(filter))
+            }).await;
+            let _ = this.update(cx, |app, cx| {
+                let org = &mut app.organize_ui;
+                org.catalog_dup_loading = false;
+                if std::mem::take(&mut org.catalog_dup_queued) || filter != org.catalog_dup_filter {
+                    app.refresh_catalog_duplicate_groups(cx);
+                    return;
+                }
+                match result {
+                    Ok(groups) => {
+                        org.catalog_dup_error = None;
+                        org.catalog_dup_loaded_filter = filter;
+                        org.catalog_compare.reconcile(&groups);
+                        org.catalog_dup_groups = groups;
+                    }
+                    Err(e) => {
+                        org.catalog_compare.close();
+                        org.catalog_dup_error = Some(e);
+                    }
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
     pub(in crate::ui) fn render_org_catalog_dups_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let org = &self.organize_ui;
+        let running = org.active_ops.contains_key(&OrganizeOpKind::CatalogDuplicates);
+        let groups = if org.catalog_dup_filter == org.catalog_dup_loaded_filter && org.catalog_dup_error.is_none() {
+            org.catalog_dup_groups.as_slice()
+        } else {
+            &[]
+        };
+        let note = match &org.catalog_dup_status {
+            CatalogScanStatus::Sampled => Some("Large image sets were sampled. Some similar images may be missing.".to_string()),
+            CatalogScanStatus::Stopped => Some("Scan stopped. Scan again to finish.".to_string()),
+            CatalogScanStatus::Failed(error) => Some(format!("Could not scan duplicates: {error}")),
+            _ => None,
+        };
         div()
             .id("org-cdup-pane-scroll")
             .flex()
@@ -1079,6 +1130,7 @@ impl MediaShackApp {
                 div()
                     .flex()
                     .items_center()
+                    .flex_wrap()
                     .justify_between()
                     .gap(px(10.0))
                     .p(px(12.0))
@@ -1098,7 +1150,7 @@ impl MediaShackApp {
                                     .text_color(Palette::text())
                                     .child(format!(
                                         "Catalog Duplicates ({} group(s))",
-                                        org.catalog_dup_groups.len()
+                                        groups.len()
                                     )),
                             )
                             .child(
@@ -1112,40 +1164,34 @@ impl MediaShackApp {
                         div()
                             .flex()
                             .items_center()
+                            .flex_wrap()
                             .gap(px(6.0))
                             .children(
-                                [("all", "All"), ("exact", "Exact"), ("perceptual", "Perceptual")]
+                                [("all", "All"), ("exact", "Exact"), ("equivalent_stream", "Streams"),
+                                 ("perceptual", "Perceptual"), ("partial_overlap", "Partial")]
                                     .into_iter()
                                     .map(|(k, lbl)| {
-                                        modal_btn(
+                                        choice_pill(
                                             SharedString::from(format!("org-cd-flt-{k}")),
                                             lbl,
                                             org.catalog_dup_filter == k,
                                             cx.listener(move |this, _, _, cx| {
                                                 this.organize_ui.catalog_dup_filter = k;
-                                                let kind = if k == "all" { None } else { Some(k) };
-                                                if let Ok(gs) =
-                                                    this.backend.duplicates_list_groups(kind)
-                                                {
-                                                    this.organize_ui.catalog_dup_groups = gs;
-                                                }
-                                                cx.notify();
+                                                this.refresh_catalog_duplicate_groups(cx);
                                             }),
                                         )
                                     }),
                             )
-                            .child(modal_btn(
+                            .child(modal_btn_when(
                                 "org-cd-scan",
-                                if org.active_ops.contains_key(&OrganizeOpKind::CatalogDuplicates) {
-                                    "Scanning…"
-                                } else {
-                                    "Scan Duplicates & Similar"
-                                },
+                                "Scan Duplicates & Similar",
                                 true,
+                                running.then_some("A duplicate scan is already running."),
                                 cx.listener(|this, _, _, cx| {
                                     if this.organize_ui.active_ops.contains_key(&OrganizeOpKind::CatalogDuplicates) {
                                         return;
                                     }
+                                    this.organize_ui.catalog_dup_status = CatalogScanStatus::Idle;
                                     this.organize_ui.busy_scan = true;
                                     let cancel_flag = Arc::new(AtomicBool::new(false));
                                     let pause_flag = Arc::new(AtomicBool::new(false));
@@ -1165,25 +1211,13 @@ impl MediaShackApp {
                                     let backend = this.backend.clone();
                                     let sha = this.organize_ui.also_sha256;
                                     let perc = this.organize_ui.include_perceptual;
-                                    let kind_opt = match this.organize_ui.catalog_dup_filter {
-                                        "exact" => Some("exact".to_string()),
-                                        "perceptual" => Some("perceptual".to_string()),
-                                        _ => None,
-                                    };
                                     cx.spawn(async move |this, cx| {
                                         let res = cx
                                             .background_executor()
                                             .spawn(async move {
-                                                let sum = backend.duplicates_run_scan_with_progress(
-                                                    sha,
-                                                    perc,
-                                                    Some(prog_shared),
-                                                    Some(cancel_flag),
-                                                    Some(pause_flag),
-                                                )?;
-                                                let gs = backend
-                                                    .duplicates_list_groups(kind_opt.as_deref())?;
-                                                Ok::<_, String>((sum, gs))
+                                                backend.duplicates_run_scan_with_progress(
+                                                    sha, perc, Some(prog_shared), Some(cancel_flag), Some(pause_flag),
+                                                )
                                             })
                                             .await;
                                         in_flight.store(false, Ordering::Relaxed);
@@ -1191,22 +1225,13 @@ impl MediaShackApp {
                                             app.organize_ui.active_ops.remove(&OrganizeOpKind::CatalogDuplicates);
                                             app.organize_ui.active_op_controls.remove(&OrganizeOpKind::CatalogDuplicates);
                                             app.organize_ui.busy_scan = app.organize_ui.active_ops.contains_key(&OrganizeOpKind::TabDuplicates);
-                                            app.organize_ui.catalog_dup_scanned = true;
-                                            match res {
-                                                Ok((sum, gs)) => {
-                                                    if sum.canceled {
-                                                        app.set_status("Catalog duplicate scan stopped (partial cache saved).");
-                                                    } else {
-                                                        app.set_status(format!(
-                                                            "Catalog duplicates: {} exact, {} perceptual.",
-                                                            sum.exact_groups_found,
-                                                            sum.perceptual_pairs_found
-                                                        ));
-                                                    }
-                                                    app.organize_ui.catalog_dup_groups = gs;
-                                                }
-                                                Err(e) => app.set_error(e),
-                                            }
+                                            app.organize_ui.catalog_dup_status = match res {
+                                                Ok(sum) if sum.canceled => CatalogScanStatus::Stopped,
+                                                Ok(sum) if sum.reduced_coverage_buckets > 0 => CatalogScanStatus::Sampled,
+                                                Ok(_) => CatalogScanStatus::Complete,
+                                                Err(e) => CatalogScanStatus::Failed(e),
+                                            };
+                                            app.refresh_catalog_duplicate_groups(cx);
                                             cx.notify();
                                         });
                                     })
@@ -1218,20 +1243,29 @@ impl MediaShackApp {
             .when_some(org.active_ops.get(&OrganizeOpKind::CatalogDuplicates), |d, prog| {
                 d.child(self.render_org_op_progress_banner(prog, cx))
             })
-            .when(org.catalog_dup_groups.is_empty(), |d| {
-                d.child(
-                    div()
-                        .p(px(20.0))
-                        .rounded(px(10.0))
-                        .bg(Palette::surface())
-                        .border_1()
-                        .border_color(Palette::border())
-                        .text_xs()
-                        .text_color(Palette::muted())
-                        .child("No catalog duplicate groups loaded. Click \"Scan Duplicates & Similar\" above to analyze your Catalog Library."),
-                )
+            .when_some(note, |d, message| {
+                d.child(div().text_xs().text_color(Palette::text()).child(message))
             })
-            .children(org.catalog_dup_groups.iter().enumerate().map(|(gi, grp)| {
+            .when_some(org.catalog_dup_error.clone(), |d, error| {
+                d.child(div().flex().flex_wrap().items_center().gap(px(8.0))
+                    .child(div().text_xs().text_color(Palette::text()).child(format!("Could not load groups: {error}")))
+                    .child(modal_btn_when("org-cd-retry", "Retry", false,
+                        org.catalog_dup_loading.then_some("Refreshing duplicate groups…"),
+                        cx.listener(|this, _, _, cx| this.refresh_catalog_duplicate_groups(cx)))))
+            })
+            .when(groups.is_empty() && org.catalog_dup_error.is_none(), |d| {
+                let empty = if org.catalog_dup_loading {
+                    "Loading duplicate groups…"
+                } else if running {
+                    "Checking for duplicates…"
+                } else if org.catalog_dup_filter != "all" {
+                    "No groups match this filter. Choose All to see other match types."
+                } else {
+                    "No duplicate groups yet. Scan the library to check for matches."
+                };
+                d.child(div().p(px(20.0)).text_xs().text_color(Palette::muted()).child(empty))
+            })
+            .children(groups.iter().enumerate().map(|(gi, grp)| {
                 let selected_keeper: Option<String> = org
                     .catalog_dup_keeper_by_group
                     .get(&grp.group_id)
@@ -1281,6 +1315,7 @@ impl MediaShackApp {
                                         grp.members.len()
                                     )),
                             )
+                            .flex_wrap()
                             .when_some(merge_target, |b, keeper| {
                                 let others = other_ids.clone();
                                 b.child(modal_btn(
@@ -1299,6 +1334,7 @@ impl MediaShackApp {
                                 ))
                             }),
                     )
+                    .when_some(self.duplicate_comparison_controls(grp, gi, cx), |d, controls| d.child(controls))
                     .children(grp.members.iter().enumerate().map(|(mi, m)| {
                         let is_keeper =
                             selected_keeper.as_deref() == Some(m.entry.asset_id.as_str());
@@ -1362,6 +1398,7 @@ impl MediaShackApp {
                                             .child(m.entry.path.clone()),
                                     ),
                             )
+                            .when_some(self.duplicate_pair_buttons(grp, m, mi, cx), |d, buttons| d.child(buttons))
                             .child(
                                 div()
                                     .flex_shrink_0()
@@ -1385,6 +1422,11 @@ impl MediaShackApp {
         let selected_keys: Vec<String> = self.library_ui.selected_file_keys();
         let keys_preview = selected_keys.clone();
         let mode = org.batch_mode;
+        let pages = org.batch_history.len().div_ceil(HISTORY_PAGE_SIZE);
+        let history_page = org.history_page.min(pages.saturating_sub(1));
+        let history_disabled = if org.history_loading { Some("Refreshing history") }
+            else if org.history_error.is_some() { Some("Refresh history to continue") }
+            else { org.history_undo_id.is_some().then_some("Undo in progress") };
 
         div()
             .id("org-batch-pane-scroll")
@@ -1436,11 +1478,7 @@ impl MediaShackApp {
                                         cx.listener(move |this, _, _, cx| {
                                             this.organize_ui.batch_mode = m;
                                             if m == "history" {
-                                                if let Ok(h) =
-                                                    this.backend.organize_list_history()
-                                                {
-                                                    this.organize_ui.batch_history = h;
-                                                }
+                                                this.refresh_operation_history(cx);
                                             }
                                             cx.notify();
                                         }),
@@ -1659,11 +1697,7 @@ impl MediaShackApp {
                                                             "Executed batch operation: {} succeeded, {} failed.",
                                                             res.succeeded, res.failed
                                                         ));
-                                                        if let Ok(h) =
-                                                            this.backend.organize_list_history()
-                                                        {
-                                                            this.organize_ui.batch_history = h;
-                                                        }
+                                                        this.refresh_operation_history(cx);
                                                     }
                                                     Err(e) => this.set_error(e),
                                                 }
@@ -1733,16 +1767,49 @@ impl MediaShackApp {
                                     org.batch_history.len()
                                 )),
                         )
-                        .when(org.batch_history.is_empty(), |d2| {
+                        .when(pages > 1, |d2| {
+                            d2.child(div().flex().items_center().gap(px(8.0))
+                                .child(modal_btn_when(
+                                    "org-history-prev", "Previous", false,
+                                    (history_page == 0).then_some("First page"),
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.organize_ui.history_page = history_page.saturating_sub(1);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(format!("Page {} of {pages}", history_page + 1))
+                                .child(modal_btn_when(
+                                    "org-history-next", "Next", false,
+                                    (history_page + 1 >= pages).then_some("Last page"),
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.organize_ui.history_page = (history_page + 1).min(pages - 1);
+                                        cx.notify();
+                                    }),
+                                )))
+                        })
+                        .when_some(org.history_result.as_ref(), |d2, result| {
+                            d2.child(div().id("org-history-results").max_h(px(112.0))
+                                .child(result.clone()).overflow_y_scrollbar())
+                        })
+                        .when_some(org.history_error.as_ref(), |d2, error| {
+                            d2.child(error.clone()).child(modal_btn_when(
+                                "org-history-retry", "Retry", false,
+                                org.history_loading.then_some("Refreshing history"),
+                                cx.listener(|this, _, _, cx| this.refresh_operation_history(cx)),
+                            ))
+                        })
+                        .when(org.history_loading, |d2| d2.child("Refreshing history…"))
+                        .when(org.batch_history.is_empty() && !org.history_loading && org.history_error.is_none(), |d2| {
                             d2.child(
                                 div()
                                     .text_color(Palette::muted())
                                     .child("No recorded batch rename/move operations yet."),
                             )
                         })
-                        .children(org.batch_history.iter().enumerate().map(|(i, h)| {
+                        .children(org.batch_history.iter().skip(history_page * HISTORY_PAGE_SIZE)
+                            .take(HISTORY_PAGE_SIZE).map(|h| {
                             let op_id = h.id.clone();
-                            let can_undo = h.undone_at.is_none();
+                            let can_undo = h.pending_count > 0;
                             div()
                                 .flex()
                                 .items_center()
@@ -1765,37 +1832,24 @@ impl MediaShackApp {
                                                     "{} · {} ({} files)",
                                                     h.op_type,
                                                     h.summary,
-                                                    h.entries.len()
+                                                    h.entry_count
                                                 )),
                                         )
                                         .child(
                                             div()
                                                 .text_color(Palette::muted())
-                                                .child(format!("State: {}", h.state)),
+                                                .child(if h.pending_count > 0 && h.pending_count < h.entry_count {
+                                                    format!("{} · {} left", h.state, h.pending_count)
+                                                } else { h.state.clone() }),
                                         ),
                                 )
                                 .when(can_undo, |b| {
-                                    b.child(modal_btn(
-                                        SharedString::from(format!("org-bm-undo-{i}")),
-                                        "Undo",
+                                    b.child(modal_btn_when(
+                                        SharedString::from(format!("org-bm-undo-{op_id}")),
+                                        if org.history_undo_id.as_ref() == Some(&op_id) { "Undoing…" } else { "Undo" },
                                         false,
-                                        cx.listener(move |this, _, _, cx| {
-                                            match this.backend.organize_undo(&op_id) {
-                                                Ok(res) => {
-                                                    this.set_status(format!(
-                                                        "Undid operation: {} succeeded, {} failed.",
-                                                        res.succeeded, res.failed
-                                                    ));
-                                                    if let Ok(hist) =
-                                                        this.backend.organize_list_history()
-                                                    {
-                                                        this.organize_ui.batch_history = hist;
-                                                    }
-                                                }
-                                                Err(e) => this.set_error(e),
-                                            }
-                                            cx.notify();
-                                        }),
+                                        history_disabled,
+                                        cx.listener(move |this, _, _, cx| this.undo_operation_from_history(op_id.clone(), cx)),
                                     ))
                                 })
                         })),

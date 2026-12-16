@@ -966,3 +966,36 @@ input[type="radio"] {
   border-color: var(--warn, #f59e0b);
 }
 
+
+/* The fixed inspector must not cover the Trash selection or comparison
+   controls. Stack groups above the review when the center pane is narrow. */
+@media (max-width: 1140px) {
+  .ws-body:has(#mode-view-organize:not(.hidden) #view-duplicates:not(.hidden)) > #side-panel {
+    position: static;
+    max-width: min(37vw, 348px);
+    box-shadow: none;
+    z-index: auto;
+  }
+}
+#view-duplicates { container-type: inline-size; }
+#view-duplicates :is(.toolbar, .toolbar-left, .inline-row) { flex-wrap: wrap; }
+#view-duplicates .dup-groups-pane { width: clamp(150px, 26%, 320px); }
+#view-duplicates .dup-detail-pane,
+#view-duplicates .card-panel { min-width: 0; margin: 0; }
+#view-duplicates .dup-files { overflow-x: auto; }
+#view-duplicates .compare-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+#view-duplicates .compare-pane { min-width: 0; overflow-wrap: anywhere; }
+#view-duplicates .compare-pane img { width: 100%; object-fit: contain; }
+#view-duplicates #dup-prog-detail { white-space: normal; }
+@container (max-width: 600px) {
+  #view-duplicates .split-workspace { flex-direction: column; }
+  #view-duplicates .dup-groups-pane {
+    flex-direction: row;
+    width: 100%;
+    overflow-x: auto;
+    flex-shrink: 0;
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+  }
+  #view-duplicates .dup-group-card { width: max-content; flex-shrink: 0; }
+}

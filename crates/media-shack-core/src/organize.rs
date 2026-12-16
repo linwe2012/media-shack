@@ -100,6 +100,10 @@ pub struct JournalEntry {
     #[serde(default)]
     pub dst_file_id: Option<String>,
     #[serde(default)]
+    pub dst_volume_id: Option<String>,
+    #[serde(default)]
+    pub undo_move_pending: bool,
+    #[serde(default)]
     pub status_note: Option<String>,
     #[serde(default)]
     pub undone: bool,
@@ -111,6 +115,20 @@ pub struct OperationHistoryRecord {
     pub op_type: String,
     pub summary: String,
     pub entries: Vec<JournalEntry>,
+    pub state: String,
+    pub created_at: i64,
+    pub undone_at: Option<i64>,
+}
+
+/// A history row must not ship every file path and hash across IPC or
+/// deserialize the entire journal to find a single operation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OperationHistorySummary {
+    pub id: String,
+    pub op_type: String,
+    pub summary: String,
+    pub entry_count: usize,
+    pub pending_count: usize,
     pub state: String,
     pub created_at: i64,
     pub undone_at: Option<i64>,
@@ -1587,6 +1605,8 @@ fn execute_batch_file_operations_bound(
                             src_volume_id: Some(src_fp.volume_id.clone()),
                             src_file_id: Some(src_fp.file_id.clone()),
                             dst_file_id: dst_fid,
+                            dst_volume_id: dst_fp.as_ref().map(|fp| fp.volume_id.clone()),
+                            undo_move_pending: false,
                             status_note: Some("Copied; original retained".to_string()),
                             undone: false,
                         });
@@ -1617,6 +1637,8 @@ fn execute_batch_file_operations_bound(
                         src_volume_id: Some(src_fp.volume_id.clone()),
                         src_file_id: Some(src_fp.file_id.clone()),
                         dst_file_id: dst_fid,
+                        dst_volume_id: dst_fp.as_ref().map(|fp| fp.volume_id.clone()),
+                        undo_move_pending: false,
                         status_note: metadata_error,
                         undone: false,
                     });
@@ -1721,6 +1743,8 @@ fn execute_batch_file_operations_bound(
                     src_volume_id: Some(b.src_volume_id.clone()).filter(|s| !s.is_empty()),
                     src_file_id: Some(b.src_file_id.clone()).filter(|s| !s.is_empty()),
                     dst_file_id: dst_fid,
+                    dst_volume_id: dst_fp.as_ref().map(|fp| fp.volume_id.clone()),
+                    undo_move_pending: false,
                     status_note: metadata_error,
                     undone: false,
                 });
@@ -1815,7 +1839,8 @@ fn execute_batch_file_operations_bound(
         };
         match copy_and_verify_blake3(src, dst, Some(&src_fp)) {
             Ok(hash) => {
-                let dst_fid = capture_file_identity(dst).ok().map(|f| f.file_id);
+                let dst_fp = capture_file_identity(dst).ok();
+                let dst_fid = dst_fp.as_ref().map(|f| f.file_id.clone());
                 let _ = db.update_file_op_journal_phase(
                     &op_id,
                     idx,
@@ -1835,6 +1860,8 @@ fn execute_batch_file_operations_bound(
                     src_volume_id: Some(src_fp.volume_id.clone()),
                     src_file_id: Some(src_fp.file_id.clone()),
                     dst_file_id: dst_fid,
+                    dst_volume_id: dst_fp.as_ref().map(|fp| fp.volume_id.clone()),
+                    undo_move_pending: false,
                     status_note: None,
                     undone: false,
                 });
@@ -1963,38 +1990,139 @@ fn update_catalog_location_after_move(
     Ok(())
 }
 
-pub fn list_operation_history(db: &Database) -> Result<Vec<OperationHistoryRecord>, String> {
+fn read_history(db: &Database, id: Option<&str>) -> Result<Vec<OperationHistoryRecord>, String> {
     let conn = db.lock_conn()?;
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, op_type, summary, entries_json, state, created_at, undone_at
-             FROM operation_history ORDER BY created_at DESC LIMIT 100",
-        )
-        .map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map([], |r| {
-            let ejson: String = r.get(3)?;
-            Ok(OperationHistoryRecord {
-                id: r.get(0)?,
-                op_type: r.get(1)?,
-                summary: r.get(2)?,
-                entries: serde_json::from_str(&ejson).unwrap_or_default(),
-                state: r.get(4)?,
-                created_at: r.get(5)?,
-                undone_at: r.get(6)?,
-            })
+    let mut stmt = conn.prepare(if id.is_some() {
+        "SELECT id, op_type, summary, entries_json, state, created_at, undone_at
+         FROM operation_history WHERE id = ?1"
+    } else {
+        "SELECT id, op_type, summary, entries_json, state, created_at, undone_at
+         FROM operation_history ORDER BY created_at DESC, rowid DESC"
+    }).map_err(|e| e.to_string())?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(id)).map_err(|e| e.to_string())?;
+    let mut records = Vec::new();
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let raw: String = row.get(3).map_err(|e| e.to_string())?;
+        let entries = serde_json::from_str(&raw)
+            .map_err(|_| "This operation’s history is unreadable. No files were changed.".to_string())?;
+        records.push(OperationHistoryRecord {
+            id: row.get(0).map_err(|e| e.to_string())?,
+            op_type: row.get(1).map_err(|e| e.to_string())?,
+            summary: row.get(2).map_err(|e| e.to_string())?,
+            entries,
+            state: row.get(4).map_err(|e| e.to_string())?,
+            created_at: row.get(5).map_err(|e| e.to_string())?,
+            undone_at: row.get(6).map_err(|e| e.to_string())?,
+        });
+    }
+    Ok(records)
+}
+
+pub fn list_operation_history(db: &Database) -> Result<Vec<OperationHistoryRecord>, String> {
+    read_history(db, None)
+}
+
+pub fn list_operation_summaries(db: &Database) -> Result<Vec<OperationHistorySummary>, String> {
+    let conn = db.lock_conn()?;
+    // A corrupt legacy row must not hide other valid receipts. In particular,
+    // partial rows from older versions may have a non-NULL undone_at.
+    let mut stmt = conn.prepare(
+        "SELECT id, op_type, summary, state, created_at, undone_at,
+           CASE WHEN json_valid(entries_json) THEN
+              CASE WHEN json_type(entries_json) = 'array' THEN json_array_length(entries_json) END
+           END,
+           CASE WHEN state = 'undone' OR NOT json_valid(entries_json) THEN 0
+                WHEN state = 'partial' THEN (
+                  SELECT COUNT(*) FROM json_each(entries_json) e
+                  WHERE CASE WHEN e.type = 'object' THEN COALESCE(json_extract(e.value, '$.undone'), 0) = 0 ELSE 0 END
+                ) ELSE json_array_length(entries_json) END
+         FROM operation_history ORDER BY created_at DESC, rowid DESC"
+    ).map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([], |row| {
+        let count: Option<usize> = row.get(6)?;
+        Ok(OperationHistorySummary {
+            id: row.get(0)?,
+            op_type: row.get(1)?,
+            summary: row.get(2)?,
+            state: if count.is_some() { row.get(3)? } else { "unreadable".into() },
+            created_at: row.get(4)?,
+            undone_at: row.get(5)?,
+            entry_count: count.unwrap_or(0),
+            pending_count: if count.unwrap_or(0) == 0 { 0 } else { row.get(7)? },
         })
-        .map_err(|e| e.to_string())?;
-    rows.collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())
+    }).map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+// Byte-identical content is not authority to undo a new occupant of a
+// recorded path. Same-volume renames preserve the original physical ID;
+// copy/export and cross-volume operations require the destination ID.
+fn matches_undo_target(entry: &JournalEntry, fp: &crate::models::SourceFingerprint) -> bool {
+    let same_file_move = !entry.cross_volume && entry.op_kind != "copy";
+    let file_id = entry.dst_file_id.as_ref().or_else(|| {
+        if same_file_move { entry.src_file_id.as_ref() } else { None }
+    });
+    let volume_id = entry.dst_volume_id.as_ref().or_else(|| {
+        if !entry.cross_volume { entry.src_volume_id.as_ref() } else { None }
+    });
+    !fp.file_id.is_empty() && !fp.volume_id.is_empty()
+        && file_id == Some(&fp.file_id)
+        && volume_id.is_none_or(|id| id == &fp.volume_id)
+        && (!same_file_move || entry.src_file_id.as_ref().is_none_or(|id| id == &fp.file_id))
+}
+
+fn verified_undo_move(
+    db: &Database, operation_id: &str, entry: &JournalEntry,
+) -> Result<crate::models::SourceFingerprint, String> {
+    let path = Path::new(&entry.to_path);
+    let fp = if entry.blake3_hash.is_some() {
+        capture_file_identity_with_blake3(path)?
+    } else {
+        capture_file_identity(path)?
+    };
+    if !matches_undo_target(entry, &fp) {
+        return Err("the recorded file is no longer at this path".into());
+    }
+    let content_matches = if let Some(hash) = &entry.blake3_hash {
+        fp.full_blake3.as_ref() == Some(hash)
+    } else {
+        // Interrupted same-volume moves can have an ID, size and head
+        // fingerprint but no completed full-hash receipt.
+        db.lock_conn()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM file_op_journal
+             WHERE op_id = ?1 AND to_path = ?2 AND src_size = ?3 AND src_head_hash = ?4)",
+            params![operation_id, entry.to_path, fp.size_bytes as i64, fp.head_hash],
+            |r| r.get::<_, bool>(0),
+        ).map_err(|e| e.to_string())?
+    };
+    if !content_matches {
+        return Err("file content changed or cannot be verified".into());
+    }
+    Ok(fp)
+}
+
+fn sync_undo_references(
+    db: &Database,
+    entry: &JournalEntry,
+    from_fp: Option<&crate::models::SourceFingerprint>,
+    errors: &mut Vec<String>,
+) {
+    let from = Path::new(&entry.from_path);
+    if let Err(e) = sync_jobs_after_file_move(db, &entry.to_path, from, from_fp) {
+        errors.push(format!("Restored {}, but job references need repair: {e}", from.display()));
+    }
+    if let Err(e) = update_catalog_location_after_move(db, &entry.file_key, &entry.to_path, from) {
+        errors.push(format!("Restored {}, but catalog references need repair: {e}", from.display()));
+    }
 }
 
 pub fn undo_operation(db: &Database, operation_id: &str) -> Result<BatchOpExecResult, String> {
-    let mut rec = list_operation_history(db)?
-        .into_iter()
-        .find(|o| o.id == operation_id)
-        .ok_or_else(|| "Operation history record not found.".to_string())?;
-    if rec.state == "undone" {
+    let mut rec = read_history(db, Some(operation_id))?
+        .pop().ok_or_else(|| "Operation history record not found.".to_string())?;
+    if rec.entries.is_empty() {
+        return Err("This operation has no recorded file changes to undo.".into());
+    }
+    if rec.state == "undone" || rec.entries.iter().all(|e| e.undone) {
         return Err("Operation was already undone.".to_string());
     }
 
@@ -2002,7 +2130,12 @@ pub fn undo_operation(db: &Database, operation_id: &str) -> Result<BatchOpExecRe
     let mut errors = Vec::new();
     let mut undone_indices: HashSet<usize> = HashSet::new();
 
-    // Check conflicts before mutating
+    // Evaluate independent moves individually. A blocked item must not
+    // prevent an unrelated operation in the same batch from being undone.
+    let mut moves = Vec::new();
+    let cycling: HashSet<_> = rec.entries.iter()
+        .filter(|e| !e.undone && e.op_kind != "copy" && !e.cross_volume)
+        .map(|e| e.to_path.to_ascii_lowercase()).collect();
     for (idx, entry) in rec.entries.iter().enumerate().rev() {
         if entry.undone {
             continue;
@@ -2025,7 +2158,8 @@ pub fn undo_operation(db: &Database, operation_id: &str) -> Result<BatchOpExecRe
                 continue;
             };
             let dst_fp = match capture_file_identity_with_blake3(to_p) {
-                Ok(fp) if fp.full_blake3.as_deref() == Some(expected.as_str()) => fp,
+                Ok(fp) if matches_undo_target(entry, &fp)
+                    && fp.full_blake3.as_deref() == Some(expected.as_str()) => fp,
                 _ => {
                     errors.push(format!(
                         "Copy at {} modified or unreadable; retaining copy.",
@@ -2048,16 +2182,33 @@ pub fn undo_operation(db: &Database, operation_id: &str) -> Result<BatchOpExecRe
                 ));
                 continue;
             }
-            if orig_fp.full_blake3.as_deref() != Some(expected.as_str()) {
+            if entry.src_file_id.as_ref().is_some_and(|id| id != &orig_fp.file_id)
+                || entry.src_volume_id.as_ref().is_some_and(|id| id != &orig_fp.volume_id)
+                || orig_fp.full_blake3.as_deref() != Some(expected.as_str())
+            {
                 errors.push(format!(
                     "Original source {} content changed since copy; retaining verified copy at {}.",
                     entry.from_path, entry.to_path
                 ));
                 continue;
             }
+            match crate::cleanup::is_file_protected(db, Some(to_p), Some(&dst_fp)) {
+                Ok(false) => {},
+                Ok(true) => {
+                    errors.push(format!("Protected copy kept at {}.", entry.to_path));
+                    continue;
+                }
+                Err(e) => {
+                    errors.push(format!("Could not check protection for {} ({e}); copy kept.", entry.to_path));
+                    continue;
+                }
+            }
             // Dispose of the eligible copy via recoverable OS Trash only
             match move_to_recoverable_trash_verified(to_p, &dst_fp) {
                 Ok(()) => {
+                    if entry.undo_move_pending {
+                        sync_undo_references(db, entry, Some(&orig_fp), &mut errors);
+                    }
                     undone_indices.insert(idx);
                     succeeded += 1;
                 }
@@ -2069,21 +2220,19 @@ pub fn undo_operation(db: &Database, operation_id: &str) -> Result<BatchOpExecRe
             continue;
         }
 
-        // Rename / move undo conflict check (case-aware & excluding items in same move cycle)
-        let in_cycle_src = rec
-            .entries
-            .iter()
-            .any(|other| !other.undone && other.to_path.eq_ignore_ascii_case(&entry.from_path));
-        if path_exists_case_aware(from_p) && !in_cycle_src {
+        if path_exists_case_aware(from_p)
+            && (entry.cross_volume || !cycling.contains(&entry.from_path.to_ascii_lowercase()))
+        {
             errors.push(format!(
                 "Undo conflict: original path {} is now occupied; keeping moved file at {}.",
                 entry.from_path, entry.to_path
             ));
             continue;
         }
+        moves.push(idx);
     }
 
-    if !errors.is_empty()
+    if !errors.is_empty() && moves.is_empty()
         && succeeded == 0
         && rec.entries.iter().any(|e| !e.undone && e.op_kind != "copy")
     {
@@ -2092,90 +2241,59 @@ pub fn undo_operation(db: &Database, operation_id: &str) -> Result<BatchOpExecRe
 
     // Reverse non-copy moves safely via no-replace staging (handles rename cycles)
     let mut staged_undo: Vec<(usize, PathBuf)> = Vec::new();
-    for (idx, entry) in rec.entries.iter().enumerate().rev() {
-        if entry.undone || entry.op_kind == "copy" {
-            continue;
-        }
+    for idx in moves {
+        let entry = &mut rec.entries[idx];
         let to_p = Path::new(&entry.to_path);
         let from_p = Path::new(&entry.from_path);
-        if !to_long_fs_path(to_p).exists() {
-            continue;
-        }
-        let in_cycle_src = rec
-            .entries
-            .iter()
-            .any(|other| !other.undone && other.to_path.eq_ignore_ascii_case(&entry.from_path));
-        if path_exists_case_aware(from_p) && !in_cycle_src {
-            continue;
-        }
-        let Ok(cur_fp) = capture_file_identity(to_p) else {
-            continue;
-        };
-        if let Some(ref expected_hash) = entry.blake3_hash {
-            let content_matches = capture_file_identity_with_blake3(to_p)
-                .ok()
-                .and_then(|fp| fp.full_blake3)
-                .as_deref()
-                == Some(expected_hash.as_str());
-            if !content_matches {
-                errors.push(format!(
-                    "File content at {} changed; refusing Undo.",
-                    entry.to_path
-                ));
+        let cur_fp = match verified_undo_move(db, operation_id, entry) {
+            Ok(fp) => fp,
+            Err(reason) => {
+                errors.push(format!("Cannot undo {}: {reason}. The file was kept.", entry.to_path));
                 continue;
             }
-        } else if let Some(ref exp_fid) = entry.dst_file_id {
-            if &cur_fp.file_id != exp_fid {
-                let journal_content_matches = db
-                    .lock_conn()
-                    .ok()
-                    .and_then(|conn| {
-                        conn.query_row(
-                            "SELECT src_size, src_head_hash FROM file_op_journal WHERE op_id = ?1 AND to_path = ?2 LIMIT 1",
-                            params![operation_id, entry.to_path],
-                            |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<String>>(1)?)),
-                        )
-                        .optional()
-                        .ok()
-                        .flatten()
-                    })
-                    .is_some_and(|(sz, hh)| {
-                        sz.map(|s| s as u64) == Some(cur_fp.size_bytes)
-                            && hh.as_deref() == Some(cur_fp.head_hash.as_str())
-                    });
-                if !journal_content_matches {
-                    errors.push(format!(
-                        "File at {} changed; refusing Undo without content evidence.",
-                        entry.to_path
-                    ));
-                    continue;
-                }
-            }
-        }
+        };
         if entry.cross_volume {
             match copy_and_verify_blake3(to_p, from_p, Some(&cur_fp)) {
-                Ok(_) => {
+                Ok(copied_hash) => {
                     let from_fp = capture_file_identity(from_p).ok();
-                    if let Err(e) = std::fs::remove_file(to_long_fs_path(to_p)) {
+                    let remove = (|| -> Result<(), String> {
+                        let live = capture_file_identity(to_p)?;
+                        if !matches_undo_target(entry, &live)
+                            || live.head_hash != cur_fp.head_hash || live.size_bytes != cur_fp.size_bytes
+                            || live.mtime_ns != cur_fp.mtime_ns || from_fp.is_none()
+                            || cur_fp.full_blake3.as_ref().is_some_and(|hash| hash != &copied_hash)
+                        {
+                            return Err("file changed during restore; both paths retained".into());
+                        }
+                        if crate::cleanup::is_file_protected(db, Some(to_p), Some(&live))? {
+                            return Err("protected file kept".into());
+                        }
+                        move_to_recoverable_trash_verified(to_p, &live)
+                    })();
+                    if let Err(ref e) = remove {
                         errors.push(format!(
-                            "Undo copied back to {}, but failed removing moved copy {}: {e}",
+                            "Restored {}. Extra copy kept at {} ({e}). Retry to remove only the extra copy.",
                             from_p.display(),
                             to_p.display()
                         ));
                     }
-                    if let Err(e) = sync_jobs_after_file_move(db, &entry.to_path, from_p, from_fp.as_ref()) {
-                        errors.push(format!("Undo moved file to {}, but job references need repair: {e}", from_p.display()));
+                    // Until the extra copy is actually removed, it remains
+                    // the live catalog/job target and must keep its protection.
+                    if remove.is_ok() {
+                        sync_undo_references(db, entry, from_fp.as_ref(), &mut errors);
+                        undone_indices.insert(idx);
+                        succeeded += 1;
+                    } else {
+                        // Restore completed. The only pending operation is
+                        // Trash of the original recorded extra copy. Never
+                        // copy over the source again on a later retry.
+                        entry.op_kind = "copy".into();
+                        entry.undo_move_pending = true;
+                        entry.src_file_id = from_fp.as_ref().map(|fp| fp.file_id.clone());
+                        entry.src_volume_id = from_fp.map(|fp| fp.volume_id);
+                        entry.blake3_hash = Some(copied_hash);
+                        entry.status_note = Some("Restored; extra copy retained".into());
                     }
-                    if let Err(e) = update_catalog_location_after_move(
-                        db,
-                        &entry.file_key,
-                        &entry.to_path,
-                        from_p,
-                    ) {
-                        errors.push(format!("Undo moved file to {}, but catalog reference needs repair: {e}", from_p.display()));
-                    }
-                    undone_indices.insert(idx);
-                    succeeded += 1;
                 }
                 Err(e) => errors.push(format!("Undo cross-volume move failed: {e}")),
             }
@@ -2196,25 +2314,23 @@ pub fn undo_operation(db: &Database, operation_id: &str) -> Result<BatchOpExecRe
         match atomic_publish_no_replace(&tmp, from_p) {
             PublishOutcome::Published => {
                 let from_fp = capture_file_identity(from_p).ok();
-                if let Err(e) = sync_jobs_after_file_move(db, &entry.to_path, from_p, from_fp.as_ref()) {
-                    errors.push(format!("Undo moved file to {}, but job references need repair: {e}", from_p.display()));
-                }
-                if let Err(e) = update_catalog_location_after_move(db, &entry.file_key, &entry.to_path, from_p) {
-                    errors.push(format!("Undo moved file to {}, but catalog reference needs repair: {e}", from_p.display()));
-                }
+                sync_undo_references(db, entry, from_fp.as_ref(), &mut errors);
                 undone_indices.insert(idx);
                 succeeded += 1;
             }
-            PublishOutcome::DestinationExists => {
-                let _ = atomic_publish_no_replace(&tmp, Path::new(&entry.to_path));
+            failure => {
+                let reason = match failure {
+                    PublishOutcome::DestinationExists => "original path is occupied".to_string(),
+                    PublishOutcome::Error(e) => e,
+                    PublishOutcome::Published => unreachable!(),
+                };
+                let retained = match atomic_publish_no_replace(&tmp, Path::new(&entry.to_path)) {
+                    PublishOutcome::Published => entry.to_path.clone(),
+                    _ => tmp.display().to_string(),
+                };
                 errors.push(format!(
-                    "Undo conflict: {} appeared before restore; moved file retained.",
-                    entry.from_path
+                    "Undo restore failed for {} ({reason}); file retained at {retained}.", entry.from_path
                 ));
-            }
-            PublishOutcome::Error(e) => {
-                let _ = atomic_publish_no_replace(&tmp, Path::new(&entry.to_path));
-                errors.push(format!("Undo restore failed for {}: {e}", entry.from_path));
             }
         }
     }
@@ -2226,14 +2342,14 @@ pub fn undo_operation(db: &Database, operation_id: &str) -> Result<BatchOpExecRe
     }
     let updated_entries_json = serde_json::to_string(&rec.entries).map_err(|e| e.to_string())?;
     let conn = db.lock_conn()?;
-    let new_state = if errors.is_empty() && rec.entries.iter().all(|e| e.undone) {
+    let new_state = if rec.entries.iter().all(|e| e.undone) {
         "undone"
     } else {
         "partial"
     };
     conn.execute(
         "UPDATE operation_history SET entries_json = ?1, state = ?2, undone_at = ?3 WHERE id = ?4",
-        params![updated_entries_json, new_state, Utc::now().timestamp(), operation_id],
+        params![updated_entries_json, new_state, (new_state == "undone").then(|| Utc::now().timestamp()), operation_id],
     )
     .map_err(|e| e.to_string())?;
 
@@ -2287,9 +2403,11 @@ pub fn reconcile_organizer_on_launch(db: &Database) -> Result<(), String> {
         });
         let matches_same_volume_source = !row.cross_volume
             && dest_identity.as_ref().is_some_and(|actual| {
-                row.src_file_id.as_deref() == Some(actual.file_id.as_str())
-                    || (row.src_size == Some(actual.size_bytes)
-                        && row.src_head_hash.as_deref() == Some(actual.head_hash.as_str()))
+                !actual.file_id.is_empty()
+                    && row.src_file_id.as_deref() == Some(actual.file_id.as_str())
+                    && row.src_volume_id.as_ref().is_none_or(|id| id == &actual.volume_id)
+                    && row.src_size == Some(actual.size_bytes)
+                    && row.src_head_hash.as_deref() == Some(actual.head_hash.as_str())
             });
         let matches_recorded_content = row.blake3_hash.as_deref().is_some_and(|expected| {
             capture_file_identity_with_blake3(to_p)
@@ -2298,18 +2416,18 @@ pub fn reconcile_organizer_on_launch(db: &Database) -> Result<(), String> {
                 .as_deref()
                 == Some(expected)
         });
+        // A later byte-identical occupant is not the file this attempt
+        // created. Never mint a fresh Undo receipt from content alone.
         let interrupted_copy = row.phase == "copied_verified"
-            && to_exists
-            && from_exists
-            && matches_recorded_content;
-        let destination_is_result = to_exists
-            && (interrupted_copy
-                || (!from_exists
-                    && (matches_recorded_dest
-                        || matches_same_volume_source
-                        || (row.cross_volume && matches_recorded_content))));
+            && to_exists && from_exists && matches_recorded_dest && matches_recorded_content;
+        let destination_is_result = to_exists && (interrupted_copy || (!from_exists &&
+            if row.cross_volume {
+                matches_recorded_dest && matches_recorded_content
+            } else {
+                matches_same_volume_source && (row.dst_file_id.is_none() || matches_recorded_dest)
+            }));
         if destination_is_result {
-            let dst_file_id = dest_identity.map(|fp| fp.file_id);
+            let dst_file_id = dest_identity.as_ref().map(|fp| fp.file_id.clone());
             recovered_by_op
                 .entry(row.op_id.clone())
                 .or_default()
@@ -2327,6 +2445,8 @@ pub fn reconcile_organizer_on_launch(db: &Database) -> Result<(), String> {
                     src_volume_id: row.src_volume_id.clone(),
                     src_file_id: row.src_file_id.clone(),
                     dst_file_id,
+                    dst_volume_id: dest_identity.map(|fp| fp.volume_id),
+                    undo_move_pending: false,
                     status_note: Some("Recovered after interruption; review before undo.".to_string()),
                     undone: false,
                 });
@@ -2947,6 +3067,132 @@ pub fn tab_untag_resource_in_db(db: &Database, job_id: &str, tag_name: &str) -> 
 #[cfg(test)]
 mod interruption_tests {
     use super::*;
+
+    fn history_move(from: &Path, to: &Path) -> JournalEntry {
+        let fp = capture_file_identity_with_blake3(to).unwrap();
+        JournalEntry {
+            file_key: "synthetic".into(), op_kind: "rename".into(),
+            from_path: from.to_string_lossy().into_owned(), to_path: to.to_string_lossy().into_owned(),
+            blake3_hash: fp.full_blake3, cross_volume: false,
+            src_volume_id: Some(fp.volume_id.clone()), src_file_id: Some(fp.file_id.clone()),
+            dst_volume_id: Some(fp.volume_id),
+            undo_move_pending: false,
+            dst_file_id: Some(fp.file_id), status_note: None, undone: false,
+        }
+    }
+
+    fn history_seed(db: &Database, id: &str, created: i64, entries: &[JournalEntry]) {
+        db.lock_conn().unwrap().execute(
+            "INSERT INTO operation_history (id,op_type,summary,entries_json,state,created_at,undone_at)
+             VALUES (?1,'batch_file_op','Synthetic test',?2,'partial',?3,?3)",
+            params![id, serde_json::to_string(entries).unwrap(), created],
+        ).unwrap();
+    }
+
+    #[test]
+    fn old_history_undo_retries_only_remaining_items_and_ignores_other_broken_receipts() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Database::open(root.path()).unwrap();
+        let before = root.path().join("before.mp4");
+        let after = root.path().join("after.mp4");
+        let blocked = root.path().join("blocked.mp4");
+        let moved = root.path().join("moved.mp4");
+        std::fs::write(&after, b"file one").unwrap();
+        std::fs::write(&moved, b"file two").unwrap();
+        std::fs::write(&blocked, b"new occupant").unwrap();
+        let entries = [history_move(&before, &after), history_move(&blocked, &moved)];
+        for i in 0..125 {
+            history_seed(&db, &format!("op-{i}"), i, &entries);
+        }
+        db.lock_conn().unwrap().execute(
+            "UPDATE operation_history SET entries_json = '{invalid' WHERE id = 'op-123'", [],
+        ).unwrap();
+
+        let summaries = list_operation_summaries(&db).unwrap();
+        assert_eq!(summaries.len(), 125);
+        assert_eq!(summaries[1].state, "unreadable");
+        assert_eq!(summaries[1].pending_count, 0);
+        assert_eq!(summaries[124].id, "op-0");
+        assert_eq!(summaries[124].pending_count, 2);
+        assert!(summaries[124].undone_at.is_some());
+        let first = undo_operation(&db, "op-0").unwrap();
+        let partial = list_operation_summaries(&db).unwrap().pop().unwrap();
+        assert_eq!(partial.state, "partial");
+        assert_eq!(partial.entry_count, 2);
+        assert_eq!(partial.pending_count, 1);
+        assert!(partial.undone_at.is_none());
+        assert_eq!(first.succeeded, 1);
+        assert!(first.errors.iter().any(|s| s.contains("Undo conflict")));
+        assert_eq!(std::fs::read(&before).unwrap(), b"file one");
+        assert_eq!(std::fs::read(&blocked).unwrap(), b"new occupant");
+        assert_eq!(std::fs::read(&moved).unwrap(), b"file two");
+        std::fs::rename(&blocked, root.path().join("preserved")).unwrap();
+        std::fs::write(&after, b"unrelated new file").unwrap();
+        let second = undo_operation(&db, "op-0").unwrap();
+        assert_eq!(second.succeeded, 1);
+        let done = list_operation_summaries(&db).unwrap().pop().unwrap();
+        assert_eq!(done.state, "undone");
+        assert_eq!(done.pending_count, 0);
+        assert!(done.undone_at.is_some());
+        assert_eq!(std::fs::read(&after).unwrap(), b"unrelated new file");
+        assert_eq!(std::fs::read(&blocked).unwrap(), b"file two");
+        assert!(undo_operation(&db, "op-0").unwrap_err().contains("already undone"));
+        assert!(undo_operation(&db, "op-123").unwrap_err().contains("unreadable"));
+    }
+
+    #[test]
+    fn history_undo_never_moves_or_trashes_a_new_same_content_occupant() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Database::open(root.path()).unwrap();
+        for kind in ["rename", "copy"] {
+            let before = root.path().join(format!("{kind}-before.mp4"));
+            let after = root.path().join(format!("{kind}-after.mp4"));
+            let saved = root.path().join(format!("{kind}-saved.mp4"));
+            std::fs::write(&after, b"same bytes").unwrap();
+            let mut entry = history_move(&before, &after);
+            if kind == "copy" {
+                std::fs::copy(&after, &before).unwrap();
+                entry.op_kind = "copy".into();
+                entry.src_file_id = Some(capture_file_identity(&before).unwrap().file_id);
+            }
+            history_seed(&db, kind, 1, &[entry]);
+            std::fs::rename(&after, &saved).unwrap();
+            std::fs::copy(&saved, &after).unwrap();
+            let result = undo_operation(&db, kind);
+            assert!(result.is_err() || result.unwrap().succeeded == 0, "{kind}");
+            assert_eq!(std::fs::read(&after).unwrap(), b"same bytes");
+            assert_eq!(std::fs::read(&saved).unwrap(), b"same bytes");
+            assert_eq!(before.exists(), kind == "copy");
+        }
+    }
+
+    #[test]
+    fn protected_cross_volume_undo_retries_only_disposal_of_the_verified_extra_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Database::open(root.path()).unwrap();
+        let before = root.path().join("restored.mp4");
+        let after = root.path().join("moved.mp4");
+        std::fs::write(&after, b"original bytes").unwrap();
+        let mut entry = history_move(&before, &after);
+        // Force the cross-volume copy/verify path using only disposable files.
+        entry.cross_volume = true;
+        history_seed(&db, "cross", 0, &[entry]);
+        db.set_workspace_json("ws_protected_sources", &[after.to_string_lossy()]).unwrap();
+        let restored = undo_operation(&db, "cross").unwrap();
+        assert_eq!(restored.succeeded, 0);
+        assert!(restored.errors.iter().any(|e| e.contains("Extra copy kept")));
+        let record = read_history(&db, Some("cross")).unwrap().pop().unwrap();
+        assert_eq!(record.state, "partial");
+        assert_eq!(record.entries[0].op_kind, "copy");
+        assert!(record.entries[0].undo_move_pending);
+        assert!(crate::cleanup::is_file_protected(&db, Some(&after), None).unwrap());
+        assert_eq!(record.entries[0].src_file_id.as_deref(), Some(capture_file_identity(&before).unwrap().file_id.as_str()));
+        let second = undo_operation(&db, "cross").unwrap();
+        assert_eq!(second.succeeded, 0);
+        assert!(second.errors.iter().any(|e| e.contains("Protected copy kept")));
+        assert_eq!(std::fs::read(&before).unwrap(), b"original bytes");
+        assert_eq!(std::fs::read(&after).unwrap(), b"original bytes");
+    }
 
     #[test]
     fn interrupted_move_is_recovered_as_partial_history_and_can_be_undone() {

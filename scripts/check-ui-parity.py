@@ -40,6 +40,7 @@ SHARED_CAPABILITIES = [
     ("staged_publish_resolution", ["resolve_staged_publish", "get_staged_output_info", "reveal_staged_file"], ["resolve_staged_publish", "get_staged_output_info", "reveal_staged_file"]),
     ("source_file_management", ["rename_job_source", "delete_job_sources", "delete_job_outputs"], ["rename_job_source", "delete_job_sources", "delete_job_outputs"]),
     ("cleanup_and_replace_original", ["get_cleanup_candidates", "replace_original_with_completed_output"], ["get_cleanup_candidates", "replace_original_with_completed_output"]),
+    ("duplicate_frame_review", ["duplicate_comparison_frame"], ["duplicate_comparison_frame"]),
     ("sample_and_comparison", ["request_sample_preview", "get_job_comparison_availability"], ["request_sample_preview", "get_job_comparison_availability"]),
     ("unified_comparison_modes", ["heatmap", "Heatmap", "wipe", "Wipe", "Side-by-Side", "zoom-100"], ["Heatmap", "Wipe", "SideBySide", "Side-by-Side", "zoom_100"]),
     ("close_confirmation", ["check_close_status"], ["check_close_status"]),

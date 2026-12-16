@@ -30,7 +30,7 @@ pub struct TimedPerceptualHash {
     pub dhash: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DuplicateScanSummary {
     pub exact_groups_found: usize,
     pub equivalent_pairs_found: usize,
@@ -1756,6 +1756,40 @@ pub fn detect_perceptual_similarities_detailed(
     )
 }
 
+// Small buckets are exhaustive. In a dense bucket compare nearby signatures
+// in each of the eight projections, never a fixed prefix of the catalog. Rank
+// the bits outside the matching band first and use the other hash to break ties.
+const EXHAUSTIVE_IMAGE_BUCKET: usize = 256;
+const IMAGE_NEIGHBOR_RADIUS: usize = 16;
+type ImageBand = (u8, u16);
+type ImageRank = (u64, u64, usize);
+
+fn image_bands(seq: &[TimedPerceptualHash], index: usize) -> HashMap<ImageBand, ImageRank> {
+    let mut ranks = HashMap::new();
+    for frame in seq {
+        for band in 0..8u8 {
+            let (primary, secondary) = if band < 4 {
+                (frame.phash, frame.dhash)
+            } else {
+                (frame.dhash, frame.phash)
+            };
+            let rotated = primary.rotate_right(u32::from(band % 4) * 16);
+            ranks.entry((band, rotated as u16)).or_insert((rotated >> 16, secondary, index));
+        }
+    }
+    ranks
+}
+
+fn image_neighbors(bucket: &[ImageRank], rank: ImageRank) -> &[ImageRank] {
+    if bucket.len() <= EXHAUSTIVE_IMAGE_BUCKET {
+        return bucket;
+    }
+    let pos = bucket.partition_point(|item| *item < rank);
+    let lo = pos.saturating_sub(IMAGE_NEIGHBOR_RADIUS);
+    let hi = (pos + IMAGE_NEIGHBOR_RADIUS + 1).min(bucket.len());
+    &bucket[lo..hi]
+}
+
 pub fn detect_perceptual_similarities_detailed_controlled(
     db: &Database,
     ffmpeg_path: &Path,
@@ -1983,58 +2017,38 @@ pub fn detect_perceptual_similarities_detailed_controlled(
             }
         }
 
-        let mut lsh_index: HashMap<(u8, u16), Vec<usize>> = HashMap::new();
+        let stop = || wait_while_paused(cancel_flag, pause_flag.map(|p| p.as_ref()));
+        let mut lsh_index: HashMap<ImageBand, Vec<ImageRank>> = HashMap::new();
         for (idx, (_, seq)) in items.iter().enumerate() {
-            for frame in seq {
-                for band in 0..4u8 {
-                    let p_chunk = ((frame.phash >> (band * 16)) & 0xFFFF) as u16;
-                    let d_chunk = ((frame.dhash >> (band * 16)) & 0xFFFF) as u16;
-                    lsh_index.entry((band, p_chunk)).or_default().push(idx);
-                    lsh_index.entry((band + 4, d_chunk)).or_default().push(idx);
-                }
+            if stop() {
+                return Ok((perceptual_count, partial_count, reduced_coverage_buckets));
+            }
+            for (band, rank) in image_bands(seq, idx) {
+                lsh_index.entry(band).or_default().push(rank);
             }
         }
-
-        const MAX_PERCEPTUAL_BUCKET_ITEMS: usize = 256;
-        let mut candidate_pairs: HashSet<(usize, usize)> = HashSet::new();
-        for bucket in lsh_index.values() {
-            if bucket.len() < 2 {
-                continue;
+        for bucket in lsh_index.values_mut() {
+            if stop() {
+                return Ok((perceptual_count, partial_count, reduced_coverage_buckets));
             }
-            let mut uniq: Vec<usize> = bucket.clone();
-            uniq.sort_unstable();
-            uniq.dedup();
-            if uniq.len() < 2 {
-                continue;
-            }
-            if uniq.len() > MAX_PERCEPTUAL_BUCKET_ITEMS {
+            if bucket.len() > EXHAUSTIVE_IMAGE_BUCKET {
                 reduced_coverage_buckets += 1;
-            }
-            let capped = &uniq[..uniq.len().min(MAX_PERCEPTUAL_BUCKET_ITEMS)];
-            for i in 0..capped.len() {
-                for j in (i + 1)..capped.len() {
-                    candidate_pairs.insert((capped[i], capped[j]));
-                }
+                bucket.sort_unstable();
             }
         }
 
-        let mut conn = db.lock_conn()?;
-        let tx = conn.transaction().map_err(|e| e.to_string())?;
-        for (i, j) in candidate_pairs {
-            if cancel_flag.load(Ordering::Relaxed) {
-                break;
+        // Keep only one image's candidates and a bounded group of writes.
+        // Never pause, compare signatures, or report progress with SQLite locked.
+        const WRITE_BATCH: usize = 128;
+        let mut save = |batch: &mut Vec<(usize, usize, TemporalAlignment)>| -> Result<(), String> {
+            if batch.is_empty() {
+                return Ok(());
             }
-            let (ref ea, ref seq_a) = items[i];
-            let (ref eb, ref seq_b) = items[j];
-            if ea.blake3_hash.is_some() && ea.blake3_hash == eb.blake3_hash {
-                continue;
-            }
-            let dur_a = ea.duration_secs.unwrap_or(1.0);
-            let dur_b = eb.duration_secs.unwrap_or(1.0);
-            if let Some(align) = align_perceptual_sequences(seq_a, dur_a, seq_b, dur_b) {
-                if align.confidence < min_conf {
-                    continue;
-                }
+            let mut conn = db.lock_conn()?;
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            for (i, j, align) in batch.drain(..) {
+                let ea = &items[i].0;
+                let eb = &items[j].0;
                 let (k1, k2, sa, ea_t, sb, eb_t, pa, pb) = if ea.file_key <= eb.file_key {
                     (
                         &ea.file_key,
@@ -2106,8 +2120,52 @@ pub fn detect_perceptual_similarities_detailed_controlled(
                 )
                 .map_err(|e| e.to_string())?;
             }
+            tx.commit().map_err(|e| e.to_string())
+        };
+
+        let mut batch = Vec::with_capacity(WRITE_BATCH);
+        let mut partners = HashSet::new();
+        'images: for (i, (ea, seq_a)) in items.iter().enumerate() {
+            if stop() {
+                break;
+            }
+            if let Some(cb) = progress_cb {
+                cb("Comparing images", 90.0 + 8.0 * i as f64 / items.len() as f64,
+                   i, items.len(), &ea.filename);
+            }
+            partners.clear();
+            for (band, rank) in image_bands(seq_a, i) {
+                let bucket = &lsh_index[&band];
+                for &(_, _, j) in image_neighbors(bucket, rank) {
+                    if j > i {
+                        partners.insert(j);
+                    }
+                }
+            }
+            for &j in &partners {
+                if stop() {
+                    break 'images;
+                }
+                let (eb, seq_b) = &items[j];
+                if ea.file_key == eb.file_key
+                    || (ea.blake3_hash.is_some() && ea.blake3_hash == eb.blake3_hash)
+                {
+                    continue;
+                }
+                let Some(align) = align_perceptual_sequences(
+                    seq_a, ea.duration_secs.unwrap_or(1.0), seq_b, eb.duration_secs.unwrap_or(1.0),
+                ) else {
+                    continue;
+                };
+                if align.confidence >= min_conf {
+                    batch.push((i, j, align));
+                    if batch.len() == WRITE_BATCH {
+                        save(&mut batch)?;
+                    }
+                }
+            }
         }
-        tx.commit().map_err(|e| e.to_string())?;
+        save(&mut batch)?;
     }
 
     Ok((perceptual_count, partial_count, reduced_coverage_buckets))
@@ -2309,7 +2367,7 @@ pub fn list_duplicate_groups(
     };
 
     let build_group = |mut comp_entries: Vec<CatalogEntry>,
-                       comp_edges: Vec<DuplicateEdgeInfo>|
+                       mut comp_edges: Vec<DuplicateEdgeInfo>|
      -> Option<DuplicateGroup> {
         if comp_entries.len() < 2 || comp_edges.is_empty() {
             return None;
@@ -2336,10 +2394,17 @@ pub fn list_duplicate_groups(
                 s += (e.tags.len() as i64) * 20;
                 s
             };
-            score(b).cmp(&score(a))
+            score(b).cmp(&score(a)).then_with(|| a.file_key.cmp(&b.file_key))
         });
 
-        let group_kind = comp_edges[0].match_kind.clone();
+        // A remux can connect two otherwise byte-identical copies. Never allow
+        // arbitrary HashSet traversal to arm Trash for the remux as an exact copy.
+        comp_edges.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        let group_kind = if comp_edges.iter().any(|edge| edge.match_kind == "equivalent_stream") {
+            "equivalent_stream".to_string()
+        } else {
+            comp_edges[0].match_kind.clone()
+        };
         let is_exact_like = matches!(group_kind.as_str(), "exact" | "equivalent_stream");
         let keep_key = comp_entries[0].file_key.clone();
         let total_size: u64 = comp_entries.iter().map(|e| e.size_bytes).sum();
@@ -2464,7 +2529,8 @@ pub fn list_duplicate_groups(
         }
     }
 
-    groups.sort_by_key(|a| std::cmp::Reverse(a.estimated_savings_bytes));
+    groups.sort_by(|a, b| b.estimated_savings_bytes.cmp(&a.estimated_savings_bytes)
+        .then_with(|| a.group_id.cmp(&b.group_id)));
     Ok(groups)
 }
 
@@ -2615,6 +2681,122 @@ mod tests {
         eprintln!("5000 catalog rows, median: full display query {:.3} ms, exact scan projection {:.3} ms",
             display_times[3].as_secs_f64() * 1000.0,
             projection_times[3].as_secs_f64() * 1000.0);
+    }
+
+    #[test]
+    fn duplicate_review_never_labels_a_mixed_stream_component_byte_identical() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let mut keys = Vec::new();
+        for (name, bytes) in [("a.mp4", "same"), ("b.mp4", "same"), ("c.mkv", "remux")] {
+            let p = dir.path().join(name);
+            std::fs::write(&p, bytes).unwrap();
+            keys.push(crate::catalog::ensure_path_in_catalog(&db, &p, None).unwrap().0);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        assert_eq!(detect_exact_duplicates(&db, false, 2, &cancel).unwrap().0, 1);
+        let (a, b) = ordered_pair(&keys[1], &keys[2]);
+        db.lock_conn().unwrap().execute(
+            "INSERT INTO similarity_edges
+             (id, file_key_a, file_key_b, match_kind, confidence, review_status, created_at)
+             VALUES ('remux', ?1, ?2, 'equivalent_stream', 0.99, 'pending', 1)",
+            params![a, b],
+        ).unwrap();
+
+        let ids = (0..20).map(|_| {
+            let groups = list_duplicate_groups(&db, None).unwrap();
+            assert_eq!(groups.len(), 1);
+            let group = &groups[0];
+            assert_eq!(group.members.len(), 3);
+            assert_eq!(group.match_kind, "equivalent_stream", "mixed copies need manual review");
+            (group.group_id.clone(), group.members[0].entry.file_key.clone())
+        }).collect::<HashSet<_>>();
+        assert_eq!(ids.len(), 1, "unchanged reads must not silently change group or keeper");
+        let exact = list_duplicate_groups(&db, Some("exact")).unwrap();
+        assert_eq!(exact[0].match_kind, "exact");
+        assert_eq!(exact[0].members.len(), 2);
+        assert!(exact[0].members.iter().all(|m| m.entry.file_key != keys[2]));
+    }
+
+    #[test]
+    fn duplicate_review_stopped_before_start_is_not_a_failure_and_can_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = crate::app_service::AppService::new_for_test(dir.path().to_owned()).unwrap();
+        let stopped = svc.duplicates_run_scan_with_progress(
+            false, false, None, Some(Arc::new(AtomicBool::new(true))), None,
+        ).unwrap();
+        assert!(stopped.canceled);
+        assert_eq!(svc.task_manager.active_permit_count("cpu"), 0);
+        assert!(!svc.duplicates_run_scan(false, false).unwrap().canceled);
+        let states = svc.task_manager.list_tasks().unwrap().into_iter()
+            .filter(|t| t.task_type == "duplicate_scan").map(|t| t.state).collect::<HashSet<_>>();
+        assert_eq!(states, HashSet::from(["canceled".to_string(), "completed".to_string()]));
+    }
+
+    #[test]
+    fn duplicate_review_image_neighborhoods_are_bounded_and_symmetric() {
+        let hashes = vec![TimedPerceptualHash { timestamp_secs: 0.0, phash: 1, dhash: 2 }; 3];
+        assert_eq!(image_bands(&hashes, 0).len(), 8, "identical frames do not inflate buckets");
+        let mut bucket: Vec<_> = (0..4096).map(|i| ((4095 - i) as u64, 0, i)).collect();
+        bucket.sort_unstable();
+        assert_eq!(image_neighbors(&bucket[..256], bucket[42]).len(), 256);
+        for &rank in &bucket {
+            let partners = image_neighbors(&bucket, rank);
+            assert!(partners.len() > 1 && partners.len() <= 2 * IMAGE_NEIGHBOR_RADIUS + 1);
+            for &other in partners {
+                assert!(image_neighbors(&bucket, other).contains(&rank));
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_review_dense_images_cover_the_tail_and_stop_before_more_comparisons() {
+        // Supply cached one-frame sequences to the real catalog scan. All eight
+        // bands are dense; no other band can accidentally rescue the last files.
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let hash = serde_json::to_string(&vec![TimedPerceptualHash {
+            timestamp_secs: 0.0,
+            phash: 0xa54b,
+            dhash: 0x531d,
+        }]).unwrap();
+        const COUNT: usize = 265;
+        for i in 0..COUNT {
+            let p = dir.path().join(format!("frame-{i:04}.png"));
+            std::fs::write(&p, i.to_le_bytes()).unwrap();
+            let (key, _) = crate::catalog::ensure_path_in_catalog(&db, &p, None).unwrap();
+            db.lock_conn().unwrap().execute(
+                "INSERT INTO fingerprints (id, file_key, fp_type, algo_version, value_text, created_at)
+                 VALUES (?1, ?2, 'perceptual_seq', ?3, ?4, 1)",
+                params![Uuid::new_v4().to_string(), key, PERCEPTUAL_ALGO_VERSION, hash],
+            ).unwrap();
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let scan = |cb: Option<&DuplicateProgressCb>| {
+            detect_perceptual_similarities_detailed_controlled(
+                &db, Path::new("not-used-with-cached-images"), &cancel, None, cb,
+            ).unwrap()
+        };
+        let (pairs, partial, dense) = scan(None);
+        assert_eq!(dense, 8);
+        assert_eq!(partial, 0);
+        let members: usize = db.lock_conn().unwrap().query_row(
+            "SELECT COUNT(*) FROM (
+                SELECT file_key_a FROM similarity_edges UNION SELECT file_key_b FROM similarity_edges
+             )",
+            [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(members, COUNT, "no image may be silently excluded by catalog order");
+        assert!(pairs < COUNT * 64, "identical signatures must not fan out quadratically");
+
+        let stop = cancel.clone();
+        let cb: DuplicateProgressCb = Arc::new(move |phase, _, _, _, _| {
+            if phase == "Comparing images" {
+                stop.store(true, Ordering::Relaxed);
+            }
+        });
+        assert_eq!(scan(Some(&cb)).0, 0);
+        assert!(cancel.load(Ordering::Relaxed));
     }
 
     #[test]

@@ -72,7 +72,7 @@ import {
 import { createEncodeController } from "./controllers/encode";
 import { createImportController } from "./controllers/import";
 import { createModalsController } from "./controllers/modals";
-import { createOrganizeController } from "./controllers/organize";
+import { catalogDuplicateBadge, createOrganizeController } from "./controllers/organize";
 import { createPreviewController } from "./controllers/preview";
 import { createQueuePageController } from "./controllers/queue-page";
 import { createRepairController, hasRepairOutput, type RepairRun } from "./controllers/repair";
@@ -2965,20 +2965,9 @@ export function startApp() {
     if (organizeState.sideRail) {
       const catItem = organizeState.sideRail.toolItems.find((it) => it.id === "catalog_dups");
       if (catItem) {
-        catItem.statusCls = catalogDupStatus.status === "running"
-          ? "is-running"
-          : catalogDupStatus.status === "failed"
-            ? "is-err"
-            : catalogDupStatus.scanned
-              ? "is-done"
-              : "is-idle";
-        catItem.statusText = catalogDupStatus.status === "running"
-          ? `Running ${Math.round(catalogDupStatus.pct || 0)}%`
-          : catalogDupStatus.status === "failed"
-            ? "Failed"
-            : catalogDupStatus.scanned
-              ? `${catalogDupStatus.count ?? 0} grp`
-              : "Not started";
+        const badge = catalogDuplicateBadge(catalogDupStatus);
+        catItem.statusCls = badge.cls;
+        catItem.statusText = badge.text;
       }
     }
     syncFooterTasks();

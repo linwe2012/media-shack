@@ -1,7 +1,10 @@
 <script lang="ts">
-  import { platformUi } from './platform-ui.svelte';
+  import { historyPageSize, platformUi } from './platform-ui.svelte';
 
   const org = $derived(platformUi.batchOrganize);
+  const pageCount = $derived(Math.ceil(org.history.length / historyPageSize));
+  const pageStart = $derived(org.historyPage * historyPageSize);
+  const busy = $derived(org.historyLoading || org.historyUndoId !== null);
 </script>
 
 <div id="org-controls-panel" class="config-strip">
@@ -65,7 +68,32 @@
       {/if}
     </div>
   {:else if org.mode === 'history'}
-    <div class="muted">Durable operation journal (supports safe Undo when original paths remain free).</div>
+    <div class="compact-filter-row">
+      {#if pageCount > 1}
+        <button type="button" class="btn btn-ghost btn-sm" disabled={org.historyPage === 0} onclick={() => platformUi.batchOrganize.historyPage--}>Previous</button>
+        <span class="muted">Page {org.historyPage + 1} of {pageCount}</span>
+        <button type="button" class="btn btn-ghost btn-sm" disabled={org.historyPage + 1 >= pageCount} onclick={() => platformUi.batchOrganize.historyPage++}>Next</button>
+      {/if}
+      {#if org.historyReadError}
+        <span role="alert">{org.historyReadError}</span>
+        <button type="button" class="btn btn-secondary btn-sm" disabled={busy} onclick={() => org.onReloadHistory()}>Retry</button>
+      {:else if org.historyLoading}
+        <span role="status" class="muted">Refreshing history…</span>
+      {:else if !org.history.length}
+        <span class="muted">No file changes to undo.</span>
+      {/if}
+    </div>
+    {#if org.historyResult}
+      <div role="status">{org.historyResult.summary}</div>
+      {#if org.historyResult.errors.length > 0}
+        <details open>
+          <summary>Undo details</summary>
+          <div style="max-height:8rem;overflow:auto;overflow-wrap:anywhere;white-space:pre-line">
+            {#each org.historyResult.errors as issue}<div>{issue}</div>{/each}
+          </div>
+        </details>
+      {/if}
+    {/if}
   {/if}
 </div>
 
@@ -74,17 +102,17 @@
     <table class="table-simple">
       <thead><tr><th>Date</th><th>Summary</th><th>Items</th><th>State</th><th>Action</th></tr></thead>
       <tbody>
-        {#each org.history as h (h.id)}
+        {#each org.history.slice(pageStart, pageStart + historyPageSize) as h (h.id)}
           <tr>
             <td>{new Date(h.created_at * 1000).toLocaleString()}</td>
             <td>{h.summary}</td>
-            <td>{h.entries.length}</td>
-            <td>{h.state}</td>
+            <td>{h.entry_count}</td>
+            <td>{h.state}{h.pending_count > 0 && h.pending_count < h.entry_count ? ` · ${h.pending_count} left` : ''}</td>
             <td>
-              {#if h.state !== 'undone'}
-                <button type="button" class="btn btn-ghost btn-sm" onclick={() => org.onUndoHistory(h.id)}>Undo</button>
-              {:else}
-                Undone
+              {#if h.pending_count > 0}
+                <button type="button" class="btn btn-ghost btn-sm" disabled={busy || !!org.historyReadError}
+                  title={org.historyReadError ? "Refresh history before undoing another operation" : undefined}
+                  onclick={() => org.onUndoHistory(h.id)}>{org.historyUndoId === h.id ? 'Undoing…' : 'Undo'}</button>
               {/if}
             </td>
           </tr>

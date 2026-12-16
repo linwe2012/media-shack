@@ -24,7 +24,7 @@ use crate::metadata_interop::{
 use crate::organize::{
     assign_tags_bulk, create_or_get_tag, execute_batch_file_operations, preview_batch_move_or_copy,
     remove_tags_bulk, suggest_tags, BatchOpExecResult, CollectionRecord, FileOpPreviewItem,
-    FileOpPreviewResult, OperationHistoryRecord, RenameOptions, TagRecord,
+    FileOpPreviewResult, OperationHistorySummary, RenameOptions, TagRecord,
 };
 use crate::repair::{diagnose_media_file, repair_damaged_video, RepairDiagnosis, RepairResult};
 use crate::tasks::{ResourceBudgets, TaskRecord};
@@ -419,10 +419,13 @@ pub async fn organize_execute_batch(
 }
 
 #[tauri::command]
-pub fn organize_list_history(
+pub async fn organize_list_history(
     state: State<'_, AppState>,
-) -> Result<Vec<OperationHistoryRecord>, String> {
-    state.service.organize_list_history()
+) -> Result<Vec<OperationHistorySummary>, String> {
+    let svc = state.service.clone();
+    tokio::task::spawn_blocking(move || svc.organize_list_history())
+        .await
+        .map_err(|e| format!("organize_list_history task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -431,14 +434,9 @@ pub async fn organize_undo(
     operation_id: String,
 ) -> Result<BatchOpExecResult, String> {
     let svc = state.service.clone();
-    tokio::task::spawn_blocking(move || {
-        let _guard = svc.scheduler.cleanup_lock.lock();
-        let res = svc.organize_undo(&operation_id)?;
-        svc.scheduler.emit_snapshot_changed();
-        Ok(res)
-    })
-    .await
-    .map_err(|e| format!("organize_undo task failed: {e}"))?
+    tokio::task::spawn_blocking(move || svc.organize_undo(&operation_id))
+        .await
+        .map_err(|e| format!("organize_undo task failed: {e}"))?
 }
 
 // ============================================================================
@@ -621,13 +619,12 @@ pub fn duplicates_run_scan(
                 };
                 let label = if sum.reduced_coverage_buckets > 0 {
                     format!(
-                        "{:.1} MB/s · {} exact, {} equiv, {} perc, {} partial ({} dense buckets capped)",
+                        "{:.1} MB/s · {} exact, {} equiv, {} perc, {} partial (image comparisons sampled)",
                         mb_s,
                         sum.exact_groups_found,
                         sum.equivalent_pairs_found,
                         sum.perceptual_pairs_found,
-                        sum.partial_overlaps_found,
-                        sum.reduced_coverage_buckets
+                        sum.partial_overlaps_found
                     )
                 } else {
                     format!(
@@ -657,6 +654,7 @@ pub fn duplicates_run_scan(
                             "state": "completed",
                             "pct": 100.0,
                             "phase": "Completed",
+                            "reduced_coverage_buckets": sum.reduced_coverage_buckets,
                             "done": 1,
                             "total": 1,
                             "current_file": "",
@@ -701,6 +699,18 @@ pub async fn duplicates_list_groups(
     tokio::task::spawn_blocking(move || svc.duplicates_list_groups(match_kind.as_deref()))
         .await
         .map_err(|e| format!("duplicates_list_groups task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn duplicate_comparison_frame(
+    state: State<'_, AppState>,
+    target: media_shack_core::app_service::duplicate_frames::DuplicateFrameTarget,
+    timestamp_secs: f64,
+) -> Result<tauri::ipc::Response, String> {
+    let svc = state.service.clone();
+    let bytes = tokio::task::spawn_blocking(move || svc.duplicate_comparison_frame(&target, timestamp_secs))
+        .await.map_err(|e| format!("Comparison could not finish: {e}"))??;
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 #[tauri::command]

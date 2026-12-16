@@ -1,3 +1,4 @@
+mod duplicate_compare;
 mod panes_catalog;
 mod panes_media;
 mod sidebar_panels;
@@ -9,7 +10,7 @@ use crate::integrity::IntegrityCheckRecord;
 use crate::intelligence::{FaceGroupRecord, FaceObservationRecord};
 use media_shack_core::app_service::organize_ai::TagSuggestionReport;
 use crate::models::{MoveByTagResult, QueueTab, TabOrganizeOverview, TrashPreviewPlan};
-use crate::organize::{FileOpPreviewResult, OperationHistoryRecord};
+use crate::organize::{FileOpPreviewResult, OperationHistorySummary};
 use crate::ui::components::{empty_media_actions, lucide_icon, modal_btn, progress_bar, sidebar_card};
 use crate::ui::slider::{MediaSlider, MediaSliderEvent};
 use crate::ui::theme::Palette;
@@ -38,6 +39,14 @@ pub enum OrganizeSideTab {
     Tasks,
 }
 
+enum CatalogScanStatus {
+    Idle,
+    Complete,
+    Sampled,
+    Stopped,
+    Failed(String),
+}
+
 impl OrganizeSideTab {
     pub fn is_embedded_tool(self) -> bool {
         matches!(
@@ -51,6 +60,8 @@ impl OrganizeSideTab {
         )
     }
 }
+
+pub(in crate::ui) const HISTORY_PAGE_SIZE: usize = 50;
 
 pub struct OrganizeUiState {
     review_pages: HashMap<(String, &'static str), (String, usize)>,
@@ -85,7 +96,12 @@ pub struct OrganizeUiState {
     pub merge_face_source_id: Option<String>,
     pub catalog_dup_filter: &'static str,
     pub catalog_dup_groups: Vec<DuplicateGroup>,
-    pub catalog_dup_scanned: bool,
+    catalog_dup_status: CatalogScanStatus,
+    catalog_compare: duplicate_compare::CatalogCompare,
+    catalog_dup_loaded_filter: &'static str,
+    catalog_dup_loading: bool,
+    catalog_dup_queued: bool,
+    catalog_dup_error: Option<String>,
     pub catalog_dup_keeper_by_group: HashMap<String, String>,
     pub catalog_face_groups: Vec<FaceGroupRecord>,
     pub batch_mode: &'static str,
@@ -95,7 +111,13 @@ pub struct OrganizeUiState {
     pub batch_replace_input: Entity<InputState>,
     pub batch_dest_input: Entity<InputState>,
     pub batch_preview: Option<FileOpPreviewResult>,
-    pub batch_history: Vec<OperationHistoryRecord>,
+    pub batch_history: Vec<OperationHistorySummary>,
+    pub history_page: usize,
+    pub history_revision: u64,
+    pub history_loading: bool,
+    pub history_error: Option<String>,
+    pub history_undo_id: Option<String>,
+    pub history_result: Option<String>,
     pub integrity_history: Vec<IntegrityCheckRecord>,
     pub integrity_target_input: Entity<InputState>,
     pub tag_input: Entity<InputState>,
@@ -204,7 +226,12 @@ impl OrganizeUiState {
             merge_face_source_id: None,
             catalog_dup_filter: "all",
             catalog_dup_groups: Vec::new(),
-            catalog_dup_scanned: false,
+            catalog_dup_status: CatalogScanStatus::Idle,
+            catalog_compare: duplicate_compare::CatalogCompare::new(window, cx),
+            catalog_dup_loaded_filter: "all",
+            catalog_dup_loading: false,
+            catalog_dup_queued: false,
+            catalog_dup_error: None,
             catalog_dup_keeper_by_group: HashMap::new(),
             catalog_face_groups: Vec::new(),
             batch_mode: "rename",
@@ -215,6 +242,12 @@ impl OrganizeUiState {
             batch_dest_input,
             batch_preview: None,
             batch_history: Vec::new(),
+            history_page: 0,
+            history_revision: 0,
+            history_loading: false,
+            history_error: None,
+            history_undo_id: None,
+            history_result: None,
             integrity_history: Vec::new(),
             integrity_target_input,
             tag_input,
@@ -683,21 +716,8 @@ impl MediaShackApp {
                 self.refresh_library_data(cx);
                 return;
             }
-            OrganizeSideTab::CatalogDups => {
-                let kind = if self.organize_ui.catalog_dup_filter == "all" {
-                    None
-                } else {
-                    Some(self.organize_ui.catalog_dup_filter)
-                };
-                if let Ok(gs) = self.backend.duplicates_list_groups(kind) {
-                    self.organize_ui.catalog_dup_groups = gs;
-                }
-            }
-            OrganizeSideTab::Batch => {
-                if let Ok(hist) = self.backend.organize_list_history() {
-                    self.organize_ui.batch_history = hist;
-                }
-            }
+            OrganizeSideTab::CatalogDups => self.refresh_catalog_duplicate_groups(cx),
+            OrganizeSideTab::Batch => self.refresh_operation_history(cx),
             OrganizeSideTab::CatalogPeople => {
                 if let Ok(gs) = self.backend.faces_list_groups() {
                     self.organize_ui.catalog_face_groups = gs;
@@ -800,7 +820,11 @@ impl MediaShackApp {
         let cat_dup_status = if let Some(p) = org.active_ops.get(&OrganizeOpKind::CatalogDuplicates)
         {
             fmt_running(p)
-        } else if org.catalog_dup_scanned || !org.catalog_dup_groups.is_empty() {
+        } else if matches!(org.catalog_dup_status, CatalogScanStatus::Stopped) {
+            ("Stopped".to_string(), StatusTone::Idle)
+        } else if matches!(org.catalog_dup_status, CatalogScanStatus::Failed(_)) {
+            ("Failed".to_string(), StatusTone::Idle)
+        } else if !matches!(org.catalog_dup_status, CatalogScanStatus::Idle) || !org.catalog_dup_groups.is_empty() {
             (
                 format!("{} grp", org.catalog_dup_groups.len()),
                 StatusTone::Done,

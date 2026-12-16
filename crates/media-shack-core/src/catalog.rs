@@ -2426,10 +2426,29 @@ const CURRENT_DUPLICATE_EDGES: &str = "FROM similarity_edges se
     )";
 
 pub fn query_catalog(db: &Database, filter: &CatalogFilter) -> Result<CatalogPage, String> {
+    query_catalog_rows(db, filter, false)
+}
+
+fn query_catalog_rows(
+    db: &Database,
+    filter: &CatalogFilter,
+    one_location_per_key: bool,
+) -> Result<CatalogPage, String> {
     let conn = db.lock_conn()?;
     let mut clauses: Vec<String> = vec!["fl.is_current = 1".to_string()];
     let mut sql_params: Vec<rusqlite::types::Value> = Vec::new();
 
+    // File-key lookups represent physical files, not a page of paths.
+    // Collapse hard links *before* applying the page size, keeping the
+    // existing first-by-name representative. Library browsing still shows
+    // every current path, including when filtered by file key.
+    if one_location_per_key {
+        clauses.push(
+            "fl.location_id = (SELECT choice.location_id FROM file_locations choice
+                WHERE choice.file_key = mf.file_key AND choice.is_current = 1
+                ORDER BY choice.filename, choice.path, choice.location_id LIMIT 1)".to_string(),
+        );
+    }
     if let Some(ref fkeys) = filter.file_keys {
         if fkeys.is_empty() {
             return Ok(CatalogPage {
@@ -2793,15 +2812,18 @@ pub fn load_entries_by_file_keys(
     if file_keys.is_empty() {
         return Ok(Vec::new());
     }
-    let mut all = Vec::new();
-    for chunk in file_keys.chunks(400) {
-        let mut p = query_catalog(
+    let mut seen = std::collections::HashSet::new();
+    let keys: Vec<_> = file_keys.iter().filter(|key| seen.insert(key.as_str())).cloned().collect();
+    let mut all = Vec::with_capacity(keys.len());
+    for chunk in keys.chunks(400) {
+        let mut p = query_catalog_rows(
             db,
             &CatalogFilter {
                 file_keys: Some(chunk.to_vec()),
                 limit: Some(chunk.len()),
                 ..Default::default()
             },
+            true,
         )?;
         all.append(&mut p.items);
     }
@@ -3263,6 +3285,33 @@ mod tests {
         crate::duplicates::dismiss_similarity_edge(&db, &groups[0].edges[0].id).unwrap();
         scan();
         assert!(crate::duplicates::list_duplicate_groups(&db, Some("exact")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn selected_file_keys_do_not_drop_later_items_when_one_has_several_locations() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("01-original.mp4");
+        let alias = dir.path().join("02-alias.mp4");
+        let last = dir.path().join("03-independent.mp4");
+        std::fs::write(&original, b"hard links").unwrap();
+        std::fs::hard_link(&original, &alias).unwrap();
+        std::fs::write(&last, b"ordinary file").unwrap();
+        let db = Database::in_memory().unwrap();
+        let root = add_library_root(&db, dir.path(), None, true, vec![], false, 0).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        scan_library_root(&db, &root.id, None, Some(0), &cancel, None).unwrap();
+        let rows = query_catalog(&db, &CatalogFilter::default()).unwrap().items;
+        assert_eq!(rows.len(), 3, "the Library must still show all physical paths");
+        assert_eq!(rows[0].file_key, rows[1].file_key);
+        let expected = [rows[0].file_key.clone(), rows[2].file_key.clone()];
+        let loaded = load_entries_by_file_keys(&db, &expected).unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].location_id, rows[0].location_id);
+        assert_eq!(loaded[1].file_key, rows[2].file_key, "a hard link must not consume another selection's slot");
+        let repeated = vec![expected[0].clone(); 401];
+        assert_eq!(load_entries_by_file_keys(&db, &repeated).unwrap().len(), 1);
+        let requested = CatalogFilter { file_keys: Some(expected.to_vec()), ..Default::default() };
+        assert_eq!(query_catalog(&db, &requested).unwrap().items.len(), 3);
     }
 
     #[test]

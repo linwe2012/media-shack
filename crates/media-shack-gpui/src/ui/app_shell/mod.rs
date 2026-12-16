@@ -486,13 +486,7 @@ impl MediaShackApp {
                                 app.library_ui.stats = app.backend.catalog_get_stats().ok();
                                 app.run_library_query(cx);
                             }
-                            OrganizeSideTab::CatalogDups => {
-                                let filter = app.organize_ui.catalog_dup_filter;
-                                if let Ok(groups) = app.backend.duplicates_list_groups((filter != "all").then_some(filter)) {
-                                    app.organize_ui.catalog_dup_groups = groups;
-                                    cx.notify();
-                                }
-                            }
+                            OrganizeSideTab::CatalogDups => app.refresh_catalog_duplicate_groups(cx),
                             _ => {}
                         }
                     }

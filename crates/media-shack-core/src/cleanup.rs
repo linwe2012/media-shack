@@ -43,8 +43,8 @@ fn reviewed_library_target(
         return Some(ReviewedLibraryTarget::NonExact);
     };
     let hash = full_blake3.filter(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))?;
-    // The UI group_id uses the first edge of a HashSet. Bind the entire
-    // exact component instead, independent of traversal order.
+    // A display ID alone cannot prove that membership is unchanged. Bind
+    // the entire exact component independently of its presentation order.
     let mut edges: Vec<_> = group
         .edges
         .iter()
