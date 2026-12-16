@@ -438,6 +438,8 @@ export function createEncodeController(ctx: AppContext) {
   function updateDualProgressBarsDom(q: QueueTab, jobs: JobRecord[], prog: JobProgressEvent | null): void {
     const m = computeDualProgressMetrics(q, jobs, prog);
     if (!m) return;
+    encodeState.stripFailedCount = m.failedCount;
+    encodeState.stripWarnCount = m.warnCount;
     if (chromeState.encodeStrip) {
       const es = chromeState.encodeStrip;
       es.curPct = m.curPct;
@@ -457,6 +459,8 @@ export function createEncodeController(ctx: AppContext) {
     const snapshot = ctx.getSnapshot();
     if (!q || !snapshot || activeMode(q) !== "encode" || (jobs.length === 0 && !jobs.some(isQueuedJob))) {
       chromeState.encodeStrip = null;
+      encodeState.stripFailedCount = 0;
+      encodeState.stripWarnCount = 0;
       return;
     }
     const subView = ctx.activeEncodeSubView(q);
@@ -475,6 +479,8 @@ export function createEncodeController(ctx: AppContext) {
       ? snapshot.active_progress
       : null;
     const m = computeDualProgressMetrics(q, jobs, activeProg);
+    encodeState.stripFailedCount = m?.failedCount ?? 0;
+    encodeState.stripWarnCount = m?.warnCount ?? 0;
     const doneCount = allQueued.filter((j) =>
       j.status === "completed" || j.status === "below_savings_target"
     ).length;

@@ -390,8 +390,7 @@ impl MediaShackApp {
                             && !self.transcode.queue_view_active
                             && !self.transcode.stats_view_active,
                         |el| {
-                            let qid = active_tab.as_ref().map(|tab| tab.id.clone());
-                            let qid_start = qid.clone();
+                            let qid_start = active_tab.as_ref().map(|tab| tab.id.clone());
                             let reason = if self.transcode.queue_launch_in_flight {
                                 Some("Preparing selected videos and output paths")
                             } else if self.transcode.pending_cleanup_consent.is_some() {
@@ -401,11 +400,6 @@ impl MediaShackApp {
                             } else {
                                 None
                             };
-                            let add_disabled = reason.or(if sel_count == 0 {
-                                Some("Select one or more videos to add to the queue")
-                            } else {
-                                None
-                            });
                             let can_start_waiting = !is_running
                                 && !self.has_paused_waiting_jobs()
                                 && self.filter.cached_ready_count > 0;
@@ -420,18 +414,6 @@ impl MediaShackApp {
                                     .items_center()
                                     .flex_shrink_0()
                                     .gap(px(4.0))
-                                    .child(modal_btn_when(
-                                        "btn-add-to-queue",
-                                        "Add to Queue",
-                                        false,
-                                        add_disabled,
-                                        cx.listener(move |this, _, _, cx| {
-                                            if let Some(id) = &qid {
-                                                let selected: Vec<_> = this.selected_ids.iter().cloned().collect();
-                                                this.run_admit_jobs_with_consent(id, &selected, None, false, cx);
-                                            }
-                                        }),
-                                    ))
                                     .child(modal_btn_when(
                                         "btn-start-queue",
                                         "Start",

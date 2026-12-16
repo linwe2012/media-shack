@@ -1,6 +1,6 @@
 [package]
 name = "media-shack"
-version = "0.6.25"
+version = "0.6.26"
 description = "Media Shack — overnight local video archiving and remuxing desktop app"
 authors = ["Media Shack Contributors"]
 edition = "2021"

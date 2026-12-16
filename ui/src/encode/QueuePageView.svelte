@@ -427,7 +427,7 @@
       <strong>{v.allQueuedCount === 0 ? "This tab's Queue is empty" : "No queued items match this filter"}</strong>
       <p class="muted" style="font-size:12px;margin:6px 0 12px;">
         {v.allQueuedCount === 0
-          ? 'Select videos in this tab\'s Video List. Choose Add to Queue to prepare jobs without starting the queue, or Start to begin encoding.'
+          ? 'Select videos in this tab\'s Video List and click Start to begin encoding.'
           : "Switch filter pills above to inspect other queued items."}
       </p>
       {#if v.allQueuedCount === 0}

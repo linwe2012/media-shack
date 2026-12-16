@@ -286,6 +286,8 @@ export interface EncodeState {
   colFilterPopover: ColFilterPopoverView | null;
   statsView: StatsGraphView | null;
   exploreStatsView: StatsGraphView | null;
+  stripFailedCount: number;
+  stripWarnCount: number;
 }
 
 export const encodeState: EncodeState = $state({
@@ -302,4 +304,6 @@ export const encodeState: EncodeState = $state({
   colFilterPopover: null,
   statsView: null,
   exploreStatsView: null,
+  stripFailedCount: 0,
+  stripWarnCount: 0,
 });

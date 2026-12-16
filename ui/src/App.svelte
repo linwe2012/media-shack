@@ -419,7 +419,6 @@
           <button id="btn-pause-after" class="btn btn-sm btn-secondary" class:hidden={!actions.pauseLabel || Boolean(encodeStrip)} type="button">{actions.pauseLabel}</button>
           <button id="btn-cancel-current" class="btn btn-sm btn-danger-outline" class:hidden={!actions.pauseLabel || Boolean(encodeStrip)} type="button">Cancel file</button>
           <div class="queue-admission-actions" class:hidden={actions.startHidden} class:encode-admission={actions.mode === "encode"}>
-            <button id="btn-add-to-queue" class="btn btn-secondary btn-sm" class:hidden={actions.mode !== "encode"} disabled={actions.addToQueueDisabled || Boolean(chromeState.queueLaunch)} title={chromeState.queueLaunch || (actions.addToQueueDisabled ? "Select videos with metadata to add to the queue" : "Add selected videos without starting or resuming the queue")} type="button">Add to Queue</button>
             <button id="btn-start-queue" class="btn btn-primary btn-sm primary-cta-btn" disabled={actions.startDisabled || Boolean(chromeState.queueLaunch)} title={chromeState.queueLaunch || (actions.startDisabled ? (actions.startLabel.startsWith('Waiting') ? 'Waiting for video metadata (ffprobe) to finish' : actions.mode === 'encode' ? 'Select one or more videos in the list to start encoding' : actions.startLabel) : actions.startLabel)} type="button">{chromeState.queueLaunch && actions.mode !== "encode" ? "Preparing…" : actions.startLabel}</button>
           </div>
           <button id="btn-toggle-inspector" class="btn btn-secondary btn-sm action-icon-btn" type="button" title="Toggle Side Panel" aria-label="Toggle Side Panel" aria-expanded="true">
@@ -630,18 +629,19 @@
                 </div>
 
                 {#if encodeStrip.queueCount > 0}
+                  <span class="encode-strip-divider" aria-hidden="true"></span>
                   <div class="encode-strip-progress" data-encode-strip-progress>
-                    <div class="encode-strip-prog-item" class:is-idle={!encodeStrip.isRunning} title={`Current: ${encodeStrip.curTitle} (${encodeStrip.curStat})`}>
-                      {#if encodeStrip.isRunning}
+                    {#if encodeStrip.isRunning}
+                      <div class="encode-strip-prog-item" title={`Current: ${encodeStrip.curTitle} (${encodeStrip.curStat})`}>
                         <span class="encode-strip-prog-lbl">Current</span>
                         <div class="encode-strip-track">
                           <div class={`encode-strip-fill ${encodeStrip.curTone}`} data-strip-cur-fill style:width={`${Math.max(0, Math.min(100, encodeStrip.curPct)).toFixed(1)}%`}></div>
                         </div>
-                      {/if}
-                      <span class="encode-strip-pct tabular-nums" data-strip-cur-stat>{encodeStrip.curStat}</span>
-                    </div>
-                    <span class="encode-strip-sep" aria-hidden="true">·</span>
-                    <div class="encode-strip-prog-item" title={`Total: ${encodeStrip.doneCount}/${encodeStrip.queueCount} done (${encodeStrip.totStat})`}> 
+                        <span class="encode-strip-pct tabular-nums" data-strip-cur-stat>{encodeStrip.curStat}</span>
+                      </div>
+                      <span class="encode-strip-sep" aria-hidden="true">·</span>
+                    {/if}
+                    <div class="encode-strip-prog-item" title={`Total: ${encodeStrip.doneCount}/${encodeStrip.queueCount} done (${encodeStrip.totStat})`}>
                       <span class="encode-strip-prog-lbl tabular-nums" data-strip-tot-count>{encodeStrip.doneCount}/{encodeStrip.queueCount} done</span>
                       <div class="encode-strip-track is-segmented">
                         <div class="encode-strip-seg-fill is-ok" data-strip-tot-ok style:width={`${encodeStrip.totOkPct.toFixed(2)}%`}></div>
@@ -650,6 +650,12 @@
                         <div class="encode-strip-seg-fill is-warn" data-strip-tot-warn style:width={`${encodeStrip.totWarnPct.toFixed(2)}%`}></div>
                       </div>
                       <span class="encode-strip-pct is-ok tabular-nums" data-strip-tot-stat>{encodeStrip.totStat}</span>
+                      {#if encodeState.stripFailedCount > 0}
+                        <span class="encode-strip-issue is-err tabular-nums">· {encodeState.stripFailedCount} failed</span>
+                      {/if}
+                      {#if encodeState.stripWarnCount > 0}
+                        <span class="encode-strip-issue is-warn tabular-nums">· {encodeState.stripWarnCount} review</span>
+                      {/if}
                       {#if encodeStrip.savedLabel}
                         <span class="encode-strip-saved tabular-nums" data-strip-saved>· {encodeStrip.savedLabel}</span>
                       {/if}

@@ -623,9 +623,16 @@ impl MediaShackApp {
                             }),
                     ),
             )
-            // Center: Dual compact progress bars (Current + Total)
+            // Center: Divider + compact progress bars (Current when running + Total)
             .when(queued_count > 0, |el| {
                 el.child(
+                    div()
+                        .w(px(1.0))
+                        .h(px(16.0))
+                        .bg(Palette::border())
+                        .flex_shrink_0(),
+                )
+                .child(
                     div()
                         .flex()
                         .items_center()
@@ -635,43 +642,45 @@ impl MediaShackApp {
                         .px(px(6.0))
                         .overflow_hidden()
                         .text_size(px(11.5))
-                        // Current video progress bar
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .flex_auto()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .text_color(Palette::muted())
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .flex_shrink_0()
-                                        .child("Current"),
-                                )
-                                .child(
-                                    progress_bar((cur_pct / 100.0) as f32, 6.0, cur_color)
-                                        .flex_1()
-                                        .min_w(px(36.0))
-                                        .bg(Palette::surface_elevated()),
-                                )
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(Palette::text())
-                                        .flex_shrink_0()
-                                        .child(cur_stat),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_color(Palette::muted())
-                                .opacity(0.55)
-                                .flex_shrink_0()
-                                .child("·"),
-                        )
+                        // Current video progress bar (only while actively encoding)
+                        .when(is_running, |d| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .flex_auto()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .text_color(Palette::muted())
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .flex_shrink_0()
+                                            .child("Current"),
+                                    )
+                                    .child(
+                                        progress_bar((cur_pct / 100.0) as f32, 6.0, cur_color)
+                                            .flex_1()
+                                            .min_w(px(36.0))
+                                            .bg(Palette::surface_elevated()),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Palette::text())
+                                            .flex_shrink_0()
+                                            .child(cur_stat),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_color(Palette::muted())
+                                    .opacity(0.55)
+                                    .flex_shrink_0()
+                                    .child("·"),
+                            )
+                        })
                         // Total queue progress bar
                         .child({
                             let tot_segs: Vec<(f64, Rgba)> = [
@@ -723,6 +732,24 @@ impl MediaShackApp {
                                         .flex_shrink_0()
                                         .child(format!("{tot_pct:.1}%")),
                                 )
+                                .when(failed_count > 0, |d| {
+                                    d.child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Palette::danger())
+                                            .flex_shrink_0()
+                                            .child(format!("· {failed_count} failed")),
+                                    )
+                                })
+                                .when(warn_count > 0, |d| {
+                                    d.child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Palette::warn())
+                                            .flex_shrink_0()
+                                            .child(format!("· {warn_count} review")),
+                                    )
+                                })
                                 .when_some(saved_label, |d, (saved, is_larger)| {
                                     d.child(
                                         div()

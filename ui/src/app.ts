@@ -3120,11 +3120,6 @@ export function startApp() {
     }
   }
 
-  $<HTMLButtonElement>("btn-add-to-queue").onclick = () => {
-    const q = activeQueue();
-    if (q && activeMode(q) === "encode") void admitEncodeSelection(q, activeQueueJobs(), false);
-  };
-
   let startingQueueAction = false;
   $<HTMLButtonElement>("btn-start-queue").onclick = async () => {
     if (startingQueueAction) return;
