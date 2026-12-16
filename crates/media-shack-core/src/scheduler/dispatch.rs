@@ -2443,6 +2443,9 @@ fn ensure_source_full_blake3(fp: Option<&mut SourceFingerprint>, path: &Path) ->
 }
 
 #[cfg(test)]
+mod real_replace;
+
+#[cfg(test)]
 mod duplicate_reuse_tests {
     use super::*;
     use crate::db::Database;
