@@ -1151,6 +1151,10 @@ pub(crate) fn reconcile_queue_rescan(
             .collect();
         let new_path_opt = if native_candidates.len() == 1 {
             Some(native_candidates[0].clone())
+        } else if output_jobs.iter().any(|job| job.source_path == job.destination_path) {
+            // A verified file move may update history. Equal bytes cannot
+            // assign another copy to an in-place replacement reference.
+            None
         } else {
             let old_count = all_reference_path_count(&jobs, expected);
             let candidates: Vec<String> = report
@@ -1622,10 +1626,11 @@ fn job_has_staged_work(job: &JobRecord) -> bool {
 
 fn job_has_existing_output(job: &JobRecord, skipped_keys: &HashSet<String>) -> bool {
     job_has_staged_work(job) || (job.status == JobStatus::Completed
-        && !job.destination_path.is_empty()
-        && job.destination_path != job.source_path
-        && !path_is_under_skipped(Path::new(&job.destination_path), skipped_keys)
-        && Path::new(&job.destination_path).exists())
+        && (job.output_fingerprint.is_some()
+            || (!job.destination_path.is_empty()
+                && job.destination_path != job.source_path
+                && !path_is_under_skipped(Path::new(&job.destination_path), skipped_keys)
+                && Path::new(&job.destination_path).exists())))
 }
 
 fn is_active(status: &JobStatus) -> bool {
@@ -2821,6 +2826,33 @@ mod tests {
         assert_eq!(loaded_a.status_reason.as_deref(), Some("history A"));
         assert_eq!(loaded_b.source_path, crate::catalog::normalize_display_path(&a));
         assert_eq!(loaded_b.status_reason.as_deref(), Some("history B"));
+    }
+
+    #[test]
+    fn completed_job_survives_missing_source_and_a_moved_output() {
+        let (temp, db, queue_id) = db();
+        let root = temp.path().join("media");
+        std::fs::create_dir_all(&root).unwrap();
+        let src = root.join("original.mp4");
+        let out = root.join("encoded.mkv");
+        let moved = root.join("renamed.mkv");
+        std::fs::write(&src, b"synthetic input").unwrap();
+        std::fs::write(&out, b"synthetic output").unwrap();
+        let fp = capture_file_identity_with_hash_cache(&db, &src, None, None).unwrap();
+        let mut row = job(&queue_id, &src, fp, JobStatus::Completed);
+        row.destination_path = crate::catalog::normalize_display_path(&out);
+        row.output_fingerprint = Some(capture_file_identity_with_hash_cache(&db, &out, None, None).unwrap());
+        db.upsert_job(&row).unwrap();
+        std::fs::remove_file(&src).unwrap();
+        std::fs::rename(&out, &moved).unwrap();
+        let report = reconcile_queue_rescan_identities(
+            &db, &queue_id, &[root], &[moved.clone()], None, None,
+        ).unwrap();
+        assert!(!report.pruned_missing_job_ids.contains(&row.id));
+        let saved = db.get_job(&row.id).unwrap().unwrap();
+        assert_eq!(saved.status, JobStatus::Completed);
+        assert_eq!(saved.destination_path, crate::catalog::normalize_display_path(&moved));
+        assert!(moved.exists());
     }
 
     #[test]
