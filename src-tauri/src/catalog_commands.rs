@@ -619,13 +619,12 @@ pub fn duplicates_run_scan(
                 };
                 let label = if sum.reduced_coverage_buckets > 0 {
                     format!(
-                        "{:.1} MB/s · {} exact, {} equiv, {} perc, {} partial ({} dense buckets capped)",
+                        "{:.1} MB/s · {} exact, {} equiv, {} perc, {} partial (image comparisons sampled)",
                         mb_s,
                         sum.exact_groups_found,
                         sum.equivalent_pairs_found,
                         sum.perceptual_pairs_found,
-                        sum.partial_overlaps_found,
-                        sum.reduced_coverage_buckets
+                        sum.partial_overlaps_found
                     )
                 } else {
                     format!(
@@ -655,6 +654,7 @@ pub fn duplicates_run_scan(
                             "state": "completed",
                             "pct": 100.0,
                             "phase": "Completed",
+                            "reduced_coverage_buckets": sum.reduced_coverage_buckets,
                             "done": 1,
                             "total": 1,
                             "current_file": "",

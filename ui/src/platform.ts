@@ -58,6 +58,18 @@ import { duplicateView, setDuplicateFrame, setDuplicateGroups, setDuplicateLoadE
 import { setIntegrityHistory, setRepairDiagnosis, setRepairResult, type IntegrityHistory as IntegrityHistoryRecord, type RepairDiagnosis, type RepairResult as RepairResultData } from './repair-view.svelte';
 import { isLiveTask, previewConversion, previewInterrupted, setBackgroundPolicy, setTaskResources, tasksView, type BackgroundTaskPolicy, type CacheStats, type ResourceBudgets, type TaskRecord } from './tasks-view.svelte';
 
+interface DuplicateProgress {
+  task_id?: string;
+  state: string;
+  pct: number;
+  phase?: string;
+  done?: number;
+  total?: number;
+  current_file?: string;
+  label?: string;
+  reduced_coverage_buckets?: number;
+}
+
 type AccentName = 'neutral' | 'amber' | 'sage' | 'custom';
 interface WindowMaterialInfo {
   platform: string;
@@ -250,7 +262,7 @@ export function startPlatform() {
     updateDownloading: false,
     updateProgress: null as SettingsUpdateProgress | null,
     updateDownloadedPath: null as string | null,
-    dupScanProgress: null as { state?: string; phase?: string; done?: number; total?: number; pct?: number; current_file?: string; label?: string } | null,
+    dupScanProgress: null as DuplicateProgress | null,
     autoUpdateCheck: !window.__MEDIA_SHACK_UI_TEST__ && localStorage.getItem("ms_auto_update_check") !== "false",
     showStatusBar: localStorage.getItem("ms_show_status_bar") !== "false",
     showCpuUsage: localStorage.getItem("ms_show_cpu_usage") === "true",
@@ -1340,84 +1352,77 @@ export function startPlatform() {
   // DUPLICATES VIEW
   // =========================================================================
 
+  let scanTaskId: string | null = null;
+  let earlyScanEvents: Map<string, DuplicateProgress> | null = null;
+
+  function receiveDuplicateProgress(progress: DuplicateProgress): void {
+    const id = progress.task_id;
+    // A queued scan can be stopped before invoke resolves. Keep the latest
+    // event for this attempt; older tasks must never change the new button.
+    if (earlyScanEvents && id) {
+      const prior = earlyScanEvents.get(id);
+      if (!prior || prior.state === "running") earlyScanEvents.set(id, progress);
+      return;
+    }
+    if (id && scanTaskId && scanTaskId !== id) return;
+    if (state.dupScanProgress && state.dupScanProgress.state !== "running") return;
+    if (id) scanTaskId = id;
+    renderDupScanProgress(progress);
+  }
+
   $("btn-dup-scan").onclick = async () => {
-    const btn = $("btn-dup-scan") as HTMLButtonElement | null;
+    if (earlyScanEvents || state.dupScanProgress?.state === "running") return;
+    earlyScanEvents = new Map();
     try {
-      if (btn) {
-        btn.disabled = true;
-        btn.textContent = "Scanning…";
-      }
-      renderDupScanProgress({ state: "running", pct: 2, phase: "Starting", done: 0, total: 0, label: "Starting duplicate scan…" });
+      renderDupScanProgress({ state: "running", pct: 2, phase: "Starting", label: "Starting duplicate scan…" });
       const savedPct = Number(localStorage.getItem("ms_dedupe_perceptual_pct") ?? 88);
       const minSimilarityPct = Number.isFinite(savedPct) ? Math.max(60, Math.min(99, Math.round(savedPct))) : 88;
-      await invoke("duplicates_run_scan", {
+      const task = await invoke<TaskRecord>("duplicates_run_scan", {
         alsoSha256: input("chk-dup-sha256").checked,
         includePerceptual: input("chk-dup-perceptual").checked,
         minSimilarityPct,
       });
+      scanTaskId = task.id;
+      const pending = earlyScanEvents.get(task.id);
+      earlyScanEvents = null;
+      if (pending) receiveDuplicateProgress(pending);
     } catch (err) {
+      earlyScanEvents = null;
       renderDupScanProgress({ state: "failed", pct: 0, label: String(err) });
-      if (btn) {
-        btn.disabled = false;
-        btn.textContent = "Scan Duplicates & Similar";
-      }
     }
   };
   $("sel-dup-filter").onchange = () => refreshDuplicates();
+  onAppEvent("ms-duplicate-retry", () => void refreshDuplicates());
 
-  function renderDupScanProgress(p) {
-    state.dupScanProgress = p || null;
-    const box = $("dup-scan-progress");
-    const btn = $("btn-dup-scan") as HTMLButtonElement | null;
-    const title = $("dup-prog-title");
-    const pctEl = $("dup-prog-pct");
-    const fill = $("dup-prog-fill");
-    const detail = $("dup-prog-detail");
-    const pct = Math.max(0, Math.min(100, Math.round(p?.pct || 0)));
+  function emitDuplicateStatus(): void {
+    const progress = state.dupScanProgress;
+    emitAppEvent("ms-catalog-dup-status", {
+      status: progress?.state === "completed" ? "done" : progress?.state ?? "idle",
+      pct: progress?.pct ?? 0,
+      phase: progress?.phase ?? "",
+      count: state.dupGroups.length,
+      scanned: progress?.state === "completed" || state.dupGroups.length > 0,
+    });
+  }
 
-    if (!p || p.state === "idle") {
-      if (box) box.classList.add("hidden");
-      if (btn) {
-        btn.disabled = false;
-        btn.textContent = "Scan Duplicates & Similar";
-      }
-      return;
-    }
-
-    if (p.state === "running") {
-      if (box) box.classList.remove("hidden");
-      if (btn) {
-        btn.disabled = true;
-        btn.textContent = `Scanning (${pct}%)…`;
-      }
-      if (title) title.textContent = p.phase || "Scanning duplicates…";
-      if (pctEl) pctEl.textContent = `${pct}%`;
-      if (fill) fill.style.width = `${pct}%`;
-      if (detail) {
-        detail.textContent = p.current_file
-          ? `${p.label || p.phase} · ${p.current_file}`
-          : (p.label || "Working…");
-      }
-      emitAppEvent("ms-catalog-dup-status", { status: "running", pct, phase: p.phase || "", count: state.dupGroups?.length ?? null });
-    } else if (p.state === "completed") {
-      if (box) box.classList.add("hidden");
-      if (btn) {
-        btn.disabled = false;
-        btn.textContent = "Scan Duplicates & Similar";
-      }
-      refreshDuplicates();
-    } else if (p.state === "failed") {
-      if (box) box.classList.remove("hidden");
-      if (btn) {
-        btn.disabled = false;
-        btn.textContent = "Scan Duplicates & Similar";
-      }
-      if (title) title.textContent = "Duplicate scan failed";
-      if (pctEl) pctEl.textContent = "Error";
-      if (fill) fill.style.width = "0%";
-      if (detail) detail.textContent = p.label || "Scan error";
-      emitAppEvent("ms-catalog-dup-status", { status: "failed", pct: 0, phase: p.label || "", count: state.dupGroups?.length ?? null });
-    }
+  function renderDupScanProgress(p: DuplicateProgress): void {
+    state.dupScanProgress = p;
+    const running = p.state === "running";
+    const stopped = p.state === "canceled";
+    const sampled = p.state === "completed" && (p.reduced_coverage_buckets ?? 0) > 0;
+    const pct = Math.max(0, Math.min(100, Math.round(p.pct || 0)));
+    button("btn-dup-scan").disabled = running;
+    $("dup-scan-progress").classList.toggle("hidden", p.state === "completed" && !sampled);
+    $("dup-prog-title").textContent = running ? p.phase || "Scanning duplicates…"
+      : stopped ? "Scan stopped" : sampled ? "Scan finished" : "Duplicate scan failed";
+    $("dup-prog-pct").textContent = running ? `${pct}%` : "";
+    $("dup-prog-fill").style.width = `${pct}%`;
+    $("dup-prog-fill").parentElement?.classList.toggle("hidden", !running);
+    $("dup-prog-detail").textContent = stopped ? "Results may be incomplete. Scan again to finish."
+      : sampled ? "Large image sets were sampled. Some similar images may be missing."
+      : p.current_file ? `${p.label || p.phase} · ${p.current_file}` : p.label || "";
+    emitDuplicateStatus();
+    if (stopped || p.state === "completed") void refreshDuplicates();
   }
 
   let dupRefreshInFlight = false;
@@ -1429,11 +1434,14 @@ export function startPlatform() {
       return;
     }
     dupRefreshInFlight = true;
+    duplicateView.refreshing = true;
     const summaryEl = $("lbl-dup-summary");
     if (summaryEl) summaryEl.textContent = "Loading duplicate groups…";
     try {
       const kind = control("sel-dup-filter").value;
-      state.dupGroups = await invoke<DuplicateGroup[]>("duplicates_list_groups", { matchKind: kind === "all" ? null : kind });
+      const groups = await invoke<DuplicateGroup[]>("duplicates_list_groups", { matchKind: kind === "all" ? null : kind });
+      if (dupRefreshQueued || kind !== control("sel-dup-filter").value) return;
+      state.dupGroups = groups;
       let totalSave = 0;
       if (!state.selectedDupGroupId || !state.dupGroups.some((g) => g.group_id === state.selectedDupGroupId)) {
         state.selectedDupGroupId = state.dupGroups[0]?.group_id || null;
@@ -1441,18 +1449,15 @@ export function startPlatform() {
       state.dupGroups.forEach((g) => { totalSave += g.estimated_savings_bytes; });
       setDuplicateGroups(state.dupGroups, state.selectedDupGroupId);
       if (summaryEl) summaryEl.textContent = `${state.dupGroups.length} groups · Est. savings ${fmtBytes(totalSave)}`;
-      emitAppEvent("ms-catalog-dup-status", {
-        status: state.dupScanProgress?.state === "running" ? "running" : "done",
-        pct: state.dupScanProgress?.pct || 100,
-        count: state.dupGroups.length,
-        scanned: true,
-      });
+      emitDuplicateStatus();
     } catch (err) {
+      if (dupRefreshQueued) return;
       console.error("refreshDuplicates error:", err);
       if (summaryEl) summaryEl.textContent = "Failed to load duplicate groups";
       setDuplicateLoadError(String(err));
     } finally {
       dupRefreshInFlight = false;
+      duplicateView.refreshing = dupRefreshQueued;
       if (dupRefreshQueued) {
         dupRefreshQueued = false;
         refreshDuplicates();
@@ -1980,6 +1985,16 @@ export function startPlatform() {
           tasksView.tasks = tasks;
           tasksView.loaded = true;
           tasksView.refreshError = null;
+          // Stop may retire a task just before the worker commits its
+          // terminal event. The task row is authoritative in that race.
+          if (!earlyScanEvents && scanTaskId && state.dupScanProgress?.state === "running") {
+            const scan = tasks.find((task) => task.id === scanTaskId);
+            if (scan?.state === "canceled" || scan?.state === "failed") {
+              receiveDuplicateProgress({
+                task_id: scan.id, state: scan.state, pct: 0, label: scan.error_message || "",
+              });
+            }
+          }
           const after = previewConversion();
           if (before && isLiveTask(before) && (!after || !isLiveTask(after))) {
             void refreshCacheOverview();
@@ -3096,7 +3111,7 @@ export function startPlatform() {
     if (state.activeOrgTool === "catalog_dups") void refreshDuplicates();
   });
   event.listen("duplicates_changed", () => { if (state.currentView === "transcode" && state.activeOrgTool === "catalog_dups") refreshDuplicates(); });
-  event.listen<{ state: string; pct: number; phase?: string; done?: number; total?: number; current_file?: string; label?: string }>("catalog_dup_progress", (e) => renderDupScanProgress(e.payload));
+  event.listen<DuplicateProgress>("catalog_dup_progress", (e) => receiveDuplicateProgress(e.payload));
   // Progress notifications invalidate a snapshot; a delayed event cannot
   // directly overwrite the active task or its message.
   for (const name of ["cache_migration", "task_updated", "tasks_updated", "tasks_changed"]) {

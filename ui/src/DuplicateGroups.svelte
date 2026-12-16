@@ -10,7 +10,7 @@
 </script>
 
 {#each duplicateView.groups as group (group.group_id)}
-  <button class="dup-group-card" class:active={duplicateView.selectedGroupId === group.group_id} type="button" onclick={() => select(group.group_id)}>
+  <button class="dup-group-card" class:active={duplicateView.selectedGroupId === group.group_id} type="button" disabled={duplicateView.refreshing || duplicateView.loadError !== null} onclick={() => select(group.group_id)}>
     <div><strong>{group.match_kind}</strong> · {(group.confidence * 100).toFixed(0)}%</div>
     <div class="muted">{group.members.length} files · Save {bytes(group.estimated_savings_bytes)}</div>
   </button>

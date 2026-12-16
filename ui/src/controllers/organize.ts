@@ -73,6 +73,14 @@ export interface OrganizeController {
   triggerTabDedupeScan: (q: QueueTab | null) => Promise<void>;
 }
 
+export function catalogDuplicateBadge(scan: ReturnType<AppContext["getCatalogDupStatus"]>) {
+  if (scan.status === "running") return { text: `Running ${Math.round(scan.pct || 0)}%`, cls: "is-running" };
+  if (scan.status === "canceled") return { text: "Stopped", cls: "is-idle" };
+  if (scan.status === "failed") return { text: "Failed", cls: "is-err" };
+  return scan.scanned ? { text: `${scan.count ?? 0} grp`, cls: "is-done" }
+    : { text: "Not started", cls: "is-idle" };
+}
+
 export function createOrganizeController(ctx: AppContext): OrganizeController {
   type SuggestionReport = {
     suggestions: TagSuggestionRecord[];
@@ -277,14 +285,7 @@ export function createOrganizeController(ctx: AppContext): OrganizeController {
           : { text: "Not started", cls: "is-idle" };
 
     const tagCount = (ov.available_tags || []).length;
-    const catalogDupStatus = ctx.getCatalogDupStatus();
-    const catDupBadge = catalogDupStatus.status === "running"
-      ? { text: `Running ${Math.round(catalogDupStatus.pct || 0)}%`, cls: "is-running" }
-      : catalogDupStatus.status === "failed"
-        ? { text: "Failed", cls: "is-err" }
-        : catalogDupStatus.scanned
-          ? { text: `${catalogDupStatus.count ?? 0} grp`, cls: "is-done" }
-          : { text: "Not started", cls: "is-idle" };
+    const catDupBadge = catalogDuplicateBadge(ctx.getCatalogDupStatus());
 
     const organizeSideTab = ctx.getOrganizeSideTab();
     const latestTasksCount = ctx.getLatestTasksCount();

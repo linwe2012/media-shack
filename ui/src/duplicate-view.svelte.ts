@@ -1,6 +1,7 @@
 import type { DuplicateGroup } from './library-view.svelte';
 
 export interface DuplicateViewState {
+  refreshing: boolean;
   groups: DuplicateGroup[];
   selectedGroupId: string | null;
   comparisonFrames: Record<string, string>;
@@ -8,6 +9,7 @@ export interface DuplicateViewState {
 }
 
 export const duplicateView = $state<DuplicateViewState>({
+  refreshing: false,
   groups: [],
   selectedGroupId: null,
   comparisonFrames: {},

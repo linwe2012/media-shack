@@ -1,5 +1,5 @@
 use gpui_kit::component::Sizable;
-use super::{OrganizeSideTab, HISTORY_PAGE_SIZE};
+use super::{CatalogScanStatus, OrganizeSideTab, HISTORY_PAGE_SIZE};
 use crate::backend_ext::{OrganizeOpKind, OrganizeOpProgress};
 use crate::db::JobRowSummary;
 use crate::models::TabOrganizeOverview;
@@ -1067,8 +1067,55 @@ impl MediaShackApp {
     // =========================================================================
     // LIBRARY & TOOLS — Catalog Duplicates
     // =========================================================================
+    // At most one read and one queued refresh. Finishing a scan must
+    // use the filter the person sees now, not the one used to start it.
+    pub(in crate::ui) fn refresh_catalog_duplicate_groups(&mut self, cx: &mut Context<Self>) {
+        if self.organize_ui.catalog_dup_loading {
+            self.organize_ui.catalog_dup_queued = true;
+            return;
+        }
+        self.organize_ui.catalog_dup_loading = true;
+        let filter = self.organize_ui.catalog_dup_filter;
+        let backend = self.backend.clone();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move {
+                backend.duplicates_list_groups((filter != "all").then_some(filter))
+            }).await;
+            let _ = this.update(cx, |app, cx| {
+                let org = &mut app.organize_ui;
+                org.catalog_dup_loading = false;
+                if std::mem::take(&mut org.catalog_dup_queued) || filter != org.catalog_dup_filter {
+                    app.refresh_catalog_duplicate_groups(cx);
+                    return;
+                }
+                match result {
+                    Ok(groups) => {
+                        org.catalog_dup_error = None;
+                        org.catalog_dup_loaded_filter = filter;
+                        org.catalog_dup_groups = groups;
+                    }
+                    Err(e) => org.catalog_dup_error = Some(e),
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
     pub(in crate::ui) fn render_org_catalog_dups_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let org = &self.organize_ui;
+        let running = org.active_ops.contains_key(&OrganizeOpKind::CatalogDuplicates);
+        let groups = if org.catalog_dup_filter == org.catalog_dup_loaded_filter && org.catalog_dup_error.is_none() {
+            org.catalog_dup_groups.as_slice()
+        } else {
+            &[]
+        };
+        let note = match &org.catalog_dup_status {
+            CatalogScanStatus::Sampled => Some("Large image sets were sampled. Some similar images may be missing.".to_string()),
+            CatalogScanStatus::Stopped => Some("Scan stopped. Scan again to finish.".to_string()),
+            CatalogScanStatus::Failed(error) => Some(format!("Could not scan duplicates: {error}")),
+            _ => None,
+        };
         div()
             .id("org-cdup-pane-scroll")
             .flex()
@@ -1079,6 +1126,7 @@ impl MediaShackApp {
                 div()
                     .flex()
                     .items_center()
+                    .flex_wrap()
                     .justify_between()
                     .gap(px(10.0))
                     .p(px(12.0))
@@ -1098,7 +1146,7 @@ impl MediaShackApp {
                                     .text_color(Palette::text())
                                     .child(format!(
                                         "Catalog Duplicates ({} group(s))",
-                                        org.catalog_dup_groups.len()
+                                        groups.len()
                                     )),
                             )
                             .child(
@@ -1112,40 +1160,34 @@ impl MediaShackApp {
                         div()
                             .flex()
                             .items_center()
+                            .flex_wrap()
                             .gap(px(6.0))
                             .children(
-                                [("all", "All"), ("exact", "Exact"), ("perceptual", "Perceptual")]
+                                [("all", "All"), ("exact", "Exact"), ("equivalent_stream", "Streams"),
+                                 ("perceptual", "Perceptual"), ("partial_overlap", "Partial")]
                                     .into_iter()
                                     .map(|(k, lbl)| {
-                                        modal_btn(
+                                        choice_pill(
                                             SharedString::from(format!("org-cd-flt-{k}")),
                                             lbl,
                                             org.catalog_dup_filter == k,
                                             cx.listener(move |this, _, _, cx| {
                                                 this.organize_ui.catalog_dup_filter = k;
-                                                let kind = if k == "all" { None } else { Some(k) };
-                                                if let Ok(gs) =
-                                                    this.backend.duplicates_list_groups(kind)
-                                                {
-                                                    this.organize_ui.catalog_dup_groups = gs;
-                                                }
-                                                cx.notify();
+                                                this.refresh_catalog_duplicate_groups(cx);
                                             }),
                                         )
                                     }),
                             )
-                            .child(modal_btn(
+                            .child(modal_btn_when(
                                 "org-cd-scan",
-                                if org.active_ops.contains_key(&OrganizeOpKind::CatalogDuplicates) {
-                                    "Scanning…"
-                                } else {
-                                    "Scan Duplicates & Similar"
-                                },
+                                "Scan Duplicates & Similar",
                                 true,
+                                running.then_some("A duplicate scan is already running."),
                                 cx.listener(|this, _, _, cx| {
                                     if this.organize_ui.active_ops.contains_key(&OrganizeOpKind::CatalogDuplicates) {
                                         return;
                                     }
+                                    this.organize_ui.catalog_dup_status = CatalogScanStatus::Idle;
                                     this.organize_ui.busy_scan = true;
                                     let cancel_flag = Arc::new(AtomicBool::new(false));
                                     let pause_flag = Arc::new(AtomicBool::new(false));
@@ -1165,25 +1207,13 @@ impl MediaShackApp {
                                     let backend = this.backend.clone();
                                     let sha = this.organize_ui.also_sha256;
                                     let perc = this.organize_ui.include_perceptual;
-                                    let kind_opt = match this.organize_ui.catalog_dup_filter {
-                                        "exact" => Some("exact".to_string()),
-                                        "perceptual" => Some("perceptual".to_string()),
-                                        _ => None,
-                                    };
                                     cx.spawn(async move |this, cx| {
                                         let res = cx
                                             .background_executor()
                                             .spawn(async move {
-                                                let sum = backend.duplicates_run_scan_with_progress(
-                                                    sha,
-                                                    perc,
-                                                    Some(prog_shared),
-                                                    Some(cancel_flag),
-                                                    Some(pause_flag),
-                                                )?;
-                                                let gs = backend
-                                                    .duplicates_list_groups(kind_opt.as_deref())?;
-                                                Ok::<_, String>((sum, gs))
+                                                backend.duplicates_run_scan_with_progress(
+                                                    sha, perc, Some(prog_shared), Some(cancel_flag), Some(pause_flag),
+                                                )
                                             })
                                             .await;
                                         in_flight.store(false, Ordering::Relaxed);
@@ -1191,22 +1221,13 @@ impl MediaShackApp {
                                             app.organize_ui.active_ops.remove(&OrganizeOpKind::CatalogDuplicates);
                                             app.organize_ui.active_op_controls.remove(&OrganizeOpKind::CatalogDuplicates);
                                             app.organize_ui.busy_scan = app.organize_ui.active_ops.contains_key(&OrganizeOpKind::TabDuplicates);
-                                            app.organize_ui.catalog_dup_scanned = true;
-                                            match res {
-                                                Ok((sum, gs)) => {
-                                                    if sum.canceled {
-                                                        app.set_status("Catalog duplicate scan stopped (partial cache saved).");
-                                                    } else {
-                                                        app.set_status(format!(
-                                                            "Catalog duplicates: {} exact, {} perceptual.",
-                                                            sum.exact_groups_found,
-                                                            sum.perceptual_pairs_found
-                                                        ));
-                                                    }
-                                                    app.organize_ui.catalog_dup_groups = gs;
-                                                }
-                                                Err(e) => app.set_error(e),
-                                            }
+                                            app.organize_ui.catalog_dup_status = match res {
+                                                Ok(sum) if sum.canceled => CatalogScanStatus::Stopped,
+                                                Ok(sum) if sum.reduced_coverage_buckets > 0 => CatalogScanStatus::Sampled,
+                                                Ok(_) => CatalogScanStatus::Complete,
+                                                Err(e) => CatalogScanStatus::Failed(e),
+                                            };
+                                            app.refresh_catalog_duplicate_groups(cx);
                                             cx.notify();
                                         });
                                     })
@@ -1218,20 +1239,29 @@ impl MediaShackApp {
             .when_some(org.active_ops.get(&OrganizeOpKind::CatalogDuplicates), |d, prog| {
                 d.child(self.render_org_op_progress_banner(prog, cx))
             })
-            .when(org.catalog_dup_groups.is_empty(), |d| {
-                d.child(
-                    div()
-                        .p(px(20.0))
-                        .rounded(px(10.0))
-                        .bg(Palette::surface())
-                        .border_1()
-                        .border_color(Palette::border())
-                        .text_xs()
-                        .text_color(Palette::muted())
-                        .child("No catalog duplicate groups loaded. Click \"Scan Duplicates & Similar\" above to analyze your Catalog Library."),
-                )
+            .when_some(note, |d, message| {
+                d.child(div().text_xs().text_color(Palette::text()).child(message))
             })
-            .children(org.catalog_dup_groups.iter().enumerate().map(|(gi, grp)| {
+            .when_some(org.catalog_dup_error.clone(), |d, error| {
+                d.child(div().flex().flex_wrap().items_center().gap(px(8.0))
+                    .child(div().text_xs().text_color(Palette::text()).child(format!("Could not load groups: {error}")))
+                    .child(modal_btn_when("org-cd-retry", "Retry", false,
+                        org.catalog_dup_loading.then_some("Refreshing duplicate groups…"),
+                        cx.listener(|this, _, _, cx| this.refresh_catalog_duplicate_groups(cx)))))
+            })
+            .when(groups.is_empty() && org.catalog_dup_error.is_none(), |d| {
+                let empty = if org.catalog_dup_loading {
+                    "Loading duplicate groups…"
+                } else if running {
+                    "Checking for duplicates…"
+                } else if org.catalog_dup_filter != "all" {
+                    "No groups match this filter. Choose All to see other match types."
+                } else {
+                    "No duplicate groups yet. Scan the library to check for matches."
+                };
+                d.child(div().p(px(20.0)).text_xs().text_color(Palette::muted()).child(empty))
+            })
+            .children(groups.iter().enumerate().map(|(gi, grp)| {
                 let selected_keeper: Option<String> = org
                     .catalog_dup_keeper_by_group
                     .get(&grp.group_id)

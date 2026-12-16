@@ -38,6 +38,14 @@ pub enum OrganizeSideTab {
     Tasks,
 }
 
+enum CatalogScanStatus {
+    Idle,
+    Complete,
+    Sampled,
+    Stopped,
+    Failed(String),
+}
+
 impl OrganizeSideTab {
     pub fn is_embedded_tool(self) -> bool {
         matches!(
@@ -87,7 +95,11 @@ pub struct OrganizeUiState {
     pub merge_face_source_id: Option<String>,
     pub catalog_dup_filter: &'static str,
     pub catalog_dup_groups: Vec<DuplicateGroup>,
-    pub catalog_dup_scanned: bool,
+    catalog_dup_status: CatalogScanStatus,
+    catalog_dup_loaded_filter: &'static str,
+    catalog_dup_loading: bool,
+    catalog_dup_queued: bool,
+    catalog_dup_error: Option<String>,
     pub catalog_dup_keeper_by_group: HashMap<String, String>,
     pub catalog_face_groups: Vec<FaceGroupRecord>,
     pub batch_mode: &'static str,
@@ -212,7 +224,11 @@ impl OrganizeUiState {
             merge_face_source_id: None,
             catalog_dup_filter: "all",
             catalog_dup_groups: Vec::new(),
-            catalog_dup_scanned: false,
+            catalog_dup_status: CatalogScanStatus::Idle,
+            catalog_dup_loaded_filter: "all",
+            catalog_dup_loading: false,
+            catalog_dup_queued: false,
+            catalog_dup_error: None,
             catalog_dup_keeper_by_group: HashMap::new(),
             catalog_face_groups: Vec::new(),
             batch_mode: "rename",
@@ -697,16 +713,7 @@ impl MediaShackApp {
                 self.refresh_library_data(cx);
                 return;
             }
-            OrganizeSideTab::CatalogDups => {
-                let kind = if self.organize_ui.catalog_dup_filter == "all" {
-                    None
-                } else {
-                    Some(self.organize_ui.catalog_dup_filter)
-                };
-                if let Ok(gs) = self.backend.duplicates_list_groups(kind) {
-                    self.organize_ui.catalog_dup_groups = gs;
-                }
-            }
+            OrganizeSideTab::CatalogDups => self.refresh_catalog_duplicate_groups(cx),
             OrganizeSideTab::Batch => self.refresh_operation_history(cx),
             OrganizeSideTab::CatalogPeople => {
                 if let Ok(gs) = self.backend.faces_list_groups() {
@@ -810,7 +817,11 @@ impl MediaShackApp {
         let cat_dup_status = if let Some(p) = org.active_ops.get(&OrganizeOpKind::CatalogDuplicates)
         {
             fmt_running(p)
-        } else if org.catalog_dup_scanned || !org.catalog_dup_groups.is_empty() {
+        } else if matches!(org.catalog_dup_status, CatalogScanStatus::Stopped) {
+            ("Stopped".to_string(), StatusTone::Idle)
+        } else if matches!(org.catalog_dup_status, CatalogScanStatus::Failed(_)) {
+            ("Failed".to_string(), StatusTone::Idle)
+        } else if !matches!(org.catalog_dup_status, CatalogScanStatus::Idle) || !org.catalog_dup_groups.is_empty() {
             (
                 format!("{} grp", org.catalog_dup_groups.len()),
                 StatusTone::Done,

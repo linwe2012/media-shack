@@ -329,7 +329,10 @@ impl AppService {
             );
             self.scheduler
                 .emit_event("task_updated", serde_json::json!({ "task_id": tid }));
-            return Err("Duplicate scan canceled.".to_string());
+            return Ok(DuplicateScanSummary {
+                canceled: true,
+                ..DuplicateScanSummary::default()
+            });
         };
         let _ = self.task_manager.update_task_progress_for_attempt(
             &tid,
@@ -375,8 +378,9 @@ impl AppService {
                     (
                         "completed",
                         format!(
-                            "{} exact group(s), {} perceptual pair(s)",
-                            sum.exact_groups_found, sum.perceptual_pairs_found
+                            "{} exact group(s), {} perceptual pair(s){}",
+                            sum.exact_groups_found, sum.perceptual_pairs_found,
+                            if sum.reduced_coverage_buckets > 0 { " · Image comparisons sampled" } else { "" }
                         ),
                     )
                 };

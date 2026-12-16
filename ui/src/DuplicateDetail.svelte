@@ -9,10 +9,22 @@
   let maxDuration = $derived(Math.max(1, ...(selectedGroup?.members.slice(0, 2).map((member) => member.entry.duration_secs ?? 1) ?? [])));
   let kept = $derived(selectedGroup?.members.find((member) => member.suggested_keep) ?? selectedGroup?.members[0] ?? null);
 
+  let lastReview = '';
+  let lastGroup = '';
   $effect(() => {
     const group = selectedGroup;
+    if (!group) return;
+    const identity = JSON.stringify([group.group_id, group.match_kind]);
+    const review = JSON.stringify([identity, ...group.members.map(({ entry, suggested_keep }) =>
+      [entry.file_key, entry.path, entry.blake3_hash, suggested_keep])]);
+    if (review === lastReview) return;
     timestamp = 0.5;
-    checkedKeys = group?.members.filter((member) => group.match_kind === 'exact' && !member.suggested_keep).map((member) => member.entry.file_key) ?? [];
+    // Never re-arm an unchecked copy on a refresh; changed membership
+    // in the same group requires an explicit selection.
+    checkedKeys = identity !== lastGroup && group.match_kind === 'exact'
+      ? group.members.filter(({ suggested_keep }) => !suggested_keep).map(({ entry }) => entry.file_key) : [];
+    lastReview = review;
+    lastGroup = identity;
   });
 
   function toggle(fileKey: string, checked: boolean): void {
@@ -39,11 +51,14 @@
 </script>
 
 {#if duplicateView.loadError}
-  <p class="muted">Failed loading Catalog Duplicates: {duplicateView.loadError}</p>
+  <p role="alert">Could not load duplicate groups: {duplicateView.loadError}</p>
+  <button class="btn btn-secondary btn-sm" type="button" disabled={duplicateView.refreshing} onclick={() => emit('ms-duplicate-retry')}>Retry</button>
+{:else if duplicateView.refreshing && !selectedGroup}
+  <p class="muted">Loading duplicate groups…</p>
 {:else if !selectedGroup}
   <p class="muted">No duplicate groups found for the selected filter.</p>
 {:else if kept}
-  <div class="card-panel">
+  <fieldset class="card-panel" disabled={duplicateView.refreshing} aria-busy={duplicateView.refreshing}>
     <div class="inline-row" style="justify-content:space-between">
       <div><strong>Group ({selectedGroup.match_kind})</strong> · Estimated savings: <strong>{bytes(selectedGroup.estimated_savings_bytes)}</strong></div>
       <div class="inline-row">
@@ -78,6 +93,7 @@
         </div>
       {/each}
     </div>
+    <div class="dup-files">
     <table class="table-simple">
       <thead><tr><th>Trash?</th><th>Path</th><th>Size</th><th>Res / Codec</th><th>Duration / Bitrate</th><th>Integrity</th><th>Recommendation</th></tr></thead>
       <tbody>
@@ -95,5 +111,6 @@
         {/each}
       </tbody>
     </table>
-  </div>
+    </div>
+  </fieldset>
 {/if}
