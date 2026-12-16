@@ -670,16 +670,79 @@ fn interrupted_publication_needs_ownership_not_just_size_and_quick_hash() {
 
 #[test]
 fn staged_exact_path_review_checks_source_and_stage_and_keeps_the_backup() {
+    use crate::queue_ops::copy_review::{CopyChoice, CopyDisposition};
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let service = crate::AppService::new_for_test(dir.to_owned()).unwrap();
     let db = &service.scheduler.db;
     let queue = seed_queue(db, dir);
-    let (mut job, stage, neighbor) = staged_attempt_fixture(db, dir, &queue, "exact");
+    let (mut job, stage, neighbor) = staged_attempt_fixture(db, dir, &queue, "review");
+    job.destination_path = job.source_path.clone();
+    job.output_mode = OutputMode::ReplaceOriginal;
+    job.recipe.container = ContainerFormat::Mp4;
+    job.error_stage = Some("exact_copy_review".into());
+    db.upsert_job(&job).unwrap();
+    db.update_publish_intent_state(&job.id, "awaiting_exact_path_review", Some(&job.source_path)).unwrap();
+    let source = Path::new(&job.source_path);
+    let original = std::fs::read(source).unwrap();
+    let staged = std::fs::read(&stage).unwrap();
+    let prepare = || service.prepare_staged_copy_review(&job.id).unwrap().unwrap();
+    let apply = |token: &str| service.apply_staged_copy_review(
+        &job.id, token, vec![CopyChoice {
+            path: job.source_path.clone(),
+            disposition: CopyDisposition::Replace,
+        }],
+    );
+
+    // A direct one-click action must never bypass a path-specific review.
+    assert!(service.resolve_staged_publish(
+        &job.id, "fault_tolerant_replace", None, true,
+    ).is_err());
+    for path in [source, stage.as_path()] {
+        let review = prepare();
+        let saved = path.with_extension("saved");
+        std::fs::rename(path, &saved).unwrap();
+        std::fs::copy(&saved, path).unwrap();
+        let result = apply(&review.token);
+        if path == source {
+            let rows = result.unwrap();
+            assert_eq!(rows.len(), 1);
+            assert!(rows[0].error.is_some());
+        } else {
+            assert!(result.is_err());
+        }
+        assert_eq!(std::fs::read(source).unwrap(), original);
+        assert_eq!(std::fs::read(&stage).unwrap(), staged);
+        std::fs::remove_file(path).unwrap();
+        std::fs::rename(&saved, path).unwrap();
+    }
+    let review = prepare();
+    assert_eq!(review.rows.len(), 1);
+    assert_eq!(review.rows[0].path, job.source_path);
+    let result = apply(&review.token).unwrap();
+    assert_eq!(result.len(), 1);
+    assert!(result[0].error.is_none(), "{result:?}");
+    assert_eq!(std::fs::read(result[0].backup_path.as_ref().unwrap()).unwrap(), original);
+    assert_eq!(std::fs::read(source).unwrap(), staged);
+    // Unlike ordinary publication, a reusable stage remains a separate
+    // file for additional choices. Never consume or link it to an original.
+    assert_eq!(std::fs::read(&stage).unwrap(), staged);
+    assert_ne!(capture_file_identity(source).unwrap().file_id, capture_file_identity(&stage).unwrap().file_id);
+    assert_eq!(std::fs::read(neighbor).unwrap(), b"keep me");
+}
+
+#[test]
+fn ordinary_staged_replace_checks_both_files_before_consuming_the_stage() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let service = crate::AppService::new_for_test(dir.to_owned()).unwrap();
+    let db = &service.scheduler.db;
+    let queue = seed_queue(db, dir);
+    let (mut job, stage, neighbor) = staged_attempt_fixture(db, dir, &queue, "ordinary");
     job.destination_path = job.source_path.clone();
     job.output_mode = OutputMode::ReplaceOriginal;
     db.upsert_job(&job).unwrap();
-    db.update_publish_intent_state(&job.id, "awaiting_exact_path_review", Some(&job.source_path)).unwrap();
+    db.update_publish_intent_state(&job.id, "needs_attention", Some(&job.source_path)).unwrap();
     let source = Path::new(&job.source_path);
     let original = std::fs::read(source).unwrap();
     let staged = std::fs::read(&stage).unwrap();
