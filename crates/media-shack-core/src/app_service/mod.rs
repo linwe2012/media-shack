@@ -42,6 +42,7 @@ pub struct AppService {
     pub app_data_dir: PathBuf,
     pub active_scans: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     pub(crate) edit_workers: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    active_forwards: Mutex<HashMap<String, Arc<AtomicBool>>>,
     pub active_video_ops: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     pub repair_items_lock: Arc<Mutex<()>>,
 }
@@ -62,6 +63,7 @@ impl AppService {
             app_data_dir,
             active_scans: Arc::new(Mutex::new(HashMap::new())),
             edit_workers: Mutex::new(HashMap::new()),
+            active_forwards: Mutex::new(HashMap::new()),
             active_video_ops: Arc::new(Mutex::new(HashMap::new())),
             repair_items_lock: Arc::new(Mutex::new(())),
         }

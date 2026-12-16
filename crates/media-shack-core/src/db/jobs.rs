@@ -1533,6 +1533,11 @@ impl Database {
         }
         let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
+        Self::upsert_jobs_in(&tx, jobs)?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    fn upsert_jobs_in(tx: &rusqlite::Transaction<'_>, jobs: &[JobRecord]) -> Result<(), String> {
         {
             let mut stmt = tx
                 .prepare(
@@ -1680,8 +1685,93 @@ impl Database {
                 .map_err(|e| e.to_string())?;
             }
         }
-        tx.commit().map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    /// Publish a complete, prepared Forward plan or none of it. Do not hold
+    /// the database lock during file identity reads, volume queries or probes.
+    pub(crate) fn commit_forward(
+        &self,
+        source: &QueueTab,
+        destination: &QueueTab,
+        create: bool,
+        selected: &[(String, String, Option<String>)],
+        jobs: &[JobRecord],
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<(), String> {
+        use rusqlite::OptionalExtension;
+        use std::collections::HashMap;
+        use std::sync::atomic::Ordering;
+
+        let err = |e: rusqlite::Error| e.to_string();
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_err(err)?;
+        let checkpoint = || {
+            if stop.load(Ordering::Relaxed) {
+                Err("Forward stopped. Nothing was added.".to_string())
+            } else {
+                Ok(())
+            }
+        };
+        checkpoint()?;
+        for tab in std::iter::once(source).chain((!create).then_some(destination)) {
+            let mode: Option<String> = tx.query_row(
+                "SELECT tab_type FROM queues WHERE id=?1", [&tab.id], |row| row.get(0),
+            ).optional().map_err(err)?;
+            let expected = serde_json::to_string(&tab.tab_type).map_err(|e| e.to_string())?;
+            if mode.as_deref() != Some(expected.trim_matches('"')) {
+                return Err("A tab changed. Review the selection and forward again.".into());
+            }
+        }
+        {
+            let mut verify = tx.prepare(
+                "SELECT EXISTS(SELECT 1 FROM jobs WHERE id=?1 AND queue_id=?2 AND source_path=?3
+                 AND (?4 IS NULL OR (status='completed' AND destination_path=?4)))",
+            ).map_err(err)?;
+            for (id, source_path, encoded) in selected {
+                checkpoint()?;
+                let present: bool = verify.query_row(
+                    params![id, source.id, source_path, encoded], |row| row.get(0),
+                ).map_err(err)?;
+                if !present {
+                    return Err("A selected file changed. Review the selection and forward again.".into());
+                }
+            }
+        }
+        if create {
+            Self::upsert_queue_locked(&tx, destination)?;
+        }
+        Self::upsert_jobs_in(&tx, jobs)?;
+        // Workspace values are serialized as JSON inside a JSON string.
+        // Read the latest value here so a concurrent tab edit is not lost.
+        let raw: Option<String> = tx.query_row(
+            "SELECT value_json FROM app_settings WHERE key='ws_tab_meta'", [], |row| row.get(0),
+        ).optional().map_err(err)?;
+        let mut metadata: HashMap<String, TabWorkspaceMeta> = match raw {
+            Some(serialized) => {
+                let json: String = serde_json::from_str(&serialized).map_err(|e| e.to_string())?;
+                serde_json::from_str(&json).map_err(|e| e.to_string())?
+            }
+            None => HashMap::new(),
+        };
+        let meta = metadata.entry(destination.id.clone()).or_default();
+        meta.forwarded_from = Some(source.name.clone());
+        meta.resource_source.get_or_insert_with(|| format!("Forwarded from {}", source.name));
+        let updated = serde_json::to_string(&metadata).map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT OR REPLACE INTO app_settings(key,value_json) VALUES ('ws_tab_meta',?1)",
+            [serde_json::to_string(&updated).map_err(|e| e.to_string())?],
+        ).map_err(err)?;
+        // Never pull the user out of a tab they switched to during preparation.
+        tx.execute(
+            "UPDATE app_settings SET value_json=?1 WHERE key='active_queue_id' AND value_json=?2",
+            params![
+                serde_json::to_string(&destination.id).map_err(|e| e.to_string())?,
+                serde_json::to_string(&source.id).map_err(|e| e.to_string())?,
+            ],
+        ).map_err(err)?;
+        checkpoint()?;
+        tx.commit().map_err(err)
     }
 
     pub fn delete_jobs_batch(&self, job_ids: &[String]) -> Result<(), String> {

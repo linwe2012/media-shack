@@ -26,7 +26,34 @@ use crate::scheduler::PendingSampleRequest;
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use uuid::Uuid;
+
+struct ForwardGuard<'a> {
+    service: &'a AppService,
+    queue: &'a str,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for ForwardGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut runs) = self.service.active_forwards.lock() {
+            runs.remove(self.queue);
+        }
+    }
+}
+
+fn forward_key(path: &str, recipe: &EncodeRecipe, mode: TabType) -> Result<(String, String), String> {
+    // Case-distinct names can denote different files on Unix volumes.
+    let path = if cfg!(windows) { path.to_ascii_lowercase() } else { path.to_string() };
+    let recipe = if mode == TabType::Encode {
+        serde_json::to_string(recipe).map_err(|e| e.to_string())?
+    } else {
+        String::new()
+    };
+    Ok((path, recipe))
+}
 
 pub type BatchJobOutcomes = Vec<(String, Result<String, String>)>;
 
@@ -837,6 +864,16 @@ impl AppService {
         Ok(updated)
     }
 
+    pub fn cancel_tab_forward(&self, queue_id: &str) -> bool {
+        if let Ok(runs) = self.active_forwards.lock() {
+            if let Some(stop) = runs.get(queue_id) {
+                stop.store(true, Ordering::Relaxed);
+                return true;
+            }
+        }
+        false
+    }
+
     /// Extended forwarding helper supporting custom tab names, forwarding encoded/repaired
     /// outputs (`use_output_file`), and decision-driven recipe defaults.
     #[allow(clippy::too_many_arguments)]
@@ -863,9 +900,25 @@ impl AppService {
             .db
             .get_queue(from_queue_id)?
             .ok_or_else(|| "Source tab not found".to_string())?;
+        if job_ids.is_empty() {
+            return Err("Select at least one item to forward.".into());
+        }
+        let guard = {
+            let mut runs = self.active_forwards.lock().map_err(|e| e.to_string())?;
+            if runs.contains_key(from_queue_id) {
+                return Err("This tab is already forwarding files.".into());
+            }
+            let stop = Arc::new(AtomicBool::new(false));
+            runs.insert(from_queue_id.into(), stop.clone());
+            ForwardGuard { service: self, queue: from_queue_id, stop }
+        };
         let dec_map: HashMap<String, String> =
             self.scheduler.db.get_workspace_json("ws_job_decisions")?;
-        let repair_map: HashMap<String, TabRepairItemState> = self.get_tab_repair_items();
+        let repair_map: HashMap<String, TabRepairItemState> = if use_output_file && from_q.tab_type == TabType::Repair {
+            self.scheduler.db.get_workspace_json_strict("ws_tab_repair_items")?
+        } else {
+            HashMap::new()
+        };
 
         let dest_tab = if let Some(tid) = target_queue_id {
             self.scheduler
@@ -887,59 +940,46 @@ impl AppService {
             q.min_savings_enabled = from_q.min_savings_enabled;
             q.min_savings_pct = from_q.min_savings_pct;
             q.min_savings_mb = from_q.min_savings_mb;
-            self.scheduler.db.upsert_queue(&q)?;
             q
         };
 
-        let mut meta_map: HashMap<String, TabWorkspaceMeta> =
-            self.scheduler.db.get_workspace_json("ws_tab_meta")?;
-        let dest_meta = meta_map.entry(dest_tab.id.clone()).or_default();
-        dest_meta.forwarded_from = Some(from_q.name.clone());
-        if dest_meta.resource_source.is_none() {
-            dest_meta.resource_source = Some(format!("Forwarded from {}", from_q.name));
+        let mut existing_keys = HashSet::new();
+        if target_queue_id.is_some() {
+            for j in self.scheduler.db.list_jobs_for_queue(&dest_tab.id)? {
+                existing_keys.insert(forward_key(&j.source_path, &j.recipe, dest_tab.tab_type)?);
+            }
         }
-        self.scheduler
-            .db
-            .set_workspace_json("ws_tab_meta", &meta_map)?;
-
-        let existing_in_dest = self.scheduler.db.list_jobs_for_queue(&dest_tab.id)?;
-        let mut existing_keys: HashSet<String> = existing_in_dest
-            .iter()
-            .map(|j| {
-                if dest_tab.tab_type == TabType::Encode {
-                    format!(
-                        "{}|{}",
-                        j.source_path.to_ascii_lowercase(),
-                        serde_json::to_string(&j.recipe).unwrap_or_default()
-                    )
-                } else {
-                    j.source_path.to_ascii_lowercase()
-                }
-            })
-            .collect();
         let mut reserved = self.scheduler.db.list_all_destination_paths()?;
         let mut next_pos = self.scheduler.db.next_job_position(&dest_tab.id)?;
         let batch_id = Uuid::new_v4().to_string();
         let now = Utc::now().timestamp();
-        let (_, ffprobe_opt) = self.tool_paths();
+        let mut selected = Vec::new();
+        let mut added = Vec::new();
 
         for jid in job_ids {
-            let Some(src_job) = self.scheduler.db.get_job(jid)? else {
-                continue;
-            };
+            if guard.stop.load(Ordering::Relaxed) {
+                return Err("Forward stopped. Nothing was added.".into());
+            }
+            let src_job = self.scheduler.db.get_job(jid)?
+                .filter(|job| job.queue_id == from_queue_id)
+                .ok_or("A selected file no longer belongs to this tab. Review the selection and try again.")?;
+            let encoded = use_output_file && from_q.tab_type != TabType::Repair;
             let resolved_src_str = if use_output_file {
-                if let Some(rep) = repair_map.get(jid).and_then(|r| r.output_path.as_ref()) {
-                    rep.clone()
-                } else if src_job.status == JobStatus::Completed
-                    && Path::new(&src_job.destination_path).exists()
-                {
-                    src_job.destination_path.clone()
+                let output = if encoded {
+                    (src_job.status == JobStatus::Completed).then_some(&src_job.destination_path)
                 } else {
-                    src_job.source_path.clone()
-                }
+                    repair_map.get(jid)
+                        .filter(|r| r.job_id == *jid && r.queue_id == from_queue_id
+                            && matches!(r.status.as_str(), "partial" | "partial_recovery" | "recovered"))
+                        .and_then(|r| r.output_path.as_ref())
+                };
+                output.filter(|path| Path::new(path).is_file()).cloned().ok_or_else(|| {
+                    format!("Output unavailable for {}. Restore the output or explicitly choose the original.", src_job.source_rel_path)
+                })?
             } else {
                 src_job.source_path.clone()
             };
+            selected.push((jid.clone(), src_job.source_path.clone(), encoded.then(|| resolved_src_str.clone())));
 
             let decision = dec_map.get(jid).cloned();
             let recipe = match decision.as_deref() {
@@ -953,16 +993,7 @@ impl AppService {
                 _ => dest_tab.recipe.clone(),
             };
 
-            let dedup_key = if dest_tab.tab_type == TabType::Encode {
-                format!(
-                    "{}|{}",
-                    resolved_src_str.to_ascii_lowercase(),
-                    serde_json::to_string(&recipe).unwrap_or_default()
-                )
-            } else {
-                resolved_src_str.to_ascii_lowercase()
-            };
-            if !existing_keys.insert(dedup_key) {
+            if !existing_keys.insert(forward_key(&resolved_src_str, &recipe, dest_tab.tab_type)?) {
                 continue;
             }
 
@@ -971,12 +1002,14 @@ impl AppService {
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| src_job.source_rel_path.clone());
-            let input_bytes = std::fs::metadata(&src_path)
-                .map(|m| m.len())
-                .unwrap_or(src_job.input_bytes);
-            let fp = crate::platform::capture_file_identity(&src_path)
-                .ok()
-                .or(src_job.source_fingerprint.clone());
+            // An output is a different file. Never borrow the original’s
+            // identity, size or stream metadata if a read or probe fails.
+            let fp = match crate::platform::capture_file_identity(&src_path) {
+                Ok(fp) => Some(fp),
+                Err(e) if use_output_file => return Err(format!("Cannot read output {rel_path}: {e}")),
+                Err(_) => src_job.source_fingerprint.clone(),
+            };
+            let input_bytes = fp.as_ref().map_or(src_job.input_bytes, |f| f.size_bytes);
 
             let dest_root = dest_tab
                 .destination_root
@@ -1000,14 +1033,9 @@ impl AppService {
                 .ok()
                 .map(|v| v.volume_id);
 
-            let fresh_probe = if use_output_file || src_job.probe.is_none() {
-                ffprobe_opt
-                    .as_ref()
-                    .and_then(|fp_bin| probe_file(fp_bin, &src_path).ok())
-                    .or(src_job.probe.clone())
-            } else {
-                src_job.probe.clone()
-            };
+            // The bounded media-probe queue runs after the atomic write.
+            let fresh_probe = if use_output_file { None } else { src_job.probe.clone() };
+            let needs_probe = fresh_probe.is_none() && !resolved_src_str.starts_with("mock://");
 
             let recomputed_plan = fresh_probe
                 .as_ref()
@@ -1045,7 +1073,7 @@ impl AppService {
                 recipe,
                 compat_overrides: CompatOverrides::default(),
                 status,
-                status_reason: None,
+                status_reason: needs_probe.then(|| "Computing media stats…".to_string()),
                 probe: fresh_probe,
                 plan: recomputed_plan,
                 input_bytes,
@@ -1070,12 +1098,19 @@ impl AppService {
                 completed_at: None,
             };
             next_pos += 1;
-            self.scheduler.db.upsert_job(&new_job)?;
+            added.push(new_job);
         }
 
-        self.scheduler
-            .db
-            .set_setting("active_queue_id", &dest_tab.id)?;
+        self.scheduler.db.commit_forward(
+            &from_q, &dest_tab, target_queue_id.is_none(), &selected, &added, &guard.stop,
+        )?;
+        if added.len() < selected.len() {
+            self.scheduler.emit_event("forward_summary", serde_json::json!({
+                "message": format!("Forwarded {} to {}. {} already present.", added.len(), dest_tab.name, selected.len() - added.len()),
+            }));
+        }
+        super::enqueue_background_probes(self.scheduler.clone(), added, 0);
+        self.scheduler.wake_scheduler();
         self.scheduler.emit_snapshot_changed();
         Ok(dest_tab)
     }
@@ -2458,6 +2493,101 @@ impl AppService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn forward_fixture(service: &AppService, n: usize) -> (QueueTab, Vec<JobRecord>) {
+        let q = service.create_queue_tab(Some("Source".into()), Some(TabType::Encode)).unwrap();
+        let jobs = (0..n).map(|position| {
+            crate::app_service::build_mock_job(
+                &q.id, "fixture", position, &format!("clip-{position}.mp4"),
+                "h264", 64, 64, 2.0, 5000, 100, JobStatus::Completed, &q.recipe, 0,
+            )
+        }).collect::<Vec<_>>();
+        service.scheduler.db.upsert_jobs_batch(&jobs).unwrap();
+        (q, jobs)
+    }
+
+    #[test]
+    fn forward_validates_the_last_item_and_commits_the_whole_selection_or_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = AppService::new_for_test(tmp.path().join("db")).unwrap();
+        let (q, jobs) = forward_fixture(&svc, 203);
+        let db = &svc.scheduler.db;
+        let ids = jobs.iter().map(|j| j.id.clone()).collect::<Vec<_>>();
+        let original_tabs = db.list_queues().unwrap().len();
+        let mut stale = ids.clone();
+        stale[202] = "gone".into();
+        assert!(svc.forward_resources_to_tab(&q.id, None, TabType::Explore, &stale).is_err());
+        assert_eq!(db.list_queues().unwrap().len(), original_tabs);
+
+        // Inject a write failure *after* preparing and inserting the prefix.
+        db.lock_conn().unwrap().execute_batch(
+            "CREATE TEMP TRIGGER forward_test BEFORE INSERT ON jobs WHEN NEW.position=100
+             BEGIN SELECT RAISE(ABORT, 'synthetic insert failure'); END;"
+        ).unwrap();
+        let error = svc.forward_resources_to_tab(&q.id, None, TabType::Explore, &ids).unwrap_err();
+        assert!(error.contains("synthetic insert failure"), "{error}");
+        assert_eq!(db.list_queues().unwrap().len(), original_tabs);
+        assert_eq!(db.list_all_jobs().unwrap().len(), ids.len());
+        assert_eq!(db.get_setting::<String>("active_queue_id").unwrap(), Some(q.id.clone()));
+        db.lock_conn().unwrap().execute_batch("DROP TRIGGER forward_test").unwrap();
+        let dest = svc.forward_resources_to_tab(&q.id, None, TabType::Explore, &ids).unwrap();
+        let added = db.list_jobs_for_queue(&dest.id).unwrap();
+        assert_eq!(added.len(), 203);
+        assert_eq!(added[202].source_path, jobs[202].source_path);
+        assert!(svc.forward_resources_to_tab(&dest.id, None, TabType::Repair, &ids[..1]).is_err());
+        // Repeating the same transfer is idempotent.
+        svc.forward_resources_to_tab(&q.id, Some(&dest.id), TabType::Explore, &ids).unwrap();
+        assert_eq!(db.list_jobs_for_queue(&dest.id).unwrap().len(), ids.len());
+
+        let canceled = AtomicBool::new(true);
+        let aborted = new_default_tab("aborted".into(), "Aborted".into(), 2, TabType::Explore);
+        assert!(db.commit_forward(&q, &aborted, true, &[], &[], &canceled).is_err());
+        assert!(db.get_queue("aborted").unwrap().is_none());
+    }
+
+    #[test]
+    fn forward_output_never_substitutes_the_original_or_the_wrong_kind_of_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = AppService::new_for_test(tmp.path().join("db")).unwrap();
+        let (q, mut jobs) = forward_fixture(&svc, 2);
+        let db = &svc.scheduler.db;
+        for (i, j) in jobs.iter_mut().enumerate() {
+            j.source_path = tmp.path().join(format!("original-{i}.mp4")).to_string_lossy().into_owned();
+            j.destination_path = tmp.path().join(format!("encoded-{i}.mp4")).to_string_lossy().into_owned();
+            std::fs::write(&j.source_path, b"original fixture").unwrap();
+        }
+        db.upsert_jobs_batch(&jobs).unwrap();
+        let ids = jobs.iter().map(|j| j.id.clone()).collect::<Vec<_>>();
+        let forward = |ids: &[String]| svc.forward_resources_to_tab_with_options(
+            &q.id, None, None, Some(TabType::Encode), ids, true,
+        );
+        let before = db.list_queues().unwrap().len();
+        std::fs::write(&jobs[0].destination_path, b"encoded").unwrap();
+        assert!(forward(&ids).unwrap_err().contains("Output unavailable"));
+        assert_eq!(db.list_queues().unwrap().len(), before);
+        let recovered = tmp.path().join("partial.mp4").to_string_lossy().into_owned();
+        std::fs::write(&recovered, b"partial output").unwrap();
+        svc.update_tab_repair_items(|map| {
+            map.insert(ids[0].clone(), TabRepairItemState {
+                queue_id: q.id.clone(), job_id: ids[0].clone(), status: "partial".into(),
+                diagnosis: None, report: None, error: None, output_path: Some(recovered.clone()),
+                output_bytes: Some(14), preview_sheet_filename: None, updated_at: 0,
+            });
+        }).unwrap();
+        let encoded = forward(&ids[..1]).unwrap();
+        let added = db.list_jobs_for_queue(&encoded.id).unwrap().remove(0);
+        assert_eq!(added.source_path, jobs[0].destination_path);
+        assert_eq!(added.input_bytes, 7);
+        assert_eq!(added.source_fingerprint.unwrap().size_bytes, 7);
+        assert!(!added.full_decode_verified);
+        svc.set_queue_tab_type(&q.id, TabType::Repair).unwrap();
+        let repaired = forward(&ids[..1]).unwrap();
+        let added = db.list_jobs_for_queue(&repaired.id).unwrap().remove(0);
+        assert_eq!(added.source_path, recovered);
+        assert_eq!(added.input_bytes, 14);
+        std::fs::remove_file(&recovered).unwrap();
+        assert!(forward(&ids[..1]).unwrap_err().contains("Output unavailable"));
+    }
 
     #[test]
     fn stale_runtime_write_cannot_restore_an_older_workspace_mode() {
