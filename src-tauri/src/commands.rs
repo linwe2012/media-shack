@@ -1,8 +1,4 @@
 use crate::models::*;
-use crate::planner::{
-    build_track_plan, probe_file, resolve_destination_path_with_config,
-};
-use crate::platform::{capture_file_identity, disk_space_for_path};
 pub use crate::queue_ops::{
     enqueue_jobs_in_db, replace_original_with_completed_output_in_db, BatchResolveItemResult,
     BatchResolveResult, PendingJobPatch, StartQueueResponse,
@@ -1574,7 +1570,7 @@ pub fn set_job_decision(
 }
 
 #[tauri::command]
-pub fn forward_resources_to_tab(
+pub async fn forward_resources_to_tab(
     state: State<'_, AppState>,
     from_queue_id: String,
     target_queue_id: Option<String>,
@@ -1583,275 +1579,19 @@ pub fn forward_resources_to_tab(
     job_ids: Vec<String>,
     use_output_file: bool,
 ) -> Result<QueueTab, String> {
-    // Edit owns an explicit workspace, not a copy of the Transcode queue.
-    // Keep ordinary Forward behavior unchanged for the other destinations.
-    let destination_is_edit = match target_queue_id.as_deref() {
-        Some(id) => state.scheduler.db.get_queue(id)?.is_some_and(|q| q.tab_type == TabType::Edit),
-        None => new_tab_mode == Some(TabType::Edit),
-    };
-    if destination_is_edit {
-        return state.service.edit_forward_jobs(
+    let service = state.service.clone();
+    tokio::task::spawn_blocking(move || {
+        service.forward_resources_to_tab_with_options(
             &from_queue_id,
             target_queue_id.as_deref(),
             new_tab_name.as_deref(),
+            new_tab_mode,
             &job_ids,
             use_output_file,
-        );
-    }
-    let from_q = state
-        .scheduler
-        .db
-        .get_queue(&from_queue_id)?
-        .ok_or_else(|| "Source tab not found".to_string())?;
-    let dec_map: HashMap<String, String> =
-        state.scheduler.db.get_workspace_json("ws_job_decisions")?;
-    let repair_map: HashMap<String, TabRepairItemState> = state
-        .scheduler
-        .db
-        .get_workspace_json("ws_tab_repair_items")?;
-
-    let dest_tab = if let Some(tid) = target_queue_id {
-        state
-            .scheduler
-            .db
-            .get_queue(&tid)?
-            .ok_or_else(|| "Destination tab not found".to_string())?
-    } else {
-        let queues = state.scheduler.db.list_queues()?;
-        let next_order = queues.iter().map(|q| q.tab_order).max().unwrap_or(-1) + 1;
-        let mode = new_tab_mode.unwrap_or(TabType::Encode);
-        let tname = new_tab_name
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| format!("{} · Forwarded", from_q.name));
-        let q = QueueTab {
-            id: Uuid::new_v4().to_string(),
-            name: tname,
-            tab_order: next_order,
-            tab_type: mode,
-            profile_id: from_q.profile_id.clone(),
-            profile_name: from_q.profile_name.clone(),
-            recipe: EncodeRecipe::archive_balanced_default(),
-            priority: ProcessPriority::Background,
-            recursive_import: true,
-            destination_root: from_q.destination_root.clone(),
-            output_config: OutputConfig::default(),
-            keep_awake: true,
-            error_policy: ErrorPolicy::Continue,
-            min_savings_enabled: from_q.min_savings_enabled,
-            min_savings_pct: from_q.min_savings_pct,
-            min_savings_mb: from_q.min_savings_mb,
-            cleanup_policy: CleanupPolicy::KeepOriginals,
-            full_decode_verify: false,
-            is_running: false,
-            is_paused: false,
-            pause_after_current: false,
-            waiting_reason: None,
-        };
-        state.scheduler.db.upsert_queue(&q)?;
-        q
-    };
-
-    let mut meta_map: HashMap<String, TabWorkspaceMeta> =
-        state.scheduler.db.get_workspace_json("ws_tab_meta")?;
-    let dest_meta = meta_map.entry(dest_tab.id.clone()).or_default();
-    dest_meta.forwarded_from = Some(from_q.name.clone());
-    if dest_meta.resource_source.is_none() {
-        dest_meta.resource_source = Some(format!("Forwarded from {}", from_q.name));
-    }
-    state
-        .scheduler
-        .db
-        .set_workspace_json("ws_tab_meta", &meta_map)?;
-
-    let existing_in_dest = state.scheduler.db.list_jobs_for_queue(&dest_tab.id)?;
-    let mut existing_keys: HashSet<String> = existing_in_dest
-        .iter()
-        .map(|j| {
-            if dest_tab.tab_type == TabType::Encode {
-                format!(
-                    "{}|{}",
-                    j.source_path.to_ascii_lowercase(),
-                    serde_json::to_string(&j.recipe).unwrap_or_default()
-                )
-            } else {
-                j.source_path.to_ascii_lowercase()
-            }
-        })
-        .collect();
-    let mut reserved: HashSet<String> = state
-        .scheduler
-        .db
-        .list_all_jobs()?
-        .into_iter()
-        .map(|j| j.destination_path.to_ascii_lowercase())
-        .collect();
-    let mut next_pos = state.scheduler.db.next_job_position(&dest_tab.id)?;
-    let batch_id = Uuid::new_v4().to_string();
-    let now = Utc::now().timestamp();
-    let ffprobe_opt = state.scheduler.tool_status.lock().ok().and_then(|t| {
-        t.capabilities
-            .as_ref()
-            .map(|c| PathBuf::from(&c.ffprobe_path))
-    });
-
-    for jid in job_ids {
-        let Some(src_job) = state.scheduler.db.get_job(&jid)? else {
-            continue;
-        };
-        let resolved_src_str = if use_output_file {
-            if let Some(rep) = repair_map.get(&jid).and_then(|r| r.output_path.as_ref()) {
-                rep.clone()
-            } else if src_job.status == JobStatus::Completed
-                && Path::new(&src_job.destination_path).exists()
-            {
-                src_job.destination_path.clone()
-            } else {
-                src_job.source_path.clone()
-            }
-        } else {
-            src_job.source_path.clone()
-        };
-
-        let decision = dec_map.get(&jid).cloned();
-        let recipe = match decision.as_deref() {
-            Some("compress_compact") => EncodeRecipe::default_for(
-                PresetFamily::Archive,
-                PresetVariant::Balanced,
-                VideoCodec::Av1,
-                ContainerFormat::Mkv,
-            ),
-            Some("compress_balanced") => EncodeRecipe::archive_balanced_default(),
-            _ => dest_tab.recipe.clone(),
-        };
-
-        let dedup_key = if dest_tab.tab_type == TabType::Encode {
-            format!(
-                "{}|{}",
-                resolved_src_str.to_ascii_lowercase(),
-                serde_json::to_string(&recipe).unwrap_or_default()
-            )
-        } else {
-            resolved_src_str.to_ascii_lowercase()
-        };
-        if !existing_keys.insert(dedup_key) {
-            continue;
-        }
-
-        let src_path = PathBuf::from(&resolved_src_str);
-        let rel_path = Path::new(&resolved_src_str)
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| src_job.source_rel_path.clone());
-        let input_bytes = std::fs::metadata(&src_path)
-            .map(|m| m.len())
-            .unwrap_or(src_job.input_bytes);
-        let fp = capture_file_identity(&src_path)
-            .ok()
-            .or(src_job.source_fingerprint.clone());
-
-        let dest_root = dest_tab
-            .destination_root
-            .as_ref()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                src_path
-                    .parent()
-                    .unwrap_or_else(|| Path::new("."))
-                    .to_path_buf()
-            });
-        let final_dest = resolve_destination_path_with_config(
-            &src_path,
-            Path::new(&rel_path),
-            &dest_root,
-            &recipe,
-            &dest_tab.output_config,
-            &mut reserved,
-        )?;
-        let dest_vol_id = disk_space_for_path(final_dest.parent().unwrap_or(&dest_root))
-            .ok()
-            .map(|v| v.volume_id);
-
-        let fresh_probe = if use_output_file || src_job.probe.is_none() {
-            ffprobe_opt
-                .as_ref()
-                .and_then(|fp_bin| probe_file(fp_bin, &src_path).ok())
-                .or(src_job.probe.clone())
-        } else {
-            src_job.probe.clone()
-        };
-
-        let recomputed_plan = fresh_probe
-            .as_ref()
-            .map(|pr| build_track_plan(&src_path, pr, &recipe, &CompatOverrides::default()));
-
-        let (status, error_stage, error_message) = if let Some(ref pl) = recomputed_plan {
-            if pl.is_ready {
-                (JobStatus::Listed, None, None)
-            } else {
-                (
-                    JobStatus::NeedsAttention,
-                    Some("planning".to_string()),
-                    pl.issues.first().map(|i| i.summary.clone()),
-                )
-            }
-        } else {
-            (JobStatus::Listed, None, None)
-        };
-
-        let new_job = JobRecord {
-            id: Uuid::new_v4().to_string(),
-            queue_id: dest_tab.id.clone(),
-            batch_id: batch_id.clone(),
-            position: next_pos,
-            source_path: resolved_src_str,
-            source_rel_path: rel_path,
-            source_root: src_path.parent().map(|p| p.to_string_lossy().to_string()),
-            source_fingerprint: fp,
-            destination_path: final_dest.to_string_lossy().to_string(),
-            dest_volume_id: dest_vol_id,
-            output_mode: dest_tab.output_config.mode,
-            replace_behavior: dest_tab.output_config.replace_behavior,
-            staged_path: None,
-            staged_bytes: None,
-            recipe,
-            compat_overrides: CompatOverrides::default(),
-            status,
-            status_reason: None,
-            probe: fresh_probe,
-            plan: recomputed_plan,
-            input_bytes,
-            output_bytes: None,
-            output_fingerprint: None,
-            error_stage,
-            error_message,
-            diagnostics: None,
-            cleanup_policy: dest_tab.cleanup_policy,
-            cleanup_outcome: CleanupOutcome::None,
-            cleanup_error: None,
-            consent_id: None,
-            full_decode_verified: dest_tab.full_decode_verify,
-            min_savings_enabled: dest_tab.min_savings_enabled,
-            min_savings_pct: dest_tab.min_savings_pct,
-            min_savings_mb: dest_tab.min_savings_mb,
-            tool_versions: None,
-            current_attempt_id: None,
-            encode_elapsed_secs: None,
-            created_at: now,
-            updated_at: now,
-            completed_at: None,
-        };
-        next_pos += 1;
-        state.scheduler.db.upsert_job(&new_job)?;
-    }
-
-    state
-        .scheduler
-        .db
-        .set_setting("active_queue_id", &dest_tab.id)?;
-    state.scheduler.wake_scheduler();
-    state.scheduler.emit_snapshot_changed();
-    Ok(dest_tab)
+        )
+    })
+    .await
+    .map_err(|e| format!("Forward failed: {e}"))?
 }
 
 #[tauri::command]
