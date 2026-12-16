@@ -316,6 +316,7 @@ export interface ActionBarView {
   startLabel: string;
   startHidden: boolean;
   startDisabled: boolean;
+  addToQueueDisabled: boolean;
 }
 
 interface EmptyWorkspaceView {
@@ -368,6 +369,7 @@ export interface EncodeStripView {
   isRunning: boolean;
   pauseScheduled: boolean;
   hasPausedWaiting: boolean;
+  canStartStoppedQueue: boolean;
   curPct: number;
   curTitle: string;
   curStat: string;
@@ -477,6 +479,7 @@ export function defaultActions(): ActionBarView {
     startLabel: "Start",
     startHidden: false,
     startDisabled: true,
+    addToQueueDisabled: true,
   };
 }
 

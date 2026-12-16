@@ -410,7 +410,10 @@
           <button id="btn-view-encode-queue" class="btn btn-secondary btn-sm" class:hidden={!actions.queueLabel || Boolean(encodeStrip)} class:active={actions.queueActive} type="button" title="Show this tab's Encode Queue">{actions.queueLabel || "Queue (0)"}</button>
           <button id="btn-pause-after" class="btn btn-sm btn-secondary" class:hidden={!actions.pauseLabel || Boolean(encodeStrip)} type="button">{actions.pauseLabel}</button>
           <button id="btn-cancel-current" class="btn btn-sm btn-danger-outline" class:hidden={!actions.pauseLabel || Boolean(encodeStrip)} type="button">Cancel file</button>
-          <button id="btn-start-queue" class="btn btn-primary btn-sm primary-cta-btn" class:hidden={actions.startHidden} disabled={actions.startDisabled || Boolean(chromeState.queueLaunch)} title={chromeState.queueLaunch || (actions.startDisabled ? (actions.startLabel.startsWith('Waiting') ? 'Waiting for video metadata (ffprobe) to finish' : actions.mode === 'encode' ? 'Select one or more videos in the list to start encoding' : actions.startLabel) : actions.startLabel)} type="button">{chromeState.queueLaunch ? "Preparing…" : actions.startLabel}</button>
+          <div class="queue-admission-actions" class:hidden={actions.startHidden} class:encode-admission={actions.mode === "encode"}>
+            <button id="btn-add-to-queue" class="btn btn-secondary btn-sm" class:hidden={actions.mode !== "encode"} disabled={actions.addToQueueDisabled || Boolean(chromeState.queueLaunch)} title={chromeState.queueLaunch || (actions.addToQueueDisabled ? "Select videos with metadata to add to the queue" : "Add selected videos without starting or resuming the queue")} type="button">Add to Queue</button>
+            <button id="btn-start-queue" class="btn btn-primary btn-sm primary-cta-btn" disabled={actions.startDisabled || Boolean(chromeState.queueLaunch)} title={chromeState.queueLaunch || (actions.startDisabled ? (actions.startLabel.startsWith('Waiting') ? 'Waiting for video metadata (ffprobe) to finish' : actions.mode === 'encode' ? 'Select one or more videos in the list to start encoding' : actions.startLabel) : actions.startLabel)} type="button">{chromeState.queueLaunch && actions.mode !== "encode" ? "Preparing…" : actions.startLabel}</button>
+          </div>
           <button id="btn-toggle-inspector" class="btn btn-secondary btn-sm action-icon-btn" type="button" title="Toggle Side Panel" aria-label="Toggle Side Panel" aria-expanded="true">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg>
           </button>
@@ -660,16 +663,17 @@
                       <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>
                       <span>{encodeStrip.pauseScheduled ? 'Cancel Pause' : 'Pause After'}</span>
                     </button>
-                  {:else if encodeStrip.hasPausedWaiting}
+                  {:else if encodeStrip.hasPausedWaiting || encodeStrip.canStartStoppedQueue}
                     <button
                       id="btn-strip-resume"
                       type="button"
                       class="btn btn-sm btn-primary"
                       onclick={encodeStrip.resumeQueue}
-                      title="Resume queued encodes"
+                      disabled={Boolean(chromeState.queueLaunch)}
+                      title={encodeStrip.hasPausedWaiting ? "Resume queued encodes" : "Start queued encodes"}
                     >
                       <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
-                      <span>Resume</span>
+                      <span>{encodeStrip.hasPausedWaiting ? "Resume" : "Start"}</span>
                     </button>
                   {/if}
                   {#if encodeStrip.activeCount > 0}

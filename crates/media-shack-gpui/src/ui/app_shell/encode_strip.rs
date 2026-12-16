@@ -395,6 +395,11 @@ impl MediaShackApp {
             && !is_running
             && (waiting_count > 0 || warn_count > 0);
 
+        let can_start_stopped_queue = self.transcode.queue_view_active
+            && !is_running
+            && active_tab.as_ref().is_some_and(|tab| !tab.is_running && !tab.is_paused)
+            && self.filter.cached_ready_count > 0;
+
         let (cur_pct, cur_stat, cur_color) = if let Some(ref aj) = active_row {
             if matches!(aj.status, JobStatus::Verifying | JobStatus::Publishing) {
                 (99.0f64, "99%".to_string(), Palette::accent())
@@ -785,7 +790,7 @@ impl MediaShackApp {
                                 }),
                         )
                     })
-                    .when(!is_running && has_paused_waiting, |el| {
+                    .when((!is_running && has_paused_waiting) || can_start_stopped_queue, |el| {
                         el.child(
                             div()
                                 .id("btn-strip-resume")
@@ -808,7 +813,7 @@ impl MediaShackApp {
                                     }
                                 }))
                                 .child(lucide_icon(IconName::Play, 12.0, Palette::accent_fg()))
-                                .child("Resume"),
+                                .child(if has_paused_waiting { "Resume" } else { "Start" }),
                         )
                     })
                     .when(active_count > 0, |el| {

@@ -1091,6 +1091,12 @@ export function startApp() {
     return Boolean(q?.is_paused) && jobs.some((j) => ["ready", "queued", "interrupted"].includes(j.status));
   }
 
+  function canStartWaitingJobs(q: QueueTab | null, jobs: JobRecord[]): boolean {
+    // Snapshots include every pending queue job even when the Video List is paged.
+    return Boolean(q && (hasPausedWaitingJobs(q, jobs) ||
+      (!q.is_running && jobs.some((j) => ["ready", "queued"].includes(j.status)))));
+  }
+
   async function resumeQueueWithConsent(q: QueueTab) {
     const queueId = q.id;
     await withQueueLaunch("Checking waiting jobs and output paths…", async () => {
@@ -2060,17 +2066,13 @@ export function startApp() {
     const { readyIds, probingCount } = resolveAuthoritativeEncodeSelection(q, jobs);
     const ready = readyIds.length;
     const probing = probingCount;
-    if (ready === 0 && probing === 0 && hasPausedWaitingJobs(q, jobs)) {
-      return {
-        startDisabled: false,
-        startLabel: "Resume Queue",
-      };
-    }
+    const startWaiting = ready === 0 && probing === 0 && canStartWaitingJobs(q, jobs);
     return {
-      startDisabled: ready === 0,
+      addToQueueDisabled: ready === 0,
+      startDisabled: ready === 0 && !startWaiting,
       startLabel: ready > 0
         ? `Start (${ready})`
-        : probing > 0 ? `Waiting Stats (${probing})…` : "Start",
+        : probing > 0 ? "Waiting Stats…" : startWaiting && q?.is_paused ? "Resume Queue" : "Start",
     };
   }
 
@@ -2719,7 +2721,7 @@ export function startApp() {
     openResolveStagedModal: (jobId) => modalsCtrl.openResolveStagedModal(jobId),
     openBatchResolveModal: (jobIds) => modalsCtrl.openBatchResolveModal(jobIds),
     openReviewOriginalsModal: (queueId) => modalsCtrl.openReviewOriginalsModal(queueId),
-    openEnqueueConsentModal: (q, resp, jobIds) => queuePageCtrl.openEnqueueConsentModal(q, resp, jobIds),
+    openEnqueueConsentModal: (q, resp, jobIds, startNow) => queuePageCtrl.openEnqueueConsentModal(q, resp, jobIds, startNow),
     openResumeQueueConsentModal: (queueId, resp) => queuePageCtrl.openResumeQueueConsentModal(queueId, resp),
     openTrashReviewModal: (plan, onConfirm) => modalsCtrl.openTrashReviewModal(plan, onConfirm),
     openRenameSourceVideoModal: (job) => modalsCtrl.openRenameSourceVideoModal(job),
@@ -2727,7 +2729,7 @@ export function startApp() {
     confirmAndDeleteJobOutputs: (jobs, heading) => modalsCtrl.confirmAndDeleteJobOutputs(jobs, heading),
     confirmAndDequeueJobs: (jobs, onAfter) => modalsCtrl.confirmAndDequeueJobs(jobs, onAfter),
     replaceOriginalWithCompletedJob: (job) => modalsCtrl.replaceOriginalWithCompletedJob(job),
-    requeueJobsWithCurrentSetup: (q, jobIds) => modalsCtrl.requeueJobsWithCurrentSetup(q, jobIds),
+    requeueJobsWithCurrentSetup: (q, jobIds, startNow) => modalsCtrl.requeueJobsWithCurrentSetup(q, jobIds, startNow),
     releaseActiveVideoHandles: () => modalsCtrl.releaseActiveVideoHandles(),
     activateQueueTab,
     waitForQueueSettings: (id) => sidebarCtrl.waitForQueueSettings(id),
@@ -3119,6 +3121,21 @@ export function startApp() {
     if (q && selected?.size) void requestDeleteSources(q, [...selected]);
   };
 
+  async function admitEncodeSelection(q: QueueTab, jobs: JobRecord[], startNow: boolean) {
+    if (chromeState.modal || chromeState.queueLaunch || activeEncodeSubView(q) !== "list") return;
+    const { readyIds, probingCount } = resolveAuthoritativeEncodeSelection(q, jobs);
+    if (readyIds.length > 0) {
+      await requeueJobsWithCurrentSetup(q, readyIds, startNow);
+    } else if (startNow && probingCount === 0 && canStartWaitingJobs(q, jobs)) {
+      await resumeQueueWithConsent(q);
+    }
+  }
+
+  $<HTMLButtonElement>("btn-add-to-queue").onclick = () => {
+    const q = activeQueue();
+    if (q && activeMode(q) === "encode") void admitEncodeSelection(q, activeQueueJobs(), false);
+  };
+
   let startingQueueAction = false;
   $<HTMLButtonElement>("btn-start-queue").onclick = async () => {
     if (startingQueueAction) return;
@@ -3151,16 +3168,7 @@ export function startApp() {
         return;
       }
 
-      const { readyIds: selectedIds } = resolveAuthoritativeEncodeSelection(q, jobs);
-      if (selectedIds.length === 0) {
-        if (hasPausedWaitingJobs(q, jobs)) {
-          await resumeQueueWithConsent(q);
-          return;
-        }
-        showToast("Check at least one video in the list before adding to the Queue.", "warn");
-        return;
-      }
-      await requeueJobsWithCurrentSetup(q, selectedIds);
+      if (mode === "encode") await admitEncodeSelection(q, jobs, true);
     } catch (err) {
       showToast(String(err), "err");
     } finally {

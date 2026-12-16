@@ -827,6 +827,17 @@ body {
   flex-wrap: wrap;
 }
 
+.queue-admission-actions {
+  display: inline-flex;
+  gap: 8px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.encode-admission #btn-start-queue {
+  width: 126px;
+}
+
 .mode-switcher {
   display: inline-flex;
   align-items: center;

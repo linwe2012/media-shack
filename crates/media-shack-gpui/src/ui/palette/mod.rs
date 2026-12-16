@@ -23,6 +23,7 @@ pub struct PendingCleanupConsent {
     /// When `Some(qid)`, single-tab enqueue for `job_ids`; when `None`, `start_all_ready_queues`.
     pub queue_id: Option<String>,
     pub job_ids: Vec<String>,
+    pub start_now: bool,
 }
 
 #[derive(Debug, Clone)]

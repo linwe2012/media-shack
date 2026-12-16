@@ -4,7 +4,7 @@ mod mutations;
 mod removal_progress;
 pub use removal_progress::OutputRemovalProgress;
 pub(crate) use file_ops::{staged_output_info, staged_path_for_reveal, BatchPublishDestination};
-pub(crate) use enqueue::dequeue_jobs_with_progress_in_db;
+pub(crate) use enqueue::{dequeue_jobs_with_progress_in_db, enqueue_jobs_in_db_with_start};
 pub(crate) use removal_progress::RemovalTracker;
 pub(crate) use file_ops::{
     delete_single_job_output_with_progress, replace_original_with_progress,
@@ -58,6 +58,8 @@ pub struct PendingJobPatch {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct StartQueueResponse {
+    /// This action explicitly started the queue. Enqueue-only can accept jobs
+    /// without starting a stopped queue or changing a running queue's state.
     pub started: bool,
     pub requires_cleanup_consent: bool,
     pub consent_batch_id: Option<String>,

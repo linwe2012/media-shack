@@ -249,9 +249,10 @@ impl Backend {
         queue_id: &str,
         job_ids: &[String],
         reviewed_batch: Option<&str>,
+        start_now: bool,
     ) -> Result<StartQueueResponse, String> {
         self.service
-            .enqueue_jobs(queue_id, job_ids, reviewed_batch)
+            .enqueue_jobs_with_start(queue_id, job_ids, reviewed_batch, start_now)
     }
 
     pub fn get_selected_jobs(&self, job_ids: &[String]) -> Result<Vec<JobRecord>, String> {
@@ -2392,7 +2393,7 @@ mod tests {
             .clone();
 
         let resp = backend
-            .enqueue_jobs(&q.id, std::slice::from_ref(&selected_id), None)
+            .enqueue_jobs(&q.id, std::slice::from_ref(&selected_id), None, true)
             .expect("enqueue only selected video");
         assert!(resp.started);
 

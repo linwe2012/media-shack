@@ -521,8 +521,39 @@ fn run_workflow(playground: bool) {
     let check: &'static str = Box::leak(format!("chk-{}", listed.id).into_boxed_str());
     click(cx, check);
     assert!(view.update(cx, |app, _| app.selected_ids.contains(&listed.id)));
+    cx.simulate_resize(size(px(820.), px(520.)));
+    tick(cx);
+    let add = cx.debug_bounds("btn-add-to-queue").expect("Add to Queue at narrow size");
+    let start = cx.debug_bounds("btn-start-queue").expect("Start at narrow size");
+    assert!(add.origin.x >= px(0.0) && add.origin.x + add.size.width <= start.origin.x);
+    assert!(start.origin.x + start.size.width <= px(820.0));
+
+    cx.simulate_click(add.center(), Modifiers::default());
+    // Do not pump the executor between clicks: both buttons share the
+    // submission guard even before the disabled frame has painted.
+    cx.simulate_click(start.center(), Modifiers::default());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        tick(cx);
+        if view.update(cx, |app, _| {
+            !app.transcode.queue_launch_in_flight && app.filter.cached_ready_count == 1
+        }) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "queue admission did not finish");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(cx.debug_bounds("btn-add-to-queue"), Some(add));
+    assert_eq!(cx.debug_bounds("btn-start-queue"), Some(start));
+    let staged = jobs();
+    assert_eq!(staged.len(), 1);
+    assert_eq!(staged[0].status, JobStatus::Ready);
+    assert!(!backend.scheduler.db.get_queue(&q.id).unwrap().unwrap().is_running);
+    assert!(!Path::new(&staged[0].destination_path).exists());
     click(cx, "btn-start-queue");
     wait(cx, 1, true);
+    cx.simulate_resize(size(px(1520.), px(940.)));
+    tick(cx);
     let done = jobs().remove(0);
     assert_eq!(done.recipe.crf, 26);
     assert!(done.full_decode_verified);

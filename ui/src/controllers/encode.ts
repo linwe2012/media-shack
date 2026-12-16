@@ -498,6 +498,8 @@ export function createEncodeController(ctx: AppContext) {
       isRunning: Boolean(isEncodingNow),
       pauseScheduled: Boolean(q.pause_after_current),
       hasPausedWaiting,
+      canStartStoppedQueue: subView === "queue" && !q.is_running && !q.is_paused &&
+        allQueued.some(j => j.status === "ready" || j.status === "queued"),
       curPct: m?.curPct ?? 0,
       curTitle: m?.curTitle ?? "",
       curStat: m?.activeJob

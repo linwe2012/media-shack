@@ -104,7 +104,6 @@ impl MediaShackApp {
             .map(|t| t.tab_type)
             .unwrap_or(TabType::Encode);
         let is_running = active_tab.as_ref().map(|t| t.is_running).unwrap_or(false);
-        let ready_count = self.filter.cached_ready_count;
         let rows_ready = self.active_rows().is_some();
         let sel_count = if rows_ready {
             self.selected_ids.len()
@@ -386,58 +385,72 @@ impl MediaShackApp {
                                 .child("Cancel file"),
                         )
                     })
-                    .when(active_mode == TabType::Encode, |el| {
-                        let qid_start = active_tab.as_ref().map(|t| t.id.clone());
-                        let _ = ready_count;
-                        el.when(
-                            rows_ready && !self.transcode.queue_view_active
-                                && !self.transcode.stats_view_active
-                                && (sel_count > 0
-                                    || (!is_running && !self.has_paused_waiting_jobs())),
-                            |el| {
-                                el.child(
-                                    div()
-                                        .id("btn-start-queue")
-                                        .debug_selector(|| "btn-start-queue".into())
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(5.0))
-                                        .h(px(30.0))
-                                        .px(px(12.0))
-                                        .rounded(px(8.0))
-                                        .cursor_pointer()
-                                        .bg(Palette::accent())
-                                        .border_1()
-                                        .border_color(Palette::accent())
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(Palette::accent_fg())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Some(ref id) = qid_start {
-                                                let sel: Vec<String> =
-                                                    this.selected_ids.iter().cloned().collect();
-                                                if sel.is_empty() {
+                    .when(
+                        active_mode == TabType::Encode
+                            && !self.transcode.queue_view_active
+                            && !self.transcode.stats_view_active,
+                        |el| {
+                            let qid = active_tab.as_ref().map(|tab| tab.id.clone());
+                            let qid_start = qid.clone();
+                            let reason = if self.transcode.queue_launch_in_flight {
+                                Some("Preparing selected videos and output paths")
+                            } else if self.transcode.pending_cleanup_consent.is_some() {
+                                Some("Review source cleanup first")
+                            } else if !rows_ready {
+                                Some("Waiting for the video list")
+                            } else {
+                                None
+                            };
+                            let add_disabled = reason.or(if sel_count == 0 {
+                                Some("Select one or more videos to add to the queue")
+                            } else {
+                                None
+                            });
+                            let can_start_waiting = !is_running
+                                && !self.has_paused_waiting_jobs()
+                                && self.filter.cached_ready_count > 0;
+                            let start_disabled = reason.or(if sel_count == 0 && !can_start_waiting {
+                                Some("Select videos to start encoding, or resume a paused queue")
+                            } else {
+                                None
+                            });
+                            el.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_shrink_0()
+                                    .gap(px(4.0))
+                                    .child(modal_btn_when(
+                                        "btn-add-to-queue",
+                                        "Add to Queue",
+                                        false,
+                                        add_disabled,
+                                        cx.listener(move |this, _, _, cx| {
+                                            if let Some(id) = &qid {
+                                                let selected: Vec<_> = this.selected_ids.iter().cloned().collect();
+                                                this.run_admit_jobs_with_consent(id, &selected, None, false, cx);
+                                            }
+                                        }),
+                                    ))
+                                    .child(modal_btn_when(
+                                        "btn-start-queue",
+                                        "Start",
+                                        true,
+                                        start_disabled,
+                                        cx.listener(move |this, _, _, cx| {
+                                            if let Some(id) = &qid_start {
+                                                let selected: Vec<_> = this.selected_ids.iter().cloned().collect();
+                                                if selected.is_empty() {
                                                     this.run_start_queue_with_consent(id, None, cx);
                                                 } else {
-                                                    this.run_enqueue_with_consent(
-                                                        id, &sel, None, cx,
-                                                    );
+                                                    this.run_enqueue_with_consent(id, &selected, None, cx);
                                                 }
                                             }
-                                        }))
-                                        .child(if sel_count > 0 {
-                                            if is_running {
-                                                format!("Add to Queue ({sel_count})")
-                                            } else {
-                                                format!("Start ({sel_count})")
-                                            }
-                                        } else {
-                                            "Start".to_string()
                                         }),
-                                )
-                            },
-                        )
-                    })
+                                    )),
+                            )
+                        },
+                    )
                     .child(
                         div()
                             .id("btn-toggle-sidebar")

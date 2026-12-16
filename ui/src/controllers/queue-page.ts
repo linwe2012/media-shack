@@ -88,7 +88,7 @@ export interface QueuePageController {
   updateQueueTelemetryDom: (prog: JobProgressEvent | null) => void;
   updateEncodeProgressDom: (progress: JobProgressEvent | null) => void;
   updateQueuePageProgressDom: (progress: JobProgressEvent | null) => void;
-  openEnqueueConsentModal: (q: QueueTab, resp: StartQueueResponse, jobIds: string[]) => void;
+  openEnqueueConsentModal: (q: QueueTab, resp: StartQueueResponse, jobIds: string[], startNow: boolean) => void;
   openResumeQueueConsentModal: (queueId: string, resp: StartQueueResponse) => void;
   renderTabQueueView: (q: QueueTab | null, tabJobs: JobRecord[]) => void;
 }
@@ -911,7 +911,7 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
     ctx.openModalEl(title, { kind: "jobRecipe", state: modalState }, actions);
   }
 
-  function openEnqueueConsentModal(q: QueueTab, resp: StartQueueResponse, jobIds: string[]) {
+  function openEnqueueConsentModal(q: QueueTab, resp: StartQueueResponse, jobIds: string[], startNow: boolean) {
     ctx.openModalEl(
       "Confirm Batch Source Cleanup",
       {
@@ -939,7 +939,7 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
             await ctx.patchActiveQueueSettings((patch) => { patch.cleanup_policy = "keep_originals"; }, q.id);
             ctx.closeModal();
             const result = await ctx.invoke<StartQueueResponse>("enqueue_jobs", {
-              queueId: q.id, jobIds, startNow: true, consentConfirmed: false,
+              queueId: q.id, jobIds, startNow, consentConfirmed: false,
             });
             if (result.requires_cleanup_consent) throw new Error("Queue changed. Review cleanup again.");
             reportEnqueue(ctx, result);
@@ -951,7 +951,7 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
           onClick: () => withQueueLaunch("Rechecking selected videos and cleanup approval…", async () => {
             ctx.closeModal();
             const result = await ctx.invoke<StartQueueResponse>("enqueue_jobs", {
-              queueId: q.id, jobIds, startNow: true, consentConfirmed: true,
+              queueId: q.id, jobIds, startNow, consentConfirmed: true,
               consentBatchId: resp.consent_batch_id,
             });
             if (result.requires_cleanup_consent) throw new Error("Queue changed. Review cleanup again.");
@@ -964,7 +964,7 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
 
   function openResumeQueueConsentModal(queueId: string, resp: StartQueueResponse) {
     ctx.openModalEl(
-      "Confirm Automatic Cleanup to Resume Queue",
+      "Confirm Automatic Cleanup",
       {
         kind: "message",
         paragraphs: [

@@ -432,6 +432,17 @@ pub fn enqueue_jobs_in_db(
     job_ids: &[String],
     reviewed_batch: Option<&str>,
 ) -> Result<(StartQueueResponse, Vec<String>), String> {
+    enqueue_jobs_in_db_with_start(db, ffprobe_opt, queue_id, job_ids, reviewed_batch, true)
+}
+
+pub(crate) fn enqueue_jobs_in_db_with_start(
+    db: &Database,
+    ffprobe_opt: Option<&PathBuf>,
+    queue_id: &str,
+    job_ids: &[String],
+    reviewed_batch: Option<&str>,
+    start_now: bool,
+) -> Result<(StartQueueResponse, Vec<String>), String> {
     let q = db
         .get_queue(queue_id)?
         .ok_or_else(|| "Tab not found".to_string())?;
@@ -664,7 +675,8 @@ pub fn enqueue_jobs_in_db(
             }).map(|j| (j.id.as_str(), j)))
             .collect();
         if let Some(token) = super::cleanup_review_token(
-            "enqueue", &q, unconsented.iter().copied(), reviewed_batch,
+            if start_now { "enqueue" } else { "enqueue-only" },
+            &q, unconsented.iter().copied(), reviewed_batch,
         )? {
             let order: HashMap<&str, usize> = job_ids.iter().enumerate()
                 .map(|(i, id)| (id.as_str(), i)).collect();
@@ -735,11 +747,13 @@ pub fn enqueue_jobs_in_db(
         }
     }
 
-    db.mark_queue_started(&q.id)?;
+    if start_now {
+        db.mark_queue_started(&q.id)?;
+    }
 
     Ok((
         StartQueueResponse {
-            started: true,
+            started: start_now,
             requires_cleanup_consent: false,
             consent_batch_id: None,
             consent_jobs: Vec::new(),

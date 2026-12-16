@@ -11,7 +11,7 @@ export function reportEnqueue(ctx: AppContext, result: StartQueueResponse) {
   const skipped = result.skipped_input_ids.length;
   if (skipped) {
     showToast("Queued " + count + ", skipped " + skipped + ". " + result.skipped_errors[0], "warn");
-  } else if (result.started && count) {
+  } else if (count) {
     showToast("Queued " + count + (count === 1 ? " video." : " videos."), "success");
   } else {
     showToast("No new jobs were queued.", "warn");

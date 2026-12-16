@@ -479,20 +479,24 @@
         }
       }
       const q = queues.find((x) => x.id === args.queueId);
-      if (q) q.is_running = true;
+      const started = args.startNow !== false;
+      if (q && started) {
+        Object.assign(q, { is_running: true, is_paused: false, pause_after_current: false, waiting_reason: null });
+      }
       if (paged && snapshot.tab_job_summaries) {
         snapshot.tab_job_summaries["queue-main"] = buildTabSummary("queue-main", mainJobs);
       }
       fire("snapshot_changed");
       return {
-        started: true, requires_cleanup_consent: false, accepted_input_ids: Array.from(idSet),
+        started, requires_cleanup_consent: false, accepted_input_ids: Array.from(idSet),
         skipped_input_ids: [], skipped_errors: [], enqueued_count: idSet.size,
       };
     }
     if (command === "start_queue" || command === "resume_queue") {
       const q = queues.find((x) => x.id === args.queueId);
-      if (q) q.is_running = true;
-      return { ok: true };
+      if (q) Object.assign(q, { is_running: true, is_paused: false, pause_after_current: false, waiting_reason: null });
+      fire("snapshot_changed");
+      return { started: true, requires_cleanup_consent: false, accepted_input_ids: [], skipped_input_ids: [], skipped_errors: [] };
     }
     if (command === "create_queue_tab") {
       const q = makeQueue(

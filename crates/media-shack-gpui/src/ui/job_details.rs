@@ -490,8 +490,19 @@ impl MediaShackApp {
         reviewed_batch: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.run_admit_jobs_with_consent(queue_id, job_ids, reviewed_batch, true, cx);
+    }
+
+    pub(super) fn run_admit_jobs_with_consent(
+        &mut self,
+        queue_id: &str,
+        job_ids: &[String],
+        reviewed_batch: Option<String>,
+        start_now: bool,
+        cx: &mut Context<Self>,
+    ) {
         if !job_ids.is_empty() {
-            self.launch_queue(queue_id, job_ids, reviewed_batch, cx);
+            self.launch_queue(queue_id, job_ids, reviewed_batch, start_now, cx);
         }
     }
 
@@ -501,7 +512,7 @@ impl MediaShackApp {
         reviewed_batch: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        self.launch_queue(queue_id, &[], reviewed_batch, cx);
+        self.launch_queue(queue_id, &[], reviewed_batch, true, cx);
     }
 
     fn launch_queue(
@@ -509,6 +520,7 @@ impl MediaShackApp {
         queue_id: &str,
         job_ids: &[String],
         reviewed_batch: Option<String>,
+        start_now: bool,
         cx: &mut Context<Self>,
     ) {
         if self.transcode.queue_launch_in_flight || self.transcode.pending_cleanup_consent.is_some() {
@@ -527,7 +539,7 @@ impl MediaShackApp {
                 let result = if job_ids.is_empty() {
                     backend.start_queue(&queue_id, reviewed_batch.as_deref())
                 } else {
-                    backend.enqueue_jobs(&queue_id, &job_ids, reviewed_batch.as_deref())
+                    backend.enqueue_jobs(&queue_id, &job_ids, reviewed_batch.as_deref(), start_now)
                 };
                 (queue_id, job_ids, result)
             }).await;
@@ -539,6 +551,7 @@ impl MediaShackApp {
                             response: Arc::new(resp),
                             queue_id: Some(queue_id),
                             job_ids,
+                            start_now,
                         });
                     }
                     Ok(_) if job_ids.is_empty() => {
@@ -588,6 +601,7 @@ impl MediaShackApp {
                         response: Arc::new(resp),
                         queue_id: None,
                         job_ids: Vec::new(),
+                        start_now: true,
                     });
                 } else {
                     self.set_status("Started all ready encode queues.");

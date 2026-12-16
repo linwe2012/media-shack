@@ -213,7 +213,7 @@ impl MediaShackApp {
                         ))
                         .child(modal_btn(
                             "consent-confirm",
-                            "Confirm & Start Encoding",
+                            if pending.start_now { "Confirm & Start Encoding" } else { "Confirm & Add to Queue" },
                             true,
                             cx.listener(move |this, _, _, cx| {
                                 let p = pending.clone();
@@ -223,7 +223,9 @@ impl MediaShackApp {
                                     Some(qid) if p.job_ids.is_empty() => {
                                         this.run_start_queue_with_consent(&qid, reviewed, cx)
                                     }
-                                    Some(qid) => this.run_enqueue_with_consent(&qid, &p.job_ids, reviewed, cx),
+                                    Some(qid) => this.run_admit_jobs_with_consent(
+                                        &qid, &p.job_ids, reviewed, p.start_now, cx,
+                                    ),
                                     None => this.run_start_all_ready_queues(Some(true), cx),
                                 }
                             }),

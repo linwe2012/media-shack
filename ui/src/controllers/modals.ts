@@ -45,7 +45,7 @@ export interface ModalsController {
   openResolveStagedModal: (jobId: string) => Promise<void>;
   openBatchResolveModal: (jobIds: string[]) => void;
   openTrashReviewModal: (plan: TrashPreviewPlan, onConfirm: () => Promise<void>) => void;
-  requeueJobsWithCurrentSetup: (q: QueueTab, jobIds: string[]) => Promise<void>;
+  requeueJobsWithCurrentSetup: (q: QueueTab, jobIds: string[], startNow?: boolean) => Promise<void>;
   releaseActiveVideoHandles: () => Promise<void>;
   confirmAndDeleteJobOutputs: (jobs: JobRecord[], heading?: string) => void;
   openRenameSourceVideoModal: (job: JobRecord) => void;
@@ -904,17 +904,17 @@ export function createModalsController(ctx: AppContext): ModalsController {
     openModalEl("Review Files Before Moving to OS Trash", { kind: "trashPlan", plan }, buttons);
   }
 
-  async function requeueJobsWithCurrentSetup(q: QueueTab, jobIds: string[]) {
+  async function requeueJobsWithCurrentSetup(q: QueueTab, jobIds: string[], startNow = true) {
     if (!jobIds.length) return;
     const ids = [...jobIds];
     await withQueueLaunch("Checking " + ids.length + " selected video(s) and output paths…", async () => {
       await ctx.waitForQueueSettings(q.id);
       const resp = await ctx.invoke<StartQueueResponse>("enqueue_jobs", {
-        queueId: q.id, jobIds: ids, startNow: true, consentConfirmed: null,
+        queueId: q.id, jobIds: ids, startNow, consentConfirmed: null,
       });
       if (resp?.requires_cleanup_consent) {
         if (chromeState.modal) throw new Error("Cleanup approval needed. Return to the queue to review it.");
-        ctx.openEnqueueConsentModal(q, resp, ids);
+        ctx.openEnqueueConsentModal(q, resp, ids, startNow);
       } else {
         reportEnqueue(ctx, resp);
       }

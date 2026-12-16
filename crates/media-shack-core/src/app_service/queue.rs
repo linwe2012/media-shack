@@ -11,7 +11,7 @@ use crate::queue_ops::{
     batch_resolve_staged_publish_in_scheduler, build_staged_output_info,
     check_close_status_in_scheduler, check_queue_preflight_in_db, delete_job_outputs_in_scheduler,
     delete_job_sources_in_scheduler, dequeue_jobs_in_db, dequeue_jobs_with_cleanup_in_db,
-    enqueue_jobs_in_db, execute_single_job_resolution, rename_job_source_in_scheduler,
+    enqueue_jobs_in_db_with_start, execute_single_job_resolution, rename_job_source_in_scheduler,
     replace_original_with_completed_output_in_db_with_options,
     replace_original_with_completed_output_in_db_with_backup_options,
     requeue_job_with_recipe_in_scheduler, resume_job_in_scheduler,
@@ -1141,19 +1141,32 @@ impl AppService {
         job_ids: &[String],
         reviewed_batch: Option<&str>,
     ) -> Result<StartQueueResponse, String> {
+        self.enqueue_jobs_with_start(queue_id, job_ids, reviewed_batch, true)
+    }
+
+    pub fn enqueue_jobs_with_start(
+        &self,
+        queue_id: &str,
+        job_ids: &[String],
+        reviewed_batch: Option<&str>,
+        start_now: bool,
+    ) -> Result<StartQueueResponse, String> {
         let _guard = self.scheduler.cleanup_lock.lock();
         let (_, ffprobe_opt) = self.tool_paths();
-        let (resp, updated_ids) = enqueue_jobs_in_db(
+        let (resp, updated_ids) = enqueue_jobs_in_db_with_start(
             &self.scheduler.db,
             ffprobe_opt.as_ref(),
             queue_id,
             job_ids,
             reviewed_batch,
+            start_now,
         )?;
         for id in &updated_ids {
             self.scheduler.previews.mark_sample_stale_if_matching(id);
         }
-        if resp.started {
+        if !updated_ids.is_empty() {
+            // The scheduler decides whether a running queue can immediately
+            // dispatch its new work. A stopped or paused queue remains idle.
             self.scheduler.wake_scheduler();
             self.scheduler.emit_snapshot_changed();
         }

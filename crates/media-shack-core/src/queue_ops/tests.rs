@@ -793,6 +793,84 @@ fn queue_review_token_is_order_independent_and_runtime_write_preserves_newer_set
 }
 
 #[test]
+fn enqueue_only_preserves_queue_runtime_and_selected_jobs_can_start_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = crate::app_service::AppService::new_for_test(dir.path().to_owned()).unwrap();
+    let db = &service.scheduler.db;
+    for (state, running, paused, scheduled_pause) in [
+        ("stopped", false, false, false),
+        ("paused", true, true, false),
+        ("running", true, false, false),
+        ("pause-after-current", true, false, true),
+    ] {
+        let mut q = seed_queue(db, dir.path());
+        q.is_running = running;
+        q.is_paused = paused;
+        q.pause_after_current = scheduled_pause;
+        q.waiting_reason = Some(state.to_owned());
+        q.recipe.crf += 1;
+        db.upsert_queue(&q).unwrap();
+        let selected = seed_job(db, dir.path(), &q.id, &format!("{state}.mp4"), JobStatus::Listed);
+        let unchecked = seed_job(db, dir.path(), &q.id, &format!("{state}-unchecked.mp4"), JobStatus::Listed);
+
+        let before = service.scheduler.snapshot_revision();
+        let result = service
+            .enqueue_jobs_with_start(&q.id, &[selected.id.clone(), selected.id.clone()], None, false)
+            .unwrap();
+        assert!(!result.started);
+        assert_eq!(result.accepted_input_ids, vec![selected.id.clone()]);
+        assert!(service.scheduler.snapshot_revision() > before, "enqueued rows need a visible refresh");
+        assert_eq!(db.list_jobs_for_queue(&q.id).unwrap().len(), 2);
+        let queued = db.get_job(&selected.id).unwrap().unwrap();
+        assert_eq!(queued.status, JobStatus::Ready);
+        assert_eq!(queued.recipe.crf, q.recipe.crf);
+        assert_eq!(db.get_job(&unchecked.id).unwrap().unwrap().status, JobStatus::Listed);
+        let saved = db.get_queue(&q.id).unwrap().unwrap();
+        assert_eq!(
+            (saved.is_running, saved.is_paused, saved.pause_after_current, saved.waiting_reason),
+            (running, paused, scheduled_pause, q.waiting_reason),
+            "{state}",
+        );
+
+        if state == "stopped" {
+            assert!(service.start_queue(&q.id, None, None).unwrap().started);
+        } else {
+            assert!(service
+                .enqueue_jobs(&q.id, std::slice::from_ref(&unchecked.id), None)
+                .unwrap().started);
+        }
+        let started = db.get_queue(&q.id).unwrap().unwrap();
+        assert!(started.is_running && !started.is_paused && !started.pause_after_current);
+    }
+}
+
+#[test]
+fn enqueue_only_cleanup_review_does_not_authorize_starting() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = crate::app_service::AppService::new_for_test(dir.path().to_owned()).unwrap();
+    let db = &service.scheduler.db;
+    let mut q = seed_queue(db, dir.path());
+    q.cleanup_policy = CleanupPolicy::TrashAfterEachFile;
+    q.is_paused = true;
+    db.upsert_queue(&q).unwrap();
+    let clip = cleanup_job(db, dir.path(), &q, "cleanup.mp4", JobStatus::Listed);
+    let input = std::slice::from_ref(&clip.id);
+
+    let review = service.enqueue_jobs_with_start(&q.id, input, None, false).unwrap();
+    assert!(review.requires_cleanup_consent);
+    assert!(review.accepted_input_ids.is_empty());
+    let token = review.consent_batch_id.as_deref();
+    assert!(service.enqueue_jobs(&q.id, input, token).unwrap_err().contains("Review automatic cleanup"));
+    assert_eq!(db.get_job(&clip.id).unwrap().unwrap().status, JobStatus::Listed);
+    let queued = service.enqueue_jobs_with_start(&q.id, input, token, false).unwrap();
+    assert_eq!(queued.accepted_input_ids, input);
+    assert!(!queued.started && !queued.requires_cleanup_consent);
+    assert!(db.get_job(&clip.id).unwrap().unwrap().consent_id.is_some());
+    let live = db.get_queue(&q.id).unwrap().unwrap();
+    assert!(!live.is_running && live.is_paused);
+}
+
+#[test]
 fn enqueue_and_dequeue_round_trip() {
     let dir = temp_test_dir("enq");
     let db = Database::open(&dir).unwrap();

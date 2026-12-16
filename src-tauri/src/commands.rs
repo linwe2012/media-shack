@@ -686,8 +686,8 @@ pub async fn start_queue(
     .map_err(|e| format!("start_queue task failed: {e}"))?
 }
 
-/// Enqueue only the explicitly checked items from the tab's Video List using the tab's active Queue Setup.
-/// Unselected items stay untouched in the Video List (`JobStatus::Listed`).
+/// Enqueue the explicitly checked items using the tab's active Queue Setup.
+/// When start_now is false, leave all queue runtime flags unchanged.
 #[tauri::command]
 pub async fn enqueue_jobs(
     state: State<'_, AppState>,
@@ -697,7 +697,6 @@ pub async fn enqueue_jobs(
     consent_confirmed: Option<bool>,
     consent_batch_id: Option<String>,
 ) -> Result<StartQueueResponse, String> {
-    let _ = start_now; // Adding items starts processing automatically.
     let svc = state.service.clone();
     tokio::task::spawn_blocking(move || {
         let reviewed = if consent_confirmed == Some(true) {
@@ -705,7 +704,7 @@ pub async fn enqueue_jobs(
         } else {
             None
         };
-        svc.enqueue_jobs(&queue_id, &job_ids, reviewed)
+        svc.enqueue_jobs_with_start(&queue_id, &job_ids, reviewed, start_now.unwrap_or(true))
     })
     .await
     .map_err(|e| format!("enqueue_jobs task failed: {e}"))?

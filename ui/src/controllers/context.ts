@@ -417,7 +417,7 @@ export interface AppContext {
   openResolveStagedModal: (jobId: string) => Promise<void>;
   openBatchResolveModal: (jobIds: string[]) => void;
   openReviewOriginalsModal: (queueId: string) => Promise<void>;
-  openEnqueueConsentModal: (q: QueueTab, resp: StartQueueResponse, jobIds: string[]) => void;
+  openEnqueueConsentModal: (q: QueueTab, resp: StartQueueResponse, jobIds: string[], startNow: boolean) => void;
   openResumeQueueConsentModal: (queueId: string, resp: StartQueueResponse) => void;
   openTrashReviewModal: (plan: TrashPreviewPlan, onConfirm: () => Promise<void>) => void;
   openRenameSourceVideoModal: (job: JobRecord) => void;
@@ -425,7 +425,7 @@ export interface AppContext {
   confirmAndDeleteJobOutputs: (jobs: JobRecord[], heading?: string) => void;
   confirmAndDequeueJobs: (jobs: JobRecord[], onAfter?: (removedCount: number) => void) => Promise<void>;
   replaceOriginalWithCompletedJob: (job: JobRecord) => Promise<void>;
-  requeueJobsWithCurrentSetup: (q: QueueTab, jobIds: string[]) => Promise<void>;
+  requeueJobsWithCurrentSetup: (q: QueueTab, jobIds: string[], startNow?: boolean) => Promise<void>;
   releaseActiveVideoHandles: () => Promise<void>;
   waitForQueueSettings: (id: string) => Promise<void>;
   patchActiveQueueSettings: (mutator: (patch: QueueSettingsPatch) => void, queueId?: string) => Promise<void>;
