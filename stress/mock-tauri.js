@@ -309,6 +309,7 @@
   let recoveryPreferences = [false, false];
   let assistantPreferences = { enabled: false, provider: "ollama", endpoint_url: "", model_name: "", api_key: null };
   const creatorAliases = new Map();
+  let finishRepair;
   async function invoke(command, args = {}) {
     commandCalls.push({ command, args });
     if (command === "get_snapshot") return snapshot;
@@ -538,6 +539,9 @@
       const job = jobs.find((item) => item.id === args.jobId) || null;
       return job ? { ...job, cleanup_outcome: "trashed" } : { ok: true };
     }
+    if (command === "run_tab_repair_execute") {
+      return new Promise(resolve => { finishRepair = () => resolve(1); });
+    }
     // Destructive commands deliberately remain in-memory no-ops.
     return { ok: true, count: 0, items: [] };
   }
@@ -688,6 +692,7 @@
     find,
     search: (s) => find(s),
     emit: (name, payload = null) => fire(name, payload),
+    finishRepair: () => finishRepair?.(),
     setRepairFixture: (jobId, status) => {
       snapshot.tab_repair_items[jobId] = { status, output_path: null, output_bytes: null, diagnosis: null, error: null };
     },

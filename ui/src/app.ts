@@ -75,7 +75,7 @@ import { createModalsController } from "./controllers/modals";
 import { createOrganizeController } from "./controllers/organize";
 import { createPreviewController } from "./controllers/preview";
 import { createQueuePageController } from "./controllers/queue-page";
-import { createRepairController } from "./controllers/repair";
+import { createRepairController, hasRepairOutput, type RepairRun } from "./controllers/repair";
 import { createSidebarController } from "./controllers/sidebar";
 import { createStatsController } from "./controllers/stats";
 
@@ -1340,6 +1340,7 @@ export function startApp() {
     storyboardCache.delete(key);
     storyboardErrorByJob.delete(key);
   }
+  const repairRuns = new Map<string, RepairRun>();
   const repairLiveProgress = new Map<string, RecoveryProgress>(); // job_id -> progress obj
 
 
@@ -1352,8 +1353,12 @@ export function startApp() {
   }
 
   function activeTabMeta(q: QueueTab | null): TabWorkspaceMeta {
-    if (!q || !snapshot?.tab_meta) return { resource_source: null, forwarded_from: null, repair_refs: [], repair_video_only: false, repair_deep_scan: true, repair_timeout_secs: 300 };
-    return snapshot.tab_meta[q.id] || { resource_source: null, forwarded_from: null, repair_refs: [], repair_video_only: false, repair_deep_scan: true, repair_timeout_secs: 300 };
+    const defaults: TabWorkspaceMeta = {
+      resource_source: null, forwarded_from: null, repair_refs: [],
+      repair_video_only: false, repair_deep_scan: true, repair_timeout_secs: 300,
+    };
+    const meta = q && snapshot?.tab_meta?.[q.id];
+    return meta ? { ...defaults, ...meta, repair_refs: meta.repair_refs ?? [] } : defaults;
   }
 
   function activeQueueJobs(): JobRecord[] {
@@ -1918,10 +1923,7 @@ export function startApp() {
       const count = !isActivePaged && mode === "organize" && organizeSideTab === "duplicates" && dedupeGroups.length > 0
         ? dedupeGroups.reduce((sum, group) => sum + group.items.length, 0)
         : totalCount;
-      const repairBusy = mode === "repair" && qJobs.some((job) => {
-        const status = current.tab_repair_items?.[job.id]?.status;
-        return status === "diagnosing" || status === "recovering";
-      });
+      const repairBusy = repairRuns.has(q.id);
       const hasActiveEncode = summary
         ? summary.active_count > 0
         : qJobs.some((job) => ["encoding", "verifying", "publishing"].includes(job.status));
@@ -2141,11 +2143,13 @@ export function startApp() {
       }
     } else {
       const repairItems = snapshot.tab_repair_items;
-      const unrepaired = jobs.filter((job) => !["recovered", "partial_recovery"].includes(repairItems?.[job.id]?.status ?? ""));
-      const busy = jobs.some((job) => ["diagnosing", "recovering"].includes(repairItems?.[job.id]?.status ?? ""));
-      const count = unrepaired.length;
-      actions.startDisabled = jobs.length === 0 || busy || count === 0;
-      actions.startLabel = busy ? "Repairing…" : count ? `Repair ${count} Clip${count > 1 ? "s" : ""}` : "All Clips Repaired";
+      const count = jobs.filter((job) => !hasRepairOutput(repairItems?.[job.id])).length;
+      const partial = (snapshot.tab_job_summaries?.[q.id]?.total_count ?? 0) > jobs.length;
+      const run = repairRuns.get(q.id);
+      actions.startDisabled = Boolean(run) || (!partial && count === 0);
+      actions.startLabel = run ? run.diagnosing ? "Diagnosing…" : "Repairing…"
+        : partial ? "Repair remaining" : count ? `Repair ${count} Clip${count > 1 ? "s" : ""}`
+        : jobs.length ? "All Clips Repaired" : "Add clips to repair";
     }
     chromeState.actions = actions;
     renderEncodeStrip(q, jobs);
@@ -2524,6 +2528,7 @@ export function startApp() {
     getCatalogFacesEnabled: () => catalogFacesEnabled,
 
     repairLiveProgress,
+    repairRuns,
     liveProgressByJob,
     encodeRunOrder,
     getEncodeJobsById: () => encodeJobsById,
@@ -3138,8 +3143,11 @@ export function startApp() {
     startingQueueAction = true;
     try {
       if (mode === "repair") {
-        const unrepaired = jobs.filter((j) => !["recovered", "partial_recovery"].includes(snapshot.tab_repair_items?.[j.id]?.status)).map((j) => j.id);
-        if (unrepaired.length > 0) await invoke("run_tab_repair_execute", { queueId: q.id, jobIds: unrepaired });
+        const all = await resolveActionJobs(q);
+        if (!all) return;
+        const ids = all.filter((j) => !hasRepairOutput(snapshot?.tab_repair_items?.[j.id])).map((j) => j.id);
+        if (ids.length) void repairCtrl.runRepair(q, ids);
+        else showToast("All clips already have repaired outputs.", "info");
         return;
       }
 
@@ -3741,11 +3749,13 @@ export function startApp() {
       }
     }
   });
-  event.listen<{ job_id: string; progress: RecoveryProgress }>("repair_progress", (e) => {
-    if (e.payload?.job_id && e.payload?.progress) {
-      repairLiveProgress.set(e.payload.job_id, e.payload.progress);
-      if (activeMode(activeQueue()) === "repair") renderRepairView(activeQueue(), activeQueueJobs());
-    }
+  event.listen<{ queue_id: string; job_id: string; progress: RecoveryProgress }>("repair_progress", (e) => {
+    const p = e.payload;
+    if (!p?.job_id || !p.progress || repairRuns.get(p.queue_id)?.current !== p.job_id) return;
+    repairLiveProgress.set(p.job_id, p.progress);
+    const q = activeQueue();
+    if (q?.id === p.queue_id && activeMode(q) === "repair") renderRepairView(q, activeQueueJobs());
+    syncFooterTasks();
   });
   event.listen<{ queue_id: string }>("edit_queue_changed", e => {
     if (activeMode(activeQueue()) === "edit" && activeQueue()?.id === e.payload.queue_id) void refreshEdit(e.payload.queue_id);

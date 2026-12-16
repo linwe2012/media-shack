@@ -1026,16 +1026,13 @@ export function createSidebarController(ctx: AppContext): SidebarController {
     if (ctx.faceScanningQueues.size > 0) {
       tasks.push({ id: "face-scan", label: "Detecting people…", percent: null, tone: "neutral" });
     }
-    const snapshot = ctx.getSnapshot();
-    const repairItems = snapshot?.tab_repair_items ? Object.values(snapshot.tab_repair_items) : [];
-    const repairingCount = repairItems.filter((r) => r.status === "diagnosing" || r.status === "recovering").length;
-    if (repairingCount > 0 || ctx.repairLiveProgress.size > 0) {
-      const firstLive = Array.from(ctx.repairLiveProgress.values())[0];
-      const pct = firstLive && firstLive.total_bytes > 0 ? Math.max(0, Math.min(100, Math.round((firstLive.bytes_scanned / firstLive.total_bytes) * 100))) : null;
-      const count = Math.max(repairingCount, ctx.repairLiveProgress.size);
+    for (const [qid, run] of ctx.repairRuns) {
+      const live = ctx.repairLiveProgress.get(run.current);
+      const pct = live?.total_bytes ? Math.min(100, Math.round(live.bytes_scanned * 100 / live.total_bytes)) : null;
       tasks.push({
-        id: "tab-repair",
-        label: firstLive?.stage ? `Repairing: ${firstLive.stage}` : `Repairing ${count} clip${count === 1 ? "" : "s"}…`,
+        id: `tab-repair-${qid}`,
+        label: run.diagnosing ? "Diagnosing clip…" : run.stopping ? "Stopping after this clip…" : `Repairing clip ${run.done + 1} of ${run.total}`,
+        detail: live?.stage,
         percent: pct,
         tone: "accent",
       });

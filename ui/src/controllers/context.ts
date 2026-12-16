@@ -227,6 +227,7 @@ export interface AppContext {
 
   // Shared mutable maps/sets
   repairLiveProgress: Map<string, RecoveryProgress>;
+  repairRuns: Map<string, import("./repair").RepairRun>;
   liveProgressByJob: Map<string, JobProgressEvent>;
   encodeRunOrder: Map<string, number>;
   getEncodeJobsById: () => Map<string, JobRecord>;

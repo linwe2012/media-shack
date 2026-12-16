@@ -13,6 +13,14 @@
         Inspects MP4/MOV atoms, matches reference parameters, and writes a fresh recovered file without altering damaged originals.
       </div>
     </div>
+    {#if v.busy}
+      <span class="muted" role="status">{v.runLabel}</span>
+      {#if v.stopAfterFile}
+        <button type="button" id="btn-stop-repair" class="btn btn-sm btn-secondary" disabled={v.stopping} onclick={v.stopAfterFile}>
+          {v.stopping ? "Stopping…" : "Stop after this clip"}
+        </button>
+      {/if}
+    {/if}
     {#if v.repairedCount > 0}
       <button type="button" id="btn-repair-fwd-all" class="btn btn-sm btn-primary" onclick={() => v.onForwardAllRepaired()}>
         Forward {v.repairedCount} Repaired → Transcode
@@ -20,6 +28,7 @@
     {/if}
   </div>
 
+  {#key v.queueId}
   <ReviewPages label="repair files" items={v.items} size={60}>
     {#snippet children(items)}
       <div id="repair-cards-list" class="sidebar-panel-stack">
@@ -55,8 +64,8 @@
                   <button type="button" class="btn btn-sm btn-secondary" onclick={(e) => { e.stopPropagation(); v.onShowOutput(item.id); }}>Show</button>
                   <button type="button" class="accent-pill-btn" onclick={(e) => { e.stopPropagation(); v.onForwardItem(item.id); }}>Forward Output →</button>
                 {:else}
-                  <button type="button" class="btn btn-sm btn-secondary" disabled={item.isBusy} onclick={(e) => { e.stopPropagation(); v.onDiagnose(item.id); }}>Diagnose</button>
-                  <button type="button" class="btn btn-sm btn-primary" disabled={item.isBusy} onclick={(e) => { e.stopPropagation(); v.onRunRepair(item.id); }}>Run Repair</button>
+                  <button type="button" class="btn btn-sm btn-secondary" disabled={v.busy} title={v.busy ? "Wait for this tab’s current repair or diagnosis" : undefined} onclick={(e) => { e.stopPropagation(); v.onDiagnose(item.id); }}>Diagnose</button>
+                  <button type="button" class="btn btn-sm btn-primary" disabled={v.busy} title={v.busy ? "Wait for this tab’s current repair or diagnosis" : undefined} onclick={(e) => { e.stopPropagation(); v.onRunRepair(item.id); }}>Run Repair</button>
                 {/if}
                 <button type="button" class="btn btn-ghost btn-sm" disabled={item.isBusy} title={item.isBusy ? "Wait for this file to finish" : "Remove from tab"} onclick={(e) => { e.stopPropagation(); v.onRemove(item.id); }}>×</button>
               </div>
@@ -75,4 +84,5 @@
       </div>
     {/snippet}
   </ReviewPages>
+  {/key}
 {/if}

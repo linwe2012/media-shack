@@ -7,6 +7,7 @@ import { formatBytes as fmtBytes } from "../format-media";
 import { settingsView } from "../settings-view.svelte";
 import type { AppContext, TabDriveStatus } from "./context";
 import { activeMode, jobFileName } from "./helpers";
+import { hasRepairOutput } from "./repair";
 
 export interface ImportController {
   renderImportScanBanner: (q: QueueTab | null) => void;
@@ -373,11 +374,8 @@ export function createImportController(ctx: AppContext): ImportController {
     }
     if (mode === "repair") {
       const sel = jobs.find((j) => j.id === ctx.getSelectedJobId());
-      const repDone = jobs.filter((j) => {
-        const st = snapshot?.tab_repair_items?.[j.id]?.status;
-        return st != null && ["recovered", "partial_recovery"].includes(st);
-      });
-      if (repDone.length > 0) return { jobIds: repDone.map((j) => j.id), targetMode: "encode", label: "verified repaired outputs", useOutputFile: true };
+      const repDone = jobs.filter((j) => hasRepairOutput(snapshot?.tab_repair_items?.[j.id]));
+      if (repDone.length > 0) return { jobIds: repDone.map((j) => j.id), targetMode: "encode", label: "repaired outputs", useOutputFile: true };
       return { jobIds: sel ? [sel.id] : [], targetMode: "encode", label: "selected clip", useOutputFile: false };
     }
     if (mode === "edit") {

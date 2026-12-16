@@ -201,7 +201,7 @@ try {
         runningCategories, summaryText, hasPassivePagingAsTask: /Showing \\d[\\d,]* of \\d[\\d,]* items/.test(text), text: text.slice(0, 800) };
     })()
   `);
-  if (!taskRace.shows80 || taskRace.shows15 || taskRace.runningCategories.filter(x => x === 'Visual Analysis').length !== 1 || taskRace.summaryText !== '1 running' || taskRace.hasPassivePagingAsTask) {
+  if (!taskRace.shows80 || taskRace.shows15 || taskRace.runningCategories.filter(x => x === 'Media Analysis').length !== 1 || taskRace.summaryText !== '1 running' || taskRace.hasPassivePagingAsTask) {
     throw new Error(`Task refresh race/category validation failed: ${JSON.stringify(taskRace)}`);
   }
   report.taskRace = taskRace;
@@ -403,17 +403,27 @@ try {
         row = doc.querySelector('#repair-cards-list .repair-item-card');
       }
       if (!row) return { visible: false };
+      // Only an actual in-flight worker owns progress; a stale persisted
+      // recovering status now offers retry instead of locking the tab.
+      row.querySelector("button.btn-primary")?.click();
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
       const before = row;
       const beforeCount = doc.querySelectorAll('#repair-cards-list .repair-item-card').length;
       const mutations = [];
       const observer = new MutationObserver(records => mutations.push(...records.map(record => record.type)));
       observer.observe(row, { attributes: true, childList: true, subtree: true, characterData: true });
-      h.emit('repair_progress', { job_id: jobId, progress: { stage: 'Scanning file', current_strategy: 'fixture',
+      h.emit('repair_progress', { queue_id: 'queue-main', job_id: jobId, progress: { stage: 'Scanning file', current_strategy: 'fixture',
         bytes_scanned: 80, total_bytes: 100, recognized_packets: 0, recovered_frames: 0, elapsed_secs: 1 } });
       await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
       observer.disconnect();
       const after = doc.querySelector('#repair-cards-list .repair-item-card');
       const text = after?.innerText || '';
+      h.finishRepair();
+      const finishedBy = performance.now() + 3000;
+      while (row.querySelector("button.btn-primary")?.disabled && performance.now() < finishedBy) {
+        await new Promise(resolve => requestAnimationFrame(resolve));
+      }
+      if (row.querySelector("button.btn-primary")?.disabled) throw Error("Repair never unlocked");
       doc.querySelector('[data-tab-mode="encode"]')?.click();
       await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
       return { visible: true, progressVisible: /80%/.test(text), sameRowNode: before === after,

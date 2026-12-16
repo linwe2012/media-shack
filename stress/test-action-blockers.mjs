@@ -38,10 +38,36 @@ await page.route("**/stress/mock-tauri.js", async intercept => {
     if (["dequeue_jobs", "retry_jobs", "remove_pending_jobs"].includes(command)) return args.jobIds.length;
     if (command === "delete_job_sources") return args.jobIds.map(id => [id, { Ok: "synthetic" }]);
     if (command === "forward_resources_to_tab") return queues[1];
-    if (command === "get_snapshot") return structuredClone(snapshot);
+    if (command === "playground_get_session") return null;
+    if (command === "playground_probe_source") return { path: args.sourcePath, name: args.sourcePath.split("/").at(-1),
+      duration_secs: 25, width: 64, height: 64, size_bytes: 1024, codec: "h264" };
+    if (command === "start_import_scan") {
+      await new Promise(resolve => audit.endScan = resolve);
+      return { queue_id: args.queueId, items: [{ include: true, source_path: "/test/ignored.mp4" }] };
+    }
+    if (command === "cancel_import_scan") { audit.endScan(); return true; }
+    if (command === "run_tab_repair_execute") {
+      if (audit.failRepair) throw new Error("synthetic repair failure");
+      await new Promise(resolve => audit.endRepair = resolve);
+      return 1;
+    }
+    if (command === "get_snapshot") {
+      if (params.has("repairAudit")) {
+        snapshot.queues[0].tab_type = "repair";
+        const id = jobs[750].id;
+        snapshot.tab_repair_items[id] = {
+          job_id: id, queue_id: "queue-main", status: "partial", output_path: "/mock/partial-751.mp4", output_bytes: 121
+        };
+        snapshot.tab_repair_items[jobs[0].id] = {
+          job_id: jobs[0].id, queue_id: "queue-main", status: "repairing"
+        };
+      }
+      return structuredClone(snapshot);
+    }
   `;
   const body = (await response.text())
     .replace("smoke: 1000", "smoke: 1003")
+    .replace("open: async () => null,", 'open: async () => ["/test/ignored.mp4"],')
     .replace('  const snapshot = {', `
       if (!allQueuedFixture) {
         for (let i = 650; i < 872; i++) jobs[i].status = "failed";
@@ -133,6 +159,53 @@ try {
   await page.waitForFunction(() => window.__stressHarness.commandCalls.some(c => c.command === "delete_job_sources"));
   assert.deepEqual((await commands("delete_job_sources")).at(-1).jobIds, ["stress-000501"]);
   console.log("PASS: page-two Queue Delete submits only that row, never a stale Video List check");
+  await go("&allQueued=1");
+  await click("#btn-strip-queue");
+  await click('#qp-table-wrap [data-job-id="stress-000002"] .qp-row-chk');
+  await click("#qp-page-next");
+  await row501.click();
+  await selection(2);
+  await click("#btn-forward-tab");
+  await page.getByRole("button", { name: "Open in Playground", exact: true }).click();
+  const pills = page.locator("#mode-view-playground .pg-clip-pill-btn");
+  await pills.nth(1).waitFor();
+  assert.deepEqual(await pills.evaluateAll(els => els.map(e => e.title.split("/").at(-1)).sort()),
+    ["clip-000002.mkv", "clip-000501.mkv"]);
+  assert.equal((await commands("forward_resources_to_tab")).length, 0);
+  console.log("PASS: Forward to Playground sends exactly the two selected clips across pages in place");
+
+  await go("");
+  await click("#btn-add-files");
+  await click("#import-scan-banner button");
+  await first("#import-scan-banner").waitFor({ state:"hidden" });
+  assert.deepEqual(await commands("cancel_import_scan"), [{ queueId:"queue-main" }]);
+  assert.equal((await commands("commit_staged_import")).length, 0);
+  console.log("PASS: import cancellation scoped to the owning queue prevents a late scan entering commit");
+
+  await page.goto(route + "&repairAudit=1");
+  await first("#btn-repair-fwd-all").waitFor();
+  await page.evaluate(() => window.__stressHarness.stop());
+  await page.getByText("Interrupted · retry", { exact: true }).first().waitFor();
+  await click("#btn-repair-fwd-all");
+  await page.getByText("partial-751.mp4", {exact:true}).first().waitFor();
+  await page.getByRole("button", { name: "Forward", exact: true }).last().click();
+  await page.waitForFunction(() => window.__stressHarness.commandCalls.some(c => c.command === "forward_resources_to_tab"));
+  const repaired = (await commands("forward_resources_to_tab")).at(-1);
+  assert.deepEqual(repaired.jobIds, ["stress-000751"]);
+  assert.equal(repaired.useOutputFile, true);
+  await click("#btn-start-queue");
+  const stop = first("#btn-stop-repair");
+  await stop.click();
+  assert(await stop.isDisabled());
+  assert(await first("#btn-start-queue").isDisabled());
+  await page.evaluate(() => window.actionAudit.endRepair());
+  await stop.waitFor({ state: "detached" });
+  assert.deepEqual((await commands("run_tab_repair_execute")).map(c => c.jobIds), [["stress-000001"]]);
+  await page.evaluate(() => { window.actionAudit.failRepair = true; });
+  await click("#btn-start-queue");
+  await page.getByText(/synthetic repair failure/).first().waitFor();
+  assert(await first("#btn-start-queue").isEnabled());
+  console.log("PASS: real partial status forwards only the repaired output, Stop prevents the next file, failures unlock Retry");
   assert.deepEqual(errors, []);
 } catch (error) {
   console.error({ errors, text: (await page.locator("body").innerText()).slice(-750) });

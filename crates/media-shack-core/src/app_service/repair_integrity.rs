@@ -261,6 +261,9 @@ impl AppService {
             .db
             .get_job(job_id)?
             .ok_or_else(|| "Resource not found".to_string())?;
+        if job.queue_id != queue_id {
+            return Err("That video belongs to a different tab.".into());
+        }
         if job.source_path.starts_with("mock://") {
             return Err("Cannot diagnose synthetic mock clip; add real local files.".to_string());
         }
@@ -291,9 +294,22 @@ impl AppService {
                 updated_at: Utc::now().timestamp(),
             },
         };
-        let rec_clone = rec.clone();
-        self.update_tab_repair_items(|repair_map| {
-            repair_map.insert(job_id.to_string(), rec_clone);
+        // A diagnosis reads the input; it must not destroy a previous
+        // recovery report, output or export path for this same clip.
+        let rec = self.update_tab_repair_items(|repair_map| {
+            if let Some(saved) = repair_map.get_mut(job_id).filter(|item| {
+                item.queue_id == queue_id && item.output_path.is_some()
+                    && matches!(item.status.as_str(), "recovered" | "partial" | "partial_recovery")
+            }) {
+                if rec.diagnosis.is_some() {
+                    saved.diagnosis = rec.diagnosis;
+                }
+                saved.error = rec.error;
+                saved.updated_at = rec.updated_at;
+                return saved.clone();
+            }
+            repair_map.insert(job_id.to_string(), rec.clone());
+            rec
         })?;
         self.scheduler.emit_snapshot_changed();
         Ok(rec)
@@ -316,11 +332,13 @@ impl AppService {
 
         let mut recovered = 0usize;
         for jid in job_ids {
-            let Some(job) = self.scheduler.db.get_job(jid)? else {
-                continue;
-            };
+            let job = self.scheduler.db.get_job(jid)?
+                .ok_or_else(|| "The selected video is no longer available.".to_string())?;
+            if job.queue_id != queue_id {
+                return Err("That video belongs to a different tab.".into());
+            }
             if job.source_path.starts_with("mock://") {
-                continue;
+                return Err("Choose a local file to run recovery.".into());
             }
             let in_p = PathBuf::from(&job.source_path);
             let out_p = recovery::reserve_collision_safe_recovery_output(&in_p, None);
@@ -333,7 +351,16 @@ impl AppService {
                 timeout_secs: tab_meta.repair_timeout_secs.max(30),
                 generate_contact_sheet: true,
             };
-            let res = recovery::recover_file(&opts, &ffmpeg, &ffprobe, None);
+            let scheduler = self.scheduler.clone();
+            let qid = queue_id.to_owned();
+            let id = jid.clone();
+            let progress: recovery::ProgressCallback = Arc::new(move |event| {
+                scheduler.emit_event(
+                    "repair_progress",
+                    serde_json::json!({ "queue_id": qid, "job_id": id, "progress": event }),
+                );
+            });
+            let res = recovery::recover_file(&opts, &ffmpeg, &ffprobe, Some(&progress));
             let did_recover = self.update_tab_repair_items(|repair_map| {
                 let cur = repair_map
                     .entry(jid.clone())
@@ -353,11 +380,12 @@ impl AppService {
                 match res {
                     Ok(report) => {
                         cur.diagnosis = Some(report.diagnosis.clone());
-                        cur.status = if report.overall_status == "unrecoverable" {
-                            "failed".to_string()
-                        } else {
-                            item_recovered = true;
+                        item_recovered = report.output_path.is_some()
+                            && matches!(report.overall_status.as_str(), "recovered" | "partial" | "partial_recovery");
+                        cur.status = if item_recovered {
                             report.overall_status.clone()
+                        } else {
+                            "failed".to_string()
                         };
                         if let Some(ref sheet) = report.contact_sheet_path {
                             let preview_fname = format!("repair_{}.jpg", job.id);
@@ -371,8 +399,8 @@ impl AppService {
                             cur.output_path = Some(out_file.clone());
                             cur.output_bytes = std::fs::metadata(out_file).ok().map(|m| m.len());
                         }
+                        cur.error = (!item_recovered).then(|| report.honest_summary.clone());
                         cur.report = Some(report);
-                        cur.error = None;
                     }
                     Err(e) => {
                         cur.status = "failed".to_string();
@@ -604,8 +632,36 @@ impl AppService {
 #[cfg(test)]
 mod repair_concurrency_tests {
     use super::*;
+    use crate::models::{JobStatus, TabType};
     use std::sync::Barrier;
     use uuid::Uuid;
+
+    #[test]
+    fn diagnosis_is_tab_scoped_and_preserves_partial_recovery() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = AppService::new_for_test(tmp.path().join("db")).unwrap();
+        let q = svc.create_queue_tab(Some("Repair".into()), Some(TabType::Repair)).unwrap();
+        let mut job = crate::app_service::build_mock_job(
+            &q.id, "fixture", 0, "damaged.mp4", "h264", 64, 64, 2.0, 5000, 100,
+            JobStatus::Listed, &q.recipe, 0,
+        );
+        job.source_path = tmp.path().join("damaged.mp4").to_string_lossy().into_owned();
+        std::fs::write(&job.source_path, b"damaged container").unwrap();
+        svc.scheduler.db.upsert_job(&job).unwrap();
+        let path = tmp.path().join("recovered.mp4").to_string_lossy().into_owned();
+        svc.update_tab_repair_items(|items| {
+            items.insert(job.id.clone(), TabRepairItemState {
+                job_id: job.id.clone(), queue_id: q.id.clone(), status: "partial".into(),
+                diagnosis: None, report: None, error: None, output_path: Some(path.clone()),
+                output_bytes: Some(120), preview_sheet_filename: None, updated_at: 0,
+            });
+        }).unwrap();
+        assert!(svc.run_tab_repair_diagnosis("foreign", &job.id).is_err());
+        let item = svc.run_tab_repair_diagnosis(&q.id, &job.id).unwrap();
+        assert_eq!(item.status, "partial");
+        assert_eq!(item.output_path, Some(path));
+        assert_eq!(item.output_bytes, Some(120));
+    }
 
     #[test]
     fn concurrent_ws_tab_repair_items_updates_preserve_all_entries() {

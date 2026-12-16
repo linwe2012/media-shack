@@ -15,6 +15,11 @@ export interface RepairItemCardView {
 }
 
 export interface RepairWorkspaceView {
+  queueId: string;
+  busy: boolean;
+  stopping: boolean;
+  stopAfterFile: (() => void) | null;
+  runLabel: string;
   repairedCount: number;
   items: RepairItemCardView[];
   onForwardAllRepaired: () => void;

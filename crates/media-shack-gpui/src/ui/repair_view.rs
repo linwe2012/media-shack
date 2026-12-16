@@ -2,7 +2,7 @@ use super::app_shell::{format_bytes_pub, MediaShackApp};
 use crate::db::JobRowSummary;
 use crate::integrity::IntegrityCheckRecord;
 use crate::models::{QueueTab, TabRepairItemState};
-use crate::ui::components::{lucide_icon, modal_btn, toggle_chip};
+use crate::ui::components::{lucide_icon, modal_btn, modal_btn_when, review::review_page, toggle_chip};
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::scroll::ScrollableElement;
@@ -15,6 +15,11 @@ use std::path::PathBuf;
 pub struct RepairUiState {
     pub items: HashMap<String, TabRepairItemState>,
     pub busy_job_id: Option<String>,
+    pub batch_queue: Option<String>,
+    pub batch_done: usize,
+    pub batch_total: usize,
+    pub stop_after_file: bool,
+    pub diagnosis_pages: HashMap<(String, &'static str), usize>,
     pub integrity_history: Vec<IntegrityCheckRecord>,
     pub standalone_path: Option<String>,
     pub standalone_diagnosis: Option<media_shack_core::recovery::DiagnosisReport>,
@@ -55,6 +60,9 @@ impl MediaShackApp {
         let refs_clone = tab_meta.repair_refs.clone();
         let sel_ids: Vec<String> = self.selected_ids.iter().cloned().collect();
         let sel_count = sel_ids.len();
+        let busy = self.repair_ui.busy_job_id.is_some();
+        let busy_reason = busy.then_some("Wait for the current diagnosis or repair.");
+        let running_here = self.repair_ui.batch_queue.as_deref() == Some(qid.as_str());
 
         el.child(
             div()
@@ -299,43 +307,87 @@ impl MediaShackApp {
                                 )),
                         )
                 })
-                .when(sel_count > 0, |d| {
-                    let sids = sel_ids.clone();
-                    d.child(modal_btn(
-                        "rep-run-sel",
-                        if self.repair_ui.busy_job_id.is_some() {
-                            "Repairing…"
-                        } else {
-                            "Recover Checked Clips"
-                        },
-                        true,
-                        cx.listener(move |this, _, _, cx| {
-                            if this.repair_ui.busy_job_id.is_some() {
-                                return;
-                            }
-                            this.repair_ui.busy_job_id = sids.first().cloned();
-                            cx.notify();
-                            let backend = this.backend.clone();
-                            let q = qid_run_batch.clone();
-                            let ids = sids.clone();
-                            cx.spawn(async move |this, cx| {
-                                let res = cx
-                                    .background_executor()
-                                    .spawn(async move { backend.run_tab_repair_execute(&q, &ids) })
-                                    .await;
-                                let _ = this.update(cx, |app, cx| {
-                                    app.repair_ui.busy_job_id = None;
-                                    app.refresh_repair_ui_state();
-                                    match res {
-                                        Ok(n) => app.set_status(format!(
-                                            "Completed recovery ({n} succeeded)."
-                                        )),
-                                        Err(e) => app.set_error(e),
+                .child(modal_btn_when(
+                    "rep-run-sel",
+                    if running_here {
+                        format!("Recovering {} of {}", self.repair_ui.batch_done + 1, self.repair_ui.batch_total)
+                    } else {
+                        "Recover Checked Clips".to_string()
+                    },
+                    true,
+                    busy_reason.or((sel_count == 0).then_some("Check one or more clips to recover.")),
+                    cx.listener(move |this, _, _, cx| {
+                        if this.repair_ui.busy_job_id.is_some() || sel_ids.is_empty() {
+                            return;
+                        }
+                        if this.active_queue_id() != qid_run_batch {
+                            this.set_error("That selection belongs to a different tab.");
+                            return;
+                        }
+                        let ids = sel_ids.clone();
+                        let q = qid_run_batch.clone();
+                        let total = ids.len();
+                        this.repair_ui.busy_job_id = ids.first().cloned();
+                        this.repair_ui.batch_queue = Some(q.clone());
+                        this.repair_ui.batch_total = total;
+                        this.repair_ui.batch_done = 0;
+                        this.repair_ui.stop_after_file = false;
+                        cx.notify();
+                        let service = this.backend.clone();
+                        cx.spawn(async move |this, cx| {
+                            let mut recovered = 0;
+                            let mut done = 0;
+                            let mut error = None;
+                            for id in ids {
+                                let proceed = this.update(cx, |app, cx| {
+                                    if app.repair_ui.stop_after_file {
+                                        return false;
                                     }
-                                    app.reload_meta_only(cx);
-                                });
-                            })
-                            .detach();
+                                    app.repair_ui.busy_job_id = Some(id.clone());
+                                    app.repair_ui.batch_done = done;
+                                    cx.notify();
+                                    true
+                                }).unwrap_or(false);
+                                if !proceed { break; }
+                                let backend = service.clone();
+                                let owner = q.clone();
+                                let result = cx.background_executor()
+                                    .spawn(async move { backend.run_tab_repair_execute(&owner, &[id]) })
+                                    .await;
+                                match result {
+                                    Ok(count) => { done += 1; recovered += count; }
+                                    Err(e) => { error = Some(e); break; }
+                                }
+                            }
+                            let _ = this.update(cx, |app, cx| {
+                                app.repair_ui.busy_job_id = None;
+                                app.repair_ui.batch_queue = None;
+                                app.repair_ui.stop_after_file = false;
+                                app.refresh_repair_ui_state();
+                                if let Some(e) = error {
+                                    app.set_error(format!("Repair failed after {done} of {total}: {e}"));
+                                } else if done < total {
+                                    app.set_status(format!("Stopped after {done} of {total}. {recovered} recovered."));
+                                } else if recovered < total {
+                                    app.set_error(format!("{recovered} of {total} recovered. Check failed clips for details."));
+                                } else {
+                                    app.set_status(format!("Recovered {recovered} clips."));
+                                }
+                                app.reload_meta_only(cx);
+                                cx.notify();
+                            });
+                        }).detach();
+                    }),
+                ))
+                .when(running_here && self.repair_ui.batch_total > 1, |d| {
+                    d.child(modal_btn_when(
+                        "rep-stop-batch",
+                        if self.repair_ui.stop_after_file { "Stopping…" } else { "Stop after this clip" },
+                        false,
+                        self.repair_ui.stop_after_file.then_some("Finishing the current file safely."),
+                        cx.listener(|app, _, _, cx| {
+                            app.repair_ui.stop_after_file = true;
+                            cx.notify();
                         }),
                     ))
                 }),
@@ -370,7 +422,7 @@ impl MediaShackApp {
                                 .text_color(Palette::text())
                                 .child("Standalone File Repair"),
                         )
-                        .child(modal_btn(
+                        .child(modal_btn_when(
                             "rep-pick-standalone",
                             if self.repair_ui.busy_job_id.as_deref() == Some("standalone_diagnose")
                             {
@@ -379,8 +431,9 @@ impl MediaShackApp {
                                 "Pick Damaged File…"
                             },
                             false,
+                            busy_reason,
                             cx.listener(|this, _, _, cx| {
-                                if this.repair_ui.busy_job_id.as_deref() == Some("standalone") {
+                                if this.repair_ui.busy_job_id.is_some() {
                                     return;
                                 }
                                 if this.block_test_file_access(cx) {
@@ -401,16 +454,21 @@ impl MediaShackApp {
                                     let Some(p) = paths.first() else { return };
                                     let s = p.to_string_lossy().to_string();
                                     let backend = match this.update(cx, |app, cx| {
+                                        if app.repair_ui.busy_job_id.is_some() {
+                                            app.set_error("A repair started while the picker was open. Pick the file again afterwards.");
+                                            cx.notify();
+                                            return None;
+                                        }
                                         app.repair_ui.standalone_path = Some(s.clone());
                                         app.repair_ui.standalone_diagnosis = None;
                                         app.repair_ui.standalone_report = None;
                                         app.repair_ui.busy_job_id =
                                             Some("standalone_diagnose".to_string());
                                         cx.notify();
-                                        app.backend.clone()
+                                        Some(app.backend.clone())
                                     }) {
-                                        Ok(b) => b,
-                                        Err(_) => return,
+                                        Ok(Some(b)) => b,
+                                        _ => return,
                                     };
                                     let s_bg = s.clone();
                                     let res = cx
@@ -471,7 +529,7 @@ impl MediaShackApp {
                             diag.anomalies.len()
                         )))
                     })
-                    .child(modal_btn(
+                    .child(modal_btn_when(
                         "rep-run-standalone",
                         if self.repair_ui.busy_job_id.as_deref() == Some("standalone") {
                             "Recovering…"
@@ -479,6 +537,7 @@ impl MediaShackApp {
                             "Recover Standalone File"
                         },
                         true,
+                        busy_reason,
                         cx.listener(move |this, _, _, cx| {
                             if this.repair_ui.busy_job_id.is_some() {
                                 return;
@@ -700,6 +759,8 @@ impl MediaShackApp {
     ) -> AnyElement {
         let state_opt = self.repair_ui.items.get(&job.id).cloned();
         let busy = self.repair_ui.busy_job_id.as_deref() == Some(job.id.as_str());
+        let busy_reason = self.repair_ui.busy_job_id.is_some()
+            .then_some("Wait for the current diagnosis or repair.");
         let qid = self.active_queue_id();
         let jid_diag = job.id.clone();
         let qid_diag = qid.clone();
@@ -752,10 +813,11 @@ impl MediaShackApp {
                     .flex_wrap()
                     .gap(px(5.0))
                     .when(!is_mock, |d| {
-                        d.child(modal_btn(
+                        d.child(modal_btn_when(
                             "rep-diagnose-one",
                             if busy { "Analyzing…" } else { "Run Atom Diagnosis" },
                             true,
+                            busy_reason,
                             cx.listener(move |this, _, _, cx| {
                                 if this.repair_ui.busy_job_id.is_some() {
                                     return;
@@ -774,6 +836,7 @@ impl MediaShackApp {
                                         app.repair_ui.busy_job_id = None;
                                         app.refresh_repair_ui_state();
                                         match res {
+                                            Ok(st) if st.error.is_some() => app.set_error(st.error.unwrap_or_default()),
                                             Ok(st) => app.set_status(format!("Diagnosis finished: {}", st.status)),
                                             Err(e) => app.set_error(e),
                                         }
@@ -783,10 +846,11 @@ impl MediaShackApp {
                                 .detach();
                             }),
                         ))
-                        .child(modal_btn(
+                        .child(modal_btn_when(
                             "rep-exec-one",
                             "Recover File",
                             false,
+                            busy_reason,
                             cx.listener(move |this, _, _, cx| {
                                 if this.repair_ui.busy_job_id.is_some() {
                                     return;
@@ -806,6 +870,7 @@ impl MediaShackApp {
                                         app.repair_ui.busy_job_id = None;
                                         app.refresh_repair_ui_state();
                                         match res {
+                                            Ok(0) => app.set_error("Recovery failed. Check this clip’s report for details."),
                                             Ok(n) => app.set_status(format!("Recovery completed ({n} recovered).")),
                                             Err(e) => app.set_error(e),
                                         }
@@ -818,6 +883,13 @@ impl MediaShackApp {
                     }),
             )
             .when_some(state_opt.as_ref().and_then(|s| s.diagnosis.as_ref()), |d, diag| {
+                let page = |label: &'static str, total, size, cx: &mut Context<Self>| {
+                    let key = (job.id.clone(), label);
+                    review_page(label, total, self.repair_ui.diagnosis_pages.get(&key).copied().unwrap_or(0),
+                        size, cx, move |app, next| { app.repair_ui.diagnosis_pages.insert(key.clone(), next); })
+                };
+                let atoms = page("repair-atoms", diag.atoms.len(), 10, cx);
+                let anomalies = page("repair-anomalies", diag.anomalies.len(), 5, cx);
                 d.child(
                     div()
                         .flex()
@@ -837,7 +909,8 @@ impl MediaShackApp {
                                     diag.has_mdat,
                                 )),
                         )
-                        .children(diag.atoms.iter().take(10).map(|atom| {
+                        .children(atoms.controls)
+                        .children(diag.atoms[atoms.rows].iter().map(|atom| {
                             let ok = !atom.truncated && atom.malformed_reason.is_none();
                             div()
                                 .flex()
@@ -864,7 +937,8 @@ impl MediaShackApp {
                                         ),
                                 )
                         }))
-                        .children(diag.anomalies.iter().take(5).map(|anom| {
+                        .children(anomalies.controls)
+                        .children(diag.anomalies[anomalies.rows].iter().map(|anom| {
                             div()
                                 .px(px(7.0))
                                 .py(px(3.0))

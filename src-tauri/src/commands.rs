@@ -35,16 +35,10 @@ pub fn reload_ffprobe_data(
         .reload_ffprobe_data(queue_id.as_deref(), job_ids.as_deref())
 }
 
-static TAB_REPAIR_ITEMS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static ACTIVE_REPAIR_DIAG_QUEUES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 static ACTIVE_REPAIR_EXEC_QUEUES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-static ACTIVE_TAB_REPAIR_DIAG_JOBS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-static ACTIVE_TAB_REPAIR_EXEC_JOBS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static ACTIVE_TAB_REPAIRS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 static ACTIVE_TAB_WATERMARK_QUEUES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-
-fn tab_repair_items_lock() -> &'static Mutex<()> {
-    TAB_REPAIR_ITEMS_LOCK.get_or_init(|| Mutex::new(()))
-}
 
 struct ActiveKeyGuard {
     set: &'static OnceLock<Mutex<HashSet<String>>>,
@@ -58,23 +52,6 @@ impl ActiveKeyGuard {
             return None;
         }
         Some(Self { set, keys: vec![key] })
-    }
-
-    fn try_acquire_many(
-        set: &'static OnceLock<Mutex<HashSet<String>>>,
-        keys: &[String],
-    ) -> Option<Self> {
-        let mut guard = set.get_or_init(|| Mutex::new(HashSet::new())).lock().ok()?;
-        let mut acquired = Vec::new();
-        for k in keys {
-            if guard.insert(k.clone()) {
-                acquired.push(k.clone());
-            }
-        }
-        if acquired.is_empty() {
-            return None;
-        }
-        Some(Self { set, keys: acquired })
     }
 }
 
@@ -1928,140 +1905,40 @@ pub async fn execute_tab_trash_plan(
         .map_err(|e| format!("execute_tab_trash_plan task failed: {e}"))?
 }
 
+// Await the actual worker. Acknowledging a detached thread here used to
+// report success even when it failed, leaving "repairing" persisted forever.
 #[tauri::command]
-pub fn run_tab_repair_diagnosis(
+pub async fn run_tab_repair_diagnosis(
     state: State<'_, AppState>,
     queue_id: String,
     job_id: String,
-) -> Result<(), String> {
-    let Some(run_guard) = ActiveKeyGuard::try_acquire(&ACTIVE_TAB_REPAIR_DIAG_JOBS, job_id.clone())
-    else {
-        return Ok(());
-    };
-    let job = state
-        .scheduler
-        .db
-        .get_job(&job_id)?
-        .ok_or_else(|| "Resource not found".to_string())?;
-    {
-        let _items_lock = tab_repair_items_lock()
-            .lock()
-            .map_err(|e| e.to_string())?;
-        let mut repair_map: HashMap<String, TabRepairItemState> = state
-            .scheduler
-            .db
-            .get_workspace_json("ws_tab_repair_items")?;
-        let now = Utc::now().timestamp();
-        repair_map.insert(
-            job_id.clone(),
-            TabRepairItemState {
-                job_id: job_id.clone(),
-                queue_id: queue_id.clone(),
-                status: "diagnosing".to_string(),
-                diagnosis: None,
-                output_path: None,
-                report: None,
-                output_bytes: None,
-                preview_sheet_filename: None,
-                error: None,
-                updated_at: now,
-            },
-        );
-        state
-            .scheduler
-            .db
-            .set_workspace_json("ws_tab_repair_items", &repair_map)?;
-    }
-    state.scheduler.emit_snapshot_changed();
-
-    let svc = state.service.clone();
-    let sched = state.scheduler.clone();
-    std::thread::spawn(move || {
-        let _run_guard = run_guard;
-        if let Err(err) = svc.run_tab_repair_diagnosis(&queue_id, &job.id) {
-            if let Ok(_items_lock) = tab_repair_items_lock().lock() {
-                let mut rmap: HashMap<String, TabRepairItemState> = sched
-                    .db
-                    .get_workspace_json("ws_tab_repair_items")
-                    .unwrap_or_default();
-                rmap.insert(
-                    job.id.clone(),
-                    TabRepairItemState {
-                        job_id: job.id,
-                        queue_id,
-                        status: "failed".to_string(),
-                        diagnosis: None,
-                        output_path: None,
-                        report: None,
-                        output_bytes: None,
-                        preview_sheet_filename: None,
-                        error: Some(err),
-                        updated_at: Utc::now().timestamp(),
-                    },
-                );
-                let _ = sched.db.set_workspace_json("ws_tab_repair_items", &rmap);
-            }
-            sched.emit_snapshot_changed();
-        }
-    });
-    Ok(())
+) -> Result<TabRepairItemState, String> {
+    let guard = ActiveKeyGuard::try_acquire(&ACTIVE_TAB_REPAIRS, queue_id.clone())
+        .ok_or_else(|| "A repair is already running in this tab.".to_string())?;
+    let service = state.service.clone();
+    tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        service.run_tab_repair_diagnosis(&queue_id, &job_id)
+    })
+    .await
+    .map_err(|e| format!("Diagnosis failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn run_tab_repair_execute(
+pub async fn run_tab_repair_execute(
     state: State<'_, AppState>,
     queue_id: String,
     job_ids: Vec<String>,
-) -> Result<(), String> {
-    let Some(run_guard) = ActiveKeyGuard::try_acquire_many(&ACTIVE_TAB_REPAIR_EXEC_JOBS, &job_ids)
-    else {
-        return Ok(());
-    };
-    let active_job_ids = run_guard.keys.clone();
-    let ts = state.scheduler.refresh_tools(false);
-    if ts.capabilities.is_none() {
-        return Err("FFmpeg and ffprobe are required before running recovery.".to_string());
-    }
-    {
-        let _items_lock = tab_repair_items_lock()
-            .lock()
-            .map_err(|e| e.to_string())?;
-        let mut repair_map: HashMap<String, TabRepairItemState> = state
-            .scheduler
-            .db
-            .get_workspace_json("ws_tab_repair_items")?;
-        for jid in &active_job_ids {
-            let entry = repair_map
-                .entry(jid.clone())
-                .or_insert_with(|| TabRepairItemState {
-                    job_id: jid.clone(),
-                    queue_id: queue_id.clone(),
-                    status: "repairing".to_string(),
-                    diagnosis: None,
-                    output_path: None,
-                    report: None,
-                    output_bytes: None,
-                    preview_sheet_filename: None,
-                    error: None,
-                    updated_at: Utc::now().timestamp(),
-                });
-            entry.status = "repairing".to_string();
-            entry.error = None;
-            entry.updated_at = Utc::now().timestamp();
-        }
-        state
-            .scheduler
-            .db
-            .set_workspace_json("ws_tab_repair_items", &repair_map)?;
-    }
-    state.scheduler.emit_snapshot_changed();
-
-    let svc = state.service.clone();
-    std::thread::spawn(move || {
-        let _run_guard = run_guard;
-        let _ = svc.run_tab_repair_execute(&queue_id, &active_job_ids);
-    });
-    Ok(())
+) -> Result<usize, String> {
+    let guard = ActiveKeyGuard::try_acquire(&ACTIVE_TAB_REPAIRS, queue_id.clone())
+        .ok_or_else(|| "A repair is already running in this tab.".to_string())?;
+    let service = state.service.clone();
+    tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        service.run_tab_repair_execute(&queue_id, &job_ids)
+    })
+    .await
+    .map_err(|e| format!("Repair failed: {e}"))?
 }
 
 #[tauri::command]
