@@ -732,6 +732,52 @@ fn staged_exact_path_review_checks_source_and_stage_and_keeps_the_backup() {
 }
 
 #[test]
+fn reviewed_copies_never_follow_a_new_attempt_or_a_different_output_name() {
+    use crate::queue_ops::copy_review::{CopyChoice, CopyDisposition};
+    let tmp = tempfile::tempdir().unwrap();
+    let service = crate::AppService::new_for_test(tmp.path().to_owned()).unwrap();
+    let db = &service.scheduler.db;
+    let queue = seed_queue(db, tmp.path());
+    let (mut job, stage, _) = staged_attempt_fixture(db, tmp.path(), &queue, "bound");
+    job.destination_path = job.source_path.clone();
+    job.output_mode = OutputMode::ReplaceOriginal;
+    job.recipe.container = ContainerFormat::Mp4;
+    job.error_stage = Some("exact_copy_review".into());
+    db.upsert_job(&job).unwrap();
+    db.update_publish_intent_state(&job.id, "awaiting_exact_path_review", Some(&job.source_path)).unwrap();
+    let source = Path::new(&job.source_path);
+    let original = std::fs::read(source).unwrap();
+    let staged = std::fs::read(&stage).unwrap();
+    for case in ["attempt", "destination", "path", "receipt"] {
+        let view = service.prepare_staged_copy_review(&job.id).unwrap().unwrap();
+        let mut changed = job.clone();
+        match case {
+            "attempt" => changed.current_attempt_id = Some("new-attempt".into()),
+            "destination" => changed.recipe.container = ContainerFormat::Mkv,
+            "path" => changed.destination_path.push_str(".changed"),
+            "receipt" => {
+                db.conn.lock().unwrap().execute(
+                    "UPDATE publish_intents SET staged_file_id = 'another' WHERE job_id = ?1", [&job.id],
+                ).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        db.upsert_job(&changed).unwrap();
+        let result = service.apply_staged_copy_review(&job.id, &view.token, vec![CopyChoice {
+            path: job.source_path.clone(), disposition: CopyDisposition::Replace,
+        }]);
+        assert!(result.is_err(), "{case}");
+        if matches!(case, "attempt" | "receipt") {
+            assert!(service.prepare_staged_copy_review(&job.id).is_err(), "{case}");
+        }
+        assert_eq!(std::fs::read(source).unwrap(), original);
+        assert_eq!(std::fs::read(&stage).unwrap(), staged);
+        assert!(!source.with_extension("mkv").exists());
+        db.upsert_job(&job).unwrap();
+    }
+}
+
+#[test]
 fn ordinary_staged_replace_checks_both_files_before_consuming_the_stage() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();

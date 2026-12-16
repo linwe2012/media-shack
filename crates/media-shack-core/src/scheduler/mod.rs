@@ -422,6 +422,8 @@ impl Scheduler {
                 if let Some(mut job) = self.db.get_job(&intent.job_id)? {
                     if capture_file_identity(staged_p).is_ok_and(|fp| intent.matches_staged_file(&fp)) {
                         if job.status == JobStatus::NeedsAttention
+                            && job.current_attempt_id.as_ref() == Some(&intent.attempt_id)
+                            && job.error_stage.as_deref() == Some("exact_copy_review")
                             && job.staged_path.as_deref() == Some(intent.staged_path.as_str())
                         {
                             continue;
