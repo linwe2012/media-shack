@@ -44,6 +44,10 @@ const mock = (await readFile("stress/mock-tauri.js", "utf8"))
       const scope=args.backupScope;
       if (scope) {
         if (!args.keepBackup || args.permanentDelete) throw Error("Invalid remembered choice");
+        if (localStorage.getItem("smb-worker-review")==="share") {
+          localStorage.removeItem("smb-worker-review");
+          throw "REPLACE_SHARE_REVIEW:The share or size changed.";
+        }
         if (localStorage.getItem("smb-worker-review")==="yes") {
           localStorage.removeItem("smb-worker-review");
           throw "REPLACE_REVIEW:abcd:Original source changed";
@@ -272,6 +276,12 @@ try {
     await page.evaluate(()=>localStorage.setItem("smb-worker-review","yes"));
     await openReplace();
     await dialog.getByText(/Original source changed/).waitFor();
+    await dialog.getByRole("button",{name:"Cancel",exact:true}).click();
+    await page.evaluate(()=>localStorage.setItem("smb-worker-review","share"));
+    await openReplace();
+    await keep.waitFor();
+    await dialog.getByText(/share, file size, or saved choice changed/).waitFor();
+    assert.equal(await again().isDisabled(),true);
     await dialog.getByRole("button",{name:"Cancel",exact:true}).click();
     await setMode("elsewhere"); await openReplace(); await keep.waitFor();
     assert.equal(await again().isChecked(),false);
