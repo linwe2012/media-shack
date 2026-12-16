@@ -57,19 +57,72 @@ impl Database {
     }
 
     pub fn backup_database(&self, dest_path: &Path) -> Result<(), String> {
-        if let Some(parent) = dest_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        if dest_path.exists() {
-            std::fs::remove_file(dest_path)
-                .map_err(|e| format!("Destination already exists and cannot be replaced: {e}"))?;
-        }
-        let conn = self.lock_conn()?;
-        let escaped = dest_path.to_string_lossy().replace('\'', "''");
-        conn.execute_batch(&format!("VACUUM INTO '{escaped}';"))
+        // VACUUM may fail after opening its target (e.g. a transaction or
+        // disk-full error). Never use the last known-good snapshot as scratch.
+        let parent = dest_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        let inspect = || {
+            let active = self.db_path();
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                let mut protected = active.as_os_str().to_os_string();
+                protected.push(suffix);
+                if crate::platform::paths_refer_to_same_file(dest_path, Path::new(&protected)) {
+                    return Err("Choose a backup location outside the active catalog and its SQLite sidecars.".to_string());
+                }
+            }
+            match std::fs::symlink_metadata(dest_path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(format!("Cannot inspect backup destination: {e}")),
+                Ok(meta) if !meta.is_file() || meta.file_type().is_symlink() => {
+                    Err("Choose a regular file, not a folder or link, for the backup.".into())
+                }
+                Ok(_) => crate::platform::capture_file_stat_identity(dest_path).map(Some),
+            }
+        };
+        let previous = inspect()?;
+        let candidate = tempfile::Builder::new()
+            .prefix(".ms-backup-")
+            .tempfile_in(parent)
+            .map_err(|e| format!("Cannot create a backup in {}: {e}", parent.display()))?;
+        let path = candidate
+            .path()
+            .to_str()
+            .ok_or("Choose a backup path SQLite can read.")?;
+        self.lock_conn()?
+            .execute("VACUUM INTO ?1", [path])
             .map_err(|e| format!("Database backup failed: {e}"))?;
+        let check: String = Connection::open_with_flags(
+            candidate.path(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .and_then(|db| db.query_row("PRAGMA quick_check", [], |row| row.get(0)))
+        .map_err(|e| format!("Could not verify the new catalog backup: {e}"))?;
+        if check != "ok" {
+            return Err(format!(
+                "Catalog backup failed its integrity check: {check}"
+            ));
+        }
+        candidate
+            .as_file()
+            .sync_all()
+            .map_err(|e| format!("Cannot flush the backup: {e}"))?;
+        if previous != inspect()? {
+            return Err(
+                "The backup destination changed while saving. Choose a new filename.".into(),
+            );
+        }
+        let result = if previous.is_some() {
+            candidate.persist(dest_path)
+        } else {
+            candidate.persist_noclobber(dest_path)
+        };
+        result.map_err(|e| format!("Cannot publish the catalog backup: {e}"))?;
         Ok(())
     }
+
     pub fn open(app_data_dir: &Path) -> Result<Self, String> {
         std::fs::create_dir_all(app_data_dir)
             .map_err(|e| format!("Failed to create app data dir: {e}"))?;
@@ -141,5 +194,86 @@ mod tests {
         drop(clone);
         assert!(!root.exists());
         assert!(other.app_data_dir.is_dir());
+    }
+}
+
+#[cfg(test)]
+mod backup_preservation_tests {
+    use super::*;
+
+    #[test]
+    fn failed_vacuum_keeps_prior_snapshot_and_success_replaces_it() {
+        let db = Database::in_memory().unwrap();
+        let dest = db.app_data_dir.join("last week's backup.db");
+        db.backup_database(&dest).unwrap();
+        let before = std::fs::read(&dest).unwrap();
+        assert!(before.starts_with(b"SQLite format 3"));
+        db.lock_conn()
+            .unwrap()
+            .execute_batch("BEGIN IMMEDIATE")
+            .unwrap();
+        assert!(db.backup_database(&dest).is_err());
+        db.lock_conn().unwrap().execute_batch("ROLLBACK").unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), before);
+        db.lock_conn()
+            .unwrap()
+            .execute_batch("CREATE TABLE latest(id INTEGER); INSERT INTO latest VALUES(42)")
+            .unwrap();
+        db.backup_database(&dest).unwrap();
+        let snapshot =
+            Connection::open_with_flags(&dest, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert_eq!(
+            snapshot
+                .query_row("SELECT id FROM latest", [], |r| r.get::<_, i32>(0))
+                .unwrap(),
+            42
+        );
+        assert!(!std::fs::read_dir(&db.app_data_dir).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".ms-backup-")
+        }));
+    }
+
+    #[test]
+    fn active_catalog_sidecars_and_aliases_are_not_backup_destinations() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Database::open(root.path()).unwrap();
+        let active = db.db_path();
+        let before = crate::platform::capture_file_stat_identity(&active).unwrap();
+        for name in [
+            "media_shack.db",
+            "media_shack.db-wal",
+            "media_shack.db-shm",
+            "media_shack.db-journal",
+        ] {
+            assert!(db.backup_database(&root.path().join(name)).is_err());
+        }
+        assert_eq!(
+            crate::platform::capture_file_stat_identity(&active).unwrap(),
+            before
+        );
+        let hard = root.path().join("linked.db");
+        std::fs::hard_link(&active, &hard).unwrap();
+        assert!(db.backup_database(&hard).is_err());
+        assert!(crate::platform::paths_refer_to_same_file(&hard, &active));
+        #[cfg(unix)]
+        {
+            let link = root.path().join("alias.db");
+            std::os::unix::fs::symlink(&active, &link).unwrap();
+            assert!(db.backup_database(&link).is_err());
+            assert!(link.is_symlink());
+        }
+        db.backup_database(&root.path().join("separate.db"))
+            .unwrap();
+        assert!(
+            db.lock_conn()
+                .unwrap()
+                .query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))
+                .unwrap()
+                == "ok"
+        );
     }
 }
