@@ -1,7 +1,7 @@
 use crate::cleanup::{find_blocking_job_reference, is_file_protected};
 use crate::models::{JobStatus, SourceFingerprint};
 use crate::platform::{
-    capture_file_identity, capture_full_blake3_for_path, destination_capabilities,
+    capture_file_identity, capture_file_identity_with_sampled_blake3, capture_full_blake3_for_path, destination_capabilities,
     fault_tolerant_replace_impl, move_to_recoverable_trash_verified,
 };
 use crate::scheduler::Scheduler;
@@ -272,6 +272,15 @@ pub(crate) fn apply(
     let paths: Vec<String> = choices.iter().map(|choice| choice.path.clone()).collect();
     let ids: Vec<String> = choices.iter().map(|choice| saved.targets[&choice.path].file_id.clone()).collect();
     let jobs = sched.db.list_jobs_referencing_sources(&paths, &ids)?;
+    let sampled_output = if choices.iter().any(|choice| matches!(choice.disposition, CopyDisposition::Replace)) {
+        let current = capture_file_identity_with_sampled_blake3(&saved.stage, None, None)?;
+        if !physically_matches(&saved.staged, &current) || current.sampled_blake3.is_none() {
+            return Err("The encoded output changed before replacement. No originals were modified.".into());
+        }
+        Some(current)
+    } else {
+        None
+    };
     let mut results = Vec::new();
     for choice in choices {
         if matches!(choice.disposition, CopyDisposition::Keep) { continue; }
@@ -300,8 +309,10 @@ pub(crate) fn apply(
                         return Err("Staged output changed; original kept.".into());
                     }
                     std::fs::copy(&saved.stage, &output).map_err(|e| e.to_string())?;
-                    let copied = capture_live(&output)?;
-                    if !same_quick(&saved.staged, &copied)
+                    let copied = capture_file_identity_with_sampled_blake3(&output, None, None)?;
+                    if !same_quick(&saved.staged, &copied) ||
+                        !sampled_output.as_ref().is_some_and(|current|
+                            current.sampled_blake3 == copied.sampled_blake3)
                         || !physically_matches(&saved.staged, &capture_live(&saved.stage)?)
                     {
                         return Err("Output copy could not be verified; original kept.".into());
