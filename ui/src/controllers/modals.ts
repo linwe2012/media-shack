@@ -1522,6 +1522,7 @@ export function createModalsController(ctx: AppContext): ModalsController {
 
     let submitting = false;
     let handedOff = false;
+    let confirmationSession: number | undefined;
     const rlState = {
       isLarger,
       hasSizes,
@@ -1567,18 +1568,21 @@ export function createModalsController(ctx: AppContext): ModalsController {
           },
           cls: isLarger ? "btn btn-warn" : "btn btn-primary",
           onClick: async () => {
-            if (submitting) return;
+            const body = chromeState.modal?.body;
+            if (submitting || !body || body.kind !== "replaceLarger" || chromeState.modal?.sessionId !== confirmationSession) return;
+            // Read the live Svelte proxy; the original object handed to openModalEl never receives bindings.
+            const current = body.state;
             submitting = true;
             try {
-              const effectivePerm = !rlState.trashSupported || rlState.permanentDelete;
-              if (rlState.trashSupported && rlState.permanentDelete !== settingsView.replaceOriginalPermanentDelete) {
-                emitAppEvent("ms-settings-replace-permanent-delete", { enabled: rlState.permanentDelete });
+              const effectivePerm = !current.trashSupported || current.permanentDelete;
+              if (current.trashSupported && current.permanentDelete !== settingsView.replaceOriginalPermanentDelete) {
+                emitAppEvent("ms-settings-replace-permanent-delete", { enabled: current.permanentDelete });
               }
-              if (rlState.dontAskAgain) {
+              if (current.dontAskAgain && !effectivePerm) {
                 const evName = isLarger
                   ? "ms-settings-confirm-replace-larger"
                   : "ms-settings-confirm-replace-original";
-                if (rlState.scope === "forever") {
+                if (current.scope === "forever") {
                   emitAppEvent(evName, { enabled: false, sessionMuted: false });
                 } else {
                   emitAppEvent(evName, { sessionMuted: true });
@@ -1598,6 +1602,7 @@ export function createModalsController(ctx: AppContext): ModalsController {
       ],
       { onClose: () => { if (!handedOff) setReplaceJobInFlight(job, false); } },
     );
+    confirmationSession = chromeState.modal?.sessionId;
     waitingForConfirmation = true;
     } catch (err) {
       showToast(String(err), "warn");

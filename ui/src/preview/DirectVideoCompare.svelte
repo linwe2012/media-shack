@@ -275,6 +275,8 @@
       bind:this={wipeStageEl}
       style="position:relative;width:100%;min-height:240px;max-height:420px;background:#000;overflow:hidden;cursor:ew-resize;touch-action:none;user-select:none;"
       onpointerdown={(e) => {
+        if (!e.isPrimary || e.button !== 0) return;
+        e.preventDefault();
         wipeDragging = true;
         e.currentTarget.setPointerCapture(e.pointerId);
         updateWipeFromPointer(e.clientX);

@@ -330,7 +330,7 @@
 />
 
 
-  <div id="app" class="app-shell">
+  <div id="app" class="app-shell" inert={chromeState.modal?.body.kind === "live" || chromeState.modal?.body.kind === "stagedCompare"}>
     <!-- Unified Chrome-Style Top Header (First-Class Resource Tabs) -->
     <header id="chrome-header" class="chrome-header" data-tauri-drag-region>
       <div class="chrome-strip" data-tauri-drag-region>

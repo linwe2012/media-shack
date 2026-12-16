@@ -325,6 +325,7 @@
                       {rl.trashNote || "OS Trash is unavailable on this volume — permanent delete is always on."}
                     </span>
                   {/if}
+                  {#if !effectivePerm}
                   <label class="inline-row" style="gap:8px;cursor:pointer;font-size:12px;">
                     <input type="checkbox" bind:checked={rl.dontAskAgain} />
                     <span>{rl.isLarger ? "Don't ask again when replacing with a larger output" : "Don't ask again when replacing originals"}</span>
@@ -349,6 +350,7 @@
                       </div>
                       <span class="muted" style="font-size:11px;">You can turn this back on in Settings.</span>
                     </div>
+                  {/if}
                   {/if}
                 </div>
               {/if}

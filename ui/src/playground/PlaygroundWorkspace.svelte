@@ -1121,7 +1121,9 @@
   }
 
   function onWipePointerDown(e: PointerEvent): void {
-    if (!wipeStageEl) return;
+    if (!wipeStageEl || !e.isPrimary || e.button !== 0) return;
+    e.preventDefault();
+    wipeStageEl.focus({ preventScroll: true });
     isDraggingWipe = true;
     wipeStageEl.setPointerCapture(e.pointerId);
     const next = computeWipePercentFromPointer(wipeStageEl, e.clientX);

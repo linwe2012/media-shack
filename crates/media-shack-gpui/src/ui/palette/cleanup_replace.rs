@@ -413,7 +413,7 @@ impl MediaShackApp {
         self.set_status(format!("Checking replacement for \"{src_name}\"…"));
         cx.notify();
         let backend = self.backend.clone();
-        let permanent_delete_setting = self.settings.ui_settings.replace_original_permanent_delete;
+
         let jid = job_id.clone();
         let src = src_name.clone();
         cx.spawn(async move |this, cx| {
@@ -459,7 +459,16 @@ impl MediaShackApp {
                         .filter(|n| !n.trim().is_empty())
                         .or_else(|| Some("This volume does not support OS Trash; original files are always permanently deleted.".to_string()))
                 };
-                if !trash_supported && !permanent_delete_setting {
+                let permanent_delete_setting = app.settings.ui_settings.replace_original_permanent_delete;
+                let is_larger = input_bytes > 0 && output_bytes > input_bytes;
+                let skip_recoverable = if is_larger {
+                    !app.settings.ui_settings.confirm_replace_larger
+                        || app.transcode.skip_confirm_replace_larger_session
+                } else {
+                    !app.settings.ui_settings.confirm_replace_original
+                        || app.transcode.skip_confirm_replace_original_session
+                };
+                if !trash_supported || permanent_delete_setting || !skip_recoverable {
                     app.transcode.replace_larger_modal = Some(
                         super::ReplaceLargerModalState {
                             job_id,
@@ -467,8 +476,8 @@ impl MediaShackApp {
                             dest_name,
                             input_bytes,
                             output_bytes,
-                            permanent_delete: false,
-                            trash_supported: false,
+                            permanent_delete: !trash_supported || permanent_delete_setting,
+                            trash_supported,
                             trash_note,
                             dont_ask_again: false,
                             scope_forever: false,
@@ -533,7 +542,7 @@ impl MediaShackApp {
         let keep_backup = state.keep_backup;
         let trash_supported = state.trash_supported;
         let trash_note = state.trash_note.clone();
-        let dont_ask = state.dont_ask_again;
+        let dont_ask = state.dont_ask_again && !permanent_delete;
         let scope_forever = state.scope_forever;
 
         let title = if is_review_mode {
@@ -762,7 +771,7 @@ impl MediaShackApp {
                                     .child(note),
                             )
                         })
-                        .child(
+                        .when(!permanent_delete, |d| d.child(
                             div()
                                 .id("replace-larger-dont-ask")
                                 .flex()
@@ -805,7 +814,7 @@ impl MediaShackApp {
                                         .text_color(Palette::text())
                                         .child(dont_ask_label),
                                 ),
-                        )
+                        ))
                         .when(dont_ask, |d| {
                             d.child(
                                 div()
@@ -1097,7 +1106,7 @@ impl MediaShackApp {
                                             .replace_original_permanent_delete = m.permanent_delete;
                                         settings_dirty = true;
                                     }
-                                    if m.dont_ask_again {
+                                    if m.dont_ask_again && !effective_perm {
                                         if m.scope_forever {
                                             this.settings.ui_settings.confirm_replace_larger =
                                                 false;
@@ -1152,7 +1161,7 @@ impl MediaShackApp {
                                             .replace_original_permanent_delete = m.permanent_delete;
                                         settings_dirty = true;
                                     }
-                                    if m.dont_ask_again {
+                                    if m.dont_ask_again && !effective_perm {
                                         if m.scope_forever {
                                             this.settings.ui_settings.confirm_replace_original =
                                                 false;
@@ -1200,7 +1209,7 @@ impl MediaShackApp {
                                             .replace_original_permanent_delete = m.permanent_delete;
                                         settings_dirty = true;
                                     }
-                                    if m.dont_ask_again {
+                                    if m.dont_ask_again && !effective_perm {
                                         if m.scope_forever {
                                             this.settings.ui_settings.confirm_replace_original =
                                                 false;
