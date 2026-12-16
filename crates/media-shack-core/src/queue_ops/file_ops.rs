@@ -1038,11 +1038,17 @@ pub(crate) fn replace_original_with_progress(
         let live_scope = destination_capabilities(&src_p).ok().and_then(|caps| caps.replace_backup);
         let is_larger = out_bytes > live_src_fp.size_bytes;
         let same_scope = live_scope.is_some_and(|live| live.key == scope.key);
-        let remembered = scope.remember || db.get_workspace_json::<bool>(
-            &crate::platform::common::replace_backup_preference_key(&scope.key, scope.larger),
-        ).unwrap_or(false);
-        if permanent_delete || !keep_backup || !same_scope || scope.larger != is_larger || !remembered {
-            return Err("REPLACE_SHARE_REVIEW:The share, file size, or saved backup choice changed. Confirm before replacing.".into());
+        let confirmed_action = if scope.permanent_confirmation.is_some() {
+            // The app service checks session/durable preferences under the same cleanup lock.
+            permanent_delete && !keep_backup
+        } else {
+            let remembered = scope.remember || db.get_workspace_json::<bool>(
+                &crate::platform::common::replace_backup_preference_key(&scope.key, scope.larger),
+            ).unwrap_or(false);
+            !permanent_delete && keep_backup && remembered
+        };
+        if !same_scope || scope.larger != is_larger || !confirmed_action {
+            return Err("REPLACE_SHARE_REVIEW:The share or original size changed. Confirm before replacing.".into());
         }
     }
 
@@ -1249,6 +1255,7 @@ fn replace_confirm_on_known_smb_but_not_an_unverified_remote_mount() {
         key: "verified-opaque-smb-key".into(),
         smaller_or_equal: true,
         larger: true,
+        permanent_confirmation: None,
     });
     assert!(replace_storage_can_use_existing_confirmation(&caps));
 }

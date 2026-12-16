@@ -564,6 +564,17 @@ pub struct ReplaceBackupScope {
     pub key: String,
     pub smaller_or_equal: bool,
     pub larger: bool,
+    #[serde(default)]
+    pub permanent_confirmation: Option<ReplacePermanentConfirmation>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplacePermanentConfirmation {
+    Once,
+    Session,
+    Permanently,
+    Share,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -571,6 +582,8 @@ pub struct ReplaceBackupRequest {
     pub key: String,
     pub larger: bool,
     pub remember: bool,
+    #[serde(default)]
+    pub permanent_confirmation: Option<ReplacePermanentConfirmation>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

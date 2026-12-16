@@ -534,6 +534,18 @@ impl SettingsView {
                                     )
                                     .child(render_toggle_pill(auto_resume_queue))
                             })
+                            .child(modal_btn(
+                                "st-reset-permanent-replace",
+                                "Reset permanent replacement confirmations",
+                                false,
+                                self.app_listener_local(cx, |this, _, _, cx| {
+                                    match this.backend.reset_permanent_replace_confirmations() {
+                                        Ok(()) => this.set_status("Permanent replacement confirmations reset."),
+                                        Err(err) => this.set_error(err),
+                                    }
+                                    cx.notify();
+                                }),
+                            ))
     }
 
     pub(super) fn render_tools_card(

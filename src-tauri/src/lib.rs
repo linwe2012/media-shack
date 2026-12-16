@@ -402,6 +402,7 @@ pub fn run() {
             commands::get_cleanup_candidates,
             commands::trash_selected_originals,
             commands::get_replace_original_capabilities,
+            commands::reset_permanent_replace_confirmations,
             commands::replace_original_with_completed_output,
             commands::revert_jobs_to_original,
             commands::delete_job_outputs,

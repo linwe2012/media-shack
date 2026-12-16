@@ -3162,6 +3162,7 @@ fn replace_original_bounds_both_quick_reads_and_reviews_legacy_without_full_hash
                 key: "synthetic-no-longer-mounted-share".into(),
                 larger: false,
                 remember: true,
+                permanent_confirmation: None,
             };
             let refused = replace_original_with_progress(
                 &db, &job.id, None, false, true, None, None, Some(&scope),

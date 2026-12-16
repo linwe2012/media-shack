@@ -581,6 +581,9 @@ pub fn check_trash_support(path: &Path) -> Result<bool, String> {
         return Err("Volume is read-only; Trash is unavailable.".to_string());
     }
     if !is_local {
+        if fstype == "smbfs" {
+            return Ok(false);
+        }
         return Err(format!(
             "Network filesystem ({fstype}) does not guarantee recoverable OS Trash."
         ));
@@ -617,7 +620,9 @@ pub fn destination_capabilities(path: &Path) -> Result<DestinationCapabilities, 
     let is_writable = !is_read_only && unsafe { libc::access(c_path.as_ptr(), libc::W_OK) } == 0;
     let supports_atomic_no_replace =
         is_local && !is_read_only && matches!(fs_type.as_str(), "apfs" | "hfs");
-    let (supports_trash, trash_note) = match check_trash_support(path) {
+    let trash_status = check_trash_support(path);
+    let trash_confirmed_unavailable = matches!(&trash_status, Ok(false));
+    let (supports_trash, trash_note) = match trash_status {
         Ok(true) => (true, None),
         Ok(false) => (
             false,
@@ -626,12 +631,12 @@ pub fn destination_capabilities(path: &Path) -> Result<DestinationCapabilities, 
         Err(e) => (false, Some(e)),
     };
 
-    let replace_backup = (!supports_trash && !is_local && is_writable && fs_type == "smbfs")
+    let replace_backup = (trash_confirmed_unavailable && !is_local && is_writable && fs_type == "smbfs")
         .then(|| unsafe { CStr::from_ptr(sfs.f_mntfromname.as_ptr()) }.to_str().ok())
         .flatten()
         .and_then(super::common::smb_replace_backup_key)
         .map(|key| crate::models::ReplaceBackupScope {
-            key, smaller_or_equal: false, larger: false,
+            key, smaller_or_equal: false, larger: false, permanent_confirmation: None,
         });
     Ok(DestinationCapabilities {
         fs_type,

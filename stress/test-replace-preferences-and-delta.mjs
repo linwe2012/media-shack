@@ -36,17 +36,21 @@ const mock = (await readFile("stress/mock-tauri.js", "utf8"))
       if (!mode) return {supports_trash:true,trash_note:null};
       const key=mode==="elsewhere" ? "share-b" : "share-a";
       return {supports_trash:false, replace_backup:{
-        key, smaller_or_equal:localStorage.getItem(key+":normal")==="yes",
-        larger:localStorage.getItem(key+":larger")==="yes",
+        key, permanent_confirmation: localStorage.getItem("smb:permanently") ? "permanently"
+          : localStorage.getItem("smb:share:"+key) ? "share"
+          : window.__smbRememberSession ? "session" : null,
       }};
     }
+    if (command === "reset_permanent_replace_confirmations") {
+      window.__smbRememberSession = false;
+      for (const key of Object.keys(localStorage)) if (key.startsWith("smb:")) localStorage.removeItem(key);
+      return;
+    }
     if (command === "replace_original_with_completed_output") {
-      if (args.permanentDelete && localStorage.getItem("smb-test-mode")) {
-        throw "REPLACE_REVIEW:abcd:This comparison checked sampled bytes, not the entire files.";
-      }
       const scope=args.backupScope;
       if (scope) {
-        if (!args.keepBackup || args.permanentDelete) throw Error("Invalid remembered choice");
+        if (args.keepBackup || !args.permanentDelete || !scope.permanent_confirmation)
+          throw Error("Invalid remembered permanent choice");
         if (localStorage.getItem("smb-worker-review")==="share") {
           localStorage.removeItem("smb-worker-review");
           throw "REPLACE_SHARE_REVIEW:The share or size changed.";
@@ -55,7 +59,11 @@ const mock = (await readFile("stress/mock-tauri.js", "utf8"))
           localStorage.removeItem("smb-worker-review");
           throw "REPLACE_REVIEW:abcd:Original source changed";
         }
-        if (scope.remember) localStorage.setItem(scope.key+(scope.larger?":larger":":normal"),"yes");
+        if (scope.remember) {
+          if (scope.permanent_confirmation === "session") window.__smbRememberSession = true;
+          if (scope.permanent_confirmation === "permanently") localStorage.setItem("smb:permanently","yes");
+          if (scope.permanent_confirmation === "share") localStorage.setItem("smb:share:"+scope.key,"yes");
+        }
       }
       return { ...jobs.find(j => j.id === args.jobId), cleanup_outcome: args.keepBackup ? "kept" : "trashed" };
     }
@@ -246,72 +254,86 @@ try {
 
     const settle = () => page.waitForTimeout(175); // dispatch log precedes mock completion and in-flight unlock
     const setMode = (value) => page.evaluate((value)=>localStorage.setItem("smb-test-mode",value),value);
-    const again = () => dialog.getByRole("checkbox",{name:/Don't ask again on this share/});
-    const keep = dialog.getByRole("button",{name:"Replace & Keep Backup",exact:true});
+    const again = () => dialog.getByRole("checkbox",{name:"Don't ask again for permanent replacement"});
+    const perm = dialog.getByRole("checkbox",{name:"Permanently delete original"});
+    const permanent = dialog.getByRole("button",{name:"Replace & Delete Permanently",exact:true});
+    const cancel = dialog.getByRole("button",{name:"Cancel",exact:true});
     const latest = () => page.evaluate(() => window.__stressHarness.commandCalls.filter(c=>c.command==="replace_original_with_completed_output").at(-1).args);
+    const reloadQueue = async () => {
+      await page.reload();
+      await page.locator("#btn-strip-queue:visible").first().waitFor();
+      if (!await page.locator('#qp-table-wrap tr[data-job-id="stress-000001"]:visible').count()) {
+        await page.locator("#btn-strip-queue:visible").first().click();
+      }
+    };
+    const chooseScope = async (label, kind) => {
+      await openReplace(); await permanent.waitFor();
+      assert.equal(await perm.isChecked(), true);
+      assert.equal(await perm.isDisabled(), true);
+      assert.equal(await again().isChecked(), false);
+      await again().check();
+      for (const scope of ["This session","Permanently","On this share"]) {
+        assert.equal(await dialog.getByRole("button",{name:scope,exact:true}).count(), 1);
+      }
+      await dialog.getByRole("button",{name:label,exact:true}).click();
+      const prev = await count();
+      await permanent.click();
+      await page.waitForFunction((expected)=>window.__stressHarness.commandCalls.filter(c=>c.command==="replace_original_with_completed_output").length===expected,prev+1);
+      assert.equal((await latest()).backupScope.permanent_confirmation, kind);
+      assert.equal((await latest()).backupScope.remember, true);
+      assert.equal((await latest()).permanentDelete, true);
+      await settle();
+    };
+    const expectBypass = async (scope, share) => {
+      const prev = await count();
+      await openReplace();
+      await page.waitForFunction((expected)=>window.__stressHarness.commandCalls.filter(c=>c.command==="replace_original_with_completed_output").length===expected,prev+1);
+      assert.equal(await dialog.isVisible(), false);
+      assert.deepEqual((await latest()).backupScope,
+        {key:share,larger:false,remember:false,permanent_confirmation:scope});
+      assert.equal((await latest()).permanentDelete,true);
+      assert.equal((await latest()).keepBackup,false);
+      await settle();
+    };
     await settle();
     await setMode("smb");
-    await openReplace();
-    try { await keep.waitFor(); } catch (error) {
-      console.error("SMB modal/calls:", await dialog.allTextContents(), await page.evaluate(()=>window.__stressHarness.commandCalls.slice(-6))); throw error;
-    }
-    assert.equal(await again().isEnabled(),true);
+    await page.evaluate(()=>localStorage.setItem("share-a:normal","legacy-backup"));
+    await openReplace(); await permanent.waitFor();
     await again().check();
-    await dialog.getByRole("button",{name:"Cancel",exact:true}).click();
-    assert.equal(await page.evaluate(()=>localStorage.getItem("share-a:normal")),null);
-    await openReplace(); await again().check(); await keep.click();
-    await page.waitForFunction(()=>localStorage.getItem("share-a:normal")==="yes");
-    assert.deepEqual((await latest()).backupScope,{key:"share-a",larger:false,remember:true});
-    assert.equal((await latest()).permanentDelete,false);
-    await settle();
-    await openReplace();
-    await page.waitForFunction(()=>window.__stressHarness.commandCalls.filter(c=>c.command==="replace_original_with_completed_output").length===3);
-    assert.deepEqual((await latest()).backupScope,{key:"share-a",larger:false,remember:false});
-    await page.reload();
-    await page.locator("#btn-strip-queue:visible").first().waitFor();
-    if (!await page.locator('#qp-table-wrap tr[data-job-id="stress-000001"]:visible').count()) {
-      await page.locator("#btn-strip-queue:visible").first().click();
-    }
-    await openReplace();
-    await page.waitForFunction(()=>window.__stressHarness.commandCalls.filter(c=>c.command==="replace_original_with_completed_output").length===1);
-    assert.equal((await latest()).keepBackup,true);
-    await settle();
+    await dialog.getByRole("button",{name:"Permanently",exact:true}).click();
+    await cancel.click();
+    assert.equal(await page.evaluate(()=>localStorage.getItem("smb:permanently")),null);
+    await chooseScope("This session","session");
+    await expectBypass("session","share-a");
+    await reloadQueue();
+    await openReplace(); await permanent.waitFor(); await cancel.click();
+
+    await chooseScope("On this share","share");
+    await reloadQueue(); await expectBypass("share","share-a");
     await page.evaluate(()=>localStorage.setItem("smb-worker-review","yes"));
-    await openReplace();
-    await dialog.getByText(/Original source changed/).waitFor();
-    await dialog.getByRole("button",{name:"Cancel",exact:true}).click();
+    await openReplace(); await dialog.getByText(/Original source changed/).waitFor(); await cancel.click();
     await page.evaluate(()=>localStorage.setItem("smb-worker-review","share"));
-    await openReplace();
-    await keep.waitFor();
+    await openReplace(); await permanent.waitFor();
     await dialog.getByText(/share, file size, or saved choice changed/).waitFor();
-    assert.equal(await again().isDisabled(),true);
-    await dialog.getByRole("button",{name:"Cancel",exact:true}).click();
-    await setMode("elsewhere"); await openReplace(); await keep.waitFor();
-    assert.equal(await again().isChecked(),false);
-    await dialog.getByRole("checkbox",{name:"Permanently delete original"}).check();
-    assert.equal(await again().isDisabled(),true);
-    await dialog.getByRole("button",{name:"Replace & Delete Permanently",exact:true}).click();
-    await dialog.getByText(/sampled bytes, not the entire files/).waitFor();
-    await dialog.getByRole("button",{name:"Keep Backup Instead",exact:true}).click();
-    await page.waitForFunction(()=>window.__stressHarness.commandCalls
-      .filter(c=>c.command==="replace_original_with_completed_output").at(-1)?.args.keepBackup===true);
-    assert.equal((await latest()).permanentDelete,false);
-    assert.equal((await latest()).backupScope,null);
-    await settle();
-    await setMode("unknown"); await openReplace(); await keep.waitFor();
-    assert.equal(await again().isDisabled(),true);
-    await dialog.getByRole("button",{name:"Cancel",exact:true}).click();
-    await setMode("larger"); await page.reload();
-    await page.locator("#btn-strip-queue:visible").first().waitFor();
-    if (!await page.locator('#qp-table-wrap tr[data-job-id="stress-000001"]:visible').count()) {
-      await page.locator("#btn-strip-queue:visible").first().click();
-    }
-    await openReplace();
-    await dialog.getByRole("button",{name:"Replace Anyway & Keep Backup",exact:true}).waitFor();
-    assert.equal(await dialog.getByRole("checkbox",{name:/larger outputs on this share/}).isChecked(),false);
-    await dialog.getByRole("button",{name:"Cancel",exact:true}).click();
+    await cancel.click();
+    await setMode("elsewhere");
+    await openReplace(); await permanent.waitFor(); await cancel.click();
+
+    await chooseScope("Permanently","permanently");
+    await reloadQueue();
+    await expectBypass("permanently","share-b");
+    await setMode("smb"); await expectBypass("permanently","share-a");
+    await setMode("unknown"); await openReplace();
+    await dialog.getByRole("button",{name:"Replace & Keep Backup",exact:true}).waitFor();
+    assert.equal(await again().isDisabled(), true);
+    await cancel.click();
+    await page.locator("#btn-open-settings-tab:visible").first().click();
+    await page.getByRole("button",{name:"Reset permanent replacement confirmations",exact:true}).click();
+    await page.waitForFunction(()=>localStorage.getItem("smb:permanently")===null);
+    await setMode("smb");
+    await reloadQueue();
+    await openReplace(); await permanent.waitFor(); await cancel.click();
     assert.deepEqual(errors,[]);
-    console.log("SMB: backup by default; canceled consent not saved; share/restart/larger isolation, unknown capability and worker review passed",viewport);
-    await page.close();
+    console.log("Permanent Replace scopes: cancel, session, share, durable global, reset, changed and unknown mounts",viewport);
   }
 } finally { await browser.close(); }

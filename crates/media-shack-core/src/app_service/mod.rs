@@ -45,6 +45,7 @@ pub struct AppService {
     active_forwards: Mutex<HashMap<String, Arc<AtomicBool>>>,
     pub active_video_ops: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     pub repair_items_lock: Arc<Mutex<()>>,
+    pub(crate) permanent_replace_session: std::sync::atomic::AtomicBool,
 }
 
 impl AppService {
@@ -66,6 +67,7 @@ impl AppService {
             active_forwards: Mutex::new(HashMap::new()),
             active_video_ops: Arc::new(Mutex::new(HashMap::new())),
             repair_items_lock: Arc::new(Mutex::new(())),
+            permanent_replace_session: std::sync::atomic::AtomicBool::new(false),
         }
     }
 

@@ -58,6 +58,7 @@ export interface AppEventMap {
   "ms-settings-show-inline-preview": { enabled: boolean };
   "ms-settings-preview-muted": { enabled: boolean };
   "ms-settings-queue-recovery": { autoRetryInterrupted: boolean; autoResumeQueue: boolean };
+  "ms-settings-reset-permanent-replace": Record<string, never>;
   "ms-settings-confirm-replace-original": { enabled?: boolean; sessionMuted?: boolean };
   "ms-settings-confirm-replace-larger": { enabled?: boolean; sessionMuted?: boolean };
   "ms-settings-replace-permanent-delete": { enabled: boolean };

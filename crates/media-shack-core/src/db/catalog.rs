@@ -66,6 +66,14 @@ impl Database {
         Ok(())
     }
 
+    pub(crate) fn reset_permanent_replace_confirmations(&self) -> Result<(), String> {
+        self.lock_conn()?.execute(
+            "DELETE FROM app_settings WHERE substr(key, 1, length(?1)) = ?1",
+            params!["replace_permanent_confirmation_v1:"],
+        ).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn delete_setting(&self, key: &str) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute("DELETE FROM app_settings WHERE key = ?1", params![key])

@@ -1714,6 +1714,28 @@ impl AppService {
         })
     }
 
+    fn permanent_replace_scope(&self, share_key: &str) -> Result<Option<crate::models::ReplacePermanentConfirmation>, String> {
+        use crate::models::ReplacePermanentConfirmation::{Permanently, Session, Share};
+        use crate::platform::common::{replace_permanent_share_key, REPLACE_PERMANENT_GLOBAL_KEY};
+        let db = &self.scheduler.db;
+        if db.get_workspace_json::<bool>(REPLACE_PERMANENT_GLOBAL_KEY)? {
+            Ok(Some(Permanently))
+        } else if db.get_workspace_json::<bool>(&replace_permanent_share_key(share_key))? {
+            Ok(Some(Share))
+        } else if self.permanent_replace_session.load(std::sync::atomic::Ordering::Acquire) {
+            Ok(Some(Session))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn reset_permanent_replace_confirmations(&self) -> Result<(), String> {
+        let _guard = self.scheduler.cleanup_lock.lock().map_err(|e| e.to_string())?;
+        self.scheduler.db.reset_permanent_replace_confirmations()?;
+        self.permanent_replace_session.store(false, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
     pub fn get_replace_original_capabilities(
         &self,
         job_id: &str,
@@ -1733,6 +1755,9 @@ impl AppService {
             scope.larger = self.scheduler.db.get_workspace_json::<bool>(
                 &replace_backup_preference_key(&scope.key, true),
             ).unwrap_or(false);
+        }
+        if let Some(scope) = capabilities.replace_backup.as_mut() {
+            scope.permanent_confirmation = self.permanent_replace_scope(&scope.key)?;
         }
         Ok(capabilities)
     }
@@ -1808,6 +1833,11 @@ impl AppService {
         let tracker = crate::queue_ops::RemovalTracker::new(1, &verify);
         tracker.stage("Waiting for file cleanup…");
         let _guard = self.scheduler.cleanup_lock.lock();
+        if let Some(scope) = backup_scope.filter(|scope| scope.permanent_confirmation.is_some_and(|s| s != crate::models::ReplacePermanentConfirmation::Once) && !scope.remember) {
+            if self.permanent_replace_scope(&scope.key)?.is_none() {
+                return Err("REPLACE_SHARE_REVIEW:The saved permanent confirmation was reset. Confirm before replacing.".into());
+            }
+        }
         tracker.begin_item(1);
         let (_, ffprobe_opt) = self.tool_paths();
         let job = crate::queue_ops::replace_original_with_progress(
@@ -1821,11 +1851,23 @@ impl AppService {
             backup_scope,
         )?;
         if let Some(scope) = backup_scope.filter(|scope| scope.remember) {
-            let key = crate::platform::common::replace_backup_preference_key(&scope.key, scope.larger);
-            // The replacement is already complete; a settings-write failure
-            // must not report the file operation as failed or invite Retry.
-            if let Err(error) = self.scheduler.db.set_workspace_json(&key, &true) {
-                eprintln!("Could not save the Replace backup preference: {error}");
+            use crate::models::ReplacePermanentConfirmation::{Permanently, Session, Share};
+            use crate::platform::common::{replace_backup_preference_key, replace_permanent_share_key, REPLACE_PERMANENT_GLOBAL_KEY};
+            let key = match scope.permanent_confirmation {
+                Some(crate::models::ReplacePermanentConfirmation::Once) => None,
+                Some(Session) => {
+                    self.permanent_replace_session.store(true, std::sync::atomic::Ordering::Release);
+                    None
+                }
+                Some(Permanently) => Some(REPLACE_PERMANENT_GLOBAL_KEY.to_string()),
+                Some(Share) => Some(replace_permanent_share_key(&scope.key)),
+                None => Some(replace_backup_preference_key(&scope.key, scope.larger)),
+            };
+            if let Some(key) = key {
+                // Do not report a successful file replacement as failed if only the preference write failed.
+                if let Err(error) = self.scheduler.db.set_workspace_json(&key, &true) {
+                    eprintln!("Could not save the Replace confirmation preference: {error}");
+                }
             }
         }
         self.scheduler.emit_snapshot_changed();
@@ -2753,5 +2795,44 @@ mod tests {
         let listed = svc.scheduler.db.list_named_presets().expect("list");
         assert_eq!(listed.len(), 2);
         assert!(listed.iter().all(|p| !p.playground_only));
+    }
+}
+
+
+#[cfg(test)]
+mod permanent_replace_preference_tests {
+    use super::*;
+    use crate::models::ReplacePermanentConfirmation::{Permanently, Session, Share};
+    use crate::platform::common::{replace_backup_preference_key, replace_permanent_share_key, REPLACE_PERMANENT_GLOBAL_KEY};
+
+    #[test]
+    fn replace_permanent_confirmation_scopes_survive_only_intended_restarts_and_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let make = || {
+            let db = crate::db::Database::open(dir.path()).unwrap();
+            AppService::new(
+                dir.path().to_owned(),
+                std::sync::Arc::new(crate::scheduler::Scheduler::new(db.clone())),
+                std::sync::Arc::new(crate::tasks::TaskManager::new(db)),
+            )
+        };
+        let first = make();
+        let db = &first.scheduler.db;
+        let legacy = replace_backup_preference_key("known-share", false);
+        db.set_workspace_json(&legacy, &true).unwrap();
+        assert_eq!(first.permanent_replace_scope("known-share").unwrap(), None);
+        first.permanent_replace_session.store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(first.permanent_replace_scope("known-share").unwrap(), Some(Session));
+        assert_eq!(make().permanent_replace_scope("known-share").unwrap(), None);
+        db.set_workspace_json(&replace_permanent_share_key("known-share"), &true).unwrap();
+        let restarted = make();
+        assert_eq!(restarted.permanent_replace_scope("known-share").unwrap(), Some(Share));
+        assert_eq!(restarted.permanent_replace_scope("another-share").unwrap(), None);
+        db.set_workspace_json(REPLACE_PERMANENT_GLOBAL_KEY, &true).unwrap();
+        assert_eq!(make().permanent_replace_scope("another-share").unwrap(), Some(Permanently));
+        first.reset_permanent_replace_confirmations().unwrap();
+        assert_eq!(first.permanent_replace_scope("known-share").unwrap(), None);
+        assert_eq!(make().permanent_replace_scope("another-share").unwrap(), None);
+        assert!(db.get_workspace_json::<bool>(&legacy).unwrap());
     }
 }

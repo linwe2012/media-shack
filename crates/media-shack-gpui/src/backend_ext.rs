@@ -383,6 +383,10 @@ impl Backend {
         )
     }
 
+    pub fn reset_permanent_replace_confirmations(&self) -> Result<(), String> {
+        self.service.reset_permanent_replace_confirmations()
+    }
+
     pub fn get_staged_output_info(&self, job_id: &str) -> Result<StagedOutputInfo, String> {
         self.service.get_staged_output_info(job_id)
     }

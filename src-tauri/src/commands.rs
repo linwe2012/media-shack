@@ -908,6 +908,13 @@ fn emit_file_verification(
 }
 
 #[tauri::command]
+pub async fn reset_permanent_replace_confirmations(state: State<'_, AppState>) -> Result<(), String> {
+    let service = state.service.clone();
+    tokio::task::spawn_blocking(move || service.reset_permanent_replace_confirmations())
+        .await.map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
 pub async fn replace_original_with_completed_output(
     app: tauri::AppHandle,
     state: State<'_, AppState>,

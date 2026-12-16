@@ -728,6 +728,12 @@ pub(crate) fn smb_replace_backup_key(locator: &str) -> Option<String> {
         .iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
+pub(crate) const REPLACE_PERMANENT_GLOBAL_KEY: &str = "replace_permanent_confirmation_v1:global";
+
+pub(crate) fn replace_permanent_share_key(scope: &str) -> String {
+    format!("replace_permanent_confirmation_v1:share:{scope}")
+}
+
 pub(crate) fn replace_backup_preference_key(scope: &str, larger: bool) -> String {
     format!("replace_backup_v1:{scope}:{}", if larger { "larger" } else { "normal" })
 }

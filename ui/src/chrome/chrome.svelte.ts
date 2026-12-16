@@ -98,8 +98,9 @@ export interface ReplaceLargerModalState {
   trashSupported: boolean;
   trashNote: string | null;
   backupScopeKey?: string | null;
+  lockedPermanentDelete?: boolean;
   dontAskAgain: boolean;
-  scope: "session" | "forever";
+  scope: "session" | "forever" | "share";
   keepBackup?: boolean;
   reviewToken?: string | null;
   reviewReason?: string | null;

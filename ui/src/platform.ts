@@ -2659,6 +2659,14 @@ export function startPlatform() {
     localStorage.setItem("ms_preview_muted", state.previewMuted ? "true" : "false");
     updateSettingsView({ previewMuted: state.previewMuted });
   });
+  onAppEvent("ms-settings-reset-permanent-replace", async () => {
+    try {
+      await invoke("reset_permanent_replace_confirmations");
+      showToast("Permanent replacement confirmations reset.", "success");
+    } catch (err) {
+      showToast(`Could not reset replacement confirmations: ${err}`, "warn");
+    }
+  });
   onAppEvent("ms-settings-confirm-replace-original", (detail) => {
     if (typeof detail.enabled === "boolean") {
       state.confirmReplaceOriginal = detail.enabled;

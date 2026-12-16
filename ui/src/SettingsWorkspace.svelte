@@ -334,10 +334,14 @@
     <SwitchRow
       id="st-replace-permanent-delete"
       title="Permanently delete original on replace"
-      subtitle="When off, moves originals to OS Trash on supported volumes. Volumes without Trash require confirmation before permanent deletion."
+      subtitle="When off, moves originals to OS Trash on supported volumes. On a verified share without Trash, a separate setting controls whether Replace asks again."
       checked={settingsView.replaceOriginalPermanentDelete}
       onchange={(enabled) => emit('ms-settings-replace-permanent-delete', { enabled })}
     />
+    <button type="button" class="btn btn-sm btn-secondary"
+      onclick={() => emit("ms-settings-reset-permanent-replace", {})}>
+      Reset permanent replacement confirmations
+    </button>
   </div>
   <div class="hairline-h settings-divider"></div>
   <div class="inline-row" style="justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:center;">

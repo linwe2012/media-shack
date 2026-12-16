@@ -295,7 +295,7 @@
                 {/if}
               {/if}
               <p class="muted" style="margin:0;font-size:12px;">
-                {#if rl.keepBackup}
+                {#if rl.keepBackup || (!rl.trashSupported && !effectivePerm)}
                   If you continue, a backup of the original file will be kept and this output will replace it in the original folder.
                 {:else if effectivePerm}
                   If you continue, the original file will be <strong>permanently deleted</strong> and replaced by this output in the original folder.
@@ -304,18 +304,19 @@
                 {/if}
               </p>
               {#if effectivePerm && !isReviewMode}
-                <p class="muted">Replace checks samples of the files, not every byte. Keep a backup if you want to recover the original.</p>
+                <p class="muted">Replace checks samples of the files, not every byte.</p>
               {/if}
               {#if !isReviewMode}
                 <div class="replace-warn-pref" style="display:flex;flex-direction:column;gap:8px;">
                   <label
                     class="inline-row"
                     style="gap:8px;font-size:12px;cursor:pointer;"
-                    title={rl.trashSupported ? "When unchecked, moves the original file to OS Trash instead of deleting it permanently" : "When unchecked, keeps a backup of the original instead of deleting it"}
+                    title={rl.lockedPermanentDelete ? "OS Trash is unavailable on this share" : rl.trashSupported ? "When unchecked, moves the original file to OS Trash instead of deleting it permanently" : "When unchecked, keeps a backup of the original instead of deleting it"}
                   >
                     <input
                       type="checkbox"
                       checked={effectivePerm}
+                      disabled={rl.lockedPermanentDelete}
                       onchange={(e) => {
                         rl.permanentDelete = e.currentTarget.checked;
                         if (rl.permanentDelete) rl.dontAskAgain = false;
@@ -323,22 +324,22 @@
                     />
                     <span>Permanently delete original</span>
                   </label>
-                  {#if !rl.trashSupported}
+                  {#if !rl.trashSupported && (!rl.lockedPermanentDelete || rl.trashNote)}
                     <span class="muted" style="font-size:11px;margin-left:22px;">
                       {rl.trashNote || "OS Trash is unavailable. Keep a backup of the original."}
                     </span>
                   {/if}
                   <label class="inline-row" style="gap:8px;font-size:12px;">
                     <input type="checkbox" bind:checked={rl.dontAskAgain}
-                      disabled={effectivePerm || (!rl.trashSupported && !rl.backupScopeKey)} />
+                      disabled={rl.lockedPermanentDelete ? !rl.backupScopeKey : effectivePerm || !rl.trashSupported} />
                     <span>{!rl.trashSupported
-                      ? (rl.isLarger ? "Don't ask again for larger outputs on this share (keep backups)" : "Don't ask again on this share (keep backups)")
+                      ? "Don't ask again for permanent replacement"
                       : (rl.isLarger ? "Don't ask again when replacing with a larger output" : "Don't ask again when replacing originals")}</span>
                   </label>
-                  {#if !rl.trashSupported && !rl.backupScopeKey && !effectivePerm}
+                  {#if !rl.trashSupported && !rl.backupScopeKey}
                     <small class="muted">This share or the file sizes couldn't be verified. Replace will still ask.</small>
                   {/if}
-                  {#if rl.dontAskAgain && rl.trashSupported && !effectivePerm}
+                  {#if rl.dontAskAgain && ((rl.trashSupported && !effectivePerm) || rl.lockedPermanentDelete)}
                     <div class="replace-warn-scope-row">
                       <div class="mode-switcher mode-switcher-sm" role="group" aria-label="Don't ask again duration">
                         <button
@@ -354,7 +355,16 @@
                           class:active={rl.scope === "forever"}
                           aria-pressed={rl.scope === "forever"}
                           onclick={() => { rl.scope = "forever"; }}
-                        >Forever</button>
+                        >{rl.lockedPermanentDelete ? "Permanently" : "Forever"}</button>
+                        {#if rl.lockedPermanentDelete}
+                          <button
+                            type="button"
+                            class="tab-mode-btn"
+                            class:active={rl.scope === "share"}
+                            aria-pressed={rl.scope === "share"}
+                            onclick={() => { rl.scope = "share"; }}
+                          >On this share</button>
+                        {/if}
                       </div>
                       <span class="muted" style="font-size:11px;">You can turn this back on in Settings.</span>
                     </div>
