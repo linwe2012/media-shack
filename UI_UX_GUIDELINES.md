@@ -6,7 +6,7 @@
 - Hide controls that are irrelevant to the current mode, feature toggle, or lifecycle state—and preserve existing user settings when hiding a subpanel so toggling it back on restores previous values.
 - Lifecycle buttons (e.g., "Download Model") should be visible when missing, show progress while running, and disappear (or convert to a subtle status badge) once completed.
 - Empty vs. populated cards: Action buttons inside an empty card/table are acceptable when no data exists yet, but should hide once populated if redundant.
-- Deactivate (disable) only when the action applies to the current view and the user can unlock it here; keep table action columns aligned and explain why a button is disabled via tooltip or inline hint.
+- Deactivate (disable) only when the action applies to the current view and the user can unlock it here; keep table action columns aligned and explain why a button is disabled via tooltip or inline hint. On the same surface, keep primary controls in their existing positions when they temporarily become unavailable (for example, Run and Stop during a Playground run). Do not swap or hide them merely because the task is starting, busy, or stopping.
 
 ### Task Control by Duration
 - Put each state where the user can act on it. Table/tab reads belong in the table: preserve usable rows for that same view while refreshing, otherwise show local loading and then the real empty or error state. Missing previews, automatic prefetch and cache reads are not jobs or messages. Keep the column stable and offer Retry locally when useful.

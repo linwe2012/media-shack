@@ -8,9 +8,7 @@
   import {
     BUILTIN_PLAYGROUND_PRESETS,
     MAX_AXES,
-    MAX_CLIPS,
-    MAX_OUTPUTS,
-    MAX_VARIANTS,
+    setPlaygroundResultRetention,
     axisOptions,
     parseAxisValues,
     beginPlaygroundRequest,
@@ -132,6 +130,13 @@
 
   // Derived data from shared workspace state
   const session = $derived(playgroundWorkspaceState.session);
+  const pageSize = 24;
+  let resultPage = $state(0);
+  const pageCount = $derived(Math.max(1, Math.ceil((session?.variants.length ?? 0) / pageSize)));
+  const visiblePage = $derived(Math.min(resultPage, pageCount - 1));
+  const visibleVariants = $derived((session?.variants ?? []).slice(visiblePage * pageSize, (visiblePage + 1) * pageSize));
+  $effect(() => { void session?.session_id; resultPage = 0; });
+
   let dismissedErrorKey = $state<string | null>(null);
   const errorBannerKey = $derived(
     session?.error ? `${session.session_id}:${session.error}` : null,
@@ -190,7 +195,7 @@
   const perClipError = $derived.by(() => {
     if (runMode === "presets" && selectedPresets.length !== selectedPresetIds.length) return "A preset is no longer available. Select presets again.";
     if (estimatedCount === 0) return runMode === "presets" ? "Select a preset." : "Enter values for every parameter.";
-    if (estimatedCount > MAX_VARIANTS) return "Limit: " + MAX_VARIANTS + " variants per clip. Reduce the selection.";
+    if (!Number.isSafeInteger(estimatedCount)) return "The variant count cannot be represented.";
     if (runMode !== "matrix") return "";
     if (baseId !== "default" && !bases.some((b) => b.id === baseId)) return "Choose an available base preset.";
     if (!baseEfforts.includes(base.effort)) return "Choose an effort supported by this encoder.";
@@ -204,8 +209,7 @@
     }
     return "";
   });
-  const batchError = $derived(sourcePaths.length > MAX_CLIPS || batchCount > MAX_OUTPUTS ?
-    "Run All limit: " + MAX_CLIPS + " clips, " + MAX_OUTPUTS + " outputs total. Reduce the selection or run this clip." : "");
+  const batchError = $derived(!Number.isSafeInteger(batchCount) ? "The total output count cannot be represented." : "");
 
   function newAxis(kind: PlaygroundAxisKind, codec = base.codec): AxisInput {
     const option = axisOptions(codec, false).find((a) => a.kind === kind)!;
@@ -259,7 +263,7 @@
 
   const origSampleUrl = $derived(previewUrlForRelPath(session?.original_sample_rel_path));
   const readyVariants = $derived(
-    (session?.variants ?? []).filter((v) => v.status === "ready" && Boolean(v.playback_rel_path))
+    visibleVariants.filter((v) => v.status === "ready" && Boolean(v.playback_rel_path))
   );
 
   // Sync default source from active tab or existing session
@@ -567,7 +571,7 @@
 
   function autoSelectNamedPreset(id: string): void {
     const key = `named-${id}`;
-    if (!selectedPresetIds.includes(key) && selectedPresetIds.length < MAX_VARIANTS) {
+    if (!selectedPresetIds.includes(key)) {
       selectedPresetIds = [...selectedPresetIds, key];
     }
   }
@@ -674,10 +678,8 @@
   function togglePresetId(id: string): void {
     if (selectedPresetIds.includes(id)) {
       selectedPresetIds = selectedPresetIds.filter((x) => x !== id);
-    } else if (selectedPresetIds.length < MAX_VARIANTS) {
-      selectedPresetIds = [...selectedPresetIds, id];
     } else {
-      showToast(`Maximum ${MAX_VARIANTS} presets per Playground run.`, "info");
+      selectedPresetIds = [...selectedPresetIds, id];
     }
   }
 
@@ -690,6 +692,7 @@
   async function startPlaygroundRun(all = false): Promise<void> {
     if (!hooks || busy || perClipError || (all && batchError) || !selectedSourcePath || sourceError) return;
     const paths = all ? [...sourcePaths] : [selectedSourcePath];
+    setPlaygroundResultRetention(paths.length);
     const sweep = runMode === "matrix" ? selectedAxes : [];
     // Snapshot every nested recipe field, all values, and the ordered source
     // set once. Editing controls during a run only changes the next experiment.
@@ -1081,7 +1084,8 @@
         meta: session.original_sample_bytes ? formatBytes(session.original_sample_bytes) : "Source sample",
       };
     }
-    const v = session.variants.find((item) => item.id === pinKey);
+    const index = Number(pinKey.startsWith("v-") ? pinKey.slice(2) : NaN);
+    const v = Number.isSafeInteger(index) && session.variants[index]?.id === pinKey ? session.variants[index] : null;
     if (!v) return null;
     const parts: string[] = [];
     if (v.measured_bytes) parts.push(formatBytes(v.measured_bytes));
@@ -1255,42 +1259,32 @@
         </div>
 
         <div class="pg-cta-group">
-          {#if running || startingRun}
-            <button type="button" class="btn btn-sm btn-danger" disabled={stopRequested} onclick={stopPlaygroundRun}>
-              {stopRequested ? "Stopping…" : runAllQueue.length > 0 ? `Stop Run (${runAllQueue.length} queued)` : "Stop Run"}
-            </button>
-          {:else}
-            {#if sourcePaths.length > 1}
-              <button
-                type="button"
-                class="btn btn-sm btn-secondary"
-                disabled={busy || Boolean(batchError || perClipError || sourceError)}
-                onclick={() => void startPlaygroundRun(true)}
-                title="Run this Playground experiment sequentially across all added clips"
-              >
-                Run All Clips ({sourcePaths.length})
-              </button>
-            {/if}
-            <button
-              type="button"
-              class="btn btn-sm btn-primary"
-              disabled={busy || !selectedSourcePath || Boolean(perClipError || sourceError)}
-              onclick={() => void startPlaygroundRun()}
-            >
-              {startingRun ? "Starting…" : `Run Playground (${estimatedCount})`}
+          {#if sourcePaths.length > 1}
+            <button type="button" class="btn btn-sm btn-secondary"
+              disabled={busy || running || startingRun || Boolean(batchError || perClipError || sourceError)}
+              onclick={() => void startPlaygroundRun(true)}
+              title="Run this Playground experiment sequentially across all added clips">
+              Run All Clips ({sourcePaths.length})
             </button>
           {/if}
-          {#if session}
+          <button type="button" class="btn btn-sm btn-primary"
+            disabled={busy || running || startingRun || !selectedSourcePath || Boolean(perClipError || sourceError)}
+            onclick={() => void startPlaygroundRun()}>
+            Run Playground ({estimatedCount})
+          </button>
+          <button type="button" class="btn btn-sm btn-danger"
+            disabled={!(running || startingRun) || stopRequested} onclick={stopPlaygroundRun}>
+            Stop Run
+          </button>
             <button
               type="button"
               class="btn btn-sm btn-ghost"
-              disabled={busy}
+              disabled={busy || !session}
               onclick={clearPlaygroundCache}
               title="Delete temporary Playground clips"
             >
-              {clearingCache ? "Clearing…" : "Clear Cache"}
+              Clear Cache
             </button>
-          {/if}
         </div>
       </div>
 
@@ -1328,7 +1322,7 @@
       <div class="pg-presets-panel">
         <div class="pg-presets-head">
           <span class="pg-label">
-            Presets to Compare ({selectedPresetIds.length} / {MAX_VARIANTS} selected)
+            Presets to Compare ({selectedPresetIds.length} selected)
           </span>
           <button type="button" class="btn btn-sm btn-secondary" onclick={openNewPresetModal}>
             + New Preset
@@ -1587,10 +1581,10 @@
           >
             {#if isPlayingAll}
               <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>
-              <span>{galleryViewMode === "outputs" ? "Pause All" : "Pause All Deltas"}</span>
+              <span>{pageCount > 1 ? "Pause Visible" : galleryViewMode === "outputs" ? "Pause All" : "Pause All Deltas"}</span>
             {:else}
               <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
-              <span>{galleryViewMode === "outputs" ? "Play All" : "Play All Deltas"}</span>
+              <span>{pageCount > 1 ? "Play Visible" : galleryViewMode === "outputs" ? "Play All" : "Play All Deltas"}</span>
             {/if}
           </button>
 
@@ -1775,6 +1769,14 @@
   {/if}
 
   <!-- Gallery Grid -->
+  {#if pageCount > 1}
+    <nav class="inline-row" aria-label="Playground result pages">
+      <button type="button" class="btn btn-sm" disabled={visiblePage === 0} onclick={() => { resultPage = visiblePage - 1; }}>Previous</button>
+      <span aria-live="polite">Results page {visiblePage + 1} of {pageCount}</span>
+      <button type="button" class="btn btn-sm" disabled={visiblePage + 1 >= pageCount} onclick={() => { resultPage = visiblePage + 1; }}>Next</button>
+    </nav>
+  {/if}
+
   {#if session}
     <section class="pg-gallery-grid" aria-label="Playground Comparison Gallery">
       <!-- Reference Original Tile -->
@@ -1810,7 +1812,7 @@
       {/if}
 
       <!-- Variant Output Tiles -->
-      {#each session.variants as variant (variant.id)}
+      {#each visibleVariants as variant (variant.id)}
         {@const mediaUrl = previewUrlForRelPath(variant.playback_rel_path)}
         {@const dStats = variantDeltaStats[variant.id]}
         <article
@@ -2231,6 +2233,11 @@
 </div>
 
 <style>
+  .pg-cta-group .btn:disabled {
+    color: var(--muted);
+    background: var(--surface);
+    border-color: var(--border);
+  }
   .pg-root {
     display: flex;
     flex-direction: column;

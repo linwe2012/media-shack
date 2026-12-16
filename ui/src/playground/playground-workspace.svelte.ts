@@ -207,10 +207,12 @@ export const PLAYGROUND_AXES: PlaygroundAxisOption[] = [
   },
 ];
 
-export const MAX_VARIANTS = 16;
 export const MAX_AXES = 4;
-export const MAX_CLIPS = 8;
-export const MAX_OUTPUTS = 64;
+const RECENT_SESSIONS = 8;
+let sessionRetention = RECENT_SESSIONS;
+export function setPlaygroundResultRetention(clipCount: number) {
+  sessionRetention = Math.max(RECENT_SESSIONS, clipCount);
+}
 
 export function axisOptions(codec: EncodeRecipe["codec"], comparingCodecs: boolean): PlaygroundAxisOption[] {
   return PLAYGROUND_AXES.filter(({ kind }) => {
@@ -500,7 +502,7 @@ export function recordPlaygroundSession(sess: PlaygroundSession): void {
   delete sessions[sess.source_path];
   sessions[sess.source_path] = sess;
   const keys = Object.keys(sessions);
-  for (const key of keys.slice(0, Math.max(0, keys.length - MAX_CLIPS))) delete sessions[key];
+  for (const key of keys.slice(0, Math.max(0, keys.length - sessionRetention))) delete sessions[key];
   state.sessionsBySource = sessions;
   if (state.activeSourcePath === sess.source_path) state.session = sess;
 }

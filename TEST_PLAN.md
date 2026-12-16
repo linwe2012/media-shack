@@ -261,8 +261,10 @@ Cloud Linux, isolated app data and generated clips only. Playground code:
 | GPUI offscreen controls → SQLite → FFmpeg/ffprobe | Imported three synthetic clips through the file-picker completion callback. Forward activated B, and the queue picker added A. A 24-variant request launched nothing. Three CRFs × two bit depths × one effort × two clips produced 12 actual HEVC files, 40 frames each. Both clip results retained the saved preset's unswept settings despite edits during the run. AV1 Film Grain produced a 40-frame SVT-AV1 file. Run Current and Run All stayed within 820 × 520. Stop did not start the next clip. The source bytes and queue records were unchanged. A separate encode → Review → Inspect → preset → requeue workflow also passed. |
 | Rescan and cleanup | On `741ee8d`, swapping equal-length files could attach history to the old path. Before the fix (`d112c52`), repeated swap checks failed 16/16 across two Linux filesystems. With `4c0e078` the regression forces equal timestamps and passed 16/16. Changing the file or volume identity misses the cache, a stale full hash is not retained, and a real old-schema SQLite row misses until fresh capture. All 32 rescan and 12 cleanup cases passed. No destructive operation was inferred from the old history mismatch. |
 
-The experiment limits are four axes, eight clips, 16 variants per clip and 64
-outputs total. Exceeding a limit must not run a truncated subset. The rescan
+The editor supports four independent parameter axes. There is no fixed per-clip,
+clip-count, or total-output admission cap. Display the exact count and process
+clips and variants sequentially; Stop prevents later work from being admitted.
+Exercise more than 16 variants per clip and more than 64 outputs total. Exceeding a limit must not run a truncated subset. The rescan
 cache now checks volume and file identity in addition to path, size and mtime;
 it is not a new full-file integrity check for in-place edits that restore those
 attributes and does not repair previously misattributed histories.

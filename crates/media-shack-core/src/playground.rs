@@ -18,10 +18,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-pub const MAX_PLAYGROUND_VARIANTS: usize = 16;
 pub const MAX_PLAYGROUND_AXES: usize = 4;
-pub const MAX_PLAYGROUND_CLIPS: usize = 8;
-pub const MAX_PLAYGROUND_OUTPUTS: usize = 64;
+pub const RECENT_PLAYGROUND_SESSIONS: usize = 8;
 
 /// The Playground already offered x265 fast and SVT 8. Preserve their actual
 /// encoder values rather than converting these comparisons to slow or 5.
@@ -433,19 +431,11 @@ pub fn apply_axis_value(
     Ok(label)
 }
 
-/// Reject the whole experiment before calling FFmpeg. A displayed count
-/// must describe all its runs, never a silently truncated prefix.
+/// Count the entire experiment without truncating the requested work.
 pub fn validate_playground_size(variants: usize, clips: usize) -> Result<usize, String> {
-    let total = variants.saturating_mul(clips);
-    if clips == 0 || clips > MAX_PLAYGROUND_CLIPS {
-        return Err(format!(
-            "Choose 1–{MAX_PLAYGROUND_CLIPS} clips per run; selected {clips}."
-        ));
-    }
-    if variants == 0 || variants > MAX_PLAYGROUND_VARIANTS || total > MAX_PLAYGROUND_OUTPUTS {
-        return Err(format!("{variants} variants × {clips} clips = {total} outputs. Limit: {MAX_PLAYGROUND_VARIANTS} per clip, {MAX_PLAYGROUND_OUTPUTS} total. Reduce the selection."));
-    }
-    Ok(total)
+    if clips == 0 { return Err("Add at least one clip.".into()); }
+    if variants == 0 { return Err("Choose at least one variant.".into()); }
+    variants.checked_mul(clips).ok_or_else(|| "The output count cannot be represented on this system.".into())
 }
 
 fn validate_experiment_recipe(
@@ -612,11 +602,13 @@ pub fn expand_playground_variants(
                 axis.kind.display_name()
             ));
         }
-        count = count.saturating_mul(distinct.len());
+        count = count.checked_mul(distinct.len()).ok_or("The variant count cannot be represented on this system.")?;
         values.push(distinct);
     }
     validate_playground_size(count, clip_count)?;
+    out.try_reserve_exact(count).map_err(|_| format!("Not enough memory to prepare {count} Playground variants."))?;
     let mut labels_seen = HashSet::new();
+    labels_seen.try_reserve(count).map_err(|_| format!("Not enough memory to validate {count} Playground variants."))?;
     for n in 0..count {
         let mut recipe = req.base_recipe.clone();
         let mut remainder = n;
@@ -875,6 +867,7 @@ impl PlaygroundManager {
         }
         on_update(&initial_session);
 
+        let retain_sessions = RECENT_PLAYGROUND_SESSIONS.max(req.batch_source_paths.len());
         let mgr = self.clone();
         let on_update = Arc::new(on_update);
         std::thread::spawn(move || {
@@ -889,6 +882,7 @@ impl PlaygroundManager {
                 sample_dur,
                 total_dur,
                 stop_flag,
+                retain_sessions,
                 on_update,
             );
         });
@@ -909,11 +903,12 @@ impl PlaygroundManager {
         sample_dur: f64,
         total_dur: Option<f64>,
         stop_flag: Arc<AtomicBool>,
+        retain_sessions: usize,
         on_update: Arc<dyn Fn(&PlaygroundSession) + Send + Sync>,
     ) {
         let session_dir = self.playground_root().join(&session_id);
         let _ = std::fs::create_dir_all(&session_dir);
-        prune_old_playground_sessions(&self.playground_root(), &session_id, MAX_PLAYGROUND_CLIPS);
+        prune_old_playground_sessions(&self.playground_root(), &session_id, retain_sessions);
 
         let orig_clip = session_dir.join("original_sample.mp4");
         let orig_rel = format!("playground/{session_id}/original_sample.mp4");
@@ -1611,7 +1606,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_over_limit_instead_of_running_a_partial_matrix() {
+    fn keeps_all_thirty_variants_in_order() {
         let req = PlaygroundRunRequest {
             source_path: "/tmp/clip.mp4".to_string(),
             extra_axes: vec![],
@@ -1630,8 +1625,11 @@ mod tests {
                 values: vec!["medium".into(), "slow".into(), "slower".into()],
             }),
         };
-        let error = expand_playground_variants(&req).unwrap_err();
-        assert!(error.contains("30 outputs"), "{error}");
+        let variants = expand_playground_variants(&req).expect("complete matrix");
+        assert_eq!(variants.len(), 30);
+        assert_eq!(variants.first().unwrap().recipe.crf, 16);
+        assert_eq!(variants.last().unwrap().id, "v-29");
+        assert_eq!(variants.last().unwrap().recipe.effort, "slower");
     }
 
     fn experiment() -> PlaygroundRunRequest {
@@ -1770,14 +1768,32 @@ mod tests {
     }
 
     #[test]
-    fn full_batch_caps_duplicates_and_overrides_reject_before_execution() {
+    fn playground_expands_24_variants_for_one_or_two_clips() {
         let mut req = experiment();
+        req.axis_a.as_mut().unwrap().values = (18..24).map(|n| n.to_string()).collect();
+        let one = [req.source_path.clone()];
+        for paths in [one.as_slice(), &["one.mp4".into(), "two.mp4".into()]] {
+            req.batch_source_paths = paths.to_vec();
+            let variants = expand_playground_variants(&req).unwrap();
+            assert_eq!(variants.len(), 24);
+            assert_eq!(variants.last().unwrap().label, "CRF 23 × AQ 3 × NR 150");
+        }
+        req.batch_source_paths.push("third.mp4".into());
+        assert_eq!(expand_playground_variants(&req).unwrap().len(), 24);
+        assert_eq!(validate_playground_size(24, 3).unwrap(), 72);
+    }
+
+    #[test]
+    fn large_batch_counts_and_rejects_invalid_requests_before_execution() {
+        let mut req = experiment();
+        assert_eq!(validate_playground_size(24, 1).unwrap(), 24);
+        assert_eq!(validate_playground_size(24, 2).unwrap(), 48);
         assert_eq!(validate_playground_size(16, 4).unwrap(), 64);
-        assert!(validate_playground_size(1, 9).is_err());
+        assert_eq!(validate_playground_size(24, 3).unwrap(), 72);
+        assert_eq!(validate_playground_size(24, 9).unwrap(), 216);
+        assert!(validate_playground_size(usize::MAX, 2).is_err());
         req.batch_source_paths = (0..6).map(|n| n.to_string()).collect();
-        assert!(expand_playground_variants(&req)
-            .unwrap_err()
-            .contains("72 outputs"));
+        assert_eq!(expand_playground_variants(&req).unwrap().len(), 12);
         req.batch_source_paths.clear();
         req.extra_axes[0].kind = PlaygroundAxisKind::Crf;
         assert!(expand_playground_variants(&req)

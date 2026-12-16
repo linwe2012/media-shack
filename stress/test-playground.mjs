@@ -71,8 +71,8 @@ await page.route("**/stress/mock-tauri.js", async (intercept) => {
       a.finish = (cancel = false) => {
         a.previous = run;
         fire("playground_updated", { ...run, running: false, canceled: cancel, completed_count: n,
-          variants: [{ id: "v-0", index: 0, label: "Synthetic", recipe: r.base_recipe,
-            status: cancel ? "canceled" : "ready", playback_rel_path: null }] });
+          variants: Array.from({length:n},(_,i)=>({ id: "v-"+i, index: i, label: "Synthetic "+(i+1), recipe: r.base_recipe,
+            status: cancel ? "canceled" : "ready", playback_rel_path: null })) });
       };
       a.replayPrevious = () => fire("playground_updated", { ...a.previous, running: false });
       fire("playground_updated", run);
@@ -117,12 +117,14 @@ try {
   const all = pgButton(/Run All Clips/);
   const perClip = pgButton(/Run Playground/);
   const count = pg.locator(".pg-experiment-count");
-  assert.match(await count.innerText(), /12 variants × 2 clips = 24 outputs/);
-  await pgButton("+ Add parameter").click();
-  assert(await all.isDisabled() && await perClip.isDisabled());
-  assert.match(await count.innerText(), /Limit: 16/);
+  await pg.getByLabel("Axis A values").fill("18, 22, 26, 28, 30, 32");
+  assert.match(await count.innerText(), /24 variants × 2 clips = 48 outputs/);
+  await pg.getByLabel("Axis A values").fill(Array.from({length:12},(_,i)=>String(16+i)).join(", "));
+  assert(await all.isEnabled() && await perClip.isEnabled());
+  assert.match(await count.innerText(), /48 variants × 2 clips = 96 outputs/);
   assert.equal((await requests()).length, 0);
-  await pgButton("Remove Axis D").click();
+  await pg.getByLabel("Axis A values").fill("18, 20, 22, 24, 26, 28, 30, 32, 34");
+  assert.match(await count.innerText(), /36 variants × 2 clips = 72 outputs/);
   for (const width of [1320, 1080, 820]) {
     await page.setViewportSize({ width, height: 520 });
     assert(await pg.locator(".pg-setup-card").evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
@@ -134,9 +136,14 @@ try {
       }), "Sidebar obscured an experiment control at " + width);
     }
   }
+  const stop=pgButton("Stop Run");
+  assert(await stop.isDisabled());
+  const controlBoxes=()=>Promise.all([all,perClip,stop].map(control=>control.boundingBox()));
+  const idleBoxes=await controlBoxes();
   await all.click();
-  await pgButton(/Stop Run/).waitFor();
-  assert.equal((await requests()).length, 1);
+  await page.waitForFunction(()=>window.pgAudit.requests.length===1);
+  assert(await all.isDisabled() && await perClip.isDisabled() && await stop.isEnabled());
+  assert.deepEqual(await controlBoxes(),idleBoxes);
   await pg.getByLabel("Axis A values").fill("11");
   await pg.locator(".pg-clip-pill-btn").nth(1).click();
   await page.evaluate(() => window.pgAudit.finish());
@@ -145,7 +152,7 @@ try {
   assert.deepEqual(a.batch_source_paths, [second, first]);
   assert.deepEqual(b, { ...a, source_path: first });
   assert.equal(a.source_path, second);
-  assert.deepEqual(a.axis_a, { kind: "crf", values: ["18", "22", "26"] });
+  assert.deepEqual(a.axis_a, { kind: "crf", values: ["18", "20", "22", "24", "26", "28", "30", "32", "34"] });
   assert.deepEqual(a.axis_b, { kind: "hevc_aq", values: ["1", "3"] });
   assert.equal(a.extra_axes[0].kind, "ten_bit");
   assert.equal(a.base_recipe.container, "mkv");
@@ -153,18 +160,24 @@ try {
   assert.equal(a.base_recipe.compat_overrides.selected_video_stream, 1);
   assert.equal(a.base_recipe.custom_flags, "-metadata title=untouched");
   await page.evaluate(() => window.pgAudit.replayPrevious());
-  await pgButton(/Stop Run/).waitFor();
+  assert(await pgButton("Stop Run").isEnabled());
   await page.evaluate(() => window.pgAudit.finish());
-  await all.waitFor();
+  await page.waitForFunction(() => [...document.querySelectorAll("button")].some(b => b.textContent.includes("Run All Clips") && !b.disabled));
   assert.equal(await pg.locator(".pg-clip-dot.is-ready").count(), 2);
-  console.log("PASS: saved preset, 3 axes, 3 values, 2 frozen requests; over-limit blocked, stale event ignored, per-clip results");
+  const pages=pg.getByRole("navigation",{name:"Playground result pages"});
+  await pages.getByText("Results page 1 of 2").waitFor();
+  assert.equal(await pg.locator(".pg-tile").count(),24);
+  await pages.getByRole("button",{name:"Next"}).click();
+  assert.equal(await pg.locator(".pg-tile").count(),12);
+  await pg.getByText("Synthetic 36",{exact:true}).waitFor();
+  console.log("PASS: 72 requested outputs, frozen variants, stale event ignored, first and last outputs reachable");
 
   await pg.locator('[aria-label="Base Codec"]').getByText("AV1", { exact: true }).click();
   await select("Axis A parameter", "AV1 Film Grain");
   await page.evaluate(() => { window.pgAudit.delay = 200; });
   await all.click();
   await pgButton(/Stop Run/).click();
-  await all.waitFor();
+  await page.waitForFunction(() => [...document.querySelectorAll("button")].some(b => b.textContent.includes("Run All Clips") && !b.disabled));
   assert.equal((await requests()).length, 3);
   const av1 = (await requests())[2];
   assert.equal(av1.base_recipe.codec, "av1");
@@ -174,7 +187,7 @@ try {
   await page.evaluate(() => { window.pgAudit.delay = 0; window.pgAudit.eventFirst = true; });
   await all.click();
   await page.waitForFunction(() => window.pgAudit.requests.length === 5);
-  await all.waitFor();
+  await page.waitForFunction(() => [...document.querySelectorAll("button")].some(b => b.textContent.includes("Run All Clips") && !b.disabled));
   assert.equal(await pg.locator(".pg-clip-dot.is-ready").count(), 2);
   console.log("PASS: AV1-specific sweep, stop during startup skips subsequent clips, terminal events preceding invoke resolution");
 
@@ -196,9 +209,12 @@ try {
   await dialog.getByRole("button", { name: /Select All/ }).click();
   await dialog.getByRole("button", { name: /Add to Playground/ }).click();
   assert.match(await count.innerText(), /24 clips = 144 outputs/);
-  assert(await all.isDisabled() && await perClip.isEnabled());
+  assert(await all.isEnabled() && await perClip.isEnabled());
   assert.equal((await requests()).length, 5);
-  console.log("PASS: encoder-specific keyboard selection, 24-clip batch blocked without clipping or disabling Run Current");
+  await all.click();
+  await page.waitForFunction(() => window.pgAudit.requests.length===29);
+  await page.waitForFunction(() => document.querySelectorAll(".pg-clip-dot.is-ready").length===24);
+  console.log("PASS: 24-clip batch starts every chosen clip and retains every result");
 
   await page.evaluate(() => { window.pgAudit.unavailable = true; });
   await mode("encode");

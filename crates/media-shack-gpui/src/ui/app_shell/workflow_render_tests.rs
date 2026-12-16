@@ -319,11 +319,16 @@ fn run_workflow(playground: bool) {
         click(cx, key(format!("pg-base-named-{}", preset.id)));
         click(cx, "pg-add-axis");
         click(cx, "pg-add-axis");
+        let prior_values = view.update(cx, |app, cx| {
+            let values = std::mem::take(&mut app.playground_ui.axes[0].values);
+            cx.notify();
+            values
+        });
+        draw(cx);
         click(cx, "pg-run-all-clips");
-        assert!(
-            backend.playground_get_session().is_none(),
-            "24 variants must not run"
-        );
+        assert!(backend.playground_get_session().is_none(), "a batch without CRF values must not run");
+        view.update(cx, |app, cx| { app.playground_ui.axes[0].values = prior_values; cx.notify(); });
+        draw(cx);
         click(cx, "pg-axis-A-value-30");
         click(cx, "pg-axis-C-value-medium");
         click(cx, "pg-axis-C-value-slow");
@@ -335,7 +340,7 @@ fn run_workflow(playground: bool) {
             assert_eq!(pg.axes[0].values, ["18", "22", "26"]);
             assert_eq!(pg.axes[2].values, ["fast"]);
         });
-        eprintln!("PASS: preset base, over-limit blocked, three axes and three CRFs selected by actual GPUI controls");
+        eprintln!("PASS: preset base, empty parameter blocked, three axes and three CRFs selected by actual GPUI controls");
         cx.simulate_resize(size(px(820.), px(520.)));
         draw(cx);
         for id in ["pg-mode-matrix", "pg-run-all-clips", "pg-start-run"] {
@@ -346,11 +351,10 @@ fn run_workflow(playground: bool) {
         }
         cx.simulate_resize(size(px(1760.), px(1460.)));
         draw(cx);
+        let before = cx.debug_bounds("pg-start-run").unwrap();
         click(cx, "pg-run-all-clips");
-        assert!(
-            cx.debug_bounds("pg-stop-run").is_some(),
-            "run was not started"
-        );
+        assert_eq!(cx.debug_bounds("pg-start-run").unwrap(), before, "Run must keep its position while busy");
+        assert!(cx.debug_bounds("pg-stop-run").is_some());
         // Change the controls *and* the displayed clip while the first job is running.
         click(cx, "pg-axis-A-value-18");
         click(cx, "pg-clip-sel-1");
@@ -489,7 +493,7 @@ fn run_workflow(playground: bool) {
         click(cx, "pg-stop-run");
         for _ in 0..80 {
             tick(cx);
-            if cx.debug_bounds("pg-run-all-clips").is_some() {
+            if backend.playground_get_session().is_some_and(|s| s.canceled && !s.running) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(40));

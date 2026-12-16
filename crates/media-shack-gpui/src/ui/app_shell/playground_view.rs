@@ -16,10 +16,10 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use media_shack_core::mpv_decoder::MpvFrameDecoder;
 use media_shack_core::playground::{
-    expand_playground_variants, normalize_recipe_for_codec, validate_playground_size,
+    normalize_recipe_for_codec, validate_playground_size,
     PlaygroundAxis, PlaygroundAxisKind, PlaygroundPresetItem, PlaygroundRunMode,
     PlaygroundRunRequest, PlaygroundSession, PlaygroundSourceInfo, PlaygroundVariant,
-    PlaygroundVariantStatus, MAX_PLAYGROUND_AXES, MAX_PLAYGROUND_CLIPS,
+    PlaygroundVariantStatus, MAX_PLAYGROUND_AXES, RECENT_PLAYGROUND_SESSIONS,
 };
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -253,6 +253,8 @@ fn format_time_short(secs: f64) -> String {
 pub(in crate::ui) struct PlaygroundUiState {
     pub(in crate::ui) source_paths: Vec<String>,
     pub(in crate::ui) source_path: String,
+    result_page: usize,
+    result_retention: usize,
     pub(in crate::ui) sessions_by_source: HashMap<String, PlaygroundSession>,
     run_all_queue: Vec<PlaygroundRunRequest>,
     owner_id: String,
@@ -334,6 +336,8 @@ impl PlaygroundUiState {
         Self {
             source_paths: Vec::new(),
             source_path: String::new(),
+            result_page: 0,
+            result_retention: RECENT_PLAYGROUND_SESSIONS,
             sessions_by_source: HashMap::new(),
             run_all_queue: Vec::new(),
             owner_id: String::new(),
@@ -519,9 +523,7 @@ impl PlaygroundUiState {
             return Err("A preset is no longer available. Select presets again.".into());
         }
         let count = self.planned_count(named);
-        validate_playground_size(count, clips)?;
-        expand_playground_variants(&request)?;
-        Ok(())
+        validate_playground_size(count, clips).map(|_| ())
     }
 
     pub(in crate::ui) fn recompute_derived_images(&mut self) {
@@ -565,6 +567,14 @@ impl PlaygroundUiState {
             }
         }
     }
+}
+
+const PLAYGROUND_RESULT_PAGE_SIZE: usize = 24;
+
+fn playground_result_page(page: usize, count: usize) -> (usize, usize, usize) {
+    let pages = count.div_ceil(PLAYGROUND_RESULT_PAGE_SIZE).max(1);
+    let start = page.min(pages - 1) * PLAYGROUND_RESULT_PAGE_SIZE;
+    (start, start.saturating_add(PLAYGROUND_RESULT_PAGE_SIZE).min(count), pages)
 }
 
 impl MediaShackApp {
@@ -862,6 +872,7 @@ impl MediaShackApp {
         first.source_path = paths[0].clone();
         first.batch_source_paths = paths.clone();
         let pg = &mut self.playground_ui;
+        pg.result_retention = RECENT_PLAYGROUND_SESSIONS.max(paths.len());
         pg.run_owner = pg.owner_id.clone();
         pg.run_focus = pg.source_path.clone();
         pg.stop_requested = false;
@@ -934,7 +945,7 @@ impl MediaShackApp {
         let pg = &mut self.playground_ui;
         if first
             && !pg.sessions_by_source.contains_key(&session.source_path)
-            && pg.sessions_by_source.len() >= MAX_PLAYGROUND_CLIPS
+            && pg.sessions_by_source.len() >= pg.result_retention
         {
             // Match the bounded per-source result history.
             if let Some(old) = pg.session_order.first().cloned() {
@@ -1163,7 +1174,14 @@ impl MediaShackApp {
         if let Some(ref orig_p) = sess.original_sample_path {
             targets.push((ORIGINAL_KEY.to_string(), PathBuf::from(orig_p)));
         }
-        for v in &sess.variants {
+        let (start, end, _) = playground_result_page(self.playground_ui.result_page, sess.variants.len());
+        let pg = &self.playground_ui;
+        let pinned = [&pg.pin_a, &pg.pin_b].into_iter().filter_map(|pin| {
+            let id = pin.as_deref()?;
+            let index = id.strip_prefix("v-")?.parse::<usize>().ok()?;
+            sess.variants.get(index).filter(|v| v.id == id && !(start..end).contains(&index))
+        });
+        for v in sess.variants[start..end].iter().chain(pinned) {
             if v.status == PlaygroundVariantStatus::Ready {
                 if let Some(ref out_p) = v.output_path {
                     targets.push((v.id.clone(), PathBuf::from(out_p)));
@@ -1183,6 +1201,7 @@ impl MediaShackApp {
                 .spawn(async move {
                     let mut out = Vec::with_capacity(targets.len());
                     if let Ok(mut map) = decoders.lock() {
+                        map.retain(|key, _| targets.iter().any(|(wanted, _)| wanted == key));
                         for (key, path) in targets {
                             let dec = map.entry(key.clone()).or_insert_with(MpvFrameDecoder::new);
                             if let Ok((img, _)) = dec.decode_frame_bgra_keep_open(&path, secs, 480)
@@ -1283,7 +1302,7 @@ impl MediaShackApp {
                         .text_xs()
                         .text_color(Palette::muted())
                         .child(format!(
-                            "Compare presets or sweep up to four parameters on short samples from up to eight clips ({variant_count} variants per clip)."
+                            "Compare presets or sweep up to four parameters on short samples from selected clips ({variant_count} variants per clip)."
                         )),
                 )
                 .child(
@@ -1302,6 +1321,7 @@ impl MediaShackApp {
         let pg = &self.playground_ui;
         let sess = pg.session.as_ref();
         let is_running = pg.busy();
+        let can_clear_cache = sess.is_some() && !is_running;
         let named_presets: &[NamedPreset] = self
             .meta
             .as_ref()
@@ -1316,24 +1336,13 @@ impl MediaShackApp {
         let output_count = planned_count.saturating_mul(pg.source_paths.len());
         let ready_variants = sess
             .map(|s| {
-                s.variants
+                let (start, end, _) = playground_result_page(pg.result_page, s.variants.len());
+                s.variants[start..end]
                     .iter()
                     .filter(|v| v.status == PlaygroundVariantStatus::Ready)
                     .count()
             })
             .unwrap_or(0);
-        let stop_label = if pg.stop_requested {
-            "Stopping…".to_string()
-        } else if let Some(active) = &pg.latest_session {
-            format!(
-                "Stop ({}/{} · {} queued)",
-                active.completed_count,
-                active.total_count,
-                pg.run_all_queue.len()
-            )
-        } else {
-            "Stop (starting…)".to_string()
-        };
 
         let has_tab_clips = self.active_rows().is_some_and(|rows| {
             rows.iter()
@@ -1737,48 +1746,50 @@ impl MediaShackApp {
                                             .items_center()
                                             .gap(px(8.0))
                                             .flex_wrap()
-                                            .when(sess.is_some() && !is_running, |d| {
-                                                d.child(
+                                            .child(
                                                     div()
                                                         .id("pg-clear-cache")
                                                         .px(px(9.0))
                                                         .py(px(5.0))
                                                         .rounded(px(7.0))
-                                                        .cursor_pointer()
+                                                        .when(sess.is_some() && !is_running, |b| b.cursor_pointer())
+                                                        .when(sess.is_none() || is_running, |b| b.opacity(0.45))
                                                         .bg(Palette::surface_elevated())
                                                         .border_1()
                                                         .border_color(Palette::border())
-                                                        .hover(|s| s.bg(Palette::hover_bg()))
+                                                        .when(can_clear_cache, |b| b.hover(|s| s.bg(Palette::hover_bg())))
                                                         .text_xs()
                                                         .text_color(Palette::muted())
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.playground_clear_cache(cx);
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            if can_clear_cache {
+                                                                this.playground_clear_cache(cx);
+                                                            }
                                                         }))
                                                         .child("Clear Cache"),
-                                                )
-                                            })
-                                            .when(is_running, |d| {
-                                                d.child(
+                                            )
+                                            .child(
                                                     div()
                                                         .id("pg-stop-run")
                                                         .debug_selector(|| "pg-stop-run".into())
                                                         .px(px(12.0))
                                                         .py(px(5.0))
                                                         .rounded(px(7.0))
-                                                        .cursor_pointer()
-                                                        .bg(Palette::danger_soft())
+                                                        .when(is_running && !pg.stop_requested, |b| b.cursor_pointer())
+                                                        .when(!is_running || pg.stop_requested, |b| b.opacity(0.45))
+                                                        .bg(if is_running && !pg.stop_requested { Palette::danger_soft() } else { Palette::surface_elevated() })
                                                         .border_1()
-                                                        .border_color(Palette::danger())
+                                                        .border_color(if is_running && !pg.stop_requested { Palette::danger() } else { Palette::border() })
                                                         .text_xs()
                                                         .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(Palette::danger())
+                                                        .text_color(if is_running && !pg.stop_requested { Palette::danger() } else { Palette::muted() })
                                                         .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.playground_cancel_run(cx);
+                                                            if this.playground_ui.busy() && !this.playground_ui.stop_requested {
+                                                                this.playground_cancel_run(cx);
+                                                            }
                                                         }))
-                                                        .child(stop_label),
-                                                )
-                                            })
-                                            .when(!is_running && source_clips_count > 1, |d| {
+                                                        .child("Stop Run"),
+                                            )
+                                            .when(source_clips_count > 1, |d| {
                                                 d.child(
                                                     div()
                                                         .id("pg-run-all-clips")
@@ -1791,7 +1802,7 @@ impl MediaShackApp {
                                                         .bg(Palette::surface_elevated())
                                                         .border_1()
                                                         .border_color(Palette::border_strong())
-                                                        .hover(|s| s.bg(Palette::hover_bg()))
+                                                        .when(can_run_all, |b| b.hover(|s| s.bg(Palette::hover_bg())))
                                                         .text_xs()
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_color(Palette::text())
@@ -1805,8 +1816,7 @@ impl MediaShackApp {
                                                         )),
                                                 )
                                             })
-                                            .when(!is_running, |d| {
-                                                d.child(
+                                            .child(
                                                     div()
                                                         .id("pg-start-run")
                                                         .debug_selector(|| "pg-start-run".into())
@@ -1815,10 +1825,10 @@ impl MediaShackApp {
                                                         .rounded(px(7.0))
                                                         .when(can_run, |b| b.cursor_pointer())
                                                         .when(!can_run, |b| b.opacity(0.45))
-                                                        .bg(Palette::accent())
+                                                        .bg(if can_run { Palette::accent() } else { Palette::surface_elevated() })
                                                         .text_xs()
                                                         .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(Palette::accent_fg())
+                                                        .text_color(if can_run { Palette::accent_fg() } else { Palette::muted() })
                                                         .on_click(cx.listener(move |this, _, _, cx| {
                                                             if can_run {
                                                                 this.playground_start_run(cx);
@@ -1827,8 +1837,7 @@ impl MediaShackApp {
                                                         .child(format!(
                                                             "Run Playground ({planned_count})"
                                                         )),
-                                                )
-                                            }),
+                                            ),
                                     ),
                             )
                             .child(div().text_xs().text_color(Palette::muted())
@@ -2166,7 +2175,9 @@ impl MediaShackApp {
                                 12.0,
                                 Palette::accent_fg(),
                             ))
-                            .child(if pg.playing {
+                            .child(if pg.session.as_ref().is_some_and(|s| s.variants.len() > PLAYGROUND_RESULT_PAGE_SIZE) {
+                                if pg.playing { "Pause Visible" } else { "Play Visible" }
+                            } else if pg.playing {
                                 if is_delta {
                                     "Pause All Deltas"
                                 } else {
@@ -2337,7 +2348,10 @@ impl MediaShackApp {
             } else {
                 pg.session
                     .as_ref()
-                    .and_then(|s| s.variants.iter().find(|v| v.id == key))
+                    .and_then(|s| {
+                        let index = key.strip_prefix("v-")?.parse::<usize>().ok()?;
+                        s.variants.get(index).filter(|v| v.id == key)
+                    })
                     .map(|v| v.label.clone())
                     .unwrap_or_else(|| key.to_string())
             }
@@ -2698,7 +2712,8 @@ impl MediaShackApp {
         let orig_is_b = pg.pin_b.as_deref() == Some(ORIGINAL_KEY);
 
         // Build card list: Original first, then each variant
-        let mut cards: Vec<AnyElement> = Vec::with_capacity(sess.variants.len() + 1);
+        let (start, end, pages) = playground_result_page(pg.result_page, sess.variants.len());
+        let mut cards: Vec<AnyElement> = Vec::with_capacity(end - start + 1);
         cards.push(
             div()
                 .flex()
@@ -2793,7 +2808,7 @@ impl MediaShackApp {
                 .into_any_element(),
         );
 
-        for v in &sess.variants {
+        for v in &sess.variants[start..end] {
             let vid = v.id.clone();
             let is_a = pg.pin_a.as_deref() == Some(vid.as_str());
             let is_b = pg.pin_b.as_deref() == Some(vid.as_str());
@@ -3003,7 +3018,17 @@ impl MediaShackApp {
             );
         }
 
-        div().flex().flex_wrap().gap(px(10.0)).children(cards)
+        let page = start / PLAYGROUND_RESULT_PAGE_SIZE;
+        div().flex().flex_col().gap(px(8.0))
+            .when(pages > 1, |el| el.child(div().flex().items_center().gap(px(8.0))
+                .child(choice_pill("pg-results-prev", "Previous", false, cx.listener(move |app,_,_,cx| {
+                    if page > 0 { app.playground_ui.result_page = page - 1; app.playground_seek_to(app.playground_ui.current_time,cx); }
+                })))
+                .child(format!("Results page {} of {pages}",page+1))
+                .child(choice_pill("pg-results-next", "Next", false, cx.listener(move |app,_,_,cx| {
+                    if page + 1 < pages { app.playground_ui.result_page = page + 1; app.playground_seek_to(app.playground_ui.current_time,cx); }
+                })))))
+            .child(div().flex().flex_wrap().gap(px(10.0)).children(cards))
     }
 
     fn render_picker_card(
