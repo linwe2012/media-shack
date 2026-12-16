@@ -931,22 +931,22 @@ pub(crate) fn replace_original_with_progress(
         review_reasons.push(reason);
     }
     if permanent_delete && !keep_backup {
-        let reliable_local = |path: &Path| {
-            destination_capabilities(path).is_ok_and(|caps| caps.is_local)
+        let known_storage = |path: &Path| destination_capabilities(path)
+            .is_ok_and(|caps| replace_storage_can_use_existing_confirmation(&caps));
+        let has_quick_evidence = |saved: Option<&SourceFingerprint>, live: &SourceFingerprint| {
+            saved.is_some_and(|fp| fp.link_count == 1 && live.link_count == 1 && (
+                fp.sampled_blake3.as_ref().is_some_and(|sample| Some(sample) == live.sampled_blake3.as_ref())
+                || (fp.sampled_blake3.is_none() && fp.full_blake3.is_none()
+                    && !fp.head_hash.is_empty() && fp.head_hash == live.head_hash)
+            ))
         };
-        let has_matching_sample = |saved: Option<&SourceFingerprint>, live: &SourceFingerprint| {
-            saved.is_some_and(|fp| fp.sampled_blake3.is_some()
-                && fp.sampled_blake3 == live.sampled_blake3
-                && fp.link_count == 1 && live.link_count == 1)
-        };
-        // The user's existing permanent-disposition confirmation is enough
-        // for an ordinary local job with matching independent evidence.
-        // A share or weak/stale identity needs the separate review/recovery.
-        let confirmed_local = review_reasons.is_empty()
-            && reliable_local(&src_p) && reliable_local(&cur_out_p)
-            && has_matching_sample(job.source_fingerprint.as_ref(), &live_src_fp)
-            && has_matching_sample(job.output_fingerprint.as_ref(), &live_out_fp);
-        if !confirmed_local {
+        // The explicit disposition already disclosed the sampled check.
+        // Only genuinely weaker evidence needs an additional review.
+        let ordinary_confirmation_is_enough = review_reasons.is_empty()
+            && known_storage(&src_p) && known_storage(&cur_out_p)
+            && has_quick_evidence(job.source_fingerprint.as_ref(), &live_src_fp)
+            && has_quick_evidence(job.output_fingerprint.as_ref(), &live_out_fp);
+        if !ordinary_confirmation_is_enough {
             review_reasons.push(
                 "This comparison checked sampled bytes, not the entire files. Keep a backup to avoid permanently losing the original.".into(),
             );
@@ -1172,6 +1172,33 @@ pub(crate) fn replace_original_with_progress(
     crate::cache::purge_owner(db, "source", &src_p.to_string_lossy());
 
     Ok(job)
+}
+
+fn replace_storage_can_use_existing_confirmation(caps: &crate::models::DestinationCapabilities) -> bool {
+    caps.is_local || caps.replace_backup.is_some()
+}
+
+#[cfg(test)]
+#[test]
+fn replace_confirm_on_known_smb_but_not_an_unverified_remote_mount() {
+    let mut caps = crate::models::DestinationCapabilities {
+        fs_type: "smbfs".into(),
+        mount_point: "/Volumes/Fixture".into(),
+        is_local: false,
+        is_read_only: false,
+        is_writable: true,
+        supports_atomic_no_replace: false,
+        supports_trash: false,
+        trash_note: None,
+        replace_backup: None,
+    };
+    assert!(!replace_storage_can_use_existing_confirmation(&caps));
+    caps.replace_backup = Some(crate::models::ReplaceBackupScope {
+        key: "verified-opaque-smb-key".into(),
+        smaller_or_equal: true,
+        larger: true,
+    });
+    assert!(replace_storage_can_use_existing_confirmation(&caps));
 }
 
 /// A file compared with its own saved record is not a duplicate-index collision.

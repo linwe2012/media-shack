@@ -303,6 +303,9 @@
                   If you continue, the original file will be moved to OS Trash and replaced by this output in the original folder.
                 {/if}
               </p>
+              {#if effectivePerm && !isReviewMode}
+                <p class="muted">Replace checks samples of the files, not every byte. Keep a backup if you want to recover the original.</p>
+              {/if}
               {#if !isReviewMode}
                 <div class="replace-warn-pref" style="display:flex;flex-direction:column;gap:8px;">
                   <label

@@ -619,9 +619,9 @@ impl MediaShackApp {
             "If you continue, a backup of the original file will be kept and this output will replace it in the original folder."
         } else if permanent_delete {
             if is_larger && !is_review_mode {
-                "If you continue, the original file will be permanently deleted and replaced by this larger output in the original folder."
+                "The original will be permanently deleted. Replace checks samples, not every byte. Keep a backup if you want to recover the original."
             } else {
-                "The original file will be permanently deleted and this output will become the replacement in the original folder."
+                "The original will be permanently deleted. Replace checks samples, not every byte. Keep a backup if you want to recover the original."
             }
         } else if is_larger && !is_review_mode {
             "If you continue, the original file will be moved to OS Trash and replaced by this larger output in the original folder."
