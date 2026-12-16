@@ -736,6 +736,7 @@ impl MediaShackApp {
         self.playground_ui.current_time = 0.0;
         self.playground_ui.pin_a = None;
         self.playground_ui.pin_b = None;
+        self.playground_ui.result_page = 0;
         self.playground_select_source(path.clone(), cx);
         if let Some(cached) = self.playground_ui.sessions_by_source.get(&path).cloned() {
             self.playground_ui.duration = cached.duration_secs.max(1.0);
@@ -900,6 +901,7 @@ impl MediaShackApp {
             self.playground_stop_playback();
             self.playground_ui.clear_decoded_cache();
             self.playground_ui.session = None;
+            self.playground_ui.result_page = 0;
             self.playground_ui.current_time = 0.;
             self.playground_ui.pin_a = None;
             self.playground_ui.pin_b = None;

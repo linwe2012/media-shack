@@ -1649,7 +1649,7 @@ mod tests {
         request.batch_source_paths.clear();
         request.start_secs = Some(0.0);
         request.base_recipe.effort = "ultrafast".into();
-        request.base_recipe.custom_flags = Some("-x265-params pools=1:frame-threads=1".into());
+        request.base_recipe.custom_flags = None;
         request.axis_a.as_mut().unwrap().values = (16..40).map(|value| value.to_string()).collect();
         request.axis_b = None;
         request.extra_axes.clear();

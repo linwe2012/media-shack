@@ -264,8 +264,8 @@ Cloud Linux, isolated app data and generated clips only. Playground code:
 The editor supports four independent parameter axes. There is no fixed per-clip,
 clip-count, or total-output admission cap. Display the exact count and process
 clips and variants sequentially; Stop prevents later work from being admitted.
-Exercise more than 16 variants per clip and more than 64 outputs total. Exceeding a limit must not run a truncated subset. The rescan
-cache now checks volume and file identity in addition to path, size and mtime;
+Exercise more than 16 variants per clip and more than 64 outputs total. Do not
+silently truncate a request. The rescan cache now checks volume and file identity in addition to path, size and mtime;
 it is not a new full-file integrity check for in-place edits that restore those
 attributes and does not repair previously misattributed histories.
 
