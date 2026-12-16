@@ -9,7 +9,7 @@ use crate::integrity::IntegrityCheckRecord;
 use crate::intelligence::{FaceGroupRecord, FaceObservationRecord};
 use media_shack_core::app_service::organize_ai::TagSuggestionReport;
 use crate::models::{MoveByTagResult, QueueTab, TabOrganizeOverview, TrashPreviewPlan};
-use crate::organize::{FileOpPreviewResult, OperationHistoryRecord};
+use crate::organize::{FileOpPreviewResult, OperationHistorySummary};
 use crate::ui::components::{empty_media_actions, lucide_icon, modal_btn, progress_bar, sidebar_card};
 use crate::ui::slider::{MediaSlider, MediaSliderEvent};
 use crate::ui::theme::Palette;
@@ -51,6 +51,8 @@ impl OrganizeSideTab {
         )
     }
 }
+
+pub(in crate::ui) const HISTORY_PAGE_SIZE: usize = 50;
 
 pub struct OrganizeUiState {
     review_pages: HashMap<(String, &'static str), (String, usize)>,
@@ -95,7 +97,13 @@ pub struct OrganizeUiState {
     pub batch_replace_input: Entity<InputState>,
     pub batch_dest_input: Entity<InputState>,
     pub batch_preview: Option<FileOpPreviewResult>,
-    pub batch_history: Vec<OperationHistoryRecord>,
+    pub batch_history: Vec<OperationHistorySummary>,
+    pub history_page: usize,
+    pub history_revision: u64,
+    pub history_loading: bool,
+    pub history_error: Option<String>,
+    pub history_undo_id: Option<String>,
+    pub history_result: Option<String>,
     pub integrity_history: Vec<IntegrityCheckRecord>,
     pub integrity_target_input: Entity<InputState>,
     pub tag_input: Entity<InputState>,
@@ -215,6 +223,12 @@ impl OrganizeUiState {
             batch_dest_input,
             batch_preview: None,
             batch_history: Vec::new(),
+            history_page: 0,
+            history_revision: 0,
+            history_loading: false,
+            history_error: None,
+            history_undo_id: None,
+            history_result: None,
             integrity_history: Vec::new(),
             integrity_target_input,
             tag_input,
@@ -693,11 +707,7 @@ impl MediaShackApp {
                     self.organize_ui.catalog_dup_groups = gs;
                 }
             }
-            OrganizeSideTab::Batch => {
-                if let Ok(hist) = self.backend.organize_list_history() {
-                    self.organize_ui.batch_history = hist;
-                }
-            }
+            OrganizeSideTab::Batch => self.refresh_operation_history(cx),
             OrganizeSideTab::CatalogPeople => {
                 if let Ok(gs) = self.backend.faces_list_groups() {
                     self.organize_ui.catalog_face_groups = gs;

@@ -14,7 +14,7 @@ use media_shack_core::intelligence::{
 pub use media_shack_core::metadata_interop::{ConflictPolicy, MetadataSyncReport};
 use media_shack_core::models::*;
 use media_shack_core::organize::{
-    BatchOpExecResult, CollectionRecord, FileOpPreviewResult, OperationHistoryRecord,
+    BatchOpExecResult, CollectionRecord, FileOpPreviewResult, OperationHistorySummary,
     RenameOptions, TagRecord,
 };
 use media_shack_core::preview::{compute_frame_delta_jpeg, LiveFrameBytes};
@@ -1622,7 +1622,7 @@ impl Backend {
         self.service.organize_execute_batch(plan_id, summary)
     }
 
-    pub fn organize_list_history(&self) -> Result<Vec<OperationHistoryRecord>, String> {
+    pub fn organize_list_history(&self) -> Result<Vec<OperationHistorySummary>, String> {
         self.service.organize_list_history()
     }
 

@@ -24,7 +24,7 @@ use crate::metadata_interop::{
 use crate::organize::{
     assign_tags_bulk, create_or_get_tag, execute_batch_file_operations, preview_batch_move_or_copy,
     remove_tags_bulk, suggest_tags, BatchOpExecResult, CollectionRecord, FileOpPreviewItem,
-    FileOpPreviewResult, OperationHistoryRecord, RenameOptions, TagRecord,
+    FileOpPreviewResult, OperationHistorySummary, RenameOptions, TagRecord,
 };
 use crate::repair::{diagnose_media_file, repair_damaged_video, RepairDiagnosis, RepairResult};
 use crate::tasks::{ResourceBudgets, TaskRecord};
@@ -419,10 +419,13 @@ pub async fn organize_execute_batch(
 }
 
 #[tauri::command]
-pub fn organize_list_history(
+pub async fn organize_list_history(
     state: State<'_, AppState>,
-) -> Result<Vec<OperationHistoryRecord>, String> {
-    state.service.organize_list_history()
+) -> Result<Vec<OperationHistorySummary>, String> {
+    let svc = state.service.clone();
+    tokio::task::spawn_blocking(move || svc.organize_list_history())
+        .await
+        .map_err(|e| format!("organize_list_history task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -431,14 +434,9 @@ pub async fn organize_undo(
     operation_id: String,
 ) -> Result<BatchOpExecResult, String> {
     let svc = state.service.clone();
-    tokio::task::spawn_blocking(move || {
-        let _guard = svc.scheduler.cleanup_lock.lock();
-        let res = svc.organize_undo(&operation_id)?;
-        svc.scheduler.emit_snapshot_changed();
-        Ok(res)
-    })
-    .await
-    .map_err(|e| format!("organize_undo task failed: {e}"))?
+    tokio::task::spawn_blocking(move || svc.organize_undo(&operation_id))
+        .await
+        .map_err(|e| format!("organize_undo task failed: {e}"))?
 }
 
 // ============================================================================

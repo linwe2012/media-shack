@@ -35,11 +35,14 @@ export interface FileOperationPreview {
   collision_count: number;
 }
 
+export const historyPageSize = 50;
+
 export interface OrganizationHistory {
   id: string;
   created_at: number;
   summary: string;
-  entries: unknown[];
+  entry_count: number;
+  pending_count: number;
   state: string;
 }
 
@@ -122,6 +125,12 @@ export interface BatchOrganizeState {
   preview: FileOperationPreview | null;
   previewNote: string | null;
   history: OrganizationHistory[];
+  historyPage: number;
+  historyLoading: boolean;
+  historyReadError: string | null;
+  historyUndoId: string | null;
+  historyResult: { summary: string; errors: string[] } | null;
+  onReloadHistory: () => void;
   // Callbacks
   onInvalidate: () => void;
   onPickDest: () => void;
@@ -202,6 +211,12 @@ export const platformUi = $state<{
     preview: null,
     previewNote: null,
     history: [],
+    historyPage: 0,
+    historyLoading: false,
+    historyReadError: null,
+    historyUndoId: null,
+    historyResult: null,
+    onReloadHistory: noop,
     onInvalidate: noop,
     onPickDest: noop,
     onAskLlm: noop,

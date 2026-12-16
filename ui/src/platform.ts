@@ -3,7 +3,7 @@ import { mount, tick, type Component } from 'svelte';
 import { createLatestWrite } from './controllers/latest-write';
 import { chromeState, desktopFileDialog, showToast } from './chrome/chrome.svelte';
 import { emitAppEvent, onAppEvent } from './chrome/events';
-import { platformUi, type AssetDetail, type CatalogEntry, type FileOperationPreview, type OrganizationHistory } from './platform/platform-ui.svelte';
+import { historyPageSize, platformUi, type AssetDetail, type CatalogEntry, type FileOperationPreview, type OrganizationHistory } from './platform/platform-ui.svelte';
 import LibraryItems from './LibraryItems.svelte';
 import PeopleGroups from './PeopleGroups.svelte';
 import PeopleDetail from './PeopleDetail.svelte';
@@ -1628,13 +1628,44 @@ export function startPlatform() {
     }
     if (applied > 0) refreshLibrary();
   };
-  platformUi.batchOrganize.onUndoHistory = async (operationId: string) => {
+  let historyRevision = 0;
+  async function loadOperationHistory() {
+    const bo = platformUi.batchOrganize;
+    const revision = ++historyRevision;
+    bo.historyLoading = true;
     try {
-      const res = await invoke<{ succeeded: number }>("organize_undo", { operationId });
-      showToast(`Undid ${res.succeeded} item(s).`, "success");
-      renderOrganizeView();
-      refreshLibrary();
-    } catch (err) { showToast(String(err), "err"); }
+      const list = await invoke<OrganizationHistory[]>("organize_list_history");
+      if (revision !== historyRevision) return;
+      bo.history = list;
+      bo.historyPage = Math.min(bo.historyPage, Math.max(0, Math.ceil(list.length / historyPageSize) - 1));
+      bo.historyReadError = null;
+    } catch (err) {
+      if (revision === historyRevision) bo.historyReadError = `Couldn’t refresh history: ${String(err)}`;
+    } finally {
+      if (revision === historyRevision) bo.historyLoading = false;
+    }
+  }
+  platformUi.batchOrganize.onReloadHistory = () => void loadOperationHistory();
+  platformUi.batchOrganize.onUndoHistory = async (operationId: string) => {
+    const bo = platformUi.batchOrganize;
+    if (bo.historyUndoId || bo.historyLoading || bo.historyReadError ||
+        !bo.history.some(h => h.id === operationId && h.pending_count > 0)) return;
+    bo.historyUndoId = operationId;
+    bo.historyResult = null;
+    try {
+      const result = await invoke<OrganizationExecuteResult>("organize_undo", { operationId });
+      const summary = `${result.succeeded} undone${result.failed ? ` · ${result.failed} issue(s)` : ""}`;
+      bo.historyResult = { summary, errors: result.errors };
+      if (state.orgMode !== "history") showToast(summary, result.failed ? "warn" : "success");
+      if (result.succeeded) void refreshLibrary();
+    } catch (err) {
+      bo.historyResult = { summary: "Undo couldn’t finish", errors: [String(err)] };
+      if (state.orgMode !== "history") showToast(String(err), "warn");
+    } finally {
+      // A successful write and a failed list refresh are separate outcomes.
+      await loadOperationHistory();
+      bo.historyUndoId = null;
+    }
   };
 
   $("btn-org-mode-rename").onclick = () => { state.orgMode = "rename"; state.orgPreview = null; renderOrganizeView(); };
@@ -1644,7 +1675,11 @@ export function startPlatform() {
 
   async function renderOrganizeView() {
     updateSelectionPill();
-    button("btn-org-execute").disabled = !state.orgPreview || state.orgPreview.valid_count === 0;
+    const history = state.orgMode === "history";
+    $("btn-org-preview").classList.toggle("hidden", history);
+    $("btn-org-execute").classList.toggle("hidden", history);
+    button("btn-org-execute").disabled = history || !state.orgPreview ||
+      state.orgPreview.valid_count === 0 || state.orgPreview.error_count > 0;
     platformUi.batchOrganize.mode = state.orgMode;
     if (state.orgMode !== "llm") {
       latestLlmSuggestedTags = [];
@@ -1653,7 +1688,7 @@ export function startPlatform() {
     if (state.orgMode === "history") {
       platformUi.batchOrganize.preview = null;
       platformUi.batchOrganize.previewNote = null;
-      platformUi.batchOrganize.history = await invoke<OrganizationHistory[]>("organize_list_history");
+      if (!platformUi.batchOrganize.historyUndoId) await loadOperationHistory();
     } else {
       platformUi.batchOrganize.preview = state.orgPreview;
       if (!state.orgPreview) platformUi.batchOrganize.previewNote = null;

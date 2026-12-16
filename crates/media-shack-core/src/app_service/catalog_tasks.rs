@@ -17,9 +17,9 @@ use crate::metadata_interop::{
 use crate::models::*;
 use crate::organize::{
     add_tag_alias, assign_tags_bulk, delete_collection, evaluate_collection,
-    execute_batch_plan_by_id, list_collections, list_operation_history, list_tags, merge_tags,
+    execute_batch_plan_by_id, list_collections, list_operation_summaries, list_tags, merge_tags,
     preview_batch_move_or_copy, preview_batch_rename, save_collection, undo_operation,
-    BatchOpExecResult, CollectionRecord, FileOpPreviewResult, OperationHistoryRecord,
+    BatchOpExecResult, CollectionRecord, FileOpPreviewResult, OperationHistorySummary,
     RenameOptions, TagRecord,
 };
 use crate::planner::{build_track_plan, probe_file, resolve_destination_path_with_config};
@@ -261,12 +261,15 @@ impl AppService {
         execute_batch_plan_by_id(&self.scheduler.db, plan_id, summary)
     }
 
-    pub fn organize_list_history(&self) -> Result<Vec<OperationHistoryRecord>, String> {
-        list_operation_history(&self.scheduler.db)
+    pub fn organize_list_history(&self) -> Result<Vec<OperationHistorySummary>, String> {
+        list_operation_summaries(&self.scheduler.db)
     }
 
     pub fn organize_undo(&self, operation_id: &str) -> Result<BatchOpExecResult, String> {
-        undo_operation(&self.scheduler.db, operation_id)
+        let _guard = self.scheduler.cleanup_lock.lock().map_err(|e| e.to_string())?;
+        let result = undo_operation(&self.scheduler.db, operation_id)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(result)
     }
 
     pub fn get_similario_settings(&self) -> SimilarioSettings {

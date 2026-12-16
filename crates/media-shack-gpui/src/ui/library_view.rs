@@ -5,9 +5,9 @@ use crate::catalog::{
 };
 use crate::intelligence::{LlmOrganizationProposal, SemanticSearchHit};
 use crate::organize::{
-    CollectionRecord, FileOpPreviewResult, OperationHistoryRecord, RenameOptions,
+    CollectionRecord, FileOpPreviewResult, RenameOptions,
 };
-use crate::ui::components::{checkbox, lucide_icon, modal_btn};
+use crate::ui::components::{checkbox, lucide_icon, modal_btn, modal_btn_when};
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputState};
@@ -34,7 +34,6 @@ pub struct LibraryUiState {
     pub semantic_hits: Vec<SemanticSearchHit>,
     pub black_frozen: Option<BlackFrozenReport>,
     pub batch_preview: Option<FileOpPreviewResult>,
-    pub history: Vec<OperationHistoryRecord>,
     pub llm_proposal: Option<LlmOrganizationProposal>,
     pub busy: bool,
     pub page_offset: usize,
@@ -87,7 +86,6 @@ impl LibraryUiState {
             semantic_hits: Vec::new(),
             black_frozen: None,
             batch_preview: None,
-            history: Vec::new(),
             llm_proposal: None,
             busy: false,
             page_offset: 0,
@@ -144,6 +142,73 @@ impl MediaShackApp {
         }
     }
 
+    pub(in crate::ui) fn refresh_operation_history(&mut self, cx: &mut Context<Self>) {
+        if self.organize_ui.history_undo_id.is_some() { return; }
+        self.organize_ui.history_revision = self.organize_ui.history_revision.wrapping_add(1);
+        let revision = self.organize_ui.history_revision;
+        self.organize_ui.history_loading = true;
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor()
+                .spawn(async move { backend.organize_list_history() }).await;
+            let _ = this.update(cx, |app, cx| {
+                let org = &mut app.organize_ui;
+                if org.history_revision != revision { return; }
+                org.history_loading = false;
+                match result {
+                    Ok(items) => {
+                        let last = items.len().saturating_sub(1) / super::organize_view::HISTORY_PAGE_SIZE;
+                        org.history_page = org.history_page.min(last);
+                        org.batch_history = items;
+                        org.history_error = None;
+                    }
+                    Err(e) => org.history_error = Some(format!("Couldn’t refresh history: {e}")),
+                }
+                cx.notify();
+            });
+        }).detach();
+        cx.notify();
+    }
+
+    pub(in crate::ui) fn undo_operation_from_history(&mut self, op_id: String, cx: &mut Context<Self>) {
+        let org = &mut self.organize_ui;
+        if org.history_loading || org.history_error.is_some() || org.history_undo_id.is_some()
+            || !org.batch_history.iter().any(|h| h.id == op_id && h.pending_count > 0)
+        {
+            return;
+        }
+        org.history_undo_id = Some(op_id.clone());
+        org.history_result = None;
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor()
+                .spawn(async move { backend.organize_undo(&op_id) }).await;
+            let _ = this.update(cx, |app, cx| {
+                app.organize_ui.history_undo_id = None;
+                match result {
+                    Ok(r) => {
+                        let summary = format!("{} undone", r.succeeded);
+                        if r.failed == 0 {
+                            app.organize_ui.history_result = Some(summary.clone());
+                            app.set_status(summary);
+                        } else {
+                            let summary = format!("{summary} · {} issue(s)", r.failed);
+                            app.organize_ui.history_result = Some(format!("{summary}\n{}", r.errors.join("\n")));
+                            app.set_error(format!("{summary}: {}", r.errors.first().cloned().unwrap_or_default()));
+                        }
+                        if r.succeeded > 0 { app.run_library_query(cx); }
+                    }
+                    Err(e) => {
+                        app.organize_ui.history_result = Some(e.clone());
+                        app.set_error(e);
+                    }
+                }
+                app.refresh_operation_history(cx);
+            });
+        }).detach();
+        cx.notify();
+    }
+
     pub(super) fn refresh_library_data(&mut self, cx: &mut Context<Self>) {
         if let Ok(roots) = self.backend.catalog_list_roots() {
             self.library_ui.roots = roots;
@@ -155,9 +220,7 @@ impl MediaShackApp {
         if let Ok(cols) = self.backend.collections_list() {
             self.library_ui.collections = cols;
         }
-        if let Ok(hist) = self.backend.organize_list_history() {
-            self.library_ui.history = hist;
-        }
+        self.refresh_operation_history(cx);
         self.run_library_query(cx);
     }
 
@@ -1110,21 +1173,21 @@ impl MediaShackApp {
                                     .detach();
                                 }),
                             ))
-                            .when_some(lib.history.first().filter(|h| h.state != "undone").map(|h| h.id.clone()), |d, op_id| {
-                                d.child(modal_btn(
-                                    "lib-undo-last",
-                                    "Undo Last File Op",
-                                    false,
-                                    cx.listener(move |this, _, _, cx| {
-                                        match this.backend.organize_undo(&op_id) {
-                                            Ok(r) => {
-                                                this.set_status(format!("Undid batch operation ({} restored).", r.succeeded));
-                                                this.refresh_library_data(cx);
-                                            }
-                                            Err(e) => this.set_error(e),
-                                        }
-                                        cx.notify();
-                                    }),
+                            .when_some(self.organize_ui.history_error.as_ref(), |d, _| {
+                                d.child(modal_btn_when(
+                                    "lib-retry-history", "Retry History", false,
+                                    self.organize_ui.history_loading.then_some("Refreshing history"),
+                                    cx.listener(|this, _, _, cx| this.refresh_operation_history(cx)),
+                                ))
+                            })
+                            .when_some(self.organize_ui.batch_history.iter().find(|h| h.pending_count > 0).map(|h| h.id.clone()), |d, op_id| {
+                                let org = &self.organize_ui;
+                                d.child(modal_btn_when(
+                                    "lib-undo-last", "Undo Latest Pending", false,
+                                    if org.history_error.is_some() { Some("Refresh history to continue") }
+                                    else if org.history_loading { Some("Refreshing history") }
+                                    else { org.history_undo_id.is_some().then_some("Undo in progress") },
+                                    cx.listener(move |this, _, _, cx| this.undo_operation_from_history(op_id.clone(), cx)),
                                 ))
                             }),
                     ),

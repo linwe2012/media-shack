@@ -1,11 +1,11 @@
 use gpui_kit::component::Sizable;
-use super::OrganizeSideTab;
+use super::{OrganizeSideTab, HISTORY_PAGE_SIZE};
 use crate::backend_ext::{OrganizeOpKind, OrganizeOpProgress};
 use crate::db::JobRowSummary;
 use crate::models::TabOrganizeOverview;
 use crate::organize::RenameOptions;
 use crate::ui::app_shell::{format_bytes_pub, MediaShackApp, SidebarTab};
-use crate::ui::components::{choice_pill, lucide_icon, modal_btn};
+use crate::ui::components::{choice_pill, lucide_icon, modal_btn, modal_btn_when};
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
@@ -1385,6 +1385,11 @@ impl MediaShackApp {
         let selected_keys: Vec<String> = self.library_ui.selected_file_keys();
         let keys_preview = selected_keys.clone();
         let mode = org.batch_mode;
+        let pages = org.batch_history.len().div_ceil(HISTORY_PAGE_SIZE);
+        let history_page = org.history_page.min(pages.saturating_sub(1));
+        let history_disabled = if org.history_loading { Some("Refreshing history") }
+            else if org.history_error.is_some() { Some("Refresh history to continue") }
+            else { org.history_undo_id.is_some().then_some("Undo in progress") };
 
         div()
             .id("org-batch-pane-scroll")
@@ -1436,11 +1441,7 @@ impl MediaShackApp {
                                         cx.listener(move |this, _, _, cx| {
                                             this.organize_ui.batch_mode = m;
                                             if m == "history" {
-                                                if let Ok(h) =
-                                                    this.backend.organize_list_history()
-                                                {
-                                                    this.organize_ui.batch_history = h;
-                                                }
+                                                this.refresh_operation_history(cx);
                                             }
                                             cx.notify();
                                         }),
@@ -1659,11 +1660,7 @@ impl MediaShackApp {
                                                             "Executed batch operation: {} succeeded, {} failed.",
                                                             res.succeeded, res.failed
                                                         ));
-                                                        if let Ok(h) =
-                                                            this.backend.organize_list_history()
-                                                        {
-                                                            this.organize_ui.batch_history = h;
-                                                        }
+                                                        this.refresh_operation_history(cx);
                                                     }
                                                     Err(e) => this.set_error(e),
                                                 }
@@ -1733,16 +1730,49 @@ impl MediaShackApp {
                                     org.batch_history.len()
                                 )),
                         )
-                        .when(org.batch_history.is_empty(), |d2| {
+                        .when(pages > 1, |d2| {
+                            d2.child(div().flex().items_center().gap(px(8.0))
+                                .child(modal_btn_when(
+                                    "org-history-prev", "Previous", false,
+                                    (history_page == 0).then_some("First page"),
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.organize_ui.history_page = history_page.saturating_sub(1);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(format!("Page {} of {pages}", history_page + 1))
+                                .child(modal_btn_when(
+                                    "org-history-next", "Next", false,
+                                    (history_page + 1 >= pages).then_some("Last page"),
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.organize_ui.history_page = (history_page + 1).min(pages - 1);
+                                        cx.notify();
+                                    }),
+                                )))
+                        })
+                        .when_some(org.history_result.as_ref(), |d2, result| {
+                            d2.child(div().id("org-history-results").max_h(px(112.0))
+                                .child(result.clone()).overflow_y_scrollbar())
+                        })
+                        .when_some(org.history_error.as_ref(), |d2, error| {
+                            d2.child(error.clone()).child(modal_btn_when(
+                                "org-history-retry", "Retry", false,
+                                org.history_loading.then_some("Refreshing history"),
+                                cx.listener(|this, _, _, cx| this.refresh_operation_history(cx)),
+                            ))
+                        })
+                        .when(org.history_loading, |d2| d2.child("Refreshing history…"))
+                        .when(org.batch_history.is_empty() && !org.history_loading && org.history_error.is_none(), |d2| {
                             d2.child(
                                 div()
                                     .text_color(Palette::muted())
                                     .child("No recorded batch rename/move operations yet."),
                             )
                         })
-                        .children(org.batch_history.iter().enumerate().map(|(i, h)| {
+                        .children(org.batch_history.iter().skip(history_page * HISTORY_PAGE_SIZE)
+                            .take(HISTORY_PAGE_SIZE).map(|h| {
                             let op_id = h.id.clone();
-                            let can_undo = h.undone_at.is_none();
+                            let can_undo = h.pending_count > 0;
                             div()
                                 .flex()
                                 .items_center()
@@ -1765,37 +1795,24 @@ impl MediaShackApp {
                                                     "{} · {} ({} files)",
                                                     h.op_type,
                                                     h.summary,
-                                                    h.entries.len()
+                                                    h.entry_count
                                                 )),
                                         )
                                         .child(
                                             div()
                                                 .text_color(Palette::muted())
-                                                .child(format!("State: {}", h.state)),
+                                                .child(if h.pending_count > 0 && h.pending_count < h.entry_count {
+                                                    format!("{} · {} left", h.state, h.pending_count)
+                                                } else { h.state.clone() }),
                                         ),
                                 )
                                 .when(can_undo, |b| {
-                                    b.child(modal_btn(
-                                        SharedString::from(format!("org-bm-undo-{i}")),
-                                        "Undo",
+                                    b.child(modal_btn_when(
+                                        SharedString::from(format!("org-bm-undo-{op_id}")),
+                                        if org.history_undo_id.as_ref() == Some(&op_id) { "Undoing…" } else { "Undo" },
                                         false,
-                                        cx.listener(move |this, _, _, cx| {
-                                            match this.backend.organize_undo(&op_id) {
-                                                Ok(res) => {
-                                                    this.set_status(format!(
-                                                        "Undid operation: {} succeeded, {} failed.",
-                                                        res.succeeded, res.failed
-                                                    ));
-                                                    if let Ok(hist) =
-                                                        this.backend.organize_list_history()
-                                                    {
-                                                        this.organize_ui.batch_history = hist;
-                                                    }
-                                                }
-                                                Err(e) => this.set_error(e),
-                                            }
-                                            cx.notify();
-                                        }),
+                                        history_disabled,
+                                        cx.listener(move |this, _, _, cx| this.undo_operation_from_history(op_id.clone(), cx)),
                                     ))
                                 })
                         })),
