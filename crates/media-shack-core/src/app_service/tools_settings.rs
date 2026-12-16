@@ -4,7 +4,7 @@ use crate::cache::{
     clear_all_caches, clear_cache_category, get_cache_overview, save_cache_preferences,
     CacheClearResult, CacheOverview, CachePreferences,
 };
-use crate::models::{JobStatus, ToolStatus};
+use crate::models::{TabType, ToolStatus};
 use crate::platform::{open_in_default_player, reveal_in_file_manager};
 use crate::resources::{
     download_resource_with_progress, get_resource_catalog_status, ResourceCatalogStatus,
@@ -524,7 +524,7 @@ impl AppService {
         asset_name: &str,
         auto_launch: bool,
         self_install: bool,
-        force_quit_active: bool,
+        wait_for_running: bool,
         on_progress: F,
     ) -> Result<UpdateDownloadResult, String>
     where
@@ -533,54 +533,13 @@ impl AppService {
         if crate::ui_test_window::is_active() {
             return Err(crate::ui_test_window::TEST_ONLY.into());
         }
-        if self_install {
-            let has_active = self.scheduler.has_active_encode();
-            let any_running = self
-                .scheduler
-                .db
-                .list_queues()?
-                .iter()
-                .filter(|q| q.is_running && !q.is_paused)
-                .any(|q| {
-                    self.scheduler
-                        .db
-                        .list_jobs_for_queue(&q.id)
-                        .map(|jobs| {
-                            jobs.iter().any(|j| {
-                                matches!(
-                                    j.status,
-                                    JobStatus::Queued
-                                        | JobStatus::Probing
-                                        | JobStatus::Ready
-                                        | JobStatus::Encoding
-                                        | JobStatus::Verifying
-                                        | JobStatus::Publishing
-                                )
-                            })
-                        })
-                        .unwrap_or(false)
-                });
-            if (has_active || any_running) && !force_quit_active {
-                return Err(
-                    "An encode or active queue is currently running. Pause or finish it before installing the update."
-                        .to_string(),
-                );
-            }
-            if force_quit_active {
-                self.scheduler.cancel_active_job(None);
-                for mut q in self.scheduler.db.list_queues()? {
-                    if q.is_running {
-                        q.is_running = false;
-                        q.is_paused = true;
-                        q.waiting_reason = Some("Paused for update".to_string());
-                        let _ = self.scheduler.db.upsert_queue(&q);
-                    }
-                }
-            }
-        }
-
         let res = if self_install {
-            prepare_and_launch_self_update(&self.app_data_dir, download_url, asset_name, on_progress)?
+            if !crate::updater::is_trusted_update_asset_url(download_url) {
+                return Err("Refusing update download from untrusted URL.".to_string());
+            }
+            self.install_with_queue_drain(wait_for_running, &on_progress, || {
+                prepare_and_launch_self_update(&self.app_data_dir, download_url, asset_name, &on_progress)
+            })?
         } else {
             download_release_asset(
                 &self.app_data_dir,
@@ -600,11 +559,101 @@ impl AppService {
         Ok(res)
     }
 
+    pub fn cancel_update_wait(&self) -> Result<(), String> {
+        use crate::scheduler::UpdateDrain;
+        let mut phase = self.scheduler.update_drain.lock().map_err(|e| e.to_string())?;
+        if *phase != UpdateDrain::Waiting {
+            return Err("The update is no longer waiting.".into());
+        }
+        *phase = UpdateDrain::Cancelled;
+        Ok(())
+    }
+
+    fn install_with_queue_drain(
+        &self,
+        wait_for_running: bool,
+        progress: &dyn Fn(UpdateDownloadProgress),
+        install: impl FnOnce() -> Result<UpdateDownloadResult, String>,
+    ) -> Result<UpdateDownloadResult, String> {
+        use crate::scheduler::{UpdateDrain, UPDATE_RESUME_QUEUES};
+        let sched = &self.scheduler;
+        {
+            let mut phase = sched.update_drain.lock().map_err(|e| e.to_string())?;
+            if *phase != UpdateDrain::Idle {
+                return Err("An update is already in progress.".into());
+            }
+            *phase = UpdateDrain::Waiting;
+        }
+        struct DrainGuard<'a> { sched: &'a crate::scheduler::Scheduler, handoff: bool, saved_resume: bool }
+        impl Drop for DrainGuard<'_> {
+            fn drop(&mut self) {
+                if !self.handoff {
+                    if self.saved_resume {
+                        let _ = self.sched.db.delete_setting(UPDATE_RESUME_QUEUES);
+                    }
+                    if let Ok(mut phase) = self.sched.update_drain.lock() {
+                        *phase = UpdateDrain::Idle;
+                    }
+                    self.sched.wake_scheduler();
+                }
+            }
+        }
+        let mut guard = DrainGuard { sched, handoff: false, saved_resume: false };
+        if self.edit_queue_running(None) {
+            return Err("Finish or stop active Edit work before updating.".into());
+        }
+        let active = || sched.has_active_encode()
+            || sched.update_sample_running.load(std::sync::atomic::Ordering::Acquire);
+        if !wait_for_running && (active() || sched.db.list_queues()?.iter().any(|q| {
+            q.tab_type == TabType::Encode && q.is_running && !q.is_paused
+        })) {
+            return Err("An encode or queue is currently running.".into());
+        }
+
+        let mut announced = false;
+        loop {
+            {
+                let mut phase = sched.update_drain.lock().map_err(|e| e.to_string())?;
+                if *phase == UpdateDrain::Cancelled {
+                    return Err("Update canceled. The queue can continue.".into());
+                }
+                if sched.active_suspend_flags.lock().map_err(|e| e.to_string())?.values()
+                    .any(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+                {
+                    return Err("Resume suspended encodes before updating.".into());
+                }
+                if !active() {
+                    *phase = UpdateDrain::Installing;
+                    break;
+                }
+            }
+            if !announced {
+                progress(UpdateDownloadProgress {
+                    downloaded_bytes: 0, total_bytes: None, percent: None,
+                    status: "waiting_for_queue".into(),
+                });
+                announced = true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(80));
+        }
+        let queues: std::collections::HashSet<_> = sched.db.list_queues()?.into_iter()
+            .filter(|q| q.tab_type == TabType::Encode && q.is_running && !q.is_paused && !q.pause_after_current)
+            .map(|q| q.id).collect();
+        sched.db.set_setting(UPDATE_RESUME_QUEUES, &queues)?;
+        guard.saved_resume = true;
+        progress(UpdateDownloadProgress {
+            downloaded_bytes: 0, total_bytes: None, percent: None, status: "downloading".into(),
+        });
+        let outcome = install()?;
+        guard.handoff = outcome.requires_restart;
+        Ok(outcome)
+    }
+
     pub fn download_and_install_update(
         &self,
         download_url: &str,
         asset_name: &str,
-        force_quit_active: bool,
+        wait_for_running: bool,
         progress_slot: Arc<Mutex<Option<UpdateDownloadProgress>>>,
     ) -> Result<UpdateDownloadResult, String> {
         self.download_and_install_update_with_callback(
@@ -612,12 +661,121 @@ impl AppService {
             asset_name,
             true,
             true,
-            force_quit_active,
+            wait_for_running,
             move |prog| {
                 if let Ok(mut guard) = progress_slot.lock() {
                     *guard = Some(prog);
                 }
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod update_drain_tests {
+    use super::*;
+    use crate::app_service::CommitImportItem;
+    use crate::models::{EncodeRecipe, JobStatus};
+    use crate::scheduler::UPDATE_RESUME_QUEUES;
+    use std::collections::HashSet;
+    use std::sync::{atomic::Ordering, mpsc};
+    use std::time::Duration;
+
+    fn launch_receipt(restart: bool) -> UpdateDownloadResult {
+        UpdateDownloadResult {
+            downloaded_path: String::new(),
+            launched: restart,
+            self_updating: restart,
+            requires_restart: restart,
+            message: String::new(),
+            platform_os: "synthetic".into(),
+        }
+    }
+
+    #[test]
+    fn update_waits_for_all_workers_then_one_restart_resumes_only_unpaused_pending_queues() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("synthetic.mp4");
+        std::fs::write(&source, b"synthetic update fixture").unwrap();
+        let svc = AppService::new_for_test(dir.path().join("profile")).unwrap();
+        let mut queues = Vec::new();
+        for paused in [false, true] {
+            let mut q = svc.create_queue_tab(None, Some(TabType::Encode)).unwrap();
+            let mut jobs = svc.commit_staged_import(
+                &q.id, &dir.path().to_string_lossy(), EncodeRecipe::archive_balanced_default(),
+                vec![CommitImportItem {
+                    source_path: source.to_string_lossy().into_owned(),
+                    source_rel_path: "synthetic.mp4".into(),
+                    source_root: None,
+                    destination_path: dir.path().join("synthetic-out.mkv").to_string_lossy().into_owned(),
+                    input_bytes: 24, probe: None, plan: None,
+                    unreadable_error: Some("No decoder should run in this fixture".into()),
+                }],
+            ).unwrap();
+            jobs[0].status = JobStatus::Ready;
+            svc.scheduler.db.upsert_job(&jobs[0]).unwrap();
+            q.is_running = true;
+            q.is_paused = paused;
+            svc.scheduler.db.upsert_queue(&q).unwrap();
+            queues.push((q.id, jobs.remove(0).id));
+        }
+
+        svc.scheduler.active_workers.store(2, Ordering::Release);
+        std::thread::scope(|scope| {
+            let (waiting, wait_observed) = mpsc::channel();
+            let (launched, did_launch) = mpsc::channel();
+            let service = &svc;
+            let install = scope.spawn(move || service.install_with_queue_drain(
+                true, &|p| { if p.status == "waiting_for_queue" { let _ = waiting.send(()); } },
+                || { launched.send(()).unwrap(); Ok(launch_receipt(true)) },
+            ));
+            let observed = wait_observed.recv_timeout(Duration::from_secs(4));
+            let held = svc.scheduler.update_holds_admissions();
+            svc.scheduler.active_workers.store(1, Ordering::Release);
+            let premature = did_launch.recv_timeout(Duration::from_millis(140)).is_ok();
+            svc.scheduler.active_workers.store(0, Ordering::Release);
+            assert!(observed.is_ok() && held && !premature);
+            did_launch.recv_timeout(Duration::from_secs(4)).unwrap();
+            assert!(install.join().unwrap().unwrap().requires_restart);
+        });
+        assert!(svc.scheduler.update_holds_admissions(), "no job may start before exit");
+        drop(svc);
+        let restarted = AppService::new_for_test(dir.path().join("profile")).unwrap();
+        let db = &restarted.scheduler.db;
+        assert!(db.get_queue(&queues[0].0).unwrap().unwrap().is_running);
+        assert!(db.get_queue(&queues[1].0).unwrap().unwrap().is_paused);
+        assert!(queues.iter().all(|(_, job)| db.get_job(job).unwrap().unwrap().status == JobStatus::Ready));
+        assert_eq!(db.get_setting::<HashSet<String>>(UPDATE_RESUME_QUEUES).unwrap(), None);
+        assert!(!restarted.scheduler.update_holds_admissions());
+    }
+
+    #[test]
+    fn cancel_failure_and_manual_install_release_update_gate_without_resume_intent() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = AppService::new_for_test(dir.path().join("profile")).unwrap();
+        svc.scheduler.active_workers.store(1, Ordering::Release);
+        std::thread::scope(|scope| {
+            let (waiting, wait_observed) = mpsc::channel();
+            let service = &svc;
+            let install = scope.spawn(move || service.install_with_queue_drain(
+                true, &|p| { if p.status == "waiting_for_queue" { let _ = waiting.send(()); } },
+                || panic!("a canceled wait must not launch the installer"),
+            ));
+            let observed = wait_observed.recv_timeout(Duration::from_secs(4));
+            let canceled = svc.cancel_update_wait();
+            let result = install.join().unwrap();
+            assert!(observed.is_ok() && canceled.is_ok());
+            assert!(result.unwrap_err().starts_with("Update canceled."));
+        });
+        assert!(!svc.scheduler.update_holds_admissions());
+        assert_eq!(svc.scheduler.active_workers.load(Ordering::Acquire), 1);
+        svc.scheduler.active_workers.store(0, Ordering::Release);
+
+        let failed = svc.install_with_queue_drain(true, &|_| {}, || Err("Synthetic failure".into()));
+        assert_eq!(failed.unwrap_err(), "Synthetic failure");
+        assert!(!svc.scheduler.update_holds_admissions());
+        let manual = svc.install_with_queue_drain(true, &|_| {}, || Ok(launch_receipt(false))).unwrap();
+        assert!(!manual.requires_restart && !svc.scheduler.update_holds_admissions());
+        assert_eq!(svc.scheduler.db.get_setting::<HashSet<String>>(UPDATE_RESUME_QUEUES).unwrap(), None);
     }
 }

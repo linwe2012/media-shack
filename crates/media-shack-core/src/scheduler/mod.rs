@@ -36,6 +36,16 @@ pub type ActiveCancelFlagSlot = Arc<Mutex<Option<(String, Arc<AtomicBool>)>>>;
 pub type SchedulerEventSink =
     Arc<Mutex<Option<Box<dyn Fn(&str, serde_json::Value) + Send + Sync>>>>;
 
+pub(crate) const UPDATE_RESUME_QUEUES: &str = "resume_encode_queues_after_update";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UpdateDrain {
+    Idle,
+    Waiting,
+    Cancelled,
+    Installing,
+}
+
 pub struct Scheduler {
     pub db: Database,
     pub previews: PreviewManager,
@@ -53,6 +63,8 @@ pub struct Scheduler {
     pub in_flight_dests: Arc<Mutex<HashSet<String>>>,
     pub in_flight_queues: Arc<Mutex<HashMap<String, usize>>>,
     pub active_workers: Arc<AtomicUsize>,
+    pub(crate) update_drain: Mutex<UpdateDrain>,
+    pub(crate) update_sample_running: AtomicBool,
     pub parallel_encode_limit: Arc<AtomicUsize>,
     pub blocked_volumes: Arc<Mutex<HashMap<String, String>>>,
     pub cleanup_lock: Arc<Mutex<()>>,
@@ -98,6 +110,8 @@ impl Scheduler {
             in_flight_dests: Arc::new(Mutex::new(HashSet::new())),
             in_flight_queues: Arc::new(Mutex::new(HashMap::new())),
             active_workers: Arc::new(AtomicUsize::new(0)),
+            update_drain: Mutex::new(UpdateDrain::Idle),
+            update_sample_running: AtomicBool::new(false),
             parallel_encode_limit: Arc::new(AtomicUsize::new(saved_parallel)),
             blocked_volumes: Arc::new(Mutex::new(HashMap::new())),
             cleanup_lock: Arc::new(Mutex::new(())),
@@ -194,6 +208,10 @@ impl Scheduler {
             .write_queue_recovery(auto_retry_interrupted, auto_resume_queue)?;
         self.emit_snapshot_changed();
         Ok((auto_retry_interrupted, auto_resume_queue))
+    }
+
+    pub(crate) fn update_holds_admissions(&self) -> bool {
+        self.update_drain.lock().map(|phase| *phase != UpdateDrain::Idle).unwrap_or(true)
     }
 
     pub fn has_active_encode(&self) -> bool {
@@ -656,6 +674,7 @@ impl Scheduler {
 
         // 4. Pause previously running or queued tabs on launch unless auto-resume is enabled
         let mut resumed_any_queue = false;
+        let update_resume = self.db.get_setting::<HashSet<String>>(UPDATE_RESUME_QUEUES).ok().flatten();
         for mut q in self.db.list_queues()? {
             if q.tab_type != TabType::Encode {
                 continue;
@@ -668,10 +687,18 @@ impl Scheduler {
             let has_unconsented_trash =
                 q.cleanup_policy == CleanupPolicy::TrashAfterEachFile && has_unconsented_waiting;
 
+            if update_resume.is_some() && q.is_paused {
+                continue; // This is the user's pause, not a pause made for the updater.
+            }
             if q.is_running || has_waiting_ready || was_interrupted_retried {
-                if auto_resume_queue
-                    && (q.is_running || !q.is_paused || was_interrupted_retried)
-                    && has_waiting_ready
+                let resume_after_update = update_resume.as_ref().is_some_and(|queues| queues.contains(&q.id))
+                    && q.is_running && !q.is_paused && !q.pause_after_current;
+                let allow_resume = if update_resume.is_some() {
+                    resume_after_update
+                } else {
+                    auto_resume_queue && (q.is_running || !q.is_paused || was_interrupted_retried)
+                };
+                if allow_resume && has_waiting_ready
                     && !has_unconsented_trash
                 {
                     q.is_running = true;
@@ -691,6 +718,9 @@ impl Scheduler {
                 }
                 let _ = self.db.upsert_queue(&q);
             }
+        }
+        if update_resume.is_some() {
+            let _ = self.db.delete_setting(UPDATE_RESUME_QUEUES);
         }
         if resumed_any_queue {
             self.wake_scheduler();

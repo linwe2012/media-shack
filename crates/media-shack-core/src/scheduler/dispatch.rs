@@ -66,10 +66,18 @@ impl Scheduler {
                 if active_now < sched.get_parallel_encode_limit() {
                     // Samples share the encode budget, but may use any free slot. Requiring
                     // complete idleness starves previews whenever another queue stays busy.
-                    let sample_req = sched.pending_sample.lock().ok().and_then(|mut g| g.take());
+                    let sample_req = sched.update_drain.lock().ok().and_then(|phase| {
+                        if *phase != super::UpdateDrain::Idle {
+                            return None;
+                        }
+                        let request = sched.pending_sample.lock().ok().and_then(|mut g| g.take())?;
+                        sched.update_sample_running.store(true, Ordering::Release);
+                        Some(request)
+                    });
                     if let Some(req) = sample_req {
                         idle_ticks = 0;
                         sched.execute_sample_request(req);
+                        sched.update_sample_running.store(false, Ordering::Release);
                         continue;
                     }
                 }
@@ -78,6 +86,10 @@ impl Scheduler {
                 while sched.active_workers.load(Ordering::Acquire)
                     < sched.get_parallel_encode_limit()
                 {
+                    let Ok(admissions) = sched.update_drain.lock() else { break };
+                    if *admissions != super::UpdateDrain::Idle {
+                        break;
+                    }
                     let Some((queue, job)) = sched.pick_next_job(&mut rr_cursor) else {
                         break;
                     };
@@ -98,6 +110,7 @@ impl Scheduler {
                         *g.entry(queue.id.clone()).or_insert(0) += 1;
                     }
                     sched.active_workers.fetch_add(1, Ordering::AcqRel);
+                    drop(admissions);
 
                     let sched_w = sched.clone();
                     let job_id = job.id.clone();
@@ -2106,6 +2119,9 @@ impl Scheduler {
 
         let mut any_fanned_out = false;
         for mut cand in candidates {
+            if self.update_holds_admissions() {
+                break;
+            }
             if cand.id == primary.id
                 || needs_coverage(&cand)
                 || in_flight_jobs.contains(&cand.id)
@@ -2134,9 +2150,16 @@ impl Scheduler {
                 continue;
             }
 
+            let Ok(admissions) = self.update_drain.lock() else { break };
+            if *admissions != super::UpdateDrain::Idle {
+                break;
+            }
             let Ok(Some(mut claimed)) = self.db.claim_job_for_dispatch(&cand.id) else {
                 continue;
             };
+            // This additional file is now admitted as part of the active
+            // primary worker. The updater still waits for that worker to exit.
+            drop(admissions);
             if let Some(ref mut fp) = claimed.source_fingerprint {
                 if fp.full_blake3.is_none() {
                     fp.full_blake3 = Some(cand_b3);
@@ -2771,16 +2794,23 @@ mod duplicate_reuse_tests {
         db.upsert_job(&dup_b).unwrap();
         db.upsert_job(&diff_c).unwrap();
 
-        sched.fan_out_duplicate_jobs(
-            &queue,
-            &primary,
-            &src_a,
-            encoded_payload.len() as u64,
-            true,
-            &primary_b3,
-            None,
-            None,
-        );
+        let fan_out = || {
+            sched.fan_out_duplicate_jobs(
+                &queue,
+                &primary,
+                &src_a,
+                encoded_payload.len() as u64,
+                true,
+                &primary_b3,
+                None,
+                None,
+            );
+        };
+        *sched.update_drain.lock().unwrap() = crate::scheduler::UpdateDrain::Waiting;
+        fan_out();
+        assert_eq!(db.get_job("job-b").unwrap().unwrap().status, JobStatus::Ready);
+        *sched.update_drain.lock().unwrap() = crate::scheduler::UpdateDrain::Idle;
+        fan_out();
 
         let after_b = db.get_job("job-b").unwrap().unwrap();
         assert_eq!(after_b.status, JobStatus::NeedsAttention);

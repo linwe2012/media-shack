@@ -249,6 +249,9 @@ impl AppService {
         if workers.contains_key(tab) {
             return Ok(());
         }
+        if self.scheduler.update_holds_admissions() {
+            return Err("Edit work cannot start while the app is updating.".into());
+        }
         let (svc, id, key) = (self.clone(), tab.to_owned(), tab.to_owned());
         let stop = Arc::new(AtomicBool::new(false));
         workers.insert(id.clone(), stop.clone());

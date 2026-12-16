@@ -66,7 +66,6 @@ impl SettingsView {
             update_result,
             updating,
             update_progress,
-            update_confirm_force,
             update_error,
             update_downloaded_path,
             auto_retry_interrupted,
@@ -80,7 +79,6 @@ impl SettingsView {
                 app.tasks_ui.update_result.clone(),
                 app.tasks_ui.updating,
                 app.tasks_ui.update_progress.clone(),
-                app.tasks_ui.update_confirm_force,
                 app.tasks_ui.update_error.clone(),
                 app.tasks_ui.update_downloaded_path.clone(),
                 app.meta
@@ -220,6 +218,7 @@ impl SettingsView {
                                     let prog = update_progress.clone();
                                     let btn_label = if updating {
                                         match prog.as_ref().map(|p| p.status.as_str()) {
+                                            Some("waiting_for_queue") => "Waiting for jobs…".to_string(),
                                             Some("installing") => "Restarting…".to_string(),
                                             Some("preparing") => "Preparing…".to_string(),
                                             _ => prog
@@ -233,8 +232,7 @@ impl SettingsView {
                                     } else {
                                         "Open Release".to_string()
                                     };
-                                    let dl_url_force = dl_url.clone();
-                                    let asset_name_force = asset_name.clone();
+                                    let waiting = prog.as_ref().is_some_and(|p| p.status == "waiting_for_queue");
                                     let dl_url_btn = dl_url.clone();
                                     let asset_name_btn = asset_name.clone();
                                     d.child(
@@ -261,29 +259,19 @@ impl SettingsView {
                                                             .flex()
                                                             .items_center()
                                                             .gap(px(6.0))
-                                                            .when(
-                                                                update_confirm_force
-                                                                    && has_asset
-                                                                    && !updating,
-                                                                |row| {
-                                                                    let u = dl_url_force.clone();
-                                                                    let a = asset_name_force.clone();
-                                                                    row.child(modal_btn(
-                                                                        "st-force-install-update",
-                                                                        "Pause Encodes & Update",
-                                                                        false,
-                                                                        self.app_listener_local(cx, move |this, _, _, cx| {
-                                                                            this.start_app_update_download(
-                                                                                u.clone(),
-                                                                                a.clone(),
-                                                                                expected_size,
-                                                                                true,
-                                                                                cx,
-                                                                            );
-                                                                        }),
-                                                                    ))
-                                                                },
-                                                            )
+                                                            .when(waiting, |row| {
+                                                                row.child(modal_btn(
+                                                                    "st-cancel-update-wait",
+                                                                    "Cancel Update",
+                                                                    false,
+                                                                    self.app_listener_local(cx, |this, _, _, cx| {
+                                                                        if let Err(err) = this.backend.service.cancel_update_wait() {
+                                                                            this.set_error(err);
+                                                                            cx.notify();
+                                                                        }
+                                                                    }),
+                                                                ))
+                                                            })
                                                             .child(modal_btn(
                                                                 "st-install-update",
                                                                 btn_label,
@@ -300,7 +288,6 @@ impl SettingsView {
                                                                         dl_url_btn.clone(),
                                                                         asset_name_btn.clone(),
                                                                         expected_size,
-                                                                        false,
                                                                         cx,
                                                                     );
                                                                 }),

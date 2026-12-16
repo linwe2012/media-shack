@@ -573,7 +573,8 @@ export function startPlatform() {
   const updatePillBtn = $("btn-update-pill");
   if (updatePillBtn) {
     updatePillBtn.addEventListener("click", () => {
-      startAppUpdate(true);
+      if (state.updateDownloading && state.updateProgress?.status === "waiting_for_queue") void cancelUpdateWait();
+      else void startAppUpdate(true);
     });
   }
 
@@ -2051,7 +2052,8 @@ export function startPlatform() {
     const busy = state.updateDownloading;
     pill.classList.toggle("hidden", !busy && !upd?.update_available);
     pill.classList.toggle("is-downloading", busy);
-    pill.disabled = busy || state.updateChecking;
+    const waiting = busy && state.updateProgress?.status === "waiting_for_queue";
+    pill.disabled = (busy && !waiting) || state.updateChecking;
 
     let label = "Update";
     const version = upd?.tag_name || (upd?.latest_version ? `v${upd.latest_version}` : "");
@@ -2065,6 +2067,10 @@ export function startPlatform() {
         case "checking":
           label = "Check…";
           detail = "Checking for the latest release…";
+          break;
+        case "waiting_for_queue":
+          label = "Waiting…";
+          detail = "Waiting for running jobs to finish before updating. Click to cancel.";
           break;
         case "ready":
           label = "Ready";
@@ -2138,37 +2144,21 @@ export function startPlatform() {
       syncUpdatePill();
       if (state.currentView === "settings") refreshSettingsCardUpdatesOnly();
 
-      const runInvoke = (forceQuitActive: boolean) => invoke("download_and_install_update", {
+      const res = await invoke<{ downloaded_path: string; message?: string }>("download_and_install_update", {
         assetUrl: target.asset_url,
         assetName: target.asset_name,
         autoLaunch: true,
         autoInstall,
-        forceQuitActive,
+        waitForRunningJobs: autoInstall,
       });
-
-      let res;
-      try {
-        res = await runInvoke(false);
-      } catch (err) {
-        const msg = String(err);
-        if (autoInstall && msg.toLowerCase().includes("currently running")) {
-          const ok = await confirmInAppModal(
-            "Install Update & Restart?",
-            "An encode or active queue is currently running. Pause active encodes and install the update & restart now?",
-            "Pause & Install",
-          );
-          if (!ok) {
-            state.updateError = msg;
-            return;
-          }
-          res = await runInvoke(true);
-        } else {
-          throw err;
-        }
-      }
       state.updateDownloadedPath = res.downloaded_path;
       if (res.message) state.updateStatusMessage = res.message;
     } catch (e) {
+      if (String(e).includes("Update canceled.")) {
+        state.updateProgress = null;
+        state.updateStatusMessage = String(e);
+        return;
+      }
       state.updateError = String(e);
       if (state.currentView !== "settings") {
         showToast(`Update failed: ${state.updateError}`, "err");
@@ -2720,6 +2710,16 @@ export function startPlatform() {
     applyTableFontSize();
   });
   onAppEvent("ms-settings-check-updates", () => runUpdateCheck({ silent: false }));
+  async function cancelUpdateWait() {
+    if (state.updateProgress?.status !== "waiting_for_queue") return;
+    try {
+      await invoke("cancel_update_wait");
+    } catch (e) {
+      showToast(String(e), "warn");
+    }
+  }
+  onAppEvent("ms-settings-cancel-update", () => { void cancelUpdateWait(); });
+
   onAppEvent("ms-settings-download-update", ({ autoInstall }) => {
     startAppUpdate(autoInstall);
   });

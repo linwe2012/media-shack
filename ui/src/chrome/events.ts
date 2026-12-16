@@ -66,6 +66,7 @@ export interface AppEventMap {
   "ms-settings-dev-sandbox": { enabled: boolean };
   "ms-settings-check-updates": void;
   "ms-settings-download-update": { autoInstall: boolean };
+  "ms-settings-cancel-update": undefined;
   "ms-settings-open-releases": void;
   "ms-settings-reveal-update": void;
   "ms-settings-open-tools": void;

@@ -408,7 +408,7 @@
       {#if canDownload}
         <button class="btn btn-primary btn-sm" type="button" disabled={settingsView.updateDownloading || settingsView.updateChecking} onclick={() => emit('ms-settings-download-update', { autoInstall: true })}>
           {#if settingsView.updateDownloading}
-            {progress?.status === 'installing' ? 'Restarting…' : progress?.status === 'preparing' ? 'Preparing…' : percent != null ? `Updating ${Math.round(percent)}%` : 'Updating…'}
+            {progress?.status === 'waiting_for_queue' ? 'Waiting for jobs…' : progress?.status === 'installing' ? 'Restarting…' : progress?.status === 'preparing' ? 'Preparing…' : percent != null ? `Updating ${Math.round(percent)}%` : 'Updating…'}
           {:else}Update &amp; Restart{/if}
         </button>
       {/if}
@@ -453,10 +453,14 @@
   {#if settingsView.updateDownloading && progress}
     <div style="margin-top:10px;">
       <div class="muted" style="font-size:12px;">
-        {#if progress.status === 'preparing'}Preparing update package for {update?.asset_name ?? ''}…
+        {#if progress.status === 'waiting_for_queue'}Running jobs will finish. Waiting jobs will continue after Media Shack restarts.
+        {:else if progress.status === 'preparing'}Preparing update package for {update?.asset_name ?? ''}…
         {:else if progress.status === 'installing'}Applying update and restarting Media Shack…
         {:else}Downloading {update?.asset_name ?? ''}: {formatBytes(progress.downloaded_bytes)}{#if progress.total_bytes} / {formatBytes(progress.total_bytes)}{/if}{#if percent != null} ({percent.toFixed(0)}%){/if}{/if}
       </div>
+      {#if progress.status === 'waiting_for_queue'}
+        <button type="button" class="btn btn-secondary btn-sm" onclick={() => emit('ms-settings-cancel-update')}>Cancel Update</button>
+      {/if}
       <ProgressBar
         pct={percent ?? 35}
         indeterminate={percent == null}

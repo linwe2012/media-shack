@@ -493,6 +493,10 @@ pub fn check_latest_release_for_product(
     })
 }
 
+pub(crate) fn is_trusted_update_asset_url(url: &str) -> bool {
+    url.starts_with(ALLOWED_DOWNLOAD_PREFIX)
+}
+
 fn download_asset_to_updates_dir<F>(
     app_data_dir: &Path,
     asset_url: &str,
@@ -502,7 +506,7 @@ fn download_asset_to_updates_dir<F>(
 where
     F: FnMut(UpdateDownloadProgress),
 {
-    if !asset_url.starts_with(ALLOWED_DOWNLOAD_PREFIX) {
+    if !is_trusted_update_asset_url(asset_url) {
         return Err("Refusing update download from untrusted URL.".to_string());
     }
 

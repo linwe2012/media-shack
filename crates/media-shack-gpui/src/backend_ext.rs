@@ -1952,13 +1952,13 @@ impl Backend {
         &self,
         download_url: &str,
         asset_name: &str,
-        force_quit_active: bool,
+        wait_for_running_jobs: bool,
         progress_slot: Arc<Mutex<Option<UpdateDownloadProgress>>>,
     ) -> Result<UpdateDownloadResult, String> {
         self.service.download_and_install_update(
             download_url,
             asset_name,
-            force_quit_active,
+            wait_for_running_jobs,
             progress_slot,
         )
     }
@@ -2463,7 +2463,7 @@ mod tests {
     }
 
     #[test]
-    fn download_and_install_update_guards_active_queues_and_pauses_when_forced() {
+    fn update_guard_does_not_pause_on_untrusted_installer() {
         let base = std::env::temp_dir().join(format!("ms-gpui-upd-test-{}", Uuid::new_v4()));
         let app_dir = base.join("app_data");
         let backend = Backend::new_for_test(app_dir.clone()).unwrap();
@@ -2509,12 +2509,9 @@ mod tests {
             .unwrap_err();
         assert!(err_untrusted.contains("untrusted"));
         let paused_q = backend.scheduler.db.get_queue(&q.id).unwrap().unwrap();
-        assert!(!paused_q.is_running);
-        assert!(paused_q.is_paused);
-        assert_eq!(
-            paused_q.waiting_reason.as_deref(),
-            Some("Paused for update")
-        );
+        assert!(paused_q.is_running);
+        assert!(!paused_q.is_paused);
+        assert_eq!(paused_q.waiting_reason, None);
 
         backend.release_instance_lock();
         let _ = std::fs::remove_dir_all(&base);

@@ -553,6 +553,7 @@ pub fn run() {
             commands::tab_move_by_tag,
             commands::check_for_updates,
             commands::download_and_install_update,
+            commands::cancel_update_wait,
             commands::open_external_url,
             commands::check_queue_preflight,
             commands::get_staged_output_info,

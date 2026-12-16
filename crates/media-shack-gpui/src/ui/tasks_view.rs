@@ -32,7 +32,6 @@ pub struct TasksUiState {
     pub update_progress: Option<UpdateDownloadProgress>,
     pub update_error: Option<String>,
     pub update_downloaded_path: Option<String>,
-    pub update_confirm_force: bool,
 }
 
 impl TasksUiState {

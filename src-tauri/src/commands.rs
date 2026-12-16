@@ -2068,7 +2068,8 @@ pub async fn download_and_install_update(
     asset_name: String,
     auto_launch: Option<bool>,
     auto_install: Option<bool>,
-    force_quit_active: Option<bool>,
+    force_quit_active: Option<bool>, // Legacy alias; no longer interrupts running jobs.
+    wait_for_running_jobs: Option<bool>,
 ) -> Result<crate::updater::UpdateDownloadResult, String> {
     let launch = auto_launch.unwrap_or(true);
     let self_install = auto_install.unwrap_or(launch);
@@ -2080,7 +2081,7 @@ pub async fn download_and_install_update(
             &asset_name,
             launch,
             self_install,
-            force_quit_active.unwrap_or(false),
+            wait_for_running_jobs.or(force_quit_active).unwrap_or(false),
             move |prog| {
                 let _ = app_emit.emit("update_download_progress", prog);
             },
@@ -2092,10 +2093,8 @@ pub async fn download_and_install_update(
     if res.requires_restart {
         let app_exit = app.clone();
         let instance_lock = state._instance_lock.clone();
-        let svc_exit = state.service.clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(200));
-            let _ = svc_exit.stop_for_quit();
             if let Ok(mut guard) = instance_lock.lock() {
                 let _ = guard.take();
             }
@@ -2104,6 +2103,11 @@ pub async fn download_and_install_update(
     }
 
     Ok(res)
+}
+
+#[tauri::command]
+pub fn cancel_update_wait(state: State<'_, AppState>) -> Result<(), String> {
+    state.service.cancel_update_wait()
 }
 
 #[tauri::command]

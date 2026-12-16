@@ -1344,7 +1344,6 @@ impl MediaShackApp {
         dl_url: String,
         asset_name: String,
         expected_size: Option<u64>,
-        force_quit_active: bool,
         cx: &mut Context<Self>,
     ) {
         if self.tasks_ui.updating {
@@ -1352,7 +1351,6 @@ impl MediaShackApp {
         }
         self.tasks_ui.updating = true;
         self.tasks_ui.update_error = None;
-        self.tasks_ui.update_confirm_force = false;
         self.tasks_ui.update_progress = Some(crate::updater::UpdateDownloadProgress {
             downloaded_bytes: 0,
             total_bytes: expected_size,
@@ -1416,7 +1414,7 @@ impl MediaShackApp {
                     let out = backend.download_and_install_update(
                         &dl_url,
                         &asset_name,
-                        force_quit_active,
+                        true, // Finish active encodes; never interrupt them for an update.
                         worker_slot,
                     );
                     worker_done.store(true, Ordering::Release);
@@ -1478,13 +1476,14 @@ impl MediaShackApp {
                 Err(err) => {
                     app.tasks_ui.updating = false;
                     app.tasks_ui.update_progress = None;
-                    if err.to_ascii_lowercase().contains("currently running") {
-                        app.tasks_ui.update_confirm_force = true;
+                    if err.starts_with("Update canceled.") {
+                        app.settings.set_banner(err);
+                    } else {
+                        if !app.settings.settings_open {
+                            app.set_error(err.clone());
+                        }
+                        app.tasks_ui.update_error = Some(err);
                     }
-                    if !app.settings.settings_open {
-                        app.set_error(err.clone());
-                    }
-                    app.tasks_ui.update_error = Some(err);
                     app.notify_settings_view(cx);
                     cx.notify();
                 }
