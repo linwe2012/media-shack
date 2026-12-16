@@ -176,9 +176,14 @@ impl MediaShackApp {
             entries.push(QueueRowMenuEntry::action("replace-orig", lbl, false));
         } else if job.status != JobStatus::Completed {
             if recoverable {
+                let resolve_label = if job.error_stage.as_deref() == Some("verification_override") {
+                    "Keep / Discard Output…"
+                } else {
+                    "Resolve Staged Output…"
+                };
                 entries.push(QueueRowMenuEntry::action(
                     "resolve",
-                    "Resolve Staged Output…",
+                    resolve_label,
                     false,
                 ));
             } else if matches!(

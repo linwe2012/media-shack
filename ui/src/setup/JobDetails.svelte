@@ -912,13 +912,13 @@
 
     {#if detail.recoverable}
       <div class="setup-card" style="border-color:rgba(245,158,11,0.45);background:rgba(245,158,11,0.07);">
-        <span class="setup-kicker">{job.error_stage === 'confirm_replace' ? 'Ready to Compare & Finalize' : job.error_stage === 'verification_override' ? 'Verification Warning — Ready to Override' : 'Staged Output Preserved'}</span>
+        <span class="setup-kicker">{job.error_stage === 'confirm_replace' ? 'Ready to Compare & Finalize' : job.error_stage === 'verification_override' ? 'Problematic Output — Keep Anyway?' : 'Staged Output Preserved'}</span>
         <div style="font-size:11.5px;line-height:1.4;margin-bottom:6px;">{job.error_message || 'Encoded output is saved and waiting for your decision.'}</div>
         {#if job.staged_path}
           <div class="mono muted" style="font-size:10px;word-break:break-all;margin-bottom:6px;">{job.staged_path}{job.staged_bytes ? ` (${formatBytes(job.staged_bytes)})` : ''}</div>
         {/if}
         <div class="inline-row" style="gap:6px;flex-wrap:wrap;">
-          <button type="button" id="jd-resolve-staged" class="btn btn-sm btn-primary" style:flex="1" onclick={detail.resolve}>Resolve / Save…</button>
+          <button type="button" id="jd-resolve-staged" class="btn btn-sm btn-primary" style:flex="1" onclick={detail.resolve}>{job.error_stage === 'verification_override' ? 'Keep / Save Output…' : 'Resolve / Save…'}</button>
           <button type="button" id="jd-reveal-staged" class="btn btn-sm btn-secondary" onclick={detail.reveal}>Reveal Staged</button>
         </div>
       </div>

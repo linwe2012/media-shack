@@ -1310,7 +1310,9 @@ impl Scheduler {
         }
 
         if let Some(reason) = verification_override_reason {
-            let message = format!("{reason}. Staged output preserved — inspect it and click Resolve / Save… to override and use it, or Discard.");
+            let message = format!(
+                "This output video may be problematic ({reason}). Do you still want to keep the output video? Inspect the staged file, then choose Keep / Save Output… to use it or Discard to remove it."
+            );
             job.status = JobStatus::NeedsAttention;
             job.cleanup_outcome = CleanupOutcome::Kept;
             job.full_decode_verified = false;

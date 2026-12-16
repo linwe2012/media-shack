@@ -1372,6 +1372,45 @@ impl MediaShackApp {
                     .into_any_element(),
                 );
             } else {
+            if let Some(job) = full_job.filter(|j| j.error_stage.as_deref() == Some("verification_override")) {
+                output_staging_btns.push(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .p(px(8.0))
+                        .rounded(px(6.0))
+                        .bg(Palette::warn_soft())
+                        .border_1()
+                        .border_color(Palette::warn().opacity(0.45))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(Palette::warn())
+                                .child(lucide_icon(IconName::TriangleAlert, 12.0, Palette::warn()))
+                                .child("Problematic Output — Keep Anyway?"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(Palette::text())
+                                .child(
+                                    job.error_message
+                                        .clone()
+                                        .unwrap_or_else(|| {
+                                            "This output video may be problematic. Do you still want to keep the output video?"
+                                                .into()
+                                        }),
+                                ),
+                        )
+                        .into_any_element(),
+                );
+            }
             let jid_pub = job_id.clone();
             let jid_rep = job_id.clone();
             let jid_kb = job_id.clone();
