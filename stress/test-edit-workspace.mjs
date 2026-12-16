@@ -14,6 +14,11 @@ const mock = (await readFile("stress/mock-tauri.js","utf8")).replace('    if (co
     const steps = window.__editSteps ||= {};
     const calls = window.__editCalls ||= [];
     if (command === "get_snapshot") return structuredClone(snapshot);
+    if (command === "playground_get_session") return null;
+    if (command === "playground_probe_source") {
+      return { path: args.sourcePath, name: args.sourcePath.split("/").pop(), duration_secs: 40,
+        width: 1280, height: 720, size_bytes: 1000, codec: "h264" };
+    }
     if (command === "edit_workspace_clips") return [...(clips[args.queueId] || [])];
     if (command === "edit_queue_steps") return structuredClone(steps[args.queueId] || []);
     if (command === "edit_forward_jobs") {
@@ -116,8 +121,26 @@ try {
     await drag(page.locator('[data-workspace-job="stress-000002"]:visible').first(),tab("queue-shared"));
     await page.getByRole("button",{name:"Add to Edit Queue",exact:true}).waitFor();
     assert.equal(await page.evaluate(()=>window.__editClips["queue-shared"].length),2);
+    await tab("queue-main").click();
+    const playgroundSource=page.locator('[data-workspace-job="stress-000003"]:visible').first();
+    await playgroundSource.waitFor();
+    const sourcePath=await playgroundSource.locator(".job-name").getAttribute("title");
+    const countBefore=await page.evaluate(()=>window.__editCalls.length);
+    await page.evaluate(({source,target})=>{
+      const dataTransfer=new DataTransfer();
+      source.dispatchEvent(new DragEvent("dragstart",{bubbles:true,cancelable:true,dataTransfer}));
+      source.dispatchEvent(new DragEvent("dragend",{bubbles:true,cancelable:true,dataTransfer}));
+      target.dispatchEvent(new DragEvent("drop",{bubbles:true,cancelable:true,dataTransfer}));
+    },{source:await playgroundSource.elementHandle(),target:await rail("playground").elementHandle()});
+    assert.equal(await rail("playground").getAttribute("aria-selected"),"false");
+    await drag(playgroundSource,rail("playground"));
+    const activated=page.locator(".pg-clip-pill-btn[aria-selected=true]");
+    await activated.waitFor();
+    assert.equal(await activated.getAttribute("title"),sourcePath);
+    assert.equal(await tab("queue-main").getAttribute("aria-selected"),"true");
+    assert.equal(await page.evaluate(()=>window.__editCalls.length),countBefore);
     assert.deepEqual(errors,[]);
-    console.log("Edit: empty, new/existing drop, exact source, keyboard, Rotate/Flip queue, Stop/Clear and Move passed",viewport);
+    console.log("Edit: empty, new/existing drop, exact source, keyboard, Rotate/Flip queue, Stop/Clear, Move, canceled and completed Playground drops passed",viewport);
     await page.close();
   }
 } finally { await browser.close(); }
