@@ -477,7 +477,7 @@ jobs:
 
   test:
     needs: plan
-    if: (github.event_name != 'workflow_dispatch' || (inputs.warm_windows_cache_only != true && inputs.warm_release_caches != true)) && !(github.event_name == 'push' && github.ref == 'refs/heads/main')
+    if: github.event_name != 'workflow_dispatch' || inputs.warm_windows_cache_only != true
     runs-on: ${{ needs.plan.outputs.macos_arm_runner }}
     steps:
       - name: Checkout repository

@@ -16,7 +16,7 @@ const SECOND: i64 = 1_000_000;
 const MAX_VIDEO_SAMPLES: usize = 4_000_000;
 const MAX_GAP_US: i64 = 2 * SECOND;
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Interruption {
     pub message: String,
     // An observed interior gap is not a clean result. Only a separate copy
