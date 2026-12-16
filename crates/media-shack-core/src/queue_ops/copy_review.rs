@@ -29,6 +29,7 @@ pub struct CopyReviewRow {
     pub path: String,
     pub replace_blocked: Option<String>,
     pub delete_blocked: Option<String>,
+    pub replacement_path: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -43,6 +44,7 @@ pub struct CopyActionResult {
     pub disposition: CopyDisposition,
     pub error: Option<String>,
     pub backup_path: Option<String>,
+    pub replacement_path: Option<String>,
 }
 
 pub(crate) struct CopyReviewSnapshot {
@@ -84,6 +86,14 @@ fn exact_hash(path: &Path, expected: &SourceFingerprint) -> Result<String, Strin
     Ok(hash)
 }
 
+fn replacement_path(path: &Path, encoded_extension: &str) -> PathBuf {
+    if path.extension().and_then(|e| e.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case(encoded_extension)) {
+        path.to_owned()
+    } else {
+        path.with_extension(encoded_extension)
+    }
+}
+
 fn show_row(
     sched: &Scheduler,
     jobs: &[crate::models::JobRecord],
@@ -101,18 +111,20 @@ fn show_row(
         find_blocking_job_reference(jobs, Some(job_id), None, p, Some(fp), false, None)
     };
     let replace_blocked = blocked.clone().or_else(|| {
-        let extension = p.extension().and_then(|e| e.to_str()).unwrap_or("");
-        if extension.eq_ignore_ascii_case(encoded_extension) {
-            None
-        } else {
-            Some("The encoded container needs a different extension. Save it separately.".into())
+        let destination = replacement_path(p, encoded_extension);
+        match std::fs::symlink_metadata(&destination) {
+            Ok(_) if destination != p => Some("Another file already exists at the replacement path.".into()),
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => Some("The replacement destination could not be checked.".into()),
+            _ => None,
         }
     });
     let delete_blocked = blocked.or_else(|| match destination_capabilities(p) {
         Ok(caps) if caps.supports_trash => None,
         _ => Some("Recoverable Trash is unavailable for this path.".into()),
     });
-    Ok(CopyReviewRow { path: path.to_string(), replace_blocked, delete_blocked })
+    let destination = replacement_path(p, encoded_extension);
+    let replacement_path = (destination != p).then(|| destination.to_string_lossy().into_owned());
+    Ok(CopyReviewRow { path: path.to_string(), replace_blocked, delete_blocked, replacement_path })
 }
 
 fn matching_paths(
@@ -268,8 +280,9 @@ pub(crate) fn apply(
                     {
                         return Err("Output copy could not be verified; original kept.".into());
                     }
+                    let destination = replacement_path(path, owner.recipe.container.ext());
                     fault_tolerant_replace_impl(
-                        &output, path, path, copied.size_bytes, Some(expected), false, true,
+                        &output, path, &destination, copied.size_bytes, Some(expected), false, true,
                         Some(&copied), None, true,
                     )
                 }
@@ -277,11 +290,13 @@ pub(crate) fn apply(
         })();
         match outcome {
             Ok(path) => results.push(CopyActionResult {
-                path: choice.path, disposition: choice.disposition, error: None,
+                path: choice.path.clone(), disposition: choice.disposition, error: None,
                 backup_path: path.map(|p| p.to_string_lossy().into_owned()),
+                replacement_path: matches!(choice.disposition, CopyDisposition::Replace)
+                    .then(|| replacement_path(Path::new(&choice.path), owner.recipe.container.ext()).to_string_lossy().into_owned()),
             }),
             Err(error) => results.push(CopyActionResult {
-                path: choice.path, disposition: choice.disposition, error: Some(error), backup_path: None,
+                path: choice.path, disposition: choice.disposition, error: Some(error), backup_path: None, replacement_path: None,
             }),
         }
     }

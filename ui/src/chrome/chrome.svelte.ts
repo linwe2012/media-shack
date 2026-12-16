@@ -233,11 +233,12 @@ export type CopyDisposition = "keep" | "replace" | "delete";
 export interface CopyChoice { path: string; disposition: CopyDisposition }
 export interface CopyReview {
   token: string;
-  rows: { path: string; replace_blocked: string | null; delete_blocked: string | null }[];
+  rows: { path: string; replace_blocked: string | null; delete_blocked: string | null; replacement_path?: string | null }[];
 }
 export interface CopyActionResult extends CopyChoice {
   error: string | null;
   backup_path: string | null;
+  replacement_path?: string | null;
 }
 
 export interface ResolveStagedModalState {

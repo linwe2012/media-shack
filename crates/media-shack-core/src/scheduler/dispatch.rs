@@ -2677,6 +2677,47 @@ mod duplicate_reuse_tests {
     }
 
     #[test]
+    fn copy_review_replaces_two_exact_paths_from_one_encode() {
+        use crate::queue_ops::copy_review::{apply, prepare, CopyChoice, CopyDisposition};
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let sched = Scheduler::new(db.clone());
+        let queue = db.list_queues().unwrap().remove(0);
+        let original = b"original match";
+        let encoded = b"new encode";
+        let a = dir.path().join("a.mp4");
+        let b = dir.path().join("b.mkv");
+        let c = dir.path().join("c.mkv");
+        let published = dir.path().join("encoded.mkv");
+        for path in [&a, &b, &c] { std::fs::write(path, original).unwrap(); }
+        std::fs::write(&published, encoded).unwrap();
+        let mut primary = make_job(&queue.id, "a", 0, &a, &published, OutputMode::TemplateFolder, JobStatus::Completed);
+        primary.output_bytes = Some(encoded.len() as u64);
+        primary.output_fingerprint = capture_file_identity(&published).ok();
+        let mut owner = make_job(&queue.id, "b", 1, &b, &b, OutputMode::ReplaceOriginal, JobStatus::Probing);
+        let untouched = make_job(&queue.id, "c", 2, &c, &c, OutputMode::ReplaceOriginal, JobStatus::Listed);
+        for job in [&primary, &owner, &untouched] { db.upsert_job(job).unwrap(); }
+        assert!(sched.try_reuse_completed_duplicate_encode(&queue, &mut owner, None, None));
+
+        let (view, saved) = prepare(&sched, "b").unwrap().unwrap();
+        assert_eq!(view.rows.len(), 3);
+        assert!(view.rows.iter().all(|row| row.replace_blocked.is_none()));
+        let results = apply(&sched, saved, &view.token, vec![
+            CopyChoice { path: a.to_string_lossy().into_owned(), disposition: CopyDisposition::Replace },
+            CopyChoice { path: c.to_string_lossy().into_owned(), disposition: CopyDisposition::Replace },
+        ]).unwrap();
+        assert!(results.iter().all(|r| r.error.is_none()), "{results:?}");
+        assert_eq!(std::fs::read(results[0].backup_path.as_deref().unwrap()).unwrap(), original);
+        assert_eq!(std::fs::read(results[1].backup_path.as_deref().unwrap()).unwrap(), original);
+        assert!(!a.exists(), "old extension retired after its backup was secured");
+        assert_eq!(std::fs::read(a.with_extension("mkv")).unwrap(), encoded);
+        assert_eq!(std::fs::read(&b).unwrap(), original);
+        assert_eq!(std::fs::read(&c).unwrap(), encoded);
+        let owner = db.get_job("b").unwrap().unwrap();
+        assert_eq!(std::fs::read(owner.staged_path.unwrap()).unwrap(), encoded);
+    }
+
+    #[test]
     fn fan_out_preserves_protected_duplicate_without_overwriting() {
         let dir = std::env::temp_dir().join(format!("ms-dup-protect-{}", Uuid::new_v4()));
         let dir_a = dir.join("a");

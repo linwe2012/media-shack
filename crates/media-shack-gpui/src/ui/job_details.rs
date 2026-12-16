@@ -305,7 +305,7 @@ impl MediaShackApp {
     fn render_copy_review(&self, job_id: &str, cx: &mut Context<Self>) -> AnyElement {
         let panel = self.transcode.copy_review.as_ref().filter(|p| p.job_id == job_id);
         let mut section = div().w_full().min_w_0().flex().flex_col().gap(px(5.0))
-            .child(div().text_xs().child("Replace keeps a backup. Delete moves only the selected original to Trash."));
+            .child(div().text_xs().child("Replace keeps a backup. Delete moves the original to Trash."));
         if let Some(panel) = panel {
             if let Some(error) = &panel.error {
                 section = section.child(div().text_xs().text_color(Palette::muted()).child(error.clone()));
@@ -344,6 +344,9 @@ impl MediaShackApp {
                     }
                     let mut item = div().min_w_0().flex().flex_col().gap(px(2.0))
                         .child(div().text_xs().child(row.path.clone())).child(buttons);
+                    if let Some(path) = row.replacement_path.as_ref().filter(|_| row.replace_blocked.is_none()) {
+                        item = item.child(div().text_xs().text_color(Palette::muted()).child(format!("New file: {path}")));
+                    }
                     if let Some(reason) = &row.replace_blocked {
                         item = item.child(div().text_xs().text_color(Palette::muted()).child(format!("Replace: {reason}")));
                     }

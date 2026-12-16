@@ -648,7 +648,9 @@ pub(crate) fn fault_tolerant_replace_impl(
     }
 
     let use_trash_for_source = prefer_trash && !keep_backup;
-    let move_source_aside = (!use_trash_for_source && same_path) || (!keep_backup && !prefer_trash);
+    let move_source_aside = (!use_trash_for_source && same_path)
+        || (!keep_backup && !prefer_trash)
+        || (exact_path && keep_backup);
     let mut orig_backup: Option<PathBuf> = None;
     let prev_backup: Option<PathBuf> = None;
 

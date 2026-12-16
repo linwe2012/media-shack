@@ -36,6 +36,7 @@
 </script>
 
 <div>
+  {#if !model.copyReview && !model.copyReviewError}
   <div class="banner-card warn" style="margin-bottom:10px;">
     <span style="font-size:12px;"><strong>{model.errorMessage}</strong></span>
   </div>
@@ -80,10 +81,11 @@
     </div>
   </div>
 
+  {/if}
   {#if model.copyReview || model.copyReviewError}
     <div class="resolve-card">
       <div class="setup-kicker">Review Matching Copies</div>
-      <p>Other paths stay untouched. Replace keeps a backup; Delete moves only the selected original to Trash.</p>
+      <p>Replace keeps a backup. Delete moves the original to Trash.</p>
       {#if model.copyReviewError || applyError}
         <p role="alert">{model.copyReviewError || applyError}</p>
       {:else if outcomes}
@@ -99,6 +101,7 @@
           {#each model.copyReview.rows as row (row.path)}
             <label style="display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:8px;margin:6px 0">
               <span style="overflow-wrap:anywhere"><code>{row.path}</code>
+                {#if row.replacement_path && !row.replace_blocked}<small style="display:block">New file: {row.replacement_path}</small>{/if}
                 {#if row.replace_blocked}<small style="display:block">Replace: {row.replace_blocked}</small>{/if}
                 {#if row.delete_blocked}<small style="display:block">Delete: {row.delete_blocked}</small>{/if}
               </span>
@@ -115,8 +118,14 @@
           {busy ? "Applying…" : "Apply choices"}
         </button>
       {/if}
-      <button type="button" class="btn btn-sm btn-secondary" disabled={busy || !model.stagedExists}
-        onclick={() => run("publish_no_replace", true)}>Save encoded output separately…</button>
+      <div class="inline-row" style="gap:8px;flex-wrap:wrap">
+        <button type="button" class="btn btn-sm btn-secondary" disabled={busy || !(model.stagedExists || model.targetExists)}
+          onclick={model.onCompare}>Compare</button>
+        {#if model.stagedExists}
+          <button type="button" class="btn btn-sm btn-secondary" disabled={busy}
+            onclick={() => run("publish_no_replace", true)}>Save encoded output separately…</button>
+        {/if}
+      </div>
     </div>
   {:else}
   <div class="resolve-card">
