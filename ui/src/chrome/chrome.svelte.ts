@@ -470,6 +470,7 @@ interface ChromeState {
   emptyWorkspace: EmptyWorkspaceView | null;
   workspaceLoad: { queueName: string; error: string | null; retry: () => void } | null;
   messageCenterOpen: boolean;
+  replaceIssue: { message: string; retry: () => void } | null;
   workspaceRefreshIssue: { message: string; retry: () => void } | null;
   toasts: Toast[];
   messages: MessageEntry[];
@@ -536,6 +537,7 @@ export const chromeState: ChromeState = $state({
     cpuUsagePct: null,
   },
   messageCenterOpen: false,
+  replaceIssue: null,
   workspaceRefreshIssue: null,
   toasts: [],
   messages: [],

@@ -1841,8 +1841,8 @@ impl AppService {
         review_token: Option<&str>,
         verify: impl Fn(&crate::queue_ops::OutputRemovalProgress) + Sync,
     ) -> Result<JobRecord, String> {
-        self.replace_original_with_backup_preference(
-            job_id, permanent_delete, keep_backup, review_token, None, verify,
+        self.replace_with_disposition(
+            job_id, permanent_delete, keep_backup, review_token, None, verify, false,
         )
     }
 
@@ -1855,6 +1855,20 @@ impl AppService {
         backup_scope: Option<&crate::models::ReplaceBackupRequest>,
         verify: impl Fn(&crate::queue_ops::OutputRemovalProgress) + Sync,
     ) -> Result<JobRecord, String> {
+        self.replace_with_disposition(job_id, permanent_delete, keep_backup, review_token,
+            backup_scope, verify, true)
+    }
+
+    fn replace_with_disposition(
+        &self,
+        job_id: &str,
+        permanent_delete: bool,
+        keep_backup: bool,
+        review_token: Option<&str>,
+        backup_scope: Option<&crate::models::ReplaceBackupRequest>,
+        verify: impl Fn(&crate::queue_ops::OutputRemovalProgress) + Sync,
+        direct: bool,
+    ) -> Result<JobRecord, String> {
         let tracker = crate::queue_ops::RemovalTracker::new(1, &verify);
         tracker.stage("Waiting for file cleanup…");
         let _guard = self.scheduler.cleanup_lock.lock();
@@ -1865,7 +1879,7 @@ impl AppService {
         }
         tracker.begin_item(1);
         let (_, ffprobe_opt) = self.tool_paths();
-        let job = crate::queue_ops::replace_original_with_progress(
+        let job = crate::queue_ops::replace_selected_output_with_progress(
             &self.scheduler.db,
             job_id,
             ffprobe_opt.as_deref(),
@@ -1874,6 +1888,7 @@ impl AppService {
             review_token,
             Some(&tracker),
             backup_scope,
+            direct,
         )?;
         if let Some(scope) = backup_scope.filter(|scope| scope.remember) {
             use crate::models::ReplacePermanentConfirmation::{Permanently, Session, Share};

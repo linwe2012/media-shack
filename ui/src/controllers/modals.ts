@@ -1421,24 +1421,15 @@ export function createModalsController(ctx: AppContext): ModalsController {
     backupScope: { key: string; larger: boolean; remember: boolean; permanent_confirmation?: "once" | "session" | "permanently" | "share" } | null = null,
   ): Promise<boolean> {
     try {
-      await withFileVerification(ctx, [job.id], async progressRequestId => {
-        await releaseActiveVideoHandles();
-        return ctx.invoke("replace_original_with_completed_output", {
-          jobId: job.id, permanentDelete, keepBackup, reviewToken, progressRequestId, backupScope,
-        });
-      }, { label: "Replacing " + srcName });
+      chromeState.replaceIssue = null;
+      await releaseActiveVideoHandles();
+      await ctx.invoke("replace_original_with_completed_output", {
+        jobId: job.id, permanentDelete, keepBackup, reviewToken, backupScope,
+      });
       ctx.bumpJobPoster(job.id);
       ctx.setEncodeRowsCache(null);
       ctx.bgBuffersByQueue.delete(job.queue_id);
       await ctx.refreshSnapshot();
-      showToast(
-        keepBackup
-          ? `Replaced original "${srcName}" with "${destName}" (backup kept).`
-          : permanentDelete
-            ? `Replaced original "${srcName}" with "${destName}" (original permanently deleted).`
-            : `Replaced original "${srcName}" with "${destName}" (original moved to Trash).`,
-        "success",
-      );
       return false;
     } catch (err) {
       const changedShare = String(err).startsWith("REPLACE_SHARE_REVIEW:");
@@ -1518,12 +1509,10 @@ export function createModalsController(ctx: AppContext): ModalsController {
         );
         return true;
       }
-      showToast(sanitizeReplaceError(err), "warn", {
-        label: "Retry",
-        onClick: () => {
-          void executeReplaceOriginalWithCompletedJob(job, srcName, destName, permanentDelete, keepBackup, reviewToken, backupScope);
-        },
-      });
+      chromeState.replaceIssue = {
+        message: sanitizeReplaceError(err),
+        retry: () => { void replaceOriginalWithCompletedJob(job); },
+      };
       return false;
     }
   }

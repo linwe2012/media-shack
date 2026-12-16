@@ -369,6 +369,14 @@
       <div id="window-controls-slot" class="window-controls-slot" data-tauri-decorum-tb></div>
     </header>
 
+    {#if chromeState.replaceIssue}
+      <div class="workspace-refresh-notice" role="status">
+        <span class="truncate" title={chromeState.replaceIssue.message}>{chromeState.replaceIssue.message}</span>
+        <button type="button" class="btn btn-secondary btn-sm" onclick={chromeState.replaceIssue.retry}>Retry</button>
+        <button type="button" class="btn btn-secondary btn-sm" onclick={() => { chromeState.replaceIssue = null; }}>Dismiss</button>
+      </div>
+    {/if}
+
     {#if chromeState.workspaceRefreshIssue}
       <div class="workspace-refresh-notice" role="alert">
         <span class="truncate" title={chromeState.workspaceRefreshIssue.message}>Could not refresh the workspace. Showing the last loaded data.</span>

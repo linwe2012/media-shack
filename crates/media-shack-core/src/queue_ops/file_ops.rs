@@ -923,6 +923,21 @@ pub(crate) fn replace_original_with_progress(
     progress: Option<&RemovalTracker<'_>>,
     backup_scope: Option<&crate::models::ReplaceBackupRequest>,
 ) -> Result<JobRecord, String> {
+    replace_selected_output_with_progress(db, job_id, ffprobe_path, permanent_delete, keep_backup,
+        review_token, progress, backup_scope, false)
+}
+
+pub(crate) fn replace_selected_output_with_progress(
+    db: &Database,
+    job_id: &str,
+    ffprobe_path: Option<&Path>,
+    permanent_delete: bool,
+    keep_backup: bool,
+    review_token: Option<&str>,
+    progress: Option<&RemovalTracker<'_>>,
+    backup_scope: Option<&crate::models::ReplaceBackupRequest>,
+    direct: bool,
+) -> Result<JobRecord, String> {
     let mut job = db
         .get_job(job_id)?
         .ok_or_else(|| "Job not found.".to_string())?;
@@ -934,16 +949,17 @@ pub(crate) fn replace_original_with_progress(
     if src_p == cur_out_p {
         return Err("This output has already replaced the original file.".to_string());
     }
-    if crate::verify::needs_coverage(&job) {
-        if let Some(p) = progress {
-            p.stage("Checking moving-video coverage…");
-        }
-        crate::verify::require_existing_coverage(&job, ffprobe_path, &cur_out_p)?;
-    }
+    // Replace is an explicit choice of the current file. Coverage belongs
+    // to encoding and automatic cleanup, never this interactive operation.
     let old_src_fp = job.source_fingerprint.clone();
-    let original_quick_only = keep_backup && job.source_fingerprint.as_ref().is_some_and(|saved|
-        saved.sampled_blake3.is_none() && saved.full_blake3.is_none());
-    let live_src_fp = if original_quick_only {
+    let missing = direct && matches!(std::fs::symlink_metadata(&src_p),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        && src_p.parent().is_some_and(Path::is_dir);
+    let original_quick_only = direct || (keep_backup && job.source_fingerprint.as_ref().is_some_and(|saved|
+        saved.sampled_blake3.is_none() && saved.full_blake3.is_none()));
+    let live_src_fp = if missing {
+        old_src_fp.clone().ok_or_else(|| "Original folder is available but the target was never recorded.".to_string())
+    } else if original_quick_only {
         // The saved record contains only a head/tail quick hash. For an
         // explicitly recoverable replacement, an unmatched additional
         // sample of this original cannot add historical evidence.
@@ -1016,11 +1032,17 @@ pub(crate) fn replace_original_with_progress(
         ));
     }
 
-    // The original is still the destructive target. Its protections do not change.
+    // Never turn a stale or protected selection into accidental data loss.
+    // Keep the original in this case instead of presenting a second dialog.
+    let protected = !missing && is_file_protected(db, Some(&src_p), Some(&live_src_fp))?;
+    let keep_backup = keep_backup || (direct && !missing && (protected ||
+        old_src_fp.as_ref().is_some_and(|old| !old.head_hash.is_empty() &&
+            (old.head_hash != live_src_fp.head_hash || old.size_bytes != live_src_fp.size_bytes))));
     let mut review_reasons = Vec::new();
-    if is_file_protected(db, Some(&src_p), Some(&live_src_fp))? {
+    if !direct && protected {
         review_reasons.push("Original source file is protected".to_string());
     }
+    if !direct {
     if let Some(reason) = replace_quick_review(
         "Original source", job.source_fingerprint.as_ref(), Some(job.input_bytes), &live_src_fp,
     ) {
@@ -1048,6 +1070,7 @@ pub(crate) fn replace_original_with_progress(
         }
     }
 
+    }
     // A review is scoped to this target, this disposition, and the selected
     // output at the moment of that choice. Never follow an earlier approval
     // to a different path occupant. No output bytes are read to build a token.
@@ -1062,6 +1085,7 @@ pub(crate) fn replace_original_with_progress(
         )
     };
     let review_current = || {
+        if direct { return "The move was interrupted. The original was kept.".to_string(); }
         let current = match inspect_output() {
             Ok(current) => current,
             Err(error) => return error,
@@ -1077,8 +1101,8 @@ pub(crate) fn replace_original_with_progress(
         )
     };
     let approval = review_token.map(str::trim).filter(|token| !token.is_empty());
-    let use_current = approval.is_some_and(|token| token == token_for(&current_output, true));
-    if !use_current {
+    let use_current = !direct && approval.is_some_and(|token| token == token_for(&current_output, true));
+    if !direct && !use_current {
         if !review_reasons.is_empty() {
             let expected_token = token_for(&current_output, false);
             if approval != Some(expected_token.as_str()) {
@@ -1091,7 +1115,7 @@ pub(crate) fn replace_original_with_progress(
         }
     }
 
-    if let Some(scope) = backup_scope {
+    if let Some(scope) = backup_scope.filter(|_| !missing && !(direct && keep_backup)) {
         let live_scope = destination_capabilities(&src_p).ok().and_then(|caps| caps.replace_backup);
         let is_larger = out_bytes > live_src_fp.size_bytes;
         let same_scope = live_scope.is_some_and(|live| live.key == scope.key);
@@ -1121,14 +1145,28 @@ pub(crate) fn replace_original_with_progress(
     };
     let selected = crate::platform::SelectedOutput {
         live: &current_output,
+        direct,
         reviewed: use_current,
         review_current: &review_current,
         staged: &staged,
     };
-    let preserved_source_backup = crate::platform::fault_tolerant_replace_file_with_staged_check(
-        &cur_out_p, &src_p, &replace_dest, out_bytes, Some(&live_src_fp),
-        prefer_trash, keep_backup, None, Some(&selected),
-    )?;
+    let preserved_source_backup = if missing {
+        // A previous interrupted move may have left an unnamed backup.
+        // Never guess which backup it was, or overwrite a new occupant.
+        if cur_out_p != replace_dest {
+            match publish_staged_file(&cur_out_p, &replace_dest, true) {
+                PublishOutcome::Published => {}
+                PublishOutcome::DestinationExists => return Err("Destination already exists.".into()),
+                PublishOutcome::Error(e) => return Err(e),
+            }
+        }
+        None
+    } else {
+        crate::platform::fault_tolerant_replace_file_with_staged_check(
+            &cur_out_p, &src_p, &replace_dest, out_bytes, Some(&live_src_fp),
+            prefer_trash, keep_backup, None, Some(&selected),
+        )?
+    };
 
     let now = Utc::now().timestamp();
     if let Some(p) = progress {
@@ -1183,7 +1221,9 @@ pub(crate) fn replace_original_with_progress(
     job.plan = None;
     job.output_bytes = Some(out_bytes);
     job.output_fingerprint = new_out_fp.clone();
-    job.status_reason = Some(if keep_backup {
+    job.status_reason = Some(if missing {
+        format!("Saved output at {}", replace_dest.display())
+    } else if keep_backup {
         format!(
             "Replaced {} with {}; original kept at {}",
             src_p.display(),

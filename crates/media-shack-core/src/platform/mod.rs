@@ -497,6 +497,7 @@ pub fn fault_tolerant_replace_file(
 /// Only a direct manual Replace may select the current completed output.
 /// Automatic, staged recovery and exact-copy actions still require their receipts.
 pub(crate) struct SelectedOutput<'a> {
+    pub direct: bool,
     pub live: &'a common::FileStatIdentity,
     pub reviewed: bool,
     pub review_current: &'a dyn Fn() -> String,
@@ -544,11 +545,12 @@ pub(crate) fn fault_tolerant_replace_impl(
     // A user may explicitly approve a changed or remounted original at
     // preflight. That approval follows the observed live file, never the
     // next occupant. Staging can take minutes and can run progress callbacks.
+    let direct = selected_output.is_some_and(|s| s.direct);
     let bind_live_target = exact_path || expected_source_fp.is_some();
     if bind_live_target {
         let expected = expected_source_fp.ok_or("Reviewed original has no recorded identity.")?;
         if (exact_path && expected.link_count != 1)
-            || expected.volume_id.is_empty() || expected.file_id.is_empty()
+            || (!direct && (expected.volume_id.is_empty() || expected.file_id.is_empty()))
         {
             return Err("The reviewed original does not have a unique physical identity.".into());
         }
@@ -557,6 +559,11 @@ pub(crate) fn fault_tolerant_replace_impl(
         }
     }
     let matches_original = |expected: &SourceFingerprint, actual: &SourceFingerprint| {
+        // SMB and external volumes can assign a different file ID and
+        // timestamp when moving the same file to a private backup.
+        if direct {
+            return expected.size_bytes == actual.size_bytes && expected.head_hash == actual.head_hash;
+        }
         (!bind_live_target || (expected.volume_id == actual.volume_id
             && expected.file_id == actual.file_id && actual.link_count == expected.link_count))
             && replacement_identity_matches(expected, actual)
@@ -614,7 +621,7 @@ pub(crate) fn fault_tolerant_replace_impl(
         if expected_staged_fp.is_some() || exact_path || expected_source_fp.is_none() {
             return Err("Invalid manual replacement scope.".into());
         }
-        if !selected.matches(&capture_file_stat_identity(staged_path)?) {
+        if !direct && !selected.matches(&capture_file_stat_identity(staged_path)?) {
             return Err((selected.review_current)());
         }
     }
@@ -652,7 +659,9 @@ pub(crate) fn fault_tolerant_replace_impl(
     if let Some(selected) = selected_output {
         (selected.staged)();
         let private = capture_file_stat_identity(&tmp_new);
-        let still_selected = if moved_from_staged {
+        let still_selected = if direct {
+            true
+        } else if moved_from_staged {
             private.as_ref().is_ok_and(|st| selected.matches(st))
         } else {
             capture_file_stat_identity(staged_path).is_ok_and(|st| selected.matches(&st))
@@ -708,7 +717,7 @@ pub(crate) fn fault_tolerant_replace_impl(
         })
     };
     if let Some(expected) = expected_source_fp {
-        if !still_current(source_path, expected) {
+        if !direct && !still_current(source_path, expected) {
             // If someone also occupied the encoded path, never roll back
             // over them. Report the retained private copy instead.
             if moved_from_staged {
@@ -781,7 +790,7 @@ pub(crate) fn fault_tolerant_replace_impl(
                 "Cannot move original aside before replacing: {e}. Staged output preserved."
             ));
         }
-        if let Some(expected) = expected_source_fp {
+        if let Some(expected) = expected_source_fp.filter(|_| !direct) {
             let matches = capture_file_identity(&bak)
                 .is_ok_and(|actual| matches_original(expected, &actual));
             if !matches {
@@ -793,7 +802,7 @@ pub(crate) fn fault_tolerant_replace_impl(
                     }
                 }
                 restore_staged(moved_from_staged);
-                return Err("Original identity changed while being moved aside; backup was preserved.".into());
+                return Err("Automatic publication stopped; the previous file was kept.".into());
             }
         }
         orig_backup = Some(bak);
@@ -848,6 +857,7 @@ pub(crate) fn fault_tolerant_replace_impl(
     let final_ok = match verified_output.as_ref() {
         Some(expected) => still_current(final_path, expected),
         None => match current_staged.as_ref() {
+            Some(_) if direct => std::fs::metadata(final_path).is_ok_and(|m| m.is_file() && m.len() == staged_len),
             Some(expected) => capture_file_stat_identity(final_path).is_ok_and(|st| {
                 st.file_id == expected.file_id && st.volume_id == expected.volume_id
                     && st.size_bytes == expected.size_bytes && st.link_count == expected.link_count
@@ -928,6 +938,7 @@ pub(crate) fn fault_tolerant_replace_impl(
             let matches = capture_file_identity(&bak)
                 .is_ok_and(|actual| matches_original(expected, &actual));
             if !matches {
+                if direct { return Ok(Some(bak)); }
                 return Err(format!(
                     "Replacement published at {}, but original identity changed; preserved backup at {}.",
                     final_path.display(), bak.display()

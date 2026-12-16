@@ -302,7 +302,6 @@ impl MediaShackApp {
             return;
         }
         self.release_inline_preview_handles();
-        self.set_status(format!("Replacing original \"{src_name}\"…"));
         cx.notify();
         let backend = self.backend.clone();
         let jid = job_id.to_string();
@@ -310,11 +309,6 @@ impl MediaShackApp {
         let name = src_name.to_string();
         let review_token_bg = review_token;
         let backup_scope_bg = backup_scope.clone();
-        let progress_id = uuid::Uuid::new_v4();
-        self.transcode.file_verifications.insert(
-            progress_id, (format!("Replacing {src_name}"), None),
-        );
-        let tx = Self::watch_output_removal(progress_id, cx);
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
@@ -325,12 +319,11 @@ impl MediaShackApp {
                         keep_backup,
                         review_token_bg.as_deref(),
                         backup_scope_bg.as_ref(),
-                        |p| { let _ = tx.send(p.clone()); },
+                        |_| {},
                     )
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                app.transcode.file_verifications.remove(&progress_id);
                 app.transcode.replace_in_flight_sources.remove(&lock_key);
                 match res {
                     Ok(updated_job) => {
@@ -340,16 +333,6 @@ impl MediaShackApp {
                         if close_detail {
                             app.transcode.detail_job_id = None;
                         }
-                        let action = if keep_backup {
-                            "backup kept"
-                        } else if permanent_delete {
-                            "permanently deleted"
-                        } else {
-                            "moved to Trash"
-                        };
-                        app.set_status(format!(
-                            "Replaced original \"{name}\" with encoded output (original {action})."
-                        ));
                         app.reload_meta_only(cx);
                         app.ensure_tab_rows_loaded(&updated_job.queue_id, true, cx);
                     }
