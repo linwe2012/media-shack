@@ -246,6 +246,9 @@ pub fn execute_single_job_resolution(
             if !staged_p.is_file() {
                 return Err(format!("Staged output file missing: {staged_str}"));
             }
+            if exact_path_review.is_some_and(|saved| final_dest != Path::new(&saved.final_path)) {
+                return Err("Replacement destination differs from the recorded review. Use Keep Both to save elsewhere.".into());
+            }
             let out_bytes = std::fs::metadata(staged_p).map(|m| m.len()).unwrap_or(0);
             let src_p = Path::new(&job.source_path);
             let prefer_trash = if keep_original_backup {
@@ -274,7 +277,7 @@ pub fn execute_single_job_resolution(
             if is_file_protected(&sched.db, Some(src_p), src_fp_check.as_ref())? {
                 return Err("Original source file is protected and cannot be replaced.".to_string());
             }
-            let bak_opt = fault_tolerant_replace_file(
+            let bak_opt = crate::platform::fault_tolerant_replace_impl(
                 staged_p,
                 src_p,
                 &final_dest,
@@ -282,6 +285,9 @@ pub fn execute_single_job_resolution(
                 src_fp_check.as_ref(),
                 prefer_trash,
                 keep_original_backup,
+                None,
+                None,
+                exact_path_review.is_some(),
             )?;
             if let Some(ref it) = intent {
                 let _ = sched.db.update_publish_intent_state(

@@ -506,6 +506,39 @@ pub(crate) fn fault_tolerant_replace_file_with_staged_check(
     expected_staged_fp: Option<&SourceFingerprint>,
     staged_read: Option<&(dyn Fn(u64, u64) + Sync)>,
 ) -> Result<Option<PathBuf>, String> {
+    fault_tolerant_replace_impl(
+        staged_path, source_path, final_path, expected_staged_bytes, expected_source_fp,
+        prefer_trash, keep_backup, expected_staged_fp, staged_read, false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fault_tolerant_replace_impl(
+    staged_path: &Path,
+    source_path: &Path,
+    final_path: &Path,
+    expected_staged_bytes: u64,
+    expected_source_fp: Option<&SourceFingerprint>,
+    prefer_trash: bool,
+    keep_backup: bool,
+    expected_staged_fp: Option<&SourceFingerprint>,
+    staged_read: Option<&(dyn Fn(u64, u64) + Sync)>,
+    exact_path: bool,
+) -> Result<Option<PathBuf>, String> {
+    if exact_path {
+        let expected = expected_source_fp.ok_or("Reviewed original has no recorded identity.")?;
+        if expected.link_count != 1 || expected.volume_id.is_empty() || expected.file_id.is_empty() {
+            return Err("The reviewed original does not have a unique physical identity.".into());
+        }
+        if !path_exists_no_follow(source_path)? {
+            return Err("The reviewed original is no longer present at that exact path.".into());
+        }
+    }
+    let matches_original = |expected: &SourceFingerprint, actual: &SourceFingerprint| {
+        (!exact_path || (expected.volume_id == actual.volume_id
+            && expected.file_id == actual.file_id && actual.link_count == 1))
+            && replacement_identity_matches(expected, actual)
+    };
     let dest_parent = final_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -545,7 +578,7 @@ pub(crate) fn fault_tolerant_replace_file_with_staged_check(
         if let Some(expected) = expected_source_fp {
             let actual = capture_file_identity(source_path)
                 .map_err(|e| format!("Cannot verify original before replacement: {e}"))?;
-            if !replacement_identity_matches(expected, &actual) {
+            if !matches_original(expected, &actual) {
                 return Err("Original identity changed before replacement; no files were removed.".into());
             }
         }
@@ -569,7 +602,11 @@ pub(crate) fn fault_tolerant_replace_file_with_staged_check(
             if staged_is_final && path_exists_no_follow(staged_path).unwrap_or(true) {
                 return;
             }
-            let _ = rename_with_sharing_retry(&tmp_new, staged_path);
+            if exact_path {
+                let _ = atomic_publish_no_replace(&tmp_new, staged_path);
+            } else {
+                let _ = rename_with_sharing_retry(&tmp_new, staged_path);
+            }
         } else {
             let _ = remove_file_with_sharing_retry(&tmp_new);
         }
@@ -622,7 +659,7 @@ pub(crate) fn fault_tolerant_replace_file_with_staged_check(
         let fp = match capture_file_identity(source_path) {
             Ok(actual) => {
                 if let Some(expected) = expected_source_fp {
-                    if !replacement_identity_matches(expected, &actual) {
+                    if !matches_original(expected, &actual) {
                         restore_staged(moved_from_staged);
                         return Err(
                             "Original identity changed before moving to Trash; no files were removed."
@@ -658,10 +695,14 @@ pub(crate) fn fault_tolerant_replace_file_with_staged_check(
         }
         if let Some(expected) = expected_source_fp {
             let matches = capture_file_identity(&bak)
-                .is_ok_and(|actual| replacement_identity_matches(expected, &actual));
+                .is_ok_and(|actual| matches_original(expected, &actual));
             if !matches {
                 if !path_exists_no_follow(source_path).unwrap_or(true) {
-                    let _ = rename_with_sharing_retry(&bak, source_path);
+                    if exact_path {
+                        let _ = atomic_publish_no_replace(&bak, source_path);
+                    } else {
+                        let _ = rename_with_sharing_retry(&bak, source_path);
+                    }
                 }
                 restore_staged(moved_from_staged);
                 return Err("Original identity changed while being moved aside; backup was preserved.".into());
@@ -671,7 +712,11 @@ pub(crate) fn fault_tolerant_replace_file_with_staged_check(
     }
     if !same_path && path_exists_no_follow(final_path).unwrap_or(false) {
         if let Some(ref b) = orig_backup {
-            let _ = rename_with_sharing_retry(b, source_path);
+            if exact_path {
+                let _ = atomic_publish_no_replace(b, source_path);
+            } else {
+                let _ = rename_with_sharing_retry(b, source_path);
+            }
         }
         restore_staged(moved_from_staged);
         return Err(format!(
@@ -682,9 +727,22 @@ pub(crate) fn fault_tolerant_replace_file_with_staged_check(
     }
 
     // Move staged tmp_new into final_path
-    if let Err(e) = rename_with_sharing_retry(&tmp_new, final_path) {
+    let publish_result = if exact_path {
+        match atomic_publish_no_replace(&tmp_new, final_path) {
+            PublishOutcome::Published => Ok(()),
+            PublishOutcome::DestinationExists => Err("Target path is already occupied".to_string()),
+            PublishOutcome::Error(err) => Err(err),
+        }
+    } else {
+        rename_with_sharing_retry(&tmp_new, final_path).map_err(|err| err.to_string())
+    };
+    if let Err(e) = publish_result {
         if let Some(ref b) = orig_backup {
-            let _ = rename_with_sharing_retry(b, source_path);
+            if exact_path {
+                let _ = atomic_publish_no_replace(b, source_path);
+            } else {
+                let _ = rename_with_sharing_retry(b, source_path);
+            }
         }
         if let Some(ref pb) = prev_backup {
             let _ = rename_with_sharing_retry(pb, final_path);
@@ -700,6 +758,12 @@ pub(crate) fn fault_tolerant_replace_file_with_staged_check(
     let final_ok = std::fs::metadata(final_path).map(|m| m.len()).ok() == Some(staged_len);
     if !final_ok {
         let failed_tmp = dest_parent.join(format!(".ffq-failed-{}.tmp", uuid::Uuid::new_v4()));
+        if exact_path {
+            return Err(format!(
+                "Could not verify output at '{}'. No further files were removed; check the preserved original or backup.",
+                final_path.display()
+            ));
+        }
         let _ = std::fs::rename(final_path, &failed_tmp);
         if let Some(ref b) = orig_backup {
             let _ = std::fs::rename(b, source_path);
@@ -758,7 +822,7 @@ pub(crate) fn fault_tolerant_replace_file_with_staged_check(
     if let Some(bak) = orig_backup {
         if let Some(expected) = expected_source_fp {
             let matches = capture_file_identity(&bak)
-                .is_ok_and(|actual| replacement_identity_matches(expected, &actual));
+                .is_ok_and(|actual| matches_original(expected, &actual));
             if !matches {
                 return Err(format!(
                     "Replacement published at {}, but original identity changed; preserved backup at {}.",
@@ -778,7 +842,7 @@ pub(crate) fn fault_tolerant_replace_file_with_staged_check(
             let fp = match capture_file_identity(source_path) {
                 Ok(actual) => {
                     if let Some(expected) = expected_source_fp {
-                        if !replacement_identity_matches(expected, &actual) {
+                        if !matches_original(expected, &actual) {
                             return Err(format!(
                                 "Replacement succeeded at {}, but original identity changed before moving to Trash (original kept safely).",
                                 final_path.display()
@@ -1156,6 +1220,29 @@ mod mount_tests {
         assert_eq!(std::fs::read(&src).unwrap(), b"original-content");
         assert_eq!(std::fs::read(&staged).unwrap(), changed);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn exact_path_replace_refuses_another_inode_with_identical_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("original.mkv");
+        let twin = dir.path().join("other-location.mkv");
+        let stage = dir.path().join("encoded.stage");
+        std::fs::write(&original, b"original").unwrap();
+        std::fs::write(&twin, b"original").unwrap();
+        std::fs::write(&stage, b"encoded").unwrap();
+        let expected = super::capture_file_identity(&original).unwrap();
+        let recorded = std::fs::metadata(&original).unwrap().modified().unwrap();
+        std::fs::File::options().write(true).open(&twin).unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(recorded)).unwrap();
+        let err = super::fault_tolerant_replace_impl(
+            &stage, &twin, &twin, 7, Some(&expected), false, true, None, None, true,
+        )
+        .unwrap_err();
+        assert!(err.contains("identity changed"), "{err}");
+        assert_eq!(std::fs::read(original).unwrap(), b"original");
+        assert_eq!(std::fs::read(twin).unwrap(), b"original");
+        assert_eq!(std::fs::read(stage).unwrap(), b"encoded");
     }
 
     #[test]
