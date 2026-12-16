@@ -109,13 +109,24 @@ pub fn execute_single_job_resolution(
         .ok_or_else(|| "Job not found".to_string())?;
     let intent = sched.db.get_latest_publish_intent_for_job(job_id)?;
 
-    if intent.as_ref().is_some_and(|saved| saved.state == "awaiting_exact_path_review")
-        && matches!(action, "confirm_delete_original" | "mark_completed_manual")
-    {
+    let exact_path_review = intent.as_ref().filter(|saved| saved.state == "awaiting_exact_path_review");
+    if exact_path_review.is_some() && matches!(action, "confirm_delete_original" | "mark_completed_manual") {
         return Err("This reused output is still staged. No original was removed.".to_string());
     }
 
     let staged_str = recorded_staged_path(&job, intent.as_ref());
+    if let Some(saved) = exact_path_review.filter(|_| action != "discard_staged") {
+        let stage = staged_str.as_deref().map(Path::new).ok_or("Missing reused encoded output.")?;
+        if job.status != JobStatus::NeedsAttention || stage != Path::new(&saved.staged_path) {
+            return Err("Reused output is no longer available for review.".to_string());
+        }
+        let actual = capture_file_identity(stage)?;
+        if saved.staged_file_id != actual.file_id || saved.staged_volume_id != actual.volume_id
+            || saved.staged_size != actual.size_bytes || saved.staged_head_hash.as_ref() != Some(&actual.head_hash)
+        {
+            return Err("Reused encoded output changed since staging. No original was replaced.".to_string());
+        }
+    }
     if action == "discard_staged" {
         if matches!(
             job.status,

@@ -2229,6 +2229,13 @@ impl Scheduler {
             return false;
         }
 
+        // Publishing a non-destructive reused output is useful, but must
+        // not kick off per-file automatic Trash for that separate original.
+        if job.output_mode != OutputMode::ReplaceOriginal
+            && job.cleanup_policy == CleanupPolicy::TrashAfterEachFile
+        {
+            job.cleanup_policy = CleanupPolicy::ReviewAfterCompletion;
+        }
         job.status = JobStatus::Publishing;
         job.encode_elapsed_secs = Some(0.0);
         job.updated_at = Utc::now().timestamp();
@@ -2691,12 +2698,16 @@ mod duplicate_reuse_tests {
             OutputMode::TemplateFolder,
             JobStatus::Probing,
         );
+        late_dup.cleanup_policy = CleanupPolicy::TrashAfterEachFile;
         db.upsert_job(&primary).unwrap();
         db.upsert_job(&late_dup).unwrap();
 
         assert!(sched.try_reuse_completed_duplicate_encode(&queue, &mut late_dup, None, None));
         let after = db.get_job("job-2").unwrap().unwrap();
         assert_eq!(after.status, JobStatus::Completed);
+        assert_eq!(after.cleanup_policy, CleanupPolicy::ReviewAfterCompletion);
+        assert_eq!(after.cleanup_outcome, CleanupOutcome::Pending);
+        assert_eq!(std::fs::read(&src_b).unwrap(), same_payload);
         assert_eq!(
             after.status_reason.as_deref(),
             Some("Reused encode from one.mp4")
