@@ -905,6 +905,33 @@ pub fn mark_volume_offline_state(
     Ok(())
 }
 
+// A missing path is authoritative only while its original filesystem is
+// reachable. Stop on any access error other than NotFound; a mount stub or a
+// differently mounted replacement must not count as the original device.
+pub(crate) fn missing_on_volume(path: &Path, expected_volume: &str) -> bool {
+    let display = normalize_display_path(path);
+    if crate::platform::extract_external_mount_root(&display)
+        .is_some_and(|(mount, _)| !crate::platform::is_mount_root_online(&mount))
+        || !std::fs::symlink_metadata(path)
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+    {
+        return false;
+    }
+    for parent in path.ancestors().skip(1) {
+        match std::fs::symlink_metadata(parent) {
+            Ok(meta) => {
+                return meta.is_dir()
+                    && std::fs::read_dir(parent).is_ok()
+                    && disk_space_for_path(parent)
+                        .is_ok_and(|volume| volume.volume_id == expected_volume);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
 /// Scan a registered library root incrementally.
 /// Preserves identities across renames/moves/hard-links, distinguishes metadata-only vs content changes,
 /// and marks vanished paths offline without deleting catalog metadata.
@@ -920,22 +947,29 @@ pub fn scan_library_root(
     let root = get_library_root(db, root_id)?
         .ok_or_else(|| format!("Library root not found: {root_id}"))?;
     let root_path = to_long_fs_path(Path::new(&root.path));
-    if !root_path.exists() {
-        return Err(format!(
-            "Library root is currently offline or missing: {}",
-            root.path
-        ));
-    }
     if let Some((mount_root, _)) = crate::platform::extract_external_mount_root(&root.path) {
         if !crate::platform::is_mount_root_online(&mount_root) {
-            return Err(format!(
-                "Library root volume is unmounted (stub directory only): {}",
-                root.path
-            ));
+            return Err(format!("Folder device or share is unavailable: {}", root.path));
         }
     }
-
-    let scan_volume = disk_space_for_path(&root_path).ok();
+    let meta = match std::fs::symlink_metadata(&root_path) {
+        Ok(meta) if meta.is_file() || meta.is_dir() => Some(meta),
+        Ok(_) => return Err(format!("Cannot scan this folder location: {}", root.path)),
+        Err(err)
+            if err.kind() == std::io::ErrorKind::NotFound
+                && root.volume_id.as_deref()
+                    .is_some_and(|volume| missing_on_volume(&root_path, volume)) =>
+        {
+            None
+        }
+        Err(err) => return Err(format!("Cannot access folder {}: {err}", root.path)),
+    };
+    let scan_volume = meta.as_ref().and_then(|_| disk_space_for_path(&root_path).ok());
+    if let (Some(expected), Some(volume)) = (&root.volume_id, &scan_volume) {
+        if *expected != volume.volume_id {
+            return Err(format!("The original folder device or share is unavailable: {}", root.path));
+        }
+    }
     if let Some(vs) = &scan_volume {
         let now = Utc::now().timestamp();
         upsert_volume_record(
@@ -965,13 +999,11 @@ pub fn scan_library_root(
     let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
     let mut skipped_files = 0usize;
 
-    let meta = std::fs::symlink_metadata(&root_path)
-        .map_err(|e| format!("Cannot access root {}: {e}", root.path))?;
-    if meta.is_file() {
+    if meta.as_ref().is_some_and(|meta| meta.is_file()) {
         if is_supported_catalog_media(&root_path) && is_blocked_input_path(&root_path).is_none() {
             discovered_paths.push(root_path.clone());
         }
-    } else if meta.is_dir() {
+    } else if meta.is_some() {
         walk_catalog_dir(
             &root_path,
             root.recursive,
@@ -1275,13 +1307,17 @@ pub fn scan_library_root(
     let mut marked_offline = 0usize;
     let mut retired_file_keys = Vec::new();
     if !cancel_flag.load(Ordering::Relaxed) && skipped_files == 0 {
-        let root_still_available = std::fs::symlink_metadata(&root_path).is_ok_and(|end| {
-            (meta.is_dir() && end.is_dir()) || (meta.is_file() && end.is_file())
-        }) && scan_volume.as_ref().is_some_and(|start| {
-            disk_space_for_path(&root_path).is_ok_and(|end| start.volume_id == end.volume_id)
-        }) && crate::platform::extract_external_mount_root(&root.path)
-            .is_none_or(|(mount_root, _)| crate::platform::is_mount_root_online(&mount_root));
-        if !root_still_available {
+        let root_can_reconcile = if let Some(meta) = &meta {
+            std::fs::symlink_metadata(&root_path).is_ok_and(|end| {
+                (meta.is_dir() && end.is_dir()) || (meta.is_file() && end.is_file())
+            }) && scan_volume.as_ref().is_some_and(|start| {
+                disk_space_for_path(&root_path).is_ok_and(|end| start.volume_id == end.volume_id)
+            }) && crate::platform::extract_external_mount_root(&root.path)
+                .is_none_or(|(mount_root, _)| crate::platform::is_mount_root_online(&mount_root))
+        } else {
+            root.volume_id.as_deref().is_some_and(|volume| missing_on_volume(&root_path, volume))
+        };
+        if !root_can_reconcile {
             skipped_files += 1;
         }
     }
@@ -1289,12 +1325,12 @@ pub fn scan_library_root(
         let mut conn = db.lock_conn()?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         let mut stmt = tx.prepare(
-            "SELECT fl.location_id, fl.file_key, fl.path, mf.asset_id
+            "SELECT fl.location_id, fl.file_key, fl.path, mf.asset_id, mf.volume_id
              FROM file_locations fl JOIN media_files mf ON fl.file_key = mf.file_key
              WHERE fl.root_id = ?1 AND fl.is_current = 1",
         ).map_err(|e| e.to_string())?;
-        let existing_locs: Vec<(String, String, String, String)> = stmt
-            .query_map(params![root_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        let existing_locs: Vec<(String, String, String, String, String)> = stmt
+            .query_map(params![root_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
             .map_err(|e| e.to_string())?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
@@ -1302,7 +1338,7 @@ pub fn scan_library_root(
 
         let mut affected_assets = HashSet::new();
         let mut affected_files = HashSet::new();
-        for (loc_id, fkey, old_path, asset_id) in existing_locs {
+        for (loc_id, fkey, old_path, asset_id, volume_id) in existing_locs {
             if cancel_flag.load(Ordering::Relaxed) {
                 break;
             }
@@ -1313,10 +1349,10 @@ pub fn scan_library_root(
             let Ok(relative) = Path::new(&old_path).strip_prefix(&root.path) else {
                 continue;
             };
-            if !root.recursive && relative.components().count() > 1 {
+            if meta.is_some() && !root.recursive && relative.components().count() > 1 {
                 continue;
             }
-            if Path::new(&old_path).ancestors()
+            if meta.is_some() && Path::new(&old_path).ancestors()
                 .take_while(|ancestor| *ancestor != Path::new(&root.path))
                 .any(|ancestor| {
                     (!root.include_hidden && is_hidden_entry(ancestor))
@@ -1326,11 +1362,7 @@ pub fn scan_library_root(
             {
                 continue;
             }
-            if crate::platform::extract_external_mount_root(&old_path)
-                .is_some_and(|(mount_root, _)| !crate::platform::is_mount_root_online(&mount_root))
-                || !std::fs::symlink_metadata(&path)
-                    .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
-            {
+            if !missing_on_volume(&path, &volume_id) {
                 continue;
             }
             tx.execute(
@@ -1841,22 +1873,13 @@ fn upsert_scanned_file_tx(
                 .map_err(|e| e.to_string())?;
             drop(stmt);
 
-            let mut is_hard_link_extra = false;
-            for (old_loc_id, old_p) in old_locs {
-                if old_p != norm_path {
-                    if to_long_fs_path(Path::new(&old_p)).exists() {
-                        // Old path still exists on disk => hard link!
-                        is_hard_link_extra = true;
-                    } else {
-                        // Old path gone => file was moved or renamed!
-                        tx.execute(
-                            "UPDATE file_locations SET is_current = 0, is_online = 0 WHERE location_id = ?1",
-                            params![old_loc_id],
-                        )
-                        .map_err(|e| e.to_string())?;
-                    }
-                }
-            }
+            // Do not retire another pathname on the strength of discovery
+            // alone. The authoritative sweep of its own root will confirm
+            // absence; it might still exist on an inaccessible mount.
+            let is_hard_link_extra = old_locs.iter().any(|(_, old_path)| {
+                old_path != norm_path
+                    && !missing_on_volume(&to_long_fs_path(Path::new(old_path)), &fp.volume_id)
+            });
 
             let new_loc_id = Uuid::new_v4().to_string();
             tx.execute(
@@ -1882,70 +1905,10 @@ fn upsert_scanned_file_tx(
         }
     }
 
-    // 3. Fallback identity match for offline/moved files with identical size + head_tail fingerprint
-    let moved_offline: Option<(String, String, i32)> = tx
-        .query_row(
-            "SELECT mf.file_key, mf.asset_id, mf.analysis_level
-             FROM media_files mf
-             WHERE mf.size_bytes = ?1 AND mf.head_hash = ?2 AND mf.is_online = 0
-             LIMIT 1",
-            params![fp.size_bytes as i64, fp.head_hash],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?;
+    // Matching bytes alone do not identify a move. A new copy can have the
+    // same content as an indexed file on a disconnected share.
 
-    if let Some((fkey, asset_id, level)) = moved_offline {
-        // Verify old path truly no longer exists before rebinding
-        let old_exists = {
-            let mut stmt = tx
-                .prepare("SELECT path FROM file_locations WHERE file_key = ?1 AND is_current = 1")
-                .map_err(|e| e.to_string())?;
-            let paths: Vec<String> = stmt
-                .query_map(params![fkey], |r| r.get(0))
-                .map_err(|e| e.to_string())?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| e.to_string())?;
-            paths
-                .into_iter()
-                .any(|p| to_long_fs_path(Path::new(&p)).exists())
-        };
-        if !old_exists {
-            tx.execute(
-                "UPDATE file_locations SET is_current = 0, is_online = 0 WHERE file_key = ?1",
-                params![fkey],
-            )
-            .map_err(|e| e.to_string())?;
-            let new_loc_id = Uuid::new_v4().to_string();
-            tx.execute(
-                "INSERT INTO file_locations (
-                    location_id, file_key, root_id, path, filename, parent_dir, extension,
-                    is_current, is_online, first_seen_at, last_seen_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, 1, ?8, ?8)",
-                params![new_loc_id, fkey, root_id, norm_path, filename, parent_dir, ext, now],
-            )
-            .map_err(|e| e.to_string())?;
-            tx.execute(
-                "UPDATE media_files SET volume_id = ?1, os_file_id = ?2, mtime_ns = ?3,
-                        link_count = ?4, is_online = 1, last_seen_at = ?5, updated_at = ?5
-                 WHERE file_key = ?6",
-                params![
-                    fp.volume_id,
-                    fp.file_id,
-                    fp.mtime_ns,
-                    fp.link_count as i64,
-                    now,
-                    fkey
-                ],
-            )
-            .map_err(|e| e.to_string())?;
-            refresh_fts_row_tx(tx, &asset_id)?;
-            *moved_or_renamed += 1;
-            return Ok((fkey, level < 1));
-        }
-    }
-
-    // 4. New logical media asset + physical media file + current location
+    // 3. New logical media asset + physical media file + current location
     let asset_id = Uuid::new_v4().to_string();
     let file_key = Uuid::new_v4().to_string();
     let loc_id = Uuid::new_v4().to_string();
@@ -2990,9 +2953,13 @@ pub fn get_catalog_stats(db: &Database) -> Result<CatalogStats, String> {
         .query_row("SELECT COUNT(*) FROM tags", [], |r| r.get::<_, i64>(0))
         .map_err(|e| e.to_string())? as usize;
     let duplicate_edges: usize = conn
-        .query_row("SELECT COUNT(*) FROM similarity_edges", [], |r| {
-            r.get::<_, i64>(0)
-        })
+        .query_row(
+            "SELECT COUNT(*) FROM similarity_edges se WHERE se.review_status != 'dismissed'
+             AND EXISTS (SELECT 1 FROM file_locations WHERE file_key = se.file_key_a AND is_current = 1)
+             AND EXISTS (SELECT 1 FROM file_locations WHERE file_key = se.file_key_b AND is_current = 1)",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
         .map_err(|e| e.to_string())? as usize;
 
     Ok(CatalogStats {
@@ -3215,8 +3182,40 @@ mod tests {
         std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(result.unwrap().skipped_files > 0);
         std::fs::rename(&dir, scratch.path().join("offline")).unwrap();
-        assert!(scan().is_err());
+        db.lock_conn().unwrap().execute(
+            "UPDATE library_roots SET volume_id = 'synthetic-unavailable-device' WHERE id = ?1",
+            params![root.id],
+        ).unwrap();
+        assert!(scan().is_err(), "the reachable parent is not the original device");
         assert_eq!(query_catalog(&db, &CatalogFilter::default()).unwrap().total_count, 1);
+    }
+
+    #[test]
+    fn catalog_rescan_retires_deleted_nested_and_attached_folders() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root_path = scratch.path().join("root");
+        let nested = root_path.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let keep = root_path.join("keep.mp4");
+        std::fs::write(&keep, b"synthetic").unwrap();
+        std::fs::write(nested.join("gone.mp4"), b"synthetic copy").unwrap();
+        let db = Database::in_memory().unwrap();
+        let root = add_library_root(&db, &root_path, None, true, vec![], false, 0).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let scan = || scan_library_root(&db, &root.id, None, Some(0), &cancel, None).unwrap();
+        let live_count = || query_catalog(&db, &CatalogFilter::default()).unwrap().total_count;
+        scan();
+        assert_eq!(live_count(), 2);
+        std::fs::remove_dir_all(&nested).unwrap();
+        assert_eq!(scan().retired_file_keys.len(), 1);
+        assert_eq!(live_count(), 1);
+        assert!(keep.exists());
+        std::fs::remove_dir_all(&root_path).unwrap();
+        assert_eq!(scan().retired_file_keys.len(), 1);
+        assert_eq!(live_count(), 0);
+        assert_eq!(db.lock_conn().unwrap().query_row(
+            "SELECT COUNT(*) FROM file_locations WHERE is_current = 0", [], |row| row.get::<_,i64>(0)
+        ).unwrap(), 2);
     }
 
     fn temp_catalog_dir(tag: &str) -> PathBuf {

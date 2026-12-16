@@ -169,6 +169,25 @@ fn collect_unvisited_nested_unavailable_roots(
     }
 }
 
+fn confirmed_missing_queue_root(path: &Path, jobs: &[JobRecord]) -> bool {
+    let fs_path = crate::catalog::to_long_fs_path(path);
+    if !std::fs::symlink_metadata(&fs_path)
+        .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+    {
+        return false;
+    }
+    let mut matching = jobs.iter().filter(|job| Path::new(&job.source_path).starts_with(path));
+    let Some(volume) = matching.next().and_then(|job| job.source_fingerprint.as_ref())
+        .map(|fp| fp.volume_id.as_str()) else { return false };
+    matching.all(|job| job.source_fingerprint.as_ref().is_some_and(|fp| fp.volume_id == volume))
+        && crate::catalog::missing_on_volume(&fs_path, volume)
+}
+
+fn queue_root_mount_online(path: &Path) -> bool {
+    crate::platform::extract_external_mount_root(&crate::catalog::normalize_display_path(path))
+        .is_none_or(|(mount, _)| crate::platform::is_mount_root_online(&mount))
+}
+
 fn resolve_tab_rescan_roots_with_unavailable(
     db: &crate::db::Database,
     queue_id: &str,
@@ -184,14 +203,16 @@ fn resolve_tab_rescan_roots_with_unavailable(
     let mut nested_unavailable: Vec<PathBuf> = Vec::new();
     if let Some(rp) = scoped_root {
         let p = PathBuf::from(rp);
-        if p.is_dir() {
+        if queue_root_mount_online(&p) && p.is_dir() {
             dedup_roots.push(p);
-        } else if p.is_file() {
+        } else if queue_root_mount_online(&p) && p.is_file() {
             if let Some(parent) = p.parent().filter(|parent| parent.is_dir()) {
                 dedup_roots.push(parent.to_path_buf());
             } else {
                 unavailable_roots.push(p);
             }
+        } else if confirmed_missing_queue_root(&p, existing_jobs) {
+            dedup_roots.push(p);
         } else {
             unavailable_roots.push(p);
         }
@@ -236,14 +257,14 @@ fn resolve_tab_rescan_roots_with_unavailable(
     let mut roots: Vec<PathBuf> = Vec::new();
     let mut missing: Vec<PathBuf> = Vec::new();
     if let Some(p) = fallback_source {
-        if p.is_dir() {
+        if queue_root_mount_online(&p) && p.is_dir() {
             roots.push(p);
         } else {
             missing.push(p);
         }
     } else {
         for p in candidate_roots {
-            if p.is_dir() {
+            if queue_root_mount_online(&p) && p.is_dir() {
                 roots.push(p.to_path_buf());
             } else {
                 missing.push(p.to_path_buf());
@@ -264,7 +285,11 @@ fn resolve_tab_rescan_roots_with_unavailable(
 
     missing.sort_by(|a, b| a.components().count().cmp(&b.components().count()).then_with(|| a.cmp(b)));
     for r in missing {
-        if dedup_roots.iter().any(|anc| r.starts_with(anc)) {
+        if confirmed_missing_queue_root(&r, existing_jobs) {
+            if !recursive_import || !dedup_roots.iter().any(|anc| r.starts_with(anc)) {
+                dedup_roots.push(r);
+            }
+        } else if dedup_roots.iter().any(|anc| r.starts_with(anc)) {
             if !nested_unavailable.iter().any(|anc| r.starts_with(anc)) {
                 nested_unavailable.push(r);
             }
@@ -458,6 +483,7 @@ pub fn enqueue_background_probes(
                             }
                             continue;
                         }
+                        let expected_status = job.status.clone();
                         let src = PathBuf::from(&job.source_path);
                         let fname = src
                             .file_name()
@@ -530,15 +556,17 @@ pub fn enqueue_background_probes(
                             job.error_message = Some("ffprobe not configured yet.".to_string());
                         }
                         job.updated_at = Utc::now().timestamp();
-                        let _ = sched_ref.db.upsert_job(&job);
+                        let saved = sched_ref.db.write_background_probe(&job, expected_status).unwrap_or(false);
                         done_count.fetch_add(1, Ordering::Relaxed);
                         if let Ok(mut set) = active_probe_set().lock() {
                             set.remove(jid);
                         }
-                        sched_ref.emit_event(
-                            "job_stats_updated",
-                            serde_json::json!({ "job": job }),
-                        );
+                        if saved {
+                            sched_ref.emit_event(
+                                "job_stats_updated",
+                                serde_json::json!({ "job": job }),
+                            );
+                        }
                     });
                 }
             });
@@ -1472,6 +1500,9 @@ impl AppService {
             active: true,
         });
         for (root_idx, root) in dedup_roots.iter().enumerate() {
+            if confirmed_missing_queue_root(root, &existing_jobs) {
+                continue;
+            }
             let mut stack = vec![root.clone()];
             while let Some(dir) = stack.pop() {
                 let dir_str = dir.to_string_lossy().to_string();
@@ -1985,6 +2016,13 @@ impl AppService {
             let mut unchanged_dirs = 0usize;
 
             for root_dir in &dedup_roots {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    return Err("Rescan canceled.".to_string());
+                }
+                if confirmed_missing_queue_root(root_dir, &existing_rows) {
+                    scanned_dirs += 1; // The attached folder was checked and is gone.
+                    continue;
+                }
                 let mut stack = vec![root_dir.clone()];
                 while let Some(dir) = stack.pop() {
                     if cancel_flag.load(Ordering::Relaxed) {

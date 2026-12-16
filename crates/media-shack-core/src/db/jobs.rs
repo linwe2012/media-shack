@@ -1527,6 +1527,35 @@ impl Database {
         Ok(())
     }
 
+    /// A delayed probe must not recreate an entry removed by a rescan or
+    /// overwrite metadata after the source was relinked or the job started.
+    pub(crate) fn write_background_probe(
+        &self,
+        job: &JobRecord,
+        expected_status: JobStatus,
+    ) -> Result<bool, String> {
+        let encode = |err: serde_json::Error| err.to_string();
+        let probe = job.probe.as_ref().map(serde_json::to_string).transpose().map_err(encode)?;
+        let plan = job.plan.as_ref().map(serde_json::to_string).transpose().map_err(encode)?;
+        let source = job.source_fingerprint.as_ref().map(serde_json::to_string).transpose().map_err(encode)?;
+        let recipe = serde_json::to_string(&job.recipe).map_err(encode)?;
+        let overrides = serde_json::to_string(&job.compat_overrides).map_err(encode)?;
+        let (codec, width, height, duration, bitrate) = Self::extract_probe_summary(job.probe.as_ref());
+        let conn = self.lock_conn()?;
+        let changed = conn.execute(
+            "UPDATE jobs SET status = ?1, status_reason = ?2, probe_json = ?3, plan_json = ?4,
+                    error_stage = ?5, error_message = ?6, updated_at = ?7, video_codec = ?8,
+                    video_width = ?9, video_height = ?10, duration_secs = ?11, bitrate_bps = ?12
+             WHERE id = ?13 AND source_path = ?14 AND source_fingerprint_json IS ?15
+               AND recipe_json = ?16 AND compat_overrides_json = ?17 AND status = ?18
+               AND probe_json IS NULL AND error_message IS NULL",
+            params![job.status.as_str(), job.status_reason, probe, plan,
+                job.error_stage, job.error_message, job.updated_at, codec, width, height, duration,
+                bitrate, job.id, job.source_path, source, recipe, overrides, expected_status.as_str()],
+        ).map_err(|e| e.to_string())?;
+        Ok(changed != 0)
+    }
+
     pub fn upsert_jobs_batch(&self, jobs: &[JobRecord]) -> Result<(), String> {
         if jobs.is_empty() {
             return Ok(());

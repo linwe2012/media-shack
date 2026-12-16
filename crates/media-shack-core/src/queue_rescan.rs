@@ -620,6 +620,13 @@ pub fn reconcile_queue_rescan_identities_with_skips(
                 && !path_is_under_skipped(Path::new(path_key), &skipped_keys)
                 && path_is_within_roots(Path::new(path_key), scanned_roots)
                 && is_not_found(Path::new(path_key))
+                && by_source_path[*path_key].iter().all(|job| {
+                    job.source_fingerprint.as_ref().is_none_or(|fp| {
+                        crate::catalog::missing_on_volume(
+                            &crate::catalog::to_long_fs_path(Path::new(path_key)), &fp.volume_id,
+                        )
+                    })
+                })
         })
         .cloned()
         .collect();

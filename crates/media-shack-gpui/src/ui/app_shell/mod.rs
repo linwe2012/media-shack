@@ -470,10 +470,14 @@ impl MediaShackApp {
                 if needs_catalog && !app.settings.settings_open {
                     use crate::ui::organize_view::OrganizeSideTab;
                     if app.library_view_active {
+                        app.library_ui.stats = app.backend.catalog_get_stats().ok();
                         app.run_library_query(cx);
                     } else if app.active_tab().is_some_and(|tab| tab.tab_type == TabType::Organize) {
                         match app.organize_ui.side_tab {
-                            OrganizeSideTab::Library => app.run_library_query(cx),
+                            OrganizeSideTab::Library => {
+                                app.library_ui.stats = app.backend.catalog_get_stats().ok();
+                                app.run_library_query(cx);
+                            }
                             OrganizeSideTab::CatalogDups => {
                                 let filter = app.organize_ui.catalog_dup_filter;
                                 if let Ok(groups) = app.backend.duplicates_list_groups((filter != "all").then_some(filter)) {

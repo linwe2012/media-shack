@@ -478,7 +478,7 @@ mod tests {
         let q = svc
             .create_queue_tab(Some("Rescan".to_string()), Some(TabType::Encode))
             .expect("tab");
-        svc.commit_staged_import(
+        let imported = svc.commit_staged_import(
             &q.id,
             &media_dir.to_string_lossy(),
             EncodeRecipe::archive_balanced_default(),
@@ -513,8 +513,20 @@ mod tests {
             .expect("rescan should succeed when tracked file was deleted");
         assert_eq!(report.removed, 1);
         let remaining = svc.scheduler.db.list_jobs_for_queue(&q.id).expect("jobs");
-        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining.len(), 1, "remaining: {:?}; report: {report:?}", remaining.iter().map(|j| (&j.source_path, &j.status)).collect::<Vec<_>>());
         assert!(remaining[0].source_path.ends_with("keep.mp4"));
+
+        let mut delayed_probe = imported[1].clone();
+        let old_status = delayed_probe.status.clone();
+        delayed_probe.error_message = Some("late synthetic probe".into());
+        assert!(!svc.scheduler.db.write_background_probe(&delayed_probe, old_status).unwrap());
+        assert!(svc.scheduler.db.get_job(&delayed_probe.id).unwrap().is_none());
+
+        std::fs::remove_dir_all(&media_dir).unwrap();
+        let report = svc.delta_rescan_tab_source(&q.id, Some(&media_dir.to_string_lossy())).unwrap();
+        assert_eq!(report.removed, 1);
+        assert!(report.skipped_paths.is_empty());
+        assert!(svc.scheduler.db.list_jobs_for_queue(&q.id).unwrap().is_empty());
     }
 
     #[cfg(unix)]
