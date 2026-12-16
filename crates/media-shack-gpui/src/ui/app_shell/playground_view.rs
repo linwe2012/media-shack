@@ -2313,7 +2313,7 @@ impl MediaShackApp {
                             .bg(if active {
                                 Palette::accent()
                             } else {
-                                Palette::surface_alt()
+                                Palette::surface_elevated()
                             })
                             .text_color(if active {
                                 Palette::accent_fg()
@@ -2376,8 +2376,8 @@ impl MediaShackApp {
                         };
                         let bar_color = match index {
                             0 => Palette::accent(),
-                            1 => Palette::success(),
-                            _ => Palette::warning(),
+                            1 => Palette::ok(),
+                            _ => Palette::warn(),
                         };
                         div()
                             .id(SharedString::from(format!(
@@ -2393,7 +2393,7 @@ impl MediaShackApp {
                             .rounded(px(4.0))
                             .cursor_pointer()
                             .bg(if active {
-                                Palette::accent_muted()
+                                Palette::accent_soft()
                             } else {
                                 rgba(0x00000000)
                             })
@@ -2542,7 +2542,7 @@ impl MediaShackApp {
                 .gap(px(6.0))
                 .py(px(3.0))
                 .border_b_1()
-                .border_color(Palette::border_subtle())
+                .border_color(Palette::border())
                 .min_w_0()
                 .child(
                     div()
@@ -2656,7 +2656,7 @@ impl MediaShackApp {
                     .gap(px(6.0))
                     .py(px(3.0))
                     .border_b_1()
-                    .border_color(Palette::border_subtle())
+                    .border_color(Palette::border())
                     .min_w_0()
                     .child(
                         div()
