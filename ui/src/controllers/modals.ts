@@ -1465,8 +1465,20 @@ export function createModalsController(ctx: AppContext): ModalsController {
                 closeModal();
               },
             },
+            ...(permanentDelete && !keepBackup ? [{
+              label: "Keep Backup Instead",
+              cls: "btn btn-secondary",
+              onClick: async () => {
+                if (submitting) return;
+                submitting = true;
+                handedOff = true;
+                closeModal();
+                const reopened = await executeReplaceOriginalWithCompletedJob(job, srcName, destName, false, true);
+                if (!reopened) setReplaceJobInFlight(job, false);
+              },
+            }] : []),
             {
-              label: "Replace anyway",
+              label: keepBackup ? "Replace & Keep Backup" : "Replace anyway",
               cls: permanentDelete && !keepBackup ? "btn btn-danger" : "btn btn-warn",
               onClick: async () => {
                 if (submitting) return;

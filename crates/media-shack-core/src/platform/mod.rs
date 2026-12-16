@@ -488,6 +488,24 @@ pub fn fault_tolerant_replace_file(
     prefer_trash: bool,
     keep_backup: bool,
 ) -> Result<Option<PathBuf>, String> {
+    fault_tolerant_replace_file_with_staged_check(
+        staged_path, source_path, final_path, expected_staged_bytes, expected_source_fp,
+        prefer_trash, keep_backup, None, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fault_tolerant_replace_file_with_staged_check(
+    staged_path: &Path,
+    source_path: &Path,
+    final_path: &Path,
+    expected_staged_bytes: u64,
+    expected_source_fp: Option<&SourceFingerprint>,
+    prefer_trash: bool,
+    keep_backup: bool,
+    expected_staged_fp: Option<&SourceFingerprint>,
+    staged_read: Option<&(dyn Fn(u64, u64) + Sync)>,
+) -> Result<Option<PathBuf>, String> {
     let dest_parent = final_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -556,6 +574,33 @@ pub fn fault_tolerant_replace_file(
             let _ = remove_file_with_sharing_retry(&tmp_new);
         }
     };
+
+    if let Some(expected) = expected_staged_fp {
+        let verified = capture_file_identity_with_sampled_blake3(&tmp_new, None, staged_read)
+            .is_ok_and(|actual| {
+                actual.size_bytes == expected.size_bytes
+                    && actual.head_hash == expected.head_hash
+                    && actual.sampled_blake3.is_some()
+                    && actual.sampled_blake3 == expected.sampled_blake3
+                    && (!moved_from_staged || (
+                        actual.file_id == expected.file_id && actual.volume_id == expected.volume_id
+                            && actual.mtime_ns == expected.mtime_ns && actual.link_count == expected.link_count
+                    ))
+            });
+        if !verified {
+            if moved_from_staged {
+                if !matches!(publish_staged_file(&tmp_new, staged_path, true), PublishOutcome::Published) {
+                    return Err(format!(
+                        "Encoded output changed and its path could not be restored safely. The original was kept; inspect the staged file '{}'.",
+                        tmp_new.display()
+                    ));
+                }
+            } else {
+                restore_staged(false);
+            }
+            return Err("Encoded output changed before replacement; the original was kept.".into());
+        }
+    }
 
     if staged_is_final && path_exists_no_follow(final_path).unwrap_or(true) {
         restore_staged(moved_from_staged);

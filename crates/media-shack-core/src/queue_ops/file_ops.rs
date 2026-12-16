@@ -848,25 +848,10 @@ pub(crate) fn replace_original_with_progress(
         crate::verify::require_existing_coverage(&job, ffprobe_path, &cur_out_p)?;
     }
     let old_src_fp = job.source_fingerprint.clone();
-    let (live_src_fp, original_quick_match) = capture_manual_replace_original(
-        &src_p, job.source_fingerprint.as_ref(), progress,
-    )
-    .map_err(|e| {
-        format!(
-            "Failed inspecting original source '{}': {e}",
-            src_p.display()
-        )
-    })?;
-
-    let live_out_fp = capture_review_identity(
-        &cur_out_p, job.output_fingerprint.as_ref(), "Verifying encoded output…", progress,
-    )
-    .map_err(|e| {
-        format!(
-            "Failed inspecting completed output '{}': {e}",
-            cur_out_p.display()
-        )
-    })?;
+    let live_src_fp = quick_check_replace_file(&src_p, "Quick-checking original…", progress)
+        .map_err(|e| format!("Failed inspecting original source '{}': {e}", src_p.display()))?;
+    let live_out_fp = quick_check_replace_file(&cur_out_p, "Quick-checking encoded output…", progress)
+        .map_err(|e| format!("Failed inspecting completed output '{}': {e}", cur_out_p.display()))?;
 
     if let Some(p) = progress {
         p.stage("Checking other jobs and destination…");
@@ -926,17 +911,31 @@ pub(crate) fn replace_original_with_progress(
     if is_file_protected(db, Some(&src_p), Some(&live_src_fp))? {
         review_reasons.push("Original source file is protected".to_string());
     }
-    if !original_quick_match {
-        if let Some(reason) = evaluate_manual_replace_source_review(&job, &live_src_fp) {
-            review_reasons.push(reason);
-        }
-    }
-    if let Some(reason) = evaluate_manual_replace_output_review(&job, &live_out_fp) {
+    if let Some(reason) = replace_quick_review(
+        "Original source", job.source_fingerprint.as_ref(), Some(job.input_bytes), &live_src_fp,
+    ) {
         review_reasons.push(reason);
+    }
+    if let Some(reason) = replace_quick_review(
+        "Completed output", job.output_fingerprint.as_ref(), job.output_bytes, &live_out_fp,
+    ) {
+        review_reasons.push(reason);
+    }
+    if permanent_delete && !keep_backup {
+        review_reasons.push(
+            "This comparison checked sampled bytes, not the entire files. Keep a backup to avoid permanently losing the original.".into(),
+        );
     }
 
     if !review_reasons.is_empty() {
-        let operation = format!("replace_original:perm={permanent_delete}:backup={keep_backup}");
+        // Bind approval to these live file identities, not to a previous
+        // path occupant with the same sample. POSIX ctime also detects local
+        // writes that restore mtime; it is not trusted as historical SMB proof.
+        let operation = format!(
+            "replace_original_quick:perm={permanent_delete}:backup={keep_backup}:{:?}",
+            (&live_src_fp.volume_id, &live_src_fp.file_id, replace_observed_change(&src_p),
+             &live_out_fp.volume_id, &live_out_fp.file_id, replace_observed_change(&cur_out_p)),
+        );
         let expected_token = compute_review_token(
             &job.id,
             &operation,
@@ -974,9 +973,12 @@ pub(crate) fn replace_original_with_progress(
     // guards match remounted/retimestamped/re-inoded sources while still rejecting concurrent mutations.
     let src_fp_for_replace = Some(live_src_fp.clone());
     if let Some(p) = progress {
-        p.stage("Replacing original…");
+        p.stage("Staging & quick-checking encoded output…");
     }
-    let preserved_source_backup = fault_tolerant_replace_file(
+    let staged_read = |read, total| {
+        if let Some(p) = progress { p.read(read, total); }
+    };
+    let preserved_source_backup = crate::platform::fault_tolerant_replace_file_with_staged_check(
         &cur_out_p,
         &src_p,
         &replace_dest,
@@ -984,6 +986,8 @@ pub(crate) fn replace_original_with_progress(
         src_fp_for_replace.as_ref(),
         prefer_trash,
         keep_backup,
+        Some(&live_out_fp),
+        progress.map(|_| &staged_read as &(dyn Fn(u64, u64) + Sync)),
     )?;
 
     let now = Utc::now().timestamp();
@@ -993,16 +997,10 @@ pub(crate) fn replace_original_with_progress(
     let new_dest_str = replace_dest.to_string_lossy().to_string();
     let mut new_out_fp = capture_file_identity(&replace_dest).ok();
     if let Some(actual) = new_out_fp.as_mut() {
-        let same_published_head = actual.size_bytes == live_out_fp.size_bytes
-            && actual.head_hash == live_out_fp.head_hash;
-        actual.sampled_blake3 = same_published_head.then(|| live_out_fp.sampled_blake3.clone().or_else(|| {
-            job.output_fingerprint.as_ref().filter(|saved| {
-                saved.full_blake3.is_some() && saved.full_blake3 == live_out_fp.full_blake3
-                    && saved.size_bytes == live_out_fp.size_bytes
-                    && saved.head_hash == live_out_fp.head_hash
-            }).and_then(|saved| saved.sampled_blake3.clone())
-        })).flatten();
-        actual.full_blake3 = live_out_fp.full_blake3.clone();
+        if actual.size_bytes == live_out_fp.size_bytes && actual.head_hash == live_out_fp.head_hash {
+            // Staging checked the bounded sample before replacing the original.
+            actual.sampled_blake3 = live_out_fp.sampled_blake3.clone();
+        }
     }
     let new_probe = ffprobe_path.and_then(|fp| crate::planner::probe_file(fp, &replace_dest).ok());
     let replaced_name = replace_dest
@@ -1150,69 +1148,47 @@ pub(crate) fn replace_original_with_progress(
     Ok(job)
 }
 
-fn evaluate_manual_replace_source_review(
-    job: &JobRecord,
+/// A file compared with its own saved record is not a duplicate-index collision.
+fn replace_quick_review(
+    label: &str,
+    saved: Option<&SourceFingerprint>,
+    recorded_bytes: Option<u64>,
     live: &SourceFingerprint,
 ) -> Option<String> {
-    if let Some(expected) = job.source_fingerprint.as_ref() {
-        if !replace_identity_matches_for_manual_replace(expected, live) {
-            return Some(format!(
-                "Original source changed ({})",
-                describe_fingerprint_diff(expected, live)
-            ));
-        }
-        return None;
+    if recorded_bytes.filter(|&n| n > 0).is_some_and(|n| n != live.size_bytes) {
+        return Some(format!("{label} changed size since the job was recorded"));
     }
-
-    let probe_size = job
-        .probe
-        .as_ref()
-        .and_then(|p| p.format.size_bytes)
-        .filter(|&s| s > 0);
-    let recorded_size = (job.input_bytes > 0).then_some(job.input_bytes);
-    if recorded_size.is_none() && probe_size.is_none() {
-        return Some("Original source identity is missing (no recorded size or fingerprint)".to_string());
-    }
-    if recorded_size.is_some_and(|expected| expected != live.size_bytes)
-        || probe_size.is_some_and(|expected| expected != live.size_bytes)
+    let Some(saved) = saved else {
+        return Some(format!("{label} identity is missing; review before replacing"));
+    };
+    if saved.volume_id.is_empty() || saved.file_id.is_empty()
+        || live.volume_id != saved.volume_id || live.file_id != saved.file_id
+        || live.link_count != saved.link_count
+        || !replace_identity_metadata_matches(saved, live)
     {
-        return Some(format!(
-            "Original source identity is missing and size no longer matches the recorded job (found {} bytes)",
-            live.size_bytes
-        ));
+        return Some(format!("{label} changed (file identity, modification time, size, or quick hash differs)"));
     }
-    None
+    match (&saved.sampled_blake3, &live.sampled_blake3) {
+        (Some(expected), Some(now)) if expected == now => None,
+        (Some(_), _) => Some(format!("{label} changed (sampled BLAKE3 differs)")),
+        // Ordinary imports record only the head/tail quick hash. This
+        // metadata match can proceed with a recoverable original; the
+        // permanent path requires a separate review regardless.
+        (None, _) if saved.full_blake3.is_none() => None,
+        (None, _) => Some(format!("{label} has only a saved full hash and no comparable sample; review before replacing")),
+    }
 }
 
-fn evaluate_manual_replace_output_review(
-    job: &JobRecord,
-    live: &SourceFingerprint,
-) -> Option<String> {
-    if let Some(expected) = job.output_fingerprint.as_ref() {
-        if !replace_identity_matches_for_manual_replace(expected, live) {
-            return Some(format!(
-                "Completed output changed ({})",
-                describe_fingerprint_diff(expected, live)
-            ));
-        }
-        if let Some(expected_bytes) = job.output_bytes {
-            if expected_bytes != live.size_bytes {
-                return Some(format!(
-                    "Completed output size no longer matches the recorded job (expected {expected_bytes} bytes, found {} bytes)",
-                    live.size_bytes
-                ));
-            }
-        }
-        return None;
+fn replace_observed_change(path: &Path) -> Option<(i64, i64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).ok().map(|m| (m.ctime(), m.ctime_nsec()))
     }
-
-    match job.output_bytes.filter(|&s| s > 0) {
-        Some(expected_bytes) if expected_bytes != live.size_bytes => Some(format!(
-            "Completed output identity is missing and size no longer matches the recorded job (expected {expected_bytes} bytes, found {} bytes)",
-            live.size_bytes
-        )),
-        Some(_) => None,
-        None => Some("Completed output identity is missing (no recorded size or fingerprint)".to_string()),
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
     }
 }
 
@@ -1267,13 +1243,6 @@ fn compute_review_token(
     blake3::hash(&encoded).to_hex().to_string()
 }
 
-fn replace_identity_matches_for_manual_replace(
-    expected: &SourceFingerprint,
-    actual: &SourceFingerprint,
-) -> bool {
-    manual_content_matches(expected, actual)
-}
-
 fn manual_content_matches(expected: &SourceFingerprint, actual: &SourceFingerprint) -> bool {
     if expected.size_bytes != actual.size_bytes {
         return false;
@@ -1303,36 +1272,18 @@ fn replace_identity_metadata_matches(expected: &SourceFingerprint, actual: &Sour
             || expected.file_id == actual.file_id)
 }
 
-/// Only the manual Replace original check can opt into this shortcut. An old
-/// full digest is not comparable with a newly computed sample. Metadata drift
-/// and sample disagreement preserve the previous full verification/review path.
-fn capture_manual_replace_original(
+fn quick_check_replace_file(
     path: &Path,
-    saved: Option<&SourceFingerprint>,
+    status: &'static str,
     progress: Option<&RemovalTracker<'_>>,
-) -> Result<(SourceFingerprint, bool), String> {
-    if let Some(expected) = saved.filter(|fp| {
-        fp.full_blake3.is_some() && fp.sampled_blake3.is_some()
-            && !fp.volume_id.is_empty() && !fp.file_id.is_empty()
-            && !fp.head_hash.is_empty()
-    }) {
-        if let Some(p) = progress {
-            p.stage("Quick-checking original…");
-        }
-        let report = |read, total| {
-            if let Some(p) = progress { p.read(read, total); }
-        };
-        let live = capture_file_identity_with_sampled_blake3(
-            path, None, progress.map(|_| &report as &(dyn Fn(u64, u64) + Sync)),
-        )?;
-        if live.volume_id == expected.volume_id && live.file_id == expected.file_id
-            && replace_identity_metadata_matches(expected, &live)
-            && expected.sampled_blake3 == live.sampled_blake3
-        {
-            return Ok((live, true));
-        }
-    }
-    capture_review_identity(path, saved, "Verifying original…", progress).map(|fp| (fp, false))
+) -> Result<SourceFingerprint, String> {
+    if let Some(p) = progress { p.stage(status); }
+    let report = |read, total| {
+        if let Some(p) = progress { p.read(read, total); }
+    };
+    capture_file_identity_with_sampled_blake3(
+        path, None, progress.map(|_| &report as &(dyn Fn(u64, u64) + Sync)),
+    )
 }
 
 fn capture_review_identity(

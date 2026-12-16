@@ -1324,8 +1324,7 @@ fn replace_original_succeeds_with_listed_sibling_and_syncs_it() {
     db.upsert_job(&listed_sibling).unwrap();
     db.upsert_job(&completed_sibling).unwrap();
 
-    let updated = replace_original_with_completed_output_in_db(&db, &completed.id)
-        .expect("passive and completed sibling variants must not block replace");
+    let updated = confirm_fixture_permanent_replace(&db, &completed.id);
     let expected_dest = dir.join("sample.mkv");
     assert_eq!(
         updated.destination_path,
@@ -1379,8 +1378,23 @@ fn parse_review_token(err: &str) -> &str {
     token
 }
 
+/// Permanent Replace with bounded hashes intentionally requires separate consent.
+fn confirm_fixture_permanent_replace(db: &Database, id: &str) -> JobRecord {
+    let before = db.get_job(id).unwrap().unwrap();
+    let original = std::fs::read(&before.source_path).unwrap();
+    let encoded = std::fs::read(&before.destination_path).unwrap();
+    let warning = replace_original_with_completed_output_in_db(db, id)
+        .expect_err("sampled identity must not silently authorize permanent deletion");
+    assert!(warning.contains("not the entire files"), "{warning}");
+    assert_eq!(std::fs::read(&before.source_path).unwrap(), original);
+    assert_eq!(std::fs::read(&before.destination_path).unwrap(), encoded);
+    replace_original_with_completed_output_in_db_with_review(
+        db, id, None, true, false, Some(parse_review_token(&warning)),
+    ).expect("explicit consent for these file identities should allow permanent Replace")
+}
+
 #[test]
-fn replace_original_accepts_device_and_file_id_drift_without_strong_hashes() {
+fn replace_original_reviews_device_and_file_id_drift_without_strong_hashes() {
     let dir = temp_test_dir("replace_device_drift");
     let db = Database::open(&dir).unwrap();
     let queue = seed_queue(&db, &dir);
@@ -1408,8 +1422,9 @@ fn replace_original_accepts_device_and_file_id_drift_without_strong_hashes() {
     job.output_fingerprint = Some(out_fp);
     db.upsert_job(&job).unwrap();
 
-    let updated = replace_original_with_completed_output_in_db(&db, &job.id)
-        .expect("encrypted-drive device/inode drift with matching size+head_hash+mtime must replace without prompt");
+    let warning = replace_original_with_completed_output_in_db(&db, &job.id).unwrap_err();
+    assert!(warning.contains("file identity"), "{warning}");
+    let updated = confirm_fixture_permanent_replace(&db, &job.id);
     assert_eq!(PathBuf::from(&updated.destination_path), source);
     assert_eq!(std::fs::read(&source).unwrap(), b"remounted output bytes");
     assert!(!output.exists());
@@ -1417,7 +1432,7 @@ fn replace_original_accepts_device_and_file_id_drift_without_strong_hashes() {
 }
 
 #[test]
-fn replace_original_missing_identity_with_matching_sizes_succeeds_in_one_click() {
+fn replace_original_missing_identity_with_matching_sizes_requires_review() {
     let dir = temp_test_dir("replace_legacy_identity_one_click");
     let db = Database::open(&dir).unwrap();
     let queue = seed_queue(&db, &dir);
@@ -1432,8 +1447,9 @@ fn replace_original_missing_identity_with_matching_sizes_succeeds_in_one_click()
     job.output_bytes = Some(std::fs::metadata(&output).unwrap().len());
     db.upsert_job(&job).unwrap();
 
-    let updated = replace_original_with_completed_output_in_db(&db, &job.id)
-        .expect("legacy rows with missing fingerprints and matching nonzero sizes should replace in one click");
+    let warning = replace_original_with_completed_output_in_db(&db, &job.id).unwrap_err();
+    assert!(warning.contains("identity is missing"), "{warning}");
+    let updated = confirm_fixture_permanent_replace(&db, &job.id);
     assert_eq!(PathBuf::from(&updated.destination_path), source);
     assert_eq!(std::fs::read(&source).unwrap(), b"verified-looking output");
     assert!(!output.exists());
@@ -1457,7 +1473,7 @@ fn replace_original_rejects_legacy_missing_identity_when_size_mismatches() {
     let error = replace_original_with_completed_output_in_db(&db, &job.id)
         .expect_err("legacy rows whose recorded source size mismatches disk must require review");
     assert!(error.starts_with("REPLACE_REVIEW:"));
-    assert!(error.contains("size no longer matches"));
+    assert!(error.contains("changed size since the job was recorded"));
     assert_eq!(std::fs::read(source).unwrap(), b"dummy video bytes for queue ops test");
     assert_eq!(std::fs::read(output).unwrap(), b"verified-looking output");
     let _ = std::fs::remove_dir_all(&dir);
@@ -1512,12 +1528,10 @@ fn replace_original_review_token_rejects_stale_and_authorizes_fresh_bytes() {
     .expect("exact current review token should authorize replacement");
     assert_eq!(std::fs::read(&source).unwrap(), b"modified output v2 longer");
     assert_eq!(updated.output_bytes, Some(b"modified output v2 longer".len() as u64));
-    let expected_new_hash = blake3::hash(b"modified output v2 longer").to_hex().to_string();
-    assert_eq!(
-        updated.output_fingerprint.as_ref().and_then(|f| f.full_blake3.as_deref()),
-        Some(expected_new_hash.as_str()),
-        "must record fresh hash, never stale hash"
-    );
+    let expected = crate::platform::capture_file_identity_with_sampled_blake3(&source, None, None).unwrap();
+    assert_eq!(updated.output_fingerprint.as_ref().unwrap().sampled_blake3, expected.sampled_blake3);
+    assert!(updated.output_fingerprint.as_ref().unwrap().full_blake3.is_none(),
+        "a quick-checked output must not claim a fresh or carry a stale full hash");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1563,7 +1577,7 @@ fn replace_original_protected_source_requests_review_then_succeeds_with_token() 
 }
 
 #[test]
-fn replace_original_accepts_retimestamped_and_reinoded_files_with_matching_hash() {
+fn replace_original_reviews_retimestamped_and_reinoded_files() {
     let dir = temp_test_dir("replace_retimestamped_hash");
     let db = Database::open(&dir).unwrap();
     let queue = seed_queue(&db, &dir);
@@ -1587,8 +1601,9 @@ fn replace_original_accepts_retimestamped_and_reinoded_files_with_matching_hash(
     job.output_fingerprint = Some(out_fp);
     db.upsert_job(&job).unwrap();
 
-    let updated = replace_original_with_completed_output_in_db(&db, &job.id)
-        .expect("saved hash match should allow manual replace after timestamp/inode change");
+    let warning = replace_original_with_completed_output_in_db(&db, &job.id).unwrap_err();
+    assert!(warning.contains("file identity, modification time"), "{warning}");
+    let updated = confirm_fixture_permanent_replace(&db, &job.id);
     assert_eq!(PathBuf::from(&updated.destination_path), source);
     assert_eq!(std::fs::read(&source).unwrap(), b"verified replacement bytes");
     assert!(!output.exists());
@@ -1657,6 +1672,8 @@ fn replace_original_can_keep_original_backup() {
     job.output_bytes = Some(std::fs::metadata(&output).unwrap().len());
     job.source_fingerprint = Some(capture_file_identity(&source).unwrap());
     job.output_fingerprint = Some(capture_file_identity_with_blake3(&output).unwrap());
+    job.input_bytes = std::fs::metadata(&source).unwrap().len();
+    job.output_fingerprint = Some(crate::platform::common::capture_paired_file_identity(&output).unwrap());
     db.upsert_job(&job).unwrap();
 
     let updated = replace_original_with_completed_output_in_db_with_backup_options(
@@ -2029,9 +2046,7 @@ fn replace_original_marks_replaced_on_job_and_listed_sibling_rows() {
     db.upsert_job(&completed).unwrap();
     db.upsert_job(&sibling).unwrap();
 
-    let updated =
-        replace_original_with_completed_output_in_db_with_probe(&db, &completed.id, None)
-            .expect("replace should succeed");
+    let updated = confirm_fixture_permanent_replace(&db, &completed.id);
     assert_eq!(updated.cleanup_outcome, CleanupOutcome::Trashed);
     assert_eq!(updated.output_bytes, Some(out_bytes));
     assert_eq!(
@@ -2077,14 +2092,7 @@ fn replace_original_allows_existing_verified_output_at_replace_dest_and_protects
     job.output_fingerprint = Some(capture_file_identity_with_blake3(&verified_out).unwrap());
     db.upsert_job(&job).unwrap();
 
-    let updated = replace_original_with_completed_output_in_db_with_backup_options(
-        &db,
-        &job.id,
-        None,
-        true,
-        false,
-    )
-    .expect("verified output already at target replace path should succeed");
+    let updated = confirm_fixture_permanent_replace(&db, &job.id);
     assert_eq!(
         updated.destination_path,
         verified_out.to_string_lossy().as_ref()
@@ -2133,14 +2141,7 @@ fn replace_original_allows_existing_verified_output_at_replace_dest_and_protects
     cased.output_fingerprint = Some(capture_file_identity_with_blake3(&cased_out).unwrap());
     db.upsert_job(&cased).unwrap();
 
-    let cased_updated = replace_original_with_completed_output_in_db_with_backup_options(
-        &db,
-        &cased.id,
-        None,
-        true,
-        false,
-    )
-    .expect("case-only extension difference should replace source path in place");
+    let cased_updated = confirm_fixture_permanent_replace(&db, &cased.id);
     assert_eq!(
         cased_updated.destination_path,
         cased_src.to_string_lossy().as_ref()
@@ -2194,6 +2195,8 @@ fn replace_original_keep_backup_mirrors_kept_outcome_and_updates_stale_sibling_d
     completed.source_fingerprint = Some(final_fp.clone());
     stale_sib.source_fingerprint = Some(final_fp.clone());
     distinct_sib.source_fingerprint = Some(final_fp);
+    completed.input_bytes = std::fs::metadata(&src).unwrap().len();
+    completed.output_fingerprint = Some(crate::platform::common::capture_paired_file_identity(&out).unwrap());
     db.upsert_job(&completed).unwrap();
     db.upsert_job(&stale_sib).unwrap();
     db.upsert_job(&distinct_sib).unwrap();
@@ -2697,7 +2700,7 @@ fn update_pending_job_reuses_cached_probe_and_preserves_planning_error_stage() {
 }
 
 #[test]
-fn replace_original_quick_sample_and_full_only_guard() {
+fn replace_original_bounds_both_quick_reads_and_reviews_legacy_without_full_hash() {
     use super::file_ops::replace_original_with_progress;
     use super::removal_progress::{OutputRemovalProgress, RemovalTracker};
     use std::sync::Mutex;
@@ -2756,20 +2759,28 @@ fn replace_original_quick_sample_and_full_only_guard() {
             assert_eq!(std::fs::read(&src).unwrap(), original);
             assert_eq!(std::fs::read(&out).unwrap(), encoded);
         }
+        let approval = (!paired).then(|| {
+            let pending = replace_original_with_progress(&db, &job.id, None, false, true, None, None, None)
+                .expect_err("a legacy full-only original has no usable saved sample");
+            assert!(pending.contains("no comparable sample"), "{pending}");
+            parse_review_token(&pending).to_owned()
+        });
         let events = Mutex::new(Vec::new());
         let send = |p: &OutputRemovalProgress| events.lock().unwrap().push((p.clone(), Instant::now()));
         let tracker = RemovalTracker::new(1,&send);
         tracker.begin_item(1);
         let start=Instant::now();
-        let result = replace_original_with_progress(&db,&job.id,None,true,true,None,Some(&tracker),None).unwrap();
+        let result = replace_original_with_progress(&db,&job.id,None,false,true,approval.as_deref(),Some(&tracker),None).unwrap();
         let elapsed=start.elapsed();
         let events = events.into_inner().unwrap();
-        let source = if paired { "Quick-checking original…" } else { "Verifying original…" };
-        let (_, source_start) = events.iter().find(|(p,_)| p.status == source).unwrap();
-        let (src_event, output_start) = events.iter().find(|(p,_)| p.status == "Verifying encoded output…").unwrap();
+        let (_, source_start) = events.iter().find(|(p,_)| p.status == "Quick-checking original…").unwrap();
+        let (src_event, output_start) = events.iter().find(|(p,_)| p.status == "Quick-checking encoded output…").unwrap();
         let (out_event, after_hash) = events.iter().find(|(p,_)| p.status == "Checking other jobs and destination…").unwrap();
-        assert_eq!(src_event.bytes_read, if paired {6*1024*1024} else {src_len as u64});
-        assert_eq!(out_event.bytes_read - src_event.bytes_read, out_len as u64);
+        let (staged_event, _) = events.iter().find(|(p,_)| p.status == "Refreshing media information…").unwrap();
+        assert_eq!(src_event.bytes_read, 6*1024*1024);
+        assert_eq!(out_event.bytes_read - src_event.bytes_read, 6*1024*1024);
+        assert_eq!(staged_event.bytes_read - out_event.bytes_read, 6*1024*1024);
+        assert!(result.source_fingerprint.as_ref().unwrap().full_blake3.is_none());
         assert_eq!(result.source_fingerprint.unwrap().sampled_blake3, output.sampled_blake3);
         assert_eq!(std::fs::read(&src).unwrap(), encoded);
         assert!(std::fs::read_dir(&dir).unwrap().filter_map(Result::ok)

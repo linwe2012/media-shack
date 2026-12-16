@@ -1043,6 +1043,20 @@ impl MediaShackApp {
                                 }),
                             ))
                         })
+                        .when(is_review_mode && permanent_delete && !keep_backup, |d| {
+                            d.child(modal_btn(
+                                "replace-review-keep-backup",
+                                "Keep Backup Instead",
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    let Some(m) = this.transcode.replace_larger_modal.take() else { return; };
+                                    this.execute_replace_original_for_job_with_review(
+                                        &m.job_id, &m.src_name, m.dest_name, m.input_bytes, m.output_bytes,
+                                        false, true, None, m.close_detail_on_confirm, cx,
+                                    );
+                                }),
+                            ))
+                        })
                         .child(if no_trash {
                             let btn_label = if keep_backup {
                                 "Replace & Keep Backup"

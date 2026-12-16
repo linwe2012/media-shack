@@ -238,13 +238,22 @@ pub fn detect_exact_duplicates_with_progress_controlled(
     let mut seen_physical_ids: HashSet<(String, String)> = HashSet::new();
 
     for (_, grp) in buckets {
-        if grp.len() < 2 {
+        // Two aliases of one physical file do not collide. An unknown
+        // physical identity cannot safely be collapsed with another path.
+        let unique_physical: HashSet<_> = grp.iter()
+            .map(|e| if e.volume_id.is_empty() || e.os_file_id.is_empty() {
+                (None, e.path.as_str())
+            } else {
+                (Some(e.volume_id.as_str()), e.os_file_id.as_str())
+            })
+            .collect();
+        if unique_physical.len() < 2 {
             continue;
         }
         for e in &grp {
-            if e.blake3_hash.is_none()
-                && seen_physical_ids.insert((e.volume_id.clone(), e.os_file_id.clone()))
-            {
+            let unique = e.volume_id.is_empty() || e.os_file_id.is_empty()
+                || seen_physical_ids.insert((e.volume_id.clone(), e.os_file_id.clone()));
+            if e.blake3_hash.is_none() && unique {
                 to_hash.push((
                     e.file_key.clone(),
                     e.path.clone(),
@@ -2456,6 +2465,36 @@ pub fn merge_tags_from_copies(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_hashing_reads_only_distinct_files_that_collide_in_quick_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let bytes = vec![0x41; 1024 * 1024];
+        let first = dir.path().join("first.mp4");
+        std::fs::write(&first, &bytes).unwrap();
+        let identity = |p: &Path| crate::platform::capture_file_identity(p).unwrap();
+        crate::catalog::ensure_path_in_catalog(&db, &first, None).unwrap();
+        assert_eq!(detect_exact_duplicates(&db, false, 2, &cancel).unwrap(), (0, 0));
+        let alias = dir.path().join("alias.mp4");
+        if std::fs::hard_link(&first, &alias).is_ok() {
+            crate::catalog::ensure_path_in_catalog(&db, &alias, None).unwrap();
+            assert_eq!(detect_exact_duplicates(&db, false, 2, &cancel).unwrap(), (0, 0));
+        }
+        let second = dir.path().join("different-middle.mp4");
+        let mut alternative = bytes.clone();
+        alternative[bytes.len()/3] ^= 1;
+        std::fs::write(&second, &alternative).unwrap();
+        assert_eq!(identity(&first).head_hash, identity(&second).head_hash);
+        crate::catalog::ensure_path_in_catalog(&db, &second, None).unwrap();
+        assert_eq!(detect_exact_duplicates(&db, false, 2, &cancel).unwrap(), (0, 2 * bytes.len() as u64));
+        assert_eq!(detect_exact_duplicates(&db, false, 2, &cancel).unwrap(), (0, 0));
+        let same = dir.path().join("identical-copy.mp4");
+        std::fs::write(&same, bytes).unwrap();
+        crate::catalog::ensure_path_in_catalog(&db, &same, None).unwrap();
+        assert_eq!(detect_exact_duplicates(&db, false, 2, &cancel).unwrap(), (1, 1024*1024));
+    }
 
     #[test]
     fn repeat_exact_scan_reuses_hashes_and_does_not_rewrite_reviewed_edges() {
