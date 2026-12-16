@@ -192,6 +192,10 @@ export interface OrganizeWatermarksView {
   totalTabCount: number;
   scanning: boolean;
   tagSuggesting: boolean;
+  tagStopping: boolean;
+  tagProgress: string;
+  tagSkipped: string[];
+  onStopSuggestions: () => Promise<void>;
   tagSuggestions: OrganizeTagSuggestionItem[];
   hits: OrganizeWatermarkHitItem[];
   pager: OrganizePagerView | null;

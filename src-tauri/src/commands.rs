@@ -2298,17 +2298,53 @@ pub async fn tab_extract_watermarks(
     Ok(count)
 }
 
+type SuggestionRuns = Mutex<HashMap<String, Arc<AtomicBool>>>;
+static TAG_SUGGESTIONS: OnceLock<SuggestionRuns> = OnceLock::new();
+
+#[tauri::command]
+pub fn cancel_tab_tag_suggestions(queue_id: String) -> Result<bool, String> {
+    let runs = TAG_SUGGESTIONS.get_or_init(Default::default).lock().map_err(|e| e.to_string())?;
+    if let Some(cancel) = runs.get(&queue_id) {
+        cancel.store(true, Ordering::Relaxed);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 #[tauri::command]
 pub async fn tab_suggest_tags(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     queue_id: String,
     auto_index_visual: Option<bool>,
-) -> Result<Vec<crate::intelligence::TagSuggestionRecord>, String> {
+) -> Result<media_shack_core::app_service::organize_ai::TagSuggestionReport, String> {
     let svc = state.service.clone();
-    let auto_idx = auto_index_visual.unwrap_or(true);
-    tokio::task::spawn_blocking(move || svc.tab_suggest_tags(&queue_id, auto_idx))
-        .await
-        .map_err(|e| format!("tab_suggest_tags task failed: {e}"))?
+    let cancel = Arc::new(AtomicBool::new(false));
+    let runs = TAG_SUGGESTIONS.get_or_init(Default::default);
+    {
+        let mut active = runs.lock().map_err(|e| e.to_string())?;
+        if active.contains_key(&queue_id) {
+            return Err("This tab is already finding tag suggestions.".into());
+        }
+        active.insert(queue_id.clone(), cancel.clone());
+    }
+    let qid = queue_id.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let mut last = None;
+        svc.tab_suggest_tags_controlled(
+            &qid, auto_index_visual.unwrap_or(true), &cancel, None, |phase, done, total| {
+                let now = std::time::Instant::now();
+                if done == 0 || last.is_none_or(|t| now.duration_since(t).as_millis() >= 150) {
+                    last = Some(now);
+                    let _ = app.emit("tab_suggestion_progress", serde_json::json!({
+                        "queue_id": qid, "phase": phase, "done": done, "total": total,
+                    }));
+                }
+            },
+        )
+    }).await;
+    runs.lock().map_err(|e| e.to_string())?.remove(&queue_id);
+    result.map_err(|e| format!("Tag suggestions failed: {e}"))?
 }
 
 #[tauri::command]

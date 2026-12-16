@@ -460,6 +460,7 @@ impl MediaShackApp {
                     }
                     app.navigation.reconcile(&mut m);
                     app.staged_imports.retain(|qid, _| m.queues.iter().any(|q| &q.id == qid));
+                    app.organize_ui.tag_reports.retain(|qid, _| m.queues.iter().any(|q| &q.id == qid));
                     let active_qid = m.active_queue_id.clone();
                     let active_is_encoding = m
                         .tab_job_summaries

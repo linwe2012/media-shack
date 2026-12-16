@@ -1002,6 +1002,12 @@ export function createSidebarController(ctx: AppContext): SidebarController {
         tone: "neutral",
       });
     }
+    for (const [qid, run] of ctx.tagSuggestingQueues) {
+      tasks.push({
+        id: `tag-suggestions-${qid}`, label: run.stopping ? "Stopping tag suggestions…" : "Suggesting tags…",
+        detail: run.label, percent: run.percent, tone: "accent",
+      });
+    }
     if (ctx.ocrScanningQueues.size > 0) {
       const firstQid = Array.from(ctx.ocrScanningQueues)[0];
       const tp = ctx.tabTagExtractProgressByQueue.get(firstQid);

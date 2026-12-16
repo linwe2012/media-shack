@@ -995,7 +995,7 @@ export function startApp() {
   };
   const ocrScanningQueues = new Set<string>();
   const faceScanningQueues = new Set<string>();
-  const tagSuggestingQueues = new Set<string>();
+  const tagSuggestingQueues = new Map<string, { label: string; stopping: boolean; percent: number | null }>();
   const tabTagSuggestionsByQueue = new Map<string, TagSuggestionRecord[]>();
   const tabDedupeProgressByQueue = new Map<string, DedupeProgress>(); // queue_id -> { phase, done, total, pct, current_file }
   interface TabTagExtractProgress {
@@ -3635,6 +3635,17 @@ export function startApp() {
   });
 
   event.listen("snapshot_changed", () => scheduleRefreshSnapshot(180));
+  event.listen<{ queue_id: string; phase: string; done: number; total: number }>("tab_suggestion_progress", (e) => {
+    const { queue_id, phase, done, total } = e.payload;
+    const run = tagSuggestingQueues.get(queue_id);
+    if (!run || run.stopping) return;
+    run.label = total ? `${phase}: ${done.toLocaleString()} / ${total.toLocaleString()}` : phase;
+    run.percent = total ? Math.floor(done * 100 / total) : null;
+    if (activeQueue()?.id === queue_id && organizeState.watermarks) {
+      organizeState.watermarks.tagProgress = run.label;
+    }
+    syncFooterTasks();
+  });
   event.listen<TabTagExtractProgress>("tab-tag-extract-progress", (e) => {
     const p = e.payload;
     if (!p?.queue_id) return;

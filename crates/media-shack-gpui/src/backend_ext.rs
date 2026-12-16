@@ -1361,10 +1361,21 @@ impl Backend {
         &self,
         queue_id: &str,
         auto_index_visual: bool,
-        progress: Option<Arc<Mutex<OrganizeOpProgress>>>,
-    ) -> Result<Vec<TagSuggestionRecord>, String> {
-        self.service
-            .tab_suggest_tags_with_progress(queue_id, auto_index_visual, progress)
+        progress: Arc<Mutex<OrganizeOpProgress>>,
+        cancel: &std::sync::atomic::AtomicBool,
+        pause: &std::sync::atomic::AtomicBool,
+    ) -> Result<media_shack_core::app_service::organize_ai::TagSuggestionReport, String> {
+        self.service.tab_suggest_tags_controlled(
+            queue_id, auto_index_visual, cancel, Some(pause),
+            |phase, done, total| {
+                if let Ok(mut p) = progress.lock() {
+                    p.phase = phase.to_string();
+                    p.done = done;
+                    p.total = total;
+                    p.pct = (total > 0).then(|| done as f64 * 100.0 / total as f64);
+                }
+            },
+        )
     }
 
     pub fn tab_tag_resources(

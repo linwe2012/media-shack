@@ -16,7 +16,7 @@ use crate::intelligence::{
     run_face_grouping_for_files, run_ocr_and_watermark_analysis, save_creator_alias,
     save_llm_config, semantic_media_search, set_face_engine_mode, set_face_grouping_enabled,
     set_ocr_engine_mode, set_vision_engine_mode, set_visual_tag_custom_vocab,
-    split_face_observation, suggest_tags_from_user_history, FaceEngineStatus, FaceGroupRecord,
+    split_face_observation, suggest_tags_with_checkpoints, FaceEngineStatus, FaceGroupRecord,
     FaceObservationRecord, LlmConfig, LlmOrganizationProposal, OcrDetectionRecord,
     OcrEngineStatus, SemanticSearchHit, TagSuggestionRecord, VisionEngineStatus,
 };
@@ -31,6 +31,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
+
+#[derive(Default, serde::Serialize)]
+pub struct TagSuggestionReport {
+    pub suggestions: Vec<TagSuggestionRecord>,
+    pub job_by_key: HashMap<String, String>,
+    pub skipped: Vec<String>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OrganizeOpKind {
@@ -1319,61 +1326,76 @@ impl AppService {
         auto_index_visual: bool,
         progress: Option<Arc<Mutex<OrganizeOpProgress>>>,
     ) -> Result<Vec<TagSuggestionRecord>, String> {
-        let jobs: Vec<JobRecord> = self
-            .scheduler
-            .db
-            .list_jobs_for_queue(queue_id)?
-            .into_iter()
-            .take(120)
-            .collect();
+        self.tab_suggest_tags_controlled(
+            queue_id, auto_index_visual, &AtomicBool::new(false), None,
+            |phase, done, total| {
+                update_org_progress(&progress, phase, done, total, None, "");
+            },
+        ).map(|report| report.suggestions)
+    }
+
+    /// Admission is by tab, not by a preview limit. Read only bounded row
+    /// pages, index serially, and checkpoint before each potentially costly file.
+    pub fn tab_suggest_tags_controlled(
+        &self,
+        queue_id: &str,
+        auto_index_visual: bool,
+        cancel: &AtomicBool,
+        pause: Option<&AtomicBool>,
+        mut progress: impl FnMut(&str, usize, usize),
+    ) -> Result<TagSuggestionReport, String> {
+        let mut checkpoint = |phase: &str, done: usize, total: usize| {
+            if crate::duplicates::wait_while_paused(cancel, pause) {
+                return Err("Tag suggestions stopped.".to_string());
+            }
+            progress(phase, done, total);
+            Ok(())
+        };
         let (ff_opt, fp_opt) = self.tool_paths();
-        let total = jobs.len();
-        let mut fkeys = Vec::new();
-        for (idx, j) in jobs.into_iter().enumerate() {
-            let fname = Path::new(&j.source_path)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(&j.source_path)
-                .to_string();
-            let pct = if total > 0 {
-                ((idx + 1) as f64 / total as f64) * 65.0
-            } else {
-                65.0
-            };
-            update_org_progress(
-                &progress,
-                "Preparing files",
-                idx + 1,
-                total,
-                Some(pct),
-                fname,
-            );
-            let p = Path::new(&j.source_path);
-            if !p.is_file() {
-                continue;
+        let mut report = TagSuggestionReport::default();
+        let mut keys = Vec::new();
+        let mut seen = HashSet::new();
+        let mut total = None;
+        loop {
+            let offset = seen.len();
+            let page = self.get_tab_job_rows_page(queue_id, None, false, None, offset, 500)?;
+            if page.total_count != *total.get_or_insert(page.total_count)
+                || (page.items.is_empty() && offset < page.total_count)
+            {
+                return Err("The file list changed. Run Suggest Tags again.".into());
             }
-            if let Ok((fk, _)) = ensure_path_in_catalog(&self.scheduler.db, p, fp_opt.as_deref()) {
-                fkeys.push(fk);
+            for job in page.items {
+                checkpoint("Preparing files", seen.len(), page.total_count)?;
+                if job.queue_id != queue_id || !seen.insert(job.id.clone()) {
+                    return Err("The file list changed. Run Suggest Tags again.".into());
+                }
+                let path = Path::new(&job.source_path);
+                if !path.is_file() {
+                    report.skipped.push(format!("{}: file unavailable", path.display()));
+                    continue;
+                }
+                match ensure_path_in_catalog(&self.scheduler.db, path, fp_opt.as_deref()) {
+                    Ok((key, _)) => {
+                        if !report.job_by_key.contains_key(&key) {
+                            keys.push(key.clone());
+                            report.job_by_key.insert(key, job.id);
+                        }
+                    }
+                    Err(error) => report.skipped.push(format!("{}: {error}", path.display())),
+                }
             }
+            if seen.len() >= page.total_count { break; }
         }
-        if fkeys.is_empty() {
-            return Ok(Vec::new());
-        }
-        update_org_progress(
-            &progress,
-            "Scoring learned tag suggestions",
-            fkeys.len(),
-            total,
-            Some(82.0),
-            format!("{} file(s)", fkeys.len()),
-        );
-        suggest_tags_from_user_history(
-            &self.scheduler.db,
-            ff_opt.as_deref(),
-            &fkeys,
-            auto_index_visual,
-            5,
-        )
+        checkpoint("Reading tag history", 0, keys.len())?;
+        report.suggestions = suggest_tags_with_checkpoints(
+            &self.scheduler.db, ff_opt.as_deref(), &keys, auto_index_visual, 5, checkpoint,
+        )?;
+        // Different paths may refer to the same asset; offer each tag once.
+        let mut unique = HashSet::new();
+        report.suggestions.retain(|s| unique.insert((s.asset_id.clone(), s.tag_name.clone())));
+        let targets: HashSet<_> = report.suggestions.iter().map(|s| s.file_key.as_str()).collect();
+        report.job_by_key.retain(|key, _| targets.contains(key.as_str()));
+        Ok(report)
     }
 
     pub fn tab_tag_resources(
@@ -1791,5 +1813,49 @@ impl AppService {
         file_keys: &[String],
     ) -> Result<LlmOrganizationProposal, String> {
         generate_llm_organization_proposal(&self.scheduler.db, instruction, file_keys)
+    }
+}
+
+#[cfg(test)]
+mod suggestion_control_tests {
+    use super::*;
+
+    #[test]
+    fn tag_suggestions_process_the_tail_and_honor_stop_between_files() {
+        let root = tempfile::tempdir().unwrap();
+        let service = AppService::new_for_test(root.path().join("app")).unwrap();
+        let q = crate::app_service::new_default_tab(
+            "tags".into(), "Tags".into(), 0, TabType::Organize,
+        );
+        service.scheduler.db.upsert_queue(&q).unwrap();
+        let jobs: Vec<_> = (0..502).map(|i| {
+            let name = format!("clip_{i}.mp4");
+            let mut job = crate::app_service::build_mock_job(
+                &q.id, "fixture", i, &name, "h264", 64, 64, 2.0, 5000, 100,
+                JobStatus::Listed, &q.recipe, 0,
+            );
+            job.source_path = root.path().join(&name).to_string_lossy().into_owned();
+            job
+        }).collect();
+        let reference = root.path().join("tagged_reference.mp4");
+        std::fs::write(&reference, b"tagged reference fixture").unwrap();
+        let (_, asset) = ensure_path_in_catalog(&service.scheduler.db, &reference, None).unwrap();
+        assign_tags_bulk(&service.scheduler.db, &[asset], &["test".into()], "manual", 1.0).unwrap();
+        std::fs::write(&jobs[501].source_path, b"last video fixture").unwrap();
+        service.scheduler.db.upsert_jobs_batch(&jobs).unwrap();
+        let stop = AtomicBool::new(false);
+        let mut scored = 0;
+        let report = service.tab_suggest_tags_controlled(&q.id, false, &stop, None, |phase, _, total| {
+            if phase == "Scoring tags" { scored = total; }
+        }).unwrap();
+        assert_eq!(report.skipped.len(), 501);
+        assert_eq!(scored, 1, "only the file beyond the first database page exists");
+        let mut visited = 0;
+        let result = service.tab_suggest_tags_controlled(&q.id, false, &stop, None, |_, done, _| {
+            visited += 1;
+            if done == 121 { stop.store(true, Ordering::Relaxed); }
+        });
+        assert_eq!(result.err().as_deref(), Some("Tag suggestions stopped."));
+        assert_eq!(visited, 122);
     }
 }

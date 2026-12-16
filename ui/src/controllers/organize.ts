@@ -74,6 +74,12 @@ export interface OrganizeController {
 }
 
 export function createOrganizeController(ctx: AppContext): OrganizeController {
+  type SuggestionReport = {
+    suggestions: TagSuggestionRecord[];
+    skipped: string[];
+    job_by_key: Record<string, string>;
+  };
+  const tagReports = new Map<string, Omit<SuggestionReport, "suggestions">>();
   let sizeScale = (() => {
     try { return readOrganizeSizeScale(localStorage.getItem(ORGANIZE_SIZE_SCALE_KEY)); }
     catch { return "relative_to_largest" as const; }
@@ -836,7 +842,9 @@ export function createOrganizeController(ctx: AppContext): OrganizeController {
         }
       }
       const jobByPath = new Map<string, JobRecord>();
-      for (const j of wmSourceJobs) jobByPath.set(j.source_path, j);
+      for (const j of bgBuf?.jobsById.values() ?? wmSourceJobs) jobByPath.set(j.source_path, j);
+      const report = tagReports.get(q.id);
+      const run = ctx.tagSuggestingQueues.get(q.id);
       const ocrEng = settingsView.ocrEngine;
       const visionEng = settingsView.visionEngine;
       const tagSuggestions = ctx.tabTagSuggestionsByQueue.get(q.id) || [];
@@ -855,12 +863,15 @@ export function createOrganizeController(ctx: AppContext): OrganizeController {
         ocrDownloading: settingsView.ocrDownloading,
         totalTabCount,
         scanning: qOcrScanning,
-        tagSuggesting: ctx.tagSuggestingQueues.has(q.id),
+        tagSuggesting: Boolean(run),
+        tagProgress: run?.label ?? "",
+        tagStopping: Boolean(run?.stopping),
+        tagSkipped: report?.skipped ?? [],
         tagSuggestions: tagSuggestions.map((s) => {
-          const matchedJob = jobByPath.get(s.path) || wmSourceJobs.find((x) => s.path.endsWith("/" + jobFileName(x)));
+          const jobId = report?.job_by_key[s.file_key] ?? jobByPath.get(s.path)?.id;
           return {
             assetId: s.asset_id,
-            jobId: matchedJob?.id ?? null,
+            jobId: jobId ?? null,
             tagName: s.tag_name,
             scorePct: Math.round((s.score || 0) * 100),
             filename: s.filename,
@@ -868,7 +879,7 @@ export function createOrganizeController(ctx: AppContext): OrganizeController {
           };
         }),
         hits: hits.map((h) => {
-          const matchedJob = jobByPath.get(h.path) || wmSourceJobs.find((x) => h.path.endsWith("/" + jobFileName(x)));
+          const matchedJob = jobByPath.get(h.path);
           return {
             jobId: matchedJob?.id ?? null,
             displayText: h.normalized_text || h.raw_text,
@@ -893,10 +904,26 @@ export function createOrganizeController(ctx: AppContext): OrganizeController {
           emitAppEvent("ms-settings-ocr-download");
         },
         onSuggestTags: () => { void triggerTabTagSuggestions(q); },
+        onStopSuggestions: async () => {
+          if (!run || run.stopping || ctx.tagSuggestingQueues.get(q.id) !== run) return;
+          run.stopping = true;
+          ctx.renderAll();
+          try {
+            if (!await ctx.invoke<boolean>("cancel_tab_tag_suggestions", { queueId: q.id })) {
+              run.stopping = false;
+              ctx.renderAll();
+            }
+          } catch (error) {
+            run.stopping = false;
+            showToast(String(error), "warn");
+            ctx.renderAll();
+          }
+        },
         onOcrScan: () => { void triggerTabWatermarkScan(q); },
         onAcceptSuggestion: async (jobId, assetId, tag) => {
           try {
-            await ctx.invoke("tab_tag_resources", { jobIds: [jobId], tagNames: [tag] });
+            const added = await ctx.invoke<number>("tab_tag_resources", { jobIds: [jobId], tagNames: [tag] });
+            if (!added) throw new Error("No tag was added. Check that the file is available and try again.");
             const cur = ctx.tabTagSuggestionsByQueue.get(q.id) || [];
             ctx.tabTagSuggestionsByQueue.set(q.id, cur.filter((x) => !(x.asset_id === assetId && x.tag_name === tag)));
             await ctx.loadOrganizeOverview(q.id, true);
@@ -1131,24 +1158,22 @@ export function createOrganizeController(ctx: AppContext): OrganizeController {
 
   async function triggerTabTagSuggestions(q: QueueTab | null) {
     if (!q || ctx.tagSuggestingQueues.has(q.id)) return;
-    ctx.tagSuggestingQueues.add(q.id);
+    const run = { label: "Preparing files", stopping: false, percent: null };
+    ctx.tagSuggestingQueues.set(q.id, run);
     ctx.renderAll();
     try {
-      const suggestions = await ctx.invoke<TagSuggestionRecord[]>("tab_suggest_tags", {
+      const { suggestions, skipped, job_by_key } = await ctx.invoke<SuggestionReport>("tab_suggest_tags", {
         queueId: q.id,
         autoIndexVisual: true,
-        limitPerFile: 5,
       });
-      ctx.tabTagSuggestionsByQueue.set(q.id, suggestions || []);
-      showToast(
-        suggestions.length > 0
-          ? `Found ${suggestions.length} tag suggestion${suggestions.length === 1 ? "" : "s"} from your tagging history.`
-          : "No new tag suggestions yet — tag a few videos first so Media Shack can learn your tags.",
-        suggestions.length > 0 ? "success" : "info"
-      );
+      tagReports.set(q.id, { skipped, job_by_key });
+      ctx.tabTagSuggestionsByQueue.set(q.id, suggestions);
+      if (!skipped.length && !suggestions.length) {
+        showToast("No new suggestions. Tag more examples and try again.", "info");
+      }
       await ctx.loadOrganizeOverview(q.id, true);
     } catch (err) {
-      showToast(String(err), "warn");
+      if (!run.stopping || !String(err).includes("Tag suggestions stopped.")) showToast(String(err), "warn");
     } finally {
       ctx.tagSuggestingQueues.delete(q.id);
       ctx.renderAll();

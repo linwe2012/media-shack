@@ -1029,6 +1029,19 @@ pub fn suggest_tags_from_user_history(
     auto_index_visual: bool,
     limit_per_file: usize,
 ) -> Result<Vec<TagSuggestionRecord>, String> {
+    suggest_tags_with_checkpoints(
+        db, ffmpeg_path, target_file_keys, auto_index_visual, limit_per_file, |_, _, _| Ok(()),
+    )
+}
+
+pub(crate) fn suggest_tags_with_checkpoints(
+    db: &Database,
+    ffmpeg_path: Option<&Path>,
+    target_file_keys: &[String],
+    auto_index_visual: bool,
+    limit_per_file: usize,
+    mut checkpoint: impl FnMut(&str, usize, usize) -> Result<(), String>,
+) -> Result<Vec<TagSuggestionRecord>, String> {
     if target_file_keys.is_empty() {
         return Ok(Vec::new());
     }
@@ -1059,12 +1072,13 @@ pub fn suggest_tags_from_user_history(
                 res
             };
 
-            // Index target files missing embeddings (capped at 40 per run to stay responsive)
-            for fk in target_file_keys
-                .iter()
+            // Each requested target can contribute. Reference sampling below
+            // remains bounded and optional; it is not user-selected work.
+            let missing: Vec<_> = target_file_keys.iter()
                 .filter(|k| !indexed_keys.contains(*k))
-                .take(40)
-            {
+                .collect();
+            for (index, fk) in missing.iter().enumerate() {
+                checkpoint("Indexing videos", index, missing.len())?;
                 let _ = index_semantic_embeddings(db, ff, fk);
             }
 
@@ -1088,12 +1102,13 @@ pub fn suggest_tags_from_user_history(
                     .collect();
                 res
             };
-            for fk in tagged_ref_keys
-                .into_iter()
-                .filter(|k| !indexed_keys.contains(k))
+            let refs: Vec<_> = tagged_ref_keys.into_iter()
+                .filter(|k| !indexed_keys.contains(k) && !target_file_keys.contains(k))
                 .take(40)
-            {
-                let _ = index_semantic_embeddings(db, ff, &fk);
+                .collect();
+            for (index, fk) in refs.iter().enumerate() {
+                checkpoint("Checking references", index, refs.len())?;
+                let _ = index_semantic_embeddings(db, ff, fk);
             }
         }
     }
@@ -1320,7 +1335,8 @@ pub fn suggest_tags_from_user_history(
     let mut all_suggestions: Vec<TagSuggestionRecord> = Vec::new();
     let cap = limit_per_file.clamp(1, 20);
 
-    for target_fk in target_file_keys {
+    for (index, target_fk) in target_file_keys.iter().enumerate() {
+        checkpoint("Scoring tags", index, target_file_keys.len())?;
         let Some(target) = file_metas.get(target_fk) else {
             continue;
         };

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ReviewPages from "../components/ReviewPages.svelte";
   import SegmentedControl from "../components/SegmentedControl.svelte";
   import {
     organizeState,
@@ -722,6 +723,12 @@
         <button type="button" id="org-suggest-tags" class="btn btn-sm btn-secondary" disabled={w.tagSuggesting || w.totalTabCount === 0} onclick={w.onSuggestTags}>
           {w.tagSuggesting ? "Suggesting Tags…" : "Suggest Tags"}
         </button>
+        {#if w.tagSuggesting}
+          <span class="muted tabular-nums" role="status">{w.tagProgress}</span>
+          <button type="button" id="org-tag-stop" class="btn btn-sm btn-ghost" disabled={w.tagStopping} onclick={w.onStopSuggestions}>
+            {w.tagStopping ? "Stopping…" : "Stop"}
+          </button>
+        {/if}
         <button type="button" id="org-ocr-scan" class="btn btn-sm btn-primary" disabled={w.scanning || w.totalTabCount === 0} onclick={w.onOcrScan}>
           {w.scanning ? "Extracting Watermarks…" : "Extract Watermarks"}
         </button>
@@ -821,40 +828,54 @@
       </div>
     {/if}
 
+    {#if w.tagSkipped.length > 0}
+      <details class="setup-card">
+        <summary>Skipped {w.tagSkipped.length.toLocaleString()} files while suggesting tags</summary>
+        <ReviewPages label="skipped files" items={w.tagSkipped}>
+          {#snippet children(skipped)}
+            {#each skipped as reason}<p class="mono muted" style="overflow-wrap:anywhere">{reason}</p>{/each}
+          {/snippet}
+        </ReviewPages>
+      </details>
+    {/if}
     {#if w.tagSuggestions.length > 0}
       <div class="setup-card">
         <span class="setup-kicker">Suggested Tags · Learned from Your Tags ({w.tagSuggestions.length})</span>
-        <div class="sidebar-panel-stack" style="gap:8px;">
-          {#each w.tagSuggestions as s (`${s.assetId}::${s.tagName}`)}
-            {@const key = `${s.assetId}::${s.tagName}`}
-            <div class="dedupe-member-row">
-              <div class="min-w-0" style="flex:1;">
-                <div class="inline-row" style="gap:6px;flex-wrap:wrap;">
-                  <strong style="font-size:12.5px;">{s.tagName}</strong>
-                  <span class="badge badge-ok">{s.scorePct}%</span>
-                  <span class="muted" style="font-size:11.5px;">{s.filename}</span>
+        <ReviewPages label="tag suggestions" items={w.tagSuggestions}>
+          {#snippet children(items)}
+            <div class="sidebar-panel-stack" style="gap:8px;">
+              {#each items as s (`${s.assetId}::${s.tagName}`)}
+                {@const key = `${s.assetId}::${s.tagName}`}
+                <div class="dedupe-member-row">
+                  <div class="min-w-0" style="flex:1;">
+                    <div class="inline-row" style="gap:6px;flex-wrap:wrap;">
+                      <strong style="font-size:12.5px;">{s.tagName}</strong>
+                      <span class="badge badge-ok">{s.scorePct}%</span>
+                      <span class="muted" style="font-size:11.5px;">{s.filename}</span>
+                    </div>
+                    <div class="muted truncate" style="font-size:11px;margin-top:2px;" title={s.reason}>{s.reason}</div>
+                  </div>
+                  <div class="inline-row" style="gap:6px;">
+                    {#if s.jobId}
+                      <button
+                        type="button"
+                        class="btn btn-sm btn-primary"
+                        disabled={Boolean(busySuggestionKeys[key])}
+                        onclick={() => s.jobId && handleAcceptSug(s.jobId, s.assetId, s.tagName)}
+                      >Accept</button>
+                    {/if}
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-ghost"
+                      disabled={Boolean(busySuggestionKeys[key])}
+                      onclick={() => handleDismissSug(s.assetId, s.tagName)}
+                    >Dismiss</button>
+                  </div>
                 </div>
-                <div class="muted truncate" style="font-size:11px;margin-top:2px;" title={s.reason}>{s.reason}</div>
-              </div>
-              <div class="inline-row" style="gap:6px;">
-                {#if s.jobId}
-                  <button
-                    type="button"
-                    class="btn btn-sm btn-primary"
-                    disabled={Boolean(busySuggestionKeys[key])}
-                    onclick={() => s.jobId && handleAcceptSug(s.jobId, s.assetId, s.tagName)}
-                  >Accept</button>
-                {/if}
-                <button
-                  type="button"
-                  class="btn btn-sm btn-ghost"
-                  disabled={Boolean(busySuggestionKeys[key])}
-                  onclick={() => handleDismissSug(s.assetId, s.tagName)}
-                >Dismiss</button>
-              </div>
+              {/each}
             </div>
-          {/each}
-        </div>
+          {/snippet}
+        </ReviewPages>
       </div>
     {/if}
 

@@ -288,7 +288,7 @@ export interface AppContext {
   dedupeScanningQueues: Set<string>;
   ocrScanningQueues: Set<string>;
   faceScanningQueues: Set<string>;
-  tagSuggestingQueues: Set<string>;
+  tagSuggestingQueues: Map<string, { label: string; stopping: boolean; percent: number | null }>;
   tabTagSuggestionsByQueue: Map<string, TagSuggestionRecord[]>;
   tabDedupeProgressByQueue: Map<string, DedupeProgress>;
   tabTagExtractProgressByQueue: Map<string, TabTagExtractProgress>;

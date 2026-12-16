@@ -6,7 +6,8 @@ use crate::ui::app_shell::{format_thousands, MediaShackApp};
 use crate::backend_ext::{OrganizeOpKind, OrganizeOpProgress};
 use crate::duplicates::DuplicateGroup;
 use crate::integrity::IntegrityCheckRecord;
-use crate::intelligence::{FaceGroupRecord, FaceObservationRecord, TagSuggestionRecord};
+use crate::intelligence::{FaceGroupRecord, FaceObservationRecord};
+use media_shack_core::app_service::organize_ai::TagSuggestionReport;
 use crate::models::{MoveByTagResult, QueueTab, TabOrganizeOverview, TrashPreviewPlan};
 use crate::organize::{FileOpPreviewResult, OperationHistoryRecord};
 use crate::ui::components::{empty_media_actions, lucide_icon, modal_btn, progress_bar, sidebar_card};
@@ -72,7 +73,7 @@ pub struct OrganizeUiState {
     pub faces_completed: bool,
     pub overview: Option<TabOrganizeOverview>,
     pub overview_queue_id: Option<String>,
-    pub tag_suggestions: Vec<TagSuggestionRecord>,
+    pub tag_reports: HashMap<String, TagSuggestionReport>,
     pub trash_preview: Option<TrashPreviewPlan>,
     pub move_copy_only: bool,
     pub move_preserve_subfolders: bool,
@@ -191,7 +192,7 @@ impl OrganizeUiState {
             faces_completed: false,
             overview: None,
             overview_queue_id: None,
-            tag_suggestions: Vec::new(),
+            tag_reports: HashMap::new(),
             trash_preview: None,
             move_copy_only: false,
             move_preserve_subfolders: true,

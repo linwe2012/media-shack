@@ -543,6 +543,7 @@ pub fn run() {
             commands::tab_get_organize_overview,
             commands::tab_extract_watermarks,
             commands::tab_suggest_tags,
+            commands::cancel_tab_tag_suggestions,
             commands::tab_tag_resources,
             commands::tab_untag_resource,
             commands::tab_run_face_grouping,

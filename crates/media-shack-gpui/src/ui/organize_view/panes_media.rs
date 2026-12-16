@@ -947,6 +947,9 @@ impl MediaShackApp {
     ) -> impl IntoElement {
         let org = &self.organize_ui;
         let hits = ov.map(|o| o.ocr_detections.as_slice()).unwrap_or(&[]);
+        let report = org.tag_reports.get(qid);
+        let suggestions = report.map(|r| r.suggestions.as_slice()).unwrap_or(&[]);
+        let skipped = report.map(|r| r.skipped.as_slice()).unwrap_or(&[]);
         let watermark_page = self.organize_review_page("watermark-hits", "", hits.len(), 40, cx);
         let files_page = self.organize_review_page("collection-tags", "", rows.len(), 60, cx);
         let job_tags = ov.map(|o| &o.job_tags);
@@ -1053,7 +1056,7 @@ impl MediaShackApp {
                             .items_center()
                             .gap(px(6.0))
                             .flex_shrink_0()
-                            .child(modal_btn(
+                            .child(crate::ui::components::modal_btn_when(
                                 "org-wm-suggest",
                                 if org.active_ops.contains_key(&OrganizeOpKind::TagSuggestions) {
                                     "Suggesting…"
@@ -1061,6 +1064,8 @@ impl MediaShackApp {
                                     "Suggest Tags"
                                 },
                                 false,
+                                org.active_ops.contains_key(&OrganizeOpKind::TagSuggestions)
+                                    .then_some("Pause or stop the current suggestion run below"),
                                 cx.listener(move |this, _, _, cx| {
                                     if this.organize_ui.active_ops.contains_key(&OrganizeOpKind::TagSuggestions) {
                                         return;
@@ -1077,30 +1082,35 @@ impl MediaShackApp {
                                     cx.notify();
                                     let backend = this.backend.clone();
                                     let q = qid_sug.clone();
+                                    let origin = q.clone();
+                                    let cancel = Arc::new(AtomicBool::new(false));
+                                    let pause = Arc::new(AtomicBool::new(false));
+                                    this.organize_ui.active_op_controls.insert(
+                                        OrganizeOpKind::TagSuggestions, (cancel.clone(), pause.clone()),
+                                    );
                                     cx.spawn(async move |this, cx| {
                                         let res = cx
                                             .background_executor()
                                             .spawn(async move {
                                                 backend.tab_suggest_tags_with_progress(
-                                                    &q,
-                                                    true,
-                                                    Some(prog_shared),
+                                                    &q, true, prog_shared, &cancel, &pause,
                                                 )
                                             })
                                             .await;
                                         in_flight.store(false, Ordering::Relaxed);
                                         let _ = this.update(cx, |app, cx| {
                                             app.organize_ui.active_ops.remove(&OrganizeOpKind::TagSuggestions);
+                                            app.organize_ui.active_op_controls.remove(&OrganizeOpKind::TagSuggestions);
                                             app.organize_ui.busy_ai = app.organize_ui.active_ops.contains_key(&OrganizeOpKind::Watermarks)
                                                 || app.organize_ui.active_ops.contains_key(&OrganizeOpKind::Faces);
                                             match res {
-                                                Ok(sugs) => {
-                                                    app.set_status(format!(
-                                                        "Generated {} tag suggestion(s).",
-                                                        sugs.len()
-                                                    ));
-                                                    app.organize_ui.tag_suggestions = sugs;
+                                                Ok(report) => {
+                                                    if report.suggestions.is_empty() && report.skipped.is_empty() {
+                                                        app.set_status("No new suggestions. Tag more examples and try again.");
+                                                    }
+                                                    app.organize_ui.tag_reports.insert(origin, report);
                                                 }
+                                                Err(e) if e == "Tag suggestions stopped." => app.set_status(e),
                                                 Err(e) => app.set_error(e),
                                             }
                                             cx.notify();
@@ -1324,9 +1334,22 @@ impl MediaShackApp {
                     )
                 },
             )
+            .when(!skipped.is_empty(), |d| {
+                let page = self.organize_review_page("tag-skip", "", skipped.len(), 20, cx);
+                d.child(
+                    div().flex().flex_col().gap(px(4.0)).text_xs().text_color(Palette::warn())
+                        .child(format!("Skipped {} files while suggesting tags", skipped.len()))
+                        .children(page.controls)
+                        .children(page.rows.map(|i| {
+                            div().id(("tag-skip", i)).truncate()
+                                .tooltip(crate::ui::app_shell::shell_tooltip(skipped[i].clone()))
+                                .child(skipped[i].clone())
+                        })),
+                )
+            })
             // Learned Tag Suggestions
-            .when(!org.tag_suggestions.is_empty(), |d| {
-                let page = self.organize_review_page("suggested-tags", "", org.tag_suggestions.len(), 20, cx);
+            .when(!suggestions.is_empty(), |d| {
+                let page = self.organize_review_page("suggested-tags", "", suggestions.len(), 20, cx);
                 let q_s = qid.to_string();
                 d.child(
                     div()
@@ -1345,16 +1368,18 @@ impl MediaShackApp {
                                 .text_color(Palette::text())
                                 .child(format!(
                                     "Suggested Tags · Learned from Your Tags ({})",
-                                    org.tag_suggestions.len()
+                                    suggestions.len()
                                 )),
                         )
                         .children(page.controls)
-                        .children(page.rows.map(|i| (i, &org.tag_suggestions[i])).map(|(i, s)| {
+                        .children(page.rows.map(|i| (i, &suggestions[i])).map(|(i, s)| {
                             let tag_acc = s.tag_name.clone();
                             let tag_dis = s.tag_name.clone();
                             let aid_dis = s.asset_id.clone();
                             let fpath = s.path.clone();
                             let q2 = q_s.clone();
+                            let dismiss_qid = q_s.clone();
+                            let job_id = report.and_then(|r| r.job_by_key.get(&s.file_key)).cloned();
                             div()
                                 .flex()
                                 .items_center()
@@ -1428,26 +1453,27 @@ impl MediaShackApp {
                                             "Accept",
                                             true,
                                             cx.listener(move |this, _, _, cx| {
-                                                let job_id = this.active_rows().and_then(|rs| {
-                                                    rs.iter()
-                                                        .find(|r| r.source_path == fpath)
-                                                        .map(|r| r.id.clone())
-                                                });
-                                                if let Some(jid) = job_id {
-                                                    if let Err(e) = this.backend.tab_tag_resources_with_source(
-                                                        std::slice::from_ref(&jid),
-                                                        std::slice::from_ref(&tag_acc),
-                                                        "ai_suggested",
-                                                    ) {
-                                                        this.set_error(e);
-                                                    } else {
-                                                        this.organize_ui.tag_suggestions.retain(|x| {
-                                                            !(x.path == fpath && x.tag_name == tag_acc)
-                                                        });
-                                                    }
-                                                    this.refresh_organize_overview(&q2);
+                                                if this.active_queue_id() != q2 { return; }
+                                                let Some(jid) = job_id.as_ref() else {
+                                                    this.set_error("This file is no longer available. Run Suggest Tags again.");
                                                     cx.notify();
+                                                    return;
+                                                };
+                                                match this.backend.tab_tag_resources_with_source(
+                                                    std::slice::from_ref(jid),
+                                                    std::slice::from_ref(&tag_acc),
+                                                    "ai_suggested",
+                                                ) {
+                                                    Ok(0) => this.set_error("No tag was added. Check the file and try again."),
+                                                    Ok(_) => {
+                                                        if let Some(report) = this.organize_ui.tag_reports.get_mut(&q2) {
+                                                            report.suggestions.retain(|x| !(x.path == fpath && x.tag_name == tag_acc));
+                                                        }
+                                                    }
+                                                    Err(e) => this.set_error(e),
                                                 }
+                                                this.refresh_organize_overview(&q2);
+                                                cx.notify();
                                             }),
                                         ))
                                         .child(modal_btn(
@@ -1461,9 +1487,9 @@ impl MediaShackApp {
                                                 {
                                                     this.set_error(e);
                                                 } else {
-                                                    this.organize_ui.tag_suggestions.retain(|x| {
-                                                        !(x.asset_id == aid_dis && x.tag_name == tag_dis)
-                                                    });
+                                                    if let Some(report) = this.organize_ui.tag_reports.get_mut(&dismiss_qid) {
+                                                        report.suggestions.retain(|x| !(x.asset_id == aid_dis && x.tag_name == tag_dis));
+                                                    }
                                                 }
                                                 cx.notify();
                                             }),
