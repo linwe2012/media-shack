@@ -3128,6 +3128,10 @@ mod tests {
         let b = other.path().join("survivor.mp4");
         std::fs::write(&a, b"identical synthetic content").unwrap();
         std::fs::copy(&a, &b).unwrap();
+        // Catalog roots are canonicalized. Capture both canonical fixture
+        // paths while they exist (macOS can spell the temp path /var or /private/var).
+        let a = a.canonicalize().unwrap();
+        let b = b.canonicalize().unwrap();
         let db = Database::in_memory().unwrap();
         let root = add_library_root(&db, dir.path(), None, true, vec![], false, 0).unwrap();
         let other_root = add_library_root(&db, other.path(), None, true, vec![], false, 0).unwrap();
