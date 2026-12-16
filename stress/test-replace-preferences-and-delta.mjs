@@ -2,12 +2,17 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { readFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
 
 const require = createRequire(import.meta.url);
 const { chromium } = require("playwright-core");
 const chromiumPath = process.env.CHROME_PATH ?? await require("@sparticuz/chromium").default.executablePath();
 const browser = await chromium.launch({ executablePath: chromiumPath, headless: true });
 const errors = [];
+const fixtureVideo=execFileSync(process.env.FFMPEG_BIN ?? "ffmpeg",[
+  "-v","error","-f","lavfi","-i","testsrc2=size=160x96:rate=8:duration=1",
+  "-c:v","libvpx","-f","webm","pipe:1",
+]);
 const html = (await readFile("ui/dist/index.html", "utf8"))
   .replace('<script type="module"', '<script src="/stress/mock-tauri.js"></script><script type="module"');
 const mock = (await readFile("stress/mock-tauri.js", "utf8"))
@@ -25,6 +30,7 @@ const mock = (await readFile("stress/mock-tauri.js", "utf8"))
     if (replaceFixture && N > 0)`)
   .replaceAll("jobs[N - 1].", "jobs[0].")
   .replace('    if (command === "get_snapshot") return snapshot;', `
+    if (command === "get_replace_original_capabilities") return {supports_trash:true,trash_note:null};
     if (command === "replace_original_with_completed_output") {
       return { ...jobs.find(j => j.id === args.jobId), cleanup_outcome: "trashed" };
     }
@@ -32,15 +38,12 @@ const mock = (await readFile("stress/mock-tauri.js", "utf8"))
       const png="data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20width=%22200%22%20height=%22100%22%3E%3Crect%20width=%22200%22%20height=%22100%22%20fill=%22gray%22/%3E%3C/svg%3E";
       return { orig_data_url:png,enc_data_url:png,delta_data_url:args.includeDelta?png:null,mae_pct:1,psnr_db:35 };
     }
-    if (command === "dequeue_jobs") return new Promise((resolve, reject) => {
-      window.removalLab = { args, finish(blocked) {
-        if (blocked) reject("Encoded output changed. No file was removed.");
-        else {
-          jobs.find(j => j.id === args.jobIds[0]).status = "listed";
-          resolve(1);
-        }
-      } };
-    });
+    if (command === "get_job_comparison_availability") {
+      const j=jobs.find(j=>j.id===args.jobId);
+      return { job_id:j.id, job_status:j.status, is_encoding:j.status==="encoding",
+        source_path:j.source_path,encoded_path:j.destination_path,original_available:true,
+        encoded_available:true,can_compare:true,duration_secs:1 };
+    }
     if (command === "get_staged_output_info") {
       const j = jobs.find(j => j.id === args.jobId);
       return { job_id: j.id, source_path: j.source_path, destination_path: j.destination_path,
@@ -52,11 +55,31 @@ const mock = (await readFile("stress/mock-tauri.js", "utf8"))
 
 try {
   for (const viewport of [{ width: 1320, height: 800 }, { width: 860, height: 640 }]) {
-    const page = await browser.newPage({ viewport });
+    const page = await browser.newPage({ viewport, userAgent:"Windows Media Shack synthetic browser" });
     page.setDefaultTimeout(5000);
+    await page.addInitScript(() => {
+      // Stock default already skips ordinary confirmations. Simulate a user
+      // who previously opted in, then changes their mind from the dialog.
+      if (!sessionStorage.getItem("replace-fixture-seeded")) {
+        sessionStorage.setItem("replace-fixture-seeded","1");
+        localStorage.setItem("ms_confirm_replace_original","true");
+        localStorage.setItem("ms_confirm_replace_larger","true");
+      }
+    });
     page.on("pageerror", error => errors.push(String(error)));
     await page.route("**/*", route => {
       const url = new URL(route.request().url());
+      if (url.host === "preview.localhost") {
+        const range = /^bytes=(\d+)-(\d*)$/.exec(route.request().headers().range ?? "");
+        const headers = {"access-control-allow-origin":"*", "accept-ranges":"bytes"};
+        if (range) {
+          const first=Number(range[1]), last=Math.min(fixtureVideo.length-1,range[2] ? Number(range[2]) : fixtureVideo.length-1);
+          if (first>last) return route.fulfill({status:416, headers:{"content-range":`bytes */${fixtureVideo.length}`}});
+          return route.fulfill({status:206, contentType:"video/webm",body:fixtureVideo.subarray(first,last+1),
+            headers:{...headers,"content-range":`bytes ${first}-${last}/${fixtureVideo.length}`}});
+        }
+        return route.fulfill({contentType:"video/webm",body:fixtureVideo,headers});
+      }
       if (url.host === "media-shack.test") {
         if (url.pathname === "/ui/index.html") return route.fulfill({ contentType: "text/html", body: html });
         if (url.pathname === "/stress/mock-tauri.js") return route.fulfill({ contentType: "text/javascript", body: mock });
@@ -105,21 +128,74 @@ try {
     await dialog.waitFor({state:"hidden"});
     assert.equal(await page.locator("#app").evaluate(el => el.inert),false);
 
+    const tableSelection=()=>page.evaluate(()=> Array.from(document.querySelectorAll("#qp-table-wrap tr.selected[data-job-id]"),el=>el.dataset.jobId));
+    const checked=()=>page.evaluate(()=> Array.from(document.querySelectorAll("#qp-table-wrap tr[data-job-id] input:checked"),el=>el.closest("tr").dataset.jobId));
+    const beforeSelected=await tableSelection(), beforeChecked=await checked();
+    const directDelta=page.locator('#qp-table-wrap tr[data-job-id="stress-000001"]:visible').getByRole("button",{name:"Delta",exact:true});
+    if (await directDelta.isVisible()) await directDelta.click();
+    else await menu(1,"Delta");
+    await dialog.getByText("Live Delta Window (Finished Output)",{exact:true}).waitFor();
+    const liveDelta=dialog.locator("#lp-pane-delta:visible");
+    await liveDelta.waitFor();
+    assert.equal(await dialog.getByRole("button",{name:"RGB Diff",exact:true}).getAttribute("aria-pressed"),"true");
+    // The desktop protocol can fall back from direct video to decoded frames in this harness.
+    let d;
+    for (let attempt=0; attempt<20 && !d; attempt++) {
+      await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+      d=await liveDelta.boundingBox();
+    }
+    assert(d,"Live Delta pane must be visible after decoder startup/fallback");
+    await page.mouse.move(d.x+d.width/2,d.y+d.height/2);
+    await page.mouse.down();
+    await page.mouse.move(8, viewport.height-150,{steps:16});
+    await page.mouse.up();
+    assert.deepEqual(await tableSelection(),beforeSelected);
+    assert.deepEqual(await checked(),beforeChecked);
+    assert.equal(await page.evaluate(()=>window.getSelection()?.containsNode(document.querySelector("#app"),true)),false);
+    const seek=dialog.getByRole("slider",{name:"Seek video comparison timestamp"});
+    await seek.focus();
+    await page.keyboard.press("Home");
+    const step=await seek.evaluate(el=>Number(el.step));
+    await page.keyboard.press("ArrowRight");
+    assert(Math.abs(await seek.evaluate(el=>el.valueAsNumber)-step)<1e-6);
+    await page.keyboard.press("Escape");
+    await dialog.waitFor({state:"hidden"});
+    const restoredRow=page.locator('#qp-table-wrap tr[data-job-id="stress-000001"]:visible');
+    const checkRow=restoredRow.locator("input[type=checkbox]");
+    const wasChecked=await checkRow.isChecked();
+    await checkRow.click();
+    assert.equal(await checkRow.isChecked(),!wasChecked);
+
+    await menu(1,"Delete Output…");
+    assert.equal(await dialog.getByRole("checkbox").count(),0,"standalone Delete Output has no saved-skip checkbox");
+    await dialog.getByRole("button",{name:"Cancel",exact:true}).click();
+
+    await menu(1,"Delete Source Video…");
+    await dialog.getByRole("button",{name:"Move to Trash",exact:true}).waitFor();
+    assert.equal(await dialog.getByRole("checkbox").count(),0,"Delete Source has no saved-skip checkbox");
+    await dialog.getByRole("button",{name:"Cancel",exact:true}).click();
+
+    await menu(1,"Delete Output Permanently & Remove…");
+    await dialog.getByRole("button",{name:"Delete Permanently & Remove",exact:true}).waitFor();
+    assert.equal(await dialog.getByRole("checkbox").count(),0,"Permanently delete and remove has no saved-skip checkbox");
+    await dialog.getByRole("button",{name:"Cancel",exact:true}).click();
+
     const openReplace = async () => {
       const row=page.locator('#qp-table-wrap tr[data-job-id="stress-000001"]:visible');
       const direct=row.getByRole("button",{name:"Replace",exact:true});
       if (await direct.isVisible()) await direct.click();
-      else await menu(1,"Replace Original");
+      else await menu(1,"Replace");
     };
     const count = () => page.evaluate(() => window.__stressHarness.commandCalls.filter(c=>c.command==="replace_original_with_completed_output").length);
     const dontAsk = () => dialog.getByRole("checkbox",{name:/Don't ask again/});
     const confirm = dialog.getByRole("button",{name:"Replace & Move to Trash",exact:true});
     await openReplace();
+    try { await confirm.waitFor(); } catch (error) { console.error("dialog",await dialog.allTextContents(),"calls",await page.evaluate(()=>window.__stressHarness.commandCalls.slice(-12))); throw error; }
     await dontAsk().check();
     await dialog.getByRole("button",{name:"Forever",exact:true}).click();
     await dialog.getByRole("button",{name:"Cancel",exact:true}).click();
     assert.equal(await count(),0);
-    assert.equal(await page.evaluate(()=>localStorage.getItem("ms_confirm_replace_original")),null);
+    assert.equal(await page.evaluate(()=>localStorage.getItem("ms_confirm_replace_original")),"true");
     await openReplace();
     await dontAsk().check();
     await dialog.getByRole("button",{name:"Forever",exact:true}).click();
@@ -129,7 +205,10 @@ try {
     await openReplace();
     await page.waitForFunction(()=>window.__stressHarness.commandCalls.filter(c=>c.command==="replace_original_with_completed_output").length===2);
     await page.reload();
-    await page.locator("#btn-strip-queue:visible").first().click();
+    await page.locator("#btn-strip-queue:visible").first().waitFor();
+    if (!await page.locator('#qp-table-wrap tr[data-job-id="stress-000001"]:visible').count()) {
+      await page.locator("#btn-strip-queue:visible").first().click();
+    }
     await openReplace();
     await page.waitForFunction(()=>window.__stressHarness.commandCalls.filter(c=>c.command==="replace_original_with_completed_output").length===1);
     assert.deepEqual(errors,[]);
