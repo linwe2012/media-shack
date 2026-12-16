@@ -110,6 +110,7 @@ pub struct MediaShackApp {
     pub(super) tab_drive_checking: bool,
     _slider_subs: Vec<Subscription>,
     pub(in crate::ui) forward_targets: Option<Vec<String>>,
+    pub(super) forwarding: Option<filters::ForwardPending>,
     pub(super) reloading_ffprobe_tab: bool,
     pub(super) import_progress: Option<crate::backend::ImportProgressSnapshot>,
     staged_imports: HashMap<String, import_ops::StagedImportUiState>,
@@ -421,11 +422,15 @@ impl MediaShackApp {
             let mut needs_meta = false;
             let mut needs_tasks = false;
             let mut migration = None;
+            let mut forward_summary = None;
             let mut latest_progress: Option<JobProgressEvent> = None;
             for ev in events {
                 match ev {
                     BackendEvent::SnapshotChanged => needs_meta = true,
                     BackendEvent::JobProgress(p) => latest_progress = Some(p),
+                    BackendEvent::Other(name, payload) if name == "forward_summary" => {
+                        forward_summary = payload.get("message").and_then(|s| s.as_str()).map(str::to_owned);
+                    }
                     BackendEvent::Other(name, payload) if name == "cache_migration" => {
                         migration = Some(payload);
                     }
@@ -441,6 +446,10 @@ impl MediaShackApp {
                 }
             }
             let update_res = this.update(cx, |app, cx| {
+                if let Some(message) = forward_summary {
+                    app.set_status(message);
+                    cx.notify();
+                }
                 let refreshed_meta = if needs_meta {
                     match app.backend.ui_meta_snapshot() {
                         Ok(meta) => Some(meta),
@@ -816,6 +825,7 @@ impl MediaShackApp {
                 sub_custom_flags,
             ],
             forward_targets: None,
+            forwarding: None,
             reloading_ffprobe_tab: false,
             import_progress: None,
             staged_imports: HashMap::new(),
@@ -2433,6 +2443,9 @@ impl Render for MediaShackApp {
             })
             .when_some(self.forward_targets.as_ref(), |el, ids| {
                 el.child(self.render_forward_modal(ids, cx))
+            })
+            .when_some(self.forwarding.as_ref(), |el, pending| {
+                el.child(self.render_forward_pending(pending, cx))
             })
             .when(self.playground_ui.picker_open, |el| {
                 el.child(self.render_playground_picker_modal(cx))

@@ -149,6 +149,12 @@ export interface ToolsModalState {
 }
 
 export interface ForwardModalState {
+  submitting: boolean;
+  stopping: boolean;
+  canStop: boolean;
+  usingOutput: boolean;
+  onToggleOriginals: (() => void) | null;
+  onStop: () => void;
   count: number;
   label: string;
   sourceTabName: string;

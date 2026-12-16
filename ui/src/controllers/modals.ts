@@ -97,6 +97,11 @@ export function createModalsController(ctx: AppContext): ModalsController {
 
   function closeModal() {
     if (chromeState.modal?.removalProgress) return;
+    const body = chromeState.modal?.body;
+    if (body?.kind === "forward" && body.state.submitting) {
+      body.state.onStop();
+      return;
+    }
     chromeState.modal = null;
     chromeState.modalExpanded = false;
   }

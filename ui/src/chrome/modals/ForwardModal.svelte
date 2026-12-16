@@ -30,6 +30,13 @@
     </span>
     <span class="muted tabular-nums">{model.totalBytesLabel}</span>
   </div>
+  {#if model.onToggleOriginals}
+    <div class="inline-row">
+      <button type="button" class="btn btn-ghost btn-sm" onclick={model.onToggleOriginals} disabled={model.submitting}>
+        {model.usingOutput ? "Use originals instead" : "Use outputs instead"}
+      </button>
+    </div>
+  {/if}
   <ReviewPages label="forwarding files" items={model.items} size={100}>
     {#snippet children(items)}
       <div style="max-height:140px;overflow-y:auto;padding:8px 10px;border-radius:10px;background:var(--surface-2);border:1px solid var(--border);display:flex;flex-direction:column;gap:5px;">
@@ -49,6 +56,7 @@
         {@const isSel = model.selectedTargetId === ot.id}
         <button
           type="button"
+          disabled={model.submitting}
           class="fwd-tab-card"
           class:active={isSel}
           role="radio"
@@ -76,6 +84,7 @@
       {/each}
       <button
         type="button"
+        disabled={model.submitting}
         class="fwd-tab-card is-new"
         class:active={model.selectedTargetId === "__new__"}
         role="radio"
@@ -102,6 +111,7 @@
       <div class="field-block">
         <label class="field-label" for="fwd-new-name">New Tab Name</label>
         <input
+          disabled={model.submitting}
           id="fwd-new-name"
           bind:this={nameInputEl}
           class="full-input"
@@ -116,6 +126,7 @@
           {#each (["explore", "encode", "edit", "organize", "repair"] as const) as m (m)}
             <button
               type="button"
+              disabled={model.submitting}
               class="tab-mode-btn"
               class:active={model.selectedNewMode === m}
               style="justify-content:center;"

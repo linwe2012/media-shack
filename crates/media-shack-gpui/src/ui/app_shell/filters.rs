@@ -15,6 +15,13 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::time::Instant;
 
+pub(in crate::ui) struct ForwardPending {
+    source: String,
+    count: usize,
+    mode: TabType,
+    stopping: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::ui) enum ColFilterColumn {
     File,
@@ -733,6 +740,13 @@ impl MediaShackApp {
             }
             cx.stop_propagation();
             cx.notify();
+            return;
+        }
+        if self.forwarding.is_some() {
+            if key == "escape" {
+                self.stop_forward(cx);
+            }
+            cx.stop_propagation();
             return;
         }
         if self.forward_targets.is_some() || self.playground_ui.picker_open {
@@ -2978,6 +2992,90 @@ impl MediaShackApp {
         cx.notify();
     }
 
+    pub(super) fn forward_to_new_tab(
+        &mut self,
+        source: String,
+        mode: TabType,
+        ids: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.forwarding.is_some() { return; }
+        if source != self.active_queue_id() || ids.is_empty() {
+            self.set_error("That selection changed. Choose the videos again.");
+            cx.notify();
+            return;
+        }
+        self.forwarding = Some(ForwardPending {
+            source: source.clone(), count: ids.len(), mode, stopping: false,
+        });
+        cx.notify();
+        let backend = self.backend.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let owner = source.clone();
+            let result = cx.background_executor().spawn(async move {
+                backend.forward_resources_to_tab(&source, None, mode, &ids)
+            }).await;
+            let _ = cx.update(|window, cx| {
+                let _ = this.update(cx, |app, cx| {
+                    let stopping = app.forwarding.take().is_some_and(|f| f.stopping);
+                    match result {
+                        Ok(dest) => {
+                            if let Some(meta) = app.meta.as_mut() {
+                                if !meta.queues.iter().any(|q| q.id == dest.id) {
+                                    meta.queues.push(dest.clone());
+                                }
+                            }
+                            if app.active_queue_id() == owner {
+                                app.select_resource_tab(&dest.id, window, cx);
+                            }
+                            if app.active_queue_id() == dest.id {
+                                app.ensure_tab_rows_loaded(&dest.id, true, cx);
+                            }
+                            if stopping {
+                                app.set_status("Forward finished before it could stop.");
+                            }
+                        }
+                        Err(e) if stopping && e.contains("Forward stopped") => app.set_status(e),
+                        Err(e) => app.set_error(e),
+                    }
+                    cx.notify();
+                });
+            });
+        }).detach();
+    }
+
+    fn stop_forward(&mut self, cx: &mut Context<Self>) {
+        let Some(run) = self.forwarding.as_mut() else { return };
+        if run.mode == TabType::Edit || run.stopping { return; }
+        if self.backend.cancel_tab_forward(&run.source) {
+            run.stopping = true;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn render_forward_pending(
+        &self,
+        pending: &ForwardPending,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div().id("forward-pending").absolute().inset_0().bg(rgba(0x00000099))
+            .flex().items_center().justify_center().occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(div().flex().items_center().p(px(16.)).gap(px(12.)).rounded(px(12.))
+                .bg(Palette::surface()).text_sm().text_color(Palette::text())
+                .child(format!("Forwarding {} selected…", pending.count))
+                .when(pending.mode != TabType::Edit, |el| {
+                    el.child(modal_btn_when(
+                        "forward-stop",
+                        if pending.stopping { "Stopping…" } else { "Stop" },
+                        false,
+                        pending.stopping.then_some("Waiting for the current file to finish."),
+                        cx.listener(|app, _, _, cx| app.stop_forward(cx)),
+                    ))
+                }))
+    }
+
     pub(in crate::ui) fn render_forward_modal(
         &self,
         ids: &[String],
@@ -3015,7 +3113,7 @@ impl MediaShackApp {
                     div().id(SharedString::from(format!("fwd-{label}"))).debug_selector(|| format!("fwd-{label}")).flex().items_center().gap(px(5.))
                         .px(px(9.)).py(px(6.)).rounded(px(7.)).cursor_pointer().bg(Palette::surface_elevated())
                         .hover(|s| s.bg(Palette::hover_bg())).text_xs().text_color(Palette::text())
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, window, cx| {
                             let Some(ids) = this.forward_targets.take() else { return; };
                             if this.active_queue_id() != qid {
                                 this.set_error("That selection belongs to a different tab.");
@@ -3024,17 +3122,7 @@ impl MediaShackApp {
                             } else if mode == TabType::Playground {
                                 this.playground_open_job_ids(&ids, cx);
                             } else {
-                                match this.backend.forward_resources_to_tab(&qid, None, mode, &ids) {
-                                    Ok(dest) => {
-                                        let dest_id = dest.id.clone();
-                                        this.selected_ids.clear();
-                                        this.persist_selected_ids();
-                                        this.reload_meta_only(cx);
-                                        this.selected_ids = this.backend.load_checked_jobs(&dest_id);
-                                        this.ensure_tab_rows_loaded(&dest_id, true, cx);
-                                    }
-                                    Err(err) => this.set_error(err),
-                                }
+                                this.forward_to_new_tab(qid.clone(), mode, ids, window, cx);
                             }
                             cx.notify();
                         }))

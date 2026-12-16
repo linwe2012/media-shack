@@ -37,7 +37,15 @@ await page.route("**/stress/mock-tauri.js", async intercept => {
     }
     if (["dequeue_jobs", "retry_jobs", "remove_pending_jobs"].includes(command)) return args.jobIds.length;
     if (command === "delete_job_sources") return args.jobIds.map(id => [id, { Ok: "synthetic" }]);
-    if (command === "forward_resources_to_tab") return queues[1];
+    if (command === "forward_resources_to_tab") {
+      if (audit.outputGone && args.useOutputFile) throw Error("Output unavailable. Restore it or choose the original.");
+      if (audit.slowForward) {
+        await new Promise(resolve => audit.endForward = resolve);
+        throw new Error("Forward stopped. Nothing was added.");
+      }
+      return queues[1];
+    }
+    if (command === "cancel_tab_forward") { audit.endForward(); return true; }
     if (command === "playground_get_session") return null;
     if (command === "playground_probe_source") return { path: args.sourcePath, name: args.sourcePath.split("/").at(-1),
       duration_secs: 25, width: 64, height: 64, size_bytes: 1024, codec: "h264" };
@@ -175,6 +183,27 @@ try {
   console.log("PASS: Forward to Playground sends exactly the two selected clips across pages in place");
 
   await go("");
+  await menu("desel-all");
+  await selection(0);
+  await click(row(1) + " .job-chk");
+  await selection(1);
+  await click("#btn-forward-tab");
+  await page.evaluate(() => { window.actionAudit.slowForward = true; });
+  const modal = page.locator(".modal-box:visible");
+  const submitForward = () => modal.getByRole("button", { name: "Forward", exact: true }).click();
+  await submitForward();
+  const stopForward = modal.getByRole("button", { name: "Stop", exact: true });
+  await stopForward.waitFor();
+  assert(await modal.getByRole("button", { name: "Forwarding…", exact: true }).isDisabled());
+  assert(await modal.getByRole("button", { name: "Open in Playground", exact: true }).isDisabled());
+  await stopForward.click();
+  await page.getByText(/Forward stopped/).first().waitFor();
+  assert.deepEqual(await commands("cancel_tab_forward"), [{ queueId: "queue-main" }]);
+  await page.evaluate(() => { window.actionAudit.slowForward = false; });
+  await submitForward();
+  await modal.waitFor({ state: "hidden" });
+  assert.deepEqual((await commands("forward_resources_to_tab")).map(c => c.jobIds), [["stress-000001"], ["stress-000001"]]);
+  console.log("PASS: Forward disables double dispatch, Stop is tab-scoped, and retry preserves exact IDs");
   await click("#btn-add-files");
   await click("#import-scan-banner button");
   await first("#import-scan-banner").waitFor({ state:"hidden" });
@@ -193,6 +222,19 @@ try {
   const repaired = (await commands("forward_resources_to_tab")).at(-1);
   assert.deepEqual(repaired.jobIds, ["stress-000751"]);
   assert.equal(repaired.useOutputFile, true);
+  await page.evaluate(() => { window.actionAudit.outputGone = true; });
+  await click("#btn-repair-fwd-all");
+  await submitForward();
+  await page.getByText(/Output unavailable/).first().waitFor();
+  assert.equal((await commands("forward_resources_to_tab")).length, 2);
+  await modal.getByRole("button", { name: "Use originals instead", exact:true }).click();
+  await modal.getByText("clip-000751.mkv", { exact:true }).waitFor();
+  await submitForward();
+  await modal.waitFor({ state: "hidden" });
+  const original = (await commands("forward_resources_to_tab")).at(-1);
+  assert.equal(original.useOutputFile, false);
+  assert.deepEqual(original.jobIds, repaired.jobIds);
+  console.log("PASS: missing output never substitutes the original until explicitly chosen");
   await click("#btn-start-queue");
   const stop = first("#btn-stop-repair");
   await stop.click();

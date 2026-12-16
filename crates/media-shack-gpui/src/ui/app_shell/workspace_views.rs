@@ -2917,23 +2917,8 @@ impl MediaShackApp {
                                 "exp-fwd-ready-repair",
                                 format!("Forward {rep_count} → Repair Tab"),
                                 false,
-                                cx.listener(move |this, _, _, cx| {
-                                    match this.backend.forward_resources_to_tab(
-                                        &qid_rep,
-                                        None,
-                                        TabType::Repair,
-                                        &ids,
-                                    ) {
-                                        Ok(dest) => {
-                                            let dest_id = dest.id.clone();
-                                            this.reload_meta_only(cx);
-                                            this.ensure_tab_rows_loaded(&dest_id, true, cx);
-                                        }
-                                        Err(e) => {
-                                            this.set_error(e);
-                                            cx.notify();
-                                        }
-                                    }
+                                cx.listener(move |this, _, window, cx| {
+                                    this.forward_to_new_tab(qid_rep.clone(), TabType::Repair, ids.clone(), window, cx);
                                 }),
                             ))
                         })

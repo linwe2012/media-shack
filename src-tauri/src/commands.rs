@@ -1570,6 +1570,11 @@ pub fn set_job_decision(
 }
 
 #[tauri::command]
+pub fn cancel_tab_forward(state: State<'_, AppState>, queue_id: String) -> bool {
+    state.service.cancel_tab_forward(&queue_id)
+}
+
+#[tauri::command]
 pub async fn forward_resources_to_tab(
     state: State<'_, AppState>,
     from_queue_id: String,

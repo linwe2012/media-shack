@@ -3511,6 +3511,9 @@ export function startApp() {
   }
   initTitlebarChrome();
 
+  event.listen<{ message: string }>("forward_summary", (e) => {
+    if (e.payload?.message) showToast(e.payload.message, "info");
+  });
   event.listen<ImportProgress>("import_scan_progress", (e) => {
     const qid = e.payload.queue_id;
     if (qid) {

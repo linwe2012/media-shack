@@ -439,14 +439,32 @@ export function createImportController(ctx: AppContext): ImportController {
       return;
     }
 
-    const totalFwdBytes = chosenJobs.reduce((sum, j) => sum + (j.input_bytes || 0), 0);
+    const describeFiles = (outputs: boolean) => {
+      let total = 0;
+      let missingSize = false;
+      const items = chosenJobs.map(j => {
+        const repaired = mode === "repair" ? snapshot.tab_repair_items?.[j.id] : null;
+        const file = !outputs ? j.source_path : repaired ? repaired.output_path : j.destination_path;
+        const size = !outputs ? j.input_bytes : repaired ? repaired.output_bytes : j.output_bytes;
+        if (size == null) missingSize = true;
+        else total += size;
+        return {
+          name: file?.split(/[\/]/).pop() || (outputs ? "Output unavailable" : jobFileName(j)),
+          bytesLabel: size == null ? "—" : fmtBytes(size),
+        };
+      });
+      return { items, totalBytesLabel: missingSize ? "—" : fmtBytes(total) };
+    };
     const otherTabs = snapshot.queues.filter((oq) => oq.id !== q.id);
     const preferredExisting = otherTabs.find((oq) => activeMode(oq) === destMode);
     // Originals are already in this queue. Repaired/encoded outputs are new resources.
     const inPlace = !useOut && destMode === "encode" && chosenJobs.length === jobIds.length;
     const selectedTargetId = inPlace ? q.id : preferredExisting?.id ?? "__new__";
     if (inPlace) otherTabs.unshift(q);
-    let submitting = false;
+    const liveForward = () => {
+      const body = chromeState.modal?.body;
+      return body?.kind === "forward" ? body.state : null;
+    };
     const selectedNewMode = destMode;
     const defaultNewName = (m: string) =>
       m === "encode" ? `${q.name} · Compress` : m === "edit" ? `${q.name} · Edit` : m === "repair" ? `${q.name} · Repair` : m === "organize" ? `${q.name} · Organize` : `${q.name} · Explore`;
@@ -460,17 +478,43 @@ export function createImportController(ctx: AppContext): ImportController {
     }
 
     const forwardState = {
+      submitting: false,
+      stopping: false,
+      canStop: false,
+      usingOutput: useOut,
       count: chosenJobs.length,
       label,
       sourceTabName: q.name,
-      totalBytesLabel: fmtBytes(totalFwdBytes),
-      items: chosenJobs.map((j) => {
-        const repOut = snapshot.tab_repair_items?.[j.id]?.output_path;
-        return {
-          name: useOut && repOut ? (repOut.split(/[\\/]/).pop() || jobFileName(j)) : jobFileName(j),
-          bytesLabel: fmtBytes(j.input_bytes),
-        };
-      }),
+      ...describeFiles(useOut),
+      onToggleOriginals: !useOut ? null : () => {
+        const state = liveForward();
+        if (!state || state.submitting) return;
+        state.usingOutput = !state.usingOutput;
+        state.label = state.usingOutput ? label : "selected originals";
+        Object.assign(state, describeFiles(state.usingOutput));
+      },
+      onStop: async () => {
+        const state = liveForward();
+        if (!state?.submitting || !state.canStop || state.stopping) return;
+        state.stopping = true;
+        try {
+          // A click can beat worker registration. Only poll while this exact
+          // modal and request still own the cancellation control.
+          while (liveForward() === state && state.submitting && state.stopping) {
+            if (chromeState.actionRead) {
+              chromeState.actionRead.cancel();
+              return;
+            }
+            if (await ctx.invoke<boolean>("cancel_tab_forward", { queueId: q.id })) return;
+            await new Promise(resolve => setTimeout(resolve, 120));
+          }
+        } catch (error) {
+          if (liveForward() === state && state.submitting) {
+            state.stopping = false;
+            showToast(`Could not stop Forward: ${String(error)}`, "warn");
+          }
+        }
+      },
       otherTabs: otherTabs.map((ot) => {
         const m = ot.id === q.id ? "encode" : activeMode(ot);
         const meta = MODE_META[m] || MODE_META.encode;
@@ -488,20 +532,25 @@ export function createImportController(ctx: AppContext): ImportController {
       defaultNameForMode: (m: WorkspaceMode) => defaultNewName(m),
       onSubmit: async () => {
         const modal = chromeState.modal;
-        if (submitting || modal?.body.kind !== "forward" || modal.body.state.onSubmit !== forwardState.onSubmit) return;
+        if (modal?.body.kind !== "forward" || modal.body.state.submitting || modal.body.state.onSubmit !== forwardState.onSubmit) return;
         // Read the live Svelte proxy, not the initial raw object captured by the footer.
         const state = modal.body.state;
         const current = ctx.activeQueue();
-        if (!current || current.id !== q.id) {
-          showToast("That selection belongs to a different tab.", "warn");
+        if (!current || current.id !== q.id || activeMode(current) !== mode) {
+          showToast("That tab changed. Review your selection and try again.", "warn");
           return;
         }
         const isNew = state.selectedTargetId === "__new__";
-        submitting = true;
+        const destination = isNew ? state.selectedNewMode
+          : snapshot.queues.find(tab => tab.id === state.selectedTargetId)?.tab_type;
+        state.canStop = destination !== "edit";
+        state.submitting = true;
+        state.stopping = false;
         try {
           if (inPlace && state.selectedTargetId === q.id) {
             if (!await ctx.resolveActionJobs(current, jobIds) || chromeState.modal !== modal) return;
-            if (!await ctx.switchQueueModeOptimistic(current, "encode")) return;
+            state.canStop = false;
+            if (state.stopping || !await ctx.switchQueueModeOptimistic(current, "encode")) return;
             if (chromeState.modal !== modal || ctx.activeQueue()?.id !== q.id) return;
             ctx.setActiveEncodeSubView(current, "list");
             ctx.checkedJobIds.clear();
@@ -523,26 +572,35 @@ export function createImportController(ctx: AppContext): ImportController {
               newTabName: isNew ? (state.newTabName.trim() || defaultNewName(state.selectedNewMode)) : null,
               newTabMode: isNew ? state.selectedNewMode : null,
               jobIds,
-              useOutputFile: Boolean(useOut),
+              useOutputFile: state.usingOutput,
             });
             if (dest?.tab_type === "edit" && ctx.activeQueue()?.id === q.id && chromeState.modal === modal) {
               await ctx.refreshSnapshot();
               if (ctx.activeQueue()?.id === q.id && chromeState.modal === modal) await ctx.activateQueueTab(dest.id);
             }
           }
+          if (state.stopping) showToast("Forward finished before it could stop.", "info");
+          state.submitting = false;
           if (chromeState.modal === modal) ctx.closeModal();
         } catch (err) {
-          showToast(String(err), "warn");
+          showToast(String(err), state.stopping && /Forward stopped/i.test(String(err)) ? "info" : "warn");
         } finally {
-          submitting = false;
+          state.submitting = false;
+          state.stopping = false;
+          state.canStop = false;
         }
       },
     };
 
     ctx.openModalEl("Forward Resources to Tab", { kind: "forward", state: forwardState }, [
-      { label: "Cancel", cls: "btn", onClick: ctx.closeModal },
+      {
+        label: "Cancel", cls: "btn", onClick: ctx.closeModal,
+        getLabel: () => liveForward()?.stopping ? "Stopping…" : liveForward()?.submitting && liveForward()?.canStop ? "Stop" : "Cancel",
+        getDisabled: () => Boolean(liveForward()?.submitting && (!liveForward()?.canStop || liveForward()?.stopping)),
+      },
       ...(activeMode(q) === "encode" ? [{
         label: useOut ? "Open originals in Playground" : "Open in Playground",
+        getDisabled: () => Boolean(liveForward()?.submitting),
         cls: "btn",
         onClick: () => {
           ctx.closeModal();
@@ -555,6 +613,8 @@ export function createImportController(ctx: AppContext): ImportController {
       }] : []),
       {
         label: "Forward",
+        getLabel: () => liveForward()?.submitting ? "Forwarding…" : "Forward",
+        getDisabled: () => Boolean(liveForward()?.submitting),
         cls: "btn btn-primary",
         onClick: () => forwardState.onSubmit(),
       },

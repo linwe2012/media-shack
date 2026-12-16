@@ -527,6 +527,7 @@ pub fn run() {
             commands::set_tab_workspace_meta,
             commands::set_job_decision,
             commands::forward_resources_to_tab,
+            commands::cancel_tab_forward,
             commands::run_tab_dedupe_scan,
             commands::run_tab_repair_diagnosis,
             commands::run_tab_repair_execute,
