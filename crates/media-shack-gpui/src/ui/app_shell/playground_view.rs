@@ -126,18 +126,7 @@ fn axis_choices(
 ) -> &'static [(&'static str, &'static str)] {
     match kind {
         PlaygroundAxisKind::Codec => &[("hevc", "HEVC"), ("av1", "AV1")],
-        PlaygroundAxisKind::Crf => &[
-            ("16", "CRF 16"),
-            ("18", "CRF 18"),
-            ("20", "CRF 20"),
-            ("22", "CRF 22"),
-            ("24", "CRF 24"),
-            ("26", "CRF 26"),
-            ("28", "CRF 28"),
-            ("30", "CRF 30"),
-            ("32", "CRF 32"),
-            ("36", "CRF 36"),
-        ],
+        PlaygroundAxisKind::Crf => &[],
         PlaygroundAxisKind::Effort => match base_codec {
             VideoCodec::Hevc => &[
                 ("fast", "Fast"),
@@ -207,7 +196,7 @@ fn axis_choices(
 fn axis_default_values(kind: PlaygroundAxisKind, base_codec: VideoCodec) -> Vec<String> {
     match kind {
         PlaygroundAxisKind::Codec => vec!["hevc".into(), "av1".into()],
-        PlaygroundAxisKind::Crf => vec!["18".into(), "22".into(), "26".into(), "30".into()],
+        PlaygroundAxisKind::Crf => base_codec.playground_quality().1.map(|value| value.to_string()).to_vec(),
         PlaygroundAxisKind::Effort => match base_codec {
             VideoCodec::Hevc => vec!["fast".into(), "medium".into(), "slow".into()],
             VideoCodec::Av1 => vec!["8".into(), "6".into(), "5".into()],
@@ -252,10 +241,26 @@ struct MatrixDraft {
     values: Vec<String>,
 }
 
+fn shared_matrix_setting(kind: PlaygroundAxisKind) -> bool {
+    matches!(kind, PlaygroundAxisKind::Container | PlaygroundAxisKind::TenBit)
+}
+
+pub(super) fn codec_quality_index(codec: VideoCodec) -> usize {
+    usize::from(codec == VideoCodec::Av1)
+}
+
+pub(super) fn quality_input_values(raw: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    raw.split([',', ';', '\n']).map(str::trim)
+        .filter(|part| !part.is_empty() && seen.insert(*part))
+        .map(str::to_owned).collect()
+}
+
 fn encoder_recipe(preset: &EncodeRecipe, codec: VideoCodec) -> EncodeRecipe {
     let mut recipe = preset.clone();
     if recipe.codec != codec {
         recipe.codec = codec;
+        recipe.crf = codec.playground_quality().0;
         recipe.effort = if codec == VideoCodec::Hevc { "slow" } else { "5" }.into();
         recipe.aq_mode = None;
         recipe.tune = None;
@@ -338,6 +343,7 @@ pub(in crate::ui) struct PlaygroundUiState {
     pub(in crate::ui) base_recipe: EncodeRecipe,
     base_id: String,
     matrix_drafts: Vec<MatrixDraft>,
+    quality_inputs: [[Entity<InputState>; 2]; 2],
     fixed_codec: VideoCodec,
     codec_parameterized: bool,
     sweep_codecs: Vec<VideoCodec>,
@@ -372,6 +378,7 @@ impl PlaygroundUiState {
         picker_search_input: Entity<InputState>,
         preset_name_input: Entity<InputState>,
         preset_flags_input: Entity<InputState>,
+        quality_inputs: [[Entity<InputState>; 2]; 2],
     ) -> Self {
         let mut selected_preset_ids = HashSet::new();
         selected_preset_ids.insert("hevc-hq".to_string());
@@ -424,6 +431,7 @@ impl PlaygroundUiState {
             base_recipe: EncodeRecipe::archive_balanced_default(),
             base_id: "default".to_string(),
             matrix_drafts: Vec::new(),
+            quality_inputs,
             fixed_codec: base_codec,
             codec_parameterized: false,
             sweep_codecs: vec![VideoCodec::Hevc, VideoCodec::Av1],
@@ -457,7 +465,14 @@ impl PlaygroundUiState {
         self.starting_run || self.polling_session
     }
 
-    fn set_base(&mut self, id: String, recipe: EncodeRecipe) {
+    fn set_base(&mut self, id: String, recipe: EncodeRecipe, window: &mut Window, cx: &mut Context<MediaShackApp>) {
+        for codec in [VideoCodec::Hevc, VideoCodec::Av1] {
+            let [fixed, sweep] = &self.quality_inputs[codec_quality_index(codec)];
+            let initial = encoder_recipe(&recipe, codec).crf.to_string();
+            let values = codec.playground_quality().1.map(|value| value.to_string()).join(", ");
+            fixed.update(cx, |input, cx| input.set_value(initial, window, cx));
+            sweep.update(cx, |input, cx| input.set_value(values, window, cx));
+        }
         self.fixed_codec = recipe.codec;
         self.matrix_drafts.clear();
         self.base_id = id;
@@ -469,6 +484,7 @@ impl PlaygroundUiState {
     }
 
     fn draft_for(&self, codec: VideoCodec, kind: PlaygroundAxisKind) -> MatrixDraft {
+        let codec = if shared_matrix_setting(kind) { VideoCodec::Hevc } else { codec };
         self.matrix_drafts.iter().find(|draft| draft.codec == codec && draft.kind == kind).cloned()
             .unwrap_or_else(|| MatrixDraft {
                 codec, kind, parameterized: false,
@@ -480,11 +496,18 @@ impl PlaygroundUiState {
     fn edit_matrix_draft(&mut self, codec: VideoCodec, kind: PlaygroundAxisKind, edit: impl FnOnce(&mut MatrixDraft)) {
         let mut draft = self.draft_for(codec, kind);
         edit(&mut draft);
-        if let Some(current) = self.matrix_drafts.iter_mut().find(|entry| entry.codec == codec && entry.kind == kind) {
+        if let Some(current) = self.matrix_drafts.iter_mut().find(|entry| entry.codec == draft.codec && entry.kind == kind) {
             *current = draft;
         } else {
             self.matrix_drafts.push(draft);
         }
+    }
+
+    pub(super) fn update_quality_draft(&mut self, codec: VideoCodec, sweep: bool, raw: String) {
+        self.edit_matrix_draft(codec, PlaygroundAxisKind::Crf, |draft| {
+            if sweep { draft.values = quality_input_values(&raw); }
+            else { draft.fixed = raw; }
+        });
     }
 
     pub(in crate::ui) fn codec_matrices(&self) -> Vec<PlaygroundCodecMatrix> {
@@ -492,7 +515,7 @@ impl PlaygroundUiState {
             let base_recipe = encoder_recipe(&self.base_recipe, codec);
             let mut fixed = Vec::new();
             let mut axes = Vec::new();
-            for setting in self.matrix_drafts.iter().filter(|s| s.codec == codec) {
+            for setting in self.matrix_drafts.iter().filter(|s| s.codec == codec || shared_matrix_setting(s.kind)) {
                 if setting.parameterized {
                     axes.push(PlaygroundAxis { kind: setting.kind, values: setting.values.clone() });
                 } else if setting.fixed != render_fixed_value(&base_recipe, setting.kind) {
@@ -555,7 +578,7 @@ impl PlaygroundUiState {
             let mut total = 0usize;
             for codec in self.matrix_codecs() {
                 let mut count = 1usize;
-                for draft in self.matrix_drafts.iter().filter(|d| d.codec == *codec && d.parameterized) {
+                for draft in self.matrix_drafts.iter().filter(|d| (d.codec == *codec || shared_matrix_setting(d.kind)) && d.parameterized) {
                     if draft.values.is_empty() { return 0; }
                     count = count.saturating_mul(draft.values.len());
                 }
@@ -574,6 +597,20 @@ impl PlaygroundUiState {
             && request.presets.len() != self.selected_preset_ids.len()
         {
             return Err("A preset is no longer available. Select presets again.".into());
+        }
+        if self.run_mode == PlaygroundRunMode::Matrix {
+            for codec in self.matrix_codecs() {
+                let draft = self.draft_for(*codec, PlaygroundAxisKind::Crf);
+                let values = if draft.parameterized { draft.values } else { vec![draft.fixed] };
+                let (min, max) = codec.playground_crf_range();
+                if values.is_empty() || values.iter().any(|value| {
+                    let value = value.trim();
+                    value.is_empty() || !value.bytes().all(|ch| ch.is_ascii_digit())
+                        || value.parse::<u32>().map_or(true, |number| number < min || number > max)
+                }) {
+                    return Err(format!("{} CRF: enter whole numbers from {min} to {max}.", codec.display_name()));
+                }
+            }
         }
         let count = self.planned_count(named);
         validate_playground_size(count, clips).map(|_| ())
@@ -1999,6 +2036,83 @@ impl MediaShackApp {
                 .text_xs()
                 .min_w_0()
         };
+        let render_setting = |codec: VideoCodec, kind: PlaygroundAxisKind, cx: &mut Context<Self>| {
+            let draft = pg.draft_for(codec, kind);
+            let mut choices: Vec<_> = axis_choices(kind, codec).iter()
+                .map(|&(value, label)| (value.to_owned(), label.to_owned())).collect();
+            if !draft.parameterized && !choices.iter().any(|(value, _)| value == &draft.fixed) {
+                choices.insert(0, (draft.fixed.clone(), draft.fixed.clone()));
+            }
+            let mut row = group()
+                .child(div().text_color(Palette::muted()).child(axis_label(kind)))
+                .children([(false, "Fixed"), (true, "Parameterized")].into_iter().map(|(mode, label)| {
+                    choice_pill(SharedString::from(format!("pg-setting-{}-{kind:?}-{label}", codec.short_tag())), label,
+                        draft.parameterized == mode,
+                        cx.listener(move |this, _, _, cx| {
+                            this.playground_ui.edit_matrix_draft(codec, kind, |state| state.parameterized = mode);
+                            cx.notify();
+                        }))
+                }));
+            if kind == PlaygroundAxisKind::Crf {
+                let (min, max) = codec.playground_crf_range();
+                let sweep = draft.parameterized;
+                let input = &pg.quality_inputs[codec_quality_index(codec)][usize::from(sweep)];
+                let hint = if sweep {
+                    format!("{min}–{max} · Separate values with commas")
+                } else {
+                    format!("{min}–{max} · Lower generally means higher quality")
+                };
+                return row
+                    .child(div().w(px(if sweep { 140.0 } else { 66.0 })).child(Input::new(input)))
+                    .child(div().text_color(Palette::muted()).child(hint))
+                    .child(group().w_full().children(codec.playground_quality_bands().into_iter().enumerate().map(
+                        |(index, (low, high, value))| {
+                            let label = ["Archive", "Normal video", "Max saving"][index];
+                            let icon = [IconName::Layers, IconName::Film, IconName::ChevronDown][index];
+                            let value = value.to_string();
+                            let active = if sweep { draft.values.contains(&value) } else { draft.fixed == value };
+                            detail_pill_btn(
+                                SharedString::from(format!("pg-crf-band-{}-{index}", codec.short_tag())),
+                                icon, format!("{label} · {low}–{high}"), active,
+                                cx.listener(move |this, _, window, cx| {
+                                    let raw = if sweep {
+                                        let mut values = this.playground_ui.draft_for(codec, kind).values;
+                                        if let Some(index) = values.iter().position(|entry| entry == &value) {
+                                            values.remove(index);
+                                        } else {
+                                            values.push(value.clone());
+                                        }
+                                        values.join(", ")
+                                    } else { value.clone() };
+                                    let input = &this.playground_ui.quality_inputs[codec_quality_index(codec)][usize::from(sweep)];
+                                    input.update(cx, |state, cx| state.set_value(raw.clone(), window, cx));
+                                    this.playground_ui.update_quality_draft(codec, sweep, raw);
+                                    cx.notify();
+                                }),
+                            )
+                        },
+                    )));
+            }
+            row = row.children(choices.into_iter().map(|(value, label)| {
+                let active = if draft.parameterized { draft.values.contains(&value) } else { draft.fixed == value };
+                choice_pill(SharedString::from(format!("pg-setting-{}-{kind:?}-value-{value}", codec.short_tag())), label, active,
+                    cx.listener(move |this, _, _, cx| {
+                        this.playground_ui.edit_matrix_draft(codec, kind, |state| {
+                            if state.parameterized {
+                                if let Some(index) = state.values.iter().position(|item| item == &value) {
+                                    state.values.remove(index);
+                                } else {
+                                    state.values.push(value.clone());
+                                }
+                            } else {
+                                state.fixed = value.clone();
+                            }
+                        });
+                        cx.notify();
+                    }))
+            }));
+            row
+        };
         div()
             .flex()
             .flex_col()
@@ -2012,8 +2126,8 @@ impl MediaShackApp {
                             SharedString::from(format!("pg-base-{id}")),
                             label,
                             pg.base_id == id,
-                            cx.listener(move |this, _, _, cx| {
-                                this.playground_ui.set_base(id.clone(), recipe.clone());
+                            cx.listener(move |this, _, window, cx| {
+                                this.playground_ui.set_base(id.clone(), recipe.clone(), window, cx);
                                 cx.notify();
                             }),
                         )
@@ -2045,53 +2159,17 @@ impl MediaShackApp {
                             cx.notify();
                         }))
                 })))
+            .child(div().flex().flex_col().gap(px(5.)).min_w_0()
+                .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child("Shared settings"))
+                .children([PlaygroundAxisKind::Container, PlaygroundAxisKind::TenBit]
+                    .into_iter().map(|kind| render_setting(VideoCodec::Hevc, kind, cx))))
             .children(pg.matrix_codecs().iter().map(|&codec| {
                 let codec_name = codec.display_name();
                 div().flex().flex_col().gap(px(5.)).min_w_0()
                     .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(format!("{codec_name} settings")))
-                    .children(MATRIX_SETTINGS.iter().copied().filter(move |kind| axis_supported(*kind, codec, false)).map(|kind| {
-                        let draft = pg.draft_for(codec, kind);
-                        let mut choices: Vec<_> = axis_choices(kind, codec).iter()
-                            .map(|&(value, label)| (value.to_owned(), label.to_owned())).collect();
-                        if kind == PlaygroundAxisKind::Crf {
-                            let (min, max) = codec.crf_range();
-                            choices.extend((min..=max).map(|value| (value.to_string(), value.to_string())));
-                            choices.sort_by_key(|(value, _)| value.parse::<u32>().unwrap_or_default());
-                            choices.dedup_by(|a, b| a.0 == b.0);
-                        }
-                        if !draft.parameterized && !choices.iter().any(|(value, _)| value == &draft.fixed) {
-                            choices.insert(0, (draft.fixed.clone(), draft.fixed.clone()));
-                        }
-                        let mut row = group()
-                            .child(div().text_color(Palette::muted()).child(axis_label(kind)))
-                            .children([(false, "Fixed"), (true, "Parameterized")].into_iter().map(|(mode, label)| {
-                                choice_pill(SharedString::from(format!("pg-setting-{}-{kind:?}-{label}", codec.short_tag())), label,
-                                    draft.parameterized == mode,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.playground_ui.edit_matrix_draft(codec, kind, |state| state.parameterized = mode);
-                                        cx.notify();
-                                    }))
-                            }));
-                        row = row.children(choices.into_iter().map(|(value, label)| {
-                            let active = if draft.parameterized { draft.values.contains(&value) } else { draft.fixed == value };
-                            choice_pill(SharedString::from(format!("pg-setting-{}-{kind:?}-value-{value}", codec.short_tag())), label, active,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.playground_ui.edit_matrix_draft(codec, kind, |state| {
-                                        if state.parameterized {
-                                            if let Some(index) = state.values.iter().position(|item| item == &value) {
-                                                state.values.remove(index);
-                                            } else {
-                                                state.values.push(value.clone());
-                                            }
-                                        } else {
-                                            state.fixed = value.clone();
-                                        }
-                                    });
-                                    cx.notify();
-                                }))
-                        }));
-                        row
-                    }))
+                    .children(MATRIX_SETTINGS.iter().copied()
+                        .filter(move |kind| !shared_matrix_setting(*kind) && axis_supported(*kind, codec, false))
+                        .map(|kind| render_setting(codec, kind, cx)))
             }))
     }
 

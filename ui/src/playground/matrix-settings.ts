@@ -1,6 +1,7 @@
 import type { EncodeRecipe } from "../app-domain";
 import {
   axisOptions,
+  PLAYGROUND_CRF,
   parseAxisValues,
   type PlaygroundAxisKind,
   type PlaygroundCodecMatrix,
@@ -15,6 +16,10 @@ export type MatrixSettingDraft = {
 };
 export type MatrixSettingsDraft = Partial<Record<MatrixCodec, Partial<Record<MatrixSettingKind, MatrixSettingDraft>>>>;
 
+export function isSharedMatrixSetting(kind: MatrixSettingKind): boolean {
+  return kind === "container" || kind === "ten_bit";
+}
+
 export function matrixSettingOptions(codec: MatrixCodec) {
   return axisOptions(codec, false).flatMap((option) =>
     option.kind === "codec" ? [] : [{ ...option, kind: option.kind as MatrixSettingKind }]);
@@ -27,6 +32,7 @@ export function recipeForEncoder(preset: EncodeRecipe, codec: MatrixCodec): Enco
   return {
     ...preset,
     codec,
+    crf: PLAYGROUND_CRF[codec].baseline,
     effort: codec === "hevc" ? "slow" : "5",
     aq_mode: null,
     tune: null,
@@ -56,7 +62,8 @@ export function matrixSetting(
   preset: EncodeRecipe, codec: MatrixCodec, kind: MatrixSettingKind, drafts: MatrixSettingsDraft,
 ): MatrixSettingDraft {
   const option = matrixSettingOptions(codec).find((candidate) => candidate.kind === kind);
-  return drafts[codec]?.[kind] ?? {
+  const scope = isSharedMatrixSetting(kind) ? "hevc" : codec;
+  return drafts[scope]?.[kind] ?? {
     parameterized: false,
     fixed: fixedRecipeValue(recipeForEncoder(preset, codec), kind),
     values: option?.defaultValues.join(", ") ?? "",
@@ -77,6 +84,19 @@ export function buildCodecMatrices(
     }
     return { base_recipe, fixed, axes };
   });
+}
+
+export function matrixQualityError(groups: readonly PlaygroundCodecMatrix[]): string | null {
+  for (const group of groups) {
+    const quality = PLAYGROUND_CRF[group.base_recipe.codec];
+    const fixed = group.fixed.find(({ kind }) => kind === "crf");
+    const axis = group.axes.find(({ kind }) => kind === "crf");
+    const values = axis ? axis.values : [fixed?.value ?? String(group.base_recipe.crf)];
+    if (!values.length || values.some(value => !/^\d+$/.test(value.trim()) || Number(value) < quality.min || Number(value) > quality.max)) {
+      return `${quality.label} CRF: enter whole numbers from ${quality.min} to ${quality.max}.`;
+    }
+  }
+  return null;
 }
 
 export function matrixSize(groups: readonly PlaygroundCodecMatrix[]): number {

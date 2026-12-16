@@ -6,7 +6,7 @@
   import SegmentedControl from "../components/SegmentedControl.svelte";
   import { formatBytes } from "../format-media";
   import {
-    buildCodecMatrices, matrixSetting, matrixSettingOptions, matrixSize,
+    buildCodecMatrices, matrixSetting, matrixSettingOptions, matrixSize, matrixQualityError, isSharedMatrixSetting,
     type MatrixCodec, type MatrixSettingDraft, type MatrixSettingKind, type MatrixSettingsDraft,
   } from "./matrix-settings";
   import {
@@ -16,6 +16,7 @@
     finishPlaygroundRequest,
     addPlaygroundSources,
     makeDefaultRecipe,
+    PLAYGROUND_CRF,
     playgroundWorkspaceState,
     previewUrlForRelPath,
     removePlaygroundSource,
@@ -193,6 +194,8 @@
     if (runMode === "presets" && selectedPresets.length !== selectedPresetIds.length) return "A preset is no longer available. Select presets again.";
     if (runMode === "presets") return estimatedCount ? "" : "Select a preset.";
     if (!enabledCodecs.length) return "Select at least one encoder.";
+    const qualityError = matrixQualityError(codecMatrices);
+    if (qualityError) return qualityError;
     if (codecMatrices.some((group) => group.axes.some((axis) => !axis.values.length))) return "Enter values for every parameterized setting.";
     if (!Number.isSafeInteger(estimatedCount)) return "The variant count cannot be represented.";
     if (baseId !== "default" && !bases.some((b) => b.id === baseId)) return "Choose an available base preset.";
@@ -211,9 +214,10 @@
   }
 
   function editMatrixSetting(codec: MatrixCodec, kind: MatrixSettingKind, changes: Partial<MatrixSettingDraft>) {
+    const scope = isSharedMatrixSetting(kind) ? "hevc" : codec;
     settingDrafts = {
       ...settingDrafts,
-      [codec]: { ...settingDrafts[codec], [kind]: { ...matrixSetting(base, codec, kind, settingDrafts), ...changes } },
+      [scope]: { ...settingDrafts[scope], [kind]: { ...matrixSetting(base, codec, kind, settingDrafts), ...changes } },
     };
   }
 
@@ -1118,6 +1122,58 @@
 
 <div class="pg-root">
   <!-- Setup Card -->
+  {#snippet matrixField(codec: MatrixCodec, option: ReturnType<typeof matrixSettingOptions>[number])}
+    {#if option}
+                {@const draft = matrixSetting(base, codec, option.kind, settingDrafts)}
+                {@const name = isSharedMatrixSetting(option.kind) || option.label.startsWith(codec.toUpperCase() + " ") ? option.label : codec.toUpperCase() + " " + option.label}
+                <div class="pg-axis-box">
+                  <div class="pg-axis-head">
+                    <span class="pg-label">{option.label}</span>
+                    <select class="pg-select pg-select-sm" data-playground-select aria-label={name + " mode"}
+                      value={draft.parameterized ? "parameterized" : "fixed"}
+                      onchange={(e) => editMatrixSetting(codec, option.kind, { parameterized: e.currentTarget.value === "parameterized" })}>
+                      <option value="fixed">Fixed</option>
+                      <option value="parameterized">Parameterized</option>
+                    </select>
+                  </div>
+                  {#if draft.parameterized}
+                    <input type="text" class="pg-input" value={draft.values} placeholder="Comma-separated values"
+                      aria-label={name + " values"}
+                      oninput={(e) => editMatrixSetting(codec, option.kind, { values: e.currentTarget.value })} />
+                  {:else}
+                    <input type={option.kind === "crf" ? "number" : "text"} class="pg-input"
+                      min={option.kind === "crf" ? PLAYGROUND_CRF[codec].min : undefined} max={option.kind === "crf" ? PLAYGROUND_CRF[codec].max : undefined}
+                      step={option.kind === "crf" ? 1 : undefined} value={draft.fixed} aria-label={name + " fixed value"}
+                      oninput={(e) => editMatrixSetting(codec, option.kind, { fixed: e.currentTarget.value })} />
+                  {/if}
+                  <small class="muted">{option.hint}</small>
+                  {#if option.kind === "crf"}
+                    <div class="pg-quality-bands" role="group" aria-label={name + " recommended bands"}>
+                      {#each PLAYGROUND_CRF[codec].bands as band, index (band.label)}
+                        {@const selected = draft.parameterized
+                          ? draft.values.split(/[,;\n]+/).some(part => part.trim() === String(band.value))
+                          : draft.fixed === String(band.value)}
+                        <button type="button" class="btn btn-sm btn-secondary" aria-pressed={selected}
+                          title={`Use CRF ${band.value} for ${band.label.toLowerCase()}`}
+                          onclick={() => editMatrixSetting(codec, option.kind, draft.parameterized
+                            ? { values: selected
+                                ? draft.values.split(/[,;\n]+/).map(part => part.trim()).filter(part => part !== String(band.value)).join(", ")
+                                : [draft.values.trim(), String(band.value)].filter(Boolean).join(", ") }
+                            : { fixed: String(band.value) })}>
+                          <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                            {#if index === 0}<path d="M3 7V4h18v3H3Zm2 0v13h14V7M10 11h4" />
+                            {:else if index === 1}<path d="M3 5h18v14H3zM10 9l5 3-5 3z" />
+                            {:else}<path d="M9 3v6H3m12-6v6h6M3 15h6v6m12-6h-6v6" />{/if}
+                          </svg>
+                          <span>{band.label}</span><span class="muted tabular-nums">{band.low}–{band.high}</span>
+                        </button>
+                      {/each}
+                    </div>
+                  {/if}
+                </div>
+    {/if}
+  {/snippet}
+
   <section class="pg-setup-card" aria-label="Playground Configuration">
     <div class="pg-setup-top">
       <!-- Multi-File Source Clips Strip -->
@@ -1444,33 +1500,20 @@
             </label>
           {/if}
         </div>
+        <div class="pg-matrix-setting-group">
+          <h4>Shared settings</h4>
+          <div class="pg-axes-grid">
+            {#each matrixSettingOptions("hevc").filter(({kind}) => isSharedMatrixSetting(kind)) as option (option.kind)}
+              {@render matrixField("hevc", option)}
+            {/each}
+          </div>
+        </div>
         {#each enabledCodecs as codec (codec)}
           <div class="pg-matrix-setting-group">
             <h4>{codec.toUpperCase()} settings</h4>
             <div class="pg-axes-grid">
-              {#each matrixSettingOptions(codec) as option (option.kind)}
-                {@const draft = matrixSetting(base, codec, option.kind, settingDrafts)}
-                {@const name = option.label.startsWith(codec.toUpperCase() + " ") ? option.label : codec.toUpperCase() + " " + option.label}
-                <div class="pg-axis-box">
-                  <div class="pg-axis-head">
-                    <span class="pg-label">{option.label}</span>
-                    <select class="pg-select pg-select-sm" data-playground-select aria-label={name + " mode"}
-                      value={draft.parameterized ? "parameterized" : "fixed"}
-                      onchange={(e) => editMatrixSetting(codec, option.kind, { parameterized: e.currentTarget.value === "parameterized" })}>
-                      <option value="fixed">Fixed</option>
-                      <option value="parameterized">Parameterized</option>
-                    </select>
-                  </div>
-                  {#if draft.parameterized}
-                    <input type="text" class="pg-input" value={draft.values} placeholder="Comma-separated values"
-                      aria-label={name + " values"}
-                      oninput={(e) => editMatrixSetting(codec, option.kind, { values: e.currentTarget.value })} />
-                  {:else}
-                    <input type="text" class="pg-input" value={draft.fixed} aria-label={name + " fixed value"}
-                      oninput={(e) => editMatrixSetting(codec, option.kind, { fixed: e.currentTarget.value })} />
-                  {/if}
-                  <small class="muted">{option.hint}</small>
-                </div>
+              {#each matrixSettingOptions(codec).filter(({kind}) => !isSharedMatrixSetting(kind)) as option (option.kind)}
+                {@render matrixField(codec, option)}
               {/each}
             </div>
           </div>
@@ -2170,6 +2213,10 @@
 </div>
 
 <style>
+  .pg-quality-bands { display:flex; flex-wrap:wrap; gap:4px; }
+  .pg-quality-bands button { display:inline-flex; align-items:center; gap:4px; }
+  .pg-quality-bands button[aria-pressed="true"] { color:var(--text); border-color:var(--accent); }
+
   .pg-cta-group .btn:disabled {
     color: var(--muted);
     background: var(--surface);
