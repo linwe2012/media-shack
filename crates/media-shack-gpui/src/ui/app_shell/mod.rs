@@ -746,6 +746,7 @@ impl MediaShackApp {
                 cx.subscribe(&playground_quality_inputs[index][usize::from(sweep)], move |this, input, ev: &InputEvent, cx| {
                     if matches!(ev, InputEvent::Change) {
                         this.playground_ui.update_quality_draft(codec, sweep, input.read(cx).value().to_string());
+                        this.playground_save_config();
                         cx.notify();
                     }
                 }).detach();
@@ -1106,6 +1107,7 @@ impl MediaShackApp {
             ),
         };
         app.load_persisted_queue_page_prefs();
+        app.playground_hydrate_from_backend(window, cx);
         app.load_table_preferences(initial_ui_filters.as_ref());
         app.sync_live_speed_history_from_meta();
         let init_qid = app.active_queue_id();

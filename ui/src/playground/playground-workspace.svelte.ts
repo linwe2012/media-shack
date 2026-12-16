@@ -116,6 +116,25 @@ export interface PlaygroundSourceInfo {
   codec: string | null;
 }
 
+export interface PlaygroundSavedSettingDraft {
+  parameterized: boolean;
+  fixed: string;
+  values: string[];
+}
+
+export interface PlaygroundSavedConfig {
+  saved: boolean;
+  run_mode: PlaygroundRunMode;
+  base_id: string | null;
+  start_secs: number | null;
+  duration_secs: number | null;
+  selected_preset_ids: string[];
+  fixed_codec: EncodeRecipe["codec"] | null;
+  codec_parameterized: boolean;
+  sweep_codecs: EncodeRecipe["codec"][];
+  matrix_drafts: Record<string, Record<string, PlaygroundSavedSettingDraft>>;
+}
+
 export interface PlaygroundWorkspaceHooks {
   invoke: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
   pickVideoFile: () => Promise<string | null>;
@@ -132,14 +151,37 @@ export interface PlaygroundAxisOption {
   hint: string;
 }
 
-function playgroundCrfProfile(label: string, min: number, max: number, ranges: readonly [number, number, number][]) {
-  const labels = ["Archive", "Normal video", "Max saving"] as const;
-  const bands = ranges.map(([low, high, value], index) => ({ label: labels[index], low, high, value }));
-  return { label, min, max, baseline: bands[1].value, suggested: bands.map(({ value }) => String(value)), bands };
+function playgroundCrfProfile(
+  label: string,
+  min: number,
+  max: number,
+  stripStart: number,
+  ranges: readonly [number, number, number][],
+) {
+  const labels = ["Archival", "Normal video", "Max saving"] as const;
+  const stripValues = Array.from({ length: 20 }, (_, i) => stripStart + i);
+  const bands = ranges.map(([low, high, value], index) => ({
+    label: labels[index],
+    low,
+    high,
+    value,
+    colStart: low - stripStart + 1,
+    colSpan: high - low + 1,
+  }));
+  return {
+    label,
+    min,
+    max,
+    stripStart,
+    stripValues,
+    baseline: bands[1].value,
+    suggested: bands.map(({ value }) => String(value)),
+    bands,
+  };
 }
 export const PLAYGROUND_CRF = {
-  hevc: playgroundCrfProfile("HEVC (x265)", 0, 51, [[16, 18, 18], [19, 22, 20], [23, 28, 24]]),
-  av1: playgroundCrfProfile("AV1 (SVT-AV1)", 1, 63, [[20, 24, 24], [25, 29, 27], [30, 36, 32]]),
+  hevc: playgroundCrfProfile("HEVC (x265)", 0, 51, 14, [[16, 18, 18], [19, 22, 20], [23, 28, 24]]),
+  av1: playgroundCrfProfile("AV1 (SVT-AV1)", 1, 63, 18, [[20, 24, 24], [25, 29, 27], [30, 36, 32]]),
 };
 
 export const PLAYGROUND_AXES: PlaygroundAxisOption[] = [
@@ -537,4 +579,29 @@ export function recordPlaygroundSession(sess: PlaygroundSession): void {
   for (const key of keys.slice(0, Math.max(0, keys.length - sessionRetention))) delete sessions[key];
   state.sessionsBySource = sessions;
   if (state.activeSourcePath === sess.source_path) state.session = sess;
+}
+
+export function hydratePlaygroundSessions(sessions: PlaygroundSession[]): void {
+  if (!sessions?.length) return;
+  const state = playgroundWorkspaceState;
+  const nextMap: Record<string, PlaygroundSession> = { ...state.sessionsBySource };
+  const restoredPaths: string[] = [];
+  for (const sess of sessions) {
+    if (!sess?.source_path || !sess.session_id) continue;
+    if (!(sess.source_path in nextMap)) {
+      nextMap[sess.source_path] = sess;
+    }
+    if (!restoredPaths.includes(sess.source_path)) {
+      restoredPaths.push(sess.source_path);
+    }
+  }
+  state.sessionsBySource = nextMap;
+  if (state.sourcePaths.length === 0 && restoredPaths.length > 0) {
+    state.sourcePaths = restoredPaths;
+  }
+  if (!state.activeSourcePath && restoredPaths.length > 0) {
+    setActivePlaygroundSource(restoredPaths[0]);
+  } else if (state.activeSourcePath && !state.session && nextMap[state.activeSourcePath]) {
+    state.session = nextMap[state.activeSourcePath];
+  }
 }

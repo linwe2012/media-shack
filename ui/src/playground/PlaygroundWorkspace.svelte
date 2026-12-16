@@ -14,6 +14,7 @@
     setPlaygroundResultRetention,
     beginPlaygroundRequest,
     finishPlaygroundRequest,
+    hydratePlaygroundSessions,
     addPlaygroundSources,
     makeDefaultRecipe,
     PLAYGROUND_CRF,
@@ -25,6 +26,8 @@
     type PlaygroundPresetItem,
     type PlaygroundRunMode,
     type PlaygroundRunRequest,
+    type PlaygroundSavedConfig,
+    type PlaygroundSavedSettingDraft,
     type PlaygroundSession,
     type PlaygroundSourceInfo,
   } from "./playground-workspace.svelte";
@@ -230,6 +233,119 @@
   const readyVariants = $derived(
     visibleVariants.filter((v) => v.status === "ready" && Boolean(v.playback_rel_path))
   );
+
+  // Hydrate saved Playground configuration and encrypted scratchpad sessions on mount
+  let configHydrated = $state(false);
+  let hydrateStarted = false;
+  $effect(() => {
+    const h = hooks;
+    if (!h || hydrateStarted) return;
+    hydrateStarted = true;
+    void (async () => {
+      try {
+        const [cfg, cachedSessions] = await Promise.all([
+          h.invoke<PlaygroundSavedConfig>("playground_get_config").catch(() => null),
+          h.invoke<PlaygroundSession[]>("playground_list_sessions").catch(() => []),
+        ]);
+        if (cfg?.saved) {
+          runMode = cfg.run_mode === "matrix" ? "matrix" : "presets";
+          if (typeof cfg.start_secs === "number" && Number.isFinite(cfg.start_secs)) {
+            startSecs = Math.max(0, cfg.start_secs);
+          }
+          if (typeof cfg.duration_secs === "number" && Number.isFinite(cfg.duration_secs)) {
+            durationSecs = Math.max(3, Math.min(30, cfg.duration_secs));
+          }
+          if (Array.isArray(cfg.selected_preset_ids) && cfg.selected_preset_ids.length > 0) {
+            selectedPresetIds = [...cfg.selected_preset_ids];
+          }
+          if (cfg.base_id) {
+            const matched = bases.find((b) => b.id === cfg.base_id);
+            baseId = matched ? matched.id : "default";
+            base = matched ? structuredClone($state.snapshot(matched.recipe)) : makeDefaultRecipe();
+          }
+          if (cfg.fixed_codec === "hevc" || cfg.fixed_codec === "av1") {
+            fixedCodec = cfg.fixed_codec;
+          }
+          codecParameterized = Boolean(cfg.codec_parameterized);
+          if (Array.isArray(cfg.sweep_codecs) && cfg.sweep_codecs.length > 0) {
+            sweepCodecs = cfg.sweep_codecs.filter((c): c is MatrixCodec => c === "hevc" || c === "av1");
+          }
+          if (cfg.matrix_drafts && typeof cfg.matrix_drafts === "object") {
+            const nextDrafts: MatrixSettingsDraft = {};
+            for (const [scope, kindMap] of Object.entries(cfg.matrix_drafts)) {
+              if (scope !== "hevc" && scope !== "av1") continue;
+              const scoped: Partial<Record<MatrixSettingKind, MatrixSettingDraft>> = {};
+              for (const [kind, item] of Object.entries(kindMap ?? {})) {
+                scoped[kind as MatrixSettingKind] = {
+                  parameterized: Boolean(item.parameterized),
+                  fixed: String(item.fixed ?? ""),
+                  values: Array.isArray(item.values) ? item.values.join(", ") : "",
+                };
+              }
+              nextDrafts[scope] = scoped;
+            }
+            settingDrafts = nextDrafts;
+          }
+        }
+        if (Array.isArray(cachedSessions) && cachedSessions.length > 0) {
+          hydratePlaygroundSessions(cachedSessions);
+        }
+      } finally {
+        configHydrated = true;
+      }
+    })();
+  });
+
+  // Auto-save Playground configuration changes (debounced)
+  let saveConfigTimer: ReturnType<typeof setTimeout> | null = null;
+  $effect(() => {
+    const h = hooks;
+    if (!h || !configHydrated) return;
+    const matrixDraftsPayload: Record<string, Record<string, PlaygroundSavedSettingDraft>> = {};
+    for (const scope of ["hevc", "av1"] as const) {
+      const scoped = settingDrafts[scope];
+      if (!scoped) continue;
+      const out: Record<string, PlaygroundSavedSettingDraft> = {};
+      for (const [kind, d] of Object.entries(scoped)) {
+        if (!d) continue;
+        out[kind] = {
+          parameterized: Boolean(d.parameterized),
+          fixed: d.fixed,
+          values: parseAxisValues(d.values),
+        };
+      }
+      if (Object.keys(out).length > 0) matrixDraftsPayload[scope] = out;
+    }
+    const payload: PlaygroundSavedConfig = {
+      saved: true,
+      run_mode: runMode,
+      base_id: baseId,
+      start_secs: Number.isFinite(startSecs) ? startSecs : 0,
+      duration_secs: Number.isFinite(durationSecs) ? durationSecs : 8,
+      selected_preset_ids: [...selectedPresetIds],
+      fixed_codec: fixedCodec,
+      codec_parameterized: codecParameterized,
+      sweep_codecs: [...sweepCodecs],
+      matrix_drafts: matrixDraftsPayload,
+    };
+    if (saveConfigTimer) clearTimeout(saveConfigTimer);
+    saveConfigTimer = setTimeout(() => {
+      void h.invoke("playground_save_config", { config: payload }).catch(() => {});
+    }, 280);
+  });
+
+  function toggleCrfValue(codec: MatrixCodec, crfNum: number): void {
+    const draft = matrixSetting(base, codec, "crf", settingDrafts);
+    const val = String(crfNum);
+    if (draft.parameterized) {
+      const parts = draft.values.split(/[,;\n]+/).map((p) => p.trim()).filter(Boolean);
+      const exists = parts.includes(val);
+      const next = exists ? parts.filter((p) => p !== val) : [...parts, val];
+      editMatrixSetting(codec, "crf", { parameterized: true, values: next.join(", ") });
+    } else {
+      editMatrixSetting(codec, "crf", { parameterized: false, fixed: val });
+    }
+  }
 
   // Sync default source from active tab or existing session
   $effect(() => {
@@ -1022,6 +1138,7 @@
   });
 
   onDestroy(() => {
+    if (saveConfigTimer) clearTimeout(saveConfigTimer);
     if (rafId !== null) cancelAnimationFrame(rafId);
     pauseAllVideos();
   });
@@ -1125,63 +1242,109 @@
   <!-- Setup Card -->
   {#snippet matrixField(codec: MatrixCodec, option: ReturnType<typeof matrixSettingOptions>[number])}
     {#if option}
-                {@const draft = matrixSetting(base, codec, option.kind, settingDrafts)}
-                {@const name = isSharedMatrixSetting(option.kind) || option.label.startsWith(codec.toUpperCase() + " ") ? option.label : codec.toUpperCase() + " " + option.label}
-                <div class="pg-axis-box">
-                  <span class="pg-label pg-axis-name">{option.label}</span>
-                  <div class="pg-axis-head">
-                    <select class="pg-select pg-select-sm" data-playground-select aria-label={name + " mode"}
-                      value={draft.parameterized ? "parameterized" : "fixed"}
-                      onchange={(e) => editMatrixSetting(codec, option.kind, { parameterized: e.currentTarget.value === "parameterized" })}>
-                      <option value="fixed">Fixed</option>
-                      <option value="parameterized">Parameterized</option>
-                    </select>
-                  </div>
-                  <div class="pg-axis-values">
-                    <div class="pg-axis-value-line">
-                  {#if draft.parameterized}
-                    <input type="text" class="pg-input" value={draft.values} placeholder="Comma-separated values"
-                      aria-label={name + " values"}
-                      oninput={(e) => editMatrixSetting(codec, option.kind, { values: e.currentTarget.value })} />
-                  {:else}
-                    <input type={option.kind === "crf" ? "number" : "text"} class="pg-input"
-                      min={option.kind === "crf" ? PLAYGROUND_CRF[codec].min : undefined} max={option.kind === "crf" ? PLAYGROUND_CRF[codec].max : undefined}
-                      step={option.kind === "crf" ? 1 : undefined} value={draft.fixed} aria-label={name + " fixed value"}
-                      oninput={(e) => editMatrixSetting(codec, option.kind, { fixed: e.currentTarget.value })} />
-                  {/if}
-                    </div>
-                    <div class="pg-axis-foot">
-                      <small class="muted">{option.hint}</small>
-                      {#if draft.parameterized}
-                        {@const count = parseAxisValues(draft.values).length}
-                        <span class="pg-axis-value-count muted tabular-nums" aria-label={name + " value count"}>{count} {count === 1 ? "value" : "values"}</span>
-                      {/if}
-                    </div>
-                  {#if option.kind === "crf"}
-                    <div class="pg-quality-bands" role="group" aria-label={name + " recommended bands"}>
-                      {#each PLAYGROUND_CRF[codec].bands as band, index (band.label)}
-                        {@const selected = draft.parameterized
-                          ? draft.values.split(/[,;\n]+/).some(part => part.trim() === String(band.value))
-                          : draft.fixed === String(band.value)}
-                        <button type="button" class="btn btn-sm btn-secondary" aria-pressed={selected}
-                          title={`Use CRF ${band.value} for ${band.label.toLowerCase()}`}
-                          onclick={() => editMatrixSetting(codec, option.kind, draft.parameterized
-                            ? { values: selected
-                                ? draft.values.split(/[,;\n]+/).map(part => part.trim()).filter(part => part !== String(band.value)).join(", ")
-                                : [draft.values.trim(), String(band.value)].filter(Boolean).join(", ") }
-                            : { fixed: String(band.value) })}>
-                          <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-                            {#if index === 0}<path d="M3 7V4h18v3H3Zm2 0v13h14V7M10 11h4" />
-                            {:else if index === 1}<path d="M3 5h18v14H3zM10 9l5 3-5 3z" />
-                            {:else}<path d="M9 3v6H3m12-6v6h6M3 15h6v6m12-6h-6v6" />{/if}
-                          </svg>
-                          <span>{band.label}</span><span class="muted tabular-nums">{band.low}–{band.high}</span>
-                        </button>
-                      {/each}
-                    </div>
-                  {/if}
-                  </div>
-                </div>
+      {@const draft = matrixSetting(base, codec, option.kind, settingDrafts)}
+      {@const name = isSharedMatrixSetting(option.kind) || option.label.startsWith(codec.toUpperCase() + " ") ? option.label : codec.toUpperCase() + " " + option.label}
+      {@const paramValues = parseAxisValues(draft.values)}
+      <div class="pg-axis-box">
+        <span class="pg-label pg-axis-name">{option.label}</span>
+        <div class="pg-axis-rows">
+          <!-- Row 1: Fixed -->
+          <div class="pg-mode-row" class:is-inactive={draft.parameterized}>
+            <button
+              type="button"
+              class="pg-mode-toggle"
+              class:active={!draft.parameterized}
+              aria-pressed={!draft.parameterized}
+              aria-label={name + " Fixed mode"}
+              onclick={() => editMatrixSetting(codec, option.kind, { parameterized: false })}
+            >
+              Fixed
+            </button>
+            <div class="pg-mode-control">
+              <input
+                type={option.kind === "crf" ? "number" : "text"}
+                class="pg-input"
+                min={option.kind === "crf" ? PLAYGROUND_CRF[codec].min : undefined}
+                max={option.kind === "crf" ? PLAYGROUND_CRF[codec].max : undefined}
+                step={option.kind === "crf" ? 1 : undefined}
+                value={draft.fixed}
+                aria-label={name + " fixed value"}
+                onfocus={() => { if (draft.parameterized) editMatrixSetting(codec, option.kind, { parameterized: false }); }}
+                oninput={(e) => editMatrixSetting(codec, option.kind, { parameterized: false, fixed: e.currentTarget.value })}
+              />
+            </div>
+          </div>
+          <!-- Row 2: Parameterized -->
+          <div class="pg-mode-row" class:is-inactive={!draft.parameterized}>
+            <button
+              type="button"
+              class="pg-mode-toggle"
+              class:active={draft.parameterized}
+              aria-pressed={draft.parameterized}
+              aria-label={name + " Parameterized mode"}
+              onclick={() => editMatrixSetting(codec, option.kind, { parameterized: true })}
+            >
+              Parameterized
+            </button>
+            <div class="pg-mode-control pg-mode-control-param">
+              <input
+                type="text"
+                class="pg-input"
+                value={draft.values}
+                placeholder="Comma-separated values"
+                aria-label={name + " values"}
+                onfocus={() => { if (!draft.parameterized) editMatrixSetting(codec, option.kind, { parameterized: true }); }}
+                oninput={(e) => editMatrixSetting(codec, option.kind, { parameterized: true, values: e.currentTarget.value })}
+              />
+              <span class="pg-axis-value-count muted tabular-nums" aria-label={name + " value count"}>
+                {paramValues.length} {paramValues.length === 1 ? "value" : "values"}
+              </span>
+            </div>
+          </div>
+          <small class="muted pg-axis-hint">{option.hint}</small>
+          {#if option.kind === "crf"}
+            {@const crfProfile = PLAYGROUND_CRF[codec]}
+            {@const selectedCrfs = new Set(draft.parameterized ? paramValues : [draft.fixed.trim()])}
+            <div class="pg-crf-picker" role="group" aria-label={name + " quick CRF selector"}>
+              <div class="pg-crf-strip">
+                {#each crfProfile.stripValues as crfNum (crfNum)}
+                  {@const active = selectedCrfs.has(String(crfNum))}
+                  <button
+                    type="button"
+                    class="pg-crf-cell tabular-nums"
+                    class:active
+                    aria-pressed={active}
+                    title={draft.parameterized ? `Toggle CRF ${crfNum}` : `Set fixed CRF ${crfNum}`}
+                    onclick={() => toggleCrfValue(codec, crfNum)}
+                  >
+                    {crfNum}
+                  </button>
+                {/each}
+              </div>
+              <div class="pg-crf-markers" role="group" aria-label={name + " recommended bands"}>
+                {#each crfProfile.bands as band, index (band.label)}
+                  {@const selected = selectedCrfs.has(String(band.value))}
+                  <button
+                    type="button"
+                    class="pg-crf-marker is-band-{index}"
+                    class:active={selected}
+                    aria-pressed={selected}
+                    style:grid-column={`${band.colStart} / span ${band.colSpan}`}
+                    title={`${band.label} (${band.low}–${band.high}) · click to ${draft.parameterized ? "toggle" : "use"} CRF ${band.value}`}
+                    onclick={() => toggleCrfValue(codec, band.value)}
+                  >
+                    <span class="pg-crf-marker-bar" aria-hidden="true"></span>
+                    <span class="pg-crf-marker-text">
+                      <span>{band.label}</span>
+                      <span class="muted tabular-nums">{band.low}–{band.high}</span>
+                    </span>
+                  </button>
+                {/each}
+              </div>
+            </div>
+          {/if}
+        </div>
+      </div>
     {/if}
   {/snippet}
 
@@ -1486,35 +1649,55 @@
         </div>
         <div class="pg-axis-box">
           <span class="pg-label pg-axis-name">Codec</span>
-          <div class="pg-axis-head">
-            <select class="pg-select pg-select-sm" data-playground-select aria-label="Codec mode"
-              value={codecParameterized ? "parameterized" : "fixed"}
-              onchange={(e) => { codecParameterized = e.currentTarget.value === "parameterized"; }}>
-              <option value="fixed">Fixed</option>
-              <option value="parameterized">Parameterized</option>
-            </select>
-          </div>
-          {#if codecParameterized}
-            <div class="pg-axis-foot" role="group" aria-label="Encoders to compare">
-              <div class="pg-axis-foot">
-                {#each (["hevc", "av1"] as const) as codec (codec)}
-                  <label><input type="checkbox" checked={sweepCodecs.includes(codec)} onchange={() => toggleSweepCodec(codec)} />
-                    {codec.toUpperCase()}</label>
-                {/each}
+          <div class="pg-axis-rows">
+            <div class="pg-mode-row" class:is-inactive={codecParameterized}>
+              <button
+                type="button"
+                class="pg-mode-toggle"
+                class:active={!codecParameterized}
+                aria-pressed={!codecParameterized}
+                aria-label="Codec Fixed mode"
+                onclick={() => { codecParameterized = false; }}
+              >
+                Fixed
+              </button>
+              <div class="pg-mode-control">
+                <select class="pg-select" data-playground-select aria-label="Fixed encoder"
+                  value={fixedCodec}
+                  onfocus={() => { codecParameterized = false; }}
+                  onchange={(e) => { codecParameterized = false; fixedCodec = e.currentTarget.value as MatrixCodec; }}>
+                  <option value="hevc">HEVC</option>
+                  <option value="av1">AV1</option>
+                </select>
               </div>
-              <span class="pg-axis-value-count muted tabular-nums" aria-label="Codec value count">
-                {sweepCodecs.length} {sweepCodecs.length === 1 ? "encoder" : "encoders"}
-              </span>
             </div>
-          {:else}
-            <label class="pg-axis-value-line">
-              <select class="pg-select" data-playground-select aria-label="Fixed encoder"
-                value={fixedCodec} onchange={(e) => { fixedCodec = e.currentTarget.value as MatrixCodec; }}>
-                <option value="hevc">HEVC</option>
-                <option value="av1">AV1</option>
-              </select>
-            </label>
-          {/if}
+            <div class="pg-mode-row" class:is-inactive={!codecParameterized}>
+              <button
+                type="button"
+                class="pg-mode-toggle"
+                class:active={codecParameterized}
+                aria-pressed={codecParameterized}
+                aria-label="Codec Parameterized mode"
+                onclick={() => { codecParameterized = true; }}
+              >
+                Parameterized
+              </button>
+              <div class="pg-mode-control pg-mode-control-param" role="group" aria-label="Encoders to compare">
+                <div class="pg-codec-checks">
+                  {#each (["hevc", "av1"] as const) as codec (codec)}
+                    <label class="pg-codec-check">
+                      <input type="checkbox" checked={sweepCodecs.includes(codec)}
+                        onchange={() => { codecParameterized = true; toggleSweepCodec(codec); }} />
+                      <span>{codec.toUpperCase()}</span>
+                    </label>
+                  {/each}
+                </div>
+                <span class="pg-axis-value-count muted tabular-nums" aria-label="Codec value count">
+                  {sweepCodecs.length} {sweepCodecs.length === 1 ? "encoder" : "encoders"}
+                </span>
+              </div>
+            </div>
+          </div>
         </div>
         <div class="pg-matrix-setting-group">
           <h4>Shared settings</h4>
@@ -2657,22 +2840,107 @@
 
   .pg-warning { color: var(--err); }
   .pg-base-select { min-width: min(180px, 100%); max-width: 100%; flex: 1 1 200px; }
-  .pg-axis-head :global(.ms-select-wrap) { min-width: 0; width: 100%; }
-  .pg-axes-grid { display: flex; flex-direction: column; gap: 6px; }
+  .pg-axes-grid { display: flex; flex-direction: column; gap: 8px; }
   .pg-axis-box {
     display: grid;
-    grid-template-columns: minmax(4rem, 0.75fr) minmax(6.75rem, 0.85fr) minmax(0, 2fr);
+    grid-template-columns: minmax(7rem, 9rem) minmax(0, 1fr);
     align-items: start;
-    gap: 6px;
+    gap: 10px;
     min-width: 0;
     padding: 6px 0;
+    border-bottom: 1px solid color-mix(in srgb, var(--border) 55%, transparent);
   }
-  .pg-axis-name { align-self: start; padding-top: 5px; }
-  .pg-axis-head, .pg-axis-values, .pg-axis-value-line { min-width: 0; }
-  .pg-axis-head .pg-select, .pg-axis-value-line .pg-input { width: 100%; min-width: 0; }
-  .pg-axis-values { display:flex; flex-direction:column; gap:4px; }
-  .pg-axis-foot { display:flex; flex-wrap:wrap; align-items:baseline; justify-content:space-between; gap:4px; }
-  .pg-axis-value-count { font-size:10px; white-space:nowrap; }
+  .pg-axis-box:last-child { border-bottom: none; }
+  .pg-axis-name { align-self: start; padding-top: 6px; }
+  .pg-axis-rows { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+  .pg-mode-row {
+    display: grid;
+    grid-template-columns: 112px minmax(0, 1fr);
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    transition: opacity 0.12s ease;
+  }
+  .pg-mode-row.is-inactive { opacity: 0.62; }
+  .pg-mode-row.is-inactive:hover, .pg-mode-row.is-inactive:focus-within { opacity: 0.92; }
+  .pg-mode-toggle {
+    height: 28px;
+    padding: 0 10px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--muted);
+    font-size: 11.5px;
+    font-weight: 500;
+    text-align: left;
+    cursor: pointer;
+    transition: border-color 0.12s ease, background 0.12s ease, color 0.12s ease;
+  }
+  .pg-mode-toggle.active {
+    border-color: var(--accent-solid, #3b82f6);
+    background: var(--accent-soft, rgba(59, 130, 246, 0.15));
+    color: var(--text);
+    font-weight: 600;
+  }
+  .pg-mode-control { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .pg-mode-control .pg-input, .pg-mode-control .pg-select { width: 100%; min-width: 0; }
+  .pg-mode-control-param { justify-content: space-between; }
+  .pg-codec-checks { display: flex; align-items: center; gap: 12px; font-size: 12px; }
+  .pg-codec-check { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+  .pg-axis-hint { font-size: 11px; }
+  .pg-axis-value-count { font-size: 10.5px; white-space: nowrap; flex-shrink: 0; }
+  .pg-crf-picker { display: flex; flex-direction: column; gap: 4px; margin-top: 2px; }
+  .pg-crf-strip {
+    display: grid;
+    grid-template-columns: repeat(20, minmax(0, 1fr));
+    gap: 2px;
+  }
+  .pg-crf-cell {
+    height: 24px;
+    padding: 0;
+    border-radius: 4px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: border-color 0.1s ease, background 0.1s ease, color 0.1s ease;
+  }
+  .pg-crf-cell:hover { border-color: var(--accent-solid, #3b82f6); color: var(--text); }
+  .pg-crf-cell.active {
+    border-color: var(--accent-solid, #3b82f6);
+    background: var(--accent-solid, #3b82f6);
+    color: #fff;
+    font-weight: 700;
+  }
+  .pg-crf-markers {
+    display: grid;
+    grid-template-columns: repeat(20, minmax(0, 1fr));
+    gap: 2px;
+    align-items: start;
+  }
+  .pg-crf-marker {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+    padding: 2px 3px 3px;
+    border: 0;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--muted);
+    cursor: pointer;
+    font-size: 10px;
+    min-width: 0;
+  }
+  .pg-crf-marker:hover { background: rgba(148, 163, 184, 0.1); color: var(--text); }
+  .pg-crf-marker.active { color: var(--text); font-weight: 600; }
+  .pg-crf-marker-bar { width: 100%; height: 3px; border-radius: 999px; opacity: 0.78; }
+  .pg-crf-marker.is-band-0 .pg-crf-marker-bar { background: #10b981; }
+  .pg-crf-marker.is-band-1 .pg-crf-marker-bar { background: #3b82f6; }
+  .pg-crf-marker.is-band-2 .pg-crf-marker-bar { background: #f59e0b; }
+  .pg-crf-marker-text { display: flex; flex-wrap: wrap; justify-content: center; gap: 3px; line-height: 1.15; }
   .pg-progress-banner {
     display: flex;
     flex-direction: column;

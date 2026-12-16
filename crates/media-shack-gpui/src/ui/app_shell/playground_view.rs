@@ -18,8 +18,9 @@ use media_shack_core::mpv_decoder::MpvFrameDecoder;
 use media_shack_core::playground::{
     normalize_recipe_for_codec, validate_playground_size,
     PlaygroundAxis, PlaygroundAxisKind, PlaygroundPresetItem, PlaygroundRunMode,
-    PlaygroundRunRequest, PlaygroundSession, PlaygroundSourceInfo, PlaygroundVariant,
-    PlaygroundVariantStatus, PlaygroundCodecMatrix, PlaygroundFixedSetting, RECENT_PLAYGROUND_SESSIONS,
+    PlaygroundRunRequest, PlaygroundSavedConfig, PlaygroundSavedSettingDraft, PlaygroundSession,
+    PlaygroundSourceInfo, PlaygroundVariant, PlaygroundVariantStatus, PlaygroundCodecMatrix,
+    PlaygroundFixedSetting, RECENT_PLAYGROUND_SESSIONS,
 };
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -668,6 +669,155 @@ fn playground_result_page(page: usize, count: usize) -> (usize, usize, usize) {
 }
 
 impl MediaShackApp {
+    pub(in crate::ui) fn playground_save_config(&self) {
+        let pg = &self.playground_ui;
+        let mut selected_preset_ids: Vec<String> = pg.selected_preset_ids.iter().cloned().collect();
+        selected_preset_ids.sort();
+        let mut matrix_drafts: HashMap<String, HashMap<String, PlaygroundSavedSettingDraft>> = HashMap::new();
+        for d in &pg.matrix_drafts {
+            let codec_key = if shared_matrix_setting(d.kind) {
+                "hevc".to_string()
+            } else {
+                d.codec.short_tag().to_string()
+            };
+            if let Ok(serde_json::Value::String(kind_key)) = serde_json::to_value(d.kind) {
+                matrix_drafts.entry(codec_key).or_default().insert(
+                    kind_key,
+                    PlaygroundSavedSettingDraft {
+                        parameterized: d.parameterized,
+                        fixed: d.fixed.clone(),
+                        values: d.values.clone(),
+                    },
+                );
+            }
+        }
+        let cfg = PlaygroundSavedConfig {
+            saved: true,
+            run_mode: pg.run_mode,
+            base_id: Some(pg.base_id.clone()),
+            start_secs: Some(pg.start_secs),
+            duration_secs: Some(pg.clip_secs),
+            selected_preset_ids,
+            fixed_codec: Some(pg.fixed_codec),
+            codec_parameterized: pg.codec_parameterized,
+            sweep_codecs: pg.sweep_codecs.clone(),
+            matrix_drafts,
+        };
+        let _ = self.backend.playground_save_config(&cfg);
+    }
+
+    pub(in crate::ui) fn playground_hydrate_from_backend(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Ok(cfg) = self.backend.playground_get_config() {
+            if cfg.saved {
+                let pg = &mut self.playground_ui;
+                pg.run_mode = cfg.run_mode;
+                if let Some(start) = cfg.start_secs {
+                    pg.start_secs = start.max(0.0);
+                }
+                if let Some(dur) = cfg.duration_secs {
+                    pg.clip_secs = dur.clamp(1.0, 15.0);
+                }
+                if !cfg.selected_preset_ids.is_empty() {
+                    pg.selected_preset_ids = cfg.selected_preset_ids.into_iter().collect();
+                }
+                if let Some(base_id) = cfg.base_id {
+                    let matched = if base_id == "default" {
+                        Some(EncodeRecipe::archive_balanced_default())
+                    } else if let Some(b) = BUILTIN_PRESETS.iter().find(|p| p.id == base_id) {
+                        Some(b.recipe())
+                    } else if let Some(meta) = &self.meta {
+                        meta.named_presets
+                            .iter()
+                            .find(|np| format!("named-{}", np.id) == base_id)
+                            .map(|np| np.recipe.clone())
+                            .or_else(|| {
+                                meta.profiles
+                                    .iter()
+                                    .find(|pr| format!("profile-{}", pr.id) == base_id)
+                                    .map(|pr| pr.recipe.clone())
+                            })
+                    } else {
+                        None
+                    };
+                    if let Some(recipe) = matched {
+                        pg.base_id = base_id;
+                        pg.base_recipe = recipe;
+                    }
+                }
+                if let Some(fc) = cfg.fixed_codec {
+                    pg.fixed_codec = fc;
+                }
+                pg.codec_parameterized = cfg.codec_parameterized;
+                if !cfg.sweep_codecs.is_empty() {
+                    pg.sweep_codecs = cfg.sweep_codecs;
+                }
+                for (codec_key, kind_map) in cfg.matrix_drafts {
+                    let codec = match codec_key.as_str() {
+                        "hevc" => VideoCodec::Hevc,
+                        "av1" => VideoCodec::Av1,
+                        _ => continue,
+                    };
+                    for (kind_key, saved_draft) in kind_map {
+                        let Ok(kind) = serde_json::from_value::<PlaygroundAxisKind>(
+                            serde_json::Value::String(kind_key),
+                        ) else {
+                            continue;
+                        };
+                        pg.edit_matrix_draft(codec, kind, |state| {
+                            state.parameterized = saved_draft.parameterized;
+                            if !saved_draft.fixed.is_empty() {
+                                state.fixed = saved_draft.fixed;
+                            }
+                            if !saved_draft.values.is_empty() {
+                                state.values = saved_draft.values;
+                            }
+                        });
+                    }
+                }
+                for codec in [VideoCodec::Hevc, VideoCodec::Av1] {
+                    let draft = pg.draft_for(codec, PlaygroundAxisKind::Crf);
+                    let idx = codec_quality_index(codec);
+                    let fixed_val = draft.fixed.clone();
+                    let sweep_val = draft.values.join(", ");
+                    pg.quality_inputs[idx][0].update(cx, |s, cx| s.set_value(fixed_val, window, cx));
+                    pg.quality_inputs[idx][1].update(cx, |s, cx| s.set_value(sweep_val, window, cx));
+                }
+            }
+        }
+
+        let cached = self.backend.playground_list_sessions();
+        if !cached.is_empty() {
+            let mut first_loaded: Option<PlaygroundSession> = None;
+            for sess in cached {
+                if first_loaded.is_none() {
+                    first_loaded = Some(sess.clone());
+                }
+                if !self.playground_ui.source_paths.contains(&sess.source_path) {
+                    self.playground_ui.source_paths.push(sess.source_path.clone());
+                }
+                self.playground_ui.session_order.retain(|p| p != &sess.source_path);
+                self.playground_ui.session_order.push(sess.source_path.clone());
+                self.playground_ui
+                    .sessions_by_source
+                    .insert(sess.source_path.clone(), sess);
+            }
+            if self.playground_ui.source_path.is_empty() {
+                if let Some(first) = first_loaded {
+                    let dur = first.duration_secs.max(1.0);
+                    self.playground_ui.source_path = first.source_path.clone();
+                    self.playground_ui.session = Some(first);
+                    self.playground_ui.duration = dur;
+                    self.playground_ui.current_time = 0.0;
+                    self.playground_decode_all_at(0.0, cx);
+                }
+            }
+        }
+    }
+
     pub(in crate::ui) fn playground_bind_queue(&mut self, cx: &mut Context<Self>) {
         let id = self.active_queue_id();
         if id == self.playground_ui.owner_id {
@@ -1293,6 +1443,7 @@ impl MediaShackApp {
         self.playground_ui.decode_gen = self.playground_ui.decode_gen.wrapping_add(1);
         let gen = self.playground_ui.decode_gen;
         let decoders = self.playground_ui.decoders.clone();
+        let backend = self.backend.clone();
 
         cx.spawn(async move |this, cx| {
             let decoded: Vec<(String, image::RgbaImage)> = cx
@@ -1302,8 +1453,13 @@ impl MediaShackApp {
                     if let Ok(mut map) = decoders.lock() {
                         map.retain(|key, _| targets.iter().any(|(wanted, _)| wanted == key));
                         for (key, path) in targets {
+                            let resolved = backend
+                                .playground
+                                .resolve_playback_path(&path)
+                                .unwrap_or(path);
                             let dec = map.entry(key.clone()).or_insert_with(MpvFrameDecoder::new);
-                            if let Ok((img, _)) = dec.decode_frame_bgra_keep_open(&path, secs, 480)
+                            if let Ok((img, _)) =
+                                dec.decode_frame_bgra_keep_open(&resolved, secs, 480)
                             {
                                 out.push((key, img));
                             }
@@ -1602,6 +1758,7 @@ impl MediaShackApp {
                                                         cx.listener(|this, _, _, cx| {
                                                             this.playground_ui.start_secs =
                                                                 (this.playground_ui.start_secs - 5.0).max(0.0);
+                                                            this.playground_save_config();
                                                             cx.notify();
                                                         }),
                                                     ))
@@ -1625,6 +1782,7 @@ impl MediaShackApp {
                                                             this.playground_ui.start_secs =
                                                                 (this.playground_ui.start_secs + 5.0)
                                                                     .min((max_s - 1.0).max(0.0));
+                                                            this.playground_save_config();
                                                             cx.notify();
                                                         }),
                                                     )),
@@ -1647,6 +1805,7 @@ impl MediaShackApp {
                                                             on,
                                                             cx.listener(move |this, _, _, cx| {
                                                                 this.playground_ui.clip_secs = sec;
+                                                                this.playground_save_config();
                                                                 cx.notify();
                                                             }),
                                                         )
@@ -1807,6 +1966,7 @@ impl MediaShackApp {
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.playground_ui.run_mode =
                                                             PlaygroundRunMode::Presets;
+                                                        this.playground_save_config();
                                                         cx.notify();
                                                     }))
                                                     .child("Presets Shootout"),
@@ -1834,6 +1994,7 @@ impl MediaShackApp {
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.playground_ui.run_mode =
                                                             PlaygroundRunMode::Matrix;
+                                                        this.playground_save_config();
                                                         cx.notify();
                                                     }))
                                                     .child("Parameterize"),
@@ -2038,87 +2199,435 @@ impl MediaShackApp {
         };
         let render_setting = |codec: VideoCodec, kind: PlaygroundAxisKind, cx: &mut Context<Self>| {
             let draft = pg.draft_for(codec, kind);
-            let mut choices: Vec<_> = axis_choices(kind, codec).iter()
-                .map(|&(value, label)| (value.to_owned(), label.to_owned())).collect();
+            let mut choices: Vec<_> = axis_choices(kind, codec)
+                .iter()
+                .map(|&(value, label)| (value.to_owned(), label.to_owned()))
+                .collect();
             if !draft.parameterized && !choices.iter().any(|(value, _)| value == &draft.fixed) {
                 choices.insert(0, (draft.fixed.clone(), draft.fixed.clone()));
             }
-            let mut row = group()
-                .child(div().w(px(124.0)).flex_shrink_0().text_color(Palette::muted()).child(axis_label(kind)))
-                .child(group().w(px(153.0)).flex_shrink_0().children([(false, "Fixed"), (true, "Parameterized")].into_iter().map(|(mode, label)| {
-                    choice_pill(SharedString::from(format!("pg-setting-{}-{kind:?}-{label}", codec.short_tag())), label,
-                        draft.parameterized == mode,
-                        cx.listener(move |this, _, _, cx| {
-                            this.playground_ui.edit_matrix_draft(codec, kind, |state| state.parameterized = mode);
-                            cx.notify();
-                        }))
-                })));
+            let is_param = draft.parameterized;
             let value_count = draft.values.len();
             let count_label = || {
                 let label = if value_count == 1 { "value" } else { "values" };
                 div().text_color(Palette::muted()).child(format!("{value_count} {label}"))
             };
-            if kind == PlaygroundAxisKind::Crf {
-                let (min, max) = codec.playground_crf_range();
-                let sweep = draft.parameterized;
-                let input = &pg.quality_inputs[codec_quality_index(codec)][usize::from(sweep)];
-                let hint = if sweep {
-                    format!("{min}–{max} · Separate values with commas")
-                } else {
-                    format!("{min}–{max} · Lower generally means higher quality")
-                };
-                return row
-                    .child(div().w(px(if sweep { 140.0 } else { 66.0 })).child(Input::new(input)))
-                    .when(sweep, |row| row.child(count_label()))
-                    .child(div().text_color(Palette::muted()).child(hint))
-                    .child(group().w_full().children(codec.playground_quality_bands().into_iter().enumerate().map(
-                        |(index, (low, high, value))| {
-                            let label = ["Archive", "Normal video", "Max saving"][index];
-                            let icon = [IconName::Layers, IconName::Film, IconName::ChevronDown][index];
-                            let value = value.to_string();
-                            let active = if sweep { draft.values.contains(&value) } else { draft.fixed == value };
-                            detail_pill_btn(
-                                SharedString::from(format!("pg-crf-band-{}-{index}", codec.short_tag())),
-                                icon, format!("{label} · {low}–{high}"), active,
-                                cx.listener(move |this, _, window, cx| {
-                                    let raw = if sweep {
-                                        let mut values = this.playground_ui.draft_for(codec, kind).values;
-                                        if let Some(index) = values.iter().position(|entry| entry == &value) {
-                                            values.remove(index);
-                                        } else {
-                                            values.push(value.clone());
-                                        }
-                                        values.join(", ")
-                                    } else { value.clone() };
-                                    let input = &this.playground_ui.quality_inputs[codec_quality_index(codec)][usize::from(sweep)];
-                                    input.update(cx, |state, cx| state.set_value(raw.clone(), window, cx));
-                                    this.playground_ui.update_quality_draft(codec, sweep, raw);
-                                    cx.notify();
-                                }),
-                            )
-                        },
-                    )));
-            }
-            row = row.children(choices.into_iter().map(|(value, label)| {
-                let active = if draft.parameterized { draft.values.contains(&value) } else { draft.fixed == value };
-                choice_pill(SharedString::from(format!("pg-setting-{}-{kind:?}-value-{value}", codec.short_tag())), label, active,
+            let mode_pill = |mode: bool, label: &'static str, cx: &mut Context<Self>| {
+                div().w(px(116.0)).flex_shrink_0().child(choice_pill(
+                    SharedString::from(format!("pg-setting-{}-{kind:?}-{label}", codec.short_tag())),
+                    label,
+                    is_param == mode,
                     cx.listener(move |this, _, _, cx| {
-                        this.playground_ui.edit_matrix_draft(codec, kind, |state| {
-                            if state.parameterized {
-                                if let Some(index) = state.values.iter().position(|item| item == &value) {
-                                    state.values.remove(index);
-                                } else {
-                                    state.values.push(value.clone());
-                                }
-                            } else {
-                                state.fixed = value.clone();
-                            }
-                        });
+                        this.playground_ui
+                            .edit_matrix_draft(codec, kind, |state| state.parameterized = mode);
+                        this.playground_save_config();
                         cx.notify();
+                    }),
+                ))
+            };
+
+            let right_col = if kind == PlaygroundAxisKind::Crf {
+                let (min, max) = codec.playground_crf_range();
+                let idx = codec_quality_index(codec);
+                let fixed_input = &pg.quality_inputs[idx][0];
+                let sweep_input = &pg.quality_inputs[idx][1];
+                let (strip_start, strip_end, lead_cols, band_spans, trail_cols): (
+                    u32,
+                    u32,
+                    u32,
+                    [(u32, u32, u32, u32, &'static str); 3],
+                    u32,
+                ) = if codec == VideoCodec::Hevc {
+                    (
+                        14,
+                        33,
+                        2,
+                        [
+                            (3, 16, 18, 17, "Archival"),
+                            (4, 19, 22, 20, "Normal video"),
+                            (6, 23, 28, 24, "Max saving"),
+                        ],
+                        5,
+                    )
+                } else {
+                    (
+                        18,
+                        37,
+                        2,
+                        [
+                            (5, 20, 24, 22, "Archival"),
+                            (5, 25, 29, 27, "Normal video"),
+                            (7, 30, 36, 32, "Max saving"),
+                        ],
+                        1,
+                    )
+                };
+                let fixed_row = group()
+                    .when(is_param, |d| d.opacity(0.62))
+                    .child(mode_pill(false, "Fixed", cx))
+                    .child(div().w(px(66.0)).child(Input::new(fixed_input)))
+                    .child(
+                        div()
+                            .text_color(Palette::muted())
+                            .child(format!("{min}–{max} · Lower generally means higher quality")),
+                    );
+                let param_row = group()
+                    .when(!is_param, |d| d.opacity(0.62))
+                    .child(mode_pill(true, "Parameterized", cx))
+                    .child(div().w(px(150.0)).child(Input::new(sweep_input)))
+                    .when(is_param, |row| row.child(count_label()))
+                    .child(
+                        div()
+                            .text_color(Palette::muted())
+                            .child(format!("{min}–{max} · Comma-separated or click numbers below")),
+                    );
+                let number_strip = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .w_full()
+                    .children((strip_start..=strip_end).map(|n| {
+                        let val = n.to_string();
+                        let active = if is_param {
+                            draft.values.contains(&val)
+                        } else {
+                            draft.fixed == val
+                        };
+                        div()
+                            .id(SharedString::from(format!(
+                                "pg-crf-num-{}-{n}",
+                                codec.short_tag()
+                            )))
+                            .flex_1()
+                            .h(px(22.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(if active {
+                                Palette::accent()
+                            } else {
+                                Palette::border()
+                            })
+                            .bg(if active {
+                                Palette::accent()
+                            } else {
+                                Palette::surface_alt()
+                            })
+                            .text_color(if active {
+                                Palette::accent_fg()
+                            } else {
+                                Palette::text()
+                            })
+                            .text_xs()
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let sweep = this
+                                    .playground_ui
+                                    .draft_for(codec, kind)
+                                    .parameterized;
+                                let raw = if sweep {
+                                    let mut values = this
+                                        .playground_ui
+                                        .draft_for(codec, kind)
+                                        .values;
+                                    if let Some(pos) =
+                                        values.iter().position(|entry| entry == &val)
+                                    {
+                                        values.remove(pos);
+                                    } else {
+                                        values.push(val.clone());
+                                        values.sort_by_key(|v| {
+                                            v.parse::<i32>().unwrap_or(i32::MAX)
+                                        });
+                                    }
+                                    values.join(", ")
+                                } else {
+                                    val.clone()
+                                };
+                                let input = &this.playground_ui.quality_inputs
+                                    [codec_quality_index(codec)][usize::from(sweep)];
+                                input.update(cx, |state, cx| {
+                                    state.set_value(raw.clone(), window, cx)
+                                });
+                                this.playground_ui.update_quality_draft(codec, sweep, raw);
+                                this.playground_save_config();
+                                cx.notify();
+                            }))
+                            .child(format!("{n}"))
+                    }));
+                let mut markers_row = div().flex().items_stretch().w_full().gap(px(2.0));
+                if lead_cols > 0 {
+                    markers_row = markers_row.child(div().w(relative(lead_cols as f32 / 20.0)));
+                }
+                markers_row = markers_row.children(band_spans.into_iter().enumerate().map(
+                    |(index, (span, low, high, rep, label))| {
+                        let value = rep.to_string();
+                        let active = if is_param {
+                            draft.values.contains(&value)
+                        } else {
+                            draft.fixed == value
+                        };
+                        let bar_color = match index {
+                            0 => Palette::accent(),
+                            1 => Palette::success(),
+                            _ => Palette::warning(),
+                        };
+                        div()
+                            .id(SharedString::from(format!(
+                                "pg-crf-band-{}-{index}",
+                                codec.short_tag()
+                            )))
+                            .w(relative(span as f32 / 20.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .px(px(3.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .bg(if active {
+                                Palette::accent_muted()
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let sweep = this
+                                    .playground_ui
+                                    .draft_for(codec, kind)
+                                    .parameterized;
+                                let raw = if sweep {
+                                    let mut values = this
+                                        .playground_ui
+                                        .draft_for(codec, kind)
+                                        .values;
+                                    if let Some(pos) =
+                                        values.iter().position(|entry| entry == &value)
+                                    {
+                                        values.remove(pos);
+                                    } else {
+                                        values.push(value.clone());
+                                        values.sort_by_key(|v| {
+                                            v.parse::<i32>().unwrap_or(i32::MAX)
+                                        });
+                                    }
+                                    values.join(", ")
+                                } else {
+                                    value.clone()
+                                };
+                                let input = &this.playground_ui.quality_inputs
+                                    [codec_quality_index(codec)][usize::from(sweep)];
+                                input.update(cx, |state, cx| {
+                                    state.set_value(raw.clone(), window, cx)
+                                });
+                                this.playground_ui.update_quality_draft(codec, sweep, raw);
+                                this.playground_save_config();
+                                cx.notify();
+                            }))
+                            .child(div().h(px(3.0)).w_full().rounded(px(2.0)).bg(bar_color))
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .font_weight(if active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if active {
+                                        Palette::text()
+                                    } else {
+                                        Palette::muted()
+                                    })
+                                    .truncate()
+                                    .child(format!("{label} ({low}–{high})")),
+                            )
+                    },
+                ));
+                if trail_cols > 0 {
+                    markers_row = markers_row.child(div().w(relative(trail_cols as f32 / 20.0)));
+                }
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .flex_1()
+                    .min_w_0()
+                    .child(fixed_row)
+                    .child(param_row)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .pl(px(120.0))
+                            .w_full()
+                            .child(number_strip)
+                            .child(markers_row),
+                    )
+            } else {
+                let fixed_row = group()
+                    .when(is_param, |d| d.opacity(0.62))
+                    .child(mode_pill(false, "Fixed", cx))
+                    .children(choices.iter().cloned().map(|(value, label)| {
+                        let active = !is_param && draft.fixed == value;
+                        let id_str = if !is_param {
+                            format!("pg-setting-{}-{kind:?}-value-{value}", codec.short_tag())
+                        } else {
+                            format!("pg-setting-{}-{kind:?}-alt-{value}", codec.short_tag())
+                        };
+                        choice_pill(
+                            SharedString::from(id_str),
+                            label,
+                            active,
+                            cx.listener(move |this, _, _, cx| {
+                                this.playground_ui.edit_matrix_draft(codec, kind, |state| {
+                                    state.parameterized = false;
+                                    state.fixed = value.clone();
+                                });
+                                this.playground_save_config();
+                                cx.notify();
+                            }),
+                        )
+                    }));
+                let param_row = group()
+                    .when(!is_param, |d| d.opacity(0.62))
+                    .child(mode_pill(true, "Parameterized", cx))
+                    .children(choices.into_iter().map(|(value, label)| {
+                        let active = is_param && draft.values.contains(&value);
+                        let id_str = if is_param {
+                            format!("pg-setting-{}-{kind:?}-value-{value}", codec.short_tag())
+                        } else {
+                            format!("pg-setting-{}-{kind:?}-alt-{value}", codec.short_tag())
+                        };
+                        choice_pill(
+                            SharedString::from(id_str),
+                            label,
+                            active,
+                            cx.listener(move |this, _, _, cx| {
+                                this.playground_ui.edit_matrix_draft(codec, kind, |state| {
+                                    state.parameterized = true;
+                                    if let Some(index) =
+                                        state.values.iter().position(|item| item == &value)
+                                    {
+                                        state.values.remove(index);
+                                    } else {
+                                        state.values.push(value.clone());
+                                    }
+                                });
+                                this.playground_save_config();
+                                cx.notify();
+                            }),
+                        )
                     }))
-            }));
-            row.when(draft.parameterized, |row| row.child(count_label()))
+                    .when(is_param, |row| row.child(count_label()));
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .flex_1()
+                    .min_w_0()
+                    .child(fixed_row)
+                    .child(param_row)
+            };
+
+            div()
+                .flex()
+                .items_start()
+                .gap(px(6.0))
+                .py(px(3.0))
+                .border_b_1()
+                .border_color(Palette::border_subtle())
+                .min_w_0()
+                .child(
+                    div()
+                        .w(px(124.0))
+                        .flex_shrink_0()
+                        .pt(px(3.0))
+                        .text_xs()
+                        .text_color(Palette::muted())
+                        .child(axis_label(kind)),
+                )
+                .child(right_col)
         };
+        let codec_is_param = pg.codec_parameterized;
+        let codec_fixed_row = group()
+            .when(codec_is_param, |d| d.opacity(0.62))
+            .child(div().w(px(116.0)).flex_shrink_0().child(choice_pill(
+                "pg-codec-mode-Fixed",
+                "Fixed",
+                !codec_is_param,
+                cx.listener(|this, _, _, cx| {
+                    this.playground_ui.codec_parameterized = false;
+                    this.playground_save_config();
+                    cx.notify();
+                }),
+            )))
+            .children([VideoCodec::Hevc, VideoCodec::Av1].into_iter().map(|codec| {
+                let id_str = if !codec_is_param {
+                    format!("pg-codec-{}", codec.short_tag())
+                } else {
+                    format!("pg-codec-alt-{}", codec.short_tag())
+                };
+                choice_pill(
+                    SharedString::from(id_str),
+                    codec.display_name(),
+                    !codec_is_param && pg.fixed_codec == codec,
+                    cx.listener(move |this, _, _, cx| {
+                        this.playground_ui.codec_parameterized = false;
+                        this.playground_ui.fixed_codec = codec;
+                        this.playground_save_config();
+                        cx.notify();
+                    }),
+                )
+            }));
+        let codec_param_row = group()
+            .when(!codec_is_param, |d| d.opacity(0.62))
+            .child(div().w(px(116.0)).flex_shrink_0().child(choice_pill(
+                "pg-codec-mode-Parameterized",
+                "Parameterized",
+                codec_is_param,
+                cx.listener(|this, _, _, cx| {
+                    this.playground_ui.codec_parameterized = true;
+                    this.playground_save_config();
+                    cx.notify();
+                }),
+            )))
+            .children([VideoCodec::Hevc, VideoCodec::Av1].into_iter().map(|codec| {
+                let id_str = if codec_is_param {
+                    format!("pg-codec-{}", codec.short_tag())
+                } else {
+                    format!("pg-codec-alt-{}", codec.short_tag())
+                };
+                choice_pill(
+                    SharedString::from(id_str),
+                    codec.display_name(),
+                    codec_is_param && pg.sweep_codecs.contains(&codec),
+                    cx.listener(move |this, _, _, cx| {
+                        let pg = &mut this.playground_ui;
+                        pg.codec_parameterized = true;
+                        if pg.sweep_codecs.contains(&codec) {
+                            pg.sweep_codecs.retain(|item| *item != codec);
+                        } else {
+                            pg.sweep_codecs.push(codec);
+                        }
+                        this.playground_save_config();
+                        cx.notify();
+                    }),
+                )
+            }))
+            .when(codec_is_param, |row| {
+                let count = pg.sweep_codecs.len();
+                row.child(div().text_color(Palette::muted()).child(format!(
+                    "{count} {}",
+                    if count == 1 { "encoder" } else { "encoders" }
+                )))
+            });
         div()
             .flex()
             .flex_col()
@@ -2134,54 +2643,76 @@ impl MediaShackApp {
                             pg.base_id == id,
                             cx.listener(move |this, _, window, cx| {
                                 this.playground_ui.set_base(id.clone(), recipe.clone(), window, cx);
+                                this.playground_save_config();
                                 cx.notify();
                             }),
                         )
                     })),
             )
-            .child(group()
-                .child(div().w(px(124.0)).flex_shrink_0().text_color(Palette::muted()).child("Codec"))
-                .child(group().w(px(153.0)).flex_shrink_0().children([(false, "Fixed"), (true, "Parameterized")].into_iter().map(|(state, name)| {
-                    choice_pill(SharedString::from(format!("pg-codec-mode-{name}")), name, pg.codec_parameterized == state,
-                        cx.listener(move |this, _, _, cx| {
-                            this.playground_ui.codec_parameterized = state;
-                            cx.notify();
-                        }))
-                })))
-                .children([VideoCodec::Hevc, VideoCodec::Av1].into_iter().map(|codec| {
-                    choice_pill(SharedString::from(format!("pg-codec-{}", codec.short_tag())), codec.display_name(),
-                        pg.matrix_codecs().contains(&codec),
-                        cx.listener(move |this, _, _, cx| {
-                            let pg = &mut this.playground_ui;
-                            if pg.codec_parameterized {
-                                if pg.sweep_codecs.contains(&codec) {
-                                    pg.sweep_codecs.retain(|item| *item != codec);
-                                } else {
-                                    pg.sweep_codecs.push(codec);
-                                }
-                            } else {
-                                pg.fixed_codec = codec;
-                            }
-                            cx.notify();
-                        }))
-                }))
-                .when(pg.codec_parameterized, |row| {
-                    let count = pg.sweep_codecs.len();
-                    row.child(div().text_color(Palette::muted()).child(format!(
-                        "{count} {}", if count == 1 { "encoder" } else { "encoders" }
-                    )))
-                }))
-            .child(div().flex().flex_col().gap(px(5.)).min_w_0()
-                .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child("Shared settings"))
-                .children([PlaygroundAxisKind::Container, PlaygroundAxisKind::TenBit]
-                    .into_iter().map(|kind| render_setting(VideoCodec::Hevc, kind, cx))))
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(6.0))
+                    .py(px(3.0))
+                    .border_b_1()
+                    .border_color(Palette::border_subtle())
+                    .min_w_0()
+                    .child(
+                        div()
+                            .w(px(124.0))
+                            .flex_shrink_0()
+                            .pt(px(3.0))
+                            .text_xs()
+                            .text_color(Palette::muted())
+                            .child("Codec"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .flex_1()
+                            .min_w_0()
+                            .child(codec_fixed_row)
+                            .child(codec_param_row),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    .min_w_0()
+                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child("Shared settings"))
+                    .children(
+                        [PlaygroundAxisKind::Container, PlaygroundAxisKind::TenBit]
+                            .into_iter()
+                            .map(|kind| render_setting(VideoCodec::Hevc, kind, cx)),
+                    ),
+            )
             .children(pg.matrix_codecs().iter().map(|&codec| {
                 let codec_name = codec.display_name();
-                div().flex().flex_col().gap(px(5.)).min_w_0()
-                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(format!("{codec_name} settings")))
-                    .children(MATRIX_SETTINGS.iter().copied()
-                        .filter(move |kind| !shared_matrix_setting(*kind) && axis_supported(*kind, codec, false))
-                        .map(|kind| render_setting(codec, kind, cx)))
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!("{codec_name} settings")),
+                    )
+                    .children(
+                        MATRIX_SETTINGS
+                            .iter()
+                            .copied()
+                            .filter(move |kind| {
+                                !shared_matrix_setting(*kind) && axis_supported(*kind, codec, false)
+                            })
+                            .map(|kind| render_setting(codec, kind, cx)),
+                    )
             }))
     }
 
@@ -3670,6 +4201,7 @@ impl MediaShackApp {
                 self.playground_ui
                     .selected_preset_ids
                     .insert(format!("named-{}", saved.id));
+                self.playground_save_config();
                 self.reload_meta_only(cx);
             }
             Err(err) => {
@@ -3698,6 +4230,7 @@ impl MediaShackApp {
                 self.playground_ui
                     .selected_preset_ids
                     .insert(format!("named-{}", saved.id));
+                self.playground_save_config();
                 self.reload_meta_only(cx);
             }
             Err(err) => self.set_error(err),
@@ -3733,6 +4266,7 @@ impl MediaShackApp {
                 self.playground_ui
                     .selected_preset_ids
                     .remove(&format!("named-{}", preset.id));
+                self.playground_save_config();
                 self.reload_meta_only(cx);
             }
             Err(err) => self.set_error(err),
@@ -3855,6 +4389,7 @@ impl MediaShackApp {
                                                             .selected_preset_ids
                                                             .insert(key_toggle.clone());
                                                     }
+                                                    this.playground_save_config();
                                                     cx.notify();
                                                 }))
                                                 .child(
@@ -4033,6 +4568,7 @@ impl MediaShackApp {
                                                 } else {
                                                     this.playground_ui.selected_preset_ids.insert(pid.clone());
                                                 }
+                                                this.playground_save_config();
                                                 cx.notify();
                                             }))
                                             .child(p.label),

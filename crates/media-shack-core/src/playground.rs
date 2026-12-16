@@ -202,6 +202,43 @@ pub struct PlaygroundSourceInfo {
     pub codec: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaygroundSavedSettingDraft {
+    #[serde(default)]
+    pub parameterized: bool,
+    #[serde(default)]
+    pub fixed: String,
+    #[serde(default)]
+    pub values: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PlaygroundSavedConfig {
+    #[serde(default)]
+    pub saved: bool,
+    #[serde(default)]
+    pub run_mode: PlaygroundRunMode,
+    #[serde(default)]
+    pub base_id: Option<String>,
+    #[serde(default)]
+    pub start_secs: Option<f64>,
+    #[serde(default)]
+    pub duration_secs: Option<f64>,
+    #[serde(default)]
+    pub selected_preset_ids: Vec<String>,
+    #[serde(default)]
+    pub fixed_codec: Option<VideoCodec>,
+    #[serde(default)]
+    pub codec_parameterized: bool,
+    #[serde(default)]
+    pub sweep_codecs: Vec<VideoCodec>,
+    #[serde(default)]
+    pub matrix_drafts: std::collections::HashMap<
+        String,
+        std::collections::HashMap<String, PlaygroundSavedSettingDraft>,
+    >,
+}
+
 /// Normalize an `EncodeRecipe` so codec-specific fields (CRF range, effort, grain/denoise)
 /// remain valid after an axis value mutation.
 pub fn normalize_recipe_for_codec(recipe: &mut EncodeRecipe) {
@@ -732,16 +769,32 @@ fn expand_matrix<'a>(
 #[derive(Clone)]
 pub struct PlaygroundManager {
     pub preview_dir: PathBuf,
+    pub app_data_dir: PathBuf,
     pub session: Arc<Mutex<Option<PlaygroundSession>>>,
+    pub sessions: Arc<Mutex<Vec<PlaygroundSession>>>,
     cancel_flag: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     run_seq: Arc<AtomicU64>,
 }
 
 impl PlaygroundManager {
     pub fn new(preview_dir: PathBuf) -> Self {
+        let app_data_dir = preview_dir
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| preview_dir.clone());
+        Self::new_with_app_data_dir(preview_dir, app_data_dir)
+    }
+
+    pub fn new_with_app_data_dir(preview_dir: PathBuf, app_data_dir: PathBuf) -> Self {
+        let root = preview_dir.join("playground");
+        cleanup_stale_runtime_dirs(&root);
+        let loaded = load_persisted_sessions(&app_data_dir, &root);
+        let latest = loaded.first().cloned();
         Self {
             preview_dir,
-            session: Arc::new(Mutex::new(None)),
+            app_data_dir,
+            session: Arc::new(Mutex::new(latest)),
+            sessions: Arc::new(Mutex::new(loaded)),
             cancel_flag: Arc::new(Mutex::new(None)),
             run_seq: Arc::new(AtomicU64::new(0)),
         }
@@ -753,6 +806,106 @@ impl PlaygroundManager {
 
     pub fn get_session(&self) -> Option<PlaygroundSession> {
         self.session.lock().ok().and_then(|s| s.clone())
+    }
+
+    pub fn list_sessions(&self) -> Vec<PlaygroundSession> {
+        self.sessions
+            .lock()
+            .ok()
+            .map(|s| s.clone())
+            .unwrap_or_default()
+    }
+
+    /// Resolve an encrypted Playground scratchpad clip (`.msenc`) to an ephemeral
+    /// process-scoped temp file for native decoders (e.g. libmpv). Plaintext paths
+    /// are returned unchanged.
+    pub fn resolve_playback_path(&self, path: &Path) -> Result<PathBuf, String> {
+        if !crate::cache_crypto::is_encrypted_path(path) {
+            return Ok(path.to_path_buf());
+        }
+        let runtime_dir = self
+            .playground_root()
+            .join(format!(".runtime-{}", std::process::id()));
+        std::fs::create_dir_all(&runtime_dir)
+            .map_err(|e| format!("Cannot create Playground runtime dir: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&runtime_dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let inner_ext = path
+            .file_stem()
+            .and_then(|s| Path::new(s).extension())
+            .and_then(|e| e.to_str())
+            .unwrap_or("mp4");
+        let key = blake3::hash(path.to_string_lossy().as_bytes()).to_hex();
+        let out_path = runtime_dir.join(format!("{}.{inner_ext}", &key[..24]));
+        if out_path.is_file() && std::fs::metadata(&out_path).map(|m| m.len() > 0).unwrap_or(false) {
+            return Ok(out_path);
+        }
+        let plain = crate::cache_crypto::read_cache_file_bytes(&self.app_data_dir, path)?;
+        let tmp_path = runtime_dir.join(format!("{}.{}.tmp", &key[..24], Uuid::new_v4().simple()));
+        std::fs::write(&tmp_path, &plain)
+            .map_err(|e| format!("Failed writing Playground playback cache: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp_path, &out_path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            format!("Failed finalizing Playground playback cache: {e}")
+        })?;
+        Ok(out_path)
+    }
+
+    fn encrypt_clip(&self, plain_path: &Path) -> Result<(PathBuf, u64), String> {
+        let plain_bytes = std::fs::read(plain_path)
+            .map_err(|e| format!("Failed reading Playground clip for encryption: {e}"))?;
+        let plain_len = plain_bytes.len() as u64;
+        let mut enc_os = plain_path.as_os_str().to_os_string();
+        enc_os.push(".msenc");
+        let enc_path = PathBuf::from(enc_os);
+        crate::cache_crypto::write_cache_file_atomic(
+            &self.app_data_dir,
+            &enc_path,
+            &plain_bytes,
+            true,
+        )?;
+        let _ = std::fs::remove_file(plain_path);
+        Ok((enc_path, plain_len))
+    }
+
+    fn persist_session_snapshot(&self, sess: &PlaygroundSession) {
+        let mut updated_list = {
+            let Ok(mut guard) = self.sessions.lock() else {
+                return;
+            };
+            guard.retain(|existing| {
+                existing.session_id != sess.session_id && existing.source_path != sess.source_path
+            });
+            guard.insert(0, sess.clone());
+            if guard.len() > RECENT_PLAYGROUND_SESSIONS.max(16) {
+                guard.truncate(RECENT_PLAYGROUND_SESSIONS.max(16));
+            }
+            guard.clone()
+        };
+        for item in &mut updated_list {
+            if item.session_id != sess.session_id {
+                item.running = false;
+            }
+        }
+        let root = self.playground_root();
+        let _ = std::fs::create_dir_all(&root);
+        if let Ok(json) = serde_json::to_vec(&updated_list) {
+            let index_path = root.join("sessions.msenc");
+            let _ = crate::cache_crypto::write_cache_file_atomic(
+                &self.app_data_dir,
+                &index_path,
+                &json,
+                true,
+            );
+        }
     }
 
     pub fn cancel_run(&self) -> bool {
@@ -786,6 +939,9 @@ impl PlaygroundManager {
         }
         if let Ok(mut st) = self.session.lock() {
             *st = None;
+        }
+        if let Ok(mut all) = self.sessions.lock() {
+            all.clear();
         }
         Ok(freed)
     }
@@ -1036,10 +1192,21 @@ impl PlaygroundManager {
 
         match run_cancellable_ffmpeg(&ffmpeg_path, &ref_args, &stop_flag) {
             Ok(()) => {
-                let orig_bytes = std::fs::metadata(&orig_clip).map(|m| m.len()).ok();
+                let (final_orig_path, final_orig_rel, orig_bytes) = match self.encrypt_clip(&orig_clip) {
+                    Ok((enc_path, plain_len)) => (
+                        enc_path.to_string_lossy().to_string(),
+                        format!("{orig_rel}.msenc"),
+                        Some(plain_len),
+                    ),
+                    Err(_) => (
+                        orig_clip.to_string_lossy().to_string(),
+                        orig_rel.clone(),
+                        std::fs::metadata(&orig_clip).map(|m| m.len()).ok(),
+                    ),
+                };
                 self.update_session_if_current(my_seq, &on_update, |sess| {
-                    sess.original_sample_path = Some(orig_clip.to_string_lossy().to_string());
-                    sess.original_sample_rel_path = Some(orig_rel.clone());
+                    sess.original_sample_path = Some(final_orig_path);
+                    sess.original_sample_rel_path = Some(final_orig_rel);
                     sess.original_sample_bytes = orig_bytes;
                     sess.status_message = format!(
                         "Encoding {} Playground variant{}…",
@@ -1146,8 +1313,8 @@ impl PlaygroundManager {
             match res {
                 Ok(()) => {
                     let measured_bytes = std::fs::metadata(&out_clip).map(|m| m.len()).ok();
-                    let playback_rel = if variant_snapshot.recipe.container == ContainerFormat::Mkv
-                    {
+                    let mut play_enc_rel: Option<String> = None;
+                    if variant_snapshot.recipe.container == ContainerFormat::Mkv {
                         let play_clip = session_dir.join(format!("variant_{idx}.play.mp4"));
                         let play_rel = format!("playground/{session_id}/variant_{idx}.play.mp4");
                         if remux_for_webview_playback(
@@ -1159,13 +1326,20 @@ impl PlaygroundManager {
                         )
                         .is_ok()
                         {
-                            Some(play_rel)
-                        } else {
-                            Some(out_rel.clone())
+                            play_enc_rel = match self.encrypt_clip(&play_clip) {
+                                Ok(_) => Some(format!("{play_rel}.msenc")),
+                                Err(_) => Some(play_rel),
+                            };
                         }
-                    } else {
-                        Some(out_rel.clone())
+                    }
+                    let (final_out_path, final_out_rel) = match self.encrypt_clip(&out_clip) {
+                        Ok((enc_path, _)) => (
+                            enc_path.to_string_lossy().to_string(),
+                            format!("{out_rel}.msenc"),
+                        ),
+                        Err(_) => (out_clip.to_string_lossy().to_string(), out_rel.clone()),
                     };
+                    let playback_rel = play_enc_rel.or_else(|| Some(final_out_rel.clone()));
 
                     let (projected_bytes, projected_secs) = match (total_dur, measured_bytes) {
                         (Some(td), Some(mb)) if td > sample_dur && sample_dur >= 2.0 => {
@@ -1193,8 +1367,8 @@ impl PlaygroundManager {
                         };
                         if let Some(v) = sess.variants.get_mut(idx) {
                             v.status = PlaygroundVariantStatus::Ready;
-                            v.output_path = Some(out_clip.to_string_lossy().to_string());
-                            v.output_rel_path = Some(out_rel.clone());
+                            v.output_path = Some(final_out_path);
+                            v.output_rel_path = Some(final_out_rel);
                             v.playback_rel_path = playback_rel.clone();
                             v.measured_bytes = measured_bytes;
                             v.elapsed_secs = Some(elapsed_secs);
@@ -1279,6 +1453,9 @@ impl PlaygroundManager {
             mutate(sess);
             sess.clone()
         };
+        if snapshot.original_sample_path.is_some() || !snapshot.running {
+            self.persist_session_snapshot(&snapshot);
+        }
         on_update(&snapshot);
     }
 }
@@ -1580,6 +1757,75 @@ fn dir_size_bytes(dir: &Path) -> u64 {
     total
 }
 
+fn cleanup_stale_runtime_dirs(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    let my_dir = format!(".runtime-{}", std::process::id());
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.starts_with(".runtime-") && name != my_dir {
+            let _ = std::fs::remove_dir_all(p);
+        }
+    }
+}
+
+fn load_persisted_sessions(app_data_dir: &Path, root: &Path) -> Vec<PlaygroundSession> {
+    let index_path = root.join("sessions.msenc");
+    if !index_path.is_file() {
+        return Vec::new();
+    }
+    let Ok(bytes) = crate::cache_crypto::read_cache_file_bytes(app_data_dir, &index_path) else {
+        return Vec::new();
+    };
+    let Ok(mut sessions) = serde_json::from_slice::<Vec<PlaygroundSession>>(&bytes) else {
+        return Vec::new();
+    };
+    for sess in &mut sessions {
+        sess.running = false;
+        if let Some(ref orig) = sess.original_sample_path {
+            if !Path::new(orig).is_file() {
+                sess.original_sample_path = None;
+                sess.original_sample_rel_path = None;
+            }
+        }
+        for v in &mut sess.variants {
+            match v.status {
+                PlaygroundVariantStatus::Queued | PlaygroundVariantStatus::Encoding => {
+                    v.status = PlaygroundVariantStatus::Canceled;
+                }
+                PlaygroundVariantStatus::Ready => {
+                    if !v.output_path.as_deref().is_some_and(|p| Path::new(p).is_file()) {
+                        v.status = PlaygroundVariantStatus::Failed;
+                        v.output_path = None;
+                        v.output_rel_path = None;
+                        v.playback_rel_path = None;
+                        v.error = Some("Cached output missing.".to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+        sess.completed_count = sess
+            .variants
+            .iter()
+            .filter(|v| v.status == PlaygroundVariantStatus::Ready)
+            .count();
+        if sess.completed_count > 0 && sess.status_message.ends_with('…') {
+            sess.status_message = format!(
+                "Restored from encrypted scratchpad ({}/{} ready).",
+                sess.completed_count, sess.total_count
+            );
+        }
+    }
+    sessions.retain(|s| s.original_sample_path.is_some() || s.completed_count > 0);
+    sessions
+}
+
 fn prune_old_playground_sessions(root: &Path, keep_id: &str, max_sessions: usize) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
@@ -1591,7 +1837,7 @@ fn prune_old_playground_sessions(root: &Path, keep_id: &str, max_sessions: usize
             continue;
         }
         let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if name == keep_id {
+        if name == keep_id || name.starts_with('.') {
             continue;
         }
         let mtime = entry
@@ -1847,7 +2093,8 @@ mod tests {
             assert_eq!(finished.source_path, path);
             assert_eq!(finished.completed_count, 6, "{:?}", finished.variants.iter().filter_map(|v| v.error.as_deref()).collect::<Vec<_>>());
             for (i, variant) in finished.variants.iter().enumerate() {
-                let media = probe_file(&ffprobe, Path::new(variant.output_path.as_ref().unwrap())).unwrap();
+                let playback = manager.resolve_playback_path(Path::new(variant.output_path.as_ref().unwrap())).unwrap();
+                let media = probe_file(&ffprobe, &playback).unwrap();
                 let v = media.streams.iter().find(|s| s.codec_type == "video").unwrap();
                 assert_eq!(v.codec_name, if i < 4 { "hevc" } else { "av1" });
                 assert_eq!(variant.recipe.preset_name.as_deref(), Some("Synthetic archive preset"));
@@ -2099,5 +2346,70 @@ mod tests {
         assert_eq!(variants.len(), 2);
         assert_eq!(variants[0].label, "HEVC Balanced");
         assert_eq!(variants[1].label, "AV1 Best");
+    }
+
+    #[test]
+    fn encrypted_scratchpad_persists_and_reloads_across_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_data_dir = dir.path().to_path_buf();
+        let preview_dir = app_data_dir.join("previews");
+        let mgr = PlaygroundManager::new_with_app_data_dir(preview_dir.clone(), app_data_dir.clone());
+        let sess_dir = mgr.playground_root().join("sess123");
+        std::fs::create_dir_all(&sess_dir).unwrap();
+
+        let plain_orig = sess_dir.join("original_sample.mp4");
+        std::fs::write(&plain_orig, b"\x00\x00\x00\x18ftypmp42sample-orig").unwrap();
+        let (enc_orig, orig_len) = mgr.encrypt_clip(&plain_orig).unwrap();
+        assert!(!plain_orig.exists(), "plaintext clip must be removed after encryption");
+        assert!(crate::cache_crypto::is_encrypted_path(&enc_orig));
+        assert_eq!(orig_len, 23);
+
+        let plain_var = sess_dir.join("variant_0.mp4");
+        std::fs::write(&plain_var, b"\x00\x00\x00\x18ftypmp42sample-var0").unwrap();
+        let (enc_var, var_len) = mgr.encrypt_clip(&plain_var).unwrap();
+        assert!(!plain_var.exists());
+        assert!(crate::cache_crypto::is_encrypted_path(&enc_var));
+
+        let mut variant = queued_variant(0, EncodeRecipe::archive_balanced_default(), vec!["CRF 20".into()]);
+        variant.status = PlaygroundVariantStatus::Ready;
+        variant.output_path = Some(enc_var.to_string_lossy().to_string());
+        variant.output_rel_path = Some("playground/sess123/variant_0.mp4.msenc".into());
+        variant.playback_rel_path = Some("playground/sess123/variant_0.mp4.msenc".into());
+        variant.measured_bytes = Some(var_len);
+
+        let sess = PlaygroundSession {
+            session_id: "sess123".into(),
+            source_path: "/tmp/demo.mp4".into(),
+            source_name: "demo.mp4".into(),
+            source_bytes: 1000,
+            duration_secs: 10.0,
+            original_sample_path: Some(enc_orig.to_string_lossy().to_string()),
+            original_sample_rel_path: Some("playground/sess123/original_sample.mp4.msenc".into()),
+            original_sample_bytes: Some(orig_len),
+            running: true,
+            completed_count: 1,
+            total_count: 1,
+            status_message: "Encoding…".into(),
+            variants: vec![variant],
+            ..Default::default()
+        };
+        mgr.persist_session_snapshot(&sess);
+
+        // Simulate app restart with a fresh PlaygroundManager
+        let reloaded = PlaygroundManager::new_with_app_data_dir(preview_dir, app_data_dir);
+        let list = reloaded.list_sessions();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].session_id, "sess123");
+        assert!(!list[0].running, "reloaded session must not be marked running");
+        assert_eq!(list[0].completed_count, 1);
+
+        // Verify on-demand decryption for native playback
+        let playback = reloaded.resolve_playback_path(&enc_var).unwrap();
+        assert_eq!(std::fs::read(&playback).unwrap(), b"\x00\x00\x00\x18ftypmp42sample-var0");
+
+        // Verify clear_cache wipes everything
+        reloaded.clear_cache().unwrap();
+        assert!(reloaded.list_sessions().is_empty());
+        assert!(!enc_var.exists());
     }
 }

@@ -3709,6 +3709,28 @@ pub fn playground_get_session(
 }
 
 #[tauri::command]
+pub fn playground_list_sessions(
+    state: State<'_, AppState>,
+) -> Vec<crate::playground::PlaygroundSession> {
+    state.service.playground_list_sessions()
+}
+
+#[tauri::command]
+pub fn playground_get_config(
+    state: State<'_, AppState>,
+) -> Result<crate::playground::PlaygroundSavedConfig, String> {
+    state.service.playground_get_config()
+}
+
+#[tauri::command]
+pub fn playground_save_config(
+    state: State<'_, AppState>,
+    config: crate::playground::PlaygroundSavedConfig,
+) -> Result<(), String> {
+    state.service.playground_save_config(&config)
+}
+
+#[tauri::command]
 pub async fn playground_probe_source(
     state: State<'_, AppState>,
     source_path: String,

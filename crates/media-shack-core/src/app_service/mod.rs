@@ -56,8 +56,9 @@ impl AppService {
         scheduler: Arc<Scheduler>,
         task_manager: Arc<TaskManager>,
     ) -> Self {
-        let playground = Arc::new(crate::playground::PlaygroundManager::new(
+        let playground = Arc::new(crate::playground::PlaygroundManager::new_with_app_data_dir(
             scheduler.previews.preview_dir.clone(),
+            app_data_dir.clone(),
         ));
         Self {
             scheduler,
@@ -154,6 +155,23 @@ impl AppService {
 
     pub fn playground_get_session(&self) -> Option<crate::playground::PlaygroundSession> {
         self.playground.get_session()
+    }
+
+    pub fn playground_list_sessions(&self) -> Vec<crate::playground::PlaygroundSession> {
+        self.playground.list_sessions()
+    }
+
+    pub fn playground_get_config(&self) -> Result<crate::playground::PlaygroundSavedConfig, String> {
+        self.scheduler.db.get_workspace_json("ws_playground_config")
+    }
+
+    pub fn playground_save_config(
+        &self,
+        config: &crate::playground::PlaygroundSavedConfig,
+    ) -> Result<(), String> {
+        self.scheduler
+            .db
+            .set_workspace_json("ws_playground_config", config)
     }
 
     pub fn playground_cancel_run(&self) -> bool {

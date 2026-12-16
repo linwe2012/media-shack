@@ -109,12 +109,56 @@ pub fn run() {
                         &state.scheduler.db.app_data_dir,
                         &file_path,
                     ) {
-                        let mime = crate::cache_crypto::sniff_image_mime(&bytes)
-                            .unwrap_or("image/jpeg");
+                        let fname = file_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        let mime = if let Some(img) = crate::cache_crypto::sniff_image_mime(&bytes) {
+                            img
+                        } else if fname.ends_with(".mkv.msenc")
+                            || bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3])
+                        {
+                            "video/x-matroska"
+                        } else if fname.ends_with(".mp4.msenc")
+                            || (bytes.len() >= 8 && &bytes[4..8] == b"ftyp")
+                        {
+                            "video/mp4"
+                        } else if fname.ends_with(".webm.msenc") {
+                            "video/webm"
+                        } else if fname.ends_with(".mov.msenc") {
+                            "video/quicktime"
+                        } else if file_path.to_string_lossy().contains("playground") {
+                            "video/mp4"
+                        } else {
+                            "image/jpeg"
+                        };
+                        let total_len = bytes.len();
+                        if let Some(range_hdr) = req.headers().get("range").and_then(|v| v.to_str().ok()) {
+                            if let Some((start, raw_end)) = parse_byte_range(range_hdr, total_len) {
+                                let max_chunk = 2 * 1024 * 1024;
+                                let end = raw_end
+                                    .min(start.saturating_add(max_chunk - 1))
+                                    .min(total_len.saturating_sub(1));
+                                let slice = bytes[start..=end].to_vec();
+                                return tauri::http::Response::builder()
+                                    .status(206)
+                                    .header("Content-Type", mime)
+                                    .header("Accept-Ranges", "bytes")
+                                    .header(
+                                        "Content-Range",
+                                        format!("bytes {start}-{end}/{total_len}"),
+                                    )
+                                    .header("Content-Length", slice.len().to_string())
+                                    .body(slice)
+                                    .unwrap();
+                            }
+                        }
                         return tauri::http::Response::builder()
                             .status(200)
                             .header("Content-Type", mime)
-                            .header("Content-Length", bytes.len().to_string())
+                            .header("Accept-Ranges", "bytes")
+                            .header("Content-Length", total_len.to_string())
                             .body(bytes)
                             .unwrap();
                     }
@@ -593,6 +637,9 @@ pub fn run() {
             commands::edit_write_chapters,
             commands::edit_cancel_op,
             commands::playground_get_session,
+            commands::playground_list_sessions,
+            commands::playground_get_config,
+            commands::playground_save_config,
             commands::playground_start_run,
             commands::playground_cancel_run,
             commands::playground_clear_cache,
