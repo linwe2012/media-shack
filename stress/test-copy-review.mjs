@@ -54,12 +54,24 @@ try {
     await page.locator("#btn-strip-queue:visible").first().click();
     const dialog=page.getByRole("dialog");
     const row=page.locator('tr[data-job-id="stress-000002"]:visible');
+    const renderRow=async(target)=>{
+      await target.waitFor();
+      await target.scrollIntoViewIfNeeded();
+      await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+    };
     const open=async()=>{
-      const direct=row.getByRole("button",{name:"Resolve…",exact:true});
+      await renderRow(row);
+      const direct=row.locator("button:visible").filter({hasText:/^Resolve…$/});
       if (await direct.isVisible()) await direct.click();
       else {
         await row.locator(".qp-row-menu-trigger").press("Enter");
-        await page.getByRole("menuitem",{name:"Resolve…",exact:true}).click();
+        try {
+          await page.getByRole("menuitem",{name:"Resolve…",exact:true}).click({timeout:5000});
+        } catch (err) {
+          console.error("Expected Resolve action", await row.innerText(),
+            await page.getByRole("menu").allTextContents());
+          throw err;
+        }
       }
       await dialog.getByText("Review Matching Copies",{exact:true}).waitFor();
     };
@@ -95,7 +107,8 @@ try {
     assert.deepEqual((await calls()).at(-1),[{path:"/mock/b/clip.mkv",disposition:"delete"}]);
     await dialog.getByRole("button",{name:"Close",exact:true}).click();
     const completed=page.locator('tr[data-job-id="stress-000001"]:visible');
-    const replace=completed.getByRole("button",{name:"Replace",exact:true});
+    await renderRow(completed);
+    const replace=completed.locator("button:visible").filter({hasText:/^Replace$/});
     if (await replace.isVisible()) await replace.click();
     else {
       await completed.locator(".qp-row-menu-trigger").press("Enter");

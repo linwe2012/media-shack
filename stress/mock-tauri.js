@@ -530,6 +530,7 @@
     }
     if (command === "locate_ffmpeg_tools" || command === "recheck_tools")
       return snapshot.tools;
+    if (command === "prepare_staged_copy_review") return null;
     if (command === "get_cleanup_candidates") return [];
     if (command === "check_close_status") return false;
     if (command === "replace_original_with_completed_output" && replaceFixture && reviewFixture) {

@@ -2697,6 +2697,10 @@ mod duplicate_reuse_tests {
         let mut owner = make_job(&queue.id, "b", 1, &b, &b, OutputMode::ReplaceOriginal, JobStatus::Probing);
         let untouched = make_job(&queue.id, "c", 2, &c, &c, OutputMode::ReplaceOriginal, JobStatus::Listed);
         for job in [&primary, &owner, &untouched] { db.upsert_job(job).unwrap(); }
+        let (completed_view, _) = prepare(&sched, "a").unwrap().unwrap();
+        assert_eq!(completed_view.rows.len(), 3, "completed Replace starts with the same list");
+        assert_eq!(std::fs::read(&a).unwrap(), original);
+        assert_eq!(std::fs::read(&published).unwrap(), encoded);
         assert!(sched.try_reuse_completed_duplicate_encode(&queue, &mut owner, None, None));
 
         let (view, saved) = prepare(&sched, "b").unwrap().unwrap();
