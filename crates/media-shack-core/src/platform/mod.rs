@@ -559,11 +559,6 @@ pub(crate) fn fault_tolerant_replace_impl(
         }
     }
     let matches_original = |expected: &SourceFingerprint, actual: &SourceFingerprint| {
-        // SMB and external volumes can assign a different file ID and
-        // timestamp when moving the same file to a private backup.
-        if direct {
-            return expected.size_bytes == actual.size_bytes && expected.head_hash == actual.head_hash;
-        }
         (!bind_live_target || (expected.volume_id == actual.volume_id
             && expected.file_id == actual.file_id && actual.link_count == expected.link_count))
             && replacement_identity_matches(expected, actual)
@@ -607,7 +602,7 @@ pub(crate) fn fault_tolerant_replace_impl(
     }
 
     if path_exists_no_follow(source_path).unwrap_or(false) {
-        if let Some(expected) = expected_source_fp {
+        if let Some(expected) = expected_source_fp.filter(|_| !direct) {
             let actual = capture_file_identity(source_path)
                 .map_err(|e| format!("Cannot verify original before replacement: {e}"))?;
             if !matches_original(expected, &actual) {
@@ -716,8 +711,8 @@ pub(crate) fn fault_tolerant_replace_impl(
                 && stat.link_count == expected.link_count
         })
     };
-    if let Some(expected) = expected_source_fp {
-        if !direct && !still_current(source_path, expected) {
+    if let Some(expected) = expected_source_fp.filter(|_| !direct) {
+        if !still_current(source_path, expected) {
             // If someone also occupied the encoded path, never roll back
             // over them. Report the retained private copy instead.
             if moved_from_staged {
@@ -755,7 +750,7 @@ pub(crate) fn fault_tolerant_replace_impl(
     if use_trash_for_source && same_path && (bind_live_target || path_exists_no_follow(source_path).unwrap_or(false)) {
         let fp = match capture_file_identity(source_path) {
             Ok(actual) => {
-                if let Some(expected) = expected_source_fp {
+                if let Some(expected) = expected_source_fp.filter(|_| !direct) {
                     if !matches_original(expected, &actual) {
                         restore_staged(moved_from_staged);
                         return Err(
@@ -934,11 +929,10 @@ pub(crate) fn fault_tolerant_replace_impl(
 
     // Delete or Trash original after verified replacement
     if let Some(bak) = orig_backup {
-        if let Some(expected) = expected_source_fp {
+        if let Some(expected) = expected_source_fp.filter(|_| !direct) {
             let matches = capture_file_identity(&bak)
                 .is_ok_and(|actual| matches_original(expected, &actual));
             if !matches {
-                if direct { return Ok(Some(bak)); }
                 return Err(format!(
                     "Replacement published at {}, but original identity changed; preserved backup at {}.",
                     final_path.display(), bak.display()
@@ -956,7 +950,7 @@ pub(crate) fn fault_tolerant_replace_impl(
         if use_trash_for_source {
             let fp = match capture_file_identity(source_path) {
                 Ok(actual) => {
-                    if let Some(expected) = expected_source_fp {
+                    if let Some(expected) = expected_source_fp.filter(|_| !direct) {
                         if !matches_original(expected, &actual) {
                             return Err(format!(
                                 "Replacement succeeded at {}, but original identity changed before moving to Trash (original kept safely).",

@@ -1032,12 +1032,10 @@ pub(crate) fn replace_selected_output_with_progress(
         ));
     }
 
-    // Never turn a stale or protected selection into accidental data loss.
-    // Keep the original in this case instead of presenting a second dialog.
+    // Explicit file protection remains in force; historical hashes do not
+    // select or override the user's manual disposition.
     let protected = !missing && is_file_protected(db, Some(&src_p), Some(&live_src_fp))?;
-    let keep_backup = keep_backup || (direct && !missing && (protected ||
-        old_src_fp.as_ref().is_some_and(|old| !old.head_hash.is_empty() &&
-            (old.head_hash != live_src_fp.head_hash || old.size_bytes != live_src_fp.size_bytes))));
+    let keep_backup = keep_backup || (direct && protected);
     let mut review_reasons = Vec::new();
     if !direct && protected {
         review_reasons.push("Original source file is protected".to_string());
