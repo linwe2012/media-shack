@@ -3272,6 +3272,8 @@ mod tests {
         let alias = dir.path().join("alias.mp4");
         std::fs::write(&original, b"synthetic hard links").unwrap();
         std::fs::hard_link(&original, &alias).unwrap();
+        let original = original.canonicalize().unwrap();
+        let alias = alias.canonicalize().unwrap();
         let db = Database::in_memory().unwrap();
         let root = add_library_root(&db, dir.path(), None, true, vec![], false, 0).unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
