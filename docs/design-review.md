@@ -29,6 +29,8 @@ For two frontends, share **one behavior contract**, then list legitimate platfor
 
 ## Choose the surface before writing the message
 
+**Implement the spec; don’t narrate it.** Keep rationale, rejected alternatives and non-goals in the spec. If a sentence doesn’t help someone understand the current state, make a choice or take action, leave it out. For example, “Don’t put routine tab loading in Background Tasks” means omit that task, not show “Tab loading isn’t a background task.”
+
 Use these cases to test the [feedback and task rules](../UI_UX_GUIDELINES.md) against actual callers. Record results in the [notification audit](../NOTIFICATION_AUDIT.md) and [caller inventory](notification-callers.md).
 
 | What happened? | What the user should see |
