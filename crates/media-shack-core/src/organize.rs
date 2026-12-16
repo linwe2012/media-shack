@@ -1,3 +1,6 @@
+#![deny(unused_must_use)]
+#![cfg_attr(not(test), deny(clippy::let_underscore_must_use))]
+
 use crate::catalog::{
     normalize_display_path, query_catalog, refresh_fts_for_asset, to_long_fs_path, CatalogEntry,
     CatalogFilter, CatalogPage,
@@ -8,9 +11,41 @@ use crate::models::{
 };
 use crate::planner::{build_track_plan, sanitize_path_segment};
 use crate::platform::{
-    atomic_publish_no_replace, capture_file_identity, capture_file_identity_with_blake3,
-    disk_space_for_path, move_to_recoverable_trash_verified, PublishOutcome,
+    capture_file_identity, capture_file_identity_with_blake3, disk_space_for_path,
+    move_to_recoverable_trash_verified, publish_staged_file, PublishOutcome,
 };
+
+fn refresh_fts_logged(db: &Database, asset_id: &str) {
+    if let Err(err) = refresh_fts_for_asset(db, asset_id) {
+        eprintln!("[media-shack] organize: refresh_fts_for_asset({asset_id}) failed: {err}");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_journal_phase_logged(
+    db: &Database,
+    op_id: &str,
+    item_idx: usize,
+    phase: &str,
+    staging_path: Option<&str>,
+    dst_file_id: Option<&str>,
+    blake3_hash: Option<&str>,
+    error_message: Option<&str>,
+) {
+    if let Err(err) = db.update_file_op_journal_phase(
+        op_id,
+        item_idx,
+        phase,
+        staging_path,
+        dst_file_id,
+        blake3_hash,
+        error_message,
+    ) {
+        eprintln!(
+            "[media-shack] organize: update_file_op_journal_phase({op_id}[{item_idx}] -> {phase}) failed: {err}"
+        );
+    }
+}
 use chrono::Utc;
 use regex::Regex;
 use rusqlite::{params, OptionalExtension};
@@ -384,7 +419,7 @@ pub fn merge_tags(
     }
 
     for aid in &affected_assets {
-        let _ = refresh_fts_for_asset(db, aid);
+        refresh_fts_logged(db, aid);
     }
     Ok(affected_assets.len())
 }
@@ -466,7 +501,7 @@ pub fn assign_tags_bulk(
     }
 
     for aid in asset_ids {
-        let _ = refresh_fts_for_asset(db, aid);
+        refresh_fts_logged(db, aid);
     }
     Ok(assigned)
 }
@@ -507,7 +542,7 @@ pub fn remove_tags_bulk(
         tx.commit().map_err(|e| e.to_string())?;
     }
     for aid in asset_ids {
-        let _ = refresh_fts_for_asset(db, aid);
+        refresh_fts_logged(db, aid);
     }
     Ok(removed)
 }
@@ -1253,32 +1288,37 @@ fn copy_and_verify_blake3(
     tmp_f.sync_all().map_err(|e| format!("Sync failed: {e}"))?;
     drop(tmp_f);
 
+    let remove_tmp = |msg: String| -> String {
+        match std::fs::remove_file(to_long_fs_path(&tmp)) {
+            Ok(()) => msg,
+            Err(clean_err) if clean_err.kind() == std::io::ErrorKind::NotFound => msg,
+            Err(clean_err) => {
+                format!("{msg} (failed to remove temp file {}: {clean_err})", tmp.display())
+            }
+        }
+    };
+
     let src_hash = src_hasher.finalize().to_hex().to_string();
     let dst_hash = blake3_file(&tmp)?;
     if src_hash != dst_hash {
-        let _ = std::fs::remove_file(to_long_fs_path(&tmp));
-        return Err("Copy verification failed: BLAKE3 mismatch.".to_string());
+        return Err(remove_tmp(
+            "Copy verification failed: BLAKE3 mismatch.".to_string(),
+        ));
     }
     if path_exists_case_aware(dst) {
-        let _ = std::fs::remove_file(to_long_fs_path(&tmp));
-        return Err(
+        return Err(remove_tmp(
             "Destination already exists before commit (existing file preserved).".to_string(),
-        );
+        ));
     }
 
-    match atomic_publish_no_replace(&tmp, dst) {
+    match publish_staged_file(&tmp, dst, true) {
         PublishOutcome::Published => Ok(src_hash),
-        PublishOutcome::DestinationExists => {
-            let _ = std::fs::remove_file(to_long_fs_path(&tmp));
-            Err(
-                "Destination created concurrently before commit (existing file preserved)."
-                    .to_string(),
-            )
-        }
-        PublishOutcome::Error(e) => {
-            let _ = std::fs::remove_file(to_long_fs_path(&tmp));
-            Err(format!("Commit no-replace rename failed: {e}"))
-        }
+        PublishOutcome::DestinationExists => Err(remove_tmp(
+            "Destination created concurrently before commit (existing file preserved).".to_string(),
+        )),
+        PublishOutcome::Error(e) => Err(remove_tmp(format!(
+            "Commit no-replace rename failed: {e}"
+        ))),
     }
 }
 
@@ -1491,7 +1531,7 @@ fn execute_batch_file_operations_bound(
             Ok(fp) => fp,
             Err(e) => {
                 let msg = format!("Missing or unreadable source {}: {e}", it.old_path);
-                let _ = db.update_file_op_journal_phase(
+                update_journal_phase_logged(db,
                     &op_id,
                     idx,
                     "failed",
@@ -1511,7 +1551,7 @@ fn execute_batch_file_operations_bound(
                 "Source file changed since preview ({}); left untouched.",
                 it.old_path
             );
-            let _ = db.update_file_op_journal_phase(
+            update_journal_phase_logged(db,
                 &op_id,
                 idx,
                 "failed",
@@ -1524,7 +1564,7 @@ fn execute_batch_file_operations_bound(
             continue;
         }
         if let Err(msg) = check_active_job_using_file(db, src, Some(&src_fp)) {
-            let _ = db.update_file_op_journal_phase(
+            update_journal_phase_logged(db,
                 &op_id,
                 idx,
                 "failed",
@@ -1550,7 +1590,7 @@ fn execute_batch_file_operations_bound(
                 Ok(hash) => {
                     let dst_fp = capture_file_identity(dst).ok();
                     let dst_fid = dst_fp.as_ref().map(|f| f.file_id.clone());
-                    let _ = db.update_file_op_journal_phase(
+                    update_journal_phase_logged(db,
                         &op_id,
                         idx,
                         "copied_verified",
@@ -1586,7 +1626,7 @@ fn execute_batch_file_operations_bound(
                     };
 
                     if let Err(reason) = remove_res {
-                        let _ = db.update_file_op_journal_phase(
+                        update_journal_phase_logged(db,
                             &op_id,
                             idx,
                             "copied_original_retained",
@@ -1618,7 +1658,7 @@ fn execute_batch_file_operations_bound(
                     let catalog_error = update_catalog_location_after_move(db, &it.file_key, &it.old_path, dst).err();
                     let metadata_error = sync_error.or(catalog_error).map(|e| format!("File moved, but library references need repair: {e}"));
                     if let Some(ref e) = metadata_error { errors.push(format!("{}: {e}", it.new_path)); }
-                    let _ = db.update_file_op_journal_phase(
+                    update_journal_phase_logged(db,
                         &op_id,
                         idx,
                         if metadata_error.is_some() { "metadata_sync_failed" } else { "committed" },
@@ -1646,7 +1686,7 @@ fn execute_batch_file_operations_bound(
                 }
                 Err(e) => {
                     let msg = format!("{}: {e}", it.old_path);
-                    let _ = db.update_file_op_journal_phase(
+                    update_journal_phase_logged(db,
                         &op_id,
                         idx,
                         "failed",
@@ -1666,7 +1706,7 @@ fn execute_batch_file_operations_bound(
                     "Destination already exists ({}); source kept intact.",
                     it.new_path
                 );
-                let _ = db.update_file_op_journal_phase(
+                update_journal_phase_logged(db,
                     &op_id,
                     idx,
                     "failed",
@@ -1690,11 +1730,11 @@ fn execute_batch_file_operations_bound(
                 None,
                 None,
             )?;
-            match atomic_publish_no_replace(src, &tmp) {
+            match publish_staged_file(src, &tmp, true) {
                 PublishOutcome::Published => staged_same_vol.push((idx, b, tmp)),
                 PublishOutcome::DestinationExists | PublishOutcome::Error(_) => {
                     let msg = format!("No-replace stage failed for {}", it.old_path);
-                    let _ = db.update_file_op_journal_phase(
+                    update_journal_phase_logged(db,
                         &op_id,
                         idx,
                         "failed",
@@ -1713,7 +1753,7 @@ fn execute_batch_file_operations_bound(
         let it = &b.item;
         let dst = Path::new(&it.new_path);
         let old_p = Path::new(&it.old_path);
-        match atomic_publish_no_replace(&tmp, dst) {
+        match publish_staged_file(&tmp, dst, true) {
             PublishOutcome::Published => {
                 let dst_fp = capture_file_identity(dst).ok();
                 let dst_fid = dst_fp.as_ref().map(|f| f.file_id.clone());
@@ -1724,7 +1764,7 @@ fn execute_batch_file_operations_bound(
                 let catalog_error = update_catalog_location_after_move(db, &it.file_key, &it.old_path, dst).err();
                 let metadata_error = sync_error.or(catalog_error).map(|e| format!("File moved, but library references need repair: {e}"));
                 if let Some(ref e) = metadata_error { errors.push(format!("{}: {e}", it.new_path)); }
-                let _ = db.update_file_op_journal_phase(
+                update_journal_phase_logged(db,
                     &op_id,
                     idx,
                     if metadata_error.is_some() { "metadata_sync_failed" } else { "committed" },
@@ -1751,7 +1791,7 @@ fn execute_batch_file_operations_bound(
                 succeeded += 1;
             }
             PublishOutcome::DestinationExists => {
-                let restored = matches!(atomic_publish_no_replace(&tmp, old_p), PublishOutcome::Published);
+                let restored = matches!(publish_staged_file(&tmp, old_p, true), PublishOutcome::Published);
                 let (phase, staging, msg) = if restored {
                     (
                         "rolled_back",
@@ -1773,7 +1813,7 @@ fn execute_batch_file_operations_bound(
                         ),
                     )
                 };
-                let _ = db.update_file_op_journal_phase(
+                update_journal_phase_logged(db,
                     &op_id,
                     idx,
                     phase,
@@ -1785,7 +1825,7 @@ fn execute_batch_file_operations_bound(
                 errors.push(msg);
             }
             PublishOutcome::Error(e) => {
-                let restored = matches!(atomic_publish_no_replace(&tmp, old_p), PublishOutcome::Published);
+                let restored = matches!(publish_staged_file(&tmp, old_p, true), PublishOutcome::Published);
                 let (phase, staging, msg) = if restored {
                     (
                         "rolled_back",
@@ -1804,7 +1844,7 @@ fn execute_batch_file_operations_bound(
                         ),
                     )
                 };
-                let _ = db.update_file_op_journal_phase(
+                update_journal_phase_logged(db,
                     &op_id,
                     idx,
                     phase,
@@ -1826,13 +1866,13 @@ fn execute_batch_file_operations_bound(
             Ok(fp) if b.src_size == 0 || (fp.size_bytes == b.src_size && fp.head_hash == b.src_head_hash) => fp,
             Ok(_) => {
                 let msg = format!("Source file changed since preview ({}); copy skipped.", it.old_path);
-                let _ = db.update_file_op_journal_phase(&op_id, idx, "failed", None, None, None, Some(&msg));
+                update_journal_phase_logged(db,&op_id, idx, "failed", None, None, None, Some(&msg));
                 errors.push(msg);
                 continue;
             }
             Err(e) => {
                 let msg = format!("Missing or unreadable source {}: {e}", it.old_path);
-                let _ = db.update_file_op_journal_phase(&op_id, idx, "failed", None, None, None, Some(&msg));
+                update_journal_phase_logged(db,&op_id, idx, "failed", None, None, None, Some(&msg));
                 errors.push(msg);
                 continue;
             }
@@ -1841,7 +1881,7 @@ fn execute_batch_file_operations_bound(
             Ok(hash) => {
                 let dst_fp = capture_file_identity(dst).ok();
                 let dst_fid = dst_fp.as_ref().map(|f| f.file_id.clone());
-                let _ = db.update_file_op_journal_phase(
+                update_journal_phase_logged(db,
                     &op_id,
                     idx,
                     "committed",
@@ -1869,7 +1909,7 @@ fn execute_batch_file_operations_bound(
             }
             Err(e) => {
                 let msg = format!("Copy {} failed: {e}", it.old_path);
-                let _ = db.update_file_op_journal_phase(
+                update_journal_phase_logged(db,
                     &op_id,
                     idx,
                     "failed",
@@ -2080,22 +2120,28 @@ fn verified_undo_move(
     } else {
         capture_file_identity(path)?
     };
-    if !matches_undo_target(entry, &fp) {
-        return Err("the recorded file is no longer at this path".into());
-    }
+    let identity_matches = matches_undo_target(entry, &fp);
     let content_matches = if let Some(hash) = &entry.blake3_hash {
         fp.full_blake3.as_ref() == Some(hash)
     } else {
         // Interrupted same-volume moves can have an ID, size and head
         // fingerprint but no completed full-hash receipt.
-        db.lock_conn()?.query_row(
+        let row_matches = db.lock_conn()?.query_row(
             "SELECT EXISTS(SELECT 1 FROM file_op_journal
              WHERE op_id = ?1 AND to_path = ?2 AND src_size = ?3 AND src_head_hash = ?4)",
             params![operation_id, entry.to_path, fp.size_bytes as i64, fp.head_hash],
             |r| r.get::<_, bool>(0),
-        ).map_err(|e| e.to_string())?
+        ).map_err(|e| e.to_string())?;
+        if identity_matches {
+            row_matches
+        } else {
+            row_matches && fp.size_bytes > 0 && !fp.head_hash.is_empty()
+        }
     };
     if !content_matches {
+        if !identity_matches {
+            return Err("the recorded file is no longer at this path".into());
+        }
         return Err("file content changed or cannot be verified".into());
     }
     Ok(fp)
@@ -2116,6 +2162,8 @@ fn sync_undo_references(
     }
 }
 
+#[must_use]
+#[deny(unused_must_use, clippy::let_underscore_must_use)]
 pub fn undo_operation(db: &Database, operation_id: &str) -> Result<BatchOpExecResult, String> {
     let mut rec = read_history(db, Some(operation_id))?
         .pop().ok_or_else(|| "Operation history record not found.".to_string())?;
@@ -2255,12 +2303,19 @@ pub fn undo_operation(db: &Database, operation_id: &str) -> Result<BatchOpExecRe
         if entry.cross_volume {
             match copy_and_verify_blake3(to_p, from_p, Some(&cur_fp)) {
                 Ok(copied_hash) => {
-                    let from_fp = capture_file_identity(from_p).ok();
+                    let from_fp_res = capture_file_identity(from_p)
+                        .map_err(|e| format!("cannot verify restored file: {e}"));
                     let remove = (|| -> Result<(), String> {
+                        let _verified_from = from_fp_res.as_ref().map_err(Clone::clone)?;
                         let live = capture_file_identity(to_p)?;
-                        if !matches_undo_target(entry, &live)
+                        let same_identity = matches_undo_target(entry, &live)
+                            || (!live.file_id.is_empty()
+                                && !live.volume_id.is_empty()
+                                && live.file_id == cur_fp.file_id
+                                && live.volume_id == cur_fp.volume_id);
+                        if !same_identity
                             || live.head_hash != cur_fp.head_hash || live.size_bytes != cur_fp.size_bytes
-                            || live.mtime_ns != cur_fp.mtime_ns || from_fp.is_none()
+                            || live.mtime_ns != cur_fp.mtime_ns
                             || cur_fp.full_blake3.as_ref().is_some_and(|hash| hash != &copied_hash)
                         {
                             return Err("file changed during restore; both paths retained".into());
@@ -2268,8 +2323,28 @@ pub fn undo_operation(db: &Database, operation_id: &str) -> Result<BatchOpExecRe
                         if crate::cleanup::is_file_protected(db, Some(to_p), Some(&live))? {
                             return Err("protected file kept".into());
                         }
-                        move_to_recoverable_trash_verified(to_p, &live)
+                        match crate::platform::check_trash_support(to_p) {
+                            Ok(true) => move_to_recoverable_trash_verified(to_p, &live),
+                            Ok(false) | Err(_) => {
+                                if crate::platform::paths_refer_to_same_file(to_p, from_p) {
+                                    return Err(
+                                        "restored path refers to the same file; extra copy kept".into(),
+                                    );
+                                }
+                                let restored_hash = blake3_file(from_p)
+                                    .map_err(|e| format!("cannot verify restored file hash: {e}"))?;
+                                if restored_hash != copied_hash {
+                                    return Err(
+                                        "restored file hash mismatch; extra copy kept".into(),
+                                    );
+                                }
+                                std::fs::remove_file(to_long_fs_path(to_p)).map_err(|e| {
+                                    format!("failed removing extra copy after verified restore: {e}")
+                                })
+                            }
+                        }
                     })();
+                    let from_fp = from_fp_res.ok();
                     if let Err(ref e) = remove {
                         errors.push(format!(
                             "Restored {}. Extra copy kept at {} ({e}). Retry to remove only the extra copy.",
@@ -2299,21 +2374,36 @@ pub fn undo_operation(db: &Database, operation_id: &str) -> Result<BatchOpExecRe
             }
         } else {
             let tmp = to_p.with_file_name(format!(".mediashack-undo-{}", Uuid::new_v4()));
-            match atomic_publish_no_replace(to_p, &tmp) {
+            match publish_staged_file(to_p, &tmp, true) {
                 PublishOutcome::Published => staged_undo.push((idx, tmp)),
-                PublishOutcome::DestinationExists | PublishOutcome::Error(_) => {
-                    errors.push(format!("Undo stage failed for {}", entry.to_path));
+                PublishOutcome::DestinationExists => {
+                    errors.push(format!(
+                        "Undo stage failed for {}: staging path already exists",
+                        entry.to_path
+                    ));
+                }
+                PublishOutcome::Error(e) => {
+                    errors.push(format!("Undo stage failed for {}: {e}", entry.to_path));
                 }
             }
         }
     }
 
     for (idx, tmp) in staged_undo {
-        let entry = &rec.entries[idx];
+        let entry = &mut rec.entries[idx];
         let from_p = Path::new(&entry.from_path);
-        match atomic_publish_no_replace(&tmp, from_p) {
+        match publish_staged_file(&tmp, from_p, true) {
             PublishOutcome::Published => {
-                let from_fp = capture_file_identity(from_p).ok();
+                let from_fp = match capture_file_identity(from_p) {
+                    Ok(fp) => Some(fp),
+                    Err(e) => {
+                        errors.push(format!(
+                            "Restored {} but failed to capture file identity: {e}",
+                            entry.from_path
+                        ));
+                        None
+                    }
+                };
                 sync_undo_references(db, entry, from_fp.as_ref(), &mut errors);
                 undone_indices.insert(idx);
                 succeeded += 1;
@@ -2324,9 +2414,25 @@ pub fn undo_operation(db: &Database, operation_id: &str) -> Result<BatchOpExecRe
                     PublishOutcome::Error(e) => e,
                     PublishOutcome::Published => unreachable!(),
                 };
-                let retained = match atomic_publish_no_replace(&tmp, Path::new(&entry.to_path)) {
-                    PublishOutcome::Published => entry.to_path.clone(),
-                    _ => tmp.display().to_string(),
+                let orig_to_path = entry.to_path.clone();
+                let retained = match publish_staged_file(&tmp, Path::new(&orig_to_path), true) {
+                    PublishOutcome::Published => orig_to_path,
+                    PublishOutcome::DestinationExists => {
+                        let tmp_path = tmp.to_string_lossy().into_owned();
+                        errors.push(format!(
+                            "Undo rollback failed for {orig_to_path}: destination occupied; file remains staged at {tmp_path}"
+                        ));
+                        entry.to_path = tmp_path.clone();
+                        tmp_path
+                    }
+                    PublishOutcome::Error(rollback_err) => {
+                        let tmp_path = tmp.to_string_lossy().into_owned();
+                        errors.push(format!(
+                            "Undo rollback failed for {orig_to_path}: {rollback_err}; file remains staged at {tmp_path}"
+                        ));
+                        entry.to_path = tmp_path.clone();
+                        tmp_path
+                    }
                 };
                 errors.push(format!(
                     "Undo restore failed for {} ({reason}); file retained at {retained}.", entry.from_path
@@ -2451,7 +2557,7 @@ pub fn reconcile_organizer_on_launch(db: &Database) -> Result<(), String> {
                     undone: false,
                 });
         }
-        let _ = db.update_file_op_journal_phase(
+        update_journal_phase_logged(db,
             &row.op_id,
             row.item_idx,
             "uncertain",
@@ -3015,7 +3121,7 @@ pub fn accept_candidate_tag(db: &Database, asset_id: &str, tag_name: &str) -> Re
     )
     .map_err(|e| e.to_string())?;
     drop(conn);
-    let _ = crate::catalog::refresh_fts_for_asset(db, asset_id);
+    refresh_fts_logged(db, asset_id);
     Ok(())
 }
 
@@ -3059,7 +3165,7 @@ pub fn tab_untag_resource_in_db(db: &Database, job_id: &str, tag_name: &str) -> 
         .ok();
     drop(conn);
     if let (Some(aid), Some(tid)) = (asset_id, tag_id) {
-        let _ = remove_tags_bulk(db, &[aid], &[tid], false)?;
+        let _removed = remove_tags_bulk(db, &[aid], &[tid], false)?;
     }
     Ok(())
 }

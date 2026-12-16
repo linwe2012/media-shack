@@ -1,3 +1,6 @@
+#![deny(unused_must_use)]
+#![cfg_attr(not(test), deny(clippy::let_underscore_must_use))]
+
 use super::Database;
 use crate::models::*;
 use chrono::Utc;
@@ -572,6 +575,8 @@ impl Database {
         .map_err(|e| e.to_string())
     }
 
+    #[must_use]
+    #[deny(unused_must_use, clippy::let_underscore_must_use)]
     pub(crate) fn save_cleanup_consent(
         &self,
         consent_id: &str,
@@ -605,15 +610,43 @@ impl Database {
                  cleanup_policy = 'trash_after_each_file' WHERE id = ?3 AND queue_id = ?4",
             ).map_err(|e| e.to_string())?;
             for job in jobs {
-                let row = read.query_row(
+                let row: Option<(Option<String>, Option<String>, Option<String>)> = read.query_row(
                     params![job.id, queue_id, job.source_path, job.input_bytes, job.status.as_str(),
                         job.consent_id, job.output_mode.as_str(), job.replace_behavior.as_str()],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+                    |r| {
+                        Ok((
+                            r.get::<_, Option<String>>(0)?,
+                            r.get::<_, Option<String>>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                        ))
+                    },
                 ).optional().map_err(|e| e.to_string())?;
-                let (fp, recipe, overrides) = row.ok_or("A reviewed job changed or vanished. Review cleanup again.")?;
-                if serde_json::from_str::<SourceFingerprint>(&fp).ok().as_ref() != job.source_fingerprint.as_ref()
-                    || serde_json::from_str::<EncodeRecipe>(&recipe).ok().as_ref() != Some(&job.recipe)
-                    || serde_json::from_str::<CompatOverrides>(&overrides).ok().as_ref() != Some(&job.compat_overrides)
+                let (fp_opt, recipe_opt, overrides_opt) =
+                    row.ok_or("A reviewed job changed or vanished. Review cleanup again.")?;
+                let fp_str = fp_opt.ok_or(
+                    "A reviewed job is missing its source fingerprint. Review cleanup again.",
+                )?;
+                let db_fp = serde_json::from_str::<SourceFingerprint>(&fp_str).map_err(|_| {
+                    "A reviewed job has an invalid source fingerprint. Review cleanup again."
+                        .to_string()
+                })?;
+                let recipe_str = recipe_opt.ok_or(
+                    "A reviewed job is missing its recipe. Review cleanup again.",
+                )?;
+                let db_recipe = serde_json::from_str::<EncodeRecipe>(&recipe_str).map_err(|_| {
+                    "A reviewed job has an invalid recipe. Review cleanup again.".to_string()
+                })?;
+                let overrides_str = overrides_opt.ok_or(
+                    "A reviewed job is missing its compatibility overrides. Review cleanup again.",
+                )?;
+                let db_overrides = serde_json::from_str::<CompatOverrides>(&overrides_str)
+                    .map_err(|_| {
+                        "A reviewed job has invalid compatibility overrides. Review cleanup again."
+                            .to_string()
+                    })?;
+                if job.source_fingerprint.as_ref() != Some(&db_fp)
+                    || db_recipe != job.recipe
+                    || db_overrides != job.compat_overrides
                 {
                     return Err("A reviewed source or recipe changed. Review cleanup again.".to_string());
                 }

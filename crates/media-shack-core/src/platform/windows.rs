@@ -81,7 +81,10 @@ impl Drop for PowerAssertion {
             cv.notify_all();
         }
         if let Some(h) = self.handle.take() {
-            let _ = h.join();
+            let join_res = h.join();
+            if let Err(e) = join_res {
+                eprintln!("[media-shack] background thread panicked on join: {e:?}");
+            }
         }
     }
 }
@@ -104,7 +107,12 @@ impl Drop for InstanceLock {
 }
 
 fn instance_mutex_name(app_data_dir: &Path) -> String {
-    let _ = std::fs::create_dir_all(app_data_dir);
+    if let Err(e) = std::fs::create_dir_all(app_data_dir) {
+        eprintln!(
+            "[media-shack] create_dir_all failed for {}: {e}",
+            app_data_dir.display()
+        );
+    }
     let canonical =
         std::fs::canonicalize(app_data_dir).unwrap_or_else(|_| app_data_dir.to_path_buf());
     let normalized = canonical.to_string_lossy().to_ascii_lowercase();
@@ -172,7 +180,12 @@ unsafe extern "system" fn unhandled_exception_filter(
     );
     eprintln!("[media-shack] {msg}");
     if let Some(log_path) = CRASH_LOG_PATH.get() {
-        let _ = std::fs::write(log_path, &msg);
+        if let Err(e) = std::fs::write(log_path, &msg) {
+            eprintln!(
+                "[media-shack] failed writing crash log {}: {e}",
+                log_path.display()
+            );
+        }
         if !SEH_DIALOG_SHOWN.swap(true, Ordering::SeqCst) {
             let dialog = format!("{msg}\nCrash log written to:\n{}", log_path.display());
             show_fatal_error("Media Shack GPUI — Native Crash", &dialog);
@@ -186,7 +199,12 @@ unsafe extern "system" fn unhandled_exception_filter(
 /// Registers a Windows top-level unhandled exception filter that logs native crashes and
 /// displays a modal dialog so GUI-subsystem crashes never disappear silently.
 pub fn install_unhandled_exception_logger(log_path: &Path) {
-    let _ = CRASH_LOG_PATH.set(log_path.to_path_buf());
+    if let Err(existing) = CRASH_LOG_PATH.set(log_path.to_path_buf()) {
+        eprintln!(
+            "[media-shack] CRASH_LOG_PATH already initialized (ignored {})",
+            existing.display()
+        );
+    }
     unsafe {
         SetUnhandledExceptionFilter(Some(unhandled_exception_filter));
     }
@@ -270,8 +288,14 @@ impl SupervisedChild {
     }
 
     pub fn kill_group(&mut self) {
-        let _ = self.resume_group();
-        let _ = self.child.kill();
+        if let Err(e) = self.resume_group() {
+            eprintln!("[media-shack] resume_group before kill_group failed: {e}");
+        }
+        match self.child.kill() {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {}
+            Err(e) => eprintln!("[media-shack] child.kill() failed: {e}"),
+        }
     }
 }
 
@@ -319,9 +343,16 @@ pub fn spawn_supervised_ffmpeg(
 
     let proc_handle = child.as_raw_handle() as HANDLE;
     unsafe {
-        let _ = AssignProcessToJobObject(job, proc_handle);
+        if AssignProcessToJobObject(job, proc_handle) == 0 {
+            eprintln!(
+                "[media-shack] AssignProcessToJobObject failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
     }
-    let _ = apply_process_priority(child.id(), priority);
+    if let Err(e) = apply_process_priority(child.id(), priority) {
+        eprintln!("[media-shack] apply_process_priority failed: {e}");
+    }
 
     let stdin = child.stdin.take();
     let stdout = child.stdout.take();
@@ -417,14 +448,18 @@ fn nearest_existing_ancestor(path: &Path) -> Option<PathBuf> {
     }
 }
 
+#[must_use = "PublishOutcome must be handled; never silently discard publish results"]
 pub fn atomic_publish_no_replace(staged_path: &Path, final_path: &Path) -> PublishOutcome {
     if let Some(parent) = final_path.parent() {
         if let Err(e) = std::fs::create_dir_all(parent) {
             return PublishOutcome::Error(format!("Failed to create destination directory: {e}"));
         }
     }
-    if let Ok(f) = File::open(staged_path) {
-        let _ = f.sync_all();
+    if let Err(e) = File::open(staged_path).and_then(|f| f.sync_all()) {
+        eprintln!(
+            "[media-shack] sync_all failed for staged file {}: {e}",
+            staged_path.display()
+        );
     }
     let w_src = to_wide_null(staged_path.as_os_str());
     let w_dst = to_wide_null(final_path.as_os_str());

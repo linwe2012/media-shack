@@ -125,7 +125,9 @@ impl SupervisedChild {
     }
 
     pub fn kill_group(&mut self) {
-        let _ = self.resume_group();
+        if let Err(e) = self.resume_group() {
+            eprintln!("[media-shack] resume_group before kill_group failed: {e}");
+        }
         // Close the supervisor control pipe first so the live supervisor receives EOF and
         // terminates ffmpeg's separate process group (-child_pid) cleanly without orphaning it.
         if let Some(control_pipe) = self._control_pipe_write.take() {
@@ -145,7 +147,11 @@ impl SupervisedChild {
                 libc::kill(-self.pgid, libc::SIGKILL);
             }
         }
-        let _ = self.child.kill();
+        match self.child.kill() {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {}
+            Err(e) => eprintln!("[media-shack] child.kill() failed: {e}"),
+        }
     }
 }
 
@@ -433,14 +439,18 @@ pub fn disk_space_for_path(path: &Path) -> Result<VolumeStats, String> {
     })
 }
 
+#[must_use = "PublishOutcome must be handled; never silently discard publish results"]
 pub fn atomic_publish_no_replace(staged_path: &Path, final_path: &Path) -> PublishOutcome {
     if let Some(parent) = final_path.parent() {
         if let Err(e) = std::fs::create_dir_all(parent) {
             return PublishOutcome::Error(format!("Failed to create destination directory: {e}"));
         }
     }
-    if let Ok(f) = File::open(staged_path) {
-        let _ = f.sync_all();
+    if let Err(e) = File::open(staged_path).and_then(|f| f.sync_all()) {
+        eprintln!(
+            "[media-shack] sync_all failed for staged file {}: {e}",
+            staged_path.display()
+        );
     }
 
     let Ok(c_src) = CString::new(staged_path.as_os_str().as_encoded_bytes()) else {
@@ -461,8 +471,12 @@ pub fn atomic_publish_no_replace(staged_path: &Path, final_path: &Path) -> Publi
     };
     if rc == 0 {
         if let Some(parent) = final_path.parent() {
-            if let Ok(dir_f) = File::open(parent) {
-                let _ = dir_f.sync_all();
+            let sync_res = File::open(parent).and_then(|dir_f| dir_f.sync_all());
+            if let Err(e) = sync_res {
+                eprintln!(
+                    "[media-shack] sync_all failed for parent dir {}: {e}",
+                    parent.display()
+                );
             }
         }
         return PublishOutcome::Published;
@@ -475,7 +489,12 @@ pub fn atomic_publish_no_replace(staged_path: &Path, final_path: &Path) -> Publi
     }
     if matches!(raw, libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP) {
         if std::fs::hard_link(staged_path, final_path).is_ok() {
-            let _ = std::fs::remove_file(staged_path);
+            if let Err(e) = std::fs::remove_file(staged_path) {
+                eprintln!(
+                    "[media-shack] remove_file failed for staged path {}: {e}",
+                    staged_path.display()
+                );
+            }
             return PublishOutcome::Published;
         }
         let link_err = std::io::Error::last_os_error();
@@ -703,17 +722,32 @@ pub fn move_to_recoverable_trash_verified(
                     canonical_expected.to_string_lossy()
                 );
                 if let Err(e) = info_file.write_all(contents.as_bytes()) {
-                    let _ = std::fs::remove_file(&info_path);
+                    if let Err(rm_err) = std::fs::remove_file(&info_path) {
+                        eprintln!(
+                            "[media-shack] failed removing trashinfo {} after write error: {rm_err}",
+                            info_path.display()
+                        );
+                    }
                     return Err(format!("Failed writing trashinfo: {e}"));
                 }
                 match atomic_publish_no_replace(&resolved_path, &dest_path) {
                     PublishOutcome::Published => return Ok(()),
                     PublishOutcome::DestinationExists => {
-                        let _ = std::fs::remove_file(&info_path);
+                        if let Err(rm_err) = std::fs::remove_file(&info_path) {
+                            eprintln!(
+                                "[media-shack] failed removing colliding trashinfo {}: {rm_err}",
+                                info_path.display()
+                            );
+                        }
                         attempt += 1;
                     }
                     PublishOutcome::Error(err) => {
-                        let _ = std::fs::remove_file(&info_path);
+                        if let Err(rm_err) = std::fs::remove_file(&info_path) {
+                            eprintln!(
+                                "[media-shack] failed removing trashinfo {} after move error: {rm_err}",
+                                info_path.display()
+                            );
+                        }
                         return Err(format!(
                             "Failed atomic move to XDG Trash (cross-volume or unsupported): {err}"
                         ));

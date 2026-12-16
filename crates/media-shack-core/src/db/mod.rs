@@ -47,6 +47,7 @@ pub struct RescanJobReferenceUpdate {
     pub new_output_fingerprint: Option<SourceFingerprint>,
 }
 
+#[deny(unused_must_use, clippy::let_underscore_must_use)]
 impl Database {
     pub fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
         self.conn.lock().map_err(|e| e.to_string())
@@ -56,15 +57,18 @@ impl Database {
         self.app_data_dir.join("media_shack.db")
     }
 
+    #[must_use]
+    #[deny(unused_must_use, clippy::let_underscore_must_use)]
     pub fn backup_database(&self, dest_path: &Path) -> Result<(), String> {
         // VACUUM may fail after opening its target (e.g. a transaction or
-        // disk-full error). Never use the last known-good snapshot as scratch.
+        // disk-full error). Never use the last known-good snapshot as scratch,
+        // and never run SQLite locking/integrity checks directly on SMB/network shares.
         let parent = dest_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        let inspect = || {
+        let inspect = || -> Result<Option<(u64, Option<std::time::SystemTime>)>, String> {
             let active = self.db_path();
             for suffix in ["", "-wal", "-shm", "-journal"] {
                 let mut protected = active.as_os_str().to_os_string();
@@ -79,23 +83,30 @@ impl Database {
                 Ok(meta) if !meta.is_file() || meta.file_type().is_symlink() => {
                     Err("Choose a regular file, not a folder or link, for the backup.".into())
                 }
-                Ok(_) => crate::platform::capture_file_stat_identity(dest_path).map(Some),
+                Ok(meta) => Ok(Some((meta.len(), meta.modified().ok()))),
             }
         };
         let previous = inspect()?;
-        let candidate = tempfile::Builder::new()
-            .prefix(".ms-backup-")
-            .tempfile_in(parent)
-            .map_err(|e| format!("Cannot create a backup in {}: {e}", parent.display()))?;
-        let path = candidate
+
+        // 1. VACUUM INTO + PRAGMA quick_check on a local temp file inside app_data_dir.
+        let local_candidate = tempfile::Builder::new()
+            .prefix(".ms-backup-local-")
+            .tempfile_in(&self.app_data_dir)
+            .map_err(|e| {
+                format!(
+                    "Cannot create local backup staging file in {}: {e}",
+                    self.app_data_dir.display()
+                )
+            })?;
+        let local_path = local_candidate
             .path()
             .to_str()
             .ok_or("Choose a backup path SQLite can read.")?;
         self.lock_conn()?
-            .execute("VACUUM INTO ?1", [path])
+            .execute("VACUUM INTO ?1", [local_path])
             .map_err(|e| format!("Database backup failed: {e}"))?;
         let check: String = Connection::open_with_flags(
-            candidate.path(),
+            local_candidate.path(),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )
         .and_then(|db| db.query_row("PRAGMA quick_check", [], |row| row.get(0)))
@@ -105,21 +116,86 @@ impl Database {
                 "Catalog backup failed its integrity check: {check}"
             ));
         }
-        candidate
+        local_candidate
             .as_file()
             .sync_all()
-            .map_err(|e| format!("Cannot flush the backup: {e}"))?;
-        if previous != inspect()? {
-            return Err(
-                "The backup destination changed while saving. Choose a new filename.".into(),
-            );
-        }
-        let result = if previous.is_some() {
-            candidate.persist(dest_path)
-        } else {
-            candidate.persist_noclobber(dest_path)
+            .map_err(|e| format!("Cannot flush local backup staging file: {e}"))?;
+        let expected_bytes = std::fs::metadata(local_candidate.path())
+            .map_err(|e| format!("Cannot stat local backup staging file: {e}"))?
+            .len();
+
+        // 2. Copy the verified local temp file to a sibling temp file in `parent`.
+        let (sibling_file, sibling_tmp) = tempfile::Builder::new()
+            .prefix(".ms-backup-")
+            .tempfile_in(parent)
+            .map_err(|e| format!("Cannot create a backup in {}: {e}", parent.display()))?
+            .keep()
+            .map_err(|e| format!("Cannot prepare backup staging file in {}: {e}", parent.display()))?;
+        drop(sibling_file);
+
+        let cleanup_sibling = |err: String| -> String {
+            match std::fs::remove_file(&sibling_tmp) {
+                Ok(()) => err,
+                Err(rm_err) if rm_err.kind() == std::io::ErrorKind::NotFound => err,
+                Err(rm_err) => format!(
+                    "{err} (also failed to remove staging file {}: {rm_err})",
+                    sibling_tmp.display()
+                ),
+            }
         };
-        result.map_err(|e| format!("Cannot publish the catalog backup: {e}"))?;
+
+        let copied_bytes = std::fs::copy(local_candidate.path(), &sibling_tmp)
+            .map_err(|e| cleanup_sibling(format!("Cannot copy the backup to {}: {e}", parent.display())))?;
+        if copied_bytes != expected_bytes {
+            return Err(cleanup_sibling(format!(
+                "Backup copy size mismatch: expected {expected_bytes} bytes, copied {copied_bytes} bytes."
+            )));
+        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&sibling_tmp)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| cleanup_sibling(format!("Cannot flush the backup: {e}")))?;
+        let staged_bytes = std::fs::metadata(&sibling_tmp)
+            .map_err(|e| cleanup_sibling(format!("Cannot verify staged backup size: {e}")))?
+            .len();
+        if staged_bytes != expected_bytes {
+            return Err(cleanup_sibling(format!(
+                "Staged backup size mismatch: expected {expected_bytes} bytes, found {staged_bytes} bytes."
+            )));
+        }
+        local_candidate
+            .close()
+            .map_err(|e| cleanup_sibling(format!("Cannot remove local backup staging file: {e}")))?;
+
+        // 3. Re-inspect destination (without SMB-volatile st_ino/st_dev) and publish.
+        let current = inspect().map_err(&cleanup_sibling)?;
+        match (previous, current) {
+            (None, None) => {
+                match crate::platform::publish_staged_file(&sibling_tmp, dest_path, true) {
+                    crate::platform::PublishOutcome::Published => {}
+                    crate::platform::PublishOutcome::DestinationExists => {
+                        return Err(cleanup_sibling(
+                            "The backup destination was created while saving. Choose a new filename.".into(),
+                        ));
+                    }
+                    crate::platform::PublishOutcome::Error(e) => {
+                        return Err(cleanup_sibling(format!("Cannot publish the catalog backup: {e}")));
+                    }
+                }
+            }
+            (Some((prev_len, prev_mtime)), Some((cur_len, cur_mtime)))
+                if prev_len == cur_len && prev_mtime == cur_mtime =>
+            {
+                std::fs::rename(&sibling_tmp, dest_path)
+                    .map_err(|e| cleanup_sibling(format!("Cannot publish the catalog backup: {e}")))?;
+            }
+            _ => {
+                return Err(cleanup_sibling(
+                    "The backup destination changed while saving. Choose a new filename.".into(),
+                ));
+            }
+        }
         Ok(())
     }
 

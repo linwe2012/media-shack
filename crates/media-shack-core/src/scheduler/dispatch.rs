@@ -24,7 +24,53 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use uuid::Uuid;
 
+fn is_sqlite_busy_err(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("sqlite_busy")
+        || lower.contains("database is locked")
+        || lower.contains("database table is locked")
+}
+
+fn retry_on_sqlite_busy<F, E>(mut op: F) -> Result<(), String>
+where
+    F: FnMut() -> Result<(), E>,
+    E: std::fmt::Display,
+{
+    const MAX_ATTEMPTS: u32 = 5;
+    let mut last_err = String::new();
+    for attempt in 1..=MAX_ATTEMPTS {
+        match op() {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let msg = e.to_string();
+                if attempt < MAX_ATTEMPTS && is_sqlite_busy_err(&msg) {
+                    std::thread::sleep(std::time::Duration::from_millis(25 * u64::from(attempt)));
+                    last_err = msg;
+                    continue;
+                }
+                return Err(msg);
+            }
+        }
+    }
+    Err(last_err)
+}
+
 impl Scheduler {
+    fn upsert_job_with_retry(&self, job: &JobRecord) -> Result<(), String> {
+        retry_on_sqlite_busy(|| self.db.upsert_job(job))
+    }
+
+    fn mark_publish_intent_needs_attention(&self, intent_id: &str, context: &str) {
+        if let Err(e) = retry_on_sqlite_busy(|| {
+            self.db
+                .update_publish_intent_state(intent_id, "needs_attention", None)
+        }) {
+            eprintln!(
+                "[scheduler::dispatch] failed to mark publish intent {intent_id} as needs_attention ({context}): {e}"
+            );
+        }
+    }
+
     pub fn start_background_loop(self: &Arc<Self>) {
         let sched = self.clone();
         std::thread::spawn(move || {
@@ -1242,7 +1288,9 @@ impl Scheduler {
             job.error_message = Some(reason);
             job.diagnostics = Some(diagnostics.to_string());
             job.updated_at = Utc::now().timestamp();
-            let _ = self.db.upsert_job(job);
+            if let Err(e) = self.upsert_job_with_retry(job) {
+                eprintln!("[scheduler::dispatch] failed to persist pre-review job {}: {e}", job.id);
+            }
             self.emit_snapshot_changed();
             return;
         }
@@ -1262,7 +1310,10 @@ impl Scheduler {
             job.error_stage = Some("video_gap_review".into());
             job.diagnostics = Some(diagnostics.into());
             job.updated_at = Utc::now().timestamp();
-            let _ = self.db.upsert_job(job);
+            if let Err(e) = self.upsert_job_with_retry(job) {
+                eprintln!("[scheduler::dispatch] failed to persist video_gap_review job {}: {e}", job.id);
+                self.mark_publish_intent_needs_attention(&intent_id, "video_gap_review upsert failure");
+            }
             self.emit_snapshot_changed();
             return;
         }
@@ -1277,16 +1328,16 @@ impl Scheduler {
                 if let Ok(mut bv) = self.blocked_volumes.lock() {
                     bv.insert(vs.volume_id.clone(), reason.clone());
                 }
-                let _ = self
-                    .db
-                    .update_publish_intent_state(&intent_id, "needs_attention", None);
+                self.mark_publish_intent_needs_attention(&intent_id, "mount validation failed");
                 job.status = JobStatus::NeedsAttention;
                 job.output_bytes = Some(report.output_bytes);
                 job.error_stage = Some("publishing".to_string());
                 job.error_message = Some(reason);
                 job.diagnostics = Some(diagnostics.to_string());
                 job.updated_at = Utc::now().timestamp();
-                let _ = self.db.upsert_job(job);
+                if let Err(e) = self.upsert_job_with_retry(job) {
+                    eprintln!("[scheduler::dispatch] failed to persist mount-error job {}: {e}", job.id);
+                }
                 return;
             }
             if let Ok(mut bv) = self.blocked_volumes.lock() {
@@ -1298,16 +1349,16 @@ impl Scheduler {
                 if let Ok(mut bv) = self.blocked_volumes.lock() {
                     bv.insert(vs.volume_id.clone(), reason.clone());
                 }
-                let _ = self
-                    .db
-                    .update_publish_intent_state(&intent_id, "needs_attention", None);
+                self.mark_publish_intent_needs_attention(&intent_id, "low free space before publication");
                 job.status = JobStatus::NeedsAttention;
                 job.output_bytes = Some(report.output_bytes);
                 job.error_stage = Some("publishing".to_string());
                 job.error_message = Some(reason);
                 job.diagnostics = Some(diagnostics.to_string());
                 job.updated_at = Utc::now().timestamp();
-                let _ = self.db.upsert_job(job);
+                if let Err(e) = self.upsert_job_with_retry(job) {
+                    eprintln!("[scheduler::dispatch] failed to persist low-space job {}: {e}", job.id);
+                }
                 return;
             }
         }
@@ -1324,7 +1375,10 @@ impl Scheduler {
                 Err(err) => format!("Original paths could not be verified: {err}. Encoded output was staged; originals were not changed."),
             });
             job.updated_at = Utc::now().timestamp();
-            let _ = self.db.upsert_job(job);
+            if let Err(e) = self.upsert_job_with_retry(job) {
+                eprintln!("[scheduler::dispatch] failed to persist exact_copy_review job {}: {e}", job.id);
+                self.mark_publish_intent_needs_attention(&intent_id, "exact_copy_review upsert failure");
+            }
             self.emit_snapshot_changed();
             return;
         }
@@ -1351,7 +1405,9 @@ impl Scheduler {
         // Durable publication
         job.status = JobStatus::Publishing;
         job.updated_at = Utc::now().timestamp();
-        let _ = self.db.upsert_job(job);
+        if let Err(e) = self.upsert_job_with_retry(job) {
+            eprintln!("[scheduler::dispatch] failed to persist publishing status for job {}: {e}", job.id);
+        }
         self.emit_snapshot_changed();
 
         let published = self.publish_staged_to_destination(

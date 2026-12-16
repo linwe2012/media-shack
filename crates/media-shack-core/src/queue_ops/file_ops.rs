@@ -1,3 +1,6 @@
+#![deny(unused_must_use)]
+#![cfg_attr(not(test), deny(clippy::let_underscore_must_use))]
+
 use super::{
     ffmpeg_from_scheduler, BatchResolveItemResult, BatchResolveResult,
     RemovalTracker,
@@ -93,7 +96,20 @@ fn cleanup_staging_dir(staged_p: &Path) {
         dir.file_name().is_some_and(|name| name == ".ffq-staging")
             || dir.parent().and_then(Path::file_name).is_some_and(|name| name == ".ffq-staging")
     }) {
-        let _ = std::fs::remove_dir(dir);
+        match std::fs::remove_dir(dir) {
+            Ok(()) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+                ) => {}
+            Err(e) => {
+                eprintln!(
+                    "[media-shack] cleanup_staging_dir failed for {}: {e}",
+                    dir.display()
+                );
+            }
+        }
     }
 }
 
@@ -296,11 +312,16 @@ pub fn execute_single_job_resolution(
             match publish_staged_file(staged_p, &final_dest, true) {
                 PublishOutcome::Published => {
                     if let Some(ref it) = intent {
-                        let _ = sched.db.update_publish_intent_state(
+                        if let Err(e) = sched.db.update_publish_intent_state(
                             &it.intent_id,
                             "published",
                             Some(&final_dest.to_string_lossy()),
-                        );
+                        ) {
+                            eprintln!(
+                                "[media-shack] update_publish_intent_state(published) failed for {}: {e}",
+                                it.intent_id
+                            );
+                        }
                     }
                     cleanup_staging_dir(staged_p);
                     sched.complete_published_job(
@@ -370,11 +391,16 @@ pub fn execute_single_job_resolution(
                 exact_path_review.is_some(),
             )?;
             if let Some(ref it) = intent {
-                let _ = sched.db.update_publish_intent_state(
+                if let Err(e) = sched.db.update_publish_intent_state(
                     &it.intent_id,
                     "published",
                     Some(&final_dest.to_string_lossy()),
-                );
+                ) {
+                    eprintln!(
+                        "[media-shack] update_publish_intent_state(published) failed for {}: {e}",
+                        it.intent_id
+                    );
+                }
             }
             cleanup_staging_dir(staged_p);
             let summary = if let Some(ref bak) = bak_opt {
@@ -593,11 +619,16 @@ pub fn execute_single_job_resolution(
                 match publish_staged_file(staged_p, &chosen, true) {
                     PublishOutcome::Published => {
                         if let Some(ref it) = intent {
-                            let _ = sched.db.update_publish_intent_state(
+                            if let Err(e) = sched.db.update_publish_intent_state(
                                 &it.intent_id,
                                 "published",
                                 Some(&chosen.to_string_lossy()),
-                            );
+                            ) {
+                                eprintln!(
+                                    "[media-shack] update_publish_intent_state(published) failed for {}: {e}",
+                                    it.intent_id
+                                );
+                            }
                         }
                         cleanup_staging_dir(staged_p);
                         sched.complete_published_job(
@@ -663,11 +694,16 @@ pub fn execute_single_job_resolution(
                 if !it.matches_job_attempt(&job) || !it.matches_staged_file(&live) {
                     return Err("Selected file doesn't match the verified attempt. Choose the moved file or re-encode to a new path.".into());
                 }
-                let _ = sched.db.update_publish_intent_state(
+                if let Err(e) = sched.db.update_publish_intent_state(
                     &it.intent_id,
                     "published",
                     Some(&final_dest.to_string_lossy()),
-                );
+                ) {
+                    eprintln!(
+                        "[media-shack] update_publish_intent_state(published) failed for {}: {e}",
+                        it.intent_id
+                    );
+                }
             }
             sched.complete_published_job(
                 &mut job,
@@ -1126,9 +1162,20 @@ pub(crate) fn replace_selected_output_with_progress(
             ).unwrap_or(false);
             !permanent_delete && keep_backup && remembered
         };
-        if !same_scope || scope.larger != is_larger || !confirmed_action {
+        let needs_review = match scope.permanent_confirmation {
+            Some(
+                crate::models::ReplacePermanentConfirmation::Permanently
+                | crate::models::ReplacePermanentConfirmation::Session,
+            ) => !confirmed_action,
+            Some(
+                crate::models::ReplacePermanentConfirmation::Share
+                | crate::models::ReplacePermanentConfirmation::Once,
+            ) => !same_scope || !confirmed_action,
+            None => !same_scope || scope.larger != is_larger || !confirmed_action,
+        };
+        if needs_review {
             let message = if scope.permanent_confirmation.is_some() {
-                "The share or original size changed. Confirm before replacing."
+                "The share changed. Confirm before replacing."
             } else {
                 "The share, file size, or saved backup choice changed. Confirm before replacing."
             };
@@ -1151,7 +1198,7 @@ pub(crate) fn replace_selected_output_with_progress(
     let preserved_source_backup = if missing {
         // A previous interrupted move may have left an unnamed backup.
         // Never guess which backup it was, or overwrite a new occupant.
-        if cur_out_p != replace_dest {
+        if !crate::platform::paths_refer_to_same_file(&cur_out_p, &replace_dest) {
             match publish_staged_file(&cur_out_p, &replace_dest, true) {
                 PublishOutcome::Published => {}
                 PublishOutcome::DestinationExists => return Err("Destination already exists.".into()),
@@ -1793,9 +1840,23 @@ fn ensure_output_not_original(job: &JobRecord, output: &FileStatIdentity) -> Res
             Err(ALIAS.to_string())
         }
         Ok(_) => Ok(()),
-        // An absent path currently cannot alias a present output. The recorded
-        // original identity was checked above; permission/IO errors are not absence.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if job.source_fingerprint.is_none() {
+                return Err(
+                    "Original fingerprint is unavailable and source path cannot be verified; nothing was deleted."
+                        .to_string(),
+                );
+            }
+            if let Some((mount_root, _)) = crate::platform::extract_external_mount_root(&job.source_path) {
+                if !crate::platform::is_mount_root_online(&mount_root) {
+                    return Err(
+                        "Original volume is offline and cannot be verified; nothing was deleted."
+                            .to_string(),
+                    );
+                }
+            }
+            Ok(())
+        }
         Err(e) => Err(format!(
             "Cannot tell whether the output points to the original ({e}); nothing was deleted."
         )),

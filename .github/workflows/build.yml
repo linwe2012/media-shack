@@ -557,6 +557,11 @@ jobs:
           ffmpeg -version
           ffprobe -version
 
+      - name: Enforce must-use lints on media-shack-core
+        shell: bash
+        run: |
+          cargo clippy -p media-shack-core --lib -- -D unused_must_use
+
       - name: Run Rust unit & integration tests (Core + Tauri + GPUI) and UI parity check
         shell: bash
         run: |

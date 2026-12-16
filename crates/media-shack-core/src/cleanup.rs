@@ -1,3 +1,6 @@
+#![deny(unused_must_use)]
+#![cfg_attr(not(test), deny(clippy::let_underscore_must_use))]
+
 use crate::db::{CleanupIntentRecord, Database};
 use crate::models::*;
 use crate::platform::{
@@ -6,6 +9,34 @@ use crate::platform::{
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+
+fn persist_job_logged(db: &Database, job: &JobRecord, context: &str) {
+    if let Err(err) = db.upsert_job(job) {
+        eprintln!(
+            "[media-shack] cleanup: failed to persist job {} ({context}): {err}",
+            job.id
+        );
+    }
+}
+
+fn delete_job_logged(db: &Database, job_id: &str, context: &str) {
+    if let Err(err) = db.delete_job(job_id) {
+        eprintln!("[media-shack] cleanup: failed to delete job {job_id} ({context}): {err}");
+    }
+}
+
+fn update_cleanup_intent_logged(
+    db: &Database,
+    action_id: &str,
+    status: &str,
+    error: Option<&str>,
+) {
+    if let Err(err) = db.update_cleanup_intent(action_id, status, error) {
+        eprintln!(
+            "[media-shack] cleanup: failed to update cleanup intent {action_id} to '{status}': {err}"
+        );
+    }
+}
 use uuid::Uuid;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -669,7 +700,7 @@ pub fn execute_cleanup_for_job_with_options(
             let msg = "Protected source ★ — marked protected after consent or across tabs; keeping original.".to_string();
             job.cleanup_outcome = CleanupOutcome::Skipped;
             job.cleanup_error = Some(msg.clone());
-            let _ = db.upsert_job(&job);
+            persist_job_logged(db, &job, "cleanup status");
             return Err(msg);
         }
         Ok(false) => {}
@@ -677,7 +708,7 @@ pub fn execute_cleanup_for_job_with_options(
             let msg = format!("Protection check failed ({e}); keeping original for safety.");
             job.cleanup_outcome = CleanupOutcome::Skipped;
             job.cleanup_error = Some(msg.clone());
-            let _ = db.upsert_job(&job);
+            persist_job_logged(db, &job, "cleanup status");
             return Err(msg);
         }
     }
@@ -690,11 +721,11 @@ pub fn execute_cleanup_for_job_with_options(
                 let msg = format!("Full output decode check failed: {e}");
                 job.cleanup_outcome = CleanupOutcome::Failed;
                 job.cleanup_error = Some(msg.clone());
-                let _ = db.upsert_job(&job);
+                persist_job_logged(db, &job, "cleanup status");
                 return Err(msg);
             }
             job.full_decode_verified = true;
-            let _ = db.upsert_job(&job);
+            persist_job_logged(db, &job, "cleanup status");
         }
     }
 
@@ -703,7 +734,7 @@ pub fn execute_cleanup_for_job_with_options(
         let msg = reason.unwrap_or_else(|| "Job is ineligible for source cleanup.".to_string());
         job.cleanup_outcome = CleanupOutcome::Skipped;
         job.cleanup_error = Some(msg.clone());
-        let _ = db.upsert_job(&job);
+        persist_job_logged(db, &job, "cleanup status");
         return Err(msg);
     }
 
@@ -711,7 +742,7 @@ pub fn execute_cleanup_for_job_with_options(
         if let Err(e) = verify_batch_consent(db, &job) {
             job.cleanup_outcome = CleanupOutcome::Skipped;
             job.cleanup_error = Some(e.clone());
-            let _ = db.upsert_job(&job);
+            persist_job_logged(db, &job, "cleanup status");
             return Err(e);
         }
     }
@@ -737,7 +768,7 @@ pub fn execute_cleanup_for_job_with_options(
         let msg = format!("Verified output missing or unreadable before cleanup: {e}");
         job.cleanup_outcome = CleanupOutcome::Failed;
         job.cleanup_error = Some(msg.clone());
-        let _ = db.upsert_job(&job);
+        persist_job_logged(db, &job, "cleanup status");
         msg
     })?;
 
@@ -748,7 +779,7 @@ pub fn execute_cleanup_for_job_with_options(
         );
         job.cleanup_outcome = CleanupOutcome::Failed;
         job.cleanup_error = Some(msg.clone());
-        let _ = db.upsert_job(&job);
+        persist_job_logged(db, &job, "cleanup status");
         return Err(msg);
     }
     let out_fp = match fingerprint_content_matches_or_refresh(&recorded_out_fp, &live_out_fp) {
@@ -760,7 +791,7 @@ pub fn execute_cleanup_for_job_with_options(
             );
             job.cleanup_outcome = CleanupOutcome::Failed;
             job.cleanup_error = Some(msg.clone());
-            let _ = db.upsert_job(&job);
+            persist_job_logged(db, &job, "cleanup status");
             return Err(msg);
         }
     };
@@ -770,14 +801,14 @@ pub fn execute_cleanup_for_job_with_options(
         let msg = format!("Source file missing or unreadable before cleanup: {e}");
         job.cleanup_outcome = CleanupOutcome::Failed;
         job.cleanup_error = Some(msg.clone());
-        let _ = db.upsert_job(&job);
+        persist_job_logged(db, &job, "cleanup status");
         msg
     })?;
     if live_src_fp.link_count > 1 {
         let msg = "File has multiple hard links (ambiguous identity). Keeping original.".to_string();
         job.cleanup_outcome = CleanupOutcome::Skipped;
         job.cleanup_error = Some(msg.clone());
-        let _ = db.upsert_job(&job);
+        persist_job_logged(db, &job, "cleanup status");
         return Err(msg);
     }
     let Some(src_fp) = fingerprint_content_matches_or_refresh(&stored_src_fp, &live_src_fp)
@@ -788,7 +819,7 @@ pub fn execute_cleanup_for_job_with_options(
         );
         job.cleanup_outcome = CleanupOutcome::Failed;
         job.cleanup_error = Some(msg.clone());
-        let _ = db.upsert_job(&job);
+        persist_job_logged(db, &job, "cleanup status");
         return Err(msg);
     };
     job.source_fingerprint = Some(src_fp.clone());
@@ -801,7 +832,7 @@ pub fn execute_cleanup_for_job_with_options(
                 .to_string();
         job.cleanup_outcome = CleanupOutcome::Failed;
         job.cleanup_error = Some(msg.clone());
-        let _ = db.upsert_job(&job);
+        persist_job_logged(db, &job, "cleanup status");
         return Err(msg);
     }
 
@@ -815,7 +846,7 @@ pub fn execute_cleanup_for_job_with_options(
                 let e = "Recoverable OS Trash is not supported on this volume.".to_string();
                 job.cleanup_outcome = CleanupOutcome::Failed;
                 job.cleanup_error = Some(e.clone());
-                let _ = db.upsert_job(&job);
+                persist_job_logged(db, &job, "cleanup status");
                 return Err(e);
             }
         }
@@ -825,7 +856,7 @@ pub fn execute_cleanup_for_job_with_options(
             } else {
                 job.cleanup_outcome = CleanupOutcome::Failed;
                 job.cleanup_error = Some(e.clone());
-                let _ = db.upsert_job(&job);
+                persist_job_logged(db, &job, "cleanup status");
                 return Err(e);
             }
         }
@@ -889,16 +920,16 @@ pub fn execute_cleanup_for_job_with_options(
                     && other.status == JobStatus::Listed
                     && job_references_same_source(other, &norm_src, Some(&src_fp))
                 {
-                    let _ = db.delete_job(&other.id);
+                    delete_job_logged(db, &other.id, "duplicate job cleanup");
                 }
             }
             Ok(job)
         }
         Err(e) => {
-            let _ = db.update_cleanup_intent(&action_id, "failed", Some(&e));
+            update_cleanup_intent_logged(db, &action_id, "failed", Some(&e));
             job.cleanup_outcome = CleanupOutcome::Failed;
             job.cleanup_error = Some(e.clone());
-            let _ = db.upsert_job(&job);
+            persist_job_logged(db, &job, "cleanup intent failed");
             Err(e)
         }
     }
@@ -966,7 +997,7 @@ fn record_cleanup_abort(
 ) -> String {
     job.cleanup_outcome = outcome;
     job.cleanup_error = Some(msg.clone());
-    let _ = db.upsert_job(job);
+    persist_job_logged(db, job, "cleanup status update");
     msg
 }
 
@@ -1060,7 +1091,7 @@ pub fn execute_cleanup_for_job_with_review(
             match crate::verify::run_full_decode_check(ff, out_p) {
                 Ok(()) => {
                     job.full_decode_verified = true;
-                    let _ = db.upsert_job(&job);
+                    persist_job_logged(db, &job, "full decode verified");
                 }
                 Err(e) => {
                     decode_failure = Some(e);
@@ -1339,16 +1370,16 @@ pub fn execute_cleanup_for_job_with_review(
                     && other.status == JobStatus::Listed
                     && job_references_same_source(other, &norm_src, Some(&src_fp))
                 {
-                    let _ = db.delete_job(&other.id);
+                    delete_job_logged(db, &other.id, "duplicate job cleanup");
                 }
             }
             Ok(job)
         }
         Err(e) => {
-            let _ = db.update_cleanup_intent(&action_id, "failed", Some(&e));
+            update_cleanup_intent_logged(db, &action_id, "failed", Some(&e));
             job.cleanup_outcome = CleanupOutcome::Failed;
             job.cleanup_error = Some(e.clone());
-            let _ = db.upsert_job(&job);
+            persist_job_logged(db, &job, "cleanup intent failed");
             Err(e)
         }
     }
@@ -1369,11 +1400,11 @@ pub fn reconcile_cleanup_intents_on_launch(db: &Database) -> Result<(), String> 
                 "App exited during cleanup and source path is no longer present (likely moved to Trash). Review manually."
             }
         };
-        let _ = db.update_cleanup_intent(&intent.action_id, "uncertain", Some(msg));
+        update_cleanup_intent_logged(db, &intent.action_id, "uncertain", Some(msg));
         if let Ok(Some(mut job)) = db.get_job(&intent.job_id) {
             job.cleanup_outcome = CleanupOutcome::Uncertain;
             job.cleanup_error = Some(msg.to_string());
-            let _ = db.upsert_job(&job);
+            persist_job_logged(db, &job, "cleanup intent uncertain");
         }
     }
     Ok(())
@@ -1862,6 +1893,8 @@ pub fn preview_guarded_trash(
     })
 }
 
+#[must_use]
+#[deny(unused_must_use, clippy::let_underscore_must_use)]
 pub fn execute_guarded_trash_plan(
     db: &Database,
     plan_id: &str,
@@ -2095,8 +2128,8 @@ pub fn execute_guarded_trash_plan(
             });
             let reviewed = plan.library_targets.get(&it.item_id);
             if !matches_library_review(reviewed, group, my_blake3)
-                || (group.is_some()
-                    && (live_fp.volume_id != it.volume_id || live_fp.file_id != it.file_id))
+                || live_fp.volume_id != it.volume_id
+                || live_fp.file_id != it.file_id
             {
                 failed_count += 1;
                 outcomes.push(TrashItemOutcome {
@@ -2111,8 +2144,44 @@ pub fn execute_guarded_trash_plan(
             if let (Some(grp), Some(ReviewedLibraryTarget::Exact { full_blake3, .. })) =
                 (group, reviewed)
             {
-                // The fd-based helper verifies the *reviewed* target digest immediately before Trash.
-                live_fp.full_blake3 = Some(full_blake3.clone());
+                if live_fp.full_blake3.as_deref() != Some(full_blake3.as_str()) {
+                    match capture_file_identity_with_blake3(p) {
+                        Ok(actual)
+                            if actual.volume_id == it.volume_id
+                                && actual.file_id == it.file_id
+                                && actual.full_blake3.as_deref() == Some(full_blake3.as_str()) =>
+                        {
+                            live_fp = actual;
+                        }
+                        Ok(_) => {
+                            failed_count += 1;
+                            outcomes.push(TrashItemOutcome {
+                                item_id: it.item_id.clone(),
+                                filename: it.filename.clone(),
+                                path: it.path.clone(),
+                                moved: false,
+                                error: Some(
+                                    "Target file identity or BLAKE3 digest changed before Trash; preview again. File left untouched."
+                                        .to_string(),
+                                ),
+                            });
+                            continue;
+                        }
+                        Err(e) => {
+                            failed_count += 1;
+                            outcomes.push(TrashItemOutcome {
+                                item_id: it.item_id.clone(),
+                                filename: it.filename.clone(),
+                                path: it.path.clone(),
+                                moved: false,
+                                error: Some(format!(
+                                    "Failed to verify target BLAKE3 digest before Trash ({e}); file left untouched."
+                                )),
+                            });
+                            continue;
+                        }
+                    }
+                }
                 let has_survivor = grp.members.iter().any(|m| {
                     if m.entry.file_key == it.item_id
                         || trashed_lib_keys.contains(&m.entry.file_key)
@@ -2151,9 +2220,16 @@ pub fn execute_guarded_trash_plan(
                     .and_then(|gs| gs.iter().find(|g| &g.id == gid))
                 {
                     if grp.match_type.starts_with("Exact") {
-                        let target_blake3 = capture_file_identity_with_blake3(p)
-                            .ok()
-                            .and_then(|f| f.full_blake3);
+                        let target_blake3 = match capture_file_identity_with_blake3(p) {
+                            Ok(f) => f.full_blake3,
+                            Err(e) => {
+                                eprintln!(
+                                    "[cleanup] Failed to compute BLAKE3 for queue duplicate '{}': {e}",
+                                    it.path
+                                );
+                                None
+                            }
+                        };
                         let has_survivor = grp.items.iter().any(|m| {
                             if m.trashed
                                 || m.job_id == it.item_id
@@ -2198,23 +2274,36 @@ pub fn execute_guarded_trash_plan(
                 moved_count += 1;
                 if plan.removal_reason == RemovalReason::LibraryDuplicateCopy {
                     trashed_lib_keys.insert(it.item_id.clone());
-                    if let Ok(conn) = db.lock_conn() {
-                        let _ = conn.execute(
-                            "UPDATE file_locations SET is_online = 0, is_current = 0 WHERE file_key = ?1",
-                            rusqlite::params![it.item_id],
-                        );
-                        let _ = conn.execute(
-                            "UPDATE media_files SET is_online = 0 WHERE file_key = ?1",
-                            rusqlite::params![it.item_id],
-                        );
-                        let _ = conn.execute(
-                            "DELETE FROM similarity_edges WHERE file_key_a = ?1 OR file_key_b = ?1",
-                            rusqlite::params![it.item_id],
-                        );
+                    match db.lock_conn() {
+                        Ok(conn) => {
+                            if let Err(e) = conn.execute(
+                                "UPDATE file_locations SET is_online = 0, is_current = 0 WHERE file_key = ?1",
+                                rusqlite::params![it.item_id],
+                            ) {
+                                eprintln!("[cleanup] Failed to mark file_locations offline for '{}': {e}", it.item_id);
+                            }
+                            if let Err(e) = conn.execute(
+                                "UPDATE media_files SET is_online = 0 WHERE file_key = ?1",
+                                rusqlite::params![it.item_id],
+                            ) {
+                                eprintln!("[cleanup] Failed to mark media_files offline for '{}': {e}", it.item_id);
+                            }
+                            if let Err(e) = conn.execute(
+                                "DELETE FROM similarity_edges WHERE file_key_a = ?1 OR file_key_b = ?1",
+                                rusqlite::params![it.item_id],
+                            ) {
+                                eprintln!("[cleanup] Failed to delete similarity_edges for '{}': {e}", it.item_id);
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("[cleanup] Failed to lock DB after trashing '{}': {e}", it.item_id);
+                        }
                     }
                 } else {
                     trashed_job_ids.insert(it.item_id.clone());
-                    let _ = db.delete_job(&it.item_id);
+                    if let Err(e) = db.delete_job(&it.item_id) {
+                        eprintln!("[cleanup] Failed to delete trashed job '{}': {e}", it.item_id);
+                    }
                     if let Some(qid) = &plan.queue_id {
                         if let Some(groups) = dedupe_map.get_mut(qid) {
                             for g in groups.iter_mut() {
@@ -2249,7 +2338,9 @@ pub fn execute_guarded_trash_plan(
     }
 
     if !trashed_mock_job_ids.is_empty() {
-        let _ = db.delete_jobs_batch(&trashed_mock_job_ids);
+        if let Err(e) = db.delete_jobs_batch(&trashed_mock_job_ids) {
+            eprintln!("[cleanup] Failed to delete trashed mock jobs: {e}");
+        }
         if let Some(qid) = &plan.queue_id {
             if let Some(groups) = dedupe_map.get_mut(qid) {
                 for g in groups.iter_mut() {
@@ -2263,7 +2354,9 @@ pub fn execute_guarded_trash_plan(
         }
     }
     if !trashed_job_ids.is_empty() {
-        let _ = db.set_workspace_json("ws_tab_dedupe_groups", &dedupe_map);
+        if let Err(e) = db.set_workspace_json("ws_tab_dedupe_groups", &dedupe_map) {
+            eprintln!("[cleanup] Failed to persist updated ws_tab_dedupe_groups: {e}");
+        }
     }
 
     Ok(TrashBatchResult {

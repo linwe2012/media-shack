@@ -1,3 +1,6 @@
+#![deny(unused_must_use)]
+#![cfg_attr(not(test), deny(clippy::let_underscore_must_use))]
+
 use crate::cleanup::{find_blocking_job_reference, is_file_protected};
 use crate::models::{JobStatus, SourceFingerprint};
 use crate::platform::{
@@ -67,6 +70,15 @@ fn physically_matches(a: &SourceFingerprint, b: &SourceFingerprint) -> bool {
         && a.size_bytes == b.size_bytes && a.mtime_ns == b.mtime_ns && a.head_hash == b.head_hash
 }
 
+fn matches_or_sampled_matches(saved: &SourceFingerprint, live: &SourceFingerprint) -> bool {
+    physically_matches(saved, live)
+        || (saved.size_bytes == live.size_bytes
+            && !saved.head_hash.is_empty()
+            && saved.head_hash == live.head_hash
+            && saved.sampled_blake3.is_some()
+            && saved.sampled_blake3 == live.sampled_blake3)
+}
+
 fn capture_live(path: &Path) -> Result<SourceFingerprint, String> {
     let meta = std::fs::symlink_metadata(path).map_err(|err| err.to_string())?;
     if !meta.is_file() {
@@ -99,6 +111,7 @@ fn replacement_path(path: &Path, encoded_extension: &str) -> PathBuf {
     }
 }
 
+#[deny(unused_must_use, clippy::let_underscore_must_use)]
 fn show_row(
     sched: &Scheduler,
     jobs: &[crate::models::JobRecord],
@@ -118,7 +131,9 @@ fn show_row(
     let replace_blocked = blocked.clone().or_else(|| {
         let destination = replacement_path(p, encoded_extension);
         match std::fs::symlink_metadata(&destination) {
-            Ok(_) if destination != p => Some("Another file already exists at the replacement path.".into()),
+            Ok(_) if !crate::platform::paths_refer_to_same_file(&destination, p) => {
+                Some("Another file already exists at the replacement path.".into())
+            }
             Err(err) if err.kind() != std::io::ErrorKind::NotFound => Some("The replacement destination could not be checked.".into()),
             _ => None,
         }
@@ -128,7 +143,8 @@ fn show_row(
         _ => Some("Recoverable Trash is unavailable for this path.".into()),
     });
     let destination = replacement_path(p, encoded_extension);
-    let replacement_path = (destination != p).then(|| destination.to_string_lossy().into_owned());
+    let replacement_path = (!crate::platform::paths_refer_to_same_file(&destination, p))
+        .then(|| destination.to_string_lossy().into_owned());
     Ok(CopyReviewRow { path: path.to_string(), replace_blocked, delete_blocked, replacement_path })
 }
 
@@ -253,6 +269,8 @@ pub(crate) fn prepare(sched: &Scheduler, job_id: &str) -> Result<Option<(CopyRev
     Ok(Some((view, saved)))
 }
 
+#[must_use]
+#[deny(unused_must_use, clippy::let_underscore_must_use)]
 pub(crate) fn apply(
     sched: &Scheduler,
     saved: CopyReviewSnapshot,
@@ -297,7 +315,7 @@ pub(crate) fn apply(
     let jobs = sched.db.list_jobs_referencing_sources(&paths, &ids)?;
     let sampled_output = if choices.iter().any(|choice| matches!(choice.disposition, CopyDisposition::Replace)) {
         let current = capture_file_identity_with_sampled_blake3(&saved.stage, None, None)?;
-        if !physically_matches(&saved.staged, &current) || current.sampled_blake3.is_none() {
+        if !matches_or_sampled_matches(&saved.staged, &current) || current.sampled_blake3.is_none() {
             return Err("The encoded output changed before replacement. No originals were modified.".into());
         }
         Some(current)
@@ -310,9 +328,13 @@ pub(crate) fn apply(
         let path = Path::new(&choice.path);
         let expected = &saved.targets[&choice.path];
         let outcome: Result<Option<PathBuf>, String> = (|| {
-            let live = capture_live(path)?;
+            let mut live = capture_live(path)?;
             if !physically_matches(expected, &live) {
-                return Err("The original at this path changed; it was kept.".into());
+                let sampled_live = capture_file_identity_with_sampled_blake3(path, None, None)?;
+                if !matches_or_sampled_matches(expected, &sampled_live) {
+                    return Err("The original at this path changed; it was kept.".into());
+                }
+                live = sampled_live;
             }
             let row = show_row(sched, &jobs, &saved.job_id, &choice.path, &live, owner.recipe.container.ext())?;
             match choice.disposition {
@@ -328,23 +350,46 @@ pub(crate) fn apply(
                         path.parent().ok_or("Reviewed path has no parent directory.")?,
                     ).map_err(|e| e.to_string())?;
                     let output = work.path().join("encoded");
-                    if !physically_matches(&saved.staged, &capture_live(&saved.stage)?) {
+                    let stage_live = capture_file_identity_with_sampled_blake3(&saved.stage, None, None)?;
+                    if !matches_or_sampled_matches(&saved.staged, &stage_live) {
                         return Err("Staged output changed; original kept.".into());
                     }
                     std::fs::copy(&saved.stage, &output).map_err(|e| e.to_string())?;
                     let copied = capture_file_identity_with_sampled_blake3(&output, None, None)?;
+                    let stage_after = capture_file_identity_with_sampled_blake3(&saved.stage, None, None)?;
                     if !same_quick(&saved.staged, &copied) ||
                         !sampled_output.as_ref().is_some_and(|current|
                             current.sampled_blake3 == copied.sampled_blake3)
-                        || !physically_matches(&saved.staged, &capture_live(&saved.stage)?)
+                        || !matches_or_sampled_matches(&saved.staged, &stage_after)
                     {
                         return Err("Output copy could not be verified; original kept.".into());
                     }
                     let destination = replacement_path(path, owner.recipe.container.ext());
-                    fault_tolerant_replace_impl(
-                        &output, path, &destination, copied.size_bytes, Some(expected), false, true,
+                    match fault_tolerant_replace_impl(
+                        &output, path, &destination, copied.size_bytes, Some(&live), false, true,
                         Some(&copied), None, true,
-                    )
+                    ) {
+                        Ok(backup) => {
+                            if let Err(err) = work.close() {
+                                eprintln!("[copy_review] Failed removing temporary staging directory: {err}");
+                            }
+                            Ok(backup)
+                        }
+                        Err(err) => {
+                            if output.exists() {
+                                let retained_dir = work.keep();
+                                Err(format!(
+                                    "{err} (retained encoded copy in {})",
+                                    retained_dir.display()
+                                ))
+                            } else {
+                                if let Err(close_err) = work.close() {
+                                    eprintln!("[copy_review] Failed removing temporary staging directory: {close_err}");
+                                }
+                                Err(err)
+                            }
+                        }
+                    }
                 }
             }
         })();

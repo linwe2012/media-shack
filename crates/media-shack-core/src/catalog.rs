@@ -1,3 +1,6 @@
+#![deny(unused_must_use)]
+#![cfg_attr(not(test), deny(clippy::let_underscore_must_use))]
+
 use crate::db::Database;
 use crate::models::ProbeResult;
 use crate::planner::{is_blocked_input_path, probe_file};
@@ -1223,19 +1226,23 @@ pub fn scan_library_root(
                 }
                 wait_while_paused(pause_flag, cancel_flag);
                 if analysis_goal >= 2 {
-                    let _ = crate::analysis::extract_sampled_frames(
+                    if let Err(e) = crate::analysis::extract_sampled_frames(
                         db,
                         &ff_bin,
                         file_key,
                         &crate::analysis::SamplingMode::Percentage { count: 8 },
-                    );
+                    ) {
+                        eprintln!("[media-shack] extract_sampled_frames failed for {file_key}: {e}");
+                    }
                 }
                 let mut single_pass_hashes: Option<(String, String)> = None;
                 let mut prior_b3_baseline: Option<String> = None;
                 if analysis_goal >= 3 {
-                    let _ = crate::duplicates::extract_or_load_perceptual_sequence(
+                    if let Err(e) = crate::duplicates::extract_or_load_perceptual_sequence(
                         db, &ff_bin, file_key,
-                    );
+                    ) {
+                        eprintln!("[media-shack] extract_or_load_perceptual_sequence failed for {file_key}: {e}");
+                    }
                     if let Ok(Some(p)) = get_current_path_for_file(db, file_key) {
                         let path_ref = Path::new(&p);
                         prior_b3_baseline = {
@@ -1270,16 +1277,19 @@ pub fn scan_library_root(
                                 .map(|prev| prev != b3.as_str())
                                 .unwrap_or(false);
                             let conn = db.lock_conn()?;
-                            if content_diverged {
-                                let _ = conn.execute(
+                            let update_res = if content_diverged {
+                                conn.execute(
                                     "UPDATE media_files SET blake3_hash = ?1, sha256_hash = ?2, analysis_level = MAX(analysis_level, 3), content_revision = COALESCE(content_revision, 1) + 1, analysis_unverified = 0 WHERE file_key = ?3",
                                     params![&b3, &s2_opt, file_key],
-                                );
+                                )
                             } else {
-                                let _ = conn.execute(
+                                conn.execute(
                                     "UPDATE media_files SET blake3_hash = ?1, sha256_hash = ?2, analysis_level = MAX(analysis_level, 3), analysis_unverified = 0 WHERE file_key = ?3",
                                     params![&b3, &s2_opt, file_key],
-                                );
+                                )
+                            };
+                            if let Err(e) = update_res {
+                                eprintln!("[media-shack] failed updating hashes for {file_key}: {e}");
                             }
                             if unchanged_during_read {
                                 single_pass_hashes = Some((b3, s2));
@@ -1288,12 +1298,19 @@ pub fn scan_library_root(
                     }
                 }
                 if analysis_goal >= 4 {
-                    let _ =
-                        crate::intelligence::run_ocr_and_watermark_analysis(db, &ff_bin, file_key);
-                    let _ = crate::intelligence::index_semantic_embeddings(db, &ff_bin, file_key);
+                    if let Err(e) = crate::intelligence::run_ocr_and_watermark_analysis(
+                        db, &ff_bin, file_key,
+                    ) {
+                        eprintln!("[media-shack] run_ocr_and_watermark_analysis failed for {file_key}: {e}");
+                    }
+                    if let Err(e) =
+                        crate::intelligence::index_semantic_embeddings(db, &ff_bin, file_key)
+                    {
+                        eprintln!("[media-shack] index_semantic_embeddings failed for {file_key}: {e}");
+                    }
                 }
                 if analysis_goal >= 5 {
-                    let _ = crate::integrity::verify_file_integrity_with_hashes(
+                    if let Err(e) = crate::integrity::verify_file_integrity_with_hashes(
                         db,
                         Some(&ff_bin),
                         ffprobe_path,
@@ -1301,7 +1318,9 @@ pub fn scan_library_root(
                         false,
                         single_pass_hashes,
                         prior_b3_baseline,
-                    );
+                    ) {
+                        eprintln!("[media-shack] verify_file_integrity_with_hashes failed for {file_key}: {e}");
+                    }
                 }
             }
         }
@@ -1328,22 +1347,33 @@ pub fn scan_library_root(
         }
     }
     if !cancel_flag.load(Ordering::Relaxed) && skipped_files == 0 {
-        let mut conn = db.lock_conn()?;
-        let tx = conn.transaction().map_err(|e| e.to_string())?;
-        let mut stmt = tx.prepare(
-            "SELECT fl.location_id, fl.file_key, fl.path, mf.asset_id, mf.volume_id
-             FROM file_locations fl JOIN media_files mf ON fl.file_key = mf.file_key
-             WHERE fl.root_id = ?1 AND fl.is_current = 1",
-        ).map_err(|e| e.to_string())?;
-        let existing_locs: Vec<(String, String, String, String, String)> = stmt
-            .query_map(params![root_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
-            .map_err(|e| e.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
-        drop(stmt);
+        let existing_locs: Vec<(String, String, String, String, String)> = {
+            let conn = db.lock_conn()?;
+            let mut stmt = conn.prepare(
+                "SELECT fl.location_id, fl.file_key, fl.path, mf.asset_id, mf.volume_id
+                 FROM file_locations fl JOIN media_files mf ON fl.file_key = mf.file_key
+                 WHERE fl.root_id = ?1 AND fl.is_current = 1",
+            ).map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![root_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            drop(stmt);
+            drop(conn);
+            rows
+        };
 
-        let mut affected_assets = HashSet::new();
-        let mut affected_files = HashSet::new();
+        let mut seen_by_lower: std::collections::HashMap<String, Vec<&str>> =
+            std::collections::HashMap::with_capacity(seen_current_paths.len());
+        for seen_p in &seen_current_paths {
+            seen_by_lower
+                .entry(seen_p.to_lowercase())
+                .or_default()
+                .push(seen_p.as_str());
+        }
+
+        let mut to_retire: Vec<(String, String, String)> = Vec::new();
         for (loc_id, fkey, old_path, asset_id, volume_id) in existing_locs {
             if cancel_flag.load(Ordering::Relaxed) {
                 break;
@@ -1368,9 +1398,27 @@ pub fn scan_library_root(
             {
                 continue;
             }
-            if !missing_on_volume(&path, &volume_id) {
+            let stale_case_alias = seen_by_lower
+                .get(&old_path.to_lowercase())
+                .is_some_and(|candidates| {
+                    candidates.iter().any(|seen_p| {
+                        crate::platform::paths_refer_to_same_file(
+                            Path::new(&old_path),
+                            Path::new(seen_p),
+                        )
+                    })
+                });
+            if !stale_case_alias && !missing_on_volume(&path, &volume_id) {
                 continue;
             }
+            to_retire.push((loc_id, fkey, asset_id));
+        }
+
+        let mut conn = db.lock_conn()?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let mut affected_assets = HashSet::new();
+        let mut affected_files = HashSet::new();
+        for (loc_id, fkey, asset_id) in to_retire {
             tx.execute(
                 "UPDATE file_locations SET is_current = 0, is_online = 0 WHERE location_id = ?1",
                 params![loc_id],
@@ -2283,7 +2331,9 @@ pub fn ensure_path_in_catalog(
     )?;
     if needs_probe {
         if let Some(fp_bin) = ffprobe_path {
-            let _ = enrich_file_with_ffprobe(db, fp_bin, &file_key, path);
+            if let Err(e) = enrich_file_with_ffprobe(db, fp_bin, &file_key, path) {
+                eprintln!("[media-shack] enrich_file_with_ffprobe failed for {file_key}: {e}");
+            }
         }
     }
     let conn = db.lock_conn()?;
@@ -2368,7 +2418,9 @@ pub fn register_derived_file(
     )?;
 
     if let Some(fp_bin) = ffprobe_path {
-        let _ = enrich_file_with_ffprobe(db, fp_bin, &derived_fkey, derived_path);
+        if let Err(e) = enrich_file_with_ffprobe(db, fp_bin, &derived_fkey, derived_path) {
+            eprintln!("[media-shack] enrich_file_with_ffprobe failed for {derived_fkey}: {e}");
+        }
     }
 
     let derived_asset_id: String = {
@@ -2411,7 +2463,9 @@ pub fn register_derived_file(
             .map_err(|e| e.to_string())?;
         }
         drop(conn);
-        let _ = refresh_fts_for_asset(db, &derived_asset_id);
+        if let Err(e) = refresh_fts_for_asset(db, &derived_asset_id) {
+            eprintln!("[media-shack] refresh_fts_for_asset failed for {derived_asset_id}: {e}");
+        }
     }
 
     Ok(derived_fkey)
@@ -2839,13 +2893,23 @@ pub fn start_catalog_reconciler(
         let cancel = Arc::new(AtomicBool::new(false));
         loop {
             std::thread::sleep(std::time::Duration::from_secs(90));
-            let _ = refresh_catalog_volumes(&db);
+            if let Err(e) = refresh_catalog_volumes(&db) {
+                eprintln!("[media-shack] refresh_catalog_volumes failed: {e}");
+            }
             let fp = ffprobe_provider();
             if let Ok(roots) = list_library_roots(&db) {
                 for r in roots {
                     if r.is_enabled {
-                        let _ =
-                            scan_library_root(&db, &r.id, fp.as_deref(), Some(1), &cancel, None);
+                        if let Err(e) = scan_library_root(
+                            &db,
+                            &r.id,
+                            fp.as_deref(),
+                            Some(1),
+                            &cancel,
+                            None,
+                        ) {
+                            eprintln!("[media-shack] scan_library_root failed for {}: {e}", r.id);
+                        }
                     }
                 }
             }
