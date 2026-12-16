@@ -452,9 +452,17 @@ impl Scheduler {
                 continue;
             }
 
-            if final_p.exists() {
+            // The destination's name, size and head/tail hash alone are
+            // not a publication receipt. In particular, a different file
+            // might have appeared while our stage is still on disk. A
+            // completed same-volume move keeps the recorded physical ID.
+            let stage_absent = matches!(
+                std::fs::symlink_metadata(staged_p),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            );
+            if stage_absent && final_p.is_file() {
                 if let Ok(fp) = capture_file_identity(final_p) {
-                    if publish_intent_matches(&fp, &intent) {
+                    if intent.matches_staged_file(&fp) {
                         let _ = self.db.update_publish_intent_state(
                             &intent.intent_id,
                             "published",
@@ -477,6 +485,21 @@ impl Scheduler {
             if !handled && staged_p.exists() {
                 if let Ok(fp) = capture_file_identity(staged_p) {
                     if intent.matches_staged_file(&fp) {
+                        if let Some(mut job) = self.db.get_job(&intent.job_id)? {
+                            if job.output_mode == OutputMode::ReplaceOriginal || final_p == Path::new(&job.source_path) {
+                                // A missing original is never an empty output
+                                // slot. Keep the stage recoverable for review.
+                                self.db.update_publish_intent_state(&intent.intent_id, "needs_attention", None)?;
+                                job.status = JobStatus::NeedsAttention;
+                                job.error_stage = Some("publishing".into());
+                                job.error_message = Some("Replacement was interrupted. Restore the original before replacing, or choose Keep Both to save a separate copy.".into());
+                                job.updated_at = Utc::now().timestamp();
+                                self.db.upsert_job(&job)?;
+                                continue;
+                            }
+                        } else {
+                            continue;
+                        }
                         match publish_staged_file(staged_p, final_p, true) {
                             PublishOutcome::Published => {
                                 let _ = self.db.update_publish_intent_state(
@@ -525,7 +548,7 @@ impl Scheduler {
                     job.status = JobStatus::NeedsAttention;
                     job.error_stage = Some("publishing".to_string());
                     job.error_message = Some(
-                        "Staged file is missing or changed. Inspect it before retrying or re-encode to a new path."
+                        "Could not verify the staged file or its destination. Inspect both paths before retrying or re-encode to a new path."
                             .to_string(),
                     );
                     job.updated_at = Utc::now().timestamp();
@@ -670,16 +693,4 @@ pub(crate) fn tool_capabilities_paths_valid(caps: &ToolCapabilities) -> bool {
     let ff_ok = !ff.is_absolute() || crate::tools::is_executable_file(ff);
     let fp_ok = !fp.is_absolute() || crate::tools::is_executable_file(fp);
     ff_ok && fp_ok
-}
-
-fn publish_intent_matches(
-    fp: &SourceFingerprint,
-    intent: &crate::db::PublishIntentRecord,
-) -> bool {
-    fp.size_bytes == intent.staged_size
-        && (fp.file_id == intent.staged_file_id
-            || intent
-                .staged_head_hash
-                .as_deref()
-                .is_some_and(|h| !h.is_empty() && h == fp.head_hash))
 }

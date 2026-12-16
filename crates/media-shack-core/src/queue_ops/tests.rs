@@ -571,6 +571,74 @@ fn staged_restart_and_manual_completion_do_not_bless_a_substitute() {
 }
 
 #[test]
+fn interrupted_publication_needs_ownership_not_just_size_and_quick_hash() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let service = crate::AppService::new_for_test(dir.to_owned()).unwrap();
+    let db = &service.scheduler.db;
+    let queue = seed_queue(db, dir);
+    for case in ["occupied", "foreign_without_stage", "moved", "changed_stage", "vacant_original", "pending"] {
+        let (mut job, stage, neighbor) = staged_attempt_fixture(db, dir, &queue, case);
+        job.status = JobStatus::Publishing;
+        let source = Path::new(&job.source_path);
+        let source_before = std::fs::read(source).unwrap();
+        if case == "vacant_original" {
+            job.output_mode = OutputMode::ReplaceOriginal;
+            job.destination_path = job.source_path.clone();
+            std::fs::rename(source, source.with_extension("elsewhere")).unwrap();
+        }
+        let dest = Path::new(&job.destination_path);
+        let bytes = vec![1; 512 * 1024];
+        std::fs::write(&stage, &bytes).unwrap();
+        let fp = capture_file_identity(&stage).unwrap();
+        db.upsert_job(&job).unwrap();
+        db.save_publish_intent_with_hash(
+            &job.id, &job.id, job.current_attempt_id.as_deref().unwrap(),
+            &stage.to_string_lossy(), &fp.volume_id, &fp.file_id, fp.size_bytes,
+            &job.destination_path, Some(&fp.head_hash),
+        ).unwrap();
+        let mut foreign = bytes.clone();
+        foreign[220 * 1024] = 2;
+        match case {
+            "occupied" | "foreign_without_stage" => {
+                std::fs::write(dest, &foreign).unwrap();
+                let other = capture_file_identity(dest).unwrap();
+                assert_eq!(fp.head_hash, other.head_hash);
+                assert_ne!(fp.file_id, other.file_id);
+                if case == "foreign_without_stage" {
+                    std::fs::rename(&stage, stage.with_extension("saved")).unwrap();
+                }
+            }
+            "moved" => std::fs::rename(&stage, dest).unwrap(),
+            "changed_stage" => {
+                std::fs::write(&stage, vec![3; bytes.len()]).unwrap();
+                assert_eq!(fp.file_id, capture_file_identity(&stage).unwrap().file_id);
+            }
+            _ => {}
+        }
+        let initial_stage = std::fs::read(&stage).ok();
+        let initial_dest = std::fs::read(dest).ok();
+        service.scheduler.reconcile_on_launch().unwrap();
+        let saved = db.get_job(&job.id).unwrap().unwrap();
+        let intent = db.get_latest_publish_intent_for_job(&job.id).unwrap().unwrap();
+        if matches!(case, "pending" | "moved") {
+            assert_eq!(saved.status, JobStatus::Completed, "{case}");
+            assert_eq!(intent.state, "published");
+            assert_eq!(std::fs::read(dest).unwrap(), bytes);
+            assert!(!stage.exists());
+        } else {
+            assert_eq!(saved.status, JobStatus::NeedsAttention, "{case}");
+            assert_ne!(intent.state, "published");
+            assert_eq!(std::fs::read(dest).ok(), initial_dest);
+            assert_eq!(std::fs::read(&stage).ok(), initial_stage);
+        }
+        let kept = if case == "vacant_original" { source.with_extension("elsewhere") } else { source.to_path_buf() };
+        assert_eq!(std::fs::read(kept).unwrap(), source_before);
+        assert_eq!(std::fs::read(neighbor).unwrap(), b"keep me");
+    }
+}
+
+#[test]
 fn staged_exact_path_review_checks_source_and_stage_and_keeps_the_backup() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
