@@ -132,12 +132,22 @@ export interface PlaygroundAxisOption {
   hint: string;
 }
 
+function playgroundCrfProfile(label: string, min: number, max: number, ranges: readonly [number, number, number][]) {
+  const labels = ["Archive", "Normal video", "Max saving"] as const;
+  const bands = ranges.map(([low, high, value], index) => ({ label: labels[index], low, high, value }));
+  return { label, min, max, baseline: bands[1].value, suggested: bands.map(({ value }) => String(value)), bands };
+}
+export const PLAYGROUND_CRF = {
+  hevc: playgroundCrfProfile("HEVC (x265)", 0, 51, [[16, 18, 18], [19, 22, 20], [23, 28, 24]]),
+  av1: playgroundCrfProfile("AV1 (SVT-AV1)", 1, 63, [[20, 24, 24], [25, 29, 27], [30, 36, 32]]),
+};
+
 export const PLAYGROUND_AXES: PlaygroundAxisOption[] = [
   {
     kind: "crf",
-    label: "CRF (Quality)",
-    defaultValues: ["18", "22", "26"],
-    quickValues: ["16", "18", "20", "22", "24", "26", "28", "32"],
+    label: "CRF",
+    defaultValues: [],
+    quickValues: [],
     hint: "Lower = higher quality & larger file",
   },
   {
@@ -230,9 +240,20 @@ export function axisOptions(codec: EncodeRecipe["codec"], comparingCodecs: boole
     if (kind.startsWith("hevc_")) return !comparingCodecs && codec === "hevc";
     if (kind === "film_grain" || kind === "grain_denoise") return !comparingCodecs && codec === "av1";
     return kind !== "effort" || !comparingCodecs;
-  }).map((option) => option.kind === "effort" && codec === "av1"
-    ? { ...option, quickValues: ["3", "4", "5", "6", "7", "8"], defaultValues: ["5", "6"] }
-    : option);
+  }).map((option) => {
+    if (option.kind === "crf") {
+      const quality = PLAYGROUND_CRF[codec];
+      return {
+        ...option,
+        defaultValues: [...quality.suggested],
+        quickValues: [...quality.suggested],
+        hint: `${quality.min}–${quality.max}. Lower generally means higher quality and larger files. CRF scales differ by encoder.`,
+      };
+    }
+    return option.kind === "effort" && codec === "av1"
+      ? { ...option, quickValues: ["3", "4", "5", "6", "7", "8"], defaultValues: ["5", "6"] }
+      : option;
+  });
 }
 
 export function parseAxisValues(raw: string): string[] {

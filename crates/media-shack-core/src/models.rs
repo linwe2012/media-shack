@@ -53,6 +53,28 @@ impl VideoCodec {
         }
     }
 
+    // FFmpeg's SVT wrapper treats zero as unset and uses the encoder default.
+    // A Playground sweep must actually send each requested quality.
+    pub fn playground_crf_range(self) -> (u32, u32) {
+        match self {
+            VideoCodec::Hevc => (0, 51),
+            VideoCodec::Av1 => (1, 63),
+        }
+    }
+
+    /// Codec-specific starting bands (low, high, starting value), not a CRF conversion.
+    pub fn playground_quality_bands(self) -> [(u32, u32, u32); 3] {
+        match self {
+            VideoCodec::Hevc => [(16, 18, 18), (19, 22, 20), (23, 28, 24)],
+            VideoCodec::Av1 => [(20, 24, 24), (25, 29, 27), (30, 36, 32)],
+        }
+    }
+
+    pub fn playground_quality(self) -> (u32, [u32; 3]) {
+        let suggested = self.playground_quality_bands().map(|(_, _, value)| value);
+        (suggested[1], suggested)
+    }
+
     pub fn valid_efforts(self) -> &'static [&'static str] {
         match self {
             VideoCodec::Hevc => &["medium", "slow", "slower", "veryslow"],

@@ -292,7 +292,7 @@ pub fn apply_axis_value(
             let parsed: u32 = val
                 .parse()
                 .map_err(|_| format!("Invalid CRF value: {val}"))?;
-            let (min_crf, max_crf) = recipe.codec.crf_range();
+            let (min_crf, max_crf) = recipe.codec.playground_crf_range();
             if !(min_crf..=max_crf).contains(&parsed) {
                 return Err(format!(
                     "{} CRF must be {min_crf}–{max_crf}; got {parsed}.",
@@ -708,6 +708,11 @@ fn expand_matrix<'a>(
                     labels[i] = apply_axis_value(&mut recipe, kind, chosen[i])?;
                 }
             }
+        }
+        let (min_crf, max_crf) = recipe.codec.playground_crf_range();
+        if !(min_crf..=max_crf).contains(&recipe.crf) {
+            return Err(format!("{} CRF must be {min_crf}–{max_crf}; got {}.",
+                recipe.codec.display_name(), recipe.crf));
         }
         validate_experiment_recipe(&recipe, &checked_settings)?;
         if !labels_seen.insert(labels.clone()) {
@@ -1663,6 +1668,49 @@ mod tests {
         assert_eq!(variants.len(), 2);
         assert_eq!(variants[0].recipe.crf, 20);
         assert_eq!(variants[1].recipe.crf, 24);
+    }
+
+    #[test]
+    fn quality_matrix_uses_the_selected_encoders_and_exact_crf_arguments() {
+        let request = |hevc_values: &[&str], av1_values: &[&str]| {
+            let matrix = |codec: VideoCodec, values: &[&str]| {
+                let mut recipe = EncodeRecipe::archive_balanced_default();
+                recipe.codec = codec;
+                recipe.crf = codec.playground_quality().0;
+                recipe.effort = if codec == VideoCodec::Hevc { "slow" } else { "5" }.into();
+                PlaygroundCodecMatrix {
+                    base_recipe: recipe, fixed: Vec::new(),
+                    axes: vec![PlaygroundAxis {
+                        kind: PlaygroundAxisKind::Crf,
+                        values: values.iter().map(|value| (*value).into()).collect(),
+                    }],
+                }
+            };
+            PlaygroundRunRequest {
+                source_path: "/tmp/quality-demo.mp4".into(), extra_axes: Vec::new(),
+                codec_matrices: vec![matrix(VideoCodec::Hevc, hevc_values), matrix(VideoCodec::Av1, av1_values)],
+                batch_source_paths: Vec::new(), start_secs: None, duration_secs: None,
+                mode: PlaygroundRunMode::Matrix, base_recipe: EncodeRecipe::archive_balanced_default(),
+                presets: Vec::new(), axis_a: None, axis_b: None,
+            }
+        };
+        let variants = expand_playground_variants(&request(&["0", "20", "51"], &["24", "27", "63"])).unwrap();
+        let expected = [
+            ("libx265", 0), ("libx265", 20), ("libx265", 51),
+            ("libsvtav1", 24), ("libsvtav1", 27), ("libsvtav1", 63),
+        ];
+        assert_eq!(variants.len(), expected.len());
+        for (variant, (encoder, crf)) in variants.iter().zip(expected) {
+            assert_eq!(variant.recipe.crf, crf);
+            // Preview and Playground share the same planner used for FFmpeg execution.
+            let command = crate::planner::build_recipe_preview_command(&variant.recipe, None, None, None);
+            assert!(command.contains(&format!("-c:v:0 {encoder} ")), "{command}");
+            assert!(command.split_whitespace().collect::<Vec<_>>().windows(2)
+                .any(|pair| pair[0] == "-crf:v:0" && pair[1] == crf.to_string()), "{command}");
+        }
+        assert!(expand_playground_variants(&request(&["52"], &["27"])).unwrap_err().contains("0–51"));
+        assert!(expand_playground_variants(&request(&["20"], &["64"])).unwrap_err().contains("1–63"));
+        assert!(expand_playground_variants(&request(&["20"], &["0"])).unwrap_err().contains("1–63"));
     }
 
     #[test]

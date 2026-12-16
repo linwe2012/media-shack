@@ -37,7 +37,7 @@ use crate::backend::{
 };
 use crate::db::JobRowSummary;
 use crate::models::{
-    CompatOverrides, EncodeRecipe, JobProgressEvent, JobStatus, QueueTab, TabJobSummary, TabType,
+    CompatOverrides, EncodeRecipe, JobProgressEvent, JobStatus, QueueTab, TabJobSummary, TabType, VideoCodec,
 };
 
 fn tab_summary_changed(prev: Option<&TabJobSummary>, next: Option<&TabJobSummary>) -> bool {
@@ -739,6 +739,25 @@ impl MediaShackApp {
             InputState::new(window, cx).placeholder("Optional extra ffmpeg/encoder flags…")
         });
 
+        let playground_quality_inputs = [VideoCodec::Hevc, VideoCodec::Av1].map(|codec| {
+            let (baseline, sweep) = codec.playground_quality();
+            [
+                cx.new(|cx| InputState::new(window, cx).placeholder("CRF").default_value(baseline.to_string())),
+                cx.new(|cx| InputState::new(window, cx).placeholder("Comma-separated CRFs")
+                    .default_value(sweep.map(|v| v.to_string()).join(", "))),
+            ]
+        });
+        for (index, codec) in [VideoCodec::Hevc, VideoCodec::Av1].into_iter().enumerate() {
+            for sweep in [false, true] {
+                cx.subscribe(&playground_quality_inputs[index][usize::from(sweep)], move |this, input, ev: &InputEvent, cx| {
+                    if matches!(ev, InputEvent::Change) {
+                        this.playground_ui.update_quality_draft(codec, sweep, input.read(cx).value().to_string());
+                        cx.notify();
+                    }
+                }).detach();
+            }
+        }
+
         let organize_ui = OrganizeUiState::new(initial_similario, initial_custom_vocab, window, cx);
         let library_ui = LibraryUiState::new(window, cx);
 
@@ -1089,6 +1108,7 @@ impl MediaShackApp {
                 playground_picker_search_input,
                 playground_preset_name_input,
                 playground_preset_flags_input,
+                playground_quality_inputs,
             ),
         };
         app.load_persisted_queue_page_prefs();
