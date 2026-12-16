@@ -28,7 +28,7 @@ const fixture = (await readFile('stress/mock-tauri.js', 'utf8'))
     'j.source_path.toLowerCase().includes(query) && j.id !== window.retired,');
 const browser = await chromium.launch({ executablePath, headless: true });
 try {
-  for (const width of [1320, 860]) {
+  for (const width of (process.env.TEST_VIEWPORT ? [Number(process.env.TEST_VIEWPORT)] : [1320, 860])) {
     for (const scenario of ['empty last page', 'retired shift anchor', 'hard links']) {
       const aliases = scenario === 'hard links';
       const paged = scenario === 'empty last page';
