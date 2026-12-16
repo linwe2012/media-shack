@@ -69,16 +69,16 @@ impl Database {
                         COALESCE(
                             (SELECT pi.staged_path FROM publish_intents pi
                              WHERE pi.job_id = jobs.id
-                               AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
-                             ORDER BY pi.updated_at DESC LIMIT 1),
+                               AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review')
+                             ORDER BY pi.created_at DESC, pi.rowid DESC LIMIT 1),
                             (SELECT ja.partial_path FROM job_attempts ja
                              WHERE ja.job_id = jobs.id AND ja.status = 'encoded'
                              ORDER BY ja.started_at DESC LIMIT 1)
                         ) AS active_staged_path,
                         (SELECT pi.staged_size FROM publish_intents pi
                          WHERE pi.job_id = jobs.id
-                           AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
-                         ORDER BY pi.updated_at DESC LIMIT 1) AS active_staged_size,
+                           AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review')
+                         ORDER BY pi.created_at DESC, pi.rowid DESC LIMIT 1) AS active_staged_size,
                         min_savings_mb,
                         encode_elapsed_secs
                  FROM jobs WHERE queue_id = ?1 {filter} ORDER BY position ASC, created_at ASC, id ASC"
@@ -105,8 +105,8 @@ impl Database {
                         COALESCE(
                             (SELECT pi.staged_path FROM publish_intents pi
                              WHERE pi.job_id = jobs.id
-                               AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
-                             ORDER BY pi.updated_at DESC LIMIT 1),
+                               AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review')
+                             ORDER BY pi.created_at DESC, pi.rowid DESC LIMIT 1),
                             (SELECT ja.partial_path FROM job_attempts ja
                              WHERE ja.job_id = jobs.id AND ja.status IN ('encoded', 'canceled')
                                AND ja.partial_path IS NOT NULL
@@ -114,8 +114,8 @@ impl Database {
                         ) AS active_staged_path,
                         (SELECT pi.staged_size FROM publish_intents pi
                          WHERE pi.job_id = jobs.id
-                           AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
-                         ORDER BY pi.updated_at DESC LIMIT 1) AS active_staged_size,
+                           AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review')
+                         ORDER BY pi.created_at DESC, pi.rowid DESC LIMIT 1) AS active_staged_size,
                         min_savings_mb,
                         encode_elapsed_secs
                  FROM jobs
@@ -149,16 +149,16 @@ impl Database {
                         COALESCE(
                             (SELECT pi.staged_path FROM publish_intents pi
                              WHERE pi.job_id = jobs.id
-                               AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
-                             ORDER BY pi.updated_at DESC LIMIT 1),
+                               AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review')
+                             ORDER BY pi.created_at DESC, pi.rowid DESC LIMIT 1),
                             (SELECT ja.partial_path FROM job_attempts ja
                              WHERE ja.job_id = jobs.id AND ja.status = 'encoded'
                              ORDER BY ja.started_at DESC LIMIT 1)
                         ) AS active_staged_path,
                         (SELECT pi.staged_size FROM publish_intents pi
                          WHERE pi.job_id = jobs.id
-                           AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
-                         ORDER BY pi.updated_at DESC LIMIT 1) AS active_staged_size,
+                           AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review')
+                         ORDER BY pi.created_at DESC, pi.rowid DESC LIMIT 1) AS active_staged_size,
                         min_savings_mb,
                         encode_elapsed_secs
                  FROM jobs
@@ -222,16 +222,16 @@ impl Database {
                         COALESCE(
                             (SELECT pi.staged_path FROM publish_intents pi
                              WHERE pi.job_id = jobs.id
-                               AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
-                             ORDER BY pi.updated_at DESC LIMIT 1),
+                               AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review')
+                             ORDER BY pi.created_at DESC, pi.rowid DESC LIMIT 1),
                             (SELECT ja.partial_path FROM job_attempts ja
                              WHERE ja.job_id = jobs.id AND ja.status = 'encoded'
                              ORDER BY ja.started_at DESC LIMIT 1)
                         ) AS active_staged_path,
                         (SELECT pi.staged_size FROM publish_intents pi
                          WHERE pi.job_id = jobs.id
-                           AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
-                         ORDER BY pi.updated_at DESC LIMIT 1) AS active_staged_size,
+                           AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review')
+                         ORDER BY pi.created_at DESC, pi.rowid DESC LIMIT 1) AS active_staged_size,
                         min_savings_mb,
                         encode_elapsed_secs
                  FROM jobs
@@ -263,16 +263,16 @@ impl Database {
                         COALESCE(
                             (SELECT pi.staged_path FROM publish_intents pi
                              WHERE pi.job_id = jobs.id
-                               AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
-                             ORDER BY pi.updated_at DESC LIMIT 1),
+                               AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review')
+                             ORDER BY pi.created_at DESC, pi.rowid DESC LIMIT 1),
                             (SELECT ja.partial_path FROM job_attempts ja
                              WHERE ja.job_id = jobs.id AND ja.status = 'encoded'
                              ORDER BY ja.started_at DESC LIMIT 1)
                         ) AS active_staged_path,
                         (SELECT pi.staged_size FROM publish_intents pi
                          WHERE pi.job_id = jobs.id
-                           AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
-                         ORDER BY pi.updated_at DESC LIMIT 1) AS active_staged_size,
+                           AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review')
+                         ORDER BY pi.created_at DESC, pi.rowid DESC LIMIT 1) AS active_staged_size,
                         min_savings_mb,
                         encode_elapsed_secs
                  FROM jobs
@@ -454,16 +454,16 @@ impl Database {
                         COALESCE(
                             (SELECT pi.staged_path FROM publish_intents pi
                              WHERE pi.job_id = jobs.id
-                               AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
-                             ORDER BY pi.updated_at DESC LIMIT 1),
+                               AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review')
+                             ORDER BY pi.created_at DESC, pi.rowid DESC LIMIT 1),
                             (SELECT ja.partial_path FROM job_attempts ja
                              WHERE ja.job_id = jobs.id AND ja.status = 'encoded'
                              ORDER BY ja.started_at DESC LIMIT 1)
                         ) AS active_staged_path,
                         (SELECT pi.staged_size FROM publish_intents pi
                          WHERE pi.job_id = jobs.id
-                           AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
-                         ORDER BY pi.updated_at DESC LIMIT 1) AS active_staged_size,
+                           AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review')
+                         ORDER BY pi.created_at DESC, pi.rowid DESC LIMIT 1) AS active_staged_size,
                         min_savings_mb,
                         encode_elapsed_secs
                  FROM jobs ORDER BY queue_id ASC, position ASC",
@@ -500,16 +500,16 @@ impl Database {
                     COALESCE(
                         (SELECT pi.staged_path FROM publish_intents pi
                          WHERE pi.job_id = jobs.id
-                           AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
-                         ORDER BY pi.updated_at DESC LIMIT 1),
+                           AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review')
+                         ORDER BY pi.created_at DESC, pi.rowid DESC LIMIT 1),
                         (SELECT ja.partial_path FROM job_attempts ja
                          WHERE ja.job_id = jobs.id AND ja.status = 'encoded'
                          ORDER BY ja.started_at DESC LIMIT 1)
                     ) AS active_staged_path,
                     (SELECT pi.staged_size FROM publish_intents pi
                      WHERE pi.job_id = jobs.id
-                       AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
-                     ORDER BY pi.updated_at DESC LIMIT 1) AS active_staged_size,
+                       AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review')
+                     ORDER BY pi.created_at DESC, pi.rowid DESC LIMIT 1) AS active_staged_size,
                     min_savings_mb,
                     encode_elapsed_secs
              FROM jobs
@@ -583,7 +583,7 @@ impl Database {
                             OR (status = 'canceled' AND COALESCE(status_reason, '') != 'Not selected')
                             OR (status = 'needs_attention' AND (
                                 COALESCE(error_stage, '') IN ('encoding', 'verifying', 'publishing', 'confirm_replace')
-                                OR EXISTS (SELECT 1 FROM publish_intents pi WHERE pi.job_id = jobs.id AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation'))
+                                OR EXISTS (SELECT 1 FROM publish_intents pi WHERE pi.job_id = jobs.id AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review'))
                                 OR EXISTS (SELECT 1 FROM job_attempts ja WHERE ja.job_id = jobs.id AND ja.status = 'encoded' AND ja.partial_path IS NOT NULL)
                             ))
                         ) THEN 1 ELSE 0 END),
@@ -592,7 +592,7 @@ impl Database {
                             OR (status = 'canceled' AND COALESCE(status_reason, '') != 'Not selected')
                             OR (status = 'needs_attention' AND (
                                 COALESCE(error_stage, '') IN ('encoding', 'verifying', 'publishing', 'confirm_replace')
-                                OR EXISTS (SELECT 1 FROM publish_intents pi WHERE pi.job_id = jobs.id AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation'))
+                                OR EXISTS (SELECT 1 FROM publish_intents pi WHERE pi.job_id = jobs.id AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review'))
                                 OR EXISTS (SELECT 1 FROM job_attempts ja WHERE ja.job_id = jobs.id AND ja.status = 'encoded' AND ja.partial_path IS NOT NULL)
                             ))
                         ) THEN input_bytes ELSE 0 END), 0),
@@ -727,16 +727,16 @@ impl Database {
                         COALESCE(
                             (SELECT pi.staged_path FROM publish_intents pi
                              WHERE pi.job_id = jobs.id
-                               AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
-                             ORDER BY pi.updated_at DESC LIMIT 1),
+                               AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review')
+                             ORDER BY pi.created_at DESC, pi.rowid DESC LIMIT 1),
                             (SELECT ja.partial_path FROM job_attempts ja
                              WHERE ja.job_id = jobs.id AND ja.status = 'encoded'
                              ORDER BY ja.started_at DESC LIMIT 1)
                         ) AS active_staged_path,
                         (SELECT pi.staged_size FROM publish_intents pi
                          WHERE pi.job_id = jobs.id
-                           AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
-                         ORDER BY pi.updated_at DESC LIMIT 1) AS active_staged_size,
+                           AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review')
+                         ORDER BY pi.created_at DESC, pi.rowid DESC LIMIT 1) AS active_staged_size,
                         min_savings_mb,
                         encode_elapsed_secs
                  FROM jobs";
@@ -923,16 +923,16 @@ impl Database {
                         COALESCE(
                             (SELECT pi.staged_path FROM publish_intents pi
                              WHERE pi.job_id = jobs.id
-                               AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
-                             ORDER BY pi.updated_at DESC LIMIT 1),
+                               AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review')
+                             ORDER BY pi.created_at DESC, pi.rowid DESC LIMIT 1),
                             (SELECT ja.partial_path FROM job_attempts ja
                              WHERE ja.job_id = jobs.id AND ja.status = 'encoded'
                              ORDER BY ja.started_at DESC LIMIT 1)
                         ) AS active_staged_path,
                         (SELECT pi.staged_size FROM publish_intents pi
                          WHERE pi.job_id = jobs.id
-                           AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
-                         ORDER BY pi.updated_at DESC LIMIT 1) AS active_staged_size,
+                           AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review')
+                         ORDER BY pi.created_at DESC, pi.rowid DESC LIMIT 1) AS active_staged_size,
                         min_savings_mb,
                         encode_elapsed_secs
                  FROM jobs WHERE status IN ('encoding', 'verifying', 'publishing') ORDER BY queue_id ASC, position ASC",
@@ -973,16 +973,16 @@ impl Database {
                         COALESCE(
                             (SELECT pi.staged_path FROM publish_intents pi
                              WHERE pi.job_id = jobs.id
-                               AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
-                             ORDER BY pi.updated_at DESC LIMIT 1),
+                               AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review')
+                             ORDER BY pi.created_at DESC, pi.rowid DESC LIMIT 1),
                             (SELECT ja.partial_path FROM job_attempts ja
                              WHERE ja.job_id = jobs.id AND ja.status = 'encoded'
                              ORDER BY ja.started_at DESC LIMIT 1)
                         ) AS active_staged_path,
                         (SELECT pi.staged_size FROM publish_intents pi
                          WHERE pi.job_id = jobs.id
-                           AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
-                         ORDER BY pi.updated_at DESC LIMIT 1) AS active_staged_size,
+                           AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review')
+                         ORDER BY pi.created_at DESC, pi.rowid DESC LIMIT 1) AS active_staged_size,
                         min_savings_mb,
                         encode_elapsed_secs
                  FROM jobs WHERE id = ?1",
@@ -1034,16 +1034,16 @@ impl Database {
                         COALESCE(
                             (SELECT pi.staged_path FROM publish_intents pi
                              WHERE pi.job_id = jobs.id
-                               AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
-                             ORDER BY pi.updated_at DESC LIMIT 1),
+                               AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review')
+                             ORDER BY pi.created_at DESC, pi.rowid DESC LIMIT 1),
                             (SELECT ja.partial_path FROM job_attempts ja
                              WHERE ja.job_id = jobs.id AND ja.status = 'encoded'
                              ORDER BY ja.started_at DESC LIMIT 1)
                         ) AS active_staged_path,
                         (SELECT pi.staged_size FROM publish_intents pi
                          WHERE pi.job_id = jobs.id
-                           AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
-                         ORDER BY pi.updated_at DESC LIMIT 1) AS active_staged_size,
+                           AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review')
+                         ORDER BY pi.created_at DESC, pi.rowid DESC LIMIT 1) AS active_staged_size,
                         min_savings_mb,
                         encode_elapsed_secs
                  FROM jobs
@@ -1052,7 +1052,7 @@ impl Database {
                     OR id IN (
                         SELECT pi.job_id FROM publish_intents pi
                         WHERE pi.staged_path = ?1
-                          AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
+                          AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review')
                     )
                     OR id IN (
                         SELECT ja.job_id FROM job_attempts ja
@@ -1096,7 +1096,7 @@ impl Database {
                 UNION ALL
                 SELECT 1 FROM publish_intents
                  WHERE staged_path = ?1
-                   AND state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
+                   AND state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review')
                 UNION ALL
                 SELECT 1 FROM job_attempts
                  WHERE partial_path = ?1
@@ -1820,7 +1820,7 @@ impl Database {
                     "DELETE FROM jobs WHERE id = ?1 AND source_path = ?2
                        AND status = ?3 AND destination_path = ?4
                        AND NOT EXISTS (SELECT 1 FROM publish_intents pi WHERE pi.job_id = jobs.id
-                            AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation'))
+                            AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review'))
                        AND NOT EXISTS (SELECT 1 FROM job_attempts ja WHERE ja.job_id = jobs.id
                             AND ja.status = 'encoded')",
                 ).map_err(|e| e.to_string())?;
@@ -2029,7 +2029,7 @@ impl Database {
                             OR (status = 'canceled' AND COALESCE(status_reason, '') != 'Not selected')
                             OR (status = 'needs_attention' AND (
                                 COALESCE(error_stage, '') IN ('encoding', 'verifying', 'publishing', 'confirm_replace')
-                                OR EXISTS (SELECT 1 FROM publish_intents pi WHERE pi.job_id = jobs.id AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation'))
+                                OR EXISTS (SELECT 1 FROM publish_intents pi WHERE pi.job_id = jobs.id AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review'))
                                 OR EXISTS (SELECT 1 FROM job_attempts ja WHERE ja.job_id = jobs.id AND ja.status = 'encoded' AND ja.partial_path IS NOT NULL)
                             ))
                         ) THEN 1 ELSE 0 END AS is_queued,

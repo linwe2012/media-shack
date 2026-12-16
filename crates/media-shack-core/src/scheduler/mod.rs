@@ -396,7 +396,14 @@ impl Scheduler {
             // A pre-upgrade pending intent may have passed only the former
             // audio/container duration check. Never publish it on startup.
             if let Some(mut job) = self.db.get_job(&intent.job_id)? {
-                if crate::verify::needs_coverage(&job) {
+                if !intent.matches_job_attempt(&job)
+                    || self.db.get_latest_publish_intent_for_job(&job.id)?
+                        .is_none_or(|it| it.intent_id != intent.intent_id)
+                {
+                    self.db.update_publish_intent_state(&intent.intent_id, "superseded", None)?;
+                    continue;
+                }
+                if intent.state != "awaiting_exact_path_review" && crate::verify::needs_coverage(&job) {
                     self.db.update_publish_intent_state(&intent.intent_id, "needs_attention", None)?;
                     job.status = JobStatus::NeedsAttention;
                     job.error_stage = Some("publishing".into());
@@ -406,18 +413,20 @@ impl Scheduler {
                     self.db.upsert_job(&job)?;
                     continue;
                 }
+            } else {
+                // A removed job no longer authorizes an automatic disk mutation.
+                continue;
             }
 
             if intent.state == "awaiting_exact_path_review" {
                 if let Some(mut job) = self.db.get_job(&intent.job_id)? {
-                    if job.status == JobStatus::NeedsAttention
-                        && job.staged_path.as_deref() == Some(intent.staged_path.as_str())
-                    {
-                        continue;
-                    }
-                    if capture_file_identity(staged_p)
-                        .is_ok_and(|fp| publish_intent_matches(&fp, &intent))
-                    {
+                    if capture_file_identity(staged_p).is_ok_and(|fp| intent.matches_staged_file(&fp)) {
+                        if job.status == JobStatus::NeedsAttention
+                            && job.staged_path.as_deref() == Some(intent.staged_path.as_str())
+                        {
+                            continue;
+                        }
+                        job.current_attempt_id = Some(intent.attempt_id.clone());
                         job.status = JobStatus::NeedsAttention;
                         job.staged_path = Some(intent.staged_path.clone());
                         job.staged_bytes = Some(intent.staged_size);
@@ -467,7 +476,7 @@ impl Scheduler {
 
             if !handled && staged_p.exists() {
                 if let Ok(fp) = capture_file_identity(staged_p) {
-                    if publish_intent_matches(&fp, &intent) {
+                    if intent.matches_staged_file(&fp) {
                         match publish_staged_file(staged_p, final_p, true) {
                             PublishOutcome::Published => {
                                 let _ = self.db.update_publish_intent_state(
@@ -516,7 +525,7 @@ impl Scheduler {
                     job.status = JobStatus::NeedsAttention;
                     job.error_stage = Some("publishing".to_string());
                     job.error_message = Some(
-                        "Uncertain publication state across restart; staged output missing."
+                        "Staged file is missing or changed. Inspect it before retrying or re-encode to a new path."
                             .to_string(),
                     );
                     job.updated_at = Utc::now().timestamp();

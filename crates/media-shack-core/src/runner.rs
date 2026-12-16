@@ -669,7 +669,7 @@ pub fn run_ffmpeg_attempt_with_pid(
     if let Some((free_bytes, reserve_bytes)) = disk_crossed {
         // Remove positively identified app-owned partial file and staging dir
         let _ = std::fs::remove_file(params.partial_path);
-        let _ = std::fs::remove_dir_all(params.staging_dir);
+        let _ = std::fs::remove_dir(params.staging_dir);
         return EncodeRunOutcome::DiskReserveCrossed {
             free_bytes,
             reserve_bytes,
@@ -686,7 +686,7 @@ pub fn run_ffmpeg_attempt_with_pid(
             Some((p, len)) => (Some(p), Some(len)),
             None => {
                 let _ = std::fs::remove_file(params.partial_path);
-                let _ = std::fs::remove_dir_all(params.staging_dir);
+                let _ = std::fs::remove_dir(params.staging_dir);
                 (None, None)
             }
         };
@@ -701,7 +701,7 @@ pub fn run_ffmpeg_attempt_with_pid(
         early_abort_triggered.lock().ok().and_then(|g| *g)
     {
         let _ = std::fs::remove_file(params.partial_path);
-        let _ = std::fs::remove_dir_all(params.staging_dir);
+        let _ = std::fs::remove_dir(params.staging_dir);
         return EncodeRunOutcome::EarlyAbortedBelowSavings {
             progress_pct,
             est_savings_pct,
@@ -720,7 +720,7 @@ pub fn run_ffmpeg_attempt_with_pid(
         Some(st) => {
             let tail = summarize_ffmpeg_error(&diagnostics, st.code());
             let _ = std::fs::remove_file(params.partial_path);
-            let _ = std::fs::remove_dir_all(params.staging_dir);
+            let _ = std::fs::remove_dir(params.staging_dir);
             EncodeRunOutcome::Failed {
                 exit_code: st.code(),
                 error_message: tail,
@@ -729,7 +729,7 @@ pub fn run_ffmpeg_attempt_with_pid(
         }
         None => {
             let _ = std::fs::remove_file(params.partial_path);
-            let _ = std::fs::remove_dir_all(params.staging_dir);
+            let _ = std::fs::remove_dir(params.staging_dir);
             EncodeRunOutcome::Failed {
                 exit_code: None,
                 error_message: "FFmpeg process terminated unexpectedly".to_string(),

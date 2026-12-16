@@ -15,7 +15,7 @@ use crate::platform::common::{followed_file_id, FileStatIdentity};
 use crate::platform::{
     capture_file_identity, capture_file_stat_identity,
     capture_file_identity_with_sampled_blake3, destination_capabilities,
-    fault_tolerant_replace_file, move_to_recoverable_trash_verified, publish_staged_file,
+    move_to_recoverable_trash_verified, publish_staged_file,
     PublishOutcome,
 };
 use crate::scheduler::Scheduler;
@@ -28,7 +28,9 @@ fn recorded_staged_path(
     job: &JobRecord,
     intent: Option<&crate::db::PublishIntentRecord>,
 ) -> Option<String> {
-    job.staged_path.clone().or_else(|| intent.map(|i| i.staged_path.clone()))
+    intent.filter(|it| it.unresolved() && it.matches_job_attempt(job))
+        .map(|it| it.staged_path.clone())
+        .or_else(|| job.staged_path.clone())
 }
 
 /// Returns staging, destination capability, and publish-intent details for a job.
@@ -80,19 +82,45 @@ pub(crate) fn staged_output_info(
 /// file-manager path check, not to comparison/publication preflight.
 pub(crate) fn staged_path_for_reveal(db: &Database, job_id: &str) -> Result<Option<String>, String> {
     let job = db.get_job(job_id)?.ok_or("Job not found")?;
-    if job.staged_path.is_some() {
-        return Ok(job.staged_path);
-    }
-    Ok(db.get_latest_publish_intent_for_job(job_id)?.map(|i| i.staged_path))
+    let intent = db.get_latest_publish_intent_for_job(job_id)?;
+    Ok(recorded_staged_path(&job, intent.as_ref()))
 }
 
 fn cleanup_staging_dir(staged_p: &Path) {
-    if let Some(sd) = staged_p
-        .parent()
-        .filter(|p| p.to_string_lossy().contains(".ffq-staging"))
-    {
-        let _ = std::fs::remove_dir_all(sd);
+    // An attempt directory may contain unrelated files. Never recurse, even
+    // when a parent name happens to contain the app's staging prefix.
+    if let Some(dir) = staged_p.parent().filter(|dir| {
+        dir.file_name().is_some_and(|name| name == ".ffq-staging")
+            || dir.parent().and_then(Path::file_name).is_some_and(|name| name == ".ffq-staging")
+    }) {
+        let _ = std::fs::remove_dir(dir);
     }
+}
+
+fn verified_staged_file(
+    job: &JobRecord,
+    intent: Option<&crate::db::PublishIntentRecord>,
+    path: &Path,
+    check_copy: bool,
+) -> Result<SourceFingerprint, String> {
+    const RECOVERY: &str = "Reveal the staged output and restore the recorded file, or re-encode to a new path.";
+    let receipt = intent.filter(|it| {
+        it.unresolved() && it.matches_job_attempt(job) && Path::new(&it.staged_path) == path
+    }).ok_or_else(|| format!("No matching staged file record for this attempt. {RECOVERY}"))?;
+    let inspected = inspect_removal_target(job, path)?
+        .ok_or_else(|| format!("Staged file missing at '{}'. {RECOVERY}", path.display()))?;
+    let fp = if check_copy {
+        // Carry a sample across the private staging move. The replacement
+        // helper checks it again before changing the reviewed original.
+        capture_file_identity_with_sampled_blake3(path, None, None)?
+    } else {
+        capture_file_identity(path)?
+    };
+    if !receipt.matches_staged_file(&fp) || !stat_matches_fingerprint(&inspected, &fp) {
+        return Err(format!("Staged file at '{}' changed. {RECOVERY}", path.display()));
+    }
+    require_unchanged_removal_target(job, path, &inspected)?;
+    Ok(fp)
 }
 
 /// Resolves a single staged or needs-attention job publication outcome.
@@ -115,41 +143,37 @@ pub fn execute_single_job_resolution(
     }
 
     let staged_str = recorded_staged_path(&job, intent.as_ref());
-    if let Some(saved) = exact_path_review.filter(|_| action != "discard_staged") {
-        let stage = staged_str.as_deref().map(Path::new).ok_or("Missing reused encoded output.")?;
-        if job.status != JobStatus::NeedsAttention || stage != Path::new(&saved.staged_path) {
-            return Err("Reused output is no longer available for review.".to_string());
-        }
-        let actual = capture_file_identity(stage)?;
-        if saved.staged_file_id != actual.file_id || saved.staged_volume_id != actual.volume_id
-            || saved.staged_size != actual.size_bytes || saved.staged_head_hash.as_ref() != Some(&actual.head_hash)
-        {
-            return Err("Reused encoded output changed since staging. No original was replaced.".to_string());
-        }
+    if exact_path_review.is_some() && action != "discard_staged" && job.status != JobStatus::NeedsAttention {
+        return Err("Reused output is no longer available for review.".into());
+    }
+    if matches!(
+        job.status,
+        JobStatus::Probing | JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing
+    ) {
+        return Err("Cannot resolve output while the job is processing. Stop it first.".into());
     }
     if action == "discard_staged" {
-        if matches!(
-            job.status,
-            JobStatus::Probing | JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing
-        ) {
-            return Err("Cannot discard output while the job is processing.".to_string());
-        }
-        if let Some(ref sp_str) = staged_str {
-            remove_partial_output(&job, Path::new(sp_str), false, None)?;
-        }
-        if let Some(ref it) = intent {
-            sched.db.update_publish_intent_state(&it.intent_id, "discarded", None)?;
-        }
+        let path = staged_str.as_deref().map(Path::new)
+            .ok_or("No active staged file to discard. Refresh this tab.")?;
+        remove_partial_output(&sched.db, &job, path, false, None)?;
         job.status = JobStatus::Listed;
         job.staged_path = None;
         job.staged_bytes = None;
         job.output_bytes = None;
+        job.output_fingerprint = None;
+        job.full_decode_verified = false;
         job.error_stage = None;
         job.error_message = None;
         job.status_reason = Some("Staged output discarded; ready to re-encode".to_string());
         job.updated_at = Utc::now().timestamp();
         sched.db.upsert_job(&job)?;
         return Ok(job);
+    }
+    // Keep Both means keep the original, even for queues with automatic
+    // cleanup. Saving a reused copy elsewhere grants no deletion authority.
+    if action == "keep_both" || (exact_path_review.is_some() && action == "publish_no_replace") {
+        job.cleanup_policy = CleanupPolicy::KeepOriginals;
+        job.consent_id = None;
     }
     let tool_caps = sched.ensure_valid_tool_capabilities();
     let ffprobe_opt = tool_caps.as_ref().map(|c| PathBuf::from(&c.ffprobe_path));
@@ -205,10 +229,7 @@ pub fn execute_single_job_resolution(
             let staged_str =
                 staged_str.ok_or_else(|| "No staged output file found to move.".to_string())?;
             let staged_p = Path::new(&staged_str);
-            if !staged_p.is_file() {
-                return Err(format!("Staged output file missing: {staged_str}"));
-            }
-            let out_bytes = std::fs::metadata(staged_p).map(|m| m.len()).unwrap_or(0);
+            let out_bytes = verified_staged_file(&job, intent.as_ref(), staged_p, false)?.size_bytes;
             match publish_staged_file(staged_p, &final_dest, true) {
                 PublishOutcome::Published => {
                     if let Some(ref it) = intent {
@@ -243,13 +264,9 @@ pub fn execute_single_job_resolution(
             let staged_str = staged_str
                 .ok_or_else(|| "No staged output file found to replace with.".to_string())?;
             let staged_p = Path::new(&staged_str);
-            if !staged_p.is_file() {
-                return Err(format!("Staged output file missing: {staged_str}"));
-            }
             if exact_path_review.is_some_and(|saved| final_dest != Path::new(&saved.final_path)) {
                 return Err("Replacement destination differs from the recorded review. Use Keep Both to save elsewhere.".into());
             }
-            let out_bytes = std::fs::metadata(staged_p).map(|m| m.len()).unwrap_or(0);
             let src_p = Path::new(&job.source_path);
             let prefer_trash = if keep_original_backup {
                 false
@@ -270,22 +287,22 @@ pub fn execute_single_job_resolution(
                     }
                 }
             };
-            let src_fp_check = job
-                .source_fingerprint
-                .clone()
-                .or_else(|| capture_file_identity(src_p).ok());
-            if is_file_protected(&sched.db, Some(src_p), src_fp_check.as_ref())? {
+            let src_fp_check = verified_source_for_change(&job, src_p)?;
+            if is_file_protected(&sched.db, Some(src_p), Some(&src_fp_check))? {
                 return Err("Original source file is protected and cannot be replaced.".to_string());
             }
+            let stage_fp = verified_staged_file(&job, intent.as_ref(), staged_p, true)?;
+            let out_bytes = stage_fp.size_bytes;
+            require_unchanged_source(src_p, &src_fp_check)?;
             let bak_opt = crate::platform::fault_tolerant_replace_impl(
                 staged_p,
                 src_p,
                 &final_dest,
                 out_bytes,
-                src_fp_check.as_ref(),
+                Some(&src_fp_check),
                 prefer_trash,
                 keep_original_backup,
-                None,
+                Some(&stage_fp),
                 None,
                 exact_path_review.is_some(),
             )?;
@@ -501,74 +518,81 @@ pub fn execute_single_job_resolution(
         "keep_both" => {
             if let Some(ref sp_str) = staged_str {
                 let staged_p = Path::new(sp_str);
-                if staged_p.is_file() {
-                    let out_bytes = std::fs::metadata(staged_p).map(|m| m.len()).unwrap_or(0);
-                    let mut chosen = if video_review {
-                        final_dest.with_extension(job.recipe.container.ext())
-                    } else {
-                        final_dest.clone()
-                    };
-                    if chosen == Path::new(&job.source_path) || chosen.exists() {
-                        let parent = chosen
-                            .parent()
-                            .unwrap_or_else(|| Path::new("."))
-                            .to_path_buf();
-                        let stem = chosen
-                            .file_stem()
-                            .map(|s| s.to_string_lossy().to_string())
-                            .unwrap_or_else(|| "video".to_string());
-                        let ext = chosen
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .unwrap_or(job.recipe.container.ext());
-                        for n in 1u32..1000 {
-                            let cand = if n == 1 {
-                                parent.join(format!("{stem}.encoded.{ext}"))
-                            } else {
-                                parent.join(format!("{stem}.encoded ({n}).{ext}"))
-                            };
-                            if !cand.exists() && cand != Path::new(&job.source_path) {
-                                chosen = cand;
-                                break;
-                            }
+                let mut chosen = if video_review {
+                    final_dest.with_extension(job.recipe.container.ext())
+                } else {
+                    final_dest.clone()
+                };
+                if chosen == Path::new(&job.source_path) || chosen.exists() {
+                    let parent = chosen
+                        .parent()
+                        .unwrap_or_else(|| Path::new("."))
+                        .to_path_buf();
+                    let stem = chosen
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "video".to_string());
+                    let ext = chosen
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or(job.recipe.container.ext());
+                    for n in 1u32..1000 {
+                        let cand = if n == 1 {
+                            parent.join(format!("{stem}.encoded.{ext}"))
+                        } else {
+                            parent.join(format!("{stem}.encoded ({n}).{ext}"))
+                        };
+                        if !cand.exists() && cand != Path::new(&job.source_path) {
+                            chosen = cand;
+                            break;
                         }
                     }
-                    match publish_staged_file(staged_p, &chosen, true) {
-                        PublishOutcome::Published => {
-                            if let Some(ref it) = intent {
-                                let _ = sched.db.update_publish_intent_state(
-                                    &it.intent_id,
-                                    "published",
-                                    Some(&chosen.to_string_lossy()),
-                                );
-                            }
-                            cleanup_staging_dir(staged_p);
-                            sched.complete_published_job(
-                                &mut job,
-                                ffprobe_opt.as_deref(),
-                                ffmpeg_opt.as_deref(),
-                                &chosen,
-                                out_bytes,
-                                full_decode_verified,
-                                review_summary.unwrap_or_else(|| "Saved encoded copy alongside original".to_string()),
-                                "",
-                                false,
+                }
+                let out_bytes = verified_staged_file(&job, intent.as_ref(), staged_p, false)?.size_bytes;
+                match publish_staged_file(staged_p, &chosen, true) {
+                    PublishOutcome::Published => {
+                        if let Some(ref it) = intent {
+                            let _ = sched.db.update_publish_intent_state(
+                                &it.intent_id,
+                                "published",
+                                Some(&chosen.to_string_lossy()),
                             );
-                            return Ok(job);
                         }
-                        PublishOutcome::DestinationExists => {
-                            return Err("Could not find free filename; choose location manually."
-                                .to_string())
-                        }
-                        PublishOutcome::Error(e) => return Err(e),
+                        cleanup_staging_dir(staged_p);
+                        sched.complete_published_job(
+                            &mut job,
+                            ffprobe_opt.as_deref(),
+                            ffmpeg_opt.as_deref(),
+                            &chosen,
+                            out_bytes,
+                            full_decode_verified,
+                            review_summary.unwrap_or_else(|| "Saved encoded copy alongside original".to_string()),
+                            "",
+                            false,
+                        );
+                        return Ok(job);
                     }
+                    PublishOutcome::DestinationExists => {
+                        return Err("Could not find free filename; choose location manually."
+                            .to_string())
+                    }
+                    PublishOutcome::Error(e) => return Err(e),
                 }
             }
             if video_review {
                 return Err("Staged video recovery is missing. Nothing was published.".into());
             }
             if final_dest.is_file() {
-                let out_bytes = std::fs::metadata(&final_dest).map(|m| m.len()).unwrap_or(0);
+                // Keep Both also handles an already-published comparison.
+                // A missing stage alone never authorizes an arbitrary final.
+                let saved = job.output_fingerprint.as_ref().ok_or(
+                    "No verified encoded copy was recorded. Restore the staged file or re-encode.",
+                )?;
+                let live = capture_replace_identity(&final_dest, saved)?;
+                if !same_physical_file_identity(saved, &live) || !manual_content_matches(saved, &live) {
+                    return Err("Encoded copy changed. Restore it or re-encode to another path.".into());
+                }
+                let out_bytes = live.size_bytes;
                 sched.complete_published_job(
                     &mut job,
                     ffprobe_opt.as_deref(),
@@ -591,8 +615,13 @@ pub fn execute_single_job_resolution(
                     final_dest.display()
                 ));
             }
-            let out_bytes = std::fs::metadata(&final_dest).map(|m| m.len()).unwrap_or(0);
+            // A manually moved output retains the verified attempt only if
+            // the selected file is that output, not an unrelated occupant.
+            let live = capture_file_identity(&final_dest)?;
             if let Some(ref it) = intent {
+                if !it.matches_job_attempt(&job) || !it.matches_staged_file(&live) {
+                    return Err("Selected file doesn't match the verified attempt. Choose the moved file or re-encode to a new path.".into());
+                }
                 let _ = sched.db.update_publish_intent_state(
                     &it.intent_id,
                     "published",
@@ -604,8 +633,8 @@ pub fn execute_single_job_resolution(
                 ffprobe_opt.as_deref(),
                 ffmpeg_opt.as_deref(),
                 &final_dest,
-                out_bytes,
-                full_decode_verified,
+                live.size_bytes,
+                full_decode_verified && intent.is_some(),
                 "Finalized manually by user".to_string(),
                 "",
                 false,
@@ -1708,36 +1737,27 @@ fn require_unchanged_removal_target(
 }
 
 fn remove_partial_output(
+    db: &Database,
     job: &JobRecord,
     path: &Path,
     move_to_trash: bool,
     progress: Option<&RemovalTracker<'_>>,
 ) -> Result<(), String> {
-    if let Some(stat) = inspect_removal_target(job, path)? {
-        if let Some(p) = progress {
-            p.stage(if move_to_trash { "Moving partial output to Trash…" } else { "Deleting partial output…" });
-        }
-        let fingerprint = move_to_trash.then(|| capture_file_identity(path)).transpose()?;
-        if fingerprint.as_ref().is_some_and(|fp| !stat_matches_fingerprint(&stat, fp)) {
-            return Err("Partial output changed before deletion; nothing was deleted.".to_string());
-        }
-        require_unchanged_removal_target(job, path, &stat)?;
-        if let Some(fp) = fingerprint {
-            move_to_recoverable_trash_verified(path, &fp)?;
-        } else {
-            std::fs::remove_file(path)
-                .map_err(|e| format!("Failed deleting partial output {}: {e}", path.display()))?;
-        }
-        if let Some(parent) = path.parent().filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with(".ffq-staging"))
-        }) {
-            // A staging directory can contain other data. Only remove it if empty.
-            let _ = std::fs::remove_dir(parent);
-        }
+    if let Some(p) = progress {
+        p.stage(if move_to_trash { "Moving partial output to Trash…" } else { "Deleting partial output…" });
     }
-    Ok(())
+    let intent = db.get_latest_publish_intent_for_job(&job.id)?
+        .ok_or("No staged identity was saved. Inspect the file manually or re-encode to a new path.")?;
+    let fp = verified_staged_file(job, Some(&intent), path, false)?;
+    if move_to_trash {
+        move_to_recoverable_trash_verified(path, &fp)?;
+    } else {
+        std::fs::remove_file(path)
+            .map_err(|e| format!("Failed deleting partial output {}: {e}", path.display()))?;
+    }
+    cleanup_staging_dir(path);
+    db.update_publish_intent_state(&intent.intent_id, "discarded", None)
+        .map_err(|e| format!("Staged file removed, but its record could not be updated: {e}"))
 }
 
 fn verify_output_for_deletion(
@@ -1828,7 +1848,7 @@ pub(crate) fn delete_single_job_output_with_progress(
     // Case 1: Preserved partial file from a stopped/canceled encode.
     if let Some(staged_str) = job.staged_path.clone().filter(|s| !s.trim().is_empty()) {
         let staged_p = Path::new(&staged_str);
-        remove_partial_output(&job, staged_p, move_to_trash, progress)?;
+        remove_partial_output(db, &job, staged_p, move_to_trash, progress)?;
         job.staged_path = None;
         job.staged_bytes = None;
         job.status_reason = Some(

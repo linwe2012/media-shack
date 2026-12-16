@@ -542,7 +542,7 @@ impl Database {
                     staged_file_id, staged_size, final_path, state, staged_head_hash
              FROM publish_intents
              WHERE job_id = ?1
-             ORDER BY updated_at DESC
+             ORDER BY created_at DESC, rowid DESC
              LIMIT 1",
             params![job_id],
             |r| {
@@ -932,6 +932,35 @@ pub struct PublishIntentRecord {
     pub final_path: String,
     pub state: String,
     pub staged_head_hash: Option<String>,
+}
+
+impl PublishIntentRecord {
+    // A copied final output can have a new ID. A file still occupying the
+    // staged path cannot: the saved size and head are not substitutes for it.
+    pub(crate) fn matches_staged_file(&self, fp: &crate::models::SourceFingerprint) -> bool {
+        !self.staged_file_id.is_empty()
+            && !self.staged_volume_id.is_empty()
+            && self.staged_file_id == fp.file_id
+            && self.staged_volume_id == fp.volume_id
+            && self.staged_size == fp.size_bytes
+            && match self.staged_head_hash.as_deref() {
+                Some(hash) => !hash.is_empty() && hash == fp.head_hash,
+                None => self.state != "awaiting_exact_path_review",
+            }
+    }
+
+    pub(crate) fn matches_job_attempt(&self, job: &crate::models::JobRecord) -> bool {
+        self.job_id == job.id
+            && !self.attempt_id.is_empty()
+            && job.current_attempt_id.as_ref().is_none_or(|id| id == &self.attempt_id)
+    }
+
+    pub(crate) fn unresolved(&self) -> bool {
+        matches!(self.state.as_str(),
+            "pending" | "failed" | "needs_attention" | "awaiting_confirmation"
+                | "awaiting_exact_path_review" | "uncertain"
+        )
+    }
 }
 
 #[derive(Debug, Clone)]

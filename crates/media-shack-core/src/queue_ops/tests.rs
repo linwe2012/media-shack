@@ -464,6 +464,179 @@ fn staged_discard_rejects_live_encodes_and_original_aliases() {
     assert_eq!(std::fs::read(&job.source_path).unwrap(), original);
 }
 
+fn staged_attempt_fixture(
+    db: &Database,
+    dir: &Path,
+    queue: &QueueTab,
+    name: &str,
+) -> (JobRecord, PathBuf, PathBuf) {
+    let mut job = seed_job(db, dir, &queue.id, &format!("{name}.mp4"), JobStatus::NeedsAttention);
+    job.source_fingerprint = Some(capture_file_identity(Path::new(&job.source_path)).unwrap());
+    let attempt = Uuid::new_v4().to_string();
+    let folder = dir.join(".ffq-staging").join(&attempt);
+    std::fs::create_dir_all(&folder).unwrap();
+    let stage = folder.join("output.ffq-part");
+    let neighbor = folder.join("unrelated.txt");
+    std::fs::write(&stage, b"verified output").unwrap();
+    std::fs::write(&neighbor, b"keep me").unwrap();
+    let fp = capture_file_identity(&stage).unwrap();
+    job.current_attempt_id = Some(attempt.clone());
+    job.full_decode_verified = true;
+    db.upsert_job(&job).unwrap();
+    db.record_attempt_start(&attempt, &job.id, &queue.id, &folder.to_string_lossy(), &stage.to_string_lossy()).unwrap();
+    db.record_attempt_finish(&attempt, Some(0), "encoded").unwrap();
+    db.save_publish_intent_with_hash(
+        &job.id, &job.id, &attempt, &stage.to_string_lossy(), &fp.volume_id, &fp.file_id,
+        fp.size_bytes, &job.destination_path, Some(&fp.head_hash),
+    ).unwrap();
+    db.update_publish_intent_state(&job.id, "needs_attention", None).unwrap();
+    (job, stage, neighbor)
+}
+
+#[test]
+fn staged_resolution_rejects_a_substitute_wrong_attempt_or_missing_receipt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let service = crate::AppService::new_for_test(dir.to_owned()).unwrap();
+    let db = &service.scheduler.db;
+    let queue = seed_queue(db, dir);
+    for case in ["new_id", "rewritten", "wrong_attempt", "no_receipt", "missing"] {
+        let (mut job, stage, neighbor) = staged_attempt_fixture(db, dir, &queue, case);
+        let source = std::fs::read(&job.source_path).unwrap();
+        match case {
+            "new_id" => {
+                // Identical bytes and head, but a different file at the same path.
+                std::fs::rename(&stage, stage.with_extension("saved")).unwrap();
+                std::fs::write(&stage, b"verified output").unwrap();
+            }
+            "rewritten" => std::fs::write(&stage, b"changed! output").unwrap(),
+            "wrong_attempt" => {
+                job.current_attempt_id = Some(Uuid::new_v4().to_string());
+                db.upsert_job(&job).unwrap();
+            }
+            "no_receipt" => {
+                db.conn.lock().unwrap().execute(
+                    "DELETE FROM publish_intents WHERE job_id = ?1", [&job.id],
+                ).unwrap();
+            }
+            "missing" => {
+                std::fs::rename(&stage, stage.with_extension("saved")).unwrap();
+                std::fs::write(&job.destination_path, b"not a verified output").unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let before = std::fs::read(&stage).ok();
+        let destination = std::fs::read(&job.destination_path).ok();
+        for action in ["discard_staged", "publish_no_replace", "keep_both", "fault_tolerant_replace"] {
+            let result = service.resolve_staged_publish(&job.id, action, None, true);
+            assert!(result.is_err(), "{case}: {action} should have refused the request");
+            assert_eq!(std::fs::read(&job.source_path).unwrap(), source);
+            assert_eq!(std::fs::read(&stage).ok(), before);
+            assert_eq!(std::fs::read(&job.destination_path).ok(), destination);
+            assert_eq!(std::fs::read(&neighbor).unwrap(), b"keep me");
+            assert_eq!(db.get_job(&job.id).unwrap().unwrap().status, JobStatus::NeedsAttention);
+        }
+        let results = service.delete_job_outputs(std::slice::from_ref(&job.id), false).unwrap();
+        assert!(results[0].1.is_err(), "{case}: {results:?}");
+        assert_eq!(std::fs::read(&stage).ok(), before);
+        if let Some(it) = db.get_latest_publish_intent_for_job(&job.id).unwrap() {
+            assert_eq!(it.state, "needs_attention");
+        }
+    }
+}
+
+#[test]
+fn staged_restart_and_manual_completion_do_not_bless_a_substitute() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let service = crate::AppService::new_for_test(dir.to_owned()).unwrap();
+    let db = &service.scheduler.db;
+    let queue = seed_queue(db, dir);
+    let (job, stage, neighbor) = staged_attempt_fixture(db, dir, &queue, "restart");
+    db.update_publish_intent_state(&job.id, "pending", None).unwrap();
+    let saved = stage.with_extension("recorded");
+    std::fs::rename(&stage, &saved).unwrap();
+    std::fs::write(&stage, b"verified output").unwrap();
+    service.scheduler.reconcile_on_launch().unwrap();
+    assert!(!Path::new(&job.destination_path).exists());
+    assert!(stage.exists() && saved.exists() && neighbor.exists());
+    assert_eq!(db.get_job(&job.id).unwrap().unwrap().status, JobStatus::NeedsAttention);
+    std::fs::write(&job.destination_path, b"verified output").unwrap();
+    assert!(service.resolve_staged_publish(&job.id, "mark_completed_manual", None, true).is_err());
+    let restored = service.resolve_staged_publish(
+        &job.id, "mark_completed_manual", saved.to_str(), true,
+    ).unwrap();
+    assert_eq!(restored.status, JobStatus::Completed);
+    assert!(stage.exists() && saved.exists() && neighbor.exists());
+}
+
+#[test]
+fn staged_exact_path_review_checks_source_and_stage_and_keeps_the_backup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let service = crate::AppService::new_for_test(dir.to_owned()).unwrap();
+    let db = &service.scheduler.db;
+    let queue = seed_queue(db, dir);
+    let (mut job, stage, neighbor) = staged_attempt_fixture(db, dir, &queue, "exact");
+    job.destination_path = job.source_path.clone();
+    job.output_mode = OutputMode::ReplaceOriginal;
+    db.upsert_job(&job).unwrap();
+    db.update_publish_intent_state(&job.id, "awaiting_exact_path_review", Some(&job.source_path)).unwrap();
+    let source = Path::new(&job.source_path);
+    let original = std::fs::read(source).unwrap();
+    let staged = std::fs::read(&stage).unwrap();
+    let replace = || service.resolve_staged_publish(&job.id, "fault_tolerant_replace", None, true);
+    for path in [source, stage.as_path()] {
+        let saved = path.with_extension("saved");
+        std::fs::rename(path, &saved).unwrap();
+        std::fs::copy(&saved, path).unwrap();
+        assert!(replace().is_err());
+        assert_eq!(std::fs::read(source).unwrap(), original);
+        assert_eq!(std::fs::read(&stage).unwrap(), staged);
+        std::fs::remove_file(path).unwrap();
+        std::fs::rename(&saved, path).unwrap();
+    }
+    let result = replace().unwrap();
+    assert_eq!(result.status, JobStatus::Completed);
+    assert_eq!(std::fs::read(source).unwrap(), staged);
+    assert!(!stage.exists());
+    assert_eq!(std::fs::read(neighbor).unwrap(), b"keep me");
+    assert!(std::fs::read_dir(dir).unwrap().flatten().any(|entry| {
+        entry.file_name().to_string_lossy().contains(".orig")
+            && std::fs::read(entry.path()).is_ok_and(|bytes| bytes == original)
+    }));
+}
+
+#[test]
+fn staged_resolution_only_removes_the_verified_attempt_not_its_neighbors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let service = crate::AppService::new_for_test(dir.to_owned()).unwrap();
+    let db = &service.scheduler.db;
+    let queue = seed_queue(db, dir);
+    for action in ["discard_staged", "publish_no_replace", "keep_both", "delete_output"] {
+        let (job, stage, neighbor) = staged_attempt_fixture(db, dir, &queue, action);
+        let original = std::fs::read(&job.source_path).unwrap();
+        if action == "delete_output" {
+            let results = service.delete_job_outputs(std::slice::from_ref(&job.id), false).unwrap();
+            assert!(results[0].1.is_ok(), "{results:?}");
+        } else {
+            let result = service.resolve_staged_publish(&job.id, action, None, true).unwrap();
+            if action != "discard_staged" {
+                assert_eq!(result.status, JobStatus::Completed);
+                assert_eq!(std::fs::read(result.destination_path).unwrap(), b"verified output");
+            }
+        }
+        assert!(!stage.exists());
+        assert_eq!(std::fs::read(&neighbor).unwrap(), b"keep me");
+        assert_eq!(std::fs::read(&job.source_path).unwrap(), original);
+        // A retired receipt is not authority to act on a future occupant.
+        std::fs::write(&stage, b"someone else's file").unwrap();
+        assert!(service.resolve_staged_publish(&job.id, "discard_staged", None, true).is_err());
+        assert_eq!(std::fs::read(&stage).unwrap(), b"someone else's file");
+    }
+}
+
 #[test]
 fn staged_comparison_and_reveal_do_not_need_a_writable_destination() {
     let dir = tempfile::tempdir().unwrap();

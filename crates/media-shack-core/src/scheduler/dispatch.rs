@@ -1024,7 +1024,7 @@ impl Scheduler {
         let Some(ref src_probe) = job.probe else {
             self.unregister_job_controls(&job.id);
             let _ = std::fs::remove_file(partial_path);
-            let _ = std::fs::remove_dir_all(staging_dir);
+            let _ = std::fs::remove_dir(staging_dir);
             self.mark_job_failed(
                 queue,
                 job,
@@ -1037,7 +1037,7 @@ impl Scheduler {
         let Some(ref plan) = job.plan else {
             self.unregister_job_controls(&job.id);
             let _ = std::fs::remove_file(partial_path);
-            let _ = std::fs::remove_dir_all(staging_dir);
+            let _ = std::fs::remove_dir(staging_dir);
             self.mark_job_failed(queue, job, "verifying", "Missing track plan", diagnostics);
             return;
         };
@@ -1091,7 +1091,7 @@ impl Scheduler {
             job.full_decode_verified = false;
             job.cleanup_outcome = CleanupOutcome::Kept;
             let _ = std::fs::remove_file(partial_path);
-            let _ = std::fs::remove_dir_all(staging_dir);
+            let _ = std::fs::remove_dir(staging_dir);
             self.mark_job_failed(
                 queue,
                 job,
@@ -1114,7 +1114,7 @@ impl Scheduler {
             let mb_failed = min_saved_bytes > 0 && actual_saved_bytes < min_saved_bytes;
             if pct_failed || mb_failed {
                 let _ = std::fs::remove_file(partial_path);
-                let _ = std::fs::remove_dir_all(staging_dir);
+                let _ = std::fs::remove_dir(staging_dir);
                 job.status = JobStatus::BelowSavingsTarget;
                 job.output_bytes = Some(report.output_bytes);
                 job.status_reason = Some(if job.min_savings_mb > 0.0 {
@@ -1340,7 +1340,7 @@ impl Scheduler {
                     let _ = self
                         .db
                         .update_publish_intent_state(intent_id, "published", None);
-                    let _ = std::fs::remove_dir_all(staging_dir);
+                    let _ = std::fs::remove_dir(staging_dir);
                     job.status = JobStatus::NeedsAttention;
                     job.output_bytes = Some(output_bytes);
                     job.output_fingerprint = capture_file_identity_with_blake3(final_dest).ok();
@@ -1485,7 +1485,7 @@ impl Scheduler {
                     let _ = self
                         .db
                         .update_publish_intent_state(intent_id, "published", None);
-                    let _ = std::fs::remove_dir_all(staging_dir);
+                    let _ = std::fs::remove_dir(staging_dir);
                     self.complete_published_job(
                         job,
                         ffprobe_path,
@@ -1558,7 +1558,7 @@ impl Scheduler {
                 let _ = self
                     .db
                     .update_publish_intent_state(intent_id, "published", None);
-                let _ = std::fs::remove_dir_all(staging_dir);
+                let _ = std::fs::remove_dir(staging_dir);
                 self.complete_published_job(
                     job,
                     ffprobe_path,
@@ -2197,13 +2197,15 @@ impl Scheduler {
         if std::fs::create_dir_all(&staging_dir).is_err()
             || std::fs::copy(encoded_file, &partial_path).is_err()
         {
-            let _ = std::fs::remove_dir_all(&staging_dir);
+            let _ = std::fs::remove_file(&partial_path);
+            let _ = std::fs::remove_dir(&staging_dir);
             self.release_preflight_claim(job);
             return false;
         }
 
         let Ok(staged_fp) = capture_file_identity(&partial_path) else {
-            let _ = std::fs::remove_dir_all(&staging_dir);
+            let _ = std::fs::remove_file(&partial_path);
+            let _ = std::fs::remove_dir(&staging_dir);
             self.release_preflight_claim(job);
             return false;
         };
@@ -2228,7 +2230,8 @@ impl Scheduler {
             )
             .is_err()
         {
-            let _ = std::fs::remove_dir_all(&staging_dir);
+            let _ = std::fs::remove_file(&partial_path);
+            let _ = std::fs::remove_dir(&staging_dir);
             self.release_preflight_claim(job);
             return false;
         }
@@ -2240,6 +2243,7 @@ impl Scheduler {
         {
             job.cleanup_policy = CleanupPolicy::ReviewAfterCompletion;
         }
+        job.current_attempt_id = Some(attempt_id);
         job.status = JobStatus::Publishing;
         job.encode_elapsed_secs = Some(0.0);
         job.updated_at = Utc::now().timestamp();
