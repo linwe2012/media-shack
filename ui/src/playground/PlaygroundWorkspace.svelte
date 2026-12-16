@@ -6,11 +6,12 @@
   import SegmentedControl from "../components/SegmentedControl.svelte";
   import { formatBytes } from "../format-media";
   import {
+    buildCodecMatrices, matrixSetting, matrixSettingOptions, matrixSize,
+    type MatrixCodec, type MatrixSettingDraft, type MatrixSettingKind, type MatrixSettingsDraft,
+  } from "./matrix-settings";
+  import {
     BUILTIN_PLAYGROUND_PRESETS,
-    MAX_AXES,
     setPlaygroundResultRetention,
-    axisOptions,
-    parseAxisValues,
     beginPlaygroundRequest,
     finishPlaygroundRequest,
     addPlaygroundSources,
@@ -19,7 +20,6 @@
     previewUrlForRelPath,
     removePlaygroundSource,
     setActivePlaygroundSource,
-    type PlaygroundAxisKind,
     type PlaygroundPresetItem,
     type PlaygroundRunMode,
     type PlaygroundRunRequest,
@@ -79,14 +79,12 @@
     "builtin-av1-balanced",
   ]);
 
-  // Bounded parameter sweep (one to four axes)
-  type AxisInput = { kind: PlaygroundAxisKind; input: string };
   let base = $state<EncodeRecipe>(makeDefaultRecipe());
   let baseId = $state("default");
-  let axes = $state<AxisInput[]>([
-    { kind: "crf", input: "18, 22, 26" },
-    { kind: "effort", input: "medium, slow" },
-  ]);
+  let fixedCodec = $state<MatrixCodec>("hevc");
+  let sweepCodecs = $state<MatrixCodec[]>(["hevc", "av1"]);
+  let codecParameterized = $state(false);
+  let settingDrafts = $state<MatrixSettingsDraft>({});
 
   // Gallery playback, seekbar & delta state
   type GalleryViewMode = "outputs" | "delta_rgb" | "delta_heatmap";
@@ -187,78 +185,40 @@
 
   const selectedPresets = $derived(allAvailablePresets.filter((p) => selectedPresetIds.includes(p.id)));
   const bases = $derived(allAvailablePresets.filter((preset) => preset.recipe.family !== "remux"));
-  const baseEfforts = $derived(axisOptions(base.codec, false).find((a) => a.kind === "effort")!.quickValues);
-  const selectedAxes = $derived(axes.map(({ kind, input }) => ({ kind, values: parseAxisValues(input) })));
-  const estimatedCount = $derived(runMode === "presets" ? selectedPresets.length :
-    selectedAxes.reduce((n, axis) => n * axis.values.length, 1));
+  const enabledCodecs = $derived<MatrixCodec[]>(codecParameterized ? sweepCodecs : [fixedCodec]);
+  const codecMatrices = $derived(buildCodecMatrices(base, enabledCodecs, settingDrafts));
+  const estimatedCount = $derived(runMode === "presets" ? selectedPresets.length : matrixSize(codecMatrices));
   const batchCount = $derived(estimatedCount * sourcePaths.length);
   const perClipError = $derived.by(() => {
     if (runMode === "presets" && selectedPresets.length !== selectedPresetIds.length) return "A preset is no longer available. Select presets again.";
-    if (estimatedCount === 0) return runMode === "presets" ? "Select a preset." : "Enter values for every parameter.";
+    if (runMode === "presets") return estimatedCount ? "" : "Select a preset.";
+    if (!enabledCodecs.length) return "Select at least one encoder.";
+    if (codecMatrices.some((group) => group.axes.some((axis) => !axis.values.length))) return "Enter values for every parameterized setting.";
     if (!Number.isSafeInteger(estimatedCount)) return "The variant count cannot be represented.";
-    if (runMode !== "matrix") return "";
     if (baseId !== "default" && !bases.some((b) => b.id === baseId)) return "Choose an available base preset.";
-    if (!baseEfforts.includes(base.effort)) return "Choose an effort supported by this encoder.";
-    if (!Number.isInteger(base.crf) || base.crf < 0 || base.crf > (base.codec === "hevc" ? 51 : 63)) return "Choose a valid base CRF.";
-    const grain = selectedAxes.find((axis) => axis.kind === "film_grain");
-    const denoise = selectedAxes.find((axis) => axis.kind === "denoise_filter");
-    if (selectedAxes.some((a) => a.kind === "grain_denoise")
-      && ((grain ? grain.values.some((v) => !(Number(v) > 0)) : !base.film_grain)
-        || (denoise ? denoise.values.some((v) => v !== "off") : base.denoise_filter !== "off"))) {
-      return "AV1 grain denoise needs nonzero film grain and the separate denoise filter off.";
-    }
     return "";
   });
   const batchError = $derived(!Number.isSafeInteger(batchCount) ? "The total output count cannot be represented." : "");
-
-  function newAxis(kind: PlaygroundAxisKind, codec = base.codec): AxisInput {
-    const option = axisOptions(codec, false).find((a) => a.kind === kind)!;
-    return { kind, input: option.defaultValues.join(", ") };
-  }
-
-  function availableAt(index: number) {
-    const others = axes.filter((_, i) => i !== index);
-    return axisOptions(base.codec, others.some((a) => a.kind === "codec")).filter((option) => {
-      if (others.some((a) => a.kind === option.kind)) return false;
-      if (option.kind !== "codec") return true;
-      const shared = axisOptions(base.codec, true);
-      return others.every((axis) => shared.some((item) => item.kind === axis.kind));
-    });
-  }
-
-  function addAxis(): void {
-    if (axes.length >= MAX_AXES) return;
-    const available = availableAt(axes.length);
-    const option = available.find((item) => item.kind === "ten_bit") ?? available[0];
-    if (option) axes = [...axes, newAxis(option.kind)];
-  }
 
   function chooseBase(id: string): void {
     const preset = bases.find((item) => item.id === id);
     if (!preset && id !== "default") return;
     baseId = id;
-    const next = preset ? structuredClone($state.snapshot(preset.recipe)) : makeDefaultRecipe();
-    if (base.codec !== next.codec) adaptAxes(next.codec);
-    base = next;
+    base = preset ? structuredClone($state.snapshot(preset.recipe)) : makeDefaultRecipe();
+    fixedCodec = base.codec;
+    // A newly chosen preset explicitly starts a new recipe draft.
+    settingDrafts = {};
   }
 
-  function adaptAxes(codec: EncodeRecipe["codec"]): void {
-    const valid = axisOptions(codec, false);
-    axes = axes.map((axis) => {
-      if (axis.kind === "effort") return newAxis("effort", codec);
-      if (valid.some((item) => item.kind === axis.kind)) return axis;
-      // Never silently replace a codec-specific sweep with another experiment.
-      return null;
-    }).filter((a): a is AxisInput => a !== null);
-    if (!axes.length) axes = [newAxis("crf", codec)];
+  function editMatrixSetting(codec: MatrixCodec, kind: MatrixSettingKind, changes: Partial<MatrixSettingDraft>) {
+    settingDrafts = {
+      ...settingDrafts,
+      [codec]: { ...settingDrafts[codec], [kind]: { ...matrixSetting(base, codec, kind, settingDrafts), ...changes } },
+    };
   }
 
-  function onBaseCodecChange(codec: EncodeRecipe["codec"]): void {
-    if (base.codec === codec) return;
-    adaptAxes(codec);
-    base = { ...base, codec, effort: codec === "hevc" ? "slow" : "5",
-      aq_mode: codec === "hevc" ? 2 : null, tune: null, hevc_denoise: null,
-      film_grain: null, film_grain_denoise: false, is_custom: true };
+  function toggleSweepCodec(codec: MatrixCodec) {
+    sweepCodecs = sweepCodecs.includes(codec) ? sweepCodecs.filter((item) => item !== codec) : [...sweepCodecs, codec];
   }
 
   const origSampleUrl = $derived(previewUrlForRelPath(session?.original_sample_rel_path));
@@ -682,17 +642,10 @@
     }
   }
 
-  function toggleAxisChip(index: number, val: string): void {
-    const current = selectedAxes[index].values;
-    axes[index].input = (current.includes(val)
-      ? current.filter((x) => x !== val) : [...current, val]).join(", ");
-  }
-
   async function startPlaygroundRun(all = false): Promise<void> {
     if (!hooks || busy || perClipError || (all && batchError) || !selectedSourcePath || sourceError) return;
     const paths = all ? [...sourcePaths] : [selectedSourcePath];
     setPlaygroundResultRetention(paths.length);
-    const sweep = runMode === "matrix" ? selectedAxes : [];
     // Snapshot every nested recipe field, all values, and the ordered source
     // set once. Editing controls during a run only changes the next experiment.
     const template: PlaygroundRunRequest = {
@@ -702,8 +655,9 @@
       mode: runMode,
       base_recipe: base,
       presets: runMode === "presets" ? selectedPresets : [],
-      axis_a: sweep[0] ?? null, axis_b: sweep[1] ?? null,
-      extra_axes: sweep.slice(2), batch_source_paths: paths,
+      axis_a: null, axis_b: null, extra_axes: [],
+      codec_matrices: runMode === "matrix" ? codecMatrices : [],
+      batch_source_paths: paths,
     };
     const frozen = $state.snapshot(template);
     activeRunOwner = playgroundWorkspaceState.ownerId;
@@ -1462,81 +1416,65 @@
               {/each}
             </select>
           </label>
-          <div class="pg-field">
-            <span class="pg-label">Base Codec</span>
-            <SegmentedControl
-              size="sm"
-              ariaLabel="Base Codec"
-              options={[
-                { value: "hevc", label: "HEVC" },
-                { value: "av1", label: "AV1" },
-              ]}
-              value={base.codec}
-              onchange={onBaseCodecChange}
-            />
-          </div>
-          <label class="pg-field pg-num-field">
-            <span class="pg-label">Base CRF</span>
-            <input type="number" class="pg-input tabular-nums" min="0" max={base.codec === "hevc" ? 51 : 63} bind:value={base.crf} />
-          </label>
-          <label class="pg-field" style="min-width:110px;">
-            <span class="pg-label">Base Effort</span>
-            <select class="pg-select" data-playground-select aria-label="Base effort" bind:value={base.effort}>
-              {#each baseEfforts as effort (effort)}
-                <option value={effort}>{effort}</option>
-              {/each}
+          <label class="pg-field">
+            <span class="pg-label">Codec</span>
+            <select class="pg-select" data-playground-select aria-label="Codec mode"
+              value={codecParameterized ? "parameterized" : "fixed"}
+              onchange={(e) => { codecParameterized = e.currentTarget.value === "parameterized"; }}>
+              <option value="fixed">Fixed</option>
+              <option value="parameterized">Parameterized</option>
             </select>
           </label>
-          <div class="pg-field">
-            <span class="pg-label">Bit Depth</span>
-            <SegmentedControl
-              size="sm"
-              ariaLabel="Base Bit Depth"
-              options={[
-                { value: "10", label: "10-bit" },
-                { value: "8", label: "8-bit" },
-              ]}
-              value={base.ten_bit ? "10" : "8"}
-              onchange={(v) => { base.ten_bit = v === "10"; }}
-            />
-          </div>
-          {#if axes.length < MAX_AXES}
-            <button type="button" class="btn btn-sm btn-secondary" onclick={addAxis}>+ Add parameter</button>
+          {#if codecParameterized}
+            <div class="pg-field" role="group" aria-label="Encoders to compare">
+              <span class="pg-label">Encoders to compare</span>
+              {#each (["hevc", "av1"] as const) as codec (codec)}
+                <label><input type="checkbox" checked={sweepCodecs.includes(codec)} onchange={() => toggleSweepCodec(codec)} />
+                  {codec.toUpperCase()}</label>
+              {/each}
+            </div>
+          {:else}
+            <label class="pg-field">
+              <span class="pg-label">Encoder</span>
+              <select class="pg-select" data-playground-select aria-label="Fixed encoder"
+                value={fixedCodec} onchange={(e) => { fixedCodec = e.currentTarget.value as MatrixCodec; }}>
+                <option value="hevc">HEVC</option>
+                <option value="av1">AV1</option>
+              </select>
+            </label>
           {/if}
         </div>
-
-        <div class="pg-axes-grid">
-          {#each axes as axis, i}
-            {@const letter = "ABCD"[i]}
-            {@const choices = availableAt(i)}
-            {@const meta = choices.find((item) => item.kind === axis.kind)}
-            <div class="pg-axis-box">
-              <div class="pg-axis-head">
-                <span class="pg-label">Axis {letter}</span>
-                <select class="pg-select pg-select-sm" data-playground-select aria-label={"Axis " + letter + " parameter"}
-                  value={axis.kind} onchange={(e) => axes[i] = newAxis(e.currentTarget.value as PlaygroundAxisKind)}>
-                  {#each choices as choice (choice.kind)}
-                    <option value={choice.kind}>{choice.label}</option>
-                  {/each}
-                </select>
-                {#if axes.length > 1}
-                  <button type="button" class="btn btn-sm btn-ghost" aria-label={"Remove Axis " + letter}
-                    title="Remove parameter" onclick={() => axes = axes.filter((_, index) => index !== i)}>×</button>
-                {/if}
-              </div>
-              <input type="text" class="pg-input" bind:value={axis.input} placeholder="Comma-separated values…"
-                aria-label={"Axis " + letter + " values"} />
-              <div class="pg-quick-chips">
-                {#each meta?.quickValues ?? [] as val (val)}
-                  {@const on = selectedAxes[i].values.includes(val)}
-                  <button type="button" class="pg-chip pg-chip-sm" class:active={on} aria-pressed={on}
-                    onclick={() => toggleAxisChip(i, val)}>{val}</button>
-                {/each}
-              </div>
-              <small class="muted">{meta?.hint}</small>
+        {#each enabledCodecs as codec (codec)}
+          <div class="pg-matrix-setting-group">
+            <h4>{codec.toUpperCase()} settings</h4>
+            <div class="pg-axes-grid">
+              {#each matrixSettingOptions(codec) as option (option.kind)}
+                {@const draft = matrixSetting(base, codec, option.kind, settingDrafts)}
+                {@const name = codec.toUpperCase() + " " + option.label}
+                <div class="pg-axis-box">
+                  <div class="pg-axis-head">
+                    <span class="pg-label">{option.label}</span>
+                    <select class="pg-select pg-select-sm" data-playground-select aria-label={name + " mode"}
+                      value={draft.parameterized ? "parameterized" : "fixed"}
+                      onchange={(e) => editMatrixSetting(codec, option.kind, { parameterized: e.currentTarget.value === "parameterized" })}>
+                      <option value="fixed">Fixed</option>
+                      <option value="parameterized">Parameterized</option>
+                    </select>
+                  </div>
+                  {#if draft.parameterized}
+                    <input type="text" class="pg-input" value={draft.values} placeholder="Comma-separated values"
+                      aria-label={name + " values"}
+                      oninput={(e) => editMatrixSetting(codec, option.kind, { values: e.currentTarget.value })} />
+                  {:else}
+                    <input type="text" class="pg-input" value={draft.fixed} aria-label={name + " fixed value"}
+                      oninput={(e) => editMatrixSetting(codec, option.kind, { fixed: e.currentTarget.value })} />
+                  {/if}
+                  <small class="muted">{option.hint}</small>
+                </div>
+              {/each}
             </div>
-          {/each}
-        </div>
+          </div>
+        {/each}
       </div>
     {/if}
   </section>

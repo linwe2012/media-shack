@@ -28,6 +28,17 @@ export interface PlaygroundPresetItem {
   recipe: EncodeRecipe;
 }
 
+export interface PlaygroundFixedSetting {
+  kind: PlaygroundAxisKind;
+  value: string;
+}
+
+export interface PlaygroundCodecMatrix {
+  base_recipe: EncodeRecipe;
+  fixed: PlaygroundFixedSetting[];
+  axes: PlaygroundAxis[];
+}
+
 export interface PlaygroundRunRequest {
   source_path: string;
   start_secs: number | null;
@@ -38,6 +49,7 @@ export interface PlaygroundRunRequest {
   axis_a: PlaygroundAxis | null;
   axis_b: PlaygroundAxis | null;
   extra_axes: PlaygroundAxis[];
+  codec_matrices?: PlaygroundCodecMatrix[];
   batch_source_paths: string[];
 }
 
