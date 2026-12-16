@@ -953,20 +953,25 @@ impl PublishIntentRecord {
             && self.staged_size == fp.size_bytes
             && match self.staged_head_hash.as_deref() {
                 Some(hash) => !hash.is_empty() && hash == fp.head_hash,
-                None => self.state != "awaiting_exact_path_review",
+                None => !matches!(self.state.as_str(), "awaiting_exact_path_review" | "stopped_partial"),
             }
     }
 
     pub(crate) fn matches_job_attempt(&self, job: &crate::models::JobRecord) -> bool {
         self.job_id == job.id
             && !self.attempt_id.is_empty()
-            && job.current_attempt_id.as_ref().is_none_or(|id| id == &self.attempt_id)
+            && if self.state == "stopped_partial" {
+                job.status == crate::models::JobStatus::Canceled
+                    && job.current_attempt_id.as_ref() == Some(&self.attempt_id)
+            } else {
+                job.current_attempt_id.as_ref().is_none_or(|id| id == &self.attempt_id)
+            }
     }
 
     pub(crate) fn unresolved(&self) -> bool {
         matches!(self.state.as_str(),
             "pending" | "failed" | "needs_attention" | "awaiting_confirmation"
-                | "awaiting_exact_path_review" | "uncertain"
+                | "awaiting_exact_path_review" | "uncertain" | "stopped_partial"
         )
     }
 }

@@ -853,6 +853,7 @@ impl Database {
              CREATE INDEX IF NOT EXISTS idx_jobs_source_path ON jobs(source_path);
              CREATE INDEX IF NOT EXISTS idx_jobs_destination_path ON jobs(destination_path);
              CREATE INDEX IF NOT EXISTS idx_publish_intents_staged_path ON publish_intents(staged_path);
+             CREATE INDEX IF NOT EXISTS idx_publish_intents_job_created ON publish_intents(job_id, created_at);
              CREATE INDEX IF NOT EXISTS idx_job_attempts_partial_path ON job_attempts(partial_path);",
         )
         .map_err(|e| format!("Schema reconcile repair_sessions failed: {e}"))?;

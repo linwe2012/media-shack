@@ -418,6 +418,23 @@ impl Scheduler {
         }
     }
 
+    // An interrupted encode may be inspected and removed, never published.
+    // Save its physical identity while we still own this running attempt.
+    fn remember_stopped_partial(&self, job: &JobRecord, path: &Path, bytes: u64) -> Result<(), String> {
+        let attempt = job.current_attempt_id.as_deref().ok_or("Missing encode attempt")?;
+        let fp = capture_file_identity(path)?;
+        if fp.size_bytes != bytes || fp.file_id.is_empty() || fp.volume_id.is_empty()
+            || fp.head_hash.is_empty() || fp.link_count != 1
+        {
+            return Err("Partial file changed or is linked to another file.".into());
+        }
+        self.db.save_encode_intent_with_state(
+            &Uuid::new_v4().to_string(), &job.id, attempt, &path.to_string_lossy(),
+            &fp.volume_id, &fp.file_id, fp.size_bytes, &job.destination_path,
+            Some(&fp.head_hash), "stopped_partial",
+        )
+    }
+
     fn execute_job(&self, mut queue: QueueTab, mut job: JobRecord) {
         self.acquire_power_assertion_if_needed(&queue);
 
@@ -823,10 +840,18 @@ impl Scheduler {
         let attempt_elapsed_secs = encode_started.elapsed().as_secs_f64();
         match outcome {
             EncodeRunOutcome::Canceled {
-                diagnostics,
+                mut diagnostics,
                 preserved_partial_path,
                 preserved_partial_bytes,
             } => {
+                if let (Some(path), Some(bytes)) = (preserved_partial_path.as_deref(), preserved_partial_bytes) {
+                    if let Err(e) = self.remember_stopped_partial(&job, path, bytes) {
+                        diagnostics.push_str(&format!(
+                            "\nCould not verify the stopped output ({e}). Inspect '{}' manually before removing it.",
+                            path.display()
+                        ));
+                    }
+                }
                 let _ = self.db.record_attempt_finish(&attempt_id, None, "canceled");
                 let (saved_out_bytes, reason) = format_canceled_stats_summary(
                     &job,
@@ -2472,6 +2497,74 @@ mod duplicate_reuse_tests {
             updated_at: now,
             completed_at: None,
         }
+    }
+
+    #[test]
+    fn stopped_partial_can_only_be_removed_as_the_original_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = crate::AppService::new_for_test(dir.path().to_owned()).unwrap();
+        let sched = &service.scheduler;
+        let db = &sched.db;
+        let queue = db.list_queues().unwrap().remove(0);
+        let source = dir.path().join("original.mkv");
+        let dest = dir.path().join("encoded.mkv");
+        std::fs::write(&source, b"original").unwrap();
+        let mut job = make_job(
+            &queue.id, "stopped", 0, &source, &dest, OutputMode::TemplateFolder, JobStatus::Encoding,
+        );
+        let folder = dir.path().join(".ffq-staging").join("attempt");
+        let stage = folder.join("partial.ffq-part");
+        let path = stage.to_string_lossy();
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(&stage, [31; 8192]).unwrap();
+        job.current_attempt_id = Some("attempt".into());
+        db.upsert_job(&job).unwrap();
+        db.record_attempt_start("attempt", &job.id, &queue.id, &folder.to_string_lossy(), &path).unwrap();
+        sched.remember_stopped_partial(&job, &stage, 8192).unwrap();
+        db.record_attempt_finish("attempt", None, "canceled").unwrap();
+        job.status = JobStatus::Canceled;
+        job.status_reason = Some("Stopped".into());
+        db.upsert_job(&job).unwrap();
+        sched.reconcile_on_launch().unwrap();
+        let ids = std::slice::from_ref(&job.id);
+        for record in [
+            db.get_job(&job.id).unwrap().unwrap(),
+            db.list_jobs_for_queue(&queue.id).unwrap().remove(0),
+            db.list_jobs_for_queue_page(&queue.id, "name", false, None, 0, 10).unwrap().0.remove(0),
+            db.list_queued_jobs_for_queue(&queue.id).unwrap().remove(0),
+            db.list_queued_jobs_for_queue_bounded(&queue.id, 1).unwrap().remove(0),
+            db.list_jobs_by_ids(ids).unwrap().remove(0),
+            db.find_job_by_media_path(&path, None).unwrap().unwrap(),
+        ] {
+            assert_eq!(record.status, JobStatus::Canceled);
+            assert_eq!(record.staged_path.as_deref(), Some(path.as_ref()));
+            assert_eq!(record.staged_bytes, Some(8192));
+        }
+        assert!(db.is_authorized_job_media_path(&path, true).unwrap());
+        assert!(!db.is_authorized_job_media_path(&path, false).unwrap());
+        for action in ["publish_no_replace", "keep_both", "fault_tolerant_replace", "mark_completed_manual"] {
+            assert!(service.resolve_staged_publish(&job.id, action, None, true).is_err(), "{action}");
+        }
+        assert!(!dest.exists());
+        assert!(db.list_pending_publish_intents().unwrap().is_empty());
+
+        let moved = folder.join("saved");
+        std::fs::rename(&stage, &moved).unwrap();
+        std::fs::write(&stage, [31; 8192]).unwrap();
+        assert!(service.delete_job_outputs(ids, false).unwrap()[0].1.is_err());
+        assert!(stage.exists());
+        std::fs::rename(&stage, folder.join("foreign")).unwrap();
+        std::fs::rename(&moved, &stage).unwrap();
+        assert!(service.delete_job_outputs(ids, false).unwrap()[0].1.is_ok());
+        assert!(!stage.exists());
+        assert!(folder.join("foreign").is_file());
+        std::fs::write(&stage, b"do not revive this pathname").unwrap();
+        assert!(db.get_job(&job.id).unwrap().unwrap().staged_path.is_none());
+        assert!(!db.is_authorized_job_media_path(&path, true).unwrap());
+        assert!(db.find_job_by_media_path(&path, None).unwrap().is_none());
+        assert!(service.delete_job_outputs(ids, false).unwrap()[0].1.is_err());
+        assert_eq!(std::fs::read(&stage).unwrap(), b"do not revive this pathname");
+        assert_eq!(std::fs::read(&source).unwrap(), b"original");
     }
 
     #[test]

@@ -137,6 +137,12 @@ pub fn execute_single_job_resolution(
         .ok_or_else(|| "Job not found".to_string())?;
     let intent = sched.db.get_latest_publish_intent_for_job(job_id)?;
 
+    if action != "discard_staged"
+        && (intent.as_ref().is_some_and(|it| it.state == "stopped_partial")
+            || (job.status == JobStatus::Canceled && job.staged_path.is_some()))
+    {
+        return Err("Stopped output is incomplete. Retry encoding or delete the partial output.".into());
+    }
     let exact_path_review = intent.as_ref().filter(|saved| saved.state == "awaiting_exact_path_review");
     if exact_path_review.is_some() && matches!(action, "confirm_delete_original" | "mark_completed_manual" | "fault_tolerant_replace") {
         return Err("Choose dispositions in Review Matching Copies. No original was changed.".to_string());

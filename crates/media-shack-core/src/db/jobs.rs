@@ -4,6 +4,47 @@ use chrono::Utc;
 use rusqlite::params;
 use std::collections::HashSet;
 
+// Read every queue page, row, and targeted action from the same receipt.
+// Find the newest intent first, *then* inspect its state: filtering before
+// LIMIT would resurrect an older stage after a publish, retry, or discard.
+// An attempt-only legacy path is for inspection, never authority to mutate.
+const JOB_SELECT: &str =
+    "SELECT id, queue_id, batch_id, position, source_path, source_rel_path,
+            source_root, source_fingerprint_json, destination_path, dest_volume_id,
+            recipe_json, compat_overrides_json, status, status_reason,
+            probe_json, plan_json, input_bytes, output_bytes, error_stage,
+            error_message, diagnostics, cleanup_policy, cleanup_outcome,
+            cleanup_error, consent_id, full_decode_verified, min_savings_enabled,
+            min_savings_pct, tool_versions, current_attempt_id, created_at,
+            updated_at, completed_at, output_fingerprint_json,
+            output_mode, replace_behavior,
+            COALESCE(
+                (SELECT CASE WHEN (jobs.current_attempt_id IS NULL OR pi.attempt_id = jobs.current_attempt_id)
+                            AND (pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation',
+                                             'awaiting_exact_path_review', 'uncertain')
+                              OR (pi.state = 'stopped_partial' AND jobs.status = 'canceled'
+                                  AND pi.attempt_id = jobs.current_attempt_id))
+                        THEN pi.staged_path END
+                 FROM publish_intents pi WHERE pi.job_id = jobs.id
+                 ORDER BY pi.created_at DESC, pi.rowid DESC LIMIT 1),
+                (SELECT ja.partial_path FROM job_attempts ja
+                 WHERE ja.attempt_id = jobs.current_attempt_id AND ja.job_id = jobs.id
+                   AND ja.status IN ('encoded', 'canceled')
+                   AND jobs.status IN ('needs_attention', 'failed', 'interrupted', 'canceled')
+                   AND NOT EXISTS (SELECT 1 FROM publish_intents pi
+                                   WHERE pi.job_id = jobs.id AND pi.attempt_id = ja.attempt_id))
+            ) AS active_staged_path,
+            NULL AS active_staged_size, min_savings_mb, encode_elapsed_secs
+     FROM jobs";
+
+// Narrow by the indexed candidate paths before resolving the live receipt.
+const MEDIA_MATCH: &str =
+    "WHERE source_path = ?1 OR destination_path = ?1
+        OR (id IN (SELECT job_id FROM publish_intents WHERE staged_path = ?1
+                   UNION ALL SELECT job_id FROM job_attempts WHERE partial_path = ?1)
+            AND active_staged_path = ?1)
+     LIMIT 1";
+
 pub(crate) struct PreflightInput {
     pub id: String,
     pub source_path: String,
@@ -57,31 +98,7 @@ impl Database {
             ""
         };
         let sql = format!(
-                "SELECT id, queue_id, batch_id, position, source_path, source_rel_path,
-                        source_root, source_fingerprint_json, destination_path, dest_volume_id,
-                        recipe_json, compat_overrides_json, status, status_reason,
-                        probe_json, plan_json, input_bytes, output_bytes, error_stage,
-                        error_message, diagnostics, cleanup_policy, cleanup_outcome,
-                        cleanup_error, consent_id, full_decode_verified, min_savings_enabled,
-                        min_savings_pct, tool_versions, current_attempt_id, created_at,
-                        updated_at, completed_at, output_fingerprint_json,
-                        output_mode, replace_behavior,
-                        COALESCE(
-                            (SELECT pi.staged_path FROM publish_intents pi
-                             WHERE pi.job_id = jobs.id
-                               AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review')
-                             ORDER BY pi.created_at DESC, pi.rowid DESC LIMIT 1),
-                            (SELECT ja.partial_path FROM job_attempts ja
-                             WHERE ja.job_id = jobs.id AND ja.status = 'encoded'
-                             ORDER BY ja.started_at DESC LIMIT 1)
-                        ) AS active_staged_path,
-                        (SELECT pi.staged_size FROM publish_intents pi
-                         WHERE pi.job_id = jobs.id
-                           AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review')
-                         ORDER BY pi.created_at DESC, pi.rowid DESC LIMIT 1) AS active_staged_size,
-                        min_savings_mb,
-                        encode_elapsed_secs
-                 FROM jobs WHERE queue_id = ?1 {filter} ORDER BY position ASC, created_at ASC, id ASC"
+                "{JOB_SELECT} WHERE queue_id = ?1 {filter} ORDER BY position ASC, created_at ASC, id ASC"
         );
         let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
         Self::collect_jobs(&mut stmt, params![queue_id])
@@ -93,36 +110,11 @@ impl Database {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, queue_id, batch_id, position, source_path, source_rel_path,
-                        source_root, source_fingerprint_json, destination_path, dest_volume_id,
-                        recipe_json, compat_overrides_json, status, status_reason,
-                        probe_json, plan_json, input_bytes, output_bytes, error_stage,
-                        error_message, diagnostics, cleanup_policy, cleanup_outcome,
-                        cleanup_error, consent_id, full_decode_verified, min_savings_enabled,
-                        min_savings_pct, tool_versions, current_attempt_id, created_at,
-                        updated_at, completed_at, output_fingerprint_json,
-                        output_mode, replace_behavior,
-                        COALESCE(
-                            (SELECT pi.staged_path FROM publish_intents pi
-                             WHERE pi.job_id = jobs.id
-                               AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review')
-                             ORDER BY pi.created_at DESC, pi.rowid DESC LIMIT 1),
-                            (SELECT ja.partial_path FROM job_attempts ja
-                             WHERE ja.job_id = jobs.id AND ja.status IN ('encoded', 'canceled')
-                               AND ja.partial_path IS NOT NULL
-                             ORDER BY ja.started_at DESC LIMIT 1)
-                        ) AS active_staged_path,
-                        (SELECT pi.staged_size FROM publish_intents pi
-                         WHERE pi.job_id = jobs.id
-                           AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review')
-                         ORDER BY pi.created_at DESC, pi.rowid DESC LIMIT 1) AS active_staged_size,
-                        min_savings_mb,
-                        encode_elapsed_secs
-                 FROM jobs
+                &format!("{JOB_SELECT}
                  WHERE queue_id = ?1
                    AND status != 'listed'
                    AND NOT (status = 'canceled' AND status_reason = 'Not selected')
-                 ORDER BY position ASC, created_at ASC, id ASC",
+                 ORDER BY position ASC, created_at ASC, id ASC"),
             )
             .map_err(|e| e.to_string())?;
         Self::collect_jobs(&mut stmt, params![queue_id])
@@ -137,31 +129,7 @@ impl Database {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, queue_id, batch_id, position, source_path, source_rel_path,
-                        source_root, source_fingerprint_json, destination_path, dest_volume_id,
-                        recipe_json, compat_overrides_json, status, status_reason,
-                        probe_json, plan_json, input_bytes, output_bytes, error_stage,
-                        error_message, diagnostics, cleanup_policy, cleanup_outcome,
-                        cleanup_error, consent_id, full_decode_verified, min_savings_enabled,
-                        min_savings_pct, tool_versions, current_attempt_id, created_at,
-                        updated_at, completed_at, output_fingerprint_json,
-                        output_mode, replace_behavior,
-                        COALESCE(
-                            (SELECT pi.staged_path FROM publish_intents pi
-                             WHERE pi.job_id = jobs.id
-                               AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review')
-                             ORDER BY pi.created_at DESC, pi.rowid DESC LIMIT 1),
-                            (SELECT ja.partial_path FROM job_attempts ja
-                             WHERE ja.job_id = jobs.id AND ja.status = 'encoded'
-                             ORDER BY ja.started_at DESC LIMIT 1)
-                        ) AS active_staged_path,
-                        (SELECT pi.staged_size FROM publish_intents pi
-                         WHERE pi.job_id = jobs.id
-                           AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review')
-                         ORDER BY pi.created_at DESC, pi.rowid DESC LIMIT 1) AS active_staged_size,
-                        min_savings_mb,
-                        encode_elapsed_secs
-                 FROM jobs
+                &format!("{JOB_SELECT}
                  WHERE queue_id = ?1
                    AND (
                        status IN ('ready', 'queued', 'probing', 'encoding', 'verifying', 'publishing', 'needs_attention', 'interrupted')
@@ -174,7 +142,7 @@ impl Database {
                            LIMIT ?2
                        )
                    )
-                 ORDER BY position ASC, created_at ASC, id ASC",
+                 ORDER BY position ASC, created_at ASC, id ASC"),
             )
             .map_err(|e| e.to_string())?;
         Self::collect_jobs(&mut stmt, params![queue_id, terminal_limit as i64])
@@ -210,31 +178,7 @@ impl Database {
                 .collect::<Vec<_>>()
                 .join(", ");
             let sql = format!(
-                "SELECT id, queue_id, batch_id, position, source_path, source_rel_path,
-                        source_root, source_fingerprint_json, destination_path, dest_volume_id,
-                        recipe_json, compat_overrides_json, status, status_reason,
-                        probe_json, plan_json, input_bytes, output_bytes, error_stage,
-                        error_message, diagnostics, cleanup_policy, cleanup_outcome,
-                        cleanup_error, consent_id, full_decode_verified, min_savings_enabled,
-                        min_savings_pct, tool_versions, current_attempt_id, created_at,
-                        updated_at, completed_at, output_fingerprint_json,
-                        output_mode, replace_behavior,
-                        COALESCE(
-                            (SELECT pi.staged_path FROM publish_intents pi
-                             WHERE pi.job_id = jobs.id
-                               AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review')
-                             ORDER BY pi.created_at DESC, pi.rowid DESC LIMIT 1),
-                            (SELECT ja.partial_path FROM job_attempts ja
-                             WHERE ja.job_id = jobs.id AND ja.status = 'encoded'
-                             ORDER BY ja.started_at DESC LIMIT 1)
-                        ) AS active_staged_path,
-                        (SELECT pi.staged_size FROM publish_intents pi
-                         WHERE pi.job_id = jobs.id
-                           AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review')
-                         ORDER BY pi.created_at DESC, pi.rowid DESC LIMIT 1) AS active_staged_size,
-                        min_savings_mb,
-                        encode_elapsed_secs
-                 FROM jobs
+                "{JOB_SELECT}
                  WHERE id IN ({placeholders})"
             );
             let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
@@ -251,33 +195,9 @@ impl Database {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, queue_id, batch_id, position, source_path, source_rel_path,
-                        source_root, source_fingerprint_json, destination_path, dest_volume_id,
-                        recipe_json, compat_overrides_json, status, status_reason,
-                        probe_json, plan_json, input_bytes, output_bytes, error_stage,
-                        error_message, diagnostics, cleanup_policy, cleanup_outcome,
-                        cleanup_error, consent_id, full_decode_verified, min_savings_enabled,
-                        min_savings_pct, tool_versions, current_attempt_id, created_at,
-                        updated_at, completed_at, output_fingerprint_json,
-                        output_mode, replace_behavior,
-                        COALESCE(
-                            (SELECT pi.staged_path FROM publish_intents pi
-                             WHERE pi.job_id = jobs.id
-                               AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review')
-                             ORDER BY pi.created_at DESC, pi.rowid DESC LIMIT 1),
-                            (SELECT ja.partial_path FROM job_attempts ja
-                             WHERE ja.job_id = jobs.id AND ja.status = 'encoded'
-                             ORDER BY ja.started_at DESC LIMIT 1)
-                        ) AS active_staged_path,
-                        (SELECT pi.staged_size FROM publish_intents pi
-                         WHERE pi.job_id = jobs.id
-                           AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review')
-                         ORDER BY pi.created_at DESC, pi.rowid DESC LIMIT 1) AS active_staged_size,
-                        min_savings_mb,
-                        encode_elapsed_secs
-                 FROM jobs
+                &format!("{JOB_SELECT}
                  WHERE queue_id = ?1 AND status = 'completed'
-                 ORDER BY position ASC, created_at ASC, id ASC",
+                 ORDER BY position ASC, created_at ASC, id ASC"),
             )
             .map_err(|e| e.to_string())?;
         Self::collect_jobs(&mut stmt, params![queue_id])
@@ -442,31 +362,7 @@ impl Database {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, queue_id, batch_id, position, source_path, source_rel_path,
-                        source_root, source_fingerprint_json, destination_path, dest_volume_id,
-                        recipe_json, compat_overrides_json, status, status_reason,
-                        probe_json, plan_json, input_bytes, output_bytes, error_stage,
-                        error_message, diagnostics, cleanup_policy, cleanup_outcome,
-                        cleanup_error, consent_id, full_decode_verified, min_savings_enabled,
-                        min_savings_pct, tool_versions, current_attempt_id, created_at,
-                        updated_at, completed_at, output_fingerprint_json,
-                        output_mode, replace_behavior,
-                        COALESCE(
-                            (SELECT pi.staged_path FROM publish_intents pi
-                             WHERE pi.job_id = jobs.id
-                               AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review')
-                             ORDER BY pi.created_at DESC, pi.rowid DESC LIMIT 1),
-                            (SELECT ja.partial_path FROM job_attempts ja
-                             WHERE ja.job_id = jobs.id AND ja.status = 'encoded'
-                             ORDER BY ja.started_at DESC LIMIT 1)
-                        ) AS active_staged_path,
-                        (SELECT pi.staged_size FROM publish_intents pi
-                         WHERE pi.job_id = jobs.id
-                           AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review')
-                         ORDER BY pi.created_at DESC, pi.rowid DESC LIMIT 1) AS active_staged_size,
-                        min_savings_mb,
-                        encode_elapsed_secs
-                 FROM jobs ORDER BY queue_id ASC, position ASC",
+                &format!("{JOB_SELECT} ORDER BY queue_id ASC, position ASC"),
             )
             .map_err(|e| e.to_string())?;
         Self::collect_jobs(&mut stmt, [])
@@ -488,31 +384,7 @@ impl Database {
                 OR (status = 'canceled' AND status_reason = 'Not selected')"
         };
         let sql = format!(
-            "SELECT id, queue_id, batch_id, position, source_path, source_rel_path,
-                    source_root, source_fingerprint_json, destination_path, dest_volume_id,
-                    recipe_json, compat_overrides_json, status, status_reason,
-                    probe_json, plan_json, input_bytes, output_bytes, error_stage,
-                    error_message, diagnostics, cleanup_policy, cleanup_outcome,
-                    cleanup_error, consent_id, full_decode_verified, min_savings_enabled,
-                    min_savings_pct, tool_versions, current_attempt_id, created_at,
-                    updated_at, completed_at, output_fingerprint_json,
-                    output_mode, replace_behavior,
-                    COALESCE(
-                        (SELECT pi.staged_path FROM publish_intents pi
-                         WHERE pi.job_id = jobs.id
-                           AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review')
-                         ORDER BY pi.created_at DESC, pi.rowid DESC LIMIT 1),
-                        (SELECT ja.partial_path FROM job_attempts ja
-                         WHERE ja.job_id = jobs.id AND ja.status = 'encoded'
-                         ORDER BY ja.started_at DESC LIMIT 1)
-                    ) AS active_staged_path,
-                    (SELECT pi.staged_size FROM publish_intents pi
-                     WHERE pi.job_id = jobs.id
-                       AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review')
-                     ORDER BY pi.created_at DESC, pi.rowid DESC LIMIT 1) AS active_staged_size,
-                    min_savings_mb,
-                    encode_elapsed_secs
-             FROM jobs
+            "{JOB_SELECT}
              {where_clause}
              ORDER BY queue_id ASC, position ASC"
         );
@@ -715,31 +587,7 @@ impl Database {
             (c.max(0) as usize, b.max(0) as u64)
         };
 
-        let select_cols = "SELECT id, queue_id, batch_id, position, source_path, source_rel_path,
-                        source_root, source_fingerprint_json, destination_path, dest_volume_id,
-                        recipe_json, compat_overrides_json, status, status_reason,
-                        probe_json, plan_json, input_bytes, output_bytes, error_stage,
-                        error_message, diagnostics, cleanup_policy, cleanup_outcome,
-                        cleanup_error, consent_id, full_decode_verified, min_savings_enabled,
-                        min_savings_pct, tool_versions, current_attempt_id, created_at,
-                        updated_at, completed_at, output_fingerprint_json,
-                        output_mode, replace_behavior,
-                        COALESCE(
-                            (SELECT pi.staged_path FROM publish_intents pi
-                             WHERE pi.job_id = jobs.id
-                               AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review')
-                             ORDER BY pi.created_at DESC, pi.rowid DESC LIMIT 1),
-                            (SELECT ja.partial_path FROM job_attempts ja
-                             WHERE ja.job_id = jobs.id AND ja.status = 'encoded'
-                             ORDER BY ja.started_at DESC LIMIT 1)
-                        ) AS active_staged_path,
-                        (SELECT pi.staged_size FROM publish_intents pi
-                         WHERE pi.job_id = jobs.id
-                           AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review')
-                         ORDER BY pi.created_at DESC, pi.rowid DESC LIMIT 1) AS active_staged_size,
-                        min_savings_mb,
-                        encode_elapsed_secs
-                 FROM jobs";
+        let select_cols = JOB_SELECT;
 
         let items = if let Some(q) = clean_search {
             let pat = format!("%{}%", q.to_lowercase());
@@ -911,31 +759,7 @@ impl Database {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, queue_id, batch_id, position, source_path, source_rel_path,
-                        source_root, source_fingerprint_json, destination_path, dest_volume_id,
-                        recipe_json, compat_overrides_json, status, status_reason,
-                        probe_json, plan_json, input_bytes, output_bytes, error_stage,
-                        error_message, diagnostics, cleanup_policy, cleanup_outcome,
-                        cleanup_error, consent_id, full_decode_verified, min_savings_enabled,
-                        min_savings_pct, tool_versions, current_attempt_id, created_at,
-                        updated_at, completed_at, output_fingerprint_json,
-                        output_mode, replace_behavior,
-                        COALESCE(
-                            (SELECT pi.staged_path FROM publish_intents pi
-                             WHERE pi.job_id = jobs.id
-                               AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review')
-                             ORDER BY pi.created_at DESC, pi.rowid DESC LIMIT 1),
-                            (SELECT ja.partial_path FROM job_attempts ja
-                             WHERE ja.job_id = jobs.id AND ja.status = 'encoded'
-                             ORDER BY ja.started_at DESC LIMIT 1)
-                        ) AS active_staged_path,
-                        (SELECT pi.staged_size FROM publish_intents pi
-                         WHERE pi.job_id = jobs.id
-                           AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review')
-                         ORDER BY pi.created_at DESC, pi.rowid DESC LIMIT 1) AS active_staged_size,
-                        min_savings_mb,
-                        encode_elapsed_secs
-                 FROM jobs WHERE status IN ('encoding', 'verifying', 'publishing') ORDER BY queue_id ASC, position ASC",
+                &format!("{JOB_SELECT} WHERE status IN ('encoding', 'verifying', 'publishing') ORDER BY queue_id ASC, position ASC"),
             )
             .map_err(|e| e.to_string())?;
         Self::collect_jobs(&mut stmt, [])
@@ -961,31 +785,7 @@ impl Database {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, queue_id, batch_id, position, source_path, source_rel_path,
-                        source_root, source_fingerprint_json, destination_path, dest_volume_id,
-                        recipe_json, compat_overrides_json, status, status_reason,
-                        probe_json, plan_json, input_bytes, output_bytes, error_stage,
-                        error_message, diagnostics, cleanup_policy, cleanup_outcome,
-                        cleanup_error, consent_id, full_decode_verified, min_savings_enabled,
-                        min_savings_pct, tool_versions, current_attempt_id, created_at,
-                        updated_at, completed_at, output_fingerprint_json,
-                        output_mode, replace_behavior,
-                        COALESCE(
-                            (SELECT pi.staged_path FROM publish_intents pi
-                             WHERE pi.job_id = jobs.id
-                               AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review')
-                             ORDER BY pi.created_at DESC, pi.rowid DESC LIMIT 1),
-                            (SELECT ja.partial_path FROM job_attempts ja
-                             WHERE ja.job_id = jobs.id AND ja.status = 'encoded'
-                             ORDER BY ja.started_at DESC LIMIT 1)
-                        ) AS active_staged_path,
-                        (SELECT pi.staged_size FROM publish_intents pi
-                         WHERE pi.job_id = jobs.id
-                           AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review')
-                         ORDER BY pi.created_at DESC, pi.rowid DESC LIMIT 1) AS active_staged_size,
-                        min_savings_mb,
-                        encode_elapsed_secs
-                 FROM jobs WHERE id = ?1",
+                &format!("{JOB_SELECT} WHERE id = ?1"),
             )
             .map_err(|e| e.to_string())?;
         let mut items = Self::collect_jobs(&mut stmt, params![job_id])?;
@@ -1022,44 +822,7 @@ impl Database {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, queue_id, batch_id, position, source_path, source_rel_path,
-                        source_root, source_fingerprint_json, destination_path, dest_volume_id,
-                        recipe_json, compat_overrides_json, status, status_reason,
-                        probe_json, plan_json, input_bytes, output_bytes, error_stage,
-                        error_message, diagnostics, cleanup_policy, cleanup_outcome,
-                        cleanup_error, consent_id, full_decode_verified, min_savings_enabled,
-                        min_savings_pct, tool_versions, current_attempt_id, created_at,
-                        updated_at, completed_at, output_fingerprint_json,
-                        output_mode, replace_behavior,
-                        COALESCE(
-                            (SELECT pi.staged_path FROM publish_intents pi
-                             WHERE pi.job_id = jobs.id
-                               AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review')
-                             ORDER BY pi.created_at DESC, pi.rowid DESC LIMIT 1),
-                            (SELECT ja.partial_path FROM job_attempts ja
-                             WHERE ja.job_id = jobs.id AND ja.status = 'encoded'
-                             ORDER BY ja.started_at DESC LIMIT 1)
-                        ) AS active_staged_path,
-                        (SELECT pi.staged_size FROM publish_intents pi
-                         WHERE pi.job_id = jobs.id
-                           AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review')
-                         ORDER BY pi.created_at DESC, pi.rowid DESC LIMIT 1) AS active_staged_size,
-                        min_savings_mb,
-                        encode_elapsed_secs
-                 FROM jobs
-                 WHERE source_path = ?1
-                    OR destination_path = ?1
-                    OR id IN (
-                        SELECT pi.job_id FROM publish_intents pi
-                        WHERE pi.staged_path = ?1
-                          AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review')
-                    )
-                    OR id IN (
-                        SELECT ja.job_id FROM job_attempts ja
-                        WHERE ja.partial_path = ?1
-                          AND ja.status = 'encoded'
-                    )
-                 LIMIT 1",
+                &format!("{JOB_SELECT} {MEDIA_MATCH}"),
             )
             .map_err(|e| e.to_string())?;
 
@@ -1091,24 +854,13 @@ impl Database {
 
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let sql = if include_staged {
-            "SELECT EXISTS(
-                SELECT 1 FROM jobs WHERE source_path = ?1 OR destination_path = ?1
-                UNION ALL
-                SELECT 1 FROM publish_intents
-                 WHERE staged_path = ?1
-                   AND state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation', 'awaiting_exact_path_review')
-                UNION ALL
-                SELECT 1 FROM job_attempts
-                 WHERE partial_path = ?1
-                   AND status = 'encoded'
-                LIMIT 1
-            )"
+            format!("SELECT EXISTS({JOB_SELECT} {MEDIA_MATCH})")
         } else {
             "SELECT EXISTS(
                 SELECT 1 FROM jobs WHERE source_path = ?1 OR destination_path = ?1 LIMIT 1
-            )"
+            )".to_owned()
         };
-        let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
         for cand in candidates {
             let found: i64 = stmt
                 .query_row(params![cand], |r| r.get(0))
@@ -1138,7 +890,6 @@ impl Database {
                 let out_mode_s: Option<String> = r.get(34)?;
                 let rep_beh_s: Option<String> = r.get(35)?;
                 let staged_raw: Option<String> = r.get(36)?;
-                let staged_sz_raw: Option<i64> = r.get(37)?;
                 let min_savings_mb: f64 = r.get::<_, Option<f64>>(38)?.unwrap_or(0.0);
                 let encode_elapsed_secs: Option<f64> = r.get(39)?;
                 let staged_fs_len = staged_raw.as_deref().and_then(|p| {
@@ -1168,14 +919,7 @@ impl Database {
                         .map(ReplaceBehavior::from_str)
                         .unwrap_or_default(),
                     staged_path: if staged_exists { staged_raw } else { None },
-                    staged_bytes: if staged_exists {
-                        staged_sz_raw
-                            .map(|v| v.max(0) as u64)
-                            .filter(|&v| v > 0)
-                            .or(staged_fs_len)
-                    } else {
-                        None
-                    },
+                    staged_bytes: staged_fs_len,
                     recipe: serde_json::from_str(&rec_s)
                         .unwrap_or_else(|_| EncodeRecipe::archive_balanced_default()),
                     compat_overrides: serde_json::from_str(&ov_s).unwrap_or_default(),
