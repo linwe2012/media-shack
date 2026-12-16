@@ -437,15 +437,18 @@ fn capture_digests_impl(
     let (full, sampled) = if paired {
         file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
         let (full, sampled) = compute_paired_blake3(&mut file, size_bytes)?;
-        let after = file.metadata().map_err(|e| e.to_string())?;
-        if after.len() != size_bytes || after.modified().ok() != meta.modified().ok() {
-            return Err("Output changed while recording its fingerprint.".into());
-        }
         (Some(full), sampled)
     } else {
         (None, compute_sampled_blake3(&mut file, size_bytes, cancel_flag, progress)?)
     };
 
+    let after = file.metadata().map_err(|e| e.to_string())?;
+    if after.len() != size_bytes || after.modified().ok() != meta.modified().ok()
+        || after.ctime() != meta.ctime() || after.ctime_nsec() != meta.ctime_nsec()
+        || after.nlink() != meta.nlink()
+    {
+        return Err("File changed while recording its fingerprint.".into());
+    }
     Ok(SourceFingerprint {
         volume_id: format!("dev:{}", st.st_dev),
         file_id: format!("dev:{}:ino:{}", st.st_dev, st.st_ino),
@@ -506,15 +509,15 @@ fn capture_digests_impl(
     let (full, sampled) = if paired {
         file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
         let (full, sampled) = compute_paired_blake3(&mut file, size_bytes)?;
-        let after = file.metadata().map_err(|e| e.to_string())?;
-        if after.len() != size_bytes || after.modified().ok() != meta.modified().ok() {
-            return Err("Output changed while recording its fingerprint.".into());
-        }
         (Some(full), sampled)
     } else {
         (None, compute_sampled_blake3(&mut file, size_bytes, cancel_flag, progress)?)
     };
 
+    let after = file.metadata().map_err(|e| e.to_string())?;
+    if after.len() != size_bytes || after.modified().ok() != meta.modified().ok() {
+        return Err("File changed while recording its fingerprint.".into());
+    }
     Ok(SourceFingerprint {
         volume_id: format!("vol:{:08x}", info.dwVolumeSerialNumber),
         file_id: format!("vol:{:08x}:idx:{file_index}", info.dwVolumeSerialNumber),

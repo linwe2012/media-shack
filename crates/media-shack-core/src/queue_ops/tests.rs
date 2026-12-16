@@ -2709,7 +2709,7 @@ fn replace_original_bounds_both_quick_reads_and_reviews_legacy_without_full_hash
     let db = Database::open(&dir).unwrap();
     let queue = seed_queue(&db, &dir);
     let src_len = 32 * 1024 * 1024;
-    let out_len = 8 * 1024 * 1024;
+    let out_len = 32 * 1024 * 1024;
     for paired in [false, true] {
         let suffix = if paired { "quick" } else { "legacy" };
         let mut job = seed_job(&db, &dir, &queue.id, &format!("{suffix}.mkv"), JobStatus::Completed);
@@ -2747,6 +2747,32 @@ fn replace_original_bounds_both_quick_reads_and_reviews_legacy_without_full_hash
             file.set_times(std::fs::FileTimes::new().set_modified(original_mtime)).unwrap();
         }
         if paired {
+            // Same-size output edit with restored mtime must not reuse the quick evidence.
+            use std::io::{Seek, SeekFrom, Write};
+            let prior_time = std::fs::metadata(&out).unwrap().modified().unwrap();
+            let mut f = std::fs::OpenOptions::new().write(true).open(&out).unwrap();
+            f.seek(SeekFrom::Start((out_len / 2) as u64)).unwrap();
+            f.write_all(&[62]).unwrap();
+            f.set_times(std::fs::FileTimes::new().set_modified(prior_time)).unwrap();
+            let pending = replace_original_with_progress(&db, &job.id, None, false, true, None, None, None)
+                .expect_err("same-size output edit within a sampled window must require review");
+            assert!(pending.contains("Completed output changed"), "{pending}");
+            assert_eq!(std::fs::read(&src).unwrap(), original);
+            f.seek(SeekFrom::Start((out_len / 2) as u64)).unwrap();
+            f.write_all(&[61]).unwrap();
+            f.set_times(std::fs::FileTimes::new().set_modified(prior_time)).unwrap();
+            drop(f);
+            // Identical bytes with a different inode are still a changed target.
+            let parked = dir.join("temporarily-parked.mkv");
+            std::fs::rename(&out, &parked).unwrap();
+            std::fs::copy(&parked, &out).unwrap();
+            std::fs::File::open(&out).unwrap().set_times(std::fs::FileTimes::new().set_modified(prior_time)).unwrap();
+            let pending = replace_original_with_progress(&db, &job.id, None, false, true, None, None, None)
+                .expect_err("swapped output identity must require review even at the same size");
+            assert!(pending.contains("file identity"), "{pending}");
+            std::fs::remove_file(&out).unwrap();
+            std::fs::rename(&parked, &out).unwrap();
+
             let scope = crate::models::ReplaceBackupRequest {
                 key: "synthetic-no-longer-mounted-share".into(),
                 larger: false,
@@ -2783,6 +2809,9 @@ fn replace_original_bounds_both_quick_reads_and_reviews_legacy_without_full_hash
         assert!(result.source_fingerprint.as_ref().unwrap().full_blake3.is_none());
         assert_eq!(result.source_fingerprint.unwrap().sampled_blake3, output.sampled_blake3);
         assert_eq!(std::fs::read(&src).unwrap(), encoded);
+        let replay = replace_original_with_progress(&db, &job.id, None, false, true, None, None, None)
+            .expect_err("the same job already replaced the original and must not hash again");
+        assert!(replay.contains("already replaced"), "{replay}");
         assert!(std::fs::read_dir(&dir).unwrap().filter_map(Result::ok)
             .any(|entry| entry.file_name().to_string_lossy().contains(".orig")
                 && std::fs::read(entry.path()).is_ok_and(|bytes| bytes == original)));

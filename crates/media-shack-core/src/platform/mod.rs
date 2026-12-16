@@ -1138,6 +1138,27 @@ mod mount_tests {
     }
 
     #[test]
+    fn replace_staging_rejects_changed_output_without_touching_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("clip.mp4");
+        let staged = dir.path().join("encoded.mp4");
+        std::fs::write(&src, b"original-content").unwrap();
+        std::fs::write(&staged, vec![41; 8 * 1024 * 1024]).unwrap();
+        let saved = capture_file_identity_with_sampled_blake3(&staged, None, None).unwrap();
+        let mut changed = std::fs::read(&staged).unwrap();
+        let middle = changed.len() / 2;
+        changed[middle] ^= 1;
+        std::fs::write(&staged, &changed).unwrap();
+        let error = fault_tolerant_replace_file_with_staged_check(
+            &staged, &src, &src, saved.size_bytes, None, false, true, Some(&saved), None,
+        ).unwrap_err();
+        assert!(error.contains("output changed before replacement"), "{error}");
+        assert_eq!(std::fs::read(&src).unwrap(), b"original-content");
+        assert_eq!(std::fs::read(&staged).unwrap(), changed);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
     fn replacement_identity_matches_content_without_dev_or_inode_checks() {
         let a = SourceFingerprint {
             volume_id: "dev:100".to_string(),

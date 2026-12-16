@@ -41,6 +41,9 @@ const mock = (await readFile("stress/mock-tauri.js", "utf8"))
       }};
     }
     if (command === "replace_original_with_completed_output") {
+      if (args.permanentDelete && localStorage.getItem("smb-test-mode")) {
+        throw "REPLACE_REVIEW:abcd:This comparison checked sampled bytes, not the entire files.";
+      }
       const scope=args.backupScope;
       if (scope) {
         if (!args.keepBackup || args.permanentDelete) throw Error("Invalid remembered choice");
@@ -287,7 +290,14 @@ try {
     assert.equal(await again().isChecked(),false);
     await dialog.getByRole("checkbox",{name:"Permanently delete original"}).check();
     assert.equal(await again().isDisabled(),true);
-    await dialog.getByRole("button",{name:"Cancel",exact:true}).click();
+    await dialog.getByRole("button",{name:"Replace & Delete Permanently",exact:true}).click();
+    await dialog.getByText(/sampled bytes, not the entire files/).waitFor();
+    await dialog.getByRole("button",{name:"Keep Backup Instead",exact:true}).click();
+    await page.waitForFunction(()=>window.__stressHarness.commandCalls
+      .filter(c=>c.command==="replace_original_with_completed_output").at(-1)?.args.keepBackup===true);
+    assert.equal((await latest()).permanentDelete,false);
+    assert.equal((await latest()).backupScope,null);
+    await settle();
     await setMode("unknown"); await openReplace(); await keep.waitFor();
     assert.equal(await again().isDisabled(),true);
     await dialog.getByRole("button",{name:"Cancel",exact:true}).click();

@@ -2479,8 +2479,13 @@ mod tests {
         assert_eq!(detect_exact_duplicates(&db, false, 2, &cancel).unwrap(), (0, 0));
         let alias = dir.path().join("alias.mp4");
         if std::fs::hard_link(&first, &alias).is_ok() {
-            crate::catalog::ensure_path_in_catalog(&db, &alias, None).unwrap();
-            assert_eq!(detect_exact_duplicates(&db, false, 2, &cancel).unwrap(), (0, 0));
+            // An independent index avoids conflating reporting known hard
+            // links with comparing two different physical candidates below.
+            let index = tempfile::tempdir().unwrap();
+            let links_db = Database::open(index.path()).unwrap();
+            crate::catalog::ensure_path_in_catalog(&links_db, &first, None).unwrap();
+            crate::catalog::ensure_path_in_catalog(&links_db, &alias, None).unwrap();
+            assert_eq!(detect_exact_duplicates(&links_db, false, 2, &cancel).unwrap(), (0, 0));
         }
         let second = dir.path().join("different-middle.mp4");
         let mut alternative = bytes.clone();
