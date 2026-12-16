@@ -1648,7 +1648,7 @@ mod tests {
         request.source_path = source.to_string_lossy().into_owned();
         request.batch_source_paths.clear();
         request.start_secs = Some(0.0);
-        request.base_recipe.effort = "ultrafast".into();
+        request.base_recipe.effort = "fast".into();
         request.base_recipe.custom_flags = None;
         request.axis_a.as_mut().unwrap().values = (16..40).map(|value| value.to_string()).collect();
         request.axis_b = None;
