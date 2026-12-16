@@ -1595,9 +1595,20 @@ impl MediaShackApp {
                 } else {
                     Palette::warn()
                 };
+                let copy_err_only = error_message_full.clone();
                 let copy_msg = error_message_full.clone();
                 let copy_cmd = error_command.clone();
                 let copy_diag = error_diagnostics_tail.clone();
+                let tolerant_advice = if can_retry_tolerant {
+                    media_shack_core::analysis::assess_tolerant_decode_from_logs(
+                        job.error_message.as_deref(),
+                        job.diagnostics.as_deref(),
+                        error_command.as_deref(),
+                        job.probe.as_ref().and_then(|p| p.format.duration_secs),
+                    )
+                } else {
+                    None
+                };
                 el.child(
                     div()
                         .flex()
@@ -1630,6 +1641,42 @@ impl MediaShackApp {
                                         .items_center()
                                         .gap(px(6.0))
                                         .children(compat_fix_btns)
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "qp-copy-err-{row_i}"
+                                                )))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .px(px(7.0))
+                                                .py(px(2.5))
+                                                .rounded(px(5.0))
+                                                .cursor_pointer()
+                                                .bg(Palette::surface())
+                                                .border_1()
+                                                .border_color(Palette::border())
+                                                .hover(|s| s.bg(Palette::hover_bg()))
+                                                .text_size(px(10.5))
+                                                .text_color(Palette::text())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(
+                                                            copy_err_only.clone(),
+                                                        ),
+                                                    );
+                                                    this.set_status(
+                                                        "Copied error message to clipboard.",
+                                                    );
+                                                    cx.notify();
+                                                }))
+                                                .child(lucide_icon(
+                                                    IconName::Copy,
+                                                    11.0,
+                                                    Palette::muted(),
+                                                ))
+                                                .child("Copy Error"),
+                                        )
                                         .when(has_log_content, |b| {
                                             b.child(
                                                 div()
@@ -1763,6 +1810,52 @@ impl MediaShackApp {
                                         }),
                                 ),
                         )
+                        .when_some(tolerant_advice, |d, adv| {
+                            let (bg_col, border_col, badge_col) = match adv.safety {
+                                media_shack_core::analysis::TolerantDecodeSafety::LikelySafe => (
+                                    Palette::ok_soft(),
+                                    Palette::ok().opacity(0.35),
+                                    Palette::ok(),
+                                ),
+                                media_shack_core::analysis::TolerantDecodeSafety::Caution => (
+                                    Palette::warn_soft(),
+                                    Palette::warn().opacity(0.35),
+                                    Palette::warn(),
+                                ),
+                                media_shack_core::analysis::TolerantDecodeSafety::UnlikelyToHelp => (
+                                    Palette::surface(),
+                                    Palette::border(),
+                                    Palette::muted(),
+                                ),
+                            };
+                            d.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap(px(6.0))
+                                    .px(px(8.0))
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
+                                    .bg(bg_col)
+                                    .border_1()
+                                    .border_color(border_col)
+                                    .text_size(px(11.0))
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(badge_col)
+                                            .child(format!("{}:", adv.headline)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_color(Palette::muted())
+                                            .child(adv.reason),
+                                    ),
+                            )
+                        })
                         .when(log_open && has_log_content, |d| {
                             d.child(
                                 div()

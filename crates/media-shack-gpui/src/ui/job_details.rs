@@ -2422,6 +2422,19 @@ impl MediaShackApp {
                     .unwrap_or_default();
                 let log_preview: String = log_copy.chars().take(700).collect();
                 let reason_text = j.error_message.clone().or_else(|| j.status_reason.clone());
+                let tolerant_advice = if j.status == JobStatus::Failed
+                    && !j.recipe.tolerant_decode
+                    && j.staged_path.as_deref().map(str::trim).unwrap_or_default().is_empty()
+                {
+                    media_shack_core::analysis::assess_tolerant_decode_from_logs(
+                        j.error_message.as_deref(),
+                        j.diagnostics.as_deref(),
+                        j.plan.as_ref().map(|p| p.printable_command.as_str()),
+                        j.probe.as_ref().and_then(|p| p.format.duration_secs),
+                    )
+                } else {
+                    None
+                };
                 cards.push(
                     div()
                         .flex()
@@ -2488,6 +2501,49 @@ impl MediaShackApp {
                         )
                         .when_some(reason_text, |d, msg| {
                             d.child(div().text_xs().text_color(Palette::text()).child(msg))
+                        })
+                        .when_some(tolerant_advice, |d, adv| {
+                            let (bg_col, border_col, badge_col) = match adv.safety {
+                                media_shack_core::analysis::TolerantDecodeSafety::LikelySafe => (
+                                    Palette::ok_soft(),
+                                    Palette::ok().opacity(0.35),
+                                    Palette::ok(),
+                                ),
+                                media_shack_core::analysis::TolerantDecodeSafety::Caution => (
+                                    Palette::warn_soft(),
+                                    Palette::warn().opacity(0.35),
+                                    Palette::warn(),
+                                ),
+                                media_shack_core::analysis::TolerantDecodeSafety::UnlikelyToHelp => (
+                                    Palette::canvas(),
+                                    Palette::border(),
+                                    Palette::muted(),
+                                ),
+                            };
+                            d.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .px(px(8.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .bg(bg_col)
+                                    .border_1()
+                                    .border_color(border_col)
+                                    .text_size(px(11.0))
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(badge_col)
+                                            .child(adv.headline),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(Palette::muted())
+                                            .child(adv.reason),
+                                    ),
+                            )
                         })
                         .when(!log_preview.is_empty(), |d| {
                             d.child(

@@ -48,6 +48,11 @@ export type EncodeQueueRow = {
     sameCount: number;
     diagnostics: string | null;
     command: string | null;
+    tolerantAdvice?: {
+      safety: "likely_safe" | "caution" | "unlikely_to_help";
+      headline: string;
+      reason: string;
+    } | null;
   } | null;
   details: { summary: string; tracks: { index: string; type: string; codec: string; language: string; specs: string }[] } | null;
   placeholder?: boolean;

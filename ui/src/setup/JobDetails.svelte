@@ -5,6 +5,7 @@
   import { emitAppEvent } from '../chrome/events';
   import { settingsView } from '../settings-view.svelte';
   import { formatBytes, formatDuration } from '../format-media';
+  import { assessTolerantDecodeFromLogs } from '../tolerant-decode-advice';
   import { runLivePreviewCommand } from '../preview/live-session';
   import type { FrameComparison, JobComparisonAvailability, LiveComparison } from '../preview/preview-types';
   import PreviewLoopToggle from '../components/PreviewLoopToggle.svelte';
@@ -71,6 +72,16 @@
   );
   const origVideoStream = $derived(
     job?.original_probe?.streams?.find((s) => s.codec_type === 'video') ?? null
+  );
+  const tolerantAdvice = $derived(
+    job && job.status === 'failed' && !detail?.recoverable && !job.recipe?.tolerant_decode
+      ? assessTolerantDecodeFromLogs(
+          job.error_message,
+          job.diagnostics,
+          job.plan?.printable_command,
+          job.probe?.format?.duration_secs ?? null,
+        )
+      : null
   );
   const canOpenLiveDelta = $derived(Boolean(cmpAvail?.can_compare));
   const showDeltaView = $derived(showPreview && isDeltaRelevant && previewTabMode === 'delta');
@@ -1157,13 +1168,19 @@
             >Copy Log</button>
           {/if}
         </div>
-        {#if job.error_message}<div style="font-size:11.5px;color:var(--danger, var(--err));word-break:break-word;margin-bottom:6px;">{job.error_message}</div>
-        {:else if job.status_reason}<div style="font-size:11.5px;color:var(--warn);word-break:break-word;margin-bottom:6px;">{job.status_reason}</div>{/if}
+        {#if job.error_message}<div class="tc-error-msg" style="font-size:11.5px;color:var(--danger, var(--err));margin-bottom:6px;">{job.error_message}</div>
+        {:else if job.status_reason}<div class="tc-error-msg" style="font-size:11.5px;color:var(--warn);margin-bottom:6px;">{job.status_reason}</div>{/if}
+        {#if tolerantAdvice}
+          <div class="tc-tolerant-advice" class:likely-safe={tolerantAdvice.safety === 'likely_safe'} class:caution={tolerantAdvice.safety === 'caution'} class:unlikely={tolerantAdvice.safety === 'unlikely_to_help'} style="margin-bottom:6px;">
+            <span class="tc-tolerant-advice-badge">{tolerantAdvice.headline}:</span>
+            <span class="muted">{tolerantAdvice.reason}</span>
+          </div>
+        {/if}
         {#if job.diagnostics}
           {#key job.id}
             <details open={job.status === 'failed'}>
               <summary class="btn-link" style="font-size:11px;cursor:pointer;">Show full FFmpeg output</summary>
-              <pre class="mono muted" style="font-size:10px;white-space:pre-wrap;word-break:break-all;margin:6px 0 0;max-height:220px;overflow:auto;">{job.diagnostics.split('\n').slice(-80).join('\n')}</pre>
+              <pre class="mono muted tc-error-msg" style="font-size:10px;white-space:pre-wrap;word-break:break-all;margin:6px 0 0;max-height:220px;overflow:auto;">{job.diagnostics.split('\n').slice(-80).join('\n')}</pre>
             </details>
           {/key}
         {/if}

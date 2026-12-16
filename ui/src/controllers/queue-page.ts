@@ -12,6 +12,7 @@ import type {
 import { chromeState, showToast, type JobRecipeModalState } from "../chrome/chrome.svelte";
 import type { StagedOutputInfo, StartQueueResponse } from "../file-commands";
 import { encodingProgressPct, formatBytes as fmtBytes, formatDuration as fmtDuration } from "../format-media";
+import { assessTolerantDecodeFromLogs } from "../tolerant-decode-advice";
 import { queuePageState } from "../encode/queue-page-state.svelte";
 import type {
   QueuePageGroupSummary,
@@ -1294,6 +1295,14 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
           sameCount,
           diagnostics: job.diagnostics?.trim() ? job.diagnostics.trim().split("\n").slice(-80).join("\n") : null,
           command: job.plan?.printable_command || null,
+          tolerantAdvice: (job.status === "failed" && !recoverable && !job.recipe?.tolerant_decode)
+            ? assessTolerantDecodeFromLogs(
+                job.error_message,
+                job.diagnostics,
+                job.plan?.printable_command,
+                job.probe?.format?.duration_secs ?? null,
+              )
+            : null,
         } : null,
       };
     });

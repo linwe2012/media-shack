@@ -767,6 +767,220 @@ pub fn image_dimensions(img: &DynamicImage) -> (u32, u32) {
     img.dimensions()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TolerantDecodeSafety {
+    LikelySafe,
+    Caution,
+    UnlikelyToHelp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TolerantDecodeAdvice {
+    pub safety: TolerantDecodeSafety,
+    pub headline: String,
+    pub reason: String,
+}
+
+fn parse_last_ffmpeg_timestamp_secs(text: &str) -> Option<f64> {
+    let mut last: Option<f64> = None;
+    let mut rest = text;
+    while let Some(idx) = rest.find("time=") {
+        let after = &rest[idx + 5..];
+        let token: String = after
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == ':' || *c == '.')
+            .collect();
+        let mut parts = token.split(':');
+        if let (Some(h), Some(m), Some(s)) = (parts.next(), parts.next(), parts.next()) {
+            if parts.next().is_none() {
+                if let (Ok(hv), Ok(mv), Ok(sv)) = (h.parse::<f64>(), m.parse::<f64>(), s.parse::<f64>()) {
+                    last = Some(hv * 3600.0 + mv * 60.0 + sv);
+                }
+            }
+        }
+        rest = after;
+    }
+    last
+}
+
+fn is_decode_error_line(line_lower: &str) -> bool {
+    line_lower.contains("invalid nal unit")
+        || line_lower.contains("error splitting the input into nal units")
+        || line_lower.contains("missing picture in access unit")
+        || line_lower.contains("invalid data found when processing input")
+        || line_lower.contains("error while decoding stream")
+        || line_lower.contains("error submitting packet to decoder")
+        || line_lower.contains("error processing packet in decoder")
+        || line_lower.contains("corrupt decoded frame")
+        || line_lower.contains("packet corrupt")
+        || line_lower.contains("decode_slice_header error")
+        || line_lower.contains("concealing ")
+        || line_lower.contains("cabac decode")
+}
+
+/// Inspects FFmpeg error/diagnostic logs to estimate whether retrying with
+/// tolerant decoding (omitting `-xerror` and adding `-err_detect ignore_err
+/// -fflags +discardcorrupt+genpts`) is likely safe, risky, or unlikely to help.
+pub fn assess_tolerant_decode_from_logs(
+    error_message: Option<&str>,
+    diagnostics: Option<&str>,
+    command: Option<&str>,
+    duration_secs: Option<f64>,
+) -> Option<TolerantDecodeAdvice> {
+    let combined = format!(
+        "{}\n{}",
+        error_message.unwrap_or(""),
+        diagnostics.unwrap_or("")
+    );
+    let combined = combined.trim();
+    if combined.is_empty() {
+        return None;
+    }
+
+    let lower = combined.to_ascii_lowercase();
+    let cmd_lower = command.unwrap_or("").to_ascii_lowercase();
+    let used_xerror = cmd_lower.contains("-xerror")
+        || lower.contains("terminating thread with return code");
+
+    let has_leading_nal_or_packet_error = lower.contains("invalid nal unit")
+        || lower.contains("error splitting the input into nal units")
+        || lower.contains("missing picture in access unit");
+    let has_any_decode_error = has_leading_nal_or_packet_error
+        || lower.contains("invalid data found when processing input")
+        || lower.contains("error while decoding stream")
+        || lower.contains("error submitting packet to decoder")
+        || lower.contains("error processing packet in decoder")
+        || lower.contains("corrupt decoded frame")
+        || lower.contains("packet corrupt")
+        || lower.contains("decode_slice_header error")
+        || lower.contains("concealing ");
+
+    let has_non_decode_hard_error = lower.contains("no space left on device")
+        || lower.contains("permission denied")
+        || lower.contains("unknown encoder")
+        || lower.contains("invalid pixel format")
+        || lower.contains("unsupported pixel format")
+        || lower.contains("not divisible by 2")
+        || lower.contains("could not find tag for codec")
+        || lower.contains("muxer does not support")
+        || lower.contains("cannot allocate memory")
+        || lower.contains("out of memory")
+        || lower.contains("no such file or directory");
+
+    if has_non_decode_hard_error && !has_any_decode_error {
+        return Some(TolerantDecodeAdvice {
+            safety: TolerantDecodeSafety::UnlikelyToHelp,
+            headline: "Tolerant decode unlikely to help".to_string(),
+            reason: "Failure looks like an encoder, container, disk, or file-access error rather than a corrupt input packet.".to_string(),
+        });
+    }
+
+    let frame_zero_abort = lower.contains("could not open encoder before eof")
+        || lower.contains("nothing was written into output file")
+        || lower.contains("frame=    0 ")
+        || lower.contains("frame= 0 ")
+        || lower.contains("frame=0 ");
+    let probed_valid_video = (lower.contains("input #0") && lower.contains("stream #0:"))
+        || lower.contains("missing reference picture")
+        || lower.contains("duration:");
+
+    if frame_zero_abort && has_any_decode_error && probed_valid_video {
+        return Some(TolerantDecodeAdvice {
+            safety: TolerantDecodeSafety::LikelySafe,
+            headline: "Likely safe to retry tolerant".to_string(),
+            reason: if has_leading_nal_or_packet_error {
+                "Strict -xerror aborted at frame 0 on corrupt leading NAL packets before encoding started, while FFmpeg still probed valid video afterward. Tolerant decode skips the damaged start (typically <1–2s).".to_string()
+            } else {
+                "Strict -xerror aborted at frame 0 on a corrupt leading packet while FFmpeg still probed a valid stream afterward. Tolerant decode skips the damaged opening packets.".to_string()
+            },
+        });
+    }
+
+    let has_timestamp_quirk = lower.contains("non-monotonous dts")
+        || lower.contains("dts out of order")
+        || lower.contains("invalid dts")
+        || lower.contains("invalid pts")
+        || lower.contains("moov atom");
+    if has_timestamp_quirk && !has_any_decode_error {
+        return Some(TolerantDecodeAdvice {
+            safety: TolerantDecodeSafety::LikelySafe,
+            headline: "Likely safe to retry tolerant".to_string(),
+            reason: "Strict -xerror stopped on container/timestamp quirks rather than unreadable video frames. Tolerant decode ignores strict error flags and regenerates timestamps (+genpts).".to_string(),
+        });
+    }
+
+    if let (Some(last_ts), Some(dur)) = (parse_last_ffmpeg_timestamp_secs(combined), duration_secs) {
+        if dur > 10.0
+            && (dur - last_ts <= 5.0 || last_ts / dur >= 0.98)
+            && (has_any_decode_error || lower.contains("end of file") || lower.contains("truncated"))
+        {
+            return Some(TolerantDecodeAdvice {
+                safety: TolerantDecodeSafety::LikelySafe,
+                headline: "Likely safe to retry tolerant".to_string(),
+                reason: "Strict -xerror failed near the very end of the file (likely a truncated final GOP at EOF). Tolerant decode preserves the video and only trims the damaged tail.".to_string(),
+            });
+        }
+    }
+
+    if has_any_decode_error {
+        let encode_portion = lower
+            .find("press [q] to stop")
+            .map(|i| &lower[i..])
+            .unwrap_or(&lower);
+        let mut decode_error_count = 0usize;
+        let mut has_video_dec_err = false;
+        let mut has_audio_dec_err = false;
+        for line in encode_portion.lines() {
+            if is_decode_error_line(line) {
+                decode_error_count += 1;
+                if ["[h264", "[hevc", "[vp9", "[av1", "[mpeg2video", "[mpeg4", "[vc1", "[dec:h264", "[dec:hevc", "[vist#"]
+                    .iter()
+                    .any(|p| line.contains(p))
+                {
+                    has_video_dec_err = true;
+                }
+                if ["[aac", "[mp3", "[ac3", "[eac3", "[opus", "[flac", "[vorbis", "[dts", "[aist#"]
+                    .iter()
+                    .any(|p| line.contains(p))
+                {
+                    has_audio_dec_err = true;
+                }
+            }
+        }
+
+        if has_audio_dec_err && !has_video_dec_err {
+            return Some(TolerantDecodeAdvice {
+                safety: TolerantDecodeSafety::LikelySafe,
+                headline: "Likely safe to retry tolerant".to_string(),
+                reason: "Strict -xerror aborted on an isolated audio packet decode error. Tolerant decode skips the damaged audio frame(s); spot-check A/V sync after encoding.".to_string(),
+            });
+        }
+
+        if decode_error_count <= 5 {
+            return Some(TolerantDecodeAdvice {
+                safety: TolerantDecodeSafety::LikelySafe,
+                headline: "Likely safe to retry tolerant".to_string(),
+                reason: if used_xerror {
+                    "Strict -xerror stopped immediately on an isolated corrupt packet. Tolerant decode skips damaged packet(s) and continues — spot-check duration and A/V sync before replacing.".to_string()
+                } else {
+                    "Only isolated packet decode errors were logged. Tolerant decode skips damaged packet(s) — spot-check duration and A/V sync before replacing.".to_string()
+                },
+            });
+        }
+
+        return Some(TolerantDecodeAdvice {
+            safety: TolerantDecodeSafety::Caution,
+            headline: "Tolerant decode may drop segments".to_string(),
+            reason: format!(
+                "Logged {decode_error_count} packet decode errors during encoding. Tolerant decode may recover the file, but could skip noticeable segments or shift A/V sync — inspect the output before replacing."
+            ),
+        });
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod analysis_tests {
     use super::*;
@@ -843,5 +1057,27 @@ mod analysis_tests {
         });
         assert_eq!(call_count, frames.len());
         assert_eq!(best.map(|f| f.index), Some(1));
+    }
+
+    #[test]
+    fn tolerant_decode_advice_detects_leading_nal_frame_zero_abort() {
+        let err = "[vost#0:0/libsvtav1] Could not open encoder before EOF | Nothing was written into output file";
+        let diag = "[h264 @ 0x1] Invalid NAL unit size (0 > 7418).\nInput #0, mov,mp4, from 'a.mp4':\n  Duration: 00:29:09.42\n  Stream #0:0: Video: h264\nPress [q] to stop\n[h264 @ 0x2] Invalid NAL unit size (0 > 2246).\n[vist#0:0/h264] Decoding error: Invalid data found when processing input\nframe=    0 fps=0.0";
+        let adv = assess_tolerant_decode_from_logs(Some(err), Some(diag), Some("ffmpeg -xerror -i a.mp4"), Some(1749.42))
+            .expect("should produce advice");
+        assert_eq!(adv.safety, TolerantDecodeSafety::LikelySafe);
+        assert!(adv.reason.contains("corrupt leading NAL"));
+    }
+
+    #[test]
+    fn tolerant_decode_advice_flags_non_decode_disk_error() {
+        let adv = assess_tolerant_decode_from_logs(
+            Some("No space left on device"),
+            Some("av_interleaved_write_frame(): No space left on device"),
+            Some("ffmpeg -xerror -i a.mp4"),
+            Some(60.0),
+        )
+        .expect("should produce advice");
+        assert_eq!(adv.safety, TolerantDecodeSafety::UnlikelyToHelp);
     }
 }
