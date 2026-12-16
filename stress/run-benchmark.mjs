@@ -389,53 +389,6 @@ try {
   }
   report.replaceReview = replaceReviewTest;
 
-  const repairProgress = await evaluate(`
-    (async () => {
-      const h = window.__stressHarness;
-      const doc = h.frame.contentWindow.document;
-      const jobId = 'stress-000001';
-      h.setRepairFixture(jobId, 'recovering');
-      doc.querySelector('[data-tab-mode="repair"]')?.click();
-      const deadline = performance.now() + 1200;
-      let row = null;
-      while (!row && performance.now() < deadline) {
-        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-        row = doc.querySelector('#repair-cards-list .repair-item-card');
-      }
-      if (!row) return { visible: false };
-      // Only an actual in-flight worker owns progress; a stale persisted
-      // recovering status now offers retry instead of locking the tab.
-      row.querySelector("button.btn-primary")?.click();
-      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-      const before = row;
-      const beforeCount = doc.querySelectorAll('#repair-cards-list .repair-item-card').length;
-      const mutations = [];
-      const observer = new MutationObserver(records => mutations.push(...records.map(record => record.type)));
-      observer.observe(row, { attributes: true, childList: true, subtree: true, characterData: true });
-      h.emit('repair_progress', { queue_id: 'queue-main', job_id: jobId, progress: { stage: 'Scanning file', current_strategy: 'fixture',
-        bytes_scanned: 80, total_bytes: 100, recognized_packets: 0, recovered_frames: 0, elapsed_secs: 1 } });
-      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-      observer.disconnect();
-      const after = doc.querySelector('#repair-cards-list .repair-item-card');
-      const text = after?.innerText || '';
-      h.finishRepair();
-      const finishedBy = performance.now() + 3000;
-      while (row.querySelector("button.btn-primary")?.disabled && performance.now() < finishedBy) {
-        await new Promise(resolve => requestAnimationFrame(resolve));
-      }
-      if (row.querySelector("button.btn-primary")?.disabled) throw Error("Repair never unlocked");
-      doc.querySelector('[data-tab-mode="encode"]')?.click();
-      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-      return { visible: true, progressVisible: /80%/.test(text), sameRowNode: before === after,
-        rowCountBefore: beforeCount, rowCountAfter: doc.querySelectorAll('#repair-cards-list .repair-item-card').length,
-        mutations: mutations.length, text: text.slice(0, 240) };
-    })()
-  `);
-  if (!repairProgress.visible || !repairProgress.progressVisible || !repairProgress.sameRowNode || repairProgress.rowCountBefore !== repairProgress.rowCountAfter) {
-    throw new Error(`Repair progress/churn validation failed: ${JSON.stringify(repairProgress)}`);
-  }
-  report.repairProgress = repairProgress;
-
   const expectedCount = expectedCounts[size];
   const expectedBytes = 1_000_000_000_000;
   const sentinel = `SENTINEL-LAST-FILE-${String(expectedCount).padStart(6, '0')}`;
@@ -698,6 +651,54 @@ try {
     throw new Error(`50k Queue paging/variants validation failed: ${JSON.stringify(queuePaging)}`);
   }
   report.queuePaging = queuePaging;
+
+  // Opening Repair prefetches the tab; do this only after cold paging checks.
+  const repairProgress = await evaluate(`
+    (async () => {
+      const h = window.__stressHarness;
+      const doc = h.frame.contentWindow.document;
+      const jobId = 'stress-000001';
+      h.setRepairFixture(jobId, 'recovering');
+      doc.querySelector('[data-tab-mode="repair"]')?.click();
+      const deadline = performance.now() + 1200;
+      let row = null;
+      while (!row && performance.now() < deadline) {
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        row = doc.querySelector('#repair-cards-list .repair-item-card');
+      }
+      if (!row) return { visible: false };
+      // Only an actual in-flight worker owns progress; a stale persisted
+      // recovering status now offers retry instead of locking the tab.
+      row.querySelector("button.btn-primary")?.click();
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const before = row;
+      const beforeCount = doc.querySelectorAll('#repair-cards-list .repair-item-card').length;
+      const mutations = [];
+      const observer = new MutationObserver(records => mutations.push(...records.map(record => record.type)));
+      observer.observe(row, { attributes: true, childList: true, subtree: true, characterData: true });
+      h.emit('repair_progress', { queue_id: 'queue-main', job_id: jobId, progress: { stage: 'Scanning file', current_strategy: 'fixture',
+        bytes_scanned: 80, total_bytes: 100, recognized_packets: 0, recovered_frames: 0, elapsed_secs: 1 } });
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      observer.disconnect();
+      const after = doc.querySelector('#repair-cards-list .repair-item-card');
+      const text = after?.innerText || '';
+      h.finishRepair();
+      const finishedBy = performance.now() + 3000;
+      while (row.querySelector("button.btn-primary")?.disabled && performance.now() < finishedBy) {
+        await new Promise(resolve => requestAnimationFrame(resolve));
+      }
+      if (row.querySelector("button.btn-primary")?.disabled) throw Error("Repair never unlocked");
+      doc.querySelector('[data-tab-mode="encode"]')?.click();
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      return { visible: true, progressVisible: /80%/.test(text), sameRowNode: before === after,
+        rowCountBefore: beforeCount, rowCountAfter: doc.querySelectorAll('#repair-cards-list .repair-item-card').length,
+        mutations: mutations.length, text: text.slice(0, 240) };
+    })()
+  `);
+  if (!repairProgress.visible || !repairProgress.progressVisible || !repairProgress.sameRowNode || repairProgress.rowCountBefore !== repairProgress.rowCountAfter) {
+    throw new Error(`Repair progress/churn validation failed: ${JSON.stringify(repairProgress)}`);
+  }
+  report.repairProgress = repairProgress;
 
   report.host = {
     platform: process.platform, architecture: process.arch,
