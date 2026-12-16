@@ -495,6 +495,7 @@ impl PlaygroundUiState {
             mode: self.run_mode,
             presets,
             base_recipe: self.base_recipe.clone(),
+            codec_matrices: Vec::new(),
             batch_source_paths: vec![self.source_path.clone()],
             axis_a: if matrix { axes.next() } else { None },
             axis_b: if matrix { axes.next() } else { None },

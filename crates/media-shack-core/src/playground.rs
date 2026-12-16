@@ -87,6 +87,14 @@ pub struct PlaygroundPresetItem {
     pub recipe: EncodeRecipe,
 }
 
+/// One explicitly configured encoder with its fixed recipe and enabled sweeps.
+/// Codec is selected by the group, not multiplied by another encoder's settings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaygroundCodecMatrix {
+    pub base_recipe: EncodeRecipe,
+    pub axes: Vec<PlaygroundAxis>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlaygroundRunRequest {
     pub source_path: String,
@@ -106,6 +114,8 @@ pub struct PlaygroundRunRequest {
     /// Keep A/B compatible with existing messages. Extras continue in visual order.
     #[serde(default)]
     pub extra_axes: Vec<PlaygroundAxis>,
+    #[serde(default)]
+    pub codec_matrices: Vec<PlaygroundCodecMatrix>,
     /// Immutable ordered source set, shared by every clip in one experiment.
     /// Empty means a legacy/single-clip request.
     #[serde(default)]
@@ -572,16 +582,57 @@ pub fn expand_playground_variants(
         }
         return Ok(out);
     }
+    if !req.codec_matrices.is_empty() {
+        if req.axis_a.is_some() || req.axis_b.is_some() || !req.extra_axes.is_empty() {
+            return Err("Choose per-encoder settings or numbered axes, not both.".into());
+        }
+        let mut codecs = Vec::new();
+        for matrix in &req.codec_matrices {
+            let codec = matrix.base_recipe.codec;
+            if codecs.contains(&codec) {
+                return Err(format!("{} is already configured.", codec.display_name()));
+            }
+            codecs.push(codec);
+            if matrix.base_recipe.family == PresetFamily::Remux {
+                return Err("Choose an encoding preset as the parameter base, not stream copy.".into());
+            }
+            if matrix.axes.iter().any(|axis| axis.kind == PlaygroundAxisKind::Codec) {
+                return Err("Select encoders in the Codec setting, not inside an encoder's matrix.".into());
+            }
+            expand_matrix(&matrix.base_recipe, matrix.axes.iter(), Some(codec.display_name()), clip_count, &mut out)
+                .map_err(|error| format!("{}: {error}", codec.display_name()))?;
+        }
+        validate_playground_size(out.len(), clip_count)?;
+        return Ok(out);
+    }
     if req.axis_a.is_none() || (req.axis_b.is_none() && !req.extra_axes.is_empty()) {
         return Err("Choose axes in order, starting with Axis A.".into());
     }
     if req.extra_axes.len() > MAX_PLAYGROUND_AXES - 2 {
         return Err(format!("Choose at most {MAX_PLAYGROUND_AXES} axes."));
     }
+    expand_matrix(
+        &req.base_recipe,
+        req.axis_a.iter().chain(&req.axis_b).chain(&req.extra_axes),
+        None,
+        clip_count,
+        &mut out,
+    )?;
+    validate_playground_size(out.len(), clip_count)?;
+    Ok(out)
+}
+
+fn expand_matrix<'a>(
+    base_recipe: &EncodeRecipe,
+    axes: impl IntoIterator<Item = &'a PlaygroundAxis>,
+    group_label: Option<&str>,
+    clip_count: usize,
+    out: &mut Vec<PlaygroundVariant>,
+) -> Result<(), String> {
     let mut kinds = Vec::new();
     let mut values = Vec::new();
     let mut count: usize = 1;
-    for axis in req.axis_a.iter().chain(&req.axis_b).chain(&req.extra_axes) {
+    for axis in axes {
         if kinds.contains(&axis.kind) {
             return Err(format!(
                 "{} is already selected. Use each axis once.",
@@ -605,12 +656,14 @@ pub fn expand_playground_variants(
         count = count.checked_mul(distinct.len()).ok_or("The variant count cannot be represented on this system.")?;
         values.push(distinct);
     }
-    validate_playground_size(count, clip_count)?;
+    let cumulative = out.len().checked_add(count)
+        .ok_or("The variant count cannot be represented on this system.")?;
+    validate_playground_size(cumulative, clip_count)?;
     out.try_reserve_exact(count).map_err(|_| format!("Not enough memory to prepare {count} Playground variants."))?;
     let mut labels_seen = HashSet::new();
     labels_seen.try_reserve(count).map_err(|_| format!("Not enough memory to validate {count} Playground variants."))?;
     for n in 0..count {
-        let mut recipe = req.base_recipe.clone();
+        let mut recipe = base_recipe.clone();
         let mut remainder = n;
         let mut chosen = vec![""; kinds.len()];
         for i in (0..kinds.len()).rev() {
@@ -632,9 +685,12 @@ pub fn expand_playground_variants(
                 labels.join(" × ")
             ));
         }
-        out.push(queued_variant(n, recipe, labels));
+        if let Some(group) = group_label {
+            labels.insert(0, group.to_owned());
+        }
+        out.push(queued_variant(out.len(), recipe, labels));
     }
-    Ok(out)
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -1528,6 +1584,7 @@ mod tests {
         let req = PlaygroundRunRequest {
             source_path: "/tmp/clip.mp4".to_string(),
             extra_axes: vec![],
+            codec_matrices: Vec::new(),
             batch_source_paths: vec![],
             start_secs: Some(5.0),
             duration_secs: Some(10.0),
@@ -1558,6 +1615,7 @@ mod tests {
         let req = PlaygroundRunRequest {
             source_path: "/tmp/clip.mp4".to_string(),
             extra_axes: vec![],
+            codec_matrices: Vec::new(),
             batch_source_paths: vec![],
             start_secs: None,
             duration_secs: None,
@@ -1581,6 +1639,7 @@ mod tests {
         let req = PlaygroundRunRequest {
             source_path: "/tmp/clip.mp4".to_string(),
             extra_axes: vec![],
+            codec_matrices: Vec::new(),
             batch_source_paths: vec![],
             start_secs: None,
             duration_secs: None,
@@ -1610,6 +1669,7 @@ mod tests {
         let req = PlaygroundRunRequest {
             source_path: "/tmp/clip.mp4".to_string(),
             extra_axes: vec![],
+            codec_matrices: Vec::new(),
             batch_source_paths: vec![],
             start_secs: None,
             duration_secs: None,
@@ -1692,6 +1752,7 @@ mod tests {
         base.effort = "fast".into();
         PlaygroundRunRequest {
             source_path: "one.mp4".into(),
+            codec_matrices: Vec::new(),
             batch_source_paths: vec!["one.mp4".into(), "two.mp4".into()],
             start_secs: Some(1.25),
             duration_secs: Some(4.0),
@@ -1711,6 +1772,52 @@ mod tests {
                 values: vec!["0".into(), "150".into()],
             }],
         }
+    }
+
+    #[test]
+    fn explicit_matrix_uses_each_encoders_fixed_and_swept_values() {
+        let mut req = experiment();
+        req.axis_a = None;
+        req.axis_b = None;
+        req.extra_axes.clear();
+        let mut hevc = req.base_recipe.clone();
+        hevc.crf = 24;
+        hevc.effort = "slow".into();
+        let mut av1 = hevc.clone();
+        av1.codec = VideoCodec::Av1;
+        av1.crf = 34;
+        av1.effort = "7".into();
+        let axis = |kind, values: &[&str]| PlaygroundAxis {
+            kind, values: values.iter().map(|v| v.to_string()).collect(),
+        };
+        req.codec_matrices = vec![
+            PlaygroundCodecMatrix {
+                base_recipe: hevc,
+                axes: vec![
+                    axis(PlaygroundAxisKind::Effort, &["fast", "slow"]),
+                    axis(PlaygroundAxisKind::HevcAq, &["1", "2", "3"]),
+                    axis(PlaygroundAxisKind::TenBit, &["8", "10"]),
+                    axis(PlaygroundAxisKind::Container, &["mkv", "mp4"]),
+                    axis(PlaygroundAxisKind::MaxHeight, &["480", "720"]),
+                ],
+            },
+            PlaygroundCodecMatrix {
+                base_recipe: av1,
+                axes: vec![axis(PlaygroundAxisKind::Crf, &["32", "34", "36"])],
+            },
+        ];
+        let variants = expand_playground_variants(&req).unwrap();
+        assert_eq!(variants.len(), 51);
+        assert!(variants[..48].iter().all(|v| v.recipe.crf == 24 && v.recipe.codec == VideoCodec::Hevc));
+        assert!(variants[48..].iter().all(|v| v.recipe.effort == "7" && v.recipe.codec == VideoCodec::Av1));
+        assert_eq!(variants[50].id, "v-50");
+        assert_eq!(variants[50].recipe.crf, 36);
+        assert_eq!(variants[50].recipe.preset_name, req.base_recipe.preset_name);
+        assert_eq!(validate_playground_size(variants.len(), req.batch_source_paths.len()).unwrap(), 102);
+        req.codec_matrices[1].axes.push(axis(PlaygroundAxisKind::Effort, &["slow"]));
+        assert!(expand_playground_variants(&req).unwrap_err().contains("AV1"));
+        req.codec_matrices[1].axes.clear();
+        assert_eq!(expand_playground_variants(&req).unwrap().len(), 49);
     }
 
     #[test]
@@ -1878,6 +1985,7 @@ mod tests {
         let req = PlaygroundRunRequest {
             source_path: "/tmp/clip.mp4".to_string(),
             extra_axes: vec![],
+            codec_matrices: Vec::new(),
             batch_source_paths: vec![],
             start_secs: None,
             duration_secs: None,
