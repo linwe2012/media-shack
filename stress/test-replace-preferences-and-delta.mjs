@@ -335,5 +335,6 @@ try {
     await openReplace(); await permanent.waitFor(); await cancel.click();
     assert.deepEqual(errors,[]);
     console.log("Permanent Replace scopes: cancel, session, share, durable global, reset, changed and unknown mounts",viewport);
+    await page.close();
   }
 } finally { await browser.close(); }
