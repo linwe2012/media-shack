@@ -494,6 +494,36 @@ fn staged_attempt_fixture(
 }
 
 #[test]
+fn launch_never_unlinks_an_unverified_partial_or_its_neighbors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let service = crate::AppService::new_for_test(dir.to_owned()).unwrap();
+    let db = &service.scheduler.db;
+    let queue = seed_queue(db, dir);
+    for (attempt, folder_name) in [("first", ".ffq-staging"), ("second", ".ffq-staging-personal")] {
+        let mut job = seed_job(db, dir, &queue.id, &format!("{attempt}.mp4"), JobStatus::Encoding);
+        job.current_attempt_id = Some(attempt.into());
+        db.upsert_job(&job).unwrap();
+        let folder = dir.join(folder_name).join(attempt);
+        std::fs::create_dir_all(&folder).unwrap();
+        let stage = folder.join("partial.ffq-part");
+        let neighbor = folder.join("other.txt");
+        db.record_attempt_start(
+            attempt, &job.id, &queue.id, &folder.to_string_lossy(), &stage.to_string_lossy(),
+        ).unwrap();
+        std::fs::write(&stage, b"not the encoder's file").unwrap();
+        std::fs::write(&neighbor, b"unrelated").unwrap();
+        service.scheduler.reconcile_on_launch().unwrap();
+        let saved = db.get_job(&job.id).unwrap().unwrap();
+        assert_eq!(saved.status, JobStatus::Interrupted);
+        assert!(saved.diagnostics.unwrap().contains(stage.to_string_lossy().as_ref()));
+        assert_eq!(std::fs::read(&stage).unwrap(), b"not the encoder's file");
+        assert_eq!(std::fs::read(&neighbor).unwrap(), b"unrelated");
+        assert!(db.list_stale_attempts().unwrap().is_empty());
+    }
+}
+
+#[test]
 fn staged_resolution_rejects_a_substitute_wrong_attempt_or_missing_receipt() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();

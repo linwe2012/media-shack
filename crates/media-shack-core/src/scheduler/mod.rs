@@ -557,30 +557,45 @@ impl Scheduler {
             }
         }
 
-        // 2. Reconcile stale active attempts & remove ONLY tracked orphaned staging files
+        // 2. A running attempt records a planned path before FFmpeg starts,
+        // not the identity of a file still there after a crash. Never unlink
+        // a later occupant, or take a new fingerprint as proof of ownership.
         for (attempt_id, job_id, staging_dir, partial_path) in self.db.list_stale_attempts()? {
-            let _ = self
-                .db
-                .record_attempt_finish(&attempt_id, None, "interrupted");
-            let p = Path::new(&partial_path);
-            if p.is_file() && partial_path.contains(".ffq-staging") {
-                let _ = std::fs::remove_file(p);
+            self.db.record_attempt_finish(&attempt_id, None, "interrupted")?;
+            let partial = Path::new(&partial_path);
+            let dir = Path::new(&staging_dir);
+            let absent = matches!(
+                std::fs::symlink_metadata(partial),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            );
+            if absent && partial.parent() == Some(dir)
+                && dir.file_name().is_some_and(|n| n == attempt_id.as_str())
+                && dir.parent().and_then(Path::file_name).is_some_and(|n| n == ".ffq-staging")
+                && crate::platform::verify_no_symlink_ancestors(dir).is_ok()
+            {
+                // Never recursively clean an attempt directory.
+                let _ = std::fs::remove_dir(dir);
             }
-            let sd = Path::new(&staging_dir);
-            // Non-recursive remove_dir only deletes the staging folder when empty,
-            // preserving any unexpected user files inside it for inspection.
-            if sd.is_dir() && staging_dir.contains(".ffq-staging") {
-                let _ = std::fs::remove_dir(sd);
-            }
-            if let Ok(Some(mut job)) = self.db.get_job(&job_id) {
+            if let Some(mut job) = self.db.get_job(&job_id)? {
                 if matches!(
                     job.status,
                     JobStatus::Probing | JobStatus::Encoding | JobStatus::Verifying
-                ) {
+                ) && job.current_attempt_id.as_ref().is_none_or(|id| id == &attempt_id)
+                {
                     job.status = JobStatus::Interrupted;
                     job.status_reason = Some("Interrupted by previous exit".to_string());
+                    if !absent {
+                        let note = format!(
+                            "No file was removed at '{}'. Inspect this interrupted output manually or retry to a fresh stage.",
+                            partial.display()
+                        );
+                        job.diagnostics = Some(match job.diagnostics.take() {
+                            Some(old) if !old.is_empty() => format!("{old}\n{note}"),
+                            _ => note,
+                        });
+                    }
                     job.updated_at = Utc::now().timestamp();
-                    let _ = self.db.upsert_job(&job);
+                    self.db.upsert_job(&job)?;
                 }
             }
         }
