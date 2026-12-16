@@ -15,6 +15,10 @@
 - Cloud: `node stress/test-organize-size-share.mjs` mounts production Svelte with synthetic IPC; the native `organize_size` scoped GPUI tests use an isolated real SQLite fixture and rendered control geometry.
 
 
+## Automated workflow evidence
+
+Run `cargo test --release -p media-shack-core --test organize_workflow`. It calls the shared production Library service used by both editions and operates on actual playable MP4s in a disposable folder. It verifies that a file arriving after review is not overwritten, successful Move changes both disk and catalog, and a fresh service using the same SQLite profile can Undo without overwriting a new occupant of the original path. No filesystem or failure mocking. This is shared-service evidence, not a native window or cross-volume test. The desktop release check still needs native file pickers and controls.
+
 ## Desktop and fixtures
 
 Use **Computer Use** for desktop cases. Open the real window, drop files from Finder or Explorer, use native pickers and dialogs, click, type, scroll, and quit and reopen. Use screenshots or the accessibility tree to locate controls. For GPUI controls without accessibility labels, inspect the window visually. Open outputs in an independent player. A Completed badge, a test-suite count, or a mocked UI result alone cannot establish what happened to a file.

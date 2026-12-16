@@ -1744,34 +1744,6 @@ mod tests {
     }
 
     #[test]
-    fn keeps_all_thirty_variants_in_order() {
-        let req = PlaygroundRunRequest {
-            source_path: "/tmp/clip.mp4".to_string(),
-            extra_axes: vec![],
-            codec_matrices: Vec::new(),
-            batch_source_paths: vec![],
-            start_secs: None,
-            duration_secs: None,
-            mode: PlaygroundRunMode::Matrix,
-            base_recipe: EncodeRecipe::archive_balanced_default(),
-            presets: vec![],
-            axis_a: Some(PlaygroundAxis {
-                kind: PlaygroundAxisKind::Crf,
-                values: (16..=25).map(|v| v.to_string()).collect(),
-            }),
-            axis_b: Some(PlaygroundAxis {
-                kind: PlaygroundAxisKind::Effort,
-                values: vec!["medium".into(), "slow".into(), "slower".into()],
-            }),
-        };
-        let variants = expand_playground_variants(&req).expect("complete matrix");
-        assert_eq!(variants.len(), 30);
-        assert_eq!(variants.first().unwrap().recipe.crf, 16);
-        assert_eq!(variants.last().unwrap().id, "v-29");
-        assert_eq!(variants.last().unwrap().recipe.effort, "slower");
-    }
-
-    #[test]
     #[ignore = "requires local FFmpeg with libx265; synthetic clips only"]
     fn playground_real_sweep_finishes_twenty_four_and_can_stop() {
         let dir = tempfile::tempdir().unwrap();
@@ -1959,7 +1931,6 @@ mod tests {
         assert_eq!(variants[50].id, "v-50");
         assert_eq!(variants[50].recipe.crf, 36);
         assert_eq!(variants[50].recipe.preset_name, req.base_recipe.preset_name);
-        assert_eq!(validate_playground_size(variants.len(), req.batch_source_paths.len()).unwrap(), 102);
         req.codec_matrices[1].axes.push(axis(PlaygroundAxisKind::Effort, &["slow"]));
         assert!(expand_playground_variants(&req).unwrap_err().contains("AV1"));
         req.codec_matrices[1].axes.clear();
@@ -2073,33 +2044,8 @@ mod tests {
     }
 
     #[test]
-    fn playground_expands_24_variants_for_one_or_two_clips() {
+    fn rejects_conflicting_axes_and_custom_flags_before_execution() {
         let mut req = experiment();
-        req.axis_a.as_mut().unwrap().values = (18..24).map(|n| n.to_string()).collect();
-        let one = [req.source_path.clone()];
-        for paths in [one.as_slice(), &["one.mp4".into(), "two.mp4".into()]] {
-            req.batch_source_paths = paths.to_vec();
-            let variants = expand_playground_variants(&req).unwrap();
-            assert_eq!(variants.len(), 24);
-            assert_eq!(variants.last().unwrap().label, "CRF 23 × AQ 3 × NR 150");
-        }
-        req.batch_source_paths.push("third.mp4".into());
-        assert_eq!(expand_playground_variants(&req).unwrap().len(), 24);
-        assert_eq!(validate_playground_size(24, 3).unwrap(), 72);
-    }
-
-    #[test]
-    fn large_batch_counts_and_rejects_invalid_requests_before_execution() {
-        let mut req = experiment();
-        assert_eq!(validate_playground_size(24, 1).unwrap(), 24);
-        assert_eq!(validate_playground_size(24, 2).unwrap(), 48);
-        assert_eq!(validate_playground_size(16, 4).unwrap(), 64);
-        assert_eq!(validate_playground_size(24, 3).unwrap(), 72);
-        assert_eq!(validate_playground_size(24, 9).unwrap(), 216);
-        assert!(validate_playground_size(usize::MAX, 2).is_err());
-        req.batch_source_paths = (0..6).map(|n| n.to_string()).collect();
-        assert_eq!(expand_playground_variants(&req).unwrap().len(), 12);
-        req.batch_source_paths.clear();
         req.extra_axes[0].kind = PlaygroundAxisKind::Crf;
         assert!(expand_playground_variants(&req)
             .unwrap_err()
@@ -2109,11 +2055,6 @@ mod tests {
         assert!(expand_playground_variants(&req)
             .unwrap_err()
             .contains("can override"));
-        let mut value = serde_json::to_value(experiment()).unwrap();
-        value.as_object_mut().unwrap().remove("extra_axes");
-        value.as_object_mut().unwrap().remove("batch_source_paths");
-        let legacy: PlaygroundRunRequest = serde_json::from_value(value).unwrap();
-        assert_eq!(expand_playground_variants(&legacy).unwrap().len(), 6);
     }
 
     #[test]

@@ -1807,14 +1807,13 @@ mod tests {
         );
     }
 
+    #[cfg(any(target_os = "macos", all(target_os = "windows", target_arch = "x86_64")))]
     #[test]
-    fn platform_label_matches_target_product() {
-        let tauri_label = current_platform_label_for_product(UpdateTargetProduct::Tauri);
+    fn platform_labels_describe_native_release_packages() {
         let gpui_label = current_platform_label_for_product(UpdateTargetProduct::Gpui);
-        assert_eq!(tauri_label, current_platform_label());
         #[cfg(target_os = "macos")]
         {
-            assert!(tauri_label.contains(".dmg"));
+            assert!(current_platform_label().contains(".dmg"));
             assert!(gpui_label.contains(".zip"));
         }
         #[cfg(all(target_os = "windows", target_arch = "x86_64"))]

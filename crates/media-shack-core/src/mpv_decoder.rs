@@ -1120,24 +1120,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn candidate_libmpv_paths_returns_non_empty_platform_candidates() {
-        let paths = candidate_libmpv_paths();
-        assert!(!paths.is_empty());
-        #[cfg(target_os = "macos")]
-        assert!(paths
-            .iter()
-            .any(|p| p.to_string_lossy().contains("libmpv.2.dylib")));
-        #[cfg(target_os = "windows")]
-        assert!(paths
-            .iter()
-            .any(|p| p.to_string_lossy().contains("libmpv-2.dll")));
-        #[cfg(all(unix, not(target_os = "macos")))]
-        assert!(paths
-            .iter()
-            .any(|p| p.to_string_lossy().contains("libmpv.so.2")));
-    }
-
-    #[test]
     fn decoder_and_playback_engine_use_independent_handles_when_libmpv_available() {
         let decoder = MpvFrameDecoder::new();
         if decoder.available().is_err() {

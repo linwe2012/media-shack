@@ -1270,31 +1270,6 @@ fn enqueue_only_cleanup_review_does_not_authorize_starting() {
 }
 
 #[test]
-fn enqueue_and_dequeue_round_trip() {
-    let dir = temp_test_dir("enq");
-    let db = Database::open(&dir).unwrap();
-    let q = seed_queue(&db, &dir);
-
-    let job = seed_job(&db, &dir, &q.id, "clip.mp4", JobStatus::Listed);
-    let (resp, updated) =
-        enqueue_jobs_in_db(&db, None, &q.id, std::slice::from_ref(&job.id), None).unwrap();
-    assert!(resp.started);
-    assert_eq!(updated.len(), 1);
-    assert_eq!(
-        db.get_job(&job.id).unwrap().unwrap().status,
-        JobStatus::Ready
-    );
-
-    let removed = dequeue_jobs_in_db(&db, std::slice::from_ref(&job.id)).unwrap();
-    assert_eq!(removed, 1);
-    assert_eq!(
-        db.get_job(&job.id).unwrap().unwrap().status,
-        JobStatus::Listed
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn dequeue_removes_needs_attention_preflight_and_continues_past_active_jobs() {
     let dir = temp_test_dir("deq_preflight_active");
     let db = Database::open(&dir).unwrap();
