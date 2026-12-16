@@ -444,7 +444,11 @@ impl Scheduler {
             .and_then(|p| p.full_blake3.as_ref())
             .is_some()
         {
-            capture_file_identity_with_blake3(src_path)
+            if job.source_fingerprint.as_ref().is_some_and(|fp| fp.sampled_blake3.is_some()) {
+                crate::platform::common::capture_paired_file_identity(src_path)
+            } else {
+                capture_file_identity_with_blake3(src_path)
+            }
         } else {
             capture_file_identity(src_path)
         };
@@ -1630,7 +1634,7 @@ impl Scheduler {
         job.output_fingerprint = if replaced_original {
             capture_file_identity(final_dest).ok()
         } else {
-            crate::platform::common::capture_paired_output_identity(final_dest).ok()
+            crate::platform::common::capture_paired_file_identity(final_dest).ok()
         };
         job.full_decode_verified = full_decode_verified;
         job.error_stage = None;
@@ -2098,7 +2102,11 @@ impl Scheduler {
             .and_then(|p| p.full_blake3.as_ref())
             .is_some()
         {
-            capture_file_identity_with_blake3(&src_path)
+            if job.source_fingerprint.as_ref().is_some_and(|fp| fp.sampled_blake3.is_some()) {
+                crate::platform::common::capture_paired_file_identity(&src_path)
+            } else {
+                capture_file_identity_with_blake3(&src_path)
+            }
         } else {
             capture_file_identity(&src_path)
         };

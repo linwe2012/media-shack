@@ -312,7 +312,7 @@ fn compute_paired_blake3(file: &mut File, size: u64) -> Result<(String, String),
     Ok((full.finalize().to_hex().to_string(), sample.finalize().to_hex().to_string()))
 }
 
-pub(crate) fn capture_paired_output_identity(path: &Path) -> Result<SourceFingerprint, String> {
+pub(crate) fn capture_paired_file_identity(path: &Path) -> Result<SourceFingerprint, String> {
     capture_digests_impl(path, None, None, true)
 }
 

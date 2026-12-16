@@ -2716,8 +2716,8 @@ fn replace_original_quick_sample_and_full_only_guard() {
         let encoded = vec![61; out_len];
         std::fs::write(&src, &original).unwrap();
         std::fs::write(&out, &encoded).unwrap();
-        let output = crate::platform::common::capture_paired_output_identity(&out).unwrap();
-        let mut saved = crate::platform::common::capture_paired_output_identity(&src).unwrap();
+        let output = crate::platform::common::capture_paired_file_identity(&out).unwrap();
+        let mut saved = crate::platform::common::capture_paired_file_identity(&src).unwrap();
         assert_eq!(saved.full_blake3, capture_file_identity_with_blake3(&src).unwrap().full_blake3);
         assert_eq!(saved.sampled_blake3, crate::platform::capture_file_identity_with_sampled_blake3(&src,None,None).unwrap().sampled_blake3);
         if !paired { saved.sampled_blake3 = None; }
