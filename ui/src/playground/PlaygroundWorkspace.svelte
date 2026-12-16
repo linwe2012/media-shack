@@ -17,6 +17,7 @@
     addPlaygroundSources,
     makeDefaultRecipe,
     PLAYGROUND_CRF,
+    parseAxisValues,
     playgroundWorkspaceState,
     previewUrlForRelPath,
     removePlaygroundSource,
@@ -1127,8 +1128,8 @@
                 {@const draft = matrixSetting(base, codec, option.kind, settingDrafts)}
                 {@const name = isSharedMatrixSetting(option.kind) || option.label.startsWith(codec.toUpperCase() + " ") ? option.label : codec.toUpperCase() + " " + option.label}
                 <div class="pg-axis-box">
+                  <span class="pg-label pg-axis-name">{option.label}</span>
                   <div class="pg-axis-head">
-                    <span class="pg-label">{option.label}</span>
                     <select class="pg-select pg-select-sm" data-playground-select aria-label={name + " mode"}
                       value={draft.parameterized ? "parameterized" : "fixed"}
                       onchange={(e) => editMatrixSetting(codec, option.kind, { parameterized: e.currentTarget.value === "parameterized" })}>
@@ -1136,6 +1137,8 @@
                       <option value="parameterized">Parameterized</option>
                     </select>
                   </div>
+                  <div class="pg-axis-values">
+                    <div class="pg-axis-value-line">
                   {#if draft.parameterized}
                     <input type="text" class="pg-input" value={draft.values} placeholder="Comma-separated values"
                       aria-label={name + " values"}
@@ -1146,7 +1149,14 @@
                       step={option.kind === "crf" ? 1 : undefined} value={draft.fixed} aria-label={name + " fixed value"}
                       oninput={(e) => editMatrixSetting(codec, option.kind, { fixed: e.currentTarget.value })} />
                   {/if}
-                  <small class="muted">{option.hint}</small>
+                    </div>
+                    <div class="pg-axis-foot">
+                      <small class="muted">{option.hint}</small>
+                      {#if draft.parameterized}
+                        {@const count = parseAxisValues(draft.values).length}
+                        <span class="pg-axis-value-count muted tabular-nums" aria-label={name + " value count"}>{count} {count === 1 ? "value" : "values"}</span>
+                      {/if}
+                    </div>
                   {#if option.kind === "crf"}
                     <div class="pg-quality-bands" role="group" aria-label={name + " recommended bands"}>
                       {#each PLAYGROUND_CRF[codec].bands as band, index (band.label)}
@@ -1170,6 +1180,7 @@
                       {/each}
                     </div>
                   {/if}
+                  </div>
                 </div>
     {/if}
   {/snippet}
@@ -1472,26 +1483,31 @@
               {/each}
             </select>
           </label>
-          <label class="pg-field">
-            <span class="pg-label">Codec</span>
-            <select class="pg-select" data-playground-select aria-label="Codec mode"
+        </div>
+        <div class="pg-axis-box">
+          <span class="pg-label pg-axis-name">Codec</span>
+          <div class="pg-axis-head">
+            <select class="pg-select pg-select-sm" data-playground-select aria-label="Codec mode"
               value={codecParameterized ? "parameterized" : "fixed"}
               onchange={(e) => { codecParameterized = e.currentTarget.value === "parameterized"; }}>
               <option value="fixed">Fixed</option>
               <option value="parameterized">Parameterized</option>
             </select>
-          </label>
+          </div>
           {#if codecParameterized}
-            <div class="pg-field" role="group" aria-label="Encoders to compare">
-              <span class="pg-label">Encoders to compare</span>
-              {#each (["hevc", "av1"] as const) as codec (codec)}
-                <label><input type="checkbox" checked={sweepCodecs.includes(codec)} onchange={() => toggleSweepCodec(codec)} />
-                  {codec.toUpperCase()}</label>
-              {/each}
+            <div class="pg-axis-foot" role="group" aria-label="Encoders to compare">
+              <div class="pg-axis-foot">
+                {#each (["hevc", "av1"] as const) as codec (codec)}
+                  <label><input type="checkbox" checked={sweepCodecs.includes(codec)} onchange={() => toggleSweepCodec(codec)} />
+                    {codec.toUpperCase()}</label>
+                {/each}
+              </div>
+              <span class="pg-axis-value-count muted tabular-nums" aria-label="Codec value count">
+                {sweepCodecs.length} {sweepCodecs.length === 1 ? "encoder" : "encoders"}
+              </span>
             </div>
           {:else}
-            <label class="pg-field">
-              <span class="pg-label">Encoder</span>
+            <label class="pg-axis-value-line">
               <select class="pg-select" data-playground-select aria-label="Fixed encoder"
                 value={fixedCodec} onchange={(e) => { fixedCodec = e.currentTarget.value as MatrixCodec; }}>
                 <option value="hevc">HEVC</option>
@@ -2641,32 +2657,22 @@
 
   .pg-warning { color: var(--err); }
   .pg-base-select { min-width: min(180px, 100%); max-width: 100%; flex: 1 1 200px; }
-  .pg-axis-head :global(.ms-select-wrap) { min-width: 0; flex: 1; }
-  .pg-matrix-panel :global(.ms-select-btn) { min-width: 0; max-width: 100%; width: 100%; }
-  .pg-axes-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr));
-    gap: 10px;
-  }
-
+  .pg-axis-head :global(.ms-select-wrap) { min-width: 0; width: 100%; }
+  .pg-axes-grid { display: flex; flex-direction: column; gap: 6px; }
   .pg-axis-box {
+    display: grid;
+    grid-template-columns: minmax(4rem, 0.75fr) minmax(6.75rem, 0.85fr) minmax(0, 2fr);
+    align-items: start;
+    gap: 6px;
     min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 7px;
-    padding: 9px 10px;
-    border-radius: 8px;
-    background: var(--bg);
-    border: 1px solid var(--border);
+    padding: 6px 0;
   }
-
-  .pg-axis-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-  }
-
+  .pg-axis-name { align-self: start; padding-top: 5px; }
+  .pg-axis-head, .pg-axis-values, .pg-axis-value-line { min-width: 0; }
+  .pg-axis-head .pg-select, .pg-axis-value-line .pg-input { width: 100%; min-width: 0; }
+  .pg-axis-values { display:flex; flex-direction:column; gap:4px; }
+  .pg-axis-foot { display:flex; flex-wrap:wrap; align-items:baseline; justify-content:space-between; gap:4px; }
+  .pg-axis-value-count { font-size:10px; white-space:nowrap; }
   .pg-progress-banner {
     display: flex;
     flex-direction: column;

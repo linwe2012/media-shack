@@ -2044,15 +2044,20 @@ impl MediaShackApp {
                 choices.insert(0, (draft.fixed.clone(), draft.fixed.clone()));
             }
             let mut row = group()
-                .child(div().text_color(Palette::muted()).child(axis_label(kind)))
-                .children([(false, "Fixed"), (true, "Parameterized")].into_iter().map(|(mode, label)| {
+                .child(div().w(px(124.0)).flex_shrink_0().text_color(Palette::muted()).child(axis_label(kind)))
+                .child(group().w(px(153.0)).flex_shrink_0().children([(false, "Fixed"), (true, "Parameterized")].into_iter().map(|(mode, label)| {
                     choice_pill(SharedString::from(format!("pg-setting-{}-{kind:?}-{label}", codec.short_tag())), label,
                         draft.parameterized == mode,
                         cx.listener(move |this, _, _, cx| {
                             this.playground_ui.edit_matrix_draft(codec, kind, |state| state.parameterized = mode);
                             cx.notify();
                         }))
-                }));
+                })));
+            let value_count = draft.values.len();
+            let count_label = || {
+                let label = if value_count == 1 { "value" } else { "values" };
+                div().text_color(Palette::muted()).child(format!("{value_count} {label}"))
+            };
             if kind == PlaygroundAxisKind::Crf {
                 let (min, max) = codec.playground_crf_range();
                 let sweep = draft.parameterized;
@@ -2064,6 +2069,7 @@ impl MediaShackApp {
                 };
                 return row
                     .child(div().w(px(if sweep { 140.0 } else { 66.0 })).child(Input::new(input)))
+                    .when(sweep, |row| row.child(count_label()))
                     .child(div().text_color(Palette::muted()).child(hint))
                     .child(group().w_full().children(codec.playground_quality_bands().into_iter().enumerate().map(
                         |(index, (low, high, value))| {
@@ -2111,7 +2117,7 @@ impl MediaShackApp {
                         cx.notify();
                     }))
             }));
-            row
+            row.when(draft.parameterized, |row| row.child(count_label()))
         };
         div()
             .flex()
@@ -2134,14 +2140,14 @@ impl MediaShackApp {
                     })),
             )
             .child(group()
-                .child(div().text_color(Palette::muted()).child("Codec:"))
-                .children([(false, "Fixed"), (true, "Parameterized")].into_iter().map(|(state, name)| {
+                .child(div().w(px(124.0)).flex_shrink_0().text_color(Palette::muted()).child("Codec"))
+                .child(group().w(px(153.0)).flex_shrink_0().children([(false, "Fixed"), (true, "Parameterized")].into_iter().map(|(state, name)| {
                     choice_pill(SharedString::from(format!("pg-codec-mode-{name}")), name, pg.codec_parameterized == state,
                         cx.listener(move |this, _, _, cx| {
                             this.playground_ui.codec_parameterized = state;
                             cx.notify();
                         }))
-                }))
+                })))
                 .children([VideoCodec::Hevc, VideoCodec::Av1].into_iter().map(|codec| {
                     choice_pill(SharedString::from(format!("pg-codec-{}", codec.short_tag())), codec.display_name(),
                         pg.matrix_codecs().contains(&codec),
@@ -2158,7 +2164,13 @@ impl MediaShackApp {
                             }
                             cx.notify();
                         }))
-                })))
+                }))
+                .when(pg.codec_parameterized, |row| {
+                    let count = pg.sweep_codecs.len();
+                    row.child(div().text_color(Palette::muted()).child(format!(
+                        "{count} {}", if count == 1 { "encoder" } else { "encoders" }
+                    )))
+                }))
             .child(div().flex().flex_col().gap(px(5.)).min_w_0()
                 .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child("Shared settings"))
                 .children([PlaygroundAxisKind::Container, PlaygroundAxisKind::TenBit]

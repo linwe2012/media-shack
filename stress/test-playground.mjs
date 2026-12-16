@@ -153,6 +153,11 @@ try {
   assert(await perClip.isDisabled());
   assert.match(await pg.innerText(), /CRF: enter whole numbers from 0 to 51/);
   await hevcCrf.fill("18, 22, 26, 28, 30, 32");
+  const rowCount = (label) => pg.getByLabel(label + " value count", {exact:true});
+  assert.equal(await rowCount("HEVC CRF").innerText(), "6 values");
+  assert.equal(await rowCount("HEVC AQ mode").innerText(), "2 values");
+  assert.equal(await rowCount("Bit Depth").innerText(), "2 values");
+  assert.equal(await rowCount("Container").count(), 0);
   assert.match(await count.innerText(), /24 variants × 2 clips = 48 outputs/);
   await hevcCrf.fill(Array.from({length:12},(_,i)=>String(16+i)).join(", "));
   assert(await all.isEnabled() && await perClip.isEnabled());
@@ -163,6 +168,10 @@ try {
   for (const width of [1320, 1080, 820]) {
     await page.setViewportSize({ width, height: 520 });
     assert(await pg.locator(".pg-setup-card").evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+    const positions = await pg.locator(".pg-axis-head select").evaluateAll((selects) =>
+      selects.map(select => (select.closest(".ms-select-wrap") ?? select).getBoundingClientRect().x));
+    assert(positions.length > 3 && positions.every(x => Math.abs(x - positions[0]) < 1),
+      "Fixed / Parameterized inputs must share a column at " + width);
     for (const control of [all, perClip, pgButton("Base preset")]) {
       await control.scrollIntoViewIfNeeded();
       assert(await control.evaluate((el) => {
@@ -227,6 +236,7 @@ try {
   assert.equal(await page.evaluate(() => window.pgAudit.canceled), 1);
   await page.evaluate(() => { window.pgAudit.delay = 0; window.pgAudit.eventFirst = true; });
   await select("Codec mode", "Parameterized");
+  assert.equal(await rowCount("Codec").innerText(), "2 encoders");
   assert.equal(await pg.getByLabel("HEVC Effort / Preset fixed value", { exact:true }).inputValue(), "slower");
   assert.equal(await pg.locator('select[aria-label="Bit Depth mode"]').count(), 1);
   assert.equal(await pg.locator('select[aria-label="Container mode"]').count(), 1);
