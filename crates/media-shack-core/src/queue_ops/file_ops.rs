@@ -1048,7 +1048,12 @@ pub(crate) fn replace_original_with_progress(
             !permanent_delete && keep_backup && remembered
         };
         if !same_scope || scope.larger != is_larger || !confirmed_action {
-            return Err("REPLACE_SHARE_REVIEW:The share or original size changed. Confirm before replacing.".into());
+            let message = if scope.permanent_confirmation.is_some() {
+                "The share or original size changed. Confirm before replacing."
+            } else {
+                "The share, file size, or saved backup choice changed. Confirm before replacing."
+            };
+            return Err(format!("REPLACE_SHARE_REVIEW:{message}"));
         }
     }
 
