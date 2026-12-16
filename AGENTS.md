@@ -36,6 +36,10 @@
   - `cargo check --release --all-targets` and `cargo clippy --release --all-targets -- -D unused-imports -D unreachable-code -D unused-mut` (uses `--release` to avoid creating a duplicate `debug/` build tree; enforced in GitHub Actions when `cargo` is unavailable locally)
 - **Release-only local builds & tests (required):** Always pass `--release` for local `cargo check`, `cargo test`, `cargo build`, and `cargo run` commands (`scripts/dev-app.sh` also defaults to `--release`). Do not build a separate `target/debug/` tree — reuse `target/release/` for both installing and testing.
 
+## Test evidence
+- For file workflows, test the production service or installed UI against disposable playable media and real filesystem changes. Verify what actually exists at each path, its contents and the resulting catalog/queue state. Exercise recovery and existing-file protection with real conditions. A mocked command can verify UI wiring, not a move, encode, Trash, or install.
+- Keep lower-level checks only when they catch a distinct regression that is not already covered by a stronger test. Do not duplicate arithmetic, wrapper return values, or implementation details to increase the count. For acceptance coverage, see [TEST_PLAN.md](./TEST_PLAN.md).
+
 ## Versioning, Tagging & GitHub Releases
 - **Only the patch number may advance automatically.** Routine fixes and features use the next patch on the latest release line without separate version approval. Changing the minor or major number requires the repository owner’s explicit permission.
 - Keep the three package manifests, workspace `Cargo.lock` and `src-tauri/tauri.conf.json` synchronized when releasing. Record candidate evidence in the [package sign-off matrix](TEST_PLAN.md#package-and-overnight-sign-off).

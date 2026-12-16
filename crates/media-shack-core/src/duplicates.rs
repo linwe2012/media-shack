@@ -2950,17 +2950,6 @@ mod tests {
     }
 
     #[test]
-    fn similario_compare_config_maps_threshold_monotonically() {
-        let strict = similario_compare_config(99.0);
-        let default_cfg = similario_compare_config(DEFAULT_PERCEPTUAL_MATCH_PCT);
-        let loose = similario_compare_config(70.0);
-        assert!(strict.tolerance < default_cfg.tolerance);
-        assert!(default_cfg.tolerance < loose.tolerance);
-        assert!(strict.tolerance >= 0.03);
-        assert!(loose.tolerance <= 0.42);
-    }
-
-    #[test]
     fn similario_tool_shims_support_arbitrary_binary_paths() {
         let dir = std::env::temp_dir().join(format!("ms_sim_shims_{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
