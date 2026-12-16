@@ -20,6 +20,22 @@ const mock = (await readFile("stress/mock-tauri.js", "utf8")).replace("smoke: 10
       }
       return {id};
     }
+    if (command === "duplicate_comparison_frame") {
+      const f=window.duplicateFixture;
+      f.frames.push(args);
+      if (f.holdFrame) {
+        f.holdFrame=false;
+        await new Promise(resolve=>{ f.releaseFrame=resolve; });
+      }
+      if (f.failure===args.target.file_key) {
+        f.failure=null;
+        throw new Error("Synthetic decode failure");
+      }
+      const canvas=document.createElement("canvas");
+      canvas.width=8;
+      canvas.height=8;
+      return Uint8Array.from(atob(canvas.toDataURL("image/jpeg").split(",")[1]),c=>c.charCodeAt(0)).buffer;
+    }
     if (command === "duplicates_list_groups") {
       const f = window.duplicateFixture;
       f.reads++;
@@ -30,7 +46,7 @@ const mock = (await readFile("stress/mock-tauri.js", "utf8")).replace("smoke: 10
       }
       if (f.failRead) { f.failRead=false; throw new Error("Synthetic read interrupted"); }
       const make=(i)=>({
-        entry:{file_key:"k"+i,asset_id:"a"+i,filename:"clip"+i+".mp4",path:"/generated/clip"+i+".mp4",
+        entry:{file_key:"k"+i,asset_id:"a"+i,location_id:"loc"+i,volume_id:"vol",os_file_id:"id"+i,filename:"clip"+i+".mp4",path:"/generated/clip"+i+".mp4",
           media_type:"video",size_bytes:50+i,duration_secs:10*i,is_online:true,integrity_status:"verified"},
         suggested_keep:i===1,keep_reason:i===1?"Primary":"Manual review"
       });
@@ -56,7 +72,11 @@ try {
       return route.abort();
     });
     page.setDefaultTimeout(6500);
-    await page.addInitScript(()=> {window.duplicateFixture={reads:0,count:0};});
+    await page.addInitScript(()=> {
+      const f=window.duplicateFixture={reads:0,count:0,frames:[],revoked:[]};
+      const revoke=URL.revokeObjectURL.bind(URL);
+      URL.revokeObjectURL=url=>{f.revoked.push(url);revoke(url);};
+    });
     await page.goto("https://media-shack.test/ui/index.html?stress=1&size=smoke");
     await page.locator('[data-tab-mode="organize"]').click();
     const side=page.locator('[data-org-side="catalog_dups"]');
@@ -69,6 +89,44 @@ try {
     };
     const detail=panel.locator("#dup-detail-pane");
     await detail.getByText("Group (equivalent_stream)").waitFor();
+    const frames=detail.locator("#dup-compare-frames");
+    const compare=frames.locator("#btn-dup-sync-load");
+    const left=frames.getByLabel("Left comparison copy");
+    const right=frames.getByLabel("Right comparison copy");
+    const time=frames.locator("#dup-sync-ts");
+    const calls=()=>page.evaluate(()=>window.duplicateFixture.frames);
+    await right.selectOption("k3");
+    assert.equal(await time.getAttribute("max"),"9.9","timestamp cannot exceed the shorter clip");
+    await page.evaluate(()=>{window.duplicateFixture.holdFrame=true;});
+    await compare.click();
+    await page.waitForFunction(()=>typeof window.duplicateFixture.releaseFrame==="function");
+    assert(await compare.isDisabled());
+    await left.selectOption("k2");
+    assert.equal(await time.getAttribute("max"),"19.9");
+    await compare.click();
+    assert.equal((await calls()).length,1,"a changed pair must not start a second decoder yet");
+    await page.evaluate(()=>window.duplicateFixture.releaseFrame());
+    await frames.getByAltText("Comparison frame for clip3.mp4").waitFor();
+    assert.deepEqual((await calls()).map(c=>c.target.file_key),["k1","k2","k3"]);
+    assert.equal((await calls())[2].target.edge_id,"e2");
+    assert((await calls()).every(c=>!("mediaPath" in c) && !("path" in c.target)));
+    assert.equal(await frames.getByAltText("Comparison frame for clip1.mp4").count(),0);
+    const oldUrls=await frames.locator("img").evaluateAll(imgs=>imgs.map(img=>img.src));
+    assert.equal(oldUrls.length,2);
+    await time.press("ArrowRight");
+    assert.equal(await frames.locator("img").count(),0);
+    const revoked=await page.evaluate(()=>window.duplicateFixture.revoked);
+    assert(oldUrls.every(url=>revoked.includes(url)));
+    await page.evaluate(()=>{window.duplicateFixture.failure="k3";});
+    await compare.click();
+    await frames.getByRole("alert").filter({hasText:/clip3.mp4.*Synthetic decode failure/}).waitFor();
+    assert.equal(await frames.locator("img").count(),0,"one failed side must not leave a misleading partial pair");
+    await compare.click();
+    await frames.getByAltText("Comparison frame for clip2.mp4").waitFor();
+    assert.deepEqual((await calls()).slice(-2).map(c=>c.timestampSecs),[0.1,0.1]);
+    await left.selectOption("k3");
+    assert.equal(await right.inputValue(),"k2","choosing the other side swaps the two copies");
+    assert.equal(await frames.locator("img").count(),0);
     const selected=detail.locator(".dup-copy-chk:checked");
     assert.equal(await selected.count(),0);
     const send=(id,state,extra={})=>page.evaluate(({id,state,extra})=>

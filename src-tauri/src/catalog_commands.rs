@@ -702,6 +702,18 @@ pub async fn duplicates_list_groups(
 }
 
 #[tauri::command]
+pub async fn duplicate_comparison_frame(
+    state: State<'_, AppState>,
+    target: media_shack_core::app_service::duplicate_frames::DuplicateFrameTarget,
+    timestamp_secs: f64,
+) -> Result<tauri::ipc::Response, String> {
+    let svc = state.service.clone();
+    let bytes = tokio::task::spawn_blocking(move || svc.duplicate_comparison_frame(&target, timestamp_secs))
+        .await.map_err(|e| format!("Comparison could not finish: {e}"))??;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
 pub fn duplicates_dismiss_edge(state: State<'_, AppState>, edge_id: String) -> Result<(), String> {
     state.service.duplicates_dismiss_edge(&edge_id)
 }

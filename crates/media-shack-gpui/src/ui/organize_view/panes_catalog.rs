@@ -1093,9 +1093,13 @@ impl MediaShackApp {
                     Ok(groups) => {
                         org.catalog_dup_error = None;
                         org.catalog_dup_loaded_filter = filter;
+                        org.catalog_compare.reconcile(&groups);
                         org.catalog_dup_groups = groups;
                     }
-                    Err(e) => org.catalog_dup_error = Some(e),
+                    Err(e) => {
+                        org.catalog_compare.close();
+                        org.catalog_dup_error = Some(e);
+                    }
                 }
                 cx.notify();
             });
@@ -1311,6 +1315,7 @@ impl MediaShackApp {
                                         grp.members.len()
                                     )),
                             )
+                            .flex_wrap()
                             .when_some(merge_target, |b, keeper| {
                                 let others = other_ids.clone();
                                 b.child(modal_btn(
@@ -1329,6 +1334,7 @@ impl MediaShackApp {
                                 ))
                             }),
                     )
+                    .when_some(self.duplicate_comparison_controls(grp, gi, cx), |d, controls| d.child(controls))
                     .children(grp.members.iter().enumerate().map(|(mi, m)| {
                         let is_keeper =
                             selected_keeper.as_deref() == Some(m.entry.asset_id.as_str());
@@ -1392,6 +1398,7 @@ impl MediaShackApp {
                                             .child(m.entry.path.clone()),
                                     ),
                             )
+                            .when_some(self.duplicate_pair_buttons(grp, m, mi, cx), |d, buttons| d.child(buttons))
                             .child(
                                 div()
                                     .flex_shrink_0()

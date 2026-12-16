@@ -1,12 +1,10 @@
 <script lang="ts">
   import { duplicateView } from './duplicate-view.svelte';
-  import type { DuplicateMember, LibraryItem } from './library-view.svelte';
+  import DuplicateComparison from './DuplicateComparison.svelte';
   import { emitAppEvent as emit } from './chrome/events';
 
-  let timestamp = $state(0.5);
   let checkedKeys = $state<string[]>([]);
   let selectedGroup = $derived(duplicateView.groups.find((group) => group.group_id === duplicateView.selectedGroupId) ?? duplicateView.groups[0] ?? null);
-  let maxDuration = $derived(Math.max(1, ...(selectedGroup?.members.slice(0, 2).map((member) => member.entry.duration_secs ?? 1) ?? [])));
   let kept = $derived(selectedGroup?.members.find((member) => member.suggested_keep) ?? selectedGroup?.members[0] ?? null);
 
   let lastReview = '';
@@ -18,7 +16,6 @@
     const review = JSON.stringify([identity, ...group.members.map(({ entry, suggested_keep }) =>
       [entry.file_key, entry.path, entry.blake3_hash, suggested_keep])]);
     if (review === lastReview) return;
-    timestamp = 0.5;
     // Never re-arm an unchecked copy on a refresh; changed membership
     // in the same group requires an explicit selection.
     checkedKeys = identity !== lastGroup && group.match_kind === 'exact'
@@ -35,19 +32,6 @@
 
   import { formatBytesBinary as bytes, formatDurationOrDash as duration } from './format-media';
 
-  function thumbnail(path: string | null): string | null {
-    if (!path) return null;
-    const normalized = path.replace(/\\/g, '/');
-    const marker = '/analysis_cache/';
-    const index = normalized.indexOf(marker);
-    return index < 0 ? null : `thumb://localhost/${normalized.slice(index + marker.length).split('/').map(encodeURIComponent).join('/')}`;
-  }
-
-  function frameSource(item: LibraryItem): string | null {
-    return duplicateView.comparisonFrames[item.file_key] ?? thumbnail(item.thumbnail_path);
-  }
-
-  function renderMember(member: DuplicateMember): string { return member.entry.filename; }
 </script>
 
 {#if duplicateView.loadError}
@@ -79,20 +63,7 @@
         ? 'Exact byte-for-byte duplicate (BLAKE3 verified). At least one copy is always protected from deletion.'
         : 'Visual / stream similarity match — audio tracks and endings may differ. Nothing is pre-checked; compare side-by-side before selecting.'}
     </div>
-    <div class="compare-grid" id="dup-compare-frames" style="margin:10px 0">
-      <div class="inline-row" style="grid-column:1 / -1">
-        <label for="dup-sync-ts">Synchronized Timestamp: <strong>{timestamp.toFixed(1)}s</strong></label>
-        <input id="dup-sync-ts" type="range" min="0" max={maxDuration.toFixed(1)} step="0.5" bind:value={timestamp} style="flex:1" />
-        <button id="btn-dup-sync-load" class="btn btn-secondary btn-sm" type="button" onclick={() => emit('ms-duplicate-load-frames', { timestampSecs: Number(timestamp) })}>Compare Frames at Timestamp</button>
-      </div>
-      {#each selectedGroup.members.slice(0, 2) as member (member.entry.file_key)}
-        {@const src = frameSource(member.entry)}
-        <div class="compare-pane">
-          <div class="compare-label">{renderMember(member)} ({bytes(member.entry.size_bytes)} · {member.entry.audio_codec ? `Audio: ${member.entry.audio_codec}` : 'No audio'})</div>
-          {#if src}<img src={src} alt={`Comparison frame for ${member.entry.filename}`} />{:else}<div class="thumb-placeholder">Click Compare Frames to decode frame</div>{/if}
-        </div>
-      {/each}
-    </div>
+    <DuplicateComparison group={selectedGroup} />
     <div class="dup-files">
     <table class="table-simple">
       <thead><tr><th>Trash?</th><th>Path</th><th>Size</th><th>Res / Codec</th><th>Duration / Bitrate</th><th>Integrity</th><th>Recommendation</th></tr></thead>

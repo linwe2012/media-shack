@@ -138,7 +138,6 @@ export interface AppEventMap {
   "ms-duplicate-merge-tags": void;
   "ms-duplicate-dismiss": void;
   "ms-duplicate-retry": undefined;
-  "ms-duplicate-load-frames": { timestampSecs: number };
   "ms-duplicate-trash": { fileKeys: string[] };
 }
 

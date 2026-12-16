@@ -1,3 +1,4 @@
+mod duplicate_compare;
 mod panes_catalog;
 mod panes_media;
 mod sidebar_panels;
@@ -96,6 +97,7 @@ pub struct OrganizeUiState {
     pub catalog_dup_filter: &'static str,
     pub catalog_dup_groups: Vec<DuplicateGroup>,
     catalog_dup_status: CatalogScanStatus,
+    catalog_compare: duplicate_compare::CatalogCompare,
     catalog_dup_loaded_filter: &'static str,
     catalog_dup_loading: bool,
     catalog_dup_queued: bool,
@@ -225,6 +227,7 @@ impl OrganizeUiState {
             catalog_dup_filter: "all",
             catalog_dup_groups: Vec::new(),
             catalog_dup_status: CatalogScanStatus::Idle,
+            catalog_compare: duplicate_compare::CatalogCompare::new(window, cx),
             catalog_dup_loaded_filter: "all",
             catalog_dup_loading: false,
             catalog_dup_queued: false,

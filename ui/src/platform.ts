@@ -54,7 +54,7 @@ import {
   type WindowGlassStyle,
   type WindowMaterialMode,
 } from './settings-view.svelte';
-import { duplicateView, setDuplicateFrame, setDuplicateGroups, setDuplicateLoadError, clearDuplicateFrames } from './duplicate-view.svelte';
+import { duplicateView, setDuplicateGroups, setDuplicateLoadError } from './duplicate-view.svelte';
 import { setIntegrityHistory, setRepairDiagnosis, setRepairResult, type IntegrityHistory as IntegrityHistoryRecord, type RepairDiagnosis, type RepairResult as RepairResultData } from './repair-view.svelte';
 import { isLiveTask, previewConversion, previewInterrupted, setBackgroundPolicy, setTaskResources, tasksView, type BackgroundTaskPolicy, type CacheStats, type ResourceBudgets, type TaskRecord } from './tasks-view.svelte';
 
@@ -1469,14 +1469,8 @@ export function startPlatform() {
     return state.dupGroups.find((group) => group.group_id === state.selectedDupGroupId) ?? state.dupGroups[0] ?? null;
   }
 
-  function clearDuplicateFrameUrls(): void {
-    Object.values(duplicateView.comparisonFrames).forEach((url) => URL.revokeObjectURL(url));
-    clearDuplicateFrames();
-  }
-
   onAppEvent("ms-duplicate-group-select", ({ groupId }) => {
     state.selectedDupGroupId = groupId;
-    clearDuplicateFrameUrls();
     setDuplicateGroups(state.dupGroups, state.selectedDupGroupId);
   });
   onAppEvent("ms-duplicate-merge-tags", async () => {
@@ -1493,25 +1487,6 @@ export function startPlatform() {
     if (!group) return;
     for (const edge of group.edges) await invoke("duplicates_dismiss_edge", { edgeId: edge.id });
     refreshDuplicates();
-  });
-  onAppEvent("ms-duplicate-load-frames", async ({ timestampSecs }) => {
-    const group = getSelectedDuplicateGroup();
-    if (!group) return;
-    for (const member of group.members.slice(0, 2)) {
-      try {
-        const bytes = await invoke<number[]>("get_comparison_frame", {
-          mediaPath: member.entry.path,
-          timestampSecs,
-          fullResolution: false,
-        });
-        const url = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: "image/jpeg" }));
-        const previous = duplicateView.comparisonFrames[member.entry.file_key];
-        if (previous) URL.revokeObjectURL(previous);
-        setDuplicateFrame(member.entry.file_key, url);
-      } catch (error) {
-        console.warn("Could not decode comparison frame:", error);
-      }
-    }
   });
   onAppEvent("ms-duplicate-trash", async ({ fileKeys }) => {
     const group = getSelectedDuplicateGroup();
