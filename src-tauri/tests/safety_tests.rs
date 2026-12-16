@@ -566,17 +566,18 @@ fn test_non_destructive_restart_reconciliation_preserves_staging_files() {
     )
     .unwrap();
 
-    // Launch reconciliation via Scheduler::new
-    let _sched = Scheduler::new(db);
-
-    assert!(
-        !partial.exists(),
-        "Recorded partial file should be cleaned up"
-    );
-    assert!(
-        unexpected.exists(),
-        "Unexpected file inside .ffq-staging MUST NOT be wiped by recursive remove_dir_all!"
-    );
+    // A running attempt owns a job state, not the file now at its planned
+    // output path. No file-identity receipt was saved for this partial.
+    let _sched = Scheduler::new(db.clone());
+    let interrupted = db.get_job("job-1").unwrap().unwrap();
+    assert_eq!(interrupted.status, JobStatus::Interrupted);
+    assert!(db.list_stale_attempts().unwrap().is_empty());
+    assert!(interrupted
+        .diagnostics
+        .as_deref()
+        .is_some_and(|s| s.contains(partial.to_str().unwrap())));
+    assert_eq!(std::fs::read(&partial).unwrap(), b"partial-encode");
+    assert_eq!(std::fs::read(&unexpected).unwrap(), b"important-unrelated-data");
 }
 
 #[test]
