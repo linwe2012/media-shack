@@ -525,9 +525,15 @@ pub(crate) fn fault_tolerant_replace_impl(
     staged_read: Option<&(dyn Fn(u64, u64) + Sync)>,
     exact_path: bool,
 ) -> Result<Option<PathBuf>, String> {
-    if exact_path {
+    // A user may explicitly approve a changed or remounted original at
+    // preflight. That approval follows the observed live file, never the
+    // next occupant. Staging can take minutes and can run progress callbacks.
+    let bind_live_target = exact_path || (expected_staged_fp.is_some() && expected_source_fp.is_some());
+    if bind_live_target {
         let expected = expected_source_fp.ok_or("Reviewed original has no recorded identity.")?;
-        if expected.link_count != 1 || expected.volume_id.is_empty() || expected.file_id.is_empty() {
+        if (exact_path && expected.link_count != 1)
+            || expected.volume_id.is_empty() || expected.file_id.is_empty()
+        {
             return Err("The reviewed original does not have a unique physical identity.".into());
         }
         if !path_exists_no_follow(source_path)? {
@@ -535,8 +541,8 @@ pub(crate) fn fault_tolerant_replace_impl(
         }
     }
     let matches_original = |expected: &SourceFingerprint, actual: &SourceFingerprint| {
-        (!exact_path || (expected.volume_id == actual.volume_id
-            && expected.file_id == actual.file_id && actual.link_count == 1))
+        (!bind_live_target || (expected.volume_id == actual.volume_id
+            && expected.file_id == actual.file_id && actual.link_count == expected.link_count))
             && replacement_identity_matches(expected, actual)
     };
     let dest_parent = final_path
@@ -639,6 +645,29 @@ pub(crate) fn fault_tolerant_replace_impl(
         }
     }
 
+    if let Some(expected) = expected_source_fp.filter(|_| bind_live_target) {
+        let still_current = capture_file_stat_identity(source_path).is_ok_and(|stat| {
+            stat.file_id == expected.file_id && stat.volume_id == expected.volume_id
+                && stat.size_bytes == expected.size_bytes && stat.mtime_ns == expected.mtime_ns
+                && stat.link_count == expected.link_count
+        });
+        if !still_current {
+            // If someone also occupied the encoded path, never roll back
+            // over them. Report the retained private copy instead.
+            if moved_from_staged {
+                if !matches!(atomic_publish_no_replace(&tmp_new, staged_path), PublishOutcome::Published) {
+                    return Err(format!(
+                        "Original changed or disappeared. No replacement made. Encoded copy retained at '{}'.",
+                        tmp_new.display()
+                    ));
+                }
+            } else {
+                restore_staged(false);
+            }
+            return Err("Original changed or disappeared during staging. Encoded output kept. Refresh and review the target again.".into());
+        }
+    }
+
     if staged_is_final && path_exists_no_follow(final_path).unwrap_or(true) {
         restore_staged(moved_from_staged);
         return Err(format!(
@@ -657,7 +686,7 @@ pub(crate) fn fault_tolerant_replace_impl(
     // When moving the original to OS Trash for a same-path replacement, trash the original
     // directly (preserving its real filename and Finder/Explorer Put-Back path) before moving
     // the staged replacement into place.
-    if use_trash_for_source && same_path && path_exists_no_follow(source_path).unwrap_or(false) {
+    if use_trash_for_source && same_path && (bind_live_target || path_exists_no_follow(source_path).unwrap_or(false)) {
         let fp = match capture_file_identity(source_path) {
             Ok(actual) => {
                 if let Some(expected) = expected_source_fp {
@@ -684,7 +713,7 @@ pub(crate) fn fault_tolerant_replace_impl(
                 "Failed moving original to OS Trash: {e}. Staged output preserved."
             ));
         }
-    } else if move_source_aside && path_exists_no_follow(source_path).unwrap_or(false) {
+    } else if move_source_aside && (bind_live_target || path_exists_no_follow(source_path).unwrap_or(false)) {
         // Move original out of the way to a same-volume backup when permanently deleting or
         // keeping a `.orig` backup (catches Windows file locks before publishing final_path).
         let src_dir = source_path.parent().unwrap_or(dest_parent);

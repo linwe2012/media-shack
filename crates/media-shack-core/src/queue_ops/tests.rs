@@ -1809,6 +1809,57 @@ fn replace_original_rejects_legacy_missing_identity_when_size_mismatches() {
 }
 
 #[test]
+fn replace_rechecks_the_live_target_during_and_after_staging() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let service = crate::AppService::new_for_test(dir.to_owned()).unwrap();
+    let db = &service.scheduler.db;
+    let queue = seed_queue(db, dir);
+    for (case, during_read, swap) in [
+        ("vanished", false, false),
+        ("swapped", false, true),
+        ("vanished_while_reading", true, false),
+        ("swapped_while_reading", true, true),
+    ] {
+        let mut job = cleanup_job(db, dir, &queue, &format!("{case}.mkv"), JobStatus::Completed);
+        job.recipe.container = ContainerFormat::Mkv;
+        job.recipe.tolerant_decode = false;
+        let source = Path::new(&job.source_path);
+        let moved = source.with_extension("moved");
+        let output = Path::new(&job.destination_path);
+        let original = std::fs::read(source).unwrap();
+        let encoded = b"verified encoded video";
+        std::fs::write(output, encoded).unwrap();
+        job.output_bytes = Some(encoded.len() as u64);
+        job.output_fingerprint = Some(crate::platform::common::capture_paired_file_identity(output).unwrap());
+        db.upsert_job(&job).unwrap();
+        let hook = AtomicBool::new(false);
+        let result = service.replace_original_with_verification(&job.id, false, true, None, |event| {
+            if event.status == "Staging & quick-checking encoded output…"
+                && (event.pass_read > 0) == during_read
+                && !hook.swap(true, Ordering::SeqCst)
+            {
+                let time = std::fs::metadata(source).unwrap().modified().unwrap();
+                std::fs::rename(source, &moved).unwrap();
+                if swap {
+                    std::fs::write(source, &original).unwrap();
+                    std::fs::File::options().write(true).open(source).unwrap()
+                        .set_times(std::fs::FileTimes::new().set_modified(time)).unwrap();
+                }
+            }
+        });
+        assert!(hook.load(Ordering::SeqCst), "{case}: staging not reached");
+        assert!(result.is_err(), "{case}: stale target accepted");
+        assert_eq!(std::fs::read(&moved).unwrap(), original);
+        assert_eq!(std::fs::read(source).ok(), swap.then_some(original));
+        assert_eq!(std::fs::read(output).unwrap(), encoded);
+        assert_eq!(db.get_job(&job.id).unwrap().unwrap().destination_path, job.destination_path);
+    }
+}
+
+#[test]
 fn replace_original_review_token_rejects_stale_and_authorizes_fresh_bytes() {
     let dir = temp_test_dir("replace_review_stale_token");
     let db = Database::open(&dir).unwrap();
