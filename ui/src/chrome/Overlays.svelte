@@ -262,7 +262,7 @@
           {:else if modal.body.kind === "replaceLarger"}
             {@const rl = modal.body.state}
             {@const isReviewMode = Boolean(rl.reviewToken)}
-            {@const effectivePerm = isReviewMode ? rl.permanentDelete : (!rl.trashSupported || rl.permanentDelete)}
+            {@const effectivePerm = rl.permanentDelete}
             <div class="replace-warn-summary">
               {#if isReviewMode}
                 <p style="margin:0;">
@@ -307,30 +307,35 @@
                 <div class="replace-warn-pref" style="display:flex;flex-direction:column;gap:8px;">
                   <label
                     class="inline-row"
-                    style={`gap:8px;font-size:12px;${rl.trashSupported ? "cursor:pointer;" : "cursor:not-allowed;opacity:0.65;"}`}
-                    title={rl.trashSupported ? "When unchecked, moves the original file to OS Trash instead of deleting it permanently" : "OS Trash is not available on this volume — originals are always permanently deleted"}
+                    style="gap:8px;font-size:12px;cursor:pointer;"
+                    title={rl.trashSupported ? "When unchecked, moves the original file to OS Trash instead of deleting it permanently" : "When unchecked, keeps a backup of the original instead of deleting it"}
                   >
                     <input
                       type="checkbox"
                       checked={effectivePerm}
-                      disabled={!rl.trashSupported}
                       onchange={(e) => {
-                        if (rl.trashSupported) rl.permanentDelete = e.currentTarget.checked;
+                        rl.permanentDelete = e.currentTarget.checked;
+                        if (rl.permanentDelete) rl.dontAskAgain = false;
                       }}
                     />
                     <span>Permanently delete original</span>
                   </label>
                   {#if !rl.trashSupported}
                     <span class="muted" style="font-size:11px;margin-left:22px;">
-                      {rl.trashNote || "OS Trash is unavailable on this volume — permanent delete is always on."}
+                      {rl.trashNote || "OS Trash is unavailable. Keep a backup of the original."}
                     </span>
                   {/if}
-                  {#if !effectivePerm}
-                  <label class="inline-row" style="gap:8px;cursor:pointer;font-size:12px;">
-                    <input type="checkbox" bind:checked={rl.dontAskAgain} />
-                    <span>{rl.isLarger ? "Don't ask again when replacing with a larger output" : "Don't ask again when replacing originals"}</span>
+                  <label class="inline-row" style="gap:8px;font-size:12px;">
+                    <input type="checkbox" bind:checked={rl.dontAskAgain}
+                      disabled={effectivePerm || (!rl.trashSupported && !rl.backupScopeKey)} />
+                    <span>{!rl.trashSupported
+                      ? (rl.isLarger ? "Don't ask again for larger outputs on this share (keep backups)" : "Don't ask again on this share (keep backups)")
+                      : (rl.isLarger ? "Don't ask again when replacing with a larger output" : "Don't ask again when replacing originals")}</span>
                   </label>
-                  {#if rl.dontAskAgain}
+                  {#if !rl.trashSupported && !rl.backupScopeKey && !effectivePerm}
+                    <small class="muted">This share or the file sizes couldn't be verified. Replace will still ask.</small>
+                  {/if}
+                  {#if rl.dontAskAgain && rl.trashSupported && !effectivePerm}
                     <div class="replace-warn-scope-row">
                       <div class="mode-switcher mode-switcher-sm" role="group" aria-label="Don't ask again duration">
                         <button
@@ -350,7 +355,6 @@
                       </div>
                       <span class="muted" style="font-size:11px;">You can turn this back on in Settings.</span>
                     </div>
-                  {/if}
                   {/if}
                 </div>
               {/if}

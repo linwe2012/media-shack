@@ -626,6 +626,13 @@ pub fn destination_capabilities(path: &Path) -> Result<DestinationCapabilities, 
         Err(e) => (false, Some(e)),
     };
 
+    let replace_backup = (!supports_trash && !is_local && is_writable && fs_type == "smbfs")
+        .then(|| unsafe { CStr::from_ptr(sfs.f_mntfromname.as_ptr()) }.to_str().ok())
+        .flatten()
+        .and_then(super::common::smb_replace_backup_key)
+        .map(|key| crate::models::ReplaceBackupScope {
+            key, smaller_or_equal: false, larger: false,
+        });
     Ok(DestinationCapabilities {
         fs_type,
         mount_point,
@@ -635,6 +642,7 @@ pub fn destination_capabilities(path: &Path) -> Result<DestinationCapabilities, 
         supports_atomic_no_replace,
         supports_trash,
         trash_note,
+        replace_backup,
     })
 }
 

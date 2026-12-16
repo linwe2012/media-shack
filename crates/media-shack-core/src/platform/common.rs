@@ -707,3 +707,39 @@ pub fn capture_file_identity_impl(path: &Path) -> Result<SourceFingerprint, Stri
         full_blake3: None,
     })
 }
+
+
+/// Hash the kernel-reported SMB locator without persisting credentials or a
+/// mount alias. Reject opaque, incomplete, or path-like mount descriptions.
+pub(crate) fn smb_replace_backup_key(locator: &str) -> Option<String> {
+    let (authority, share) = locator.strip_prefix("//")?.split_once('/')?;
+    let host = authority.rsplit('@').next()?;
+    if host.is_empty() || share.is_empty()
+        || share.contains('/') || share.contains('\\')
+        || matches!(share, "." | "..")
+        || locator.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(blake3::derive_key("Media Shack Replace SMB backup consent v1", locator.as_bytes())
+        .iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+pub(crate) fn replace_backup_preference_key(scope: &str, larger: bool) -> String {
+    format!("replace_backup_v1:{scope}:{}", if larger { "larger" } else { "normal" })
+}
+
+#[cfg(test)]
+#[test]
+fn replace_backup_key_rejects_unverified_and_separates_shares_and_sizes() {
+    let a = smb_replace_backup_key("//user@server/media").unwrap();
+    let b = smb_replace_backup_key("//user@server/other").unwrap();
+    assert_ne!(a, b);
+    assert_ne!(a, smb_replace_backup_key("//user@other/media").unwrap());
+    assert_eq!(a, smb_replace_backup_key("//user@server/media").unwrap());
+    assert!(!a.contains("server"));
+    assert!(smb_replace_backup_key("/Volumes/media").is_none());
+    assert!(smb_replace_backup_key("//user@server/").is_none());
+    assert!(smb_replace_backup_key("//user@server/media/subdir").is_none());
+    assert_ne!(replace_backup_preference_key(&a, true), replace_backup_preference_key(&a, false));
+}

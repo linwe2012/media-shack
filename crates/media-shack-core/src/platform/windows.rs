@@ -525,6 +525,7 @@ pub fn destination_capabilities(path: &Path) -> Result<DestinationCapabilities, 
         supports_atomic_no_replace: !is_read_only,
         supports_trash: false,
         trash_note,
+        replace_backup: None,
     })
 }
 

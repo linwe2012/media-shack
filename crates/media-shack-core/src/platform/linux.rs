@@ -563,6 +563,7 @@ pub fn destination_capabilities(path: &Path) -> Result<DestinationCapabilities, 
         supports_atomic_no_replace,
         supports_trash,
         trash_note,
+        replace_backup: None,
     })
 }
 

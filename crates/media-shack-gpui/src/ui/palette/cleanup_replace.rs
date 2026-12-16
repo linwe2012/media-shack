@@ -269,6 +269,27 @@ impl MediaShackApp {
         close_detail: bool,
         cx: &mut Context<Self>,
     ) {
+        self.execute_replace_with_scoped_backup(
+            job_id, src_name, dest_name, input_bytes, output_bytes, permanent_delete,
+            keep_backup, review_token, None, close_detail, cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_replace_with_scoped_backup(
+        &mut self,
+        job_id: &str,
+        src_name: &str,
+        dest_name: String,
+        input_bytes: u64,
+        output_bytes: u64,
+        permanent_delete: bool,
+        keep_backup: bool,
+        review_token: Option<String>,
+        backup_scope: Option<crate::models::ReplaceBackupRequest>,
+        close_detail: bool,
+        cx: &mut Context<Self>,
+    ) {
         let lock_key = self.replace_source_key(job_id);
         if !self
             .transcode
@@ -294,11 +315,12 @@ impl MediaShackApp {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    backend.replace_original_with_completed_output_review(
+                    backend.replace_original_with_scoped_backup(
                         &jid,
                         permanent_delete,
                         keep_backup,
                         review_token_bg.as_deref(),
+                        backup_scope.as_ref(),
                         |p| { let _ = tx.send(p.clone()); },
                     )
                 })
@@ -370,6 +392,7 @@ impl MediaShackApp {
                                     permanent_delete,
                                     trash_supported: !permanent_delete,
                                     trash_note: None,
+                                    backup_scope_key: None,
                                     dont_ask_again: false,
                                     scope_forever: false,
                                     close_detail_on_confirm: close_detail,
@@ -438,6 +461,7 @@ impl MediaShackApp {
                                 trash_note: Some(format!(
                                     "Could not verify OS Trash support ({err}). Keep a backup, explicitly choose permanent deletion, retry check, or cancel."
                                 )),
+                                backup_scope_key: None,
                                 dont_ask_again: false,
                                 scope_forever: false,
                                 close_detail_on_confirm,
@@ -451,16 +475,22 @@ impl MediaShackApp {
                         return;
                     }
                 };
-                let trash_supported = caps.as_ref().map(|c| c.supports_trash).unwrap_or(true);
-                let trash_note = if trash_supported {
-                    None
-                } else {
-                    caps.and_then(|c| c.trash_note)
-                        .filter(|n| !n.trim().is_empty())
-                        .or_else(|| Some("This volume does not support OS Trash; original files are always permanently deleted.".to_string()))
-                };
+                let trash_supported = caps.as_ref().is_some_and(|c| c.supports_trash);
+                let backup_scope = caps.as_ref().and_then(|c| c.replace_backup.clone())
+                    .filter(|_| input_bytes > 0 && output_bytes > 0);
+                let backup_scope_key = backup_scope.as_ref().map(|scope| scope.key.clone());
+                let trash_note = (!trash_supported).then(|| "OS Trash is unavailable. Keep a backup of the original.".to_string());
                 let permanent_delete_setting = app.settings.ui_settings.replace_original_permanent_delete;
                 let is_larger = input_bytes > 0 && output_bytes > input_bytes;
+                if let Some(scope) = backup_scope.filter(|scope| !trash_supported && if is_larger { scope.larger } else { scope.smaller_or_equal }) {
+                    app.execute_replace_with_scoped_backup(
+                        &job_id, &src, dest_name, input_bytes, output_bytes, false, true,
+                        None, Some(crate::models::ReplaceBackupRequest {
+                            key: scope.key, larger: is_larger, remember: false,
+                        }), close_detail_on_confirm, cx,
+                    );
+                    return;
+                }
                 let skip_recoverable = if is_larger {
                     !app.settings.ui_settings.confirm_replace_larger
                         || app.transcode.skip_confirm_replace_larger_session
@@ -476,13 +506,14 @@ impl MediaShackApp {
                             dest_name,
                             input_bytes,
                             output_bytes,
-                            permanent_delete: !trash_supported || permanent_delete_setting,
+                            permanent_delete: trash_supported && permanent_delete_setting,
                             trash_supported,
                             trash_note,
+                            backup_scope_key,
                             dont_ask_again: false,
                             scope_forever: false,
                             close_detail_on_confirm,
-                            keep_backup: false,
+                            keep_backup: !trash_supported,
                             review_token: None,
                             review_reason: None,
                             caps_error: None,
@@ -534,11 +565,9 @@ impl MediaShackApp {
         let is_review_mode = state.review_token.is_some();
         let is_caps_error_mode = state.caps_error.is_some();
         let review_reason = state.review_reason.clone();
-        let permanent_delete = if is_review_mode || is_caps_error_mode {
-            state.permanent_delete
-        } else {
-            !state.trash_supported || state.permanent_delete
-        };
+        let permanent_delete = state.permanent_delete;
+        let no_trash = !state.trash_supported && !is_review_mode;
+        let can_remember = no_trash && state.backup_scope_key.is_some() && !permanent_delete;
         let keep_backup = state.keep_backup;
         let trash_supported = state.trash_supported;
         let trash_note = state.trash_note.clone();
@@ -699,7 +728,32 @@ impl MediaShackApp {
                         .text_color(Palette::muted())
                         .child(consequence),
                 )
-                .when(!is_review_mode && !is_caps_error_mode, |root| {
+                .when(no_trash, |d| d.child(
+                    div().id("replace-smb-dont-ask").text_xs().flex().flex_col().gap(px(3.))
+                        .child(if can_remember {
+                            modal_btn(
+                                "replace-smb-remember",
+                                if dont_ask { "✓ Don't ask again on this share (keep backups)" }
+                                else { "Don't ask again on this share (keep backups)" },
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    if let Some(m) = this.transcode.replace_larger_modal.as_mut() {
+                                        if m.keep_backup && !m.permanent_delete && m.backup_scope_key.is_some() {
+                                            m.dont_ask_again = !m.dont_ask_again;
+                                        }
+                                    }
+                                    cx.notify();
+                                }),
+                            ).into_any_element()
+                        } else {
+                            div().text_color(Palette::muted())
+                                .child("Don't ask again on this share (keep backups)").into_any_element()
+                        })
+                        .when(!can_remember && !permanent_delete, |d| d.child(
+                            div().text_color(Palette::muted()).child("This share or the file sizes couldn't be verified. Replace will still ask.")
+                        ))
+                ))
+                .when(!is_review_mode && !no_trash, |root| {
                     root.child(
                     div()
                         .pt(px(8.0))
@@ -930,8 +984,8 @@ impl MediaShackApp {
                                 cx.notify();
                             }),
                         ))
-                        .when(is_caps_error_mode, |d| {
-                            d.child(modal_btn(
+                        .when(no_trash, |d| {
+                            d.when(is_caps_error_mode, |d| d.child(modal_btn(
                                 "replace-caps-retry",
                                 "Retry Check",
                                 false,
@@ -949,7 +1003,7 @@ impl MediaShackApp {
                                         cx,
                                     );
                                 }),
-                            ))
+                            )))
                             .child(modal_btn(
                                 "replace-caps-toggle-mode",
                                 if keep_backup {
@@ -963,6 +1017,7 @@ impl MediaShackApp {
                                         if m.keep_backup {
                                             m.keep_backup = false;
                                             m.permanent_delete = true;
+                                            m.dont_ask_again = false;
                                         } else {
                                             m.keep_backup = true;
                                             m.permanent_delete = false;
@@ -972,7 +1027,7 @@ impl MediaShackApp {
                                 }),
                             ))
                         })
-                        .child(if is_caps_error_mode {
+                        .child(if no_trash {
                             let btn_label = if keep_backup {
                                 "Replace & Keep Backup"
                             } else {
@@ -1005,7 +1060,13 @@ impl MediaShackApp {
                                     };
                                     let use_perm = !m.keep_backup && m.permanent_delete;
                                     let use_backup = m.keep_backup || !use_perm;
-                                    this.execute_replace_original_for_job_with_review(
+                                    let scope = if m.dont_ask_again && use_backup {
+                                        m.backup_scope_key.map(|key| crate::models::ReplaceBackupRequest {
+                                            key, larger: m.output_bytes > m.input_bytes, remember: true,
+                                        })
+                                    } else { None };
+
+                                    this.execute_replace_with_scoped_backup(
                                         &m.job_id,
                                         &m.src_name,
                                         m.dest_name,
@@ -1014,6 +1075,7 @@ impl MediaShackApp {
                                         use_perm,
                                         use_backup,
                                         None,
+                                        scope,
                                         m.close_detail_on_confirm,
                                         cx,
                                     );

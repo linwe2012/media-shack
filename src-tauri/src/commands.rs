@@ -917,16 +917,18 @@ pub async fn replace_original_with_completed_output(
     keep_backup: Option<bool>,
     review_token: Option<String>,
     progress_request_id: Option<String>,
+    backup_scope: Option<crate::models::ReplaceBackupRequest>,
 ) -> Result<JobRecord, String> {
     let svc = state.service.clone();
     let perm = permanent_delete.unwrap_or(false);
     let backup = keep_backup.unwrap_or(false);
     tokio::task::spawn_blocking(move || {
-        svc.replace_original_with_verification(
+        svc.replace_original_with_backup_preference(
             &job_id,
             perm,
             backup,
             review_token.as_deref(),
+            backup_scope.as_ref(),
             |p| emit_file_verification(&app, progress_request_id.as_deref(), p),
         )
     })

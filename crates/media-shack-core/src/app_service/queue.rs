@@ -1711,7 +1711,17 @@ impl AppService {
             .get_job(job_id)?
             .ok_or_else(|| "Job not found.".to_string())?;
         let src_p = Path::new(&job.source_path);
-        crate::platform::destination_capabilities(src_p)
+        let mut capabilities = crate::platform::destination_capabilities(src_p)?;
+        if let Some(scope) = capabilities.replace_backup.as_mut() {
+            use crate::platform::common::replace_backup_preference_key;
+            scope.smaller_or_equal = self.scheduler.db.get_workspace_json::<bool>(
+                &replace_backup_preference_key(&scope.key, false),
+            ).unwrap_or(false);
+            scope.larger = self.scheduler.db.get_workspace_json::<bool>(
+                &replace_backup_preference_key(&scope.key, true),
+            ).unwrap_or(false);
+        }
+        Ok(capabilities)
     }
 
     pub fn replace_original_with_completed_output(
@@ -1768,6 +1778,20 @@ impl AppService {
         review_token: Option<&str>,
         verify: impl Fn(&crate::queue_ops::OutputRemovalProgress) + Sync,
     ) -> Result<JobRecord, String> {
+        self.replace_original_with_backup_preference(
+            job_id, permanent_delete, keep_backup, review_token, None, verify,
+        )
+    }
+
+    pub fn replace_original_with_backup_preference(
+        &self,
+        job_id: &str,
+        permanent_delete: bool,
+        keep_backup: bool,
+        review_token: Option<&str>,
+        backup_scope: Option<&crate::models::ReplaceBackupRequest>,
+        verify: impl Fn(&crate::queue_ops::OutputRemovalProgress) + Sync,
+    ) -> Result<JobRecord, String> {
         let tracker = crate::queue_ops::RemovalTracker::new(1, &verify);
         tracker.stage("Waiting for file cleanup…");
         let _guard = self.scheduler.cleanup_lock.lock();
@@ -1781,7 +1805,16 @@ impl AppService {
             keep_backup,
             review_token,
             Some(&tracker),
+            backup_scope,
         )?;
+        if let Some(scope) = backup_scope.filter(|scope| scope.remember) {
+            let key = crate::platform::common::replace_backup_preference_key(&scope.key, scope.larger);
+            // The replacement is already complete; a settings-write failure
+            // must not report the file operation as failed or invite Retry.
+            if let Err(error) = self.scheduler.db.set_workspace_json(&key, &true) {
+                eprintln!("Could not save the Replace backup preference: {error}");
+            }
+        }
         self.scheduler.emit_snapshot_changed();
         Ok(job)
     }

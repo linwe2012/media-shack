@@ -554,6 +554,23 @@ pub struct DestinationCapabilities {
     pub supports_atomic_no_replace: bool,
     pub supports_trash: bool,
     pub trash_note: Option<String>,
+    /// An opaque, platform-verified no-Trash share identity, never a mount label.
+    #[serde(default)]
+    pub replace_backup: Option<ReplaceBackupScope>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplaceBackupScope {
+    pub key: String,
+    pub smaller_or_equal: bool,
+    pub larger: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplaceBackupRequest {
+    pub key: String,
+    pub larger: bool,
+    pub remember: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

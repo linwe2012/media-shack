@@ -1399,12 +1399,13 @@ export function createModalsController(ctx: AppContext): ModalsController {
     permanentDelete: boolean,
     keepBackup = false,
     reviewToken: string | null = null,
+    backupScope: { key: string; larger: boolean; remember: boolean } | null = null,
   ): Promise<boolean> {
     try {
       await withFileVerification(ctx, [job.id], async progressRequestId => {
         await releaseActiveVideoHandles();
         return ctx.invoke("replace_original_with_completed_output", {
-          jobId: job.id, permanentDelete, keepBackup, reviewToken, progressRequestId,
+          jobId: job.id, permanentDelete, keepBackup, reviewToken, progressRequestId, backupScope,
         });
       }, { label: "Replacing " + srcName });
       ctx.bumpJobPoster(job.id);
@@ -1483,7 +1484,7 @@ export function createModalsController(ctx: AppContext): ModalsController {
       showToast(sanitizeReplaceError(err), "warn", {
         label: "Retry",
         onClick: () => {
-          void executeReplaceOriginalWithCompletedJob(job, srcName, destName, permanentDelete, keepBackup, reviewToken);
+          void executeReplaceOriginalWithCompletedJob(job, srcName, destName, permanentDelete, keepBackup, reviewToken, backupScope);
         },
       });
       return false;
@@ -1499,30 +1500,39 @@ export function createModalsController(ctx: AppContext): ModalsController {
     const destName = job.destination_path.split(/[\\/]/).pop() || job.destination_path;
     const isLarger = isJobOutputLargerThanOriginal(job);
 
-    let trashSupported = true;
-    let capabilitiesKnown = false;
+    let trashSupported = false;
     let trashNote: string | null = null;
+    let backupScopeKey: string | null = null;
+    let savedBackup = false;
     try {
-      const caps = await ctx.invoke<{ supports_trash: boolean; trash_note?: string | null }>(
+      const caps = await ctx.invoke<{ supports_trash: boolean; replace_backup?: {
+        key: string; smaller_or_equal: boolean; larger: boolean;
+      } | null }>(
         "get_replace_original_capabilities",
         { jobId: job.id },
       );
       trashSupported = Boolean(caps?.supports_trash);
-      capabilitiesKnown = true;
       if (!trashSupported) {
-        const note = caps?.trash_note?.trim();
-        trashNote = note || "OS Trash is unavailable on this volume — permanent delete is always on.";
+        trashNote = "OS Trash is unavailable. Keep a backup of the original on this share.";
+        backupScopeKey = caps?.replace_backup?.key || null;
+        savedBackup = job.input_bytes > 0 && knownJobOutputBytes(job) > 0 &&
+          Boolean(isLarger ? caps?.replace_backup?.larger : caps?.replace_backup?.smaller_or_equal);
       }
     } catch {
       trashSupported = false;
-      trashNote = "Could not verify OS Trash support — confirm before replacing the original.";
+      trashNote = "OS Trash support couldn't be verified. Keep a backup of the original.";
     }
 
-    const defaultPerm = !trashSupported || settingsView.replaceOriginalPermanentDelete;
+    const defaultPerm = trashSupported && settingsView.replaceOriginalPermanentDelete;
     const skipConfirmByPreference = isLarger
       ? (!settingsView.confirmReplaceLarger || settingsView.confirmReplaceLargerSessionMuted)
       : (!settingsView.confirmReplaceOriginal || settingsView.confirmReplaceOriginalSessionMuted);
-    const skipConfirm = capabilitiesKnown && trashSupported && !defaultPerm && skipConfirmByPreference;
+    if (savedBackup && backupScopeKey) {
+      waitingForConfirmation = await executeReplaceOriginalWithCompletedJob(job, srcName, destName, false, true, null,
+        { key: backupScopeKey, larger: isLarger, remember: false });
+      return;
+    }
+    const skipConfirm = trashSupported && !defaultPerm && skipConfirmByPreference;
 
     if (skipConfirm) {
       waitingForConfirmation = await executeReplaceOriginalWithCompletedJob(job, srcName, destName, defaultPerm);
@@ -1557,6 +1567,7 @@ export function createModalsController(ctx: AppContext): ModalsController {
       permanentDelete: defaultPerm,
       trashSupported,
       trashNote,
+      backupScopeKey: hasSizes ? backupScopeKey : null,
       dontAskAgain: false,
       scope: "session" as "session" | "forever",
     };
@@ -1571,8 +1582,9 @@ export function createModalsController(ctx: AppContext): ModalsController {
           getLabel: () => {
             const b = chromeState.modal?.body;
             const perm = b && "kind" in b && b.kind === "replaceLarger"
-              ? (!b.state.trashSupported || b.state.permanentDelete)
+              ? b.state.permanentDelete
               : defaultPerm;
+            if (!trashSupported && !perm) return isLarger ? "Replace Anyway & Keep Backup" : "Replace & Keep Backup";
             if (isLarger) {
               return perm ? "Replace Anyway & Delete Permanently" : "Replace Anyway & Move to Trash";
             }
@@ -1581,7 +1593,7 @@ export function createModalsController(ctx: AppContext): ModalsController {
           getCls: () => {
             const b = chromeState.modal?.body;
             const perm = b && "kind" in b && b.kind === "replaceLarger"
-              ? (!b.state.trashSupported || b.state.permanentDelete)
+              ? b.state.permanentDelete
               : defaultPerm;
             if (perm) return "btn btn-danger";
             return isLarger ? "btn btn-warn" : "btn btn-primary";
@@ -1594,11 +1606,14 @@ export function createModalsController(ctx: AppContext): ModalsController {
             const current = body.state;
             submitting = true;
             try {
-              const effectivePerm = !current.trashSupported || current.permanentDelete;
+              const effectivePerm = current.permanentDelete;
+              const keepBackup = !current.trashSupported && !effectivePerm;
+              const scope = keepBackup && current.dontAskAgain && current.backupScopeKey
+                ? { key: current.backupScopeKey, larger: isLarger, remember: true } : null;
               if (current.trashSupported && current.permanentDelete !== settingsView.replaceOriginalPermanentDelete) {
                 emitAppEvent("ms-settings-replace-permanent-delete", { enabled: current.permanentDelete });
               }
-              if (current.dontAskAgain && !effectivePerm) {
+              if (current.trashSupported && current.dontAskAgain && !effectivePerm) {
                 const evName = isLarger
                   ? "ms-settings-confirm-replace-larger"
                   : "ms-settings-confirm-replace-original";
@@ -1610,7 +1625,7 @@ export function createModalsController(ctx: AppContext): ModalsController {
               }
               handedOff = true;
               closeModal();
-              const openedReview = await executeReplaceOriginalWithCompletedJob(job, srcName, destName, effectivePerm, false, null);
+              const openedReview = await executeReplaceOriginalWithCompletedJob(job, srcName, destName, effectivePerm, keepBackup, null, scope);
               if (openedReview) return;
               setReplaceJobInFlight(job, false);
             } catch (err) {

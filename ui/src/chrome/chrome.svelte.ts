@@ -97,6 +97,7 @@ export interface ReplaceLargerModalState {
   permanentDelete: boolean;
   trashSupported: boolean;
   trashNote: string | null;
+  backupScopeKey?: string | null;
   dontAskAgain: boolean;
   scope: "session" | "forever";
   keepBackup?: boolean;

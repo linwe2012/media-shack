@@ -816,7 +816,7 @@ pub fn replace_original_with_completed_output_in_db_with_review(
     review_token: Option<&str>,
 ) -> Result<JobRecord, String> {
     replace_original_with_progress(
-        db, job_id, ffprobe_path, permanent_delete, keep_backup, review_token, None,
+        db, job_id, ffprobe_path, permanent_delete, keep_backup, review_token, None, None,
     )
 }
 
@@ -828,6 +828,7 @@ pub(crate) fn replace_original_with_progress(
     keep_backup: bool,
     review_token: Option<&str>,
     progress: Option<&RemovalTracker<'_>>,
+    backup_scope: Option<&crate::models::ReplaceBackupRequest>,
 ) -> Result<JobRecord, String> {
     let mut job = db
         .get_job(job_id)?
@@ -953,6 +954,18 @@ pub(crate) fn replace_original_with_progress(
                 "REPLACE_REVIEW:{expected_token}:{}",
                 review_reasons.join("; ")
             ));
+        }
+    }
+
+    if let Some(scope) = backup_scope {
+        let live_scope = destination_capabilities(&src_p).ok().and_then(|caps| caps.replace_backup);
+        let is_larger = out_bytes > live_src_fp.size_bytes;
+        let same_scope = live_scope.is_some_and(|live| live.key == scope.key);
+        let remembered = scope.remember || db.get_workspace_json::<bool>(
+            &crate::platform::common::replace_backup_preference_key(&scope.key, scope.larger),
+        ).unwrap_or(false);
+        if permanent_delete || !keep_backup || !same_scope || scope.larger != is_larger || !remembered {
+            return Err("The share, file size, or saved backup choice changed. Open Replace again to review before proceeding.".into());
         }
     }
 

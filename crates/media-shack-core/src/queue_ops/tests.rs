@@ -2734,7 +2734,7 @@ fn replace_original_quick_sample_and_full_only_guard() {
             file.seek(SeekFrom::Start((src_len / 2) as u64)).unwrap();
             file.write_all(&[38]).unwrap();
             file.set_times(std::fs::FileTimes::new().set_modified(original_mtime)).unwrap();
-            let e = replace_original_with_progress(&db,&job.id,None,true,true,None,None)
+            let e = replace_original_with_progress(&db,&job.id,None,true,true,None,None,None)
                 .expect_err("changed middle sample must require a source review");
             assert!(e.contains("Original source changed"), "{e}");
             assert_eq!(std::fs::read(&out).unwrap(), encoded);
@@ -2748,7 +2748,7 @@ fn replace_original_quick_sample_and_full_only_guard() {
         let tracker = RemovalTracker::new(1,&send);
         tracker.begin_item(1);
         let start=Instant::now();
-        let result = replace_original_with_progress(&db,&job.id,None,true,true,None,Some(&tracker)).unwrap();
+        let result = replace_original_with_progress(&db,&job.id,None,true,true,None,Some(&tracker),None).unwrap();
         let elapsed=start.elapsed();
         let events = events.into_inner().unwrap();
         let source = if paired { "Quick-checking original…" } else { "Verifying original…" };

@@ -465,6 +465,20 @@ impl Backend {
         )
     }
 
+    pub fn replace_original_with_scoped_backup(
+        &self,
+        job_id: &str,
+        permanent_delete: bool,
+        keep_backup: bool,
+        review_token: Option<&str>,
+        backup_scope: Option<&crate::models::ReplaceBackupRequest>,
+        verify: impl Fn(&crate::queue_ops::OutputRemovalProgress) + Sync,
+    ) -> Result<JobRecord, String> {
+        self.service.replace_original_with_backup_preference(
+            job_id, permanent_delete, keep_backup, review_token, backup_scope, verify,
+        )
+    }
+
     pub fn delta_rescan_tab_source_with_control(
         &self,
         queue_id: &str,
