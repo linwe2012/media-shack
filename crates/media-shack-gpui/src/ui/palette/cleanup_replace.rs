@@ -599,7 +599,7 @@ impl MediaShackApp {
         let keep_backup = state.keep_backup;
         let trash_supported = state.trash_supported;
         let trash_note = state.trash_note.clone();
-        let dont_ask = state.dont_ask_again && !permanent_delete;
+        let dont_ask = state.dont_ask_again && (!permanent_delete || locked_permanent);
         let scope_forever = state.scope_forever;
 
         let title = if is_review_mode {
