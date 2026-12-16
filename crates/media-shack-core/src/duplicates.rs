@@ -175,7 +175,7 @@ fn load_exact_scan_entries(db: &Database, only_hashed: bool) -> Result<Vec<Exact
          FROM file_locations fl
          JOIN media_files mf ON mf.file_key = fl.file_key
          JOIN media_assets ma ON ma.asset_id = mf.asset_id
-         WHERE fl.is_current = 1 AND mf.is_online = 1{predicate}
+         WHERE fl.is_current = 1 AND fl.is_online = 1 AND mf.is_online = 1{predicate}
          ORDER BY fl.filename ASC"
     )).map_err(|e| e.to_string())?;
     let rows = stmt.query_map([], |r| Ok(ExactScanEntry {
@@ -2239,6 +2239,13 @@ pub fn list_duplicate_groups(
     let entry_map: HashMap<String, CatalogEntry> = entries
         .into_iter()
         .map(|e| (e.file_key.clone(), e))
+        .collect();
+
+    // An old match must not join otherwise unrelated live components through
+    // a file that no longer has a current location. Keep the saved edge itself.
+    let filtered_edges: Vec<_> = filtered_edges
+        .into_iter()
+        .filter(|edge| entry_map.contains_key(&edge.file_key_a) && entry_map.contains_key(&edge.file_key_b))
         .collect();
 
     // Load relationship links so derived/transcoded files are surfaced explicitly

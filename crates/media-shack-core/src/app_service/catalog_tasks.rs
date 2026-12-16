@@ -114,10 +114,13 @@ impl AppService {
                 Some(&pause),
             ) {
                 Ok(rep) => {
-                    let summary = format!(
-                        "{} files ({} added, {} moved)",
-                        rep.discovered_files, rep.added_files, rep.moved_or_renamed_files
+                    let mut summary = format!(
+                        "{} files ({} added, {} moved, {} removed from this root)",
+                        rep.discovered_files, rep.added_files, rep.moved_or_renamed_files, rep.marked_offline
                     );
+                    if rep.skipped_files > 0 && !rep.canceled {
+                        summary.push_str(". Some items could not be scanned; previous entries were kept.");
+                    }
                     let st = if rep.canceled {
                         "canceled"
                     } else {
@@ -132,7 +135,9 @@ impl AppService {
                         None,
                     );
                     sched.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
-                    sched.emit_snapshot_changed();
+                    sched.emit_event("catalog_changed", serde_json::json!({
+                        "root_id": rid, "retired_file_keys": rep.retired_file_keys
+                    }));
                 }
                 Err(e) => {
                     let _ = tm.update_task_progress_for_attempt(

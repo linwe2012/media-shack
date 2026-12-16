@@ -130,7 +130,7 @@ pub fn catalog_scan_root(
             Ok(rep) => {
                 let speed = if rep.elapsed_ms > 0 {
                     format!(
-                        "{:.1} files/s ({} added, {} moved, {} offline)",
+                        "{:.1} files/s ({} added, {} moved, {} removed from this root)",
                         (rep.discovered_files as f64)
                             / ((rep.elapsed_ms as f64) / 1000.0).max(0.01),
                         rep.added_files,
@@ -139,6 +139,11 @@ pub fn catalog_scan_root(
                     )
                 } else {
                     format!("{} files", rep.discovered_files)
+                };
+                let speed = if rep.skipped_files > 0 && !rep.canceled {
+                    format!("{speed}. Some items could not be scanned; previous entries were kept.")
+                } else {
+                    speed
                 };
                 let state_str = if rep.canceled {
                     "canceled"

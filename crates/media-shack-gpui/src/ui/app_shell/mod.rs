@@ -420,6 +420,8 @@ impl MediaShackApp {
             }
             let mut needs_meta = false;
             let mut needs_tasks = false;
+            let mut needs_catalog = false;
+            let mut retired_catalog_keys = Vec::new();
             let mut migration = None;
             let mut forward_summary = None;
             let mut latest_progress: Option<JobProgressEvent> = None;
@@ -432,6 +434,12 @@ impl MediaShackApp {
                     }
                     BackendEvent::Other(name, payload) if name == "cache_migration" => {
                         migration = Some(payload);
+                    }
+                    BackendEvent::Other(name, payload) if name == "catalog_changed" => {
+                        needs_catalog = true;
+                        if let Some(keys) = payload.get("retired_file_keys").and_then(|keys| keys.as_array()) {
+                            retired_catalog_keys.extend(keys.iter().filter_map(|key| key.as_str().map(str::to_owned)));
+                        }
                     }
                     BackendEvent::Other(name, _) => {
                         if name == "task_updated"
@@ -448,6 +456,34 @@ impl MediaShackApp {
                 if let Some(message) = forward_summary {
                     app.set_status(message);
                     cx.notify();
+                }
+                for key in &retired_catalog_keys {
+                    app.library_ui.selected_keys.remove(key);
+                    if app.library_ui.last_checked_anchor.as_ref() == Some(key) {
+                        app.library_ui.last_checked_anchor = None;
+                    }
+                    if app.library_ui.active_key.as_ref() == Some(key) {
+                        app.library_ui.active_key = None;
+                        app.library_ui.active_detail = None;
+                    }
+                }
+                if needs_catalog && !app.settings.settings_open {
+                    use crate::ui::organize_view::OrganizeSideTab;
+                    if app.library_view_active {
+                        app.run_library_query(cx);
+                    } else if app.active_tab().is_some_and(|tab| tab.tab_type == TabType::Organize) {
+                        match app.organize_ui.side_tab {
+                            OrganizeSideTab::Library => app.run_library_query(cx),
+                            OrganizeSideTab::CatalogDups => {
+                                let filter = app.organize_ui.catalog_dup_filter;
+                                if let Ok(groups) = app.backend.duplicates_list_groups((filter != "all").then_some(filter)) {
+                                    app.organize_ui.catalog_dup_groups = groups;
+                                    cx.notify();
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                 }
                 let refreshed_meta = if needs_meta {
                     match app.backend.ui_meta_snapshot() {

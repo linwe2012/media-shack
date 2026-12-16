@@ -465,7 +465,7 @@ mod tests {
     }
 
     #[test]
-    fn delta_rescan_prunes_deleted_files_without_missing_file_error() {
+    fn delta_rescan_prunes_deleted_duplicate_without_missing_file_error() {
         let tmp = TestDir::new();
         let svc = AppService::new_for_test(tmp.path().join("data")).expect("svc");
         let media_dir = tmp.path().join("videos");
@@ -473,7 +473,7 @@ mod tests {
         let keep_file = media_dir.join("keep.mp4");
         let gone_file = media_dir.join("gone.mp4");
         std::fs::write(&keep_file, vec![0x11u8; 4096]).expect("write keep");
-        std::fs::write(&gone_file, vec![0x22u8; 4096]).expect("write gone");
+        std::fs::copy(&keep_file, &gone_file).expect("copy duplicate");
 
         let q = svc
             .create_queue_tab(Some("Rescan".to_string()), Some(TabType::Encode))

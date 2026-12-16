@@ -222,6 +222,7 @@ pub struct ScanLibraryReport {
     pub metadata_only_updated: usize,
     pub content_changed_files: usize,
     pub marked_offline: usize,
+    pub retired_file_keys: Vec<String>,
     pub skipped_files: usize,
     pub probed_files: usize,
     pub canceled: bool,
@@ -934,13 +935,14 @@ pub fn scan_library_root(
         }
     }
 
-    if let Ok(vs) = disk_space_for_path(&root_path) {
+    let scan_volume = disk_space_for_path(&root_path).ok();
+    if let Some(vs) = &scan_volume {
         let now = Utc::now().timestamp();
         upsert_volume_record(
             db,
             &VolumeRecord {
                 volume_id: vs.volume_id.clone(),
-                mount_point: vs.mount_point,
+                mount_point: vs.mount_point.clone(),
                 label: None,
                 fs_type: None,
                 storage_kind: detect_storage_kind(&root_path),
@@ -1143,56 +1145,6 @@ pub fn scan_library_root(
         touch_unchanged_root_entries(db, root_id, &warm_observations, now)?;
     }
 
-    // Reconcile vanished locations under this root (only if scan was not canceled)
-    let mut marked_offline = 0usize;
-    // A partial walk cannot prove that unseen locations disappeared. Keep the
-    // existing history online until a complete scan can reconcile it.
-    if !cancel_flag.load(Ordering::Relaxed) && skipped_files == 0 {
-        let conn = db.lock_conn()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT location_id, file_key, path FROM file_locations
-                 WHERE root_id = ?1 AND is_current = 1 AND is_online = 1",
-            )
-            .map_err(|e| e.to_string())?;
-        let existing_locs: Vec<(String, String, String)> = stmt
-            .query_map(params![root_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .map_err(|e| e.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
-        drop(stmt);
-
-        for (loc_id, fkey, old_path) in existing_locs {
-            if !seen_current_paths.contains(&old_path) {
-                conn.execute(
-                    "UPDATE file_locations SET is_online = 0 WHERE location_id = ?1",
-                    params![loc_id],
-                )
-                .map_err(|e| e.to_string())?;
-                let any_online: i64 = conn
-                    .query_row(
-                        "SELECT COUNT(*) FROM file_locations WHERE file_key = ?1 AND is_current = 1 AND is_online = 1",
-                        params![fkey],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(0);
-                if any_online == 0 {
-                    conn.execute(
-                        "UPDATE media_files SET is_online = 0 WHERE file_key = ?1",
-                        params![fkey],
-                    )
-                    .map_err(|e| e.to_string())?;
-                }
-                marked_offline += 1;
-            }
-        }
-        conn.execute(
-            "UPDATE library_roots SET last_scan_at = ?1 WHERE id = ?2",
-            params![Utc::now().timestamp(), root_id],
-        )
-        .map_err(|e| e.to_string())?;
-    }
-
     // Level 1..5 lazy analysis execution
     let mut higher_targets: Vec<(String, PathBuf)> = newly_needing_probe.clone();
     higher_targets.extend(needs_higher_analysis);
@@ -1318,6 +1270,109 @@ pub fn scan_library_root(
         }
     }
 
+    // Reconcile only a complete scan of this root. An offline volume is not
+    // evidence of deletion; retain the location and its history in that case.
+    let mut marked_offline = 0usize;
+    let mut retired_file_keys = Vec::new();
+    if !cancel_flag.load(Ordering::Relaxed) && skipped_files == 0 {
+        let root_still_available = std::fs::symlink_metadata(&root_path).is_ok_and(|end| {
+            (meta.is_dir() && end.is_dir()) || (meta.is_file() && end.is_file())
+        }) && scan_volume.as_ref().is_some_and(|start| {
+            disk_space_for_path(&root_path).is_ok_and(|end| start.volume_id == end.volume_id)
+        }) && crate::platform::extract_external_mount_root(&root.path)
+            .is_none_or(|(mount_root, _)| crate::platform::is_mount_root_online(&mount_root));
+        if !root_still_available {
+            skipped_files += 1;
+        }
+    }
+    if !cancel_flag.load(Ordering::Relaxed) && skipped_files == 0 {
+        let mut conn = db.lock_conn()?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let mut stmt = tx.prepare(
+            "SELECT fl.location_id, fl.file_key, fl.path, mf.asset_id
+             FROM file_locations fl JOIN media_files mf ON fl.file_key = mf.file_key
+             WHERE fl.root_id = ?1 AND fl.is_current = 1",
+        ).map_err(|e| e.to_string())?;
+        let existing_locs: Vec<(String, String, String, String)> = stmt
+            .query_map(params![root_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        drop(stmt);
+
+        let mut affected_assets = HashSet::new();
+        let mut affected_files = HashSet::new();
+        for (loc_id, fkey, old_path, asset_id) in existing_locs {
+            if cancel_flag.load(Ordering::Relaxed) {
+                break;
+            }
+            if seen_current_paths.contains(&old_path) {
+                continue;
+            }
+            let path = to_long_fs_path(Path::new(&old_path));
+            let Ok(relative) = Path::new(&old_path).strip_prefix(&root.path) else {
+                continue;
+            };
+            if !root.recursive && relative.components().count() > 1 {
+                continue;
+            }
+            if Path::new(&old_path).ancestors()
+                .take_while(|ancestor| *ancestor != Path::new(&root.path))
+                .any(|ancestor| {
+                    (!root.include_hidden && is_hidden_entry(ancestor))
+                        || matches_exclusions(ancestor, &root.exclusions)
+                        || crate::scanner::is_app_staging_or_partial(ancestor)
+                })
+            {
+                continue;
+            }
+            if crate::platform::extract_external_mount_root(&old_path)
+                .is_some_and(|(mount_root, _)| !crate::platform::is_mount_root_online(&mount_root))
+                || !std::fs::symlink_metadata(&path)
+                    .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+            {
+                continue;
+            }
+            tx.execute(
+                "UPDATE file_locations SET is_current = 0, is_online = 0 WHERE location_id = ?1",
+                params![loc_id],
+            ).map_err(|e| e.to_string())?;
+            tx.execute(
+                "UPDATE media_files SET is_online = EXISTS(
+                    SELECT 1 FROM file_locations WHERE file_key = ?1 AND is_current = 1 AND is_online = 1
+                 ) WHERE file_key = ?1",
+                params![fkey],
+            ).map_err(|e| e.to_string())?;
+            affected_assets.insert(asset_id);
+            affected_files.insert(fkey);
+            marked_offline += 1;
+        }
+        for id in affected_assets {
+            refresh_fts_row_tx(&tx, &id)?;
+        }
+        for key in affected_files {
+            let has_location: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM file_locations WHERE file_key = ?1 AND is_current = 1)",
+                params![key],
+                |r| r.get(0),
+            ).map_err(|e| e.to_string())?;
+            if !has_location {
+                retired_file_keys.push(key);
+            }
+        }
+        retired_file_keys.sort_unstable();
+        if cancel_flag.load(Ordering::Relaxed) {
+            marked_offline = 0; // Transaction rolls back on drop.
+            retired_file_keys.clear();
+        } else {
+            tx.execute(
+                "UPDATE library_roots SET last_scan_at = ?1 WHERE id = ?2",
+                params![Utc::now().timestamp(), root_id],
+            ).map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
+        }
+    }
+
     Ok(ScanLibraryReport {
         root_id: root_id.to_string(),
         discovered_files: discovered_paths.len(),
@@ -1327,6 +1382,7 @@ pub fn scan_library_root(
         metadata_only_updated,
         content_changed_files,
         marked_offline,
+        retired_file_keys,
         skipped_files,
         probed_files,
         canceled: cancel_flag.load(Ordering::Relaxed),
@@ -2388,6 +2444,14 @@ pub fn register_derived_file(
     Ok(derived_fkey)
 }
 
+const CURRENT_DUPLICATE_EDGES: &str = "FROM similarity_edges se
+    WHERE (se.file_key_a = mf.file_key OR se.file_key_b = mf.file_key)
+      AND se.review_status != 'dismissed' AND EXISTS (
+        SELECT 1 FROM file_locations peer WHERE peer.is_current = 1 AND
+            ((se.file_key_a = mf.file_key AND peer.file_key = se.file_key_b) OR
+             (se.file_key_b = mf.file_key AND peer.file_key = se.file_key_a))
+    )";
+
 pub fn query_catalog(db: &Database, filter: &CatalogFilter) -> Result<CatalogPage, String> {
     let conn = db.lock_conn()?;
     let mut clauses: Vec<String> = vec!["fl.is_current = 1".to_string()];
@@ -2546,13 +2610,11 @@ pub fn query_catalog(db: &Database, filter: &CatalogFilter) -> Result<CatalogPag
         clauses.push("mf.vr_projection IS NOT NULL".to_string());
     }
     if let Some(online) = filter.online_only {
-        clauses.push("mf.is_online = ?".to_string());
+        clauses.push("fl.is_online = ?".to_string());
         sql_params.push((if online { 1i64 } else { 0i64 }).into());
     }
     if filter.only_duplicates {
-        clauses.push(
-            "(mf.file_key IN (SELECT file_key_a FROM similarity_edges UNION SELECT file_key_b FROM similarity_edges))".to_string(),
-        );
+        clauses.push(format!("EXISTS (SELECT 1 {CURRENT_DUPLICATE_EDGES})"));
     }
     if filter.only_untagged {
         clauses.push(
@@ -2599,8 +2661,8 @@ pub fn query_catalog(db: &Database, filter: &CatalogFilter) -> Result<CatalogPag
 
     let count_sql = format!(
         "SELECT COUNT(*), COALESCE(SUM(mf.size_bytes), 0),
-                COALESCE(SUM(CASE WHEN mf.is_online = 1 THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN mf.is_online = 0 THEN 1 ELSE 0 END), 0)
+                COALESCE(SUM(CASE WHEN fl.is_online = 1 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN fl.is_online = 0 THEN 1 ELSE 0 END), 0)
          {base_from} WHERE {where_sql}"
     );
     let (total_count, total_bytes, online_count, offline_count): (usize, u64, usize, usize) = {
@@ -2641,8 +2703,8 @@ pub fn query_catalog(db: &Database, filter: &CatalogFilter) -> Result<CatalogPag
             ma.media_type, mf.volume_id, mf.os_file_id, mf.size_bytes, mf.mtime_ns, mf.head_hash,
             mf.blake3_hash, mf.sha256_hash, mf.link_count, mf.analysis_level, mf.duration_secs,
             mf.width, mf.height, mf.video_codec, mf.audio_codec, mf.bitrate, mf.fps, mf.pix_fmt,
-            mf.vr_projection, mf.thumbnail_path, mf.integrity_status, mf.is_online, mf.updated_at,
-            (SELECT COUNT(*) FROM similarity_edges se WHERE se.file_key_a = mf.file_key OR se.file_key_b = mf.file_key) AS dup_cnt
+            mf.vr_projection, mf.thumbnail_path, mf.integrity_status, fl.is_online, mf.updated_at,
+            (SELECT COUNT(*) {CURRENT_DUPLICATE_EDGES}) AS dup_cnt
          {base_from}
          WHERE {where_sql}
          ORDER BY {sort_col} {sort_dir}, fl.filename ASC
@@ -2909,7 +2971,9 @@ pub fn get_catalog_stats(db: &Database) -> Result<CatalogStats, String> {
                     COALESCE(SUM(CASE WHEN is_online = 0 THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(size_bytes), 0),
                     COALESCE(SUM(CASE WHEN integrity_status = 'corrupted' THEN 1 ELSE 0 END), 0)
-             FROM media_files",
+             FROM media_files mf
+             WHERE EXISTS (SELECT 1 FROM file_locations fl
+                           WHERE fl.file_key = mf.file_key AND fl.is_current = 1)",
             [],
             |r| {
                 Ok((
@@ -3082,6 +3146,77 @@ mod tests {
         );
         drop(db);
         let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn catalog_rescan_retires_only_the_deleted_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let a = dir.path().join("deleted.mp4");
+        let b = other.path().join("survivor.mp4");
+        std::fs::write(&a, b"identical synthetic content").unwrap();
+        std::fs::copy(&a, &b).unwrap();
+        let db = Database::in_memory().unwrap();
+        let root = add_library_root(&db, dir.path(), None, true, vec![], false, 0).unwrap();
+        let other_root = add_library_root(&db, other.path(), None, true, vec![], false, 0).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let scan = |id: &str| scan_library_root(&db, id, None, Some(0), &cancel, None).unwrap();
+        scan(&root.id);
+        scan(&other_root.id);
+        assert_eq!(query_catalog(&db, &CatalogFilter::default()).unwrap().total_count, 2);
+        assert_eq!(crate::duplicates::detect_exact_duplicates(&db, false, 2, &cancel).unwrap().0, 1);
+        assert_eq!(crate::duplicates::list_duplicate_groups(&db, None).unwrap().len(), 1);
+        std::fs::remove_file(&a).unwrap();
+        cancel.store(true, Ordering::Relaxed);
+        assert!(scan(&root.id).canceled);
+        assert_eq!(query_catalog(&db, &CatalogFilter::default()).unwrap().total_count, 2);
+        cancel.store(false, Ordering::Relaxed);
+        assert_eq!(scan(&root.id).retired_file_keys.len(), 1);
+        let page = query_catalog(&db, &CatalogFilter::default()).unwrap();
+        assert_eq!(page.total_count, 1, "the deleted path must not remain in the default list");
+        assert_eq!(page.items[0].path, normalize_display_path(&b));
+        assert!(crate::duplicates::list_duplicate_groups(&db, None).unwrap().is_empty());
+        assert!(b.exists());
+        assert_eq!(page.items[0].duplicate_group_count, 0);
+        assert_eq!(query_catalog(&db, &CatalogFilter { only_duplicates: true, ..Default::default() }).unwrap().total_count, 0);
+        let conn = db.lock_conn().unwrap();
+        let history: (i64, i64) = conn.query_row(
+            "SELECT is_current, is_online FROM file_locations WHERE path = ?1",
+            params![normalize_display_path(&a)],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(history, (0, 0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn partial_or_unavailable_catalog_root_retains_its_unseen_file() {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path().join("library");
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("prior.mp4");
+        std::fs::write(&path, b"synthetic").unwrap();
+        let db = Database::in_memory().unwrap();
+        let root = add_library_root(&db, &dir, None, true, vec![], false, 0).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let scan = || scan_library_root(&db, &root.id, None, Some(0), &cancel, None);
+        scan().unwrap();
+        // A partially readable namespace is not authoritative, even if another
+        // missing path would otherwise be safe to retire.
+        std::fs::remove_file(&path).unwrap();
+        let unreadable = dir.join("unreadable");
+        std::fs::create_dir(&unreadable).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&unreadable).is_ok() {
+            std::os::unix::fs::symlink("unavailable", dir.join("skipped-link")).unwrap();
+        }
+        let result = scan();
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(result.unwrap().skipped_files > 0);
+        std::fs::rename(&dir, scratch.path().join("offline")).unwrap();
+        assert!(scan().is_err());
+        assert_eq!(query_catalog(&db, &CatalogFilter::default()).unwrap().total_count, 1);
     }
 
     fn temp_catalog_dir(tag: &str) -> PathBuf {

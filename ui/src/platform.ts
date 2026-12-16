@@ -2991,7 +2991,15 @@ export function startPlatform() {
   });
 
   // Listen to backend catalog/tasks/duplicates events
-  event.listen("catalog_changed", () => { if (state.currentView === "transcode" && state.activeOrgTool === "library") refreshLibrary(); });
+  event.listen<{ retired_file_keys?: string[] }>("catalog_changed", ({ payload }) => {
+    for (const key of payload?.retired_file_keys ?? []) {
+      state.selectedFileKeys.delete(key);
+      if (state.activeFileKey === key) state.activeFileKey = null;
+    }
+    if (state.currentView !== "transcode") return;
+    if (state.activeOrgTool === "library") void refreshLibrary();
+    if (state.activeOrgTool === "catalog_dups") void refreshDuplicates();
+  });
   event.listen("duplicates_changed", () => { if (state.currentView === "transcode" && state.activeOrgTool === "catalog_dups") refreshDuplicates(); });
   event.listen<{ state: string; pct: number; phase?: string; done?: number; total?: number; current_file?: string; label?: string }>("catalog_dup_progress", (e) => renderDupScanProgress(e.payload));
   // Progress notifications invalidate a snapshot; a delayed event cannot
