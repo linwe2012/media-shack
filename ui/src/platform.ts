@@ -15,6 +15,7 @@ import IntegrityHistory from './IntegrityHistory.svelte';
 import TasksWorkspace from './TasksWorkspace.svelte';
 import {
   setLibraryView,
+  libraryRowKey,
   type CatalogPage,
   type LibraryCollection,
   type LibraryColumn,
@@ -148,15 +149,19 @@ export function startPlatform() {
     });
   });
   onAppEvent('ms-library-context', (detail) => {
-    if (!state.selectedFileKeys.has(detail.item.file_key)) {
-      state.selectedFileKeys.clear(); state.selectedFileKeys.add(detail.item.file_key); state.activeFileKey = detail.item.file_key;
+    const rowKey = libraryRowKey(detail.item);
+    if (!state.selectedRows.has(rowKey)) {
+      state.selectedRows.clear();
+      state.selectedRows.set(rowKey, detail.item);
+      state.activeFileKey = detail.item.file_key;
+      state.activeRowKey = rowKey;
       renderLibraryItems(); updateSelectionPill();
     }
     openLibraryContextMenu(detail.point, detail.item);
   });
   onAppEvent('ms-library-select-all', ({ selected }) => {
     const items = libraryViewItems();
-    items.forEach((item) => selected ? state.selectedFileKeys.add(item.file_key) : state.selectedFileKeys.delete(item.file_key));
+    items.forEach((item) => selected ? state.selectedRows.set(libraryRowKey(item), item) : state.selectedRows.delete(libraryRowKey(item)));
     renderLibraryItems(); updateSelectionPill();
   });
   onAppEvent('ms-face-group-select', ({ id }) => {
@@ -197,9 +202,10 @@ export function startPlatform() {
     collections: [] as LibraryCollection[],
     tags: [] as LibraryTagSummary[],
     catalogPage: { items: [], total_count: 0, total_bytes: 0, online_count: 0, offline_count: 0 } as CatalogPage,
-    selectedFileKeys: new Set<string>(),
+    selectedRows: new Map<string, LibraryItem>(),
+    activeRowKey: null as string | null,
     activeFileKey: null as string | null,
-    lastClickedIndex: -1,
+    rangeAnchor: null as string | null,
     activeCollectionId: null as string | null,
     filter: Object.assign({
       search_text: "",
@@ -608,8 +614,12 @@ export function startPlatform() {
     emitAppEvent("ms-open-organize-subtab", { subtab });
   }
 
+  function selectedFileKeys(): string[] {
+    return [...new Set([...state.selectedRows.values()].map((item) => item.file_key))];
+  }
+
   function updateSelectionPill() {
-    const cnt = state.selectedFileKeys.size;
+    const cnt = state.selectedRows.size;
     const libPill = $("lbl-lib-selected");
     if (libPill) {
       libPill.textContent = `${cnt} selected`;
@@ -687,7 +697,16 @@ export function startPlatform() {
         state.catalogPage = await invoke<CatalogPage>("collections_evaluate", { id: state.activeCollectionId });
       } else {
         state.semanticResults = null;
-        state.catalogPage = await invoke<CatalogPage>("catalog_query", { filter: state.filter });
+        const filter = { ...state.filter };
+        let page = await invoke<CatalogPage>("catalog_query", { filter });
+        if (!page.items.length && filter.offset > 0 && filter.offset >= page.total_count
+            && JSON.stringify(state.filter) === JSON.stringify(filter)) {
+          const limit = Math.max(1, filter.limit);
+          const offset = Math.floor(Math.max(0, page.total_count - 1) / limit) * limit;
+          state.filter.offset = offset;
+          page = await invoke<CatalogPage>("catalog_query", { filter: { ...filter, offset } });
+        }
+        state.catalogPage = page;
       }
       renderLibrarySidebar();
       renderLibraryItems();
@@ -810,7 +829,7 @@ export function startPlatform() {
     setLibraryView({
       items,
       columns: state.columns as LibraryColumn[],
-      selectedFileKeys: [...state.selectedFileKeys],
+      selectedRowKeys: [...state.selectedRows.keys()],
       mode: state.viewMode,
       semantic: Boolean(state.semanticResults),
       totalCount: state.semanticResults ? items.length : page.total_count,
@@ -823,19 +842,25 @@ export function startPlatform() {
       : `${page.items.length} of ${page.total_count} items · ${fmtBytes(page.total_bytes)}`;
   }
 
-  function handleRowSelect(item, idx, items, ev) {
-    if (ev.shiftKey && state.lastClickedIndex >= 0) {
-      const lo = Math.min(state.lastClickedIndex, idx);
-      const hi = Math.max(state.lastClickedIndex, idx);
-      for (let i = lo; i <= hi; i++) state.selectedFileKeys.add(items[i].file_key);
+  function handleRowSelect(item: LibraryItem, _idx: number, items: LibraryItem[], ev: {
+    shiftKey: boolean; ctrlKey: boolean; metaKey: boolean; target: { type: string };
+  }) {
+    const key = libraryRowKey(item);
+    const idx = items.findIndex((row) => libraryRowKey(row) === key);
+    if (idx < 0) return;
+    const anchor = items.findIndex((row) => libraryRowKey(row) === state.rangeAnchor);
+    if (ev.shiftKey && anchor >= 0) {
+      for (const row of items.slice(Math.min(anchor, idx), Math.max(anchor, idx) + 1)) {
+        state.selectedRows.set(libraryRowKey(row), row);
+      }
     } else if (ev.ctrlKey || ev.metaKey || ev.target.type === "checkbox") {
-      if (state.selectedFileKeys.has(item.file_key)) state.selectedFileKeys.delete(item.file_key);
-      else state.selectedFileKeys.add(item.file_key);
+      if (!state.selectedRows.delete(key)) state.selectedRows.set(key, item);
     } else {
-      state.selectedFileKeys.clear();
-      state.selectedFileKeys.add(item.file_key);
+      state.selectedRows.clear();
+      state.selectedRows.set(key, item);
     }
-    state.lastClickedIndex = idx;
+    state.rangeAnchor = key;
+    state.activeRowKey = key;
     state.activeFileKey = item.file_key;
     updateSelectionPill();
     renderLibraryItems();
@@ -1016,7 +1041,7 @@ export function startPlatform() {
   }
 
   function openLibraryContextMenu(point: import("./components/queue-row-menu").ContextMenuPoint, item: LibraryItem) {
-    const keys = Array.from(state.selectedFileKeys);
+    const keys = selectedFileKeys();
     platformUi.contextMenu = {
       point,
       items: [
@@ -1035,7 +1060,7 @@ export function startPlatform() {
 
   async function promptBulkTag() {
     try {
-      const keys = Array.from(state.selectedFileKeys);
+      const keys = selectedFileKeys();
       if (!keys.length) return showToast("Select one or more items in the Library first.", "warn");
       const entryMap = new Map(state.catalogPage.items.map((e) => [e.file_key, e]));
       const assetIds = keys.map((k) => entryMap.get(k)?.asset_id).filter(Boolean);
@@ -1056,7 +1081,7 @@ export function startPlatform() {
 
   async function sendSelectionToTranscode() {
     try {
-      const keys = Array.from(state.selectedFileKeys);
+      const keys = selectedFileKeys();
       if (!keys.length) return showToast("Select video items in the Library first.", "warn");
       const snap = await invoke<AppSnapshot>("get_snapshot");
       const qid = snap.active_queue_id || snap.queues[0]?.id;
@@ -1246,7 +1271,7 @@ export function startPlatform() {
   const analyzeSelectedLabel = analyzeSelectedButton.innerHTML;
   analyzeSelectedButton.onclick = async () => {
     if (analyzeSelectedBusy) return;
-    const keys = Array.from(state.selectedFileKeys);
+    const keys = selectedFileKeys();
     if (!keys.length) return showToast("Select files in Library first.", "warn");
     analyzeSelectedBusy = true;
     analyzeSelectedButton.disabled = true;
@@ -1270,7 +1295,7 @@ export function startPlatform() {
     }
   };
   $("btn-lib-select-all").onclick = () => {
-    state.catalogPage.items.forEach((it) => state.selectedFileKeys.add(it.file_key));
+    state.catalogPage.items.forEach((it) => state.selectedRows.set(libraryRowKey(it), it));
     renderLibraryItems();
     updateSelectionPill();
   };
@@ -1292,7 +1317,7 @@ export function startPlatform() {
       $("inp-lib-search").focus();
     } else if (ev.ctrlKey && ev.key.toLowerCase() === "a" && state.currentView === "library" && document.activeElement.tagName !== "INPUT") {
       ev.preventDefault();
-      state.catalogPage.items.forEach((it) => state.selectedFileKeys.add(it.file_key));
+      state.catalogPage.items.forEach((it) => state.selectedRows.set(libraryRowKey(it), it));
       renderLibraryItems();
       updateSelectionPill();
     }
@@ -1525,7 +1550,7 @@ export function startPlatform() {
     }
   };
   platformUi.batchOrganize.onAskLlm = async () => {
-    const keys = Array.from(state.selectedFileKeys);
+    const keys = selectedFileKeys();
     if (!keys.length) return showToast("Select files in Library first.", "warn");
     try {
       const prop = await invoke<LlmProposal & { preview_errors?: string[]; analyzed_count?: number; omitted_count?: number }>("llm_propose_organization", {
@@ -1623,7 +1648,7 @@ export function startPlatform() {
   }
 
   $("btn-org-preview").onclick = async () => {
-    const keys = Array.from(state.selectedFileKeys);
+    const keys = selectedFileKeys();
     if (!keys.length) return showToast("Select files in Library first.", "warn");
     const bo = platformUi.batchOrganize;
     try {
@@ -1696,7 +1721,7 @@ export function startPlatform() {
 
   $("btn-people-refresh").onclick = refreshPeopleView;
   $("btn-people-scan-selected").onclick = async () => {
-    const keys = Array.from(state.selectedFileKeys);
+    const keys = selectedFileKeys();
     if (!keys.length) return showToast("Select files in Library first.", "warn");
     const scanBtn = $("btn-people-scan-selected") as HTMLButtonElement | null;
     if (scanBtn?.disabled) return;
@@ -2991,19 +3016,25 @@ export function startPlatform() {
   });
 
   // Listen to backend catalog/tasks/duplicates events
-  event.listen<{ retired_file_keys?: string[] }>("catalog_changed", ({ payload }) => {
-    for (const key of payload?.retired_file_keys ?? []) {
-      state.selectedFileKeys.delete(key);
-      const retiredActive = state.activeFileKey === key;
-      if (retiredActive) {
-        state.activeFileKey = null;
-        inspectorLoadSeq += 1;
-      }
-      if (retiredActive || platformUi.inspector.detail?.entry.file_key === key) {
-        platformUi.inspector.detail = null;
-        platformUi.inspector.error = null;
-        platformUi.inspector.suggestions = [];
-      }
+  event.listen<{ retired_file_keys?: string[]; retired_location_ids?: string[] }>("catalog_changed", ({ payload }) => {
+    const retiredFiles = new Set(payload?.retired_file_keys ?? []);
+    const retiredLocations = new Set(payload?.retired_location_ids ?? []);
+    for (const [key, row] of state.selectedRows) {
+      if (retiredLocations.has(key) || retiredFiles.has(row.file_key)) state.selectedRows.delete(key);
+    }
+    if (state.rangeAnchor && retiredLocations.has(state.rangeAnchor)) state.rangeAnchor = null;
+    const activeRetired = (state.activeRowKey !== null && retiredLocations.has(state.activeRowKey))
+      || (state.activeFileKey !== null && retiredFiles.has(state.activeFileKey));
+    const detail = platformUi.inspector.detail?.entry;
+    if (activeRetired) {
+      state.activeRowKey = null;
+      state.activeFileKey = null;
+      inspectorLoadSeq += 1;
+    }
+    if (activeRetired || (detail && (retiredLocations.has(libraryRowKey(detail)) || retiredFiles.has(detail.file_key)))) {
+      platformUi.inspector.detail = null;
+      platformUi.inspector.error = null;
+      platformUi.inspector.suggestions = [];
     }
     if (state.currentView !== "transcode") return;
     if (state.activeOrgTool === "library") void refreshLibrary();

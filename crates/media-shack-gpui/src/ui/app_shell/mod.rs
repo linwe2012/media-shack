@@ -422,6 +422,7 @@ impl MediaShackApp {
             let mut needs_tasks = false;
             let mut needs_catalog = false;
             let mut retired_catalog_keys = Vec::new();
+            let mut retired_catalog_locations = Vec::new();
             let mut migration = None;
             let mut forward_summary = None;
             let mut latest_progress: Option<JobProgressEvent> = None;
@@ -437,6 +438,9 @@ impl MediaShackApp {
                     }
                     BackendEvent::Other(name, payload) if name == "catalog_changed" => {
                         needs_catalog = true;
+                        if let Some(ids) = payload.get("retired_location_ids").and_then(|ids| ids.as_array()) {
+                            retired_catalog_locations.extend(ids.iter().filter_map(|id| id.as_str().map(str::to_owned)));
+                        }
                         if let Some(keys) = payload.get("retired_file_keys").and_then(|keys| keys.as_array()) {
                             retired_catalog_keys.extend(keys.iter().filter_map(|key| key.as_str().map(str::to_owned)));
                         }
@@ -457,15 +461,19 @@ impl MediaShackApp {
                     app.set_status(message);
                     cx.notify();
                 }
-                for key in &retired_catalog_keys {
-                    app.library_ui.selected_keys.remove(key);
-                    if app.library_ui.last_checked_anchor.as_ref() == Some(key) {
+                for id in &retired_catalog_locations {
+                    app.library_ui.selected_keys.remove(id);
+                    app.library_ui.selected_location_files.remove(id);
+                    if app.library_ui.last_checked_anchor.as_ref() == Some(id) {
                         app.library_ui.last_checked_anchor = None;
                     }
-                    if app.library_ui.active_key.as_ref() == Some(key) {
-                        app.library_ui.active_key = None;
-                        app.library_ui.active_detail = None;
-                    }
+                }
+                if app.library_ui.active_location.as_ref().is_some_and(|id| retired_catalog_locations.contains(id))
+                    || app.library_ui.active_key.as_ref().is_some_and(|key| retired_catalog_keys.contains(key))
+                {
+                    app.library_ui.active_location = None;
+                    app.library_ui.active_key = None;
+                    app.library_ui.active_detail = None;
                 }
                 if needs_catalog && !app.settings.settings_open {
                     use crate::ui::organize_view::OrganizeSideTab;

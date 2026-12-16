@@ -136,7 +136,8 @@ impl AppService {
                     );
                     sched.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
                     sched.emit_event("catalog_changed", serde_json::json!({
-                        "root_id": rid, "retired_file_keys": rep.retired_file_keys
+                        "root_id": rid, "retired_file_keys": rep.retired_file_keys,
+                        "retired_location_ids": rep.retired_location_ids
                     }));
                 }
                 Err(e) => {

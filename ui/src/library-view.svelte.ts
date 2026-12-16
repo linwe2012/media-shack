@@ -71,10 +71,14 @@ export interface LibraryItem {
   duplicate_group_count?: number;
 }
 
+export function libraryRowKey(item: LibraryItem): string {
+  return item.location_id ?? JSON.stringify([item.file_key, item.path]);
+}
+
 export interface LibraryViewState {
   items: LibraryItem[];
   columns: LibraryColumn[];
-  selectedFileKeys: string[];
+  selectedRowKeys: string[];
   mode: 'table' | 'grid';
   semantic: boolean;
   totalCount: number;
@@ -97,7 +101,7 @@ export interface DuplicateGroup {
 export const libraryView = $state<LibraryViewState>({
   items: [],
   columns: ['filename', 'media_type', 'resolution', 'codec', 'duration', 'size', 'integrity', 'tags'],
-  selectedFileKeys: [],
+  selectedRowKeys: [],
   mode: 'table',
   semantic: false,
   totalCount: 0,
@@ -109,7 +113,7 @@ export const libraryView = $state<LibraryViewState>({
 export function setLibraryView(next: LibraryViewState): void {
   libraryView.items = next.items;
   libraryView.columns = next.columns;
-  libraryView.selectedFileKeys = next.selectedFileKeys;
+  libraryView.selectedRowKeys = next.selectedRowKeys;
   libraryView.mode = next.mode;
   libraryView.semantic = next.semantic;
   libraryView.totalCount = next.totalCount;

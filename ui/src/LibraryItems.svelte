@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { libraryView, type LibraryColumn, type LibraryItem } from './library-view.svelte';
+  import { libraryRowKey, libraryView, type LibraryColumn, type LibraryItem } from './library-view.svelte';
   import { contextMenuKey, contextMenuPoint } from './components/queue-row-menu';
   import { emitAppEvent } from './chrome/events';
   const labels: Record<LibraryColumn, string> = {
@@ -50,10 +50,10 @@
     <table class="dense-table" id="lib-table">
       <thead><tr><th style="width:26px"><input type="checkbox" aria-label="Select all items on this page" onchange={toggleAll} /></th>{#each libraryView.columns as column (column)}<th data-sort={column} aria-sort={libraryView.sortBy === column ? (libraryView.sortDir === 'desc' ? 'descending' : 'ascending') : 'none'}><button type="button" class="th-sort-btn" onclick={() => sort(column)}>{labels[column] ?? column}</button></th>{/each}</tr></thead>
       <tbody>
-        {#each libraryView.items as item, index (item.file_key)}
+        {#each libraryView.items as item, index (libraryRowKey(item))}
           {@const tags = item.tags.map((tag) => tag.name).join(', ')}
-          <tr tabindex="0" class:selected={libraryView.selectedFileKeys.includes(item.file_key)} class:offline-row={!item.is_online} onclick={(event) => select(item, index, event)} onkeydown={(event) => { if (contextMenuKey(event)) context(event, item); else if ((event.key === 'Enter' || event.key === ' ') && !(event.target instanceof HTMLInputElement)) { event.preventDefault(); select(item, index, event); } }} oncontextmenu={(event) => context(event, item)}>
-            <td><input type="checkbox" aria-label={`Select ${item.filename}`} checked={libraryView.selectedFileKeys.includes(item.file_key)} onclick={(event) => event.stopPropagation()} onchange={(event) => select(item, index, event)} /></td>
+          <tr tabindex="0" class:selected={libraryView.selectedRowKeys.includes(libraryRowKey(item))} class:offline-row={!item.is_online} onclick={(event) => select(item, index, event)} onkeydown={(event) => { if (contextMenuKey(event)) context(event, item); else if ((event.key === 'Enter' || event.key === ' ') && !(event.target instanceof HTMLInputElement)) { event.preventDefault(); select(item, index, event); } }} oncontextmenu={(event) => context(event, item)}>
+            <td><input type="checkbox" aria-label={`Select ${item.filename}`} checked={libraryView.selectedRowKeys.includes(libraryRowKey(item))} onclick={(event) => event.stopPropagation()} onchange={(event) => select(item, index, event)} /></td>
             {#each libraryView.columns as column (column)}<td title={column === 'filename' || column === 'path' ? item.path : column === 'tags' ? tags : undefined} class:mono={column === 'path'}>{cell(item, column)}{#if column === 'filename' && !item.is_online}<span class="badge badge-warn">Offline</span>{/if}</td>{/each}
           </tr>
         {/each}
@@ -62,9 +62,9 @@
   </div>
 {:else}
   <div class="lib-grid-wrap">
-    {#each libraryView.items as item, index (item.file_key)}
+    {#each libraryView.items as item, index (libraryRowKey(item))}
       {@const src = thumbnail(item.thumbnail_path)}
-      <div class="thumb-card" class:selected={libraryView.selectedFileKeys.includes(item.file_key)} role="button" tabindex="0" onclick={(event) => select(item, index, event)} onkeydown={(event) => { if (contextMenuKey(event)) context(event, item); else if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); select(item, index, event); } }} oncontextmenu={(event) => context(event, item)}>
+      <div class="thumb-card" class:selected={libraryView.selectedRowKeys.includes(libraryRowKey(item))} role="button" tabindex="0" onclick={(event) => select(item, index, event)} onkeydown={(event) => { if (contextMenuKey(event)) context(event, item); else if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); select(item, index, event); } }} oncontextmenu={(event) => context(event, item)}>
         {#if src}<img src={src} alt={item.filename} loading="lazy" />{:else}<div class="thumb-placeholder">{item.video_codec || item.media_type}</div>{/if}
         <div class="thumb-meta"><div class="thumb-title" title={item.filename}>{item.filename}</div><div class="muted">{item.width ? `${item.width}×${item.height}` : ''} · {duration(item.duration_secs)}</div></div>
       </div>

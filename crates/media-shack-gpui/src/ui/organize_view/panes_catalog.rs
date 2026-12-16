@@ -1382,7 +1382,7 @@ impl MediaShackApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let org = &self.organize_ui;
-        let selected_keys: Vec<String> = self.library_ui.selected_keys.iter().cloned().collect();
+        let selected_keys: Vec<String> = self.library_ui.selected_file_keys();
         let keys_preview = selected_keys.clone();
         let mode = org.batch_mode;
 

@@ -15,7 +15,7 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{Sizable, Size as ComponentSize};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub struct LibraryUiState {
     pub roots: Vec<LibraryRoot>,
@@ -25,6 +25,8 @@ pub struct LibraryUiState {
     pub active_collection_id: Option<String>,
     pub page: Option<CatalogPage>,
     pub selected_keys: HashSet<String>,
+    pub selected_location_files: HashMap<String, String>,
+    pub active_location: Option<String>,
     pub last_checked_anchor: Option<String>,
     pub active_key: Option<String>,
     pub active_detail: Option<AssetDetail>,
@@ -76,6 +78,8 @@ impl LibraryUiState {
             active_collection_id: None,
             page: None,
             selected_keys: HashSet::new(),
+            selected_location_files: HashMap::new(),
+            active_location: None,
             last_checked_anchor: None,
             active_key: None,
             active_detail: None,
@@ -96,6 +100,23 @@ impl LibraryUiState {
             rename_tmpl_input,
             move_dest_input,
             llm_prompt_input,
+        }
+    }
+}
+
+impl LibraryUiState {
+    pub(in crate::ui) fn selected_file_keys(&self) -> Vec<String> {
+        self.selected_keys.iter()
+            .filter_map(|loc| self.selected_location_files.get(loc).cloned())
+            .collect::<HashSet<_>>().into_iter().collect()
+    }
+
+    fn remember_checked_locations(&mut self, rows: &[(String, String)]) {
+        self.selected_location_files.retain(|loc, _| self.selected_keys.contains(loc));
+        for (loc, file) in rows {
+            if self.selected_keys.contains(loc) {
+                self.selected_location_files.insert(loc.clone(), file.clone());
+            }
         }
     }
 }
@@ -156,7 +177,20 @@ impl MediaShackApp {
             }
             filter.limit = Some(250);
             filter.offset = Some(self.library_ui.page_offset);
-            match self.backend.catalog_query(&filter) {
+            let result = self.backend.catalog_query(&filter).and_then(|page| {
+                if page.items.is_empty() && self.library_ui.page_offset > 0
+                    && self.library_ui.page_offset >= page.total_count
+                {
+                    let offset = (page.total_count.saturating_sub(1) / 250) * 250;
+                    filter.offset = Some(offset);
+                    let page = self.backend.catalog_query(&filter)?;
+                    self.library_ui.page_offset = offset;
+                    Ok(page)
+                } else {
+                    Ok(page)
+                }
+            });
+            match result {
                 Ok(p) => self.library_ui.page = Some(p),
                 Err(e) => self.set_error(e),
             }
@@ -166,7 +200,7 @@ impl MediaShackApp {
 
     pub(super) fn render_library_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let lib = &self.library_ui;
-        let selected_keys: Vec<String> = lib.selected_keys.iter().cloned().collect();
+        let selected_keys: Vec<String> = lib.selected_file_keys();
         let all_visible_keys: Vec<String> = lib
             .page
             .as_ref()
@@ -550,7 +584,7 @@ impl MediaShackApp {
                         let keys_action: Vec<String> = if lib.selected_keys.is_empty() {
                             lib.active_key.clone().into_iter().collect()
                         } else {
-                            lib.selected_keys.iter().cloned().collect()
+                            lib.selected_file_keys()
                         };
                         let k_q = keys_action.clone();
                         let k_sync = keys_action.clone();
@@ -863,6 +897,7 @@ impl MediaShackApp {
                                                 cx.stop_propagation();
                                                 this.open_library_context_menu(
                                                     ev.position,
+                                                    None,
                                                     fk_ctx.clone(),
                                                     fn_ctx.clone(),
                                                     path_ctx.clone(),
@@ -872,6 +907,7 @@ impl MediaShackApp {
                                             }),
                                         )
                                         .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.library_ui.active_location = None;
                                             this.library_ui.active_key = Some(fk.clone());
                                             this.library_ui.active_detail = this.backend.catalog_get_asset_detail(&fk).ok();
                                             cx.notify();
@@ -883,19 +919,26 @@ impl MediaShackApp {
                             .when(lib.semantic_hits.is_empty(), |d| {
                                 let entries = lib.page.as_ref().map(|p| p.items.clone()).unwrap_or_default();
                                 let ordered_keys: std::sync::Arc<Vec<String>> = std::sync::Arc::new(
-                                    entries.iter().map(|e| e.file_key.clone()).collect(),
+                                    entries.iter().map(|e| e.location_id.clone()).collect(),
                                 );
-                                d.children(entries.into_iter().enumerate().map(|(i, e)| {
-                                    let checked = lib.selected_keys.contains(&e.file_key);
+                                let location_files: std::sync::Arc<Vec<(String, String)>> = std::sync::Arc::new(
+                                    entries.iter().map(|e| (e.location_id.clone(), e.file_key.clone())).collect(),
+                                );
+                                d.children(entries.into_iter().map(|e| {
+                                    let checked = lib.selected_keys.contains(&e.location_id);
                                     let fk_row = e.file_key.clone();
-                                    let fk_chk = e.file_key.clone();
+                                    let loc_row = e.location_id.clone();
+                                    let loc_chk = e.location_id.clone();
+                                    let loc_ctx = e.location_id.clone();
+                                    let row_locations = std::sync::Arc::clone(&location_files);
+                                    let check_locations = std::sync::Arc::clone(&location_files);
                                     let fk_ctx = e.file_key.clone();
                                     let fn_ctx = e.filename.clone();
                                     let path_ctx = e.path.clone();
                                     let ord_row = std::sync::Arc::clone(&ordered_keys);
                                     let ord_chk = std::sync::Arc::clone(&ordered_keys);
                                     div()
-                                        .id(SharedString::from(format!("lib-row-{i}")))
+                                        .id(SharedString::from(format!("lib-row-{}", e.location_id)))
                                         .flex()
                                         .items_center()
                                         .justify_between()
@@ -911,6 +954,7 @@ impl MediaShackApp {
                                                 cx.stop_propagation();
                                                 this.open_library_context_menu(
                                                     ev.position,
+                                                    Some(loc_ctx.clone()),
                                                     fk_ctx.clone(),
                                                     fn_ctx.clone(),
                                                     path_ctx.clone(),
@@ -922,16 +966,18 @@ impl MediaShackApp {
                                         .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                                             if ev.modifiers().shift {
                                                 if this.library_ui.last_checked_anchor.is_none() {
-                                                    this.library_ui.last_checked_anchor = this.library_ui.active_key.clone();
+                                                    this.library_ui.last_checked_anchor = this.library_ui.active_location.clone();
                                                 }
                                                 MediaShackApp::apply_shift_range_selection(
                                                     &mut this.library_ui.selected_keys,
                                                     &mut this.library_ui.last_checked_anchor,
-                                                    &fk_row,
+                                                    &loc_row,
                                                     true,
                                                     &ord_row,
                                                 );
+                                                this.library_ui.remember_checked_locations(&row_locations);
                                             }
+                                            this.library_ui.active_location = Some(loc_row.clone());
                                             this.library_ui.active_key = Some(fk_row.clone());
                                             this.library_ui.active_detail = this.backend.catalog_get_asset_detail(&fk_row).ok();
                                             cx.notify();
@@ -943,20 +989,21 @@ impl MediaShackApp {
                                                 .gap(px(8.0))
                                                 .min_w_0()
                                                 .child(checkbox(
-                                                    SharedString::from(format!("lib-chk-{i}")),
+                                                    SharedString::from(format!("lib-chk-{}", e.location_id)),
                                                     checked,
                                                     cx.listener(move |this, ev: &ClickEvent, _, cx| {
                                                         cx.stop_propagation();
                                                         if ev.modifiers().shift && this.library_ui.last_checked_anchor.is_none() {
-                                                            this.library_ui.last_checked_anchor = this.library_ui.active_key.clone();
+                                                            this.library_ui.last_checked_anchor = this.library_ui.active_location.clone();
                                                         }
                                                         MediaShackApp::apply_shift_range_selection(
                                                             &mut this.library_ui.selected_keys,
                                                             &mut this.library_ui.last_checked_anchor,
-                                                            &fk_chk,
+                                                            &loc_chk,
                                                             ev.modifiers().shift,
                                                             &ord_chk,
                                                         );
+                                                        this.library_ui.remember_checked_locations(&check_locations);
                                                         cx.notify();
                                                     }),
                                                 ))
@@ -1025,7 +1072,7 @@ impl MediaShackApp {
                                 "Propose w/ Local LLM",
                                 false,
                                 cx.listener(|this, _, _, cx| {
-                                    let keys: Vec<String> = this.library_ui.selected_keys.iter().cloned().collect();
+                                    let keys: Vec<String> = this.library_ui.selected_file_keys();
                                     let prompt = this.library_ui.llm_prompt_input.read(cx).value().to_string();
                                     let backend = this.backend.clone();
                                     this.set_status("Generating local LLM organization proposal…");

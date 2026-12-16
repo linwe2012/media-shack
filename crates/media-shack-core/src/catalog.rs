@@ -223,6 +223,7 @@ pub struct ScanLibraryReport {
     pub content_changed_files: usize,
     pub marked_offline: usize,
     pub retired_file_keys: Vec<String>,
+    pub retired_location_ids: Vec<String>,
     pub skipped_files: usize,
     pub probed_files: usize,
     pub canceled: bool,
@@ -1310,6 +1311,7 @@ pub fn scan_library_root(
     // evidence of deletion; retain the location and its history in that case.
     let mut marked_offline = 0usize;
     let mut retired_file_keys = Vec::new();
+    let mut retired_location_ids = Vec::new();
     if !cancel_flag.load(Ordering::Relaxed) && skipped_files == 0 {
         let root_can_reconcile = if let Some(meta) = &meta {
             std::fs::symlink_metadata(&root_path).is_ok_and(|end| {
@@ -1381,6 +1383,7 @@ pub fn scan_library_root(
             ).map_err(|e| e.to_string())?;
             affected_assets.insert(asset_id);
             affected_files.insert(fkey);
+            retired_location_ids.push(loc_id);
             marked_offline += 1;
         }
         for id in affected_assets {
@@ -1401,6 +1404,7 @@ pub fn scan_library_root(
         if cancel_flag.load(Ordering::Relaxed) {
             marked_offline = 0; // Transaction rolls back on drop.
             retired_file_keys.clear();
+            retired_location_ids.clear();
         } else {
             tx.execute(
                 "UPDATE library_roots SET last_scan_at = ?1 WHERE id = ?2",
@@ -1420,6 +1424,7 @@ pub fn scan_library_root(
         content_changed_files,
         marked_offline,
         retired_file_keys,
+        retired_location_ids,
         skipped_files,
         probed_files,
         canceled: cancel_flag.load(Ordering::Relaxed),
@@ -3258,6 +3263,32 @@ mod tests {
         crate::duplicates::dismiss_similarity_edge(&db, &groups[0].edges[0].id).unwrap();
         scan();
         assert!(crate::duplicates::list_duplicate_groups(&db, Some("exact")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn rescan_reports_only_the_retired_hard_link_location() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("original.mp4");
+        let alias = dir.path().join("alias.mp4");
+        std::fs::write(&original, b"synthetic hard links").unwrap();
+        std::fs::hard_link(&original, &alias).unwrap();
+        let db = Database::in_memory().unwrap();
+        let root = add_library_root(&db, dir.path(), None, true, vec![], false, 0).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let scan = || scan_library_root(&db, &root.id, None, Some(0), &cancel, None).unwrap();
+        scan();
+        let before = query_catalog(&db, &CatalogFilter::default()).unwrap();
+        assert_eq!(before.items.len(), 2);
+        assert_eq!(before.items[0].file_key, before.items[1].file_key);
+        let removed = before.items.iter().find(|row| row.path == normalize_display_path(&alias)).unwrap();
+        std::fs::remove_file(&alias).unwrap();
+        let report = scan();
+        assert_eq!(report.retired_location_ids, vec![removed.location_id.clone()]);
+        assert!(report.retired_file_keys.is_empty());
+        let after = query_catalog(&db, &CatalogFilter::default()).unwrap();
+        assert_eq!(after.items.len(), 1);
+        assert_ne!(after.items[0].location_id, removed.location_id);
+        assert_eq!(after.items[0].path, normalize_display_path(&original));
     }
 
     fn temp_catalog_dir(tag: &str) -> PathBuf {

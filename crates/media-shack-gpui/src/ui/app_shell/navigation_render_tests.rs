@@ -1276,7 +1276,10 @@ fn native_catalog_verify_reports_once_where_the_outcome_lives() {
         assert!(app.status_message.is_none());
         app.library_view_active = true;
         // Simulate a selection that vanished between drawing and validation.
-        app.library_ui.selected_keys.insert("not-in-this-catalog".to_owned());
+        app.library_ui.selected_keys.insert("vanished-location".to_owned());
+        app.library_ui.selected_location_files.insert(
+            "vanished-location".to_owned(), "not-in-this-catalog".to_owned(),
+        );
         cx.notify();
     });
     draw(cx);

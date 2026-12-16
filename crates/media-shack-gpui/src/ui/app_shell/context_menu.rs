@@ -243,6 +243,7 @@ impl MediaShackApp {
     pub(in crate::ui) fn open_library_context_menu(
         &mut self,
         pos: Point<Pixels>,
+        location_id: Option<String>,
         file_key: String,
         filename: String,
         source_path: String,
@@ -251,10 +252,11 @@ impl MediaShackApp {
     ) {
         self.dismiss_other_menus();
         let batch_keys = if self.library_ui.selected_keys.len() > 1
-            && self.library_ui.selected_keys.contains(&file_key)
+            && location_id.as_ref().is_some_and(|id| self.library_ui.selected_keys.contains(id))
         {
-            self.library_ui.selected_keys.iter().cloned().collect()
+            self.library_ui.selected_file_keys()
         } else {
+            self.library_ui.active_location = location_id;
             self.library_ui.active_key = Some(file_key.clone());
             self.library_ui.active_detail = None;
             let backend = self.backend.clone();
@@ -965,6 +967,7 @@ impl MediaShackApp {
                 CtxEntry::Separator,
                 CtxEntry::action("lib-batch-clear", "Clear Selection", false, |this, _, cx| {
                     this.library_ui.selected_keys.clear();
+                    this.library_ui.selected_location_files.clear();
                     this.library_ui.last_checked_anchor = None;
                     cx.notify();
                 }),
