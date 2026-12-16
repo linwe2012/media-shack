@@ -1952,6 +1952,72 @@ fn replace_rel_path_filename(rel_path: &str, new_name: &str) -> String {
     }
 }
 
+// A queue row authorizes changing the source it recorded, not a later
+// occupant of the same path. Never enroll the current file on first use.
+fn verified_source_for_change(job: &JobRecord, path: &Path) -> Result<SourceFingerprint, String> {
+    const RECOVERY: &str = "Rescan this tab or remove the row and add the intended file again.";
+    let saved = job.source_fingerprint.as_ref().ok_or_else(|| {
+        format!("No source identity was saved for '{}'. {RECOVERY}", path.display())
+    })?;
+    let stat = capture_file_stat_identity(path).map_err(|e| format!("{e} {RECOVERY}"))?;
+    if saved.file_id.is_empty()
+        || saved.volume_id.is_empty()
+        || saved.file_id != stat.file_id
+        || saved.volume_id != stat.volume_id
+        || saved.size_bytes != stat.size_bytes
+    {
+        return Err(format!("The original file at '{}' changed. {RECOVERY}", path.display()));
+    }
+    let live = capture_replace_identity(path, saved).map_err(|e| format!("{e} {RECOVERY}"))?;
+    if !same_physical_file_identity(saved, &live) || !manual_content_matches(saved, &live) {
+        return Err(format!("The original file at '{}' changed. {RECOVERY}", path.display()));
+    }
+    Ok(live)
+}
+
+fn same_recorded_source(row: &JobRecord, normalized: &str, live: &SourceFingerprint) -> bool {
+    crate::cleanup::job_references_same_source(row, normalized, Some(live))
+        && row.source_fingerprint.as_ref().is_some_and(|saved| {
+            same_physical_file_identity(saved, live) && manual_content_matches(saved, live)
+        })
+}
+
+fn require_unchanged_source(path: &Path, live: &SourceFingerprint) -> Result<(), String> {
+    if !stat_matches_fingerprint(&capture_file_stat_identity(path)?, live) {
+        return Err(format!("Source changed at '{}'. Rescan this tab before retrying.", path.display()));
+    }
+    Ok(())
+}
+
+fn move_source_exclusive(from: &Path, to: &Path, live: &SourceFingerprint) -> Result<(), String> {
+    require_unchanged_source(from, live)?;
+    match crate::platform::atomic_publish_no_replace(from, to) {
+        PublishOutcome::Published => require_unchanged_source(to, live),
+        PublishOutcome::DestinationExists => Err(format!("'{}' already exists.", to.display())),
+        PublishOutcome::Error(e) => Err(e),
+    }
+}
+
+fn rename_source_exclusive(
+    from: &Path,
+    to: &Path,
+    case_only: bool,
+    live: &SourceFingerprint,
+) -> Result<(), String> {
+    if !case_only {
+        return move_source_exclusive(from, to, live);
+    }
+    let temp = from.with_file_name(format!(".ms-rename-{}", Uuid::new_v4()));
+    move_source_exclusive(from, &temp, live)?;
+    if let Err(e) = move_source_exclusive(&temp, to, live) {
+        move_source_exclusive(&temp, from, live).map_err(|rollback| {
+            format!("{e} Could not restore the name ({rollback}). Check '{}'.", temp.display())
+        })?;
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// Renames a job's source video file on disk and updates the job, any sibling rows referencing
 /// the same source across tabs, pending destination paths, and catalog/cache entries.
 pub fn rename_job_source_in_scheduler(
@@ -1975,9 +2041,6 @@ pub fn rename_job_source_in_scheduler(
     }
 
     let src_p = PathBuf::from(&job.source_path);
-    if !src_p.is_file() {
-        return Err(format!("Source file not found on disk: {}", src_p.display()));
-    }
     let final_name = normalize_rename_filename(&src_p, new_name)?;
     let src_dir = src_p
         .parent()
@@ -1995,48 +2058,27 @@ pub fn rename_job_source_in_scheduler(
 
     let all_jobs = db.list_all_jobs()?;
     let norm_src = crate::catalog::normalize_display_path(&src_p);
-    let src_fp = job
-        .source_fingerprint
-        .clone()
-        .or_else(|| capture_file_identity(&src_p).ok());
+    let src_fp = verified_source_for_change(&job, &src_p)?;
 
     for sibling in &all_jobs {
         if matches!(
             sibling.status,
             JobStatus::Probing | JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing
-        ) && crate::cleanup::job_references_same_source(sibling, &norm_src, src_fp.as_ref())
+        ) && crate::cleanup::job_references_same_source(sibling, &norm_src, Some(&src_fp))
         {
             return Err("Cannot rename while another tab is actively encoding this video.".to_string());
         }
     }
 
-    let is_case_only_rename =
-        new_path.exists() && crate::platform::paths_refer_to_same_file(&src_p, &new_path);
-    if new_path.exists() && !is_case_only_rename {
-        return Err(format!(
-            "A file named '{}' already exists in this folder.",
-            final_name
-        ));
-    }
-
-    if is_case_only_rename {
-        let tmp_name = format!(".ms-rename-{}-{}", Uuid::new_v4(), final_name);
-        let tmp_path = src_dir.join(tmp_name);
-        std::fs::rename(&src_p, &tmp_path)
-            .map_err(|e| format!("Failed renaming '{}': {e}", src_p.display()))?;
-        if let Err(e) = std::fs::rename(&tmp_path, &new_path) {
-            let _ = std::fs::rename(&tmp_path, &src_p);
-            return Err(format!("Failed finishing rename to '{final_name}': {e}"));
-        }
-    } else {
-        std::fs::rename(&src_p, &new_path)
-            .map_err(|e| format!("Failed renaming '{}' to '{final_name}': {e}", src_p.display()))?;
+    let is_case_only_rename = old_file_name.to_lowercase() == final_name.to_lowercase()
+        && crate::platform::paths_refer_to_same_file(&src_p, &new_path);
+    if !is_case_only_rename && new_path.try_exists().map_err(|e| e.to_string())? {
+        return Err(format!("A file named '{final_name}' already exists in this folder."));
     }
 
     let now = Utc::now().timestamp();
     let new_path_str = new_path.to_string_lossy().to_string();
     let old_src_str = job.source_path.clone();
-    let new_fp = capture_file_identity(&new_path).ok();
     let mut reserved = db.list_all_destination_paths()?;
     let mut queue_cache: HashMap<String, Option<QueueTab>> = HashMap::new();
 
@@ -2046,9 +2088,7 @@ pub fn rename_job_source_in_scheduler(
         let was_same_dest = row.destination_path == row.source_path;
         row.source_path = new_path_str.clone();
         row.source_rel_path = replace_rel_path_filename(&row.source_rel_path, &final_name);
-        if let Some(ref fp) = new_fp {
-            row.source_fingerprint = Some(fp.clone());
-        }
+        row.source_fingerprint = Some(src_fp.clone());
         if !matches!(row.status, JobStatus::Completed | JobStatus::BelowSavingsTarget) {
             if was_same_dest || row.output_mode == OutputMode::ReplaceOriginal {
                 reserved.remove(&row.destination_path.to_ascii_lowercase());
@@ -2087,20 +2127,22 @@ pub fn rename_job_source_in_scheduler(
     };
 
     update_row(&mut job, &mut reserved, &mut queue_cache);
-    db.upsert_job(&job)?;
-
+    let mut updates = vec![job.clone()];
     for mut sibling in all_jobs {
-        if sibling.id != job.id
-            && crate::cleanup::job_references_same_source(&sibling, &norm_src, src_fp.as_ref())
-        {
+        if sibling.id != job.id && same_recorded_source(&sibling, &norm_src, &src_fp) {
             update_row(&mut sibling, &mut reserved, &mut queue_cache);
-            db.upsert_job(&sibling)?;
+            updates.push(sibling);
         }
     }
 
-    if let Some(ref fp) = new_fp {
-        let _ = crate::catalog::rebind_replaced_catalog_location(db, &src_p, &new_path, fp);
+    rename_source_exclusive(&src_p, &new_path, is_case_only_rename, &src_fp)?;
+    if let Err(e) = db.upsert_jobs_batch(&updates) {
+        rename_source_exclusive(&new_path, &src_p, is_case_only_rename, &src_fp)
+            .map_err(|rollback| format!("Could not save the rename ({e}) or restore the original name ({rollback}). Check '{}'.", new_path.display()))?;
+        return Err(format!("Could not save the rename ({e}). The original name was restored."));
     }
+
+    let _ = crate::catalog::rebind_replaced_catalog_location(db, &src_p, &new_path, &src_fp);
     crate::cache::purge_owner(db, "source", &old_src_str);
     sched.previews.mark_sample_stale_if_matching(&job.id);
     sched.emit_snapshot_changed();
@@ -2118,17 +2160,20 @@ pub fn delete_job_sources_in_scheduler(
     let db = &sched.db;
     let all_jobs = db.list_all_jobs()?;
     let mut results = Vec::with_capacity(job_ids.len());
-    let mut deleted_norm_paths: HashSet<String> = HashSet::new();
+    let mut removed_rows = HashMap::<String, String>::new();
     let mut touched_queues: HashSet<String> = HashSet::new();
 
     for jid in job_ids {
+        if let Some(msg) = removed_rows.get(jid) {
+            results.push((jid.clone(), Ok(msg.clone())));
+            continue;
+        }
         let Some(job) = db.get_job(jid)? else {
             results.push((jid.clone(), Err("Video item not found.".to_string())));
             continue;
         };
         if job.source_path.starts_with("mock://") {
-            let _ = db.delete_job(jid);
-            results.push((jid.clone(), Ok("Removed mock item".to_string())));
+            results.push((jid.clone(), db.delete_job(jid).map(|_| "Removed mock item".to_string())));
             continue;
         }
         if matches!(
@@ -2144,11 +2189,13 @@ pub fn delete_job_sources_in_scheduler(
 
         let src_p = PathBuf::from(&job.source_path);
         let norm_src = crate::catalog::normalize_display_path(&src_p);
-        let src_fp = job
-            .source_fingerprint
-            .clone()
-            .or_else(|| capture_file_identity(&src_p).ok());
-
+        let src_fp = match verified_source_for_change(&job, &src_p) {
+            Ok(fp) => fp,
+            Err(e) => {
+                results.push((jid.clone(), Err(e)));
+                continue;
+            }
+        };
         let active_sibling = all_jobs.iter().any(|s| {
             s.id != job.id
                 && matches!(
@@ -2158,7 +2205,7 @@ pub fn delete_job_sources_in_scheduler(
                         | JobStatus::Verifying
                         | JobStatus::Publishing
                 )
-                && crate::cleanup::job_references_same_source(s, &norm_src, src_fp.as_ref())
+                && crate::cleanup::job_references_same_source(s, &norm_src, Some(&src_fp))
         });
         if active_sibling {
             results.push((
@@ -2168,7 +2215,7 @@ pub fn delete_job_sources_in_scheduler(
             continue;
         }
 
-        match is_file_protected(db, Some(&src_p), src_fp.as_ref()) {
+        match is_file_protected(db, Some(&src_p), Some(&src_fp)) {
             Ok(true) => {
                 results.push((
                     jid.clone(),
@@ -2186,49 +2233,44 @@ pub fn delete_job_sources_in_scheduler(
             }
         }
 
-        let already_deleted_path = deleted_norm_paths.contains(&norm_src);
-        let delete_res: Result<String, String> = if already_deleted_path || !src_p.exists() {
-            Ok(if move_to_trash {
-                "Moved to Trash".to_string()
+        let delete_res = require_unchanged_source(&src_p, &src_fp).and_then(|_| {
+            if move_to_trash {
+                move_to_recoverable_trash_verified(&src_p, &src_fp)
+                    .map(|_| "Moved to Trash".to_string())
             } else {
-                "Permanently deleted".to_string()
-            })
-        } else if move_to_trash {
-            let fp = capture_file_identity(&src_p)
-                .map_err(|e| format!("Failed inspecting '{}': {e}", src_p.display()))?;
-            move_to_recoverable_trash_verified(&src_p, &fp)
-                .map(|_| "Moved to Trash".to_string())
-        } else {
-            std::fs::remove_file(&src_p)
-                .map(|_| "Permanently deleted".to_string())
-                .map_err(|e| format!("Failed deleting '{}': {e}", src_p.display()))
-        };
+                std::fs::remove_file(&src_p)
+                    .map(|_| "Permanently deleted".to_string())
+                    .map_err(|e| format!("Failed deleting '{}': {e}", src_p.display()))
+            }
+        });
 
         match delete_res {
             Ok(msg) => {
-                deleted_norm_paths.insert(norm_src.clone());
                 touched_queues.insert(job.queue_id.clone());
-                let _ = db.delete_job(jid);
-                // Remove non-completed sibling rows pointing to the same deleted source file
+                let mut ids = vec![jid.clone()];
                 for sibling in &all_jobs {
                     if sibling.id != job.id
                         && sibling.status != JobStatus::Completed
-                        && crate::cleanup::job_references_same_source(
-                            sibling,
-                            &norm_src,
-                            src_fp.as_ref(),
-                        )
+                        && same_recorded_source(sibling, &norm_src, &src_fp)
                     {
                         touched_queues.insert(sibling.queue_id.clone());
-                        let _ = db.delete_job(&sibling.id);
+                        ids.push(sibling.id.clone());
                     }
                 }
                 crate::cache::purge_owner(db, "source", &job.source_path);
-                results.push((jid.clone(), Ok(msg)));
+                match db.delete_jobs_batch(&ids) {
+                    Ok(()) => {
+                        for id in ids {
+                            removed_rows.insert(id, msg.clone());
+                        }
+                        results.push((jid.clone(), Ok(msg)));
+                    }
+                    Err(e) => results.push((jid.clone(), Err(format!(
+                        "{msg}, but the queue rows could not be removed ({e}). Rescan this tab."
+                    )))),
+                }
             }
-            Err(e) => {
-                results.push((jid.clone(), Err(e)));
-            }
+            Err(e) => results.push((jid.clone(), Err(e))),
         }
     }
 

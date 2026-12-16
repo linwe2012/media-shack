@@ -1986,6 +1986,97 @@ fn requeue_job_with_recipe_preserves_completed_job_and_queues_edited_copy() {
 }
 
 #[test]
+fn source_changes_never_enroll_a_missing_or_substituted_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let service = crate::AppService::new_for_test(dir.to_owned()).unwrap();
+    let db = &service.scheduler.db;
+    let queue = seed_queue(db, dir);
+    let mut ids = Vec::new();
+    for case in ["missing", "unrecorded", "same_bytes_new_id", "changed", "changed_in_place"] {
+        let mut job = seed_job(db, dir, &queue.id, &format!("{case}.mp4"), JobStatus::Listed);
+        let path = Path::new(&job.source_path);
+        let saved = std::fs::read(path).unwrap();
+        let original = path.with_extension("kept");
+        if case != "unrecorded" {
+            job.source_fingerprint = Some(capture_file_identity_with_blake3(path).unwrap());
+            db.upsert_job(&job).unwrap();
+        }
+        if case != "changed_in_place" && case != "unrecorded" {
+            std::fs::rename(path, &original).unwrap();
+        }
+        match case {
+            "same_bytes_new_id" => std::fs::write(path, &saved).unwrap(),
+            "changed" | "changed_in_place" => std::fs::write(path, vec![42; saved.len()]).unwrap(),
+            _ => {}
+        }
+        let before = std::fs::read(path).ok();
+        let error = service.rename_job_source(&job.id, "new.mp4").unwrap_err();
+        assert!(error.contains("Rescan"), "{case}: {error}");
+        assert!(!dir.join("new.mp4").exists());
+        for trash in [true, false] {
+            let outcome = service.delete_job_sources(std::slice::from_ref(&job.id), trash).unwrap();
+            assert!(outcome[0].1.is_err(), "{case}: {outcome:?}");
+            assert_eq!(std::fs::read(path).ok(), before);
+            assert!(db.get_job(&job.id).unwrap().is_some());
+        }
+        if original.exists() {
+            assert_eq!(std::fs::read(original).unwrap(), saved);
+        }
+        ids.push(job.id);
+    }
+
+    // A failed item doesn't block a later valid item. Siblings in the
+    // selection are reported once each, even when removed with the first.
+    let second = seed_queue(db, dir);
+    for q in [&queue, &second] {
+        let mut job = seed_job(db, dir, &q.id, "valid.mp4", JobStatus::Listed);
+        job.source_fingerprint = Some(capture_file_identity(Path::new(&job.source_path)).unwrap());
+        db.upsert_job(&job).unwrap();
+        ids.push(job.id);
+    }
+    let results = service.delete_job_sources(&ids, false).unwrap();
+    assert_eq!(results.len(), ids.len());
+    for (i, (id, outcome)) in results.iter().enumerate() {
+        assert_eq!(id, &ids[i]);
+        assert_eq!(outcome.is_ok(), i >= ids.len() - 2, "{outcome:?}");
+        assert_eq!(db.get_job(id).unwrap().is_none(), outcome.is_ok());
+    }
+    assert!(!dir.join("valid.mp4").exists());
+}
+
+#[test]
+fn source_rename_never_overwrites_an_alias_or_leaves_partial_database_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let service = crate::AppService::new_for_test(dir.to_owned()).unwrap();
+    let db = &service.scheduler.db;
+    let q = seed_queue(db, dir);
+    let mut job = seed_job(db, dir, &q.id, "source.mp4", JobStatus::Listed);
+    let original = Path::new(&job.source_path);
+    let alias = dir.join("alias.mp4");
+    std::fs::hard_link(original, &alias).unwrap();
+    job.source_fingerprint = Some(capture_file_identity_with_blake3(original).unwrap());
+    db.upsert_job(&job).unwrap();
+    assert!(service.rename_job_source(&job.id, "alias.mp4").is_err());
+    assert!(original.is_file() && alias.is_file());
+
+    db.conn.lock().unwrap().execute_batch(
+        "CREATE TRIGGER reject_rename BEFORE UPDATE OF source_path ON jobs
+         BEGIN SELECT RAISE(ABORT, 'test: database unavailable'); END;",
+    ).unwrap();
+    let error = service.rename_job_source(&job.id, "next.mp4").unwrap_err();
+    assert!(error.contains("restored"), "{error}");
+    assert!(original.is_file() && alias.is_file());
+    assert!(!dir.join("next.mp4").exists());
+    assert_eq!(db.get_job(&job.id).unwrap().unwrap().source_path, job.source_path);
+    db.conn.lock().unwrap().execute_batch("DROP TRIGGER reject_rename").unwrap();
+    let renamed = service.rename_job_source(&job.id, "next.mp4").unwrap();
+    assert!(renamed.source_fingerprint.unwrap().full_blake3.is_some());
+    assert!(!original.exists() && dir.join("next.mp4").is_file() && alias.is_file());
+}
+
+#[test]
 fn rename_job_source_updates_disk_db_siblings_and_guards_collisions() {
     let dir = temp_test_dir("rename_source");
     let db = Database::open(&dir).unwrap();
