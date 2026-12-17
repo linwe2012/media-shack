@@ -322,6 +322,8 @@ impl MediaShackApp {
             dirs_scanned: 0,
             files_found: 0,
             skipped_existing: 0,
+            hashed_done: 0,
+            hashed_total: 0,
             probed_done: 0,
             probed_total: 0,
             current_item: source_label,
@@ -441,13 +443,34 @@ impl MediaShackApp {
         let (step_idx, headline, right_metric) = match prog.phase {
             ImportPhase::ScanningFiles => (
                 0usize,
-                "Step 1 of 3 · Scanning folders for video files…".to_string(),
+                "Step 1 of 4 · Scanning folders for video files…".to_string(),
                 format!(
                     "{} dir(s) · {} video(s) found",
                     format_thousands(prog.dirs_scanned),
                     format_thousands(prog.files_found),
                 ),
             ),
+            ImportPhase::QuickHashing => {
+                let pct = if prog.hashed_total > 0 {
+                    ((prog.hashed_done as f64 / prog.hashed_total as f64) * 100.0).clamp(0.0, 100.0)
+                } else {
+                    100.0
+                };
+                (
+                    1usize,
+                    format!(
+                        "Step 2 of 4 · Quick hashing {}/{} files…",
+                        format_thousands(prog.hashed_done),
+                        format_thousands(prog.hashed_total),
+                    ),
+                    format!(
+                        "{} / {} ({:.0}%)",
+                        format_thousands(prog.hashed_done),
+                        format_thousands(prog.hashed_total),
+                        pct,
+                    ),
+                )
+            }
             ImportPhase::ProbingMetadata => {
                 let pct = if prog.probed_total > 0 {
                     ((prog.probed_done as f64 / prog.probed_total as f64) * 100.0).clamp(0.0, 100.0)
@@ -455,8 +478,8 @@ impl MediaShackApp {
                     100.0
                 };
                 (
-                    1usize,
-                    "Step 2 of 3 · Reading video metadata (ffprobe)…".to_string(),
+                    2usize,
+                    "Step 3 of 4 · Reading video metadata (ffprobe)…".to_string(),
                     format!(
                         "{} / {} ({:.0}%)",
                         format_thousands(prog.probed_done),
@@ -466,14 +489,21 @@ impl MediaShackApp {
                 )
             }
             ImportPhase::SavingCatalog => (
-                2usize,
-                "Step 3 of 3 · Saving videos to catalog…".to_string(),
+                3usize,
+                "Step 4 of 4 · Saving videos to catalog…".to_string(),
                 format!("{} video(s)", format_thousands(prog.files_found)),
             ),
         };
 
         let progress_ratio: Option<f32> = match prog.phase {
             ImportPhase::ScanningFiles => None,
+            ImportPhase::QuickHashing => {
+                if prog.hashed_total > 0 {
+                    Some((prog.hashed_done as f32 / prog.hashed_total as f32).clamp(0.02, 1.0))
+                } else {
+                    Some(1.0)
+                }
+            }
             ImportPhase::ProbingMetadata => {
                 if prog.probed_total > 0 {
                     Some((prog.probed_done as f32 / prog.probed_total as f32).clamp(0.02, 1.0))
@@ -489,14 +519,16 @@ impl MediaShackApp {
 
         let current_prefix = match prog.phase {
             ImportPhase::ScanningFiles => "Scanning:",
+            ImportPhase::QuickHashing => "Quick hashing:",
             ImportPhase::ProbingMetadata => "Probing:",
             ImportPhase::SavingCatalog => "Status:",
         };
 
         let steps = [
             (0usize, "1. Scan Files"),
-            (1usize, "2. Read Metadata (ffprobe)"),
-            (2usize, "3. Save Catalog"),
+            (1usize, "2. Quick Hash"),
+            (2usize, "3. Read Metadata (ffprobe)"),
+            (3usize, "4. Save Catalog"),
         ];
 
         div()
@@ -524,6 +556,7 @@ impl MediaShackApp {
                             .child(lucide_icon(
                                 match prog.phase {
                                     ImportPhase::ScanningFiles => IconName::FolderOpen,
+                                    ImportPhase::QuickHashing => IconName::Activity,
                                     ImportPhase::ProbingMetadata => IconName::Activity,
                                     ImportPhase::SavingCatalog => IconName::Database,
                                 },
@@ -791,11 +824,47 @@ impl MediaShackApp {
             return;
         }
         self.is_rescanning = true;
+        self.rescan_progress_text = Some("Scanning folders…".to_string());
         let cancel = Arc::new(AtomicBool::new(false));
         self.delta_rescan_cancel = Some(cancel.clone());
         let rows_generation = self.tab_rows_load_gen.get(&qid).copied();
         cx.notify();
         let backend = self.backend.clone();
+        let rescan_progress: Arc<Mutex<Option<media_shack_core::app_service::RescanProgressEvent>>> =
+            Arc::new(Mutex::new(None));
+        let progress_writer = rescan_progress.clone();
+        let rescan_done = Arc::new(AtomicBool::new(false));
+        let done_reader = rescan_done.clone();
+        cx.spawn(async move |this, cx| {
+            while !done_reader.load(Ordering::Relaxed) {
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+                if done_reader.load(Ordering::Relaxed) {
+                    break;
+                }
+                let latest = rescan_progress.lock().ok().and_then(|g| g.clone());
+                if let Some(ev) = latest {
+                    let text = if !ev.detail.is_empty() {
+                        ev.detail
+                    } else if !ev.stage.is_empty() {
+                        format!("{} ({}%)", ev.stage, ev.percent)
+                    } else {
+                        "Rescanning folder…".to_string()
+                    };
+                    let ok = this.update(cx, |app, cx| {
+                        if app.is_rescanning && app.rescan_progress_text.as_deref() != Some(text.as_str()) {
+                            app.rescan_progress_text = Some(text);
+                            cx.notify();
+                        }
+                    });
+                    if ok.is_err() {
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
         cx.spawn(async move |this, cx| {
             let qid_bg = qid.clone();
             let src_bg = target_source.clone();
@@ -807,7 +876,11 @@ impl MediaShackApp {
                         &qid_bg,
                         src_bg.as_deref(),
                         &cancel_bg,
-                        |_| {},
+                        move |ev| {
+                            if let Ok(mut slot) = progress_writer.lock() {
+                                *slot = Some(ev.clone());
+                            }
+                        },
                     )?;
                     let probe_err = if report.added > 0 || report.modified > 0 {
                         backend.resume_pending_probes(0).err()
@@ -824,8 +897,10 @@ impl MediaShackApp {
                     Ok::<_, String>((report, probe_err, refresh_res))
                 })
                 .await;
+            rescan_done.store(true, Ordering::Relaxed);
             let _ = this.update(cx, |app, cx| {
                 app.is_rescanning = false;
+                app.rescan_progress_text = None;
                 app.delta_rescan_cancel = None;
                 app.record_bg_task_run("scan");
                 match res {
@@ -1357,7 +1432,12 @@ impl MediaShackApp {
                     let label = if phase_str == "saving" {
                         format!("Saving {total} files to queue…")
                     } else if total > 0 {
-                        format!("Fingerprinting files ({done} / {total}, {:.0}%)", pct)
+                        format!(
+                            "Quick hashing {}/{} files ({:.0}%)",
+                            format_thousands(done),
+                            format_thousands(total),
+                            pct
+                        )
                     } else {
                         "Importing files…".to_string()
                     };

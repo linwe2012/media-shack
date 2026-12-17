@@ -303,6 +303,7 @@ fn resolve_tab_rescan_roots_with_unavailable(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImportPhase {
     ScanningFiles,
+    QuickHashing,
     ProbingMetadata,
     SavingCatalog,
 }
@@ -315,6 +316,8 @@ pub struct ImportProgressSnapshot {
     pub dirs_scanned: usize,
     pub files_found: usize,
     pub skipped_existing: usize,
+    pub hashed_done: usize,
+    pub hashed_total: usize,
     pub probed_done: usize,
     pub probed_total: usize,
     pub current_item: String,
@@ -905,7 +908,7 @@ impl AppService {
                 on_progress(ImportScanProgress {
                     phase: "fingerprinting".to_string(),
                     discovered: total,
-                    probed: idx,
+                    probed: idx + 1,
                     total,
                     current_file: fname,
                 });
@@ -1128,6 +1131,8 @@ impl AppService {
                 p.dirs_scanned = 0;
                 p.files_found = 0;
                 p.skipped_existing = 0;
+                p.hashed_done = 0;
+                p.hashed_total = 0;
                 p.probed_done = 0;
                 p.probed_total = 0;
                 p.current_item = source_label.clone();
@@ -1256,10 +1261,97 @@ impl AppService {
 
         if let Some(ref prog) = progress {
             if let Ok(mut p) = prog.lock() {
-                p.phase = ImportPhase::ProbingMetadata;
+                p.phase = ImportPhase::QuickHashing;
                 p.dirs_scanned = scanned_dirs;
                 p.files_found = total_candidates;
                 p.skipped_existing = skipped_existing;
+                p.hashed_done = 0;
+                p.hashed_total = total_candidates;
+                p.probed_done = 0;
+                p.probed_total = total_candidates;
+                p.current_item = if total_candidates > 0 {
+                    "Starting quick hashing…".to_string()
+                } else {
+                    "No new videos found".to_string()
+                };
+            }
+        }
+
+        let hashed_done_counter = Arc::new(AtomicUsize::new(0));
+        let progress_for_hash = progress.clone();
+        let cancel_for_hash = cancel.clone();
+        let fingerprint_error = Arc::new(Mutex::new(None::<String>));
+        let fingerprint_error_for_hash = fingerprint_error.clone();
+
+        let hashed_candidates: Vec<(usize, PathBuf, Option<PathBuf>, u64, SourceFingerprint)> =
+            candidates
+                .into_par_iter()
+                .enumerate()
+                .filter_map(|(idx, (path, root_opt, size_bytes))| {
+                    if cancel_for_hash
+                        .as_ref()
+                        .map(|c| c.load(Ordering::Relaxed))
+                        .unwrap_or(false)
+                    {
+                        return None;
+                    }
+                    let fname = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("video")
+                        .to_string();
+                    let source_fingerprint = match crate::capture_file_identity_with_hash_cache(
+                        &self.scheduler.db,
+                        &path,
+                        cancel_for_hash.as_deref(),
+                        None,
+                    ) {
+                        Ok(fingerprint) => fingerprint,
+                        Err(error) => {
+                            if let Ok(mut prior) = fingerprint_error_for_hash.lock() {
+                                prior.get_or_insert(error);
+                            }
+                            return None;
+                        }
+                    };
+                    let done = hashed_done_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                    if let Some(ref prog) = progress_for_hash {
+                        if let Ok(mut p) = prog.lock() {
+                            p.hashed_done = done;
+                            p.current_item = fname;
+                        }
+                    }
+                    Some((idx, path, root_opt, size_bytes, source_fingerprint))
+                })
+                .collect();
+        if is_canceled() {
+            if let Some(ref prog) = progress {
+                if let Ok(mut p) = prog.lock() {
+                    p.canceled = true;
+                }
+            }
+            return Ok(ImportRealReport {
+                added: 0,
+                skipped_existing,
+                probed: 0,
+                scanned_dirs,
+                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+                source_label,
+                canceled: true,
+            });
+        }
+        if let Some(error) = fingerprint_error
+            .lock()
+            .ok()
+            .and_then(|mut error| error.take())
+        {
+            return Err(error);
+        }
+
+        if let Some(ref prog) = progress {
+            if let Ok(mut p) = prog.lock() {
+                p.phase = ImportPhase::ProbingMetadata;
+                p.hashed_done = total_candidates;
                 p.probed_done = 0;
                 p.probed_total = total_candidates;
                 p.current_item = if total_candidates > 0 {
@@ -1277,13 +1369,10 @@ impl AppService {
         let probed_done_counter = Arc::new(AtomicUsize::new(0));
         let progress_for_probe = progress.clone();
         let cancel_for_probe = cancel.clone();
-        let fingerprint_error = Arc::new(Mutex::new(None::<String>));
-        let fingerprint_error_for_probe = fingerprint_error.clone();
 
-        let probed_results: Vec<(JobRecord, bool)> = candidates
-            .par_iter()
-            .enumerate()
-            .filter_map(|(idx, (path, root_opt, size_bytes))| {
+        let probed_results: Vec<(JobRecord, bool)> = hashed_candidates
+            .into_par_iter()
+            .filter_map(|(idx, path, root_opt, size_bytes, source_fingerprint)| {
                 if cancel_for_probe
                     .as_ref()
                     .map(|c| c.load(Ordering::Relaxed))
@@ -1303,11 +1392,11 @@ impl AppService {
                     .unwrap_or_else(|| fname.clone());
                 let probe = ffprobe_path
                     .as_deref()
-                    .and_then(|fp| probe_file(fp, path).ok());
+                    .and_then(|fp| probe_file(fp, &path).ok());
                 let did_probe = probe.is_some();
-                let plan = probe
-                    .as_ref()
-                    .map(|pr| build_track_plan(path, pr, &queue.recipe, &CompatOverrides::default()));
+                let plan = probe.as_ref().map(|pr| {
+                    build_track_plan(&path, pr, &queue.recipe, &CompatOverrides::default())
+                });
                 let done = probed_done_counter.fetch_add(1, Ordering::Relaxed) + 1;
                 if let Some(ref prog) = progress_for_probe {
                     if let Ok(mut p) = prog.lock() {
@@ -1327,7 +1416,7 @@ impl AppService {
                     });
                 let mut local_reserved = HashSet::new();
                 let computed_dest = resolve_destination_path_with_config(
-                    path,
+                    &path,
                     Path::new(&rel),
                     &dest_root,
                     &queue.recipe,
@@ -1342,21 +1431,6 @@ impl AppService {
                         queue.recipe.container.ext()
                     ))
                 });
-                let source_fingerprint = crate::capture_file_identity_with_hash_cache(
-                    &self.scheduler.db,
-                    path,
-                    cancel_for_probe.as_deref(),
-                    None,
-                );
-                let source_fingerprint = match source_fingerprint {
-                    Ok(fingerprint) => fingerprint,
-                    Err(error) => {
-                        if let Ok(mut prior) = fingerprint_error_for_probe.lock() {
-                            prior.get_or_insert(error);
-                        }
-                        return None;
-                    }
-                };
                 let job = JobRecord {
                     id: Uuid::new_v4().to_string(),
                     queue_id: queue_id.to_string(),
@@ -1380,7 +1454,7 @@ impl AppService {
                     original_probe: None,
                     original_source_path: None,
                     plan,
-                    input_bytes: *size_bytes,
+                    input_bytes: size_bytes,
                     output_bytes: None,
                     output_fingerprint: None,
                     error_stage: None,
@@ -1419,13 +1493,6 @@ impl AppService {
                 source_label,
                 canceled: true,
             });
-        }
-        if let Some(error) = fingerprint_error
-            .lock()
-            .ok()
-            .and_then(|mut error| error.take())
-        {
-            return Err(error);
         }
 
         let probed_count = probed_results.iter().filter(|(_, ok)| *ok).count();

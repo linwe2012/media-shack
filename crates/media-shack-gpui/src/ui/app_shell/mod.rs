@@ -96,6 +96,7 @@ pub struct MediaShackApp {
     pub(super) last_taskbar_progress: crate::ui::taskbar_progress::TaskbarProgressState,
     pub(super) is_generating_stress: bool,
     pub(super) is_rescanning: bool,
+    pub(super) rescan_progress_text: Option<String>,
     pub(super) delta_rescan_cancel: Option<Arc<AtomicBool>>,
     pub(super) lineage_expanded_tabs: HashSet<String>,
     pub(super) lineage_popover_open: bool,
@@ -857,6 +858,7 @@ impl MediaShackApp {
             last_taskbar_progress: crate::ui::taskbar_progress::TaskbarProgressState::None,
             is_generating_stress: false,
             is_rescanning: false,
+            rescan_progress_text: None,
             delta_rescan_cancel: None,
             lineage_expanded_tabs: HashSet::new(),
             lineage_popover_open: false,
@@ -2463,6 +2465,8 @@ impl Render for MediaShackApp {
                         Some("Checking videos and output paths…")
                     } else if !self.transcode.probe_reload_in_flight_job_ids.is_empty() {
                         Some("Reloading video metadata…")
+                    } else if self.is_rescanning {
+                        Some(self.rescan_progress_text.as_deref().unwrap_or("Rescanning folder…"))
                     } else {
                         None
                     }, |el, caption| el.child(

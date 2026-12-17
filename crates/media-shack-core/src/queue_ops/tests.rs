@@ -154,15 +154,17 @@ fn dequeue_progress_counts_hash_bytes_and_preserves_review_guards() {
     let mut job = seed_job(&db, dir.path(), &q.id, "sample.mp4", JobStatus::Completed);
     let src = Path::new(&job.source_path);
     let dst = Path::new(&job.destination_path);
+    let sample = crate::platform::common::SAMPLED_BLAKE3_MAX_FULL_BYTES;
     std::fs::write(src, vec![b'S'; 8 * MIB]).unwrap();
-    std::fs::write(dst, vec![b'O'; 2 * MIB]).unwrap();
+    std::fs::write(dst, vec![b'O'; 7 * MIB]).unwrap();
+    assert!(sample < (7 * MIB) as u64);
     let source = crate::platform::capture_file_identity_with_sampled_blake3(src, None, None).unwrap();
-    let output = capture_file_identity_with_blake3(dst).unwrap();
+    let output = crate::platform::common::capture_paired_file_identity(dst).unwrap();
     job.input_bytes = source.size_bytes;
     job.output_bytes = Some(output.size_bytes);
     job.source_fingerprint = Some(source);
     let mut mismatch = output.clone();
-    mismatch.full_blake3 = Some("0".repeat(64));
+    mismatch.sampled_blake3 = Some("0".repeat(64));
     job.output_fingerprint = Some(mismatch);
     db.upsert_job(&job).unwrap();
     let events = std::sync::Mutex::new(Vec::new());
@@ -184,12 +186,12 @@ fn dequeue_progress_counts_hash_bytes_and_preserves_review_guards() {
     assert_eq!(run().unwrap(), 1);
     let events = events.lock().unwrap();
     assert!(events.windows(2).all(|w| w[0].bytes_read <= w[1].bytes_read));
-    // The source has a sampled fingerprint, but output-only removal never
-    // reads its bytes; cumulative callbacks count only the encoded output.
+    // Output-only removal uses quick sampled hashing (capped at 6 MiB) instead
+    // of hashing the full output or reading the original.
     assert!(events.iter().all(|p| !p.status.contains("original")));
-    assert!(events.iter().any(|p| p.status == "Verifying encoded output…"
-        && p.pass_read == (2 * MIB) as u64 && p.pass_total == Some(p.pass_read)));
-    assert_eq!(events.last().unwrap().bytes_read, (2 * MIB) as u64);
+    assert!(events.iter().any(|p| p.status == "Quick-checking encoded output…"
+        && p.pass_read == sample && p.pass_total == Some(sample)));
+    assert_eq!(events.last().unwrap().bytes_read, sample);
     assert!(events.last().unwrap().pass_total.is_none());
     assert!(!dst.exists());
     assert_eq!(std::fs::read(src).unwrap(), vec![b'S'; 8 * MIB]);
@@ -202,7 +204,7 @@ fn seed_completed_output(db: &Database, dir: &Path, queue: &QueueTab, name: &str
     let out = Path::new(&job.destination_path);
     std::fs::write(out, b"Known encoded output").unwrap();
     job.source_fingerprint = Some(capture_file_identity_with_blake3(src).unwrap());
-    let output = capture_file_identity_with_blake3(out).unwrap();
+    let output = crate::platform::common::capture_paired_file_identity(out).unwrap();
     job.output_bytes = Some(output.size_bytes);
     job.output_fingerprint = Some(output);
     db.upsert_job(&job).unwrap();
@@ -1059,9 +1061,10 @@ fn review_progress_reports_real_bytes_without_weakening_direct_action_guards() {
             assert!(!err.contains("Completed output"));
             assert!(!log.iter().any(|p| p.status.starts_with("Staging")));
             ("Quick-checking original…", "Locating encoded output…", sample, 0)
+        } else if action == "delete" {
+            ("Verifying original…", "Quick-checking encoded output…", 0, sample)
         } else {
-            let source = if action == "delete" { 0 } else { src_bytes.len() as u64 };
-            ("Verifying original…", "Verifying encoded output…", source, out_bytes.len() as u64)
+            ("Verifying original…", "Verifying encoded output…", src_bytes.len() as u64, out_bytes.len() as u64)
         };
         let completed_pass = |status: &str, bytes: u64| {
             log.iter().any(|p| p.status == status && p.pass_read == bytes && p.pass_total == Some(bytes))

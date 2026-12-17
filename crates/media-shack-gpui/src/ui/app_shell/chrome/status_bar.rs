@@ -57,6 +57,12 @@ impl MediaShackApp {
         if let Some(progress) = &self.import_progress {
             let text = match progress.phase {
                 ImportPhase::ScanningFiles => format!("Scanning · {} files found", format_thousands(progress.files_found)),
+                ImportPhase::QuickHashing => format!(
+                    "Quick hashing {}/{} files · {}",
+                    format_thousands(progress.hashed_done),
+                    format_thousands(progress.hashed_total),
+                    progress.current_item
+                ),
                 ImportPhase::ProbingMetadata => format!("Probing {}/{} · {}", progress.probed_done, progress.probed_total, progress.current_item),
                 ImportPhase::SavingCatalog => "Saving imported files".to_string(),
             };
@@ -76,7 +82,14 @@ impl MediaShackApp {
                 local.push((key.to_owned(), name));
             }
         }
-        if self.is_rescanning { local.push(("rescan".into(), "Rescanning folder".into())); }
+        if self.is_rescanning {
+            local.push((
+                "rescan".into(),
+                self.rescan_progress_text
+                    .clone()
+                    .unwrap_or_else(|| "Rescanning folder".into()),
+            ));
+        }
         if self.reloading_ffprobe_tab { local.push(("reload".into(), "Updating video metadata".into())); }
         if self.is_generating_stress { local.push(("stress".into(), "Generating test videos".into())); }
         for (active, key, label) in [

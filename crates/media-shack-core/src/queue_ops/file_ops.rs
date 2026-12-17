@@ -1520,6 +1520,42 @@ fn manual_content_matches(expected: &SourceFingerprint, actual: &SourceFingerpri
     true
 }
 
+fn quick_content_matches(expected: &SourceFingerprint, actual: &SourceFingerprint) -> bool {
+    if expected.size_bytes != actual.size_bytes {
+        return false;
+    }
+    if expected.head_hash.is_empty() || expected.head_hash != actual.head_hash {
+        return false;
+    }
+    if let Some(hash) = expected.sampled_blake3.as_ref() {
+        return actual.sampled_blake3.as_ref() == Some(hash);
+    }
+    true
+}
+
+fn describe_quick_fingerprint_diff(expected: &SourceFingerprint, actual: &SourceFingerprint) -> String {
+    let mut diffs = Vec::new();
+    if expected.size_bytes != actual.size_bytes {
+        diffs.push(format!(
+            "size {} -> {} bytes",
+            expected.size_bytes, actual.size_bytes
+        ));
+    }
+    if expected.head_hash.is_empty() || expected.head_hash != actual.head_hash {
+        diffs.push("head/tail hash differs".to_string());
+    }
+    if let Some(ref h) = expected.sampled_blake3 {
+        if actual.sampled_blake3.as_ref() != Some(h) {
+            diffs.push("sampled BLAKE3 hash differs".to_string());
+        }
+    }
+    if diffs.is_empty() {
+        "file identity differs".to_string()
+    } else {
+        diffs.join(", ")
+    }
+}
+
 fn replace_identity_metadata_matches(expected: &SourceFingerprint, actual: &SourceFingerprint) -> bool {
     expected.size_bytes == actual.size_bytes
         && expected.mtime_ns == actual.mtime_ns
@@ -1544,6 +1580,28 @@ fn quick_check_replace_file(
     capture_file_identity_with_sampled_blake3(
         path, None, progress.map(|_| &report as &(dyn Fn(u64, u64) + Sync)),
     )
+}
+
+fn capture_quick_review_identity(
+    path: &Path,
+    expected: Option<&SourceFingerprint>,
+    status: &'static str,
+    progress: Option<&RemovalTracker<'_>>,
+) -> Result<SourceFingerprint, String> {
+    if let Some(p) = progress {
+        p.stage(status);
+    }
+    let report = |read, total| {
+        if let Some(p) = progress {
+            p.read(read, total);
+        }
+    };
+    let on_read = progress.map(|_| &report as &(dyn Fn(u64, u64) + Sync));
+    if expected.is_some_and(|fp| fp.sampled_blake3.is_some()) {
+        capture_file_identity_with_sampled_blake3(path, None, on_read)
+    } else {
+        capture_file_identity(path)
+    }
 }
 
 fn capture_review_identity(
@@ -1829,6 +1887,34 @@ fn output_review_reasons(
     }
 }
 
+fn output_quick_review_reasons(
+    job: &JobRecord,
+    live: &SourceFingerprint,
+    reasons: &mut Vec<String>,
+) {
+    if let Some(expected_bytes) = job.output_bytes {
+        if live.size_bytes != expected_bytes {
+            reasons.push(format!(
+                "Destination file size changed since publication (expected {expected_bytes} bytes, found {} bytes)",
+                live.size_bytes
+            ));
+        }
+    }
+    match job.output_fingerprint.as_ref() {
+        Some(recorded_out) if !quick_content_matches(recorded_out, live) => {
+            reasons.push(format!(
+                "Destination file identity or content changed since publication ({})",
+                describe_quick_fingerprint_diff(recorded_out, live)
+            ));
+        }
+        Some(_) => {}
+        None => reasons.push(
+            "Missing recorded output fingerprint; refusing to remove destination file without proof."
+                .to_string(),
+        ),
+    }
+}
+
 fn stat_matches_fingerprint(stat: &FileStatIdentity, fp: &SourceFingerprint) -> bool {
     stat.volume_id == fp.volume_id
         && stat.file_id == fp.file_id
@@ -1936,15 +2022,18 @@ fn verify_output_for_deletion(
     let Some(inspected) = inspect_removal_target(job, path)? else {
         return Ok(None);
     };
-    let live = capture_review_identity(
-        path, job.output_fingerprint.as_ref(), "Verifying encoded output…", progress,
+    let live = capture_quick_review_identity(
+        path,
+        job.output_fingerprint.as_ref(),
+        "Quick-checking encoded output…",
+        progress,
     )
     .map_err(|e| format!("Failed verifying encoded output '{}': {e}", path.display()))?;
     if !stat_matches_fingerprint(&inspected, &live) {
         return Err("Output changed during verification; nothing was deleted.".to_string());
     }
     let mut reasons = Vec::new();
-    output_review_reasons(job, &live, &mut reasons);
+    output_quick_review_reasons(job, &live, &mut reasons);
     if !reasons.is_empty() {
         // Review authorizes only this job, operation and live output. A new
         // file at the same path needs new approval, even with identical bytes.
@@ -2158,10 +2247,39 @@ fn verified_source_for_change(job: &JobRecord, path: &Path) -> Result<SourceFing
     Ok(live)
 }
 
+fn verified_source_for_delete(job: &JobRecord, path: &Path) -> Result<SourceFingerprint, String> {
+    const RECOVERY: &str = "Rescan this tab or remove the row and add the intended file again.";
+    let saved = job.source_fingerprint.as_ref().ok_or_else(|| {
+        format!("No source identity was saved for '{}'. {RECOVERY}", path.display())
+    })?;
+    let stat = capture_file_stat_identity(path).map_err(|e| format!("{e} {RECOVERY}"))?;
+    if saved.file_id.is_empty()
+        || saved.volume_id.is_empty()
+        || saved.file_id != stat.file_id
+        || saved.volume_id != stat.volume_id
+        || saved.size_bytes != stat.size_bytes
+    {
+        return Err(format!("The original file at '{}' changed. {RECOVERY}", path.display()));
+    }
+    let live = capture_quick_review_identity(path, Some(saved), "", None)
+        .map_err(|e| format!("{e} {RECOVERY}"))?;
+    if !same_physical_file_identity(saved, &live) || !quick_content_matches(saved, &live) {
+        return Err(format!("The original file at '{}' changed. {RECOVERY}", path.display()));
+    }
+    Ok(live)
+}
+
 fn same_recorded_source(row: &JobRecord, normalized: &str, live: &SourceFingerprint) -> bool {
     crate::cleanup::job_references_same_source(row, normalized, Some(live))
         && row.source_fingerprint.as_ref().is_some_and(|saved| {
             same_physical_file_identity(saved, live) && manual_content_matches(saved, live)
+        })
+}
+
+fn same_recorded_source_quick(row: &JobRecord, normalized: &str, live: &SourceFingerprint) -> bool {
+    crate::cleanup::job_references_same_source(row, normalized, Some(live))
+        && row.source_fingerprint.as_ref().is_some_and(|saved| {
+            same_physical_file_identity(saved, live) && quick_content_matches(saved, live)
         })
 }
 
@@ -2374,7 +2492,7 @@ pub fn delete_job_sources_in_scheduler(
 
         let src_p = PathBuf::from(&job.source_path);
         let norm_src = crate::catalog::normalize_display_path(&src_p);
-        let src_fp = match verified_source_for_change(&job, &src_p) {
+        let src_fp = match verified_source_for_delete(&job, &src_p) {
             Ok(fp) => fp,
             Err(e) => {
                 results.push((jid.clone(), Err(e)));
@@ -2436,7 +2554,7 @@ pub fn delete_job_sources_in_scheduler(
                 for sibling in &all_jobs {
                     if sibling.id != job.id
                         && sibling.status != JobStatus::Completed
-                        && same_recorded_source(sibling, &norm_src, &src_fp)
+                        && same_recorded_source_quick(sibling, &norm_src, &src_fp)
                     {
                         touched_queues.insert(sibling.queue_id.clone());
                         ids.push(sibling.id.clone());

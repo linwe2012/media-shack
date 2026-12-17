@@ -49,9 +49,11 @@ export function createImportController(ctx: AppContext): ImportController {
         : st.committing
           ? (p?.phase === "saving"
             ? `Saving ${total.toLocaleString()} files into "${st.queueName}"…`
-            : total > 0
-              ? `${phase} files for "${st.queueName}" (${done.toLocaleString()} / ${total.toLocaleString()})`
-              : `Importing files into "${st.queueName}"…`)
+            : p?.phase === "fingerprinting" && total > 0
+              ? `Quick hashing ${done.toLocaleString()}/${total.toLocaleString()} files for "${st.queueName}"`
+              : total > 0
+                ? `${phase} files for "${st.queueName}" (${done.toLocaleString()} / ${total.toLocaleString()})`
+                : `Importing files into "${st.queueName}"…`)
         : total > 0
         ? `${phase} media for "${st.queueName}" (${done.toLocaleString()} / ${total.toLocaleString()})`
         : done > 0

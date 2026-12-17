@@ -288,9 +288,9 @@ pub(crate) fn reconcile_queue_rescan(
             if let Some(on_status) = status {
                 let current_idx = files_done + 1;
                 on_status(&RescanIdentityProgress {
-                    stage: "Hashing video samples",
+                    stage: "Quick hashing",
                     detail: format!(
-                        "Sampling up to 6 MB ({current_idx}/{files_total} · {hashed_files} hashed, {cached_files} cached) · {file_name}"
+                        "Quick hashing {current_idx}/{files_total} files ({hashed_files} hashed, {cached_files} cached) · {file_name}"
                     ),
                     bytes_done: processed,
                     bytes_total: total_bytes,
@@ -308,9 +308,9 @@ pub(crate) fn reconcile_queue_rescan(
                 if let Some(on_status) = status {
                     let current_idx = files_done + 1;
                     on_status(&RescanIdentityProgress {
-                        stage: "Hashing video samples",
+                        stage: "Quick hashing",
                         detail: format!(
-                            "Sampling up to 6 MB ({current_idx}/{files_total} · {hashed_files} hashed, {cached_files} cached) · {file_name}"
+                            "Quick hashing {current_idx}/{files_total} files ({hashed_files} hashed, {cached_files} cached) · {file_name}"
                         ),
                         bytes_done: cur_bytes,
                         bytes_total: total_bytes,
@@ -341,13 +341,19 @@ pub(crate) fn reconcile_queue_rescan(
                 if let Some(on_status) = status {
                     on_status(&RescanIdentityProgress {
                         stage: if was_hashed {
-                            "Hashing video samples"
+                            "Quick hashing"
                         } else {
                             "Checking file metadata"
                         },
-                        detail: format!(
-                            "{files_done}/{files_total} files ({cached_files} unchanged, {hashed_files} hashed) · {file_name}"
-                        ),
+                        detail: if was_hashed {
+                            format!(
+                                "Quick hashing {files_done}/{files_total} files ({cached_files} unchanged, {hashed_files} hashed) · {file_name}"
+                            )
+                        } else {
+                            format!(
+                                "{files_done}/{files_total} files ({cached_files} unchanged, {hashed_files} hashed) · {file_name}"
+                            )
+                        },
                         bytes_done: processed,
                         bytes_total: total_bytes,
                         files_done,
