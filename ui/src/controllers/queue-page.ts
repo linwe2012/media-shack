@@ -808,22 +808,24 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
       presets,
       destinationPath: origDest,
       originalDestinationPath: origDest,
-      onUpdateRecipe: (patch) => {
+      onUpdateRecipe: (mutate) => {
         const live = getLiveModalState();
         const nextRecipe: EncodeRecipe = {
           ...live.recipe,
-          ...patch,
           compat_overrides: { ...live.compatOverrides },
         };
+        mutate(nextRecipe);
+        const nextCompat: CompatOverrides = normalizeCompatOverrides(nextRecipe.compat_overrides);
+        nextRecipe.compat_overrides = { ...nextCompat };
         live.recipe = nextRecipe;
+        live.compatOverrides = nextCompat;
         modalState.recipe = nextRecipe;
+        modalState.compatOverrides = nextCompat;
       },
-      onUpdateCompat: (patch) => {
+      onUpdateCompat: (mutate) => {
         const live = getLiveModalState();
-        const nextCompat: CompatOverrides = {
-          ...live.compatOverrides,
-          ...patch,
-        };
+        const nextCompat: CompatOverrides = normalizeCompatOverrides(live.compatOverrides);
+        mutate(nextCompat);
         const nextRecipe: EncodeRecipe = {
           ...live.recipe,
           compat_overrides: { ...nextCompat },
