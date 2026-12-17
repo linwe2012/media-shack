@@ -208,7 +208,7 @@
               class="qp-row-menu-item"
               role="menuitem"
               disabled={!v.allRowsLoaded || v.finishedCount === 0}
-              title={v.finishedCount === 0 ? "No finished jobs to clear" : "Remove finished jobs from Queue"}
+              title={v.finishedCount === 0 ? "No replaced & decided jobs to clear" : "Remove replaced and fully decided jobs from Queue"}
               onclick={() => { closeMenus(); v.onClearFinished(); }}
             >
               Clear Finished ({v.finishedCount})

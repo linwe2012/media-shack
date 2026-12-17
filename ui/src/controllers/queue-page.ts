@@ -1434,7 +1434,32 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
     const sameIssueExpandable = checkedErrKeys.size > 0
       ? removableVisible.filter((j) => j.error_message && checkedErrKeys.has(errorGroupKey(j)) && !checks.has(j.id))
       : [];
-    const finishedIds = allQueued.filter((j) => ["completed", "below_savings_target", "canceled"].includes(j.status)).map((j) => j.id);
+    const isReplacedDecidedJob = (j: JobRecord): boolean =>
+      j.status === "completed"
+      && (j.cleanup_outcome === "trashed" || j.output_mode === "replace_original" || j.destination_path === j.source_path);
+    const queuedBySource = new Map<string, JobRecord[]>();
+    for (const j of allQueued) {
+      const sp = (j.source_path || "").trim();
+      if (!sp) continue;
+      let group = queuedBySource.get(sp);
+      if (!group) {
+        group = [];
+        queuedBySource.set(sp, group);
+      }
+      group.push(j);
+    }
+    const fullyDecidedSources = new Set<string>();
+    for (const [sp, group] of queuedBySource.entries()) {
+      if (group.length > 0 && group.every(isReplacedDecidedJob)) {
+        fullyDecidedSources.add(sp);
+      }
+    }
+    const finishedIds = allQueued
+      .filter((j) => {
+        const sp = (j.source_path || "").trim();
+        return sp ? fullyDecidedSources.has(sp) : isReplacedDecidedJob(j);
+      })
+      .map((j) => j.id);
     const activeProg = snapshot.active_progress && snapshot.active_progress.queue_id === q.id
       ? snapshot.active_progress
       : null;

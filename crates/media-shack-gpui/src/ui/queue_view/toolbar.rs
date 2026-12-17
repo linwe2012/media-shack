@@ -1,6 +1,6 @@
 use super::helpers::*;
 use super::QueuePageColWidths;
-use crate::models::{CleanupOutcome, JobProgressEvent, JobRecord, JobStatus, ProcessPriority};
+use crate::models::{CleanupOutcome, JobProgressEvent, JobRecord, JobStatus, OutputMode, ProcessPriority};
 use crate::ui::app_shell::MediaShackApp;
 use crate::ui::components::{dropdown_menu_surface, lucide_icon};
 use crate::ui::theme::Palette;
@@ -538,13 +538,33 @@ impl MediaShackApp {
             })
             .map(|j| j.id.clone())
             .collect();
+        let is_replaced_decided = |j: &JobRecord| -> bool {
+            j.status == JobStatus::Completed
+                && (j.cleanup_outcome == CleanupOutcome::Trashed
+                    || j.output_mode == OutputMode::ReplaceOriginal
+                    || j.destination_path == j.source_path)
+        };
+        let mut queued_by_source: HashMap<&str, Vec<&JobRecord>> = HashMap::new();
+        for j in all_queued.iter() {
+            let sp = j.source_path.trim();
+            if !sp.is_empty() {
+                queued_by_source.entry(sp).or_default().push(j);
+            }
+        }
+        let fully_decided_sources: HashSet<&str> = queued_by_source
+            .iter()
+            .filter(|(_, group)| !group.is_empty() && group.iter().all(|j| is_replaced_decided(j)))
+            .map(|(sp, _)| *sp)
+            .collect();
         let finished_all_ids: Vec<String> = all_queued
             .iter()
             .filter(|j| {
-                matches!(
-                    j.status,
-                    JobStatus::Completed | JobStatus::BelowSavingsTarget | JobStatus::Canceled
-                )
+                let sp = j.source_path.trim();
+                if sp.is_empty() {
+                    is_replaced_decided(j)
+                } else {
+                    fully_decided_sources.contains(sp)
+                }
             })
             .map(|j| j.id.clone())
             .collect();

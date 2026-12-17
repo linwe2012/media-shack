@@ -4,7 +4,7 @@
 >
 > **Every coding agent must read and follow [`UI_UX_GUIDELINES.md`](./UI_UX_GUIDELINES.md) before changing or reviewing GPUI, Tauri, or task-control code.** Include Typography, Motion, and Visual & Interaction Principles. Verify every change against its expected standards, hard failures, flags, and Code Review vs. Computer Use verification split (Hide vs. Deactivate with state preservation, working Stop/Cancel for long-running tasks, viewport-visible non-blocking feedback, destructive vs. regenerable actions, draft-safe forms & double-submit guards, visual hierarchy with at most one primary CTA per card/section, and <150 ms local responsiveness).
 >
-> **Required for design and workflow reviews:** Read [Design Documents for AI-Assisted Development](./docs/design-review.md). Trace each consequential behavior and hard gate to an approved decision, then verify the user-visible outcome and recovery path across GPUI, Tauri and the shared core. Report untested paths explicitly.
+> **Required for design and workflow reviews:** Read [Design Documents for AI-Assisted Development](./docs/design-review.md) and [Deliberate Design Choices](./docs/DELIBERATE_DESIGN_CHOICES.md). Trace each consequential behavior and hard gate to an approved decision, then verify the user-visible outcome and recovery path across GPUI, Tauri and the shared core. Report untested paths explicitly.
 >
 > **Rescan, relocation and replacement:** Read the [content and location contract](./docs/rescan-contract.md) before changing how jobs, scans or file actions resolve paths.
 
