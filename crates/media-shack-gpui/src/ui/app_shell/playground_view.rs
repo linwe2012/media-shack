@@ -3475,7 +3475,8 @@ impl MediaShackApp {
                         card.child(
                             div()
                                 .absolute()
-                                .inset_y_0()
+                                .top_0()
+                                .bottom_0()
                                 .left_0()
                                 .w(relative(fill_ratio))
                                 .bg(Palette::accent().opacity(0.16))
