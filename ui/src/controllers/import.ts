@@ -46,7 +46,12 @@ export function createImportController(ctx: AppContext): ImportController {
       queueName: st.queueName,
       stopping: st.stopping,
       label: st.stopping ? `Stopping import into "${st.queueName}"…`
-        : st.committing ? `Importing files into "${st.queueName}"…`
+        : st.committing
+          ? (p?.phase === "saving"
+            ? `Saving ${total.toLocaleString()} files into "${st.queueName}"…`
+            : total > 0
+              ? `${phase} files for "${st.queueName}" (${done.toLocaleString()} / ${total.toLocaleString()})`
+              : `Importing files into "${st.queueName}"…`)
         : total > 0
         ? `${phase} media for "${st.queueName}" (${done.toLocaleString()} / ${total.toLocaleString()})`
         : done > 0
@@ -671,7 +676,14 @@ export function createImportController(ctx: AppContext): ImportController {
       }));
       if (chosen.length > 0) {
         session.committing = true;
-        session.progress = null;
+        session.progress = {
+          queue_id: targetQueueId,
+          phase: "fingerprinting",
+          discovered: chosen.length,
+          probed: 0,
+          total: chosen.length,
+          current_file: "",
+        };
         renderImportScanBanner(ctx.activeQueue());
         ctx.syncFooterTasks();
         const added = await ctx.invoke<JobRecord[]>("commit_staged_import", {

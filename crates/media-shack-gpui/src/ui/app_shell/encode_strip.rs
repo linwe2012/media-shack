@@ -126,6 +126,7 @@ impl MediaShackApp {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.transcode.metric_bar_kind = kind;
                                         this.transcode.metric_bar_menu_open = false;
+                                        this.persist_ui_filters();
                                         cx.notify();
                                     }))
                                     .child(
@@ -274,6 +275,7 @@ impl MediaShackApp {
                                             }
                                             _ => {}
                                         }
+                                        this.persist_ui_filters();
                                         cx.notify();
                                     }))
                                     .child(lucide_icon(
@@ -549,6 +551,7 @@ impl MediaShackApp {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if this.transcode.queue_view_active {
                                     this.transcode.queue_view_active = false;
+                                    this.persist_ui_filters();
                                     this.queue_ui.open_menu_job_id = None;
                                     this.queue_ui.priority_menu_open = false;
                                     this.queue_ui.more_menu_open = false;
@@ -598,6 +601,7 @@ impl MediaShackApp {
                                 if !this.transcode.queue_view_active {
                                     this.transcode.queue_view_active = true;
                                     this.transcode.stats_view_active = false;
+                                    this.persist_ui_filters();
                                     let qid = this.active_queue_id();
                                     this.ensure_queue_jobs_loaded(&qid, true, cx);
                                     cx.notify();
@@ -1361,6 +1365,7 @@ impl MediaShackApp {
                                 .px(px(9.0))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.filter.filters_drawer_open = !this.filter.filters_drawer_open;
+                                    this.persist_ui_filters();
                                     cx.notify();
                                 }))
                                 .child(lucide_icon(
@@ -1547,6 +1552,7 @@ impl MediaShackApp {
                                             )
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.transcode.view_display_mode = ViewDisplayMode::List;
+                                                this.persist_ui_filters();
                                                 this.ensure_posters_warmed_for_active_tab(cx);
                                                 cx.notify();
                                             }))
@@ -1586,6 +1592,7 @@ impl MediaShackApp {
                                             )
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.transcode.view_display_mode = ViewDisplayMode::Gallery;
+                                                this.persist_ui_filters();
                                                 this.ensure_posters_warmed_for_active_tab(cx);
                                                 cx.notify();
                                             }))
@@ -1898,6 +1905,7 @@ impl MediaShackApp {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.filter.sort_by = SortBy::Order;
                                         this.transcode.enc_actions_menu_open = false;
+                                        this.persist_ui_filters();
                                         this.rebuild_filtered_cache();
                                         cx.notify();
                                     }))

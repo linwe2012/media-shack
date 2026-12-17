@@ -791,6 +791,7 @@ impl MediaShackApp {
                 let next_q = inp.read(cx).value().to_string();
                 if this.filter.search_query != next_q {
                     this.filter.search_query = next_q;
+                    this.persist_ui_filters();
                     this.rebuild_filtered_cache();
                     cx.notify();
                 }
@@ -1109,6 +1110,12 @@ impl MediaShackApp {
         app.load_persisted_queue_page_prefs();
         app.playground_hydrate_from_backend(window, cx);
         app.load_table_preferences(initial_ui_filters.as_ref());
+        let init_search = app.filter.search_query.clone();
+        if !init_search.is_empty() {
+            app.filter
+                .search_input
+                .update(cx, |s, cx| s.set_value(init_search, window, cx));
+        }
         app.sync_live_speed_history_from_meta();
         let init_qid = app.active_queue_id();
         if !init_qid.is_empty() {

@@ -22,6 +22,7 @@ pub(super) struct StagedImportUiState {
     selected_bytes: u64,
     scanning: bool,
     committing: bool,
+    commit_progress: Option<media_shack_core::scanner::ImportScanProgress>,
     scan_result: Option<ImportScanResult>,
     selected_paths: HashSet<String>,
 }
@@ -1052,6 +1053,13 @@ impl MediaShackApp {
                 return None;
             }
             st.committing = true;
+            st.commit_progress = Some(media_shack_core::scanner::ImportScanProgress {
+                phase: "fingerprinting".to_string(),
+                discovered: items.len(),
+                probed: 0,
+                total: items.len(),
+                current_file: String::new(),
+            });
             Some((
                 scan.destination_root.clone(),
                 scan.recipe.clone(),
@@ -1067,17 +1075,59 @@ impl MediaShackApp {
         cx.notify();
         let backend = self.backend.clone();
         let qid_bg = qid.clone();
+        let shared_progress: Arc<Mutex<Option<media_shack_core::scanner::ImportScanProgress>>> =
+            Arc::new(Mutex::new(None));
+        let progress_writer = shared_progress.clone();
+        let done_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_reader = done_flag.clone();
+        let qid_poll = qid.clone();
+        cx.spawn(async move |this, cx| {
+            while !done_reader.load(std::sync::atomic::Ordering::Relaxed) {
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+                if done_reader.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let latest = shared_progress.lock().ok().and_then(|g| g.clone());
+                if let Some(prog) = latest {
+                    let ok = this.update(cx, |app, cx| {
+                        if let Some(state) = app.staged_imports.get_mut(&qid_poll) {
+                            if state.committing {
+                                state.commit_progress = Some(prog);
+                                cx.notify();
+                            }
+                        }
+                    });
+                    if ok.is_err() {
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    let added = backend.commit_staged_import(&qid_bg, &dest_root, recipe, items)?;
+                    let added = backend.commit_staged_import_with_progress(
+                        &qid_bg,
+                        &dest_root,
+                        recipe,
+                        items,
+                        move |prog| {
+                            if let Ok(mut guard) = progress_writer.lock() {
+                                *guard = Some(prog);
+                            }
+                        },
+                    )?;
                     let refreshed = backend.ui_meta_snapshot().and_then(|meta| {
                         backend.load_tab_rows(&qid_bg).map(|rows| (meta, rows))
                     });
                     Ok::<_, String>((added.len(), refreshed))
                 })
                 .await;
+            done_flag.store(true, std::sync::atomic::Ordering::Relaxed);
             let _ = this.update(cx, |app, cx| {
                 match res {
                     Ok((count, refreshed)) => {
@@ -1098,6 +1148,7 @@ impl MediaShackApp {
                             && error.to_lowercase().contains("cancel");
                         if let Some(state) = app.staged_imports.get_mut(&qid) {
                             state.committing = false;
+                            state.commit_progress = None;
                             state.stopping = false;
                         }
                         if !canceled { app.set_error(error); }
@@ -1293,6 +1344,73 @@ impl MediaShackApp {
                                 )),
                         ),
                 )
+                .when(committing, |el| {
+                    let prog = state.commit_progress.as_ref();
+                    let done = prog.map(|p| p.probed).unwrap_or(0);
+                    let total = prog.map(|p| p.total).unwrap_or(sel_count);
+                    let phase_str = prog.map(|p| p.phase.as_str()).unwrap_or("fingerprinting");
+                    let pct = if total > 0 {
+                        ((done as f32 / total as f32) * 100.0).clamp(0.0, 100.0)
+                    } else {
+                        0.0
+                    };
+                    let label = if phase_str == "saving" {
+                        format!("Saving {total} files to queue…")
+                    } else if total > 0 {
+                        format!("Fingerprinting files ({done} / {total}, {:.0}%)", pct)
+                    } else {
+                        "Importing files…".to_string()
+                    };
+                    let current_file = prog
+                        .map(|p| p.current_file.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("");
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .text_xs()
+                                    .text_color(Palette::text_secondary())
+                                    .child(label)
+                                    .when(!current_file.is_empty(), |r| {
+                                        r.child(
+                                            div()
+                                                .max_w(px(320.0))
+                                                .truncate()
+                                                .text_color(Palette::muted())
+                                                .child(current_file.to_string()),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(4.0))
+                                    .rounded(px(2.0))
+                                    .bg(Palette::surface_2())
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(gpui::relative(if phase_str == "saving" {
+                                                1.0
+                                            } else if total > 0 {
+                                                (done as f32 / total as f32).clamp(0.02, 1.0)
+                                            } else {
+                                                0.15
+                                            }))
+                                            .bg(Palette::accent()),
+                                    ),
+                            ),
+                    )
+                })
                 .children(page.controls)
                 .child(
                     div()

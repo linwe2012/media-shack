@@ -58,12 +58,130 @@ impl MediaShackApp {
     pub(in crate::ui) fn apply_persisted_ui_filters_value(&mut self, val: &serde_json::Value) {
         {
             if let Some(obj) = val.get("gpui").and_then(|v| v.as_object()) {
+                if let Some(q) = obj.get("search_query").and_then(|v| v.as_str()) {
+                    self.filter.search_query = q.to_string();
+                }
                 if let Some(m) = obj.get("search_mode").and_then(|v| v.as_str()) {
                     self.filter.search_mode = match m {
                         "path" => SearchMode::Path,
                         "regex" => SearchMode::Regex,
                         _ => SearchMode::Name,
                     };
+                }
+                if let Some(c) = obj.get("codec_filter").and_then(|v| v.as_str()) {
+                    self.filter.codec_filter = match c {
+                        "h264" => CodecFilter::H264,
+                        "hevc" => CodecFilter::Hevc,
+                        "av1" => CodecFilter::Av1,
+                        "prores" => CodecFilter::ProRes,
+                        "non_modern" => CodecFilter::NonModern,
+                        "modern_only" => CodecFilter::ModernOnly,
+                        _ => CodecFilter::All,
+                    };
+                }
+                if let Some(arr) = obj.get("selected_codecs").and_then(|v| v.as_array()) {
+                    self.filter.selected_codecs.clear();
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            let static_name: Option<&'static str> = match s {
+                                "H.264" => Some("H.264"),
+                                "AV1" => Some("AV1"),
+                                "HEVC" => Some("HEVC"),
+                                "VP9" => Some("VP9"),
+                                "MPEG-4" => Some("MPEG-4"),
+                                "ProRes" => Some("ProRes"),
+                                "Other" => Some("Other"),
+                                _ => None,
+                            };
+                            if let Some(name) = static_name {
+                                self.filter.selected_codecs.insert(name);
+                            }
+                        }
+                    }
+                }
+                if let Some(st) = obj.get("status_filter").and_then(|v| v.as_str()) {
+                    self.filter.status_filter = match st {
+                        "listed" => "listed",
+                        "ready" => "ready",
+                        "completed" => "completed",
+                        "needs_attention" => "needs_attention",
+                        "failed" => "failed",
+                        _ => "all",
+                    };
+                }
+                if let Some(ef) = obj.get("explore_filter").and_then(|v| v.as_str()) {
+                    self.filter.explore_filter = match ef {
+                        "unreviewed" => ExploreFilter::Unreviewed,
+                        "compress" => ExploreFilter::Compress,
+                        "protected" => ExploreFilter::Protected,
+                        "repair" => ExploreFilter::Repair,
+                        _ => ExploreFilter::All,
+                    };
+                }
+                if let Some(sb) = obj.get("sort_by").and_then(|v| v.as_str()) {
+                    self.filter.sort_by = match sb {
+                        "size_desc" => SortBy::SizeDesc,
+                        "size_asc" => SortBy::SizeAsc,
+                        "bitrate_desc" => SortBy::BitrateDesc,
+                        "bitrate_asc" => SortBy::BitrateAsc,
+                        "duration_desc" => SortBy::DurationDesc,
+                        "duration_asc" => SortBy::DurationAsc,
+                        "name_asc" => SortBy::NameAsc,
+                        "name_desc" => SortBy::NameDesc,
+                        "codec_asc" => SortBy::CodecAsc,
+                        "codec_desc" => SortBy::CodecDesc,
+                        "res_desc" => SortBy::ResDesc,
+                        "res_asc" => SortBy::ResAsc,
+                        _ => SortBy::Order,
+                    };
+                }
+                if let Some(open) = obj.get("filters_drawer_open").and_then(|v| v.as_bool()) {
+                    self.filter.filters_drawer_open = open;
+                }
+                if let Some(vm) = obj.get("view_display_mode").and_then(|v| v.as_str()) {
+                    self.transcode.view_display_mode = if vm == "gallery" {
+                        ViewDisplayMode::Gallery
+                    } else {
+                        ViewDisplayMode::List
+                    };
+                }
+                if let Some(mb) = obj.get("metric_bar_kind").and_then(|v| v.as_str()) {
+                    self.transcode.metric_bar_kind = match mb {
+                        "bitrate" => MetricBarKind::Bitrate,
+                        "duration" => MetricBarKind::Duration,
+                        "off" => MetricBarKind::Off,
+                        _ => MetricBarKind::Size,
+                    };
+                }
+                if let Some(v) = obj.get("queue_view_active").and_then(|v| v.as_bool()) {
+                    self.transcode.queue_view_active = v;
+                }
+                if let Some(v) = obj.get("stats_view_active").and_then(|v| v.as_bool()) {
+                    self.transcode.stats_view_active = v;
+                }
+                if let Some(v) = obj.get("show_row_num_col").and_then(|v| v.as_bool()) {
+                    self.transcode.show_row_num_col = v;
+                }
+                if let Some(v) = obj.get("show_preview_col").and_then(|v| v.as_bool()) {
+                    self.transcode.show_preview_col = v;
+                }
+                if let Some(v) = obj.get("show_codec_col").and_then(|v| v.as_bool()) {
+                    self.transcode.show_codec_col = v;
+                }
+                if let Some(v) = obj.get("show_res_col").and_then(|v| v.as_bool()) {
+                    self.transcode.show_res_col = v;
+                }
+                if let Some(v) = obj.get("show_dur_col").and_then(|v| v.as_bool()) {
+                    self.transcode.show_dur_col = v;
+                }
+                if let Some(v) = obj.get("show_size_col").and_then(|v| v.as_bool()) {
+                    self.transcode.show_size_col = v;
+                }
+                if let Some(v) = obj.get("show_bitrate_col").and_then(|v| v.as_bool()) {
+                    self.transcode.show_bitrate_col = v;
+                }
+                if let Some(v) = obj.get("show_status_col").and_then(|v| v.as_bool()) {
+                    self.transcode.show_status_col = v;
                 }
                 if let Some(mb) = obj.get("size_min_mb").and_then(|v| v.as_f64()) {
                     self.filter.size_min_mb = mb;
@@ -192,6 +310,49 @@ impl MediaShackApp {
             TextIncludeMatch::All => "all",
             TextIncludeMatch::Any => "any",
         };
+        let codec_str = match self.filter.codec_filter {
+            CodecFilter::All => "all",
+            CodecFilter::H264 => "h264",
+            CodecFilter::Hevc => "hevc",
+            CodecFilter::Av1 => "av1",
+            CodecFilter::ProRes => "prores",
+            CodecFilter::NonModern => "non_modern",
+            CodecFilter::ModernOnly => "modern_only",
+        };
+        let mut selected_codecs: Vec<&'static str> = self.filter.selected_codecs.iter().copied().collect();
+        selected_codecs.sort_unstable();
+        let explore_str = match self.filter.explore_filter {
+            ExploreFilter::All => "all",
+            ExploreFilter::Unreviewed => "unreviewed",
+            ExploreFilter::Compress => "compress",
+            ExploreFilter::Protected => "protected",
+            ExploreFilter::Repair => "repair",
+        };
+        let sort_str = match self.filter.sort_by {
+            SortBy::Order => "order",
+            SortBy::SizeDesc => "size_desc",
+            SortBy::SizeAsc => "size_asc",
+            SortBy::BitrateDesc => "bitrate_desc",
+            SortBy::BitrateAsc => "bitrate_asc",
+            SortBy::DurationDesc => "duration_desc",
+            SortBy::DurationAsc => "duration_asc",
+            SortBy::NameAsc => "name_asc",
+            SortBy::NameDesc => "name_desc",
+            SortBy::CodecAsc => "codec_asc",
+            SortBy::CodecDesc => "codec_desc",
+            SortBy::ResDesc => "res_desc",
+            SortBy::ResAsc => "res_asc",
+        };
+        let view_mode_str = match self.transcode.view_display_mode {
+            ViewDisplayMode::List => "list",
+            ViewDisplayMode::Gallery => "gallery",
+        };
+        let metric_bar_str = match self.transcode.metric_bar_kind {
+            MetricBarKind::Size => "size",
+            MetricBarKind::Bitrate => "bitrate",
+            MetricBarKind::Duration => "duration",
+            MetricBarKind::Off => "off",
+        };
         let id = self.active_queue_id();
         if id.is_empty() || id != self.table_views.owner {
             return;
@@ -200,7 +361,26 @@ impl MediaShackApp {
                 "gpui_video_cols_v1": self.transcode.video_col_widths,
                 "gpui_queue_cols_v4": self.queue_ui.col_widths,
                 "gpui_queue_visible_cols_v1": self.queue_ui.visible_cols,
+                "search_query": self.filter.search_query,
                 "search_mode": mode_str,
+                "codec_filter": codec_str,
+                "selected_codecs": selected_codecs,
+                "status_filter": self.filter.status_filter,
+                "explore_filter": explore_str,
+                "sort_by": sort_str,
+                "filters_drawer_open": self.filter.filters_drawer_open,
+                "view_display_mode": view_mode_str,
+                "metric_bar_kind": metric_bar_str,
+                "queue_view_active": self.transcode.queue_view_active,
+                "stats_view_active": self.transcode.stats_view_active,
+                "show_row_num_col": self.transcode.show_row_num_col,
+                "show_preview_col": self.transcode.show_preview_col,
+                "show_codec_col": self.transcode.show_codec_col,
+                "show_res_col": self.transcode.show_res_col,
+                "show_dur_col": self.transcode.show_dur_col,
+                "show_size_col": self.transcode.show_size_col,
+                "show_bitrate_col": self.transcode.show_bitrate_col,
+                "show_status_col": self.transcode.show_status_col,
                 "size_min_mb": self.filter.size_min_mb,
                 "size_lt": self.filter.size_lt,
                 "bitrate_mbps": self.filter.bitrate_mbps,
@@ -1312,6 +1492,7 @@ impl MediaShackApp {
                                     this.filter.size_unit_gb = true;
                                     this.filter.size_input_text = "1".to_string();
                                 }
+                                this.persist_ui_filters();
                                 this.rebuild_filtered_cache();
                                 cx.notify();
                             }))
@@ -1348,6 +1529,7 @@ impl MediaShackApp {
                                 } else {
                                     CodecFilter::NonModern
                                 };
+                                this.persist_ui_filters();
                                 this.rebuild_filtered_cache();
                                 cx.notify();
                             }))
@@ -1417,6 +1599,7 @@ impl MediaShackApp {
                                 } else {
                                     CodecFilter::ModernOnly
                                 };
+                                this.persist_ui_filters();
                                 this.rebuild_filtered_cache();
                                 cx.notify();
                             }))
@@ -1876,6 +2059,7 @@ impl MediaShackApp {
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.filter.selected_codecs.clear();
                                                 this.filter.codec_filter = CodecFilter::All;
+                                                this.persist_ui_filters();
                                                 this.rebuild_filtered_cache();
                                                 cx.notify();
                                             }))
@@ -1894,6 +2078,7 @@ impl MediaShackApp {
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.filter.selected_codecs.clear();
                                                 this.filter.codec_filter = CodecFilter::NonModern;
+                                                this.persist_ui_filters();
                                                 this.rebuild_filtered_cache();
                                                 cx.notify();
                                             }))
@@ -1936,6 +2121,7 @@ impl MediaShackApp {
                                             } else {
                                                 this.filter.selected_codecs.insert(name);
                                             }
+                                            this.persist_ui_filters();
                                             this.rebuild_filtered_cache();
                                             cx.notify();
                                         }))
@@ -2029,6 +2215,7 @@ impl MediaShackApp {
                                                 })
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.filter.status_filter = k;
+                                                    this.persist_ui_filters();
                                                     this.rebuild_filtered_cache();
                                                     cx.notify();
                                                 }))
@@ -2766,6 +2953,7 @@ impl MediaShackApp {
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.filter.explore_filter = f;
+                                this.persist_ui_filters();
                                 this.rebuild_filtered_cache();
                                 cx.notify();
                             }))
@@ -2937,6 +3125,7 @@ impl MediaShackApp {
                                 } else {
                                     SortBy::BitrateDesc
                                 };
+                                this.persist_ui_filters();
                                 this.rebuild_filtered_cache();
                                 cx.notify();
                             }))
@@ -3347,6 +3536,7 @@ impl MediaShackApp {
                                     cx.listener(move |this, _, _, cx| {
                                         this.filter.selected_codecs.clear();
                                         this.filter.codec_filter = cf;
+                                        this.persist_ui_filters();
                                         this.rebuild_filtered_cache();
                                         cx.notify();
                                     }),
@@ -3374,6 +3564,7 @@ impl MediaShackApp {
                                 } else {
                                     this.filter.selected_codecs.insert(name);
                                 }
+                                this.persist_ui_filters();
                                 this.rebuild_filtered_cache();
                                 cx.notify();
                             }))
@@ -3393,6 +3584,7 @@ impl MediaShackApp {
                                             } else {
                                                 this.filter.selected_codecs.insert(name);
                                             }
+                                            this.persist_ui_filters();
                                             this.rebuild_filtered_cache();
                                             cx.notify();
                                         }),
@@ -3677,6 +3869,7 @@ impl MediaShackApp {
                     dropdown_menu_item(SharedString::from(format!("col-flt-st-{k}")), on)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.filter.status_filter = k;
+                            this.persist_ui_filters();
                             this.rebuild_filtered_cache();
                             cx.notify();
                         }))

@@ -317,6 +317,7 @@ impl MediaShackApp {
                                     )
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.filter.sort_by = this.filter.sort_by.toggle(SortBy::NameAsc, SortBy::NameDesc);
+                                        this.persist_ui_filters();
                                         this.rebuild_filtered_cache();
                                         cx.notify();
                                     }))
@@ -360,6 +361,7 @@ impl MediaShackApp {
                                         )
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.filter.sort_by = this.filter.sort_by.toggle(SortBy::CodecAsc, SortBy::CodecDesc);
+                                            this.persist_ui_filters();
                                             this.rebuild_filtered_cache();
                                             cx.notify();
                                         }))
@@ -398,6 +400,7 @@ impl MediaShackApp {
                                         )
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.filter.sort_by = this.filter.sort_by.toggle(SortBy::ResDesc, SortBy::ResAsc);
+                                            this.persist_ui_filters();
                                             this.rebuild_filtered_cache();
                                             cx.notify();
                                         }))
@@ -438,6 +441,7 @@ impl MediaShackApp {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.filter.sort_by =
                                                 this.filter.sort_by.toggle(SortBy::DurationDesc, SortBy::DurationAsc);
+                                            this.persist_ui_filters();
                                             this.rebuild_filtered_cache();
                                             cx.notify();
                                         }))
@@ -484,6 +488,7 @@ impl MediaShackApp {
                                         )
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.filter.sort_by = this.filter.sort_by.toggle(SortBy::SizeDesc, SortBy::SizeAsc);
+                                            this.persist_ui_filters();
                                             this.rebuild_filtered_cache();
                                             cx.notify();
                                         }))
@@ -525,6 +530,7 @@ impl MediaShackApp {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.filter.sort_by =
                                                 this.filter.sort_by.toggle(SortBy::BitrateDesc, SortBy::BitrateAsc);
+                                            this.persist_ui_filters();
                                             this.rebuild_filtered_cache();
                                             cx.notify();
                                         }))
@@ -626,6 +632,7 @@ impl MediaShackApp {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.reset_all_filters();
                                     this.filter.explore_filter = ExploreFilter::All;
+                                    this.persist_ui_filters();
                                     this.rebuild_filtered_cache();
                                     cx.notify();
                                 }))

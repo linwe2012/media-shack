@@ -286,6 +286,14 @@ impl MediaShackApp {
         if id == self.table_views.owner {
             return;
         }
+        if !self.table_views.owner.is_empty()
+            && self
+                .meta
+                .as_ref()
+                .is_some_and(|m| m.queues.iter().any(|t| t.id == self.table_views.owner))
+        {
+            self.persist_ui_filters();
+        }
         let owner = mem::replace(&mut self.table_views.owner, id.clone());
         let old = self.take_table(cx);
         if self

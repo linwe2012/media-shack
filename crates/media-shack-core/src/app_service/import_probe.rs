@@ -811,19 +811,63 @@ impl AppService {
         recipe: EncodeRecipe,
         items: Vec<CommitImportItem>,
     ) -> Result<Vec<JobRecord>, String> {
+        self.commit_staged_import_with_progress(queue_id, destination_root, recipe, items, |_| {})
+    }
+
+    pub fn commit_staged_import_with_progress<F>(
+        &self,
+        queue_id: &str,
+        destination_root: &str,
+        recipe: EncodeRecipe,
+        items: Vec<CommitImportItem>,
+        mut on_progress: F,
+    ) -> Result<Vec<JobRecord>, String>
+    where
+        F: FnMut(ImportScanProgress),
+    {
         self.with_import_control(queue_id, |cancel| {
-            self.prepare_staged_import(queue_id, destination_root, recipe, items, cancel)
+            self.prepare_staged_import_with_progress(
+                queue_id,
+                destination_root,
+                recipe,
+                items,
+                cancel,
+                &mut on_progress,
+            )
         })
     }
 
+    #[allow(dead_code)]
     fn prepare_staged_import(
+        &self,
+        queue_id: &str,
+        destination_root: &str,
+        recipe: EncodeRecipe,
+        items: Vec<CommitImportItem>,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<JobRecord>, String> {
+        self.prepare_staged_import_with_progress(
+            queue_id,
+            destination_root,
+            recipe,
+            items,
+            cancel,
+            &mut |_| {},
+        )
+    }
+
+    fn prepare_staged_import_with_progress<F>(
         &self,
         queue_id: &str,
         destination_root: &str,
         mut recipe: EncodeRecipe,
         items: Vec<CommitImportItem>,
         cancel: &AtomicBool,
-    ) -> Result<Vec<JobRecord>, String> {
+        on_progress: &mut F,
+    ) -> Result<Vec<JobRecord>, String>
+    where
+        F: FnMut(ImportScanProgress),
+    {
         if recipe.family == PresetFamily::Archive {
             let (min_crf, max_crf) = recipe.codec.crf_range();
             recipe.crf = recipe.crf.clamp(min_crf, max_crf);
@@ -836,17 +880,37 @@ impl AppService {
 
         let mut reserved = self.scheduler.db.list_all_destination_paths()?;
         let mut reserved_prefixes = HashMap::new();
+        let mut dest_vol_cache: HashMap<PathBuf, Option<String>> = HashMap::new();
         let mut next_pos = self.scheduler.db.next_job_position(queue_id)?;
         let batch_id = Uuid::new_v4().to_string();
         let now = Utc::now().timestamp();
         let dest_root_path = PathBuf::from(destination_root);
-        let mut added = Vec::new();
+        let total = items.len();
+        let mut added = Vec::with_capacity(total);
+        let mut last_emit = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_millis(200))
+            .unwrap_or_else(std::time::Instant::now);
 
-        for it in items {
+        for (idx, it) in items.into_iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 return Err("Import canceled.".into());
             }
             let src_path = PathBuf::from(&it.source_path);
+            if idx == 0 || last_emit.elapsed() >= std::time::Duration::from_millis(100) {
+                let fname = src_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&it.source_path)
+                    .to_string();
+                on_progress(ImportScanProgress {
+                    phase: "fingerprinting".to_string(),
+                    discovered: total,
+                    probed: idx,
+                    total,
+                    current_file: fname,
+                });
+                last_emit = std::time::Instant::now();
+            }
             let fp = Some(crate::capture_file_identity_with_hash_cache(
                 &self.scheduler.db,
                 &src_path,
@@ -862,9 +926,11 @@ impl AppService {
                 &mut reserved,
                 Some(&mut reserved_prefixes),
             )?;
-            let dest_vol_id = disk_space_for_path(final_dest.parent().unwrap_or(&dest_root_path))
-                .ok()
-                .map(|v| v.volume_id);
+            let dest_parent = final_dest.parent().unwrap_or(&dest_root_path).to_path_buf();
+            let dest_vol_id = dest_vol_cache
+                .entry(dest_parent)
+                .or_insert_with_key(|dir| disk_space_for_path(dir).ok().map(|v| v.volume_id))
+                .clone();
 
             let recomputed_plan = it
                 .probe
@@ -954,6 +1020,13 @@ impl AppService {
             return Err("Import canceled.".into());
         }
         if !added.is_empty() {
+            on_progress(ImportScanProgress {
+                phase: "saving".to_string(),
+                discovered: total,
+                probed: total,
+                total,
+                current_file: String::new(),
+            });
             let mut current = self.scheduler.db.get_queue(queue_id)?
                 .ok_or_else(|| "The destination tab was closed.".to_string())?;
             if current.destination_root.is_none() {

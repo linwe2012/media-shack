@@ -622,6 +622,7 @@ pub fn cancel_import_scan(state: State<'_, AppState>, queue_id: String) -> bool 
 
 #[tauri::command]
 pub async fn commit_staged_import(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     queue_id: String,
     destination_root: String,
@@ -629,8 +630,28 @@ pub async fn commit_staged_import(
     items: Vec<CommitImportItem>,
 ) -> Result<Vec<JobRecord>, String> {
     let service = state.service.clone();
+    let app_handle = app.clone();
+    let progress_queue = queue_id.clone();
     tokio::task::spawn_blocking(move || {
-        service.commit_staged_import(&queue_id, &destination_root, recipe, items)
+        service.commit_staged_import_with_progress(
+            &queue_id,
+            &destination_root,
+            recipe,
+            items,
+            move |prog| {
+                let _ = app_handle.emit(
+                    "import_scan_progress",
+                    serde_json::json!({
+                        "queue_id": progress_queue,
+                        "phase": prog.phase,
+                        "discovered": prog.discovered,
+                        "probed": prog.probed,
+                        "total": prog.total,
+                        "current_file": prog.current_file,
+                    }),
+                );
+            },
+        )
     })
     .await
     .map_err(|e| format!("Import task failed: {e}"))?

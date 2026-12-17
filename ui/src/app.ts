@@ -1,4 +1,4 @@
-import { newQueueRowsView, removeTablePreferences, setTablePreference, tablePreference } from "./table-views";
+import { hydrateTablePreferencesFromDb, newQueueRowsView, removeTablePreferences, setTablePreference, setTablePreferenceSaver, tablePreference } from "./table-views";
 import { dequeueWithProgress } from "./controllers/output-removal";
 import { withQueueLaunch } from "./controllers/enqueue-result";
 import { createLatestWrite, queueSnapshotDisposition } from "./controllers/latest-write";
@@ -149,6 +149,9 @@ export function startApp() {
   let persistedTabFilters: Record<string, unknown> = {};
   let filtersHydratedFromDb = false;
   let tableOwner: string | null = null;
+  setTablePreferenceSaver((payload) => {
+    void invoke("save_ui_filters", { section: "table_views", value: payload }).catch(() => {});
+  });
   let liveSpeedJobId: string | null = null;
   let liveSpeedHistory: SpeedSample[] = [];
   let telemetryChartMetric = "speed"; // "speed" | "ratio" | "compare"
@@ -1206,7 +1209,7 @@ export function startApp() {
   const QUEUE_COL_DEFAULTS = { chk: 32, rank: 42, video: 190, recipe: 150, source: 76, compression: 156, bitrate: 136, status: 92, actions: 204 };
   const loadColWidths = <T extends Record<string, number>>(key: string, defs: T): T => {
     try {
-      const raw = localStorage.getItem(tableOwner ? key + ":" + tableOwner : key);
+      const raw = tablePreference(tableOwner, key);
       if (raw) {
         const parsed: unknown = JSON.parse(raw);
         if (isRecord(parsed)) {
@@ -1267,7 +1270,11 @@ export function startApp() {
     queueRowsView = saved?.queueRowsView ?? newQueueRowsView();
     queuePageSameVideoPath = saved?.queuePageSameVideoPath ?? null;
     multiCodecIncludeDecided = saved?.multiCodecIncludeDecided ?? true;
-    filterDrawerOpen = saved?.filterDrawerOpen ?? false;
+    filterDrawerOpen = saved?.filterDrawerOpen ?? (tablePreference(queueId, "ms_filter_drawer_open") === "1");
+    if (!encodeSubViewByTab.has(queueId)) {
+      const savedSub = tablePreference(queueId, "ms_encode_subview");
+      if (savedSub === "queue" || savedSub === "stats") encodeSubViewByTab.set(queueId, savedSub);
+    }
     organizeSideTab = saved?.organizeSideTab ?? "largest";
     orgPageByTab = saved?.orgPageByTab ?? { largest: 0, duplicates: 0, watermarks: 0 };
     telemetryChartMetric = saved?.telemetryChartMetric ?? "speed";
@@ -1327,6 +1334,7 @@ export function startApp() {
     saveCurrentSubtabScroll();
     const next = ["queue", "stats"].includes(subView) ? subView : "list";
     encodeSubViewByTab.set(q.id, next);
+    setTablePreference(q.id, "ms_encode_subview", next);
     qpPerfMenuOpen = false;
     qpMoreMenuOpen = false;
     renderLineageBar();
@@ -1655,6 +1663,9 @@ export function startApp() {
         filtersHydratedFromDb = true;
         if (isRecord(snapshot.ui_filters.tabs)) {
           persistedTabFilters = { ...snapshot.ui_filters.tabs, ...persistedTabFilters };
+        }
+        if (isRecord(snapshot.ui_filters.table_views)) {
+          hydrateTablePreferencesFromDb(snapshot.ui_filters.table_views);
         }
       }
       const qBeforeRender = activeQueue();
@@ -2783,7 +2794,10 @@ export function startApp() {
     getLastCheckedJobId: () => lastEncodeCheckedId,
     setLastCheckedJobId: (id) => { lastEncodeCheckedId = id; },
     getFilterDrawerOpen: () => filterDrawerOpen,
-    setFilterDrawerOpen: (v) => { filterDrawerOpen = v; },
+    setFilterDrawerOpen: (v) => {
+      filterDrawerOpen = v;
+      setTablePreference(tableOwner, "ms_filter_drawer_open", v ? "1" : "0");
+    },
     renderTabQueueView: (q, tabJobs) => queuePageCtrl.renderTabQueueView(q, tabJobs),
   };
 
@@ -3202,6 +3216,7 @@ export function startApp() {
   });
   $<HTMLButtonElement>("btn-more-filters")?.addEventListener("click", () => {
     filterDrawerOpen = !filterDrawerOpen;
+    setTablePreference(tableOwner, "ms_filter_drawer_open", filterDrawerOpen ? "1" : "0");
     syncEncodeFilterControls();
     renderFilterRulesDrawer(activeQueueJobs());
   });
@@ -3510,7 +3525,7 @@ export function startApp() {
     const qid = e.payload.queue_id;
     if (qid) {
       const st = importScanByQueue.get(qid);
-      if (st && !st.committing && !st.stopping) {
+      if (st && !st.stopping && (!st.committing || e.payload.phase === "fingerprinting" || e.payload.phase === "saving")) {
         st.progress = e.payload;
         if (activeQueue()?.id === qid) renderImportScanBanner(activeQueue());
         syncFooterTasks();

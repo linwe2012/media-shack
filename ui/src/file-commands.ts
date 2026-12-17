@@ -22,7 +22,9 @@ export function importProgressView(progress: ImportProgress | null) {
   const done = total > 0 ? progress?.probed ?? 0 : progress?.discovered ?? 0;
   const phase = progress?.phase === "preparing" ? "Preparing"
     : progress?.phase === "probing" ? "Inspecting"
-    : progress?.phase === "loading" ? "Loading" : "Scanning";
+    : progress?.phase === "loading" ? "Loading"
+    : progress?.phase === "fingerprinting" ? "Fingerprinting"
+    : progress?.phase === "saving" ? "Saving" : "Scanning";
   const percent = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : null;
   return { done, total, phase, percent };
 }

@@ -240,6 +240,26 @@ impl Backend {
             .commit_staged_import(queue_id, destination_root, recipe, items)
     }
 
+    pub fn commit_staged_import_with_progress<F>(
+        &self,
+        queue_id: &str,
+        destination_root: &str,
+        recipe: EncodeRecipe,
+        items: Vec<CommitImportItem>,
+        on_progress: F,
+    ) -> Result<Vec<JobRecord>, String>
+    where
+        F: FnMut(media_shack_core::scanner::ImportScanProgress),
+    {
+        self.service.commit_staged_import_with_progress(
+            queue_id,
+            destination_root,
+            recipe,
+            items,
+            on_progress,
+        )
+    }
+
     pub fn resume_pending_probes(&self, initial_delay_ms: u64) -> Result<usize, String> {
         self.service.resume_pending_probes(initial_delay_ms)
     }

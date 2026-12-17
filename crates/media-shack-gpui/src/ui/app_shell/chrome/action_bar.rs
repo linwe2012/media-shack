@@ -298,6 +298,7 @@ impl MediaShackApp {
                                         if this.transcode.stats_view_active {
                                             this.transcode.queue_view_active = false;
                                         }
+                                        this.persist_ui_filters();
                                         cx.notify();
                                     }))
                                     .child(lucide_icon(
