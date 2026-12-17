@@ -152,6 +152,8 @@ pub struct PlaygroundVariant {
     pub axis_b_label: Option<String>,
     pub recipe: EncodeRecipe,
     pub status: PlaygroundVariantStatus,
+    #[serde(default)]
+    pub progress_pct: Option<f64>,
     pub output_path: Option<String>,
     pub output_rel_path: Option<String>,
     pub playback_rel_path: Option<String>,
@@ -587,6 +589,7 @@ fn queued_variant(index: usize, recipe: EncodeRecipe, labels: Vec<String>) -> Pl
         axis_b_label: labels.get(1).cloned(),
         recipe,
         status: PlaygroundVariantStatus::Queued,
+        progress_pct: None,
         output_path: None,
         output_rel_path: None,
         playback_rel_path: None,
@@ -1284,6 +1287,7 @@ impl PlaygroundManager {
             self.update_session_if_current(my_seq, &on_update, |sess| {
                 if let Some(v) = sess.variants.get_mut(idx) {
                     v.status = PlaygroundVariantStatus::Encoding;
+                    v.progress_pct = Some(0.0);
                 }
                 sess.status_message = format!(
                     "Encoding {}/{}: {}…",
@@ -1307,7 +1311,23 @@ impl PlaygroundManager {
             );
 
             let t0 = Instant::now();
-            let res = run_cancellable_ffmpeg(&ffmpeg_path, &enc_args, &stop_flag);
+            let mgr_prog = self.clone();
+            let on_upd_prog = on_update.clone();
+            let res = run_cancellable_ffmpeg_with_progress(
+                &ffmpeg_path,
+                &enc_args,
+                &stop_flag,
+                sample_dur,
+                Some(Box::new(move |pct| {
+                    mgr_prog.update_session_if_current(my_seq, &on_upd_prog, |sess| {
+                        if let Some(v) = sess.variants.get_mut(idx) {
+                            if v.status == PlaygroundVariantStatus::Encoding {
+                                v.progress_pct = Some(pct);
+                            }
+                        }
+                    });
+                })),
+            );
             let elapsed_secs = t0.elapsed().as_secs_f64();
 
             match res {
@@ -1367,6 +1387,7 @@ impl PlaygroundManager {
                         };
                         if let Some(v) = sess.variants.get_mut(idx) {
                             v.status = PlaygroundVariantStatus::Ready;
+                            v.progress_pct = Some(100.0);
                             v.output_path = Some(final_out_path);
                             v.output_rel_path = Some(final_out_rel);
                             v.playback_rel_path = playback_rel.clone();
@@ -1395,6 +1416,7 @@ impl PlaygroundManager {
                             } else {
                                 PlaygroundVariantStatus::Failed
                             };
+                            v.progress_pct = None;
                             v.elapsed_secs = Some(elapsed_secs);
                             v.error = if was_canceled {
                                 None
@@ -1655,19 +1677,77 @@ fn run_cancellable_ffmpeg(
     args: &[String],
     stop_flag: &AtomicBool,
 ) -> Result<(), String> {
+    run_cancellable_ffmpeg_with_progress(ffmpeg_path, args, stop_flag, 0.0, None)
+}
+
+fn run_cancellable_ffmpeg_with_progress(
+    ffmpeg_path: &Path,
+    args: &[String],
+    stop_flag: &AtomicBool,
+    target_dur_secs: f64,
+    on_progress: Option<Box<dyn Fn(f64) + Send>>,
+) -> Result<(), String> {
     if stop_flag.load(Ordering::SeqCst) {
         return Err("Canceled".to_string());
     }
+    let track_progress = target_dur_secs > 0.05 && on_progress.is_some();
     let mut cmd = Command::new(ffmpeg_path);
+    if track_progress {
+        cmd.args(["-progress", "pipe:1", "-nostats"]);
+    }
     cmd.args(args)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(if track_progress {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stderr(Stdio::piped());
     apply_no_window(&mut cmd);
 
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed launching FFmpeg: {e}"))?;
+
+    let stdout_handle = if track_progress {
+        match (child.stdout.take(), on_progress) {
+            (Some(so), Some(cb)) => Some(std::thread::spawn(move || {
+                use std::io::{BufRead, BufReader};
+                let reader = BufReader::new(so);
+                let mut last_emit = Instant::now();
+                let mut last_pct: f64 = -1.0;
+                for line in reader.lines().map_while(Result::ok) {
+                    let trimmed = line.trim();
+                    let secs_opt = if let Some(rest) = trimmed.strip_prefix("out_time_us=") {
+                        rest.parse::<i64>()
+                            .ok()
+                            .filter(|&us| us >= 0)
+                            .map(|us| us as f64 / 1_000_000.0)
+                    } else if let Some(rest) = trimmed.strip_prefix("out_time_ms=") {
+                        rest.parse::<i64>()
+                            .ok()
+                            .filter(|&us| us >= 0)
+                            .map(|us| us as f64 / 1_000_000.0)
+                    } else {
+                        None
+                    };
+                    if let Some(secs) = secs_opt {
+                        let pct = ((secs / target_dur_secs) * 100.0).clamp(0.0, 99.0);
+                        if (pct - last_pct).abs() >= 1.0
+                            && last_emit.elapsed() >= Duration::from_millis(120)
+                        {
+                            last_pct = pct;
+                            last_emit = Instant::now();
+                            cb(pct);
+                        }
+                    }
+                }
+            })),
+            _ => None,
+        }
+    } else {
+        None
+    };
 
     let stderr_handle = child.stderr.take().map(|mut se| {
         std::thread::spawn(move || {
@@ -1701,6 +1781,9 @@ fn run_cancellable_ffmpeg(
                 if stop_flag.load(Ordering::SeqCst) {
                     let _ = child.kill();
                     let _ = child.wait();
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
                     if let Some(h) = stderr_handle {
                         let _ = h.join();
                     }
@@ -1711,6 +1794,9 @@ fn run_cancellable_ffmpeg(
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
                 if let Some(h) = stderr_handle {
                     let _ = h.join();
                 }
@@ -1719,6 +1805,9 @@ fn run_cancellable_ffmpeg(
         }
     };
 
+    if let Some(h) = stdout_handle {
+        let _ = h.join();
+    }
     let stderr_text = stderr_handle
         .and_then(|h| h.join().ok())
         .unwrap_or_default();

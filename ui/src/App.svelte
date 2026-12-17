@@ -26,6 +26,7 @@
   import QueuePageView from './encode/QueuePageView.svelte';
   import EditWorkspace from './edit/EditWorkspace.svelte';
   import PlaygroundWorkspace from './playground/PlaygroundWorkspace.svelte';
+  import { playgroundWorkspaceState } from './playground/playground-workspace.svelte';
   import RepairWorkspace from './repair/RepairWorkspace.svelte';
   import ModeConfigPanel from './sidebar/ModeConfigPanel.svelte';
   import ModeInspectPanel from './sidebar/ModeInspectPanel.svelte';
@@ -36,7 +37,7 @@
   import LibraryContextMenu from './platform/LibraryContextMenu.svelte';
   import BatchOrganizePanel from './platform/BatchOrganizePanel.svelte';
   import { encodeState, type EncodeRowsControllerHandle } from './encode/encode-state.svelte';
-  import { chromeState, clearMessages, dismissMessage, markAllMessagesRead, setMessageCenterOpen } from './chrome/chrome.svelte';
+  import { chromeState, clearMessages, dismissMessage, markAllMessagesRead, setMessageCenterOpen, type RunningEncodeItem } from './chrome/chrome.svelte';
   import { emitAppEvent, onAppEvent } from './chrome/events';
   import { settingsView } from './settings-view.svelte';
   import { canControlTask, isLiveTask, isPreviewConversion, taskName, taskPercent, tasksView } from './tasks-view.svelte';
@@ -204,8 +205,33 @@
     }
   });
 
+  let allRunningEncodes = $derived.by<RunningEncodeItem[]>(() => {
+    const items: RunningEncodeItem[] = [...chromeState.runningEncodes];
+    const pg = playgroundWorkspaceState.runningTask;
+    if (pg) {
+      const leftLabel = `${pg.remainingCount} left`;
+      const clipExtra = pg.queuedClipsCount > 0 ? ` · +${pg.queuedClipsCount} clip${pg.queuedClipsCount === 1 ? '' : 's'}` : '';
+      items.push({
+        jobId: '__playground__',
+        queueId: '__playground__',
+        queueName: 'Playground',
+        fileName: pg.variantLabel ? `${pg.sourceName} · ${pg.variantLabel}` : pg.sourceName,
+        percent: pg.pct,
+        speedLabel: `${pg.completedCount}/${pg.totalCount}`,
+        etaLabel: `${leftLabel}${clipExtra}`,
+        status: 'encoding',
+        select: () => {
+          emitAppEvent('ms-request-switch-view', { view: 'transcode' });
+          const btn = document.querySelector<HTMLElement>('[data-tab-mode="playground"]');
+          btn?.click();
+        },
+      });
+    }
+    return items;
+  });
+
   $effect(() => {
-    if (chromeState.runningEncodes.length === 0 || !settingsView.showStatusBar) {
+    if (allRunningEncodes.length === 0 || !settingsView.showStatusBar) {
       runningEncodesPopoverOpen = false;
     }
   });
@@ -1252,8 +1278,8 @@
     <!-- Footer Status -->
     <footer class="status-bar" class:hidden={!settingsView.showStatusBar}>
       <div class="status-bar-left" role="status" aria-live="polite">
-        {#if chromeState.runningEncodes.length > 0}
-          {@const oldest = chromeState.runningEncodes[0]}
+        {#if allRunningEncodes.length > 0}
+          {@const oldest = allRunningEncodes[0]}
           {@const verb = oldest.status === "verifying" ? "Verifying" : oldest.status === "publishing" ? "Publishing" : "Encoding"}
           <div class="status-bar-encode-wrap">
             <button
@@ -1263,7 +1289,7 @@
               class:active={runningEncodesPopoverOpen}
               aria-expanded={runningEncodesPopoverOpen}
               aria-haspopup="dialog"
-              title={chromeState.runningEncodes.length > 1 ? `${verb} ${oldest.fileName} (+${chromeState.runningEncodes.length - 1} more) — click to view all running tasks` : `${verb} ${oldest.fileName} — click to inspect`}
+              title={allRunningEncodes.length > 1 ? `${verb} ${oldest.fileName} (+${allRunningEncodes.length - 1} more) — click to view all running tasks` : `${verb} ${oldest.fileName} — click to inspect`}
               onclick={(e) => {
                 e.stopPropagation();
                 lineagePopoverOpen = false;
@@ -1283,8 +1309,8 @@
                 />
                 <span class="status-bar-encode-pct">{Math.round(oldest.percent)}%</span>
               {/if}
-              {#if chromeState.runningEncodes.length > 1}
-                <span class="status-bar-encode-more tabular-nums">+{chromeState.runningEncodes.length - 1}</span>
+              {#if allRunningEncodes.length > 1}
+                <span class="status-bar-encode-more tabular-nums">+{allRunningEncodes.length - 1}</span>
               {/if}
             </button>
             {#if runningEncodesPopoverOpen}
@@ -1300,11 +1326,11 @@
                 <div class="status-lineage-pop-head">
                   <div class="status-lineage-pop-title">
                     <strong>Running Encodes</strong>
-                    <span class="muted tabular-nums">{chromeState.runningEncodes.length} active</span>
+                    <span class="muted tabular-nums">{allRunningEncodes.length} active</span>
                   </div>
                 </div>
                 <div class="status-encode-list">
-                  {#each chromeState.runningEncodes as item (item.jobId)}
+                  {#each allRunningEncodes as item (item.jobId)}
                     <button
                       type="button"
                       class="status-encode-item"
@@ -1316,7 +1342,7 @@
                       <div class="status-encode-item-top">
                         <span class="status-encode-item-name truncate" title={item.fileName}>{item.fileName}</span>
                         <span class="status-encode-item-meta tabular-nums">
-                          {#if chromeState.tabs.length > 1}
+                          {#if chromeState.tabs.length > 1 || item.queueId === '__playground__'}
                             <span class="badge" style="font-size:10px;padding:1px 5px;">{item.queueName}</span>
                           {/if}
                           {#if item.speedLabel}<span>{item.speedLabel}</span>{/if}

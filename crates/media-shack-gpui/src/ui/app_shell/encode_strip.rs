@@ -1038,7 +1038,57 @@ impl MediaShackApp {
                     status: p.status,
                 }
             })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .chain(self.playground_running_encode_display())
             .collect()
+    }
+
+    fn playground_running_encode_display(&self) -> Option<RunningEncodeDisplay> {
+        let pg = &self.playground_ui;
+        let sess = pg.latest_session.as_ref().or(pg.session.as_ref());
+        let active = sess.is_some_and(|s| s.running) || !pg.run_all_queue.is_empty();
+        if !active {
+            return None;
+        }
+        let completed = sess.map(|s| s.completed_count).unwrap_or(0);
+        let total = sess.map(|s| s.total_count).unwrap_or(0);
+        let remaining = total.saturating_sub(completed);
+        let enc_partial = sess
+            .and_then(|s| {
+                s.variants
+                    .iter()
+                    .find(|v| v.status == media_shack_core::playground::PlaygroundVariantStatus::Encoding)
+                    .and_then(|v| v.progress_pct)
+            })
+            .unwrap_or(0.0)
+            .clamp(0.0, 100.0)
+            / 100.0;
+        let pct = if total > 0 {
+            (((completed as f64 + enc_partial) / total as f64) * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        let src_name = sess
+            .map(|s| s.source_name.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Playground");
+        let queued_clips = pg.run_all_queue.len();
+        let eta_label = if queued_clips > 0 {
+            format!("{remaining} left · +{queued_clips} queued")
+        } else {
+            format!("{remaining} left")
+        };
+        Some(RunningEncodeDisplay {
+            job_id: "__playground__".to_string(),
+            queue_id: "__playground__".to_string(),
+            queue_name: "Playground".to_string(),
+            file_name: format!("Playground · {src_name} ({completed}/{total})"),
+            pct: Some(pct),
+            speed_label: String::new(),
+            eta_label,
+            status: JobStatus::Encoding,
+        })
     }
 
     pub(in crate::ui) fn render_running_encodes_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1140,6 +1190,12 @@ impl MediaShackApp {
                                     .hover(|s| s.bg(Palette::hover_bg()))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.transcode.running_encodes_popover_open = false;
+                                        if jid_click == "__playground__" {
+                                            this.transcode.stats_view_active = false;
+                                            this.switch_active_tab_mode(crate::models::TabType::Playground, cx);
+                                            cx.notify();
+                                            return;
+                                        }
                                         this.select_resource_tab(&qid_click, window, cx);
                                         if !this.transcode.queue_view_active {
                                             this.transcode.queue_view_active = true;

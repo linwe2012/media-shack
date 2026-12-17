@@ -68,6 +68,7 @@ export interface PlaygroundVariant {
   axis_b_label: string | null;
   recipe: EncodeRecipe;
   status: PlaygroundVariantStatus;
+  progress_pct?: number | null;
   output_path: string | null;
   output_rel_path: string | null;
   playback_rel_path: string | null;
@@ -424,6 +425,16 @@ export function previewUrlForRelPath(relPath: string | null | undefined): string
   return previewCacheStreamUrl(relPath);
 }
 
+export interface PlaygroundRunningTask {
+  sourceName: string;
+  variantLabel: string;
+  completedCount: number;
+  totalCount: number;
+  remainingCount: number;
+  queuedClipsCount: number;
+  pct: number;
+}
+
 export const playgroundWorkspaceState: {
   queue: QueueTab | null;
   jobs: JobRecord[];
@@ -434,6 +445,7 @@ export const playgroundWorkspaceState: {
   sessionsBySource: Record<string, PlaygroundSession>;
   session: PlaygroundSession | null;
   latestSession: PlaygroundSession | null;
+  runningTask: PlaygroundRunningTask | null;
   ownerId: string;
   hooks: PlaygroundWorkspaceHooks | null;
 } = $state({
@@ -446,6 +458,7 @@ export const playgroundWorkspaceState: {
   sessionsBySource: {},
   session: null,
   latestSession: null,
+  runningTask: null,
   ownerId: "",
   hooks: null,
 });
