@@ -26,6 +26,7 @@ INSTALL_DEV_APPS=false
 COMPACT_QUEUE=true
 SCOPED_FILES=()
 COMPACTED_REQ_IDS=()
+CO_AUTHOR_MODELS=()
 TAG=""
 
 while [[ $# -gt 0 ]]; do
@@ -53,6 +54,12 @@ while [[ $# -gt 0 ]]; do
     --no-compact)
       COMPACT_QUEUE=false
       shift
+      ;;
+    --model|--co-author)
+      if [[ -n "${2:-}" ]]; then
+        CO_AUTHOR_MODELS+=("$2")
+      fi
+      shift 2
       ;;
     --file)
       SCOPED_FILES+=("${2:-}")
@@ -203,10 +210,19 @@ if [[ "$LOCAL_ONLY" == false && "$COMPACT_QUEUE" == true && -z "$NEW_VERSION" &&
       const lines = text.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
       for (const l of lines) {
         if (l.startsWith("COMMAND=")) return l.slice(8).trim();
+        if (l.startsWith("CMD=")) return l.slice(4).trim();
       }
       for (const l of lines) {
         if (/^[A-Z0-9_]+=/.test(l)) continue;
         return l;
+      }
+      return "";
+    }
+
+    function extractModel(text) {
+      const lines = text.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
+      for (const l of lines) {
+        if (l.startsWith("MODEL=")) return l.slice(6).trim();
       }
       return "";
     }
@@ -223,6 +239,7 @@ if [[ "$LOCAL_ONLY" == false && "$COMPACT_QUEUE" == true && -z "$NEW_VERSION" &&
       let relaunch = false;
       let installDev = false;
       const files = [];
+      const models = [];
       for (let i = 1; i < tokens.length; i++) {
         const t = tokens[i];
         if (t === "-m" || t === "--notes") { notes = tokens[++i] || ""; }
@@ -231,6 +248,7 @@ if [[ "$LOCAL_ONLY" == false && "$COMPACT_QUEUE" == true && -z "$NEW_VERSION" &&
         else if (t === "--relaunch") { relaunch = true; }
         else if (t === "--install-dev-apps") { installDev = true; }
         else if (t === "--skip-dev-apps") { installDev = false; }
+        else if (t === "--model" || t === "--co-author") { if (tokens[i + 1]) models.push(tokens[++i]); }
         else if (t === "--file") { if (tokens[i + 1]) files.push(tokens[++i]); }
         else if (t === "--files") {
           while (i + 1 < tokens.length && !tokens[i + 1].startsWith("-")) {
@@ -243,7 +261,7 @@ if [[ "$LOCAL_ONLY" == false && "$COMPACT_QUEUE" == true && -z "$NEW_VERSION" &&
       }
       notes = notes.trim();
       if (localOnly || noCompact || version || !notes) return null;
-      return { notes, relaunch, installDev, files };
+      return { notes, relaunch, installDev, files, models };
     }
 
     const entries = fs.readdirSync(reqDir).filter((f) => f.endsWith(".req")).sort();
@@ -253,6 +271,7 @@ if [[ "$LOCAL_ONLY" == false && "$COMPACT_QUEUE" == true && -z "$NEW_VERSION" &&
     let installDev = baseInstallDev;
     let unscoped = baseScoped.length === 0;
     const mergedFiles = new Set(baseScoped);
+    const mergedModels = new Set();
 
     for (const fname of entries) {
       const full = path.join(reqDir, fname);
@@ -272,6 +291,9 @@ if [[ "$LOCAL_ONLY" == false && "$COMPACT_QUEUE" == true && -z "$NEW_VERSION" &&
       if (!stackedNotes.includes(parsed.notes)) stackedNotes.push(parsed.notes);
       if (parsed.relaunch) relaunch = true;
       if (parsed.installDev) installDev = true;
+      const reqModel = extractModel(raw);
+      if (reqModel) mergedModels.add(reqModel);
+      for (const m of parsed.models) mergedModels.add(m);
       if (parsed.files.length === 0) unscoped = true;
       else for (const f of parsed.files) mergedFiles.add(f);
     }
@@ -283,6 +305,7 @@ if [[ "$LOCAL_ONLY" == false && "$COMPACT_QUEUE" == true && -z "$NEW_VERSION" &&
       relaunch,
       installDev,
       scopedFiles: unscoped ? [] : Array.from(mergedFiles),
+      models: Array.from(mergedModels),
     }));
   ' "$ROOT_DIR" "$RELEASE_NOTES" "$RELAUNCH" "$INSTALL_DEV_APPS" ${SCOPED_FILES[@]+"${SCOPED_FILES[@]}"})"
 
@@ -299,6 +322,9 @@ if [[ "$LOCAL_ONLY" == false && "$COMPACT_QUEUE" == true && -z "$NEW_VERSION" &&
     while IFS= read -r sf; do
       [[ -n "$sf" ]] && SCOPED_FILES+=("$sf")
     done < <(printf '%s' "$COMPACT_JSON" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); for (const f of d.scopedFiles) console.log(f);')
+    while IFS= read -r cm; do
+      [[ -n "$cm" ]] && CO_AUTHOR_MODELS+=("$cm")
+    done < <(printf '%s' "$COMPACT_JSON" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); for (const m of (d.models || [])) console.log(m);')
     echo "Compacted ${COMPACTED_COUNT} queued release(s) into this release: ${COMPACTED_REQ_IDS[*]}"
   fi
 fi
@@ -601,9 +627,9 @@ kill_build_tree() {
   kill "-$sig" "$root_pid" 2>/dev/null || true
 }
 
-# Runs the local release build in $work_dir while watching the triggered GitHub Actions
-# CI run(s) for $commit_sha. If remote CI fails first, aborts the local build immediately
-# and cancels any remaining remote matrix jobs.
+# Runs the local release build (skipping local tests — let CI run tests) in $work_dir
+# while watching the triggered GitHub Actions CI run(s) for $commit_sha. If remote CI
+# fails first, aborts the local build immediately and cancels any remaining remote jobs.
 run_local_build_with_ci_watch() {
   local work_dir="$1"
   local commit_sha="$2"
@@ -858,9 +884,31 @@ if (( ${#SCOPED_FILES[@]} > 0 )); then
   bump_version_files "$WT_DIR" "$NEW_VERSION"
 
   COMMIT_MSG="${TAG}: ${RELEASE_NOTES}"
+  CO_AUTHOR_BLOCK=""
+  if (( ${#CO_AUTHOR_MODELS[@]} > 0 )); then
+    SEEN_MODELS="|"
+    for m in "${CO_AUTHOR_MODELS[@]}"; do
+      m_trim="$(printf '%s' "$m" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+      [[ -z "$m_trim" ]] && continue
+      [[ "$SEEN_MODELS" == *"|${m_trim}|"* ]] && continue
+      SEEN_MODELS+="${m_trim}|"
+      if [[ "$m_trim" == *"<"*">"* ]]; then
+        t_val="$m_trim"
+      else
+        m_slug="$(printf '%s' "$m_trim" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]/-/g; s/-\+/-/g; s/^-//; s/-$//')"
+        [[ -z "$m_slug" ]] && m_slug="agent"
+        t_val="${m_trim} <${m_slug}@users.noreply.github.com>"
+      fi
+      CO_AUTHOR_BLOCK+="${CO_AUTHOR_BLOCK:+$'\n'}Co-authored-by: ${t_val}"
+    done
+  fi
   git -C "$WT_DIR" add -A
   if ! git -C "$WT_DIR" diff --cached --quiet; then
-    git -C "$WT_DIR" commit --no-verify -m "$COMMIT_MSG" >/dev/null
+    if [[ -n "$CO_AUTHOR_BLOCK" ]]; then
+      git -C "$WT_DIR" commit --no-verify -m "$COMMIT_MSG" -m "$CO_AUTHOR_BLOCK" >/dev/null
+    else
+      git -C "$WT_DIR" commit --no-verify -m "$COMMIT_MSG" >/dev/null
+    fi
   fi
   NEW_COMMIT="$(git -C "$WT_DIR" rev-parse HEAD)"
   verify_commit_version "$WT_DIR" "$NEW_COMMIT" "$NEW_VERSION"
@@ -918,9 +966,31 @@ fi
 # ============================================================================
 bump_version_files "$ROOT_DIR" "$NEW_VERSION"
 
+CO_AUTHOR_BLOCK=""
+if (( ${#CO_AUTHOR_MODELS[@]} > 0 )); then
+  SEEN_MODELS="|"
+  for m in "${CO_AUTHOR_MODELS[@]}"; do
+    m_trim="$(printf '%s' "$m" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    [[ -z "$m_trim" ]] && continue
+    [[ "$SEEN_MODELS" == *"|${m_trim}|"* ]] && continue
+    SEEN_MODELS+="${m_trim}|"
+    if [[ "$m_trim" == *"<"*">"* ]]; then
+      t_val="$m_trim"
+    else
+      m_slug="$(printf '%s' "$m_trim" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]/-/g; s/-\+/-/g; s/^-//; s/-$//')"
+      [[ -z "$m_slug" ]] && m_slug="agent"
+      t_val="${m_trim} <${m_slug}@users.noreply.github.com>"
+    fi
+    CO_AUTHOR_BLOCK+="${CO_AUTHOR_BLOCK:+$'\n'}Co-authored-by: ${t_val}"
+  done
+fi
 git add -A
 if ! git diff --cached --quiet; then
-  git commit --no-verify -m "${TAG}: ${RELEASE_NOTES}"
+  if [[ -n "$CO_AUTHOR_BLOCK" ]]; then
+    git commit --no-verify -m "${TAG}: ${RELEASE_NOTES}" -m "$CO_AUTHOR_BLOCK"
+  else
+    git commit --no-verify -m "${TAG}: ${RELEASE_NOTES}"
+  fi
 fi
 NEW_COMMIT="$(git rev-parse HEAD)"
 verify_commit_version "$ROOT_DIR" "$NEW_COMMIT" "$NEW_VERSION"

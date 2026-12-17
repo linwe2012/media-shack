@@ -5,8 +5,10 @@ This document is a quick-start operational guide for AI task agents working in `
 > **MANDATORY FIRST STEP — PULL AND MERGE BEFORE MAKING ANY CHANGES:**
 > Before editing any files, **always** fetch and pull/merge `origin/main` (via `.dev-executor/requests/<id>.req`: `CMD=git fetch origin` followed by `CMD=git merge --no-edit origin/main` or `CMD=git pull --no-edit origin main`). **NEVER ask the user whether to pull, sync, merge, commit, push, or release — ALWAYS do it automatically** and resolve any merge conflicts before making edits or cutting a release.
 >
-> **MANDATORY FINAL STEP — ALWAYS COMMIT & RELEASE AUTOMATICALLY VIA DEV-EXECUTOR:**
-> After local verification passes (`npm run check` / `npm run build` / `cargo check --release` / tests), **NEVER stop and ask the user whether to commit, push, or release**. Immediately enqueue a scoped release in `.dev-executor/requests/<id>.req` (`CMD=release -m "<concise summary>" --files <your changed files>`, or `CMD=release -m "<concise summary>"` if no other agent has uncommitted edits). `scripts/release.sh` handles committing, version-bumping, tagging, pushing to GitHub (triggering remote CI), and building + deploying locally to `/Applications/Media Shack.app` and dev bundles. Do not leave verified work uncommitted.
+> **MANDATORY FINAL STEP — PUSH-FIRST RELEASE (LET CI RUN TESTS, BUILD LOCALLY CONCURRENTLY):**
+> As soon as your code changes are written, **NEVER run `npm run check`, `npm run build`, `cargo build`, `cargo test`, or `git push` separately and NEVER ask whether to commit, push, or release**. Immediately enqueue a scoped release in `.dev-executor/requests/<id>.req` (`CMD=release -m "<concise summary>" --files <your changed files>`, or `CMD=release -m "<concise summary>"` if no other agent has uncommitted edits). `scripts/release.sh` commits, bumps the version, tags, and **pushes to GitHub FIRST** so CI runs tests while the local build & `/Applications` install run concurrently (skipping local tests). `dev-executor.sh` rejects standalone `npm check`/`npm run check`/`npm run build`/`cargo build`/`cargo test`/`git push` by default; only if the user explicitly allows it or a separate run/push is genuinely needed (e.g., docs-only push), prefix with `@override` (such as `CMD=@override npm run build` or `CMD=@override git push origin main`). If CI or the build fails, fix the issue and repeat the same immediate release step.
+>
+> **COMMIT CO-AUTHOR ATTRIBUTION (REQUIRED):** Always set `MODEL=<your model>` (e.g., `MODEL=gemini neon`) in `.dev-executor/requests/<id>.req` — or pass `--model "<your model>"` to `release` (`CMD=release --model "gemini neon" -m "<summary>" --files ...`). `dev-executor.sh` forwards `MODEL=` to `scripts/release.sh` and `git commit` so every commit automatically carries a `Co-authored-by: <model> <<slug>@users.noreply.github.com>` trailer. For direct `git commit`, pass `-m "Co-authored-by: <model> <<slug>@users.noreply.github.com>"`.
 
 ---
 
@@ -92,12 +94,14 @@ Because agents still share the same working tree and `target/` directory, follow
      CWD=.
      CMD=release -m "Add background poster caching" --files src-tauri/src/commands.rs src-tauri/src/lib.rs ui/src/app.ts
      ```
-   - `scripts/release.sh` acquires an atomic release lock (`.git/media-shack-release.lock`), spins up a temporary detached `git worktree` from `HEAD`, copies **only** your `--files` into it, bumps the version cleanly, runs `npm run check`, `npm run build`, and `cargo tauri build --bundles app` (reusing `node_modules` and `target/`), installs `/Applications/Media Shack.app`, commits, tags, pushes to `origin main`, and advances local `main` with `git reset --mixed HEAD` — leaving the other agent's uncommitted files completely untouched.
+   - `scripts/release.sh` acquires an atomic release lock (`.git/media-shack-release.lock`), spins up a temporary detached `git worktree` from `HEAD`, copies **only** your `--files` into it, bumps the version, commits, tags, and **pushes to `origin main` FIRST** to kick off remote CI immediately, then runs `npm run check`, `npm run build`, and `cargo tauri build --bundles app` (reusing `node_modules` and `target/`) and installs `/Applications/Media Shack.app` and `/Applications/Media Shack GPUI.app` locally while CI runs concurrently — leaving other agents' uncommitted files untouched.
    - Multiple agents can enqueue scoped `release -m "..." --files ...` requests back-to-back; `dev-executor.sh` executes them FIFO and each automatically gets the next patch version (`v0.3.61`, `v0.3.62`, …).
 3. **Partition file ownership**: Avoid editing the exact same files simultaneously. If two agents need to edit the same file, coordinate or use a dedicated `git worktree`.
-4. **Fire-and-forget queued releases (no need to check release script results or GitHub Actions)**:
-   - Once your local verification checks (`npm run check`, `cargo check`, etc.) pass and you enqueue your `release` request in `.dev-executor/requests/<id>.req`, your task is **finished**.
-   - You do **not** need to poll or wait for the `release` script results (`.dev-executor/responses/<id>.{state,log}`), schedule a follow-up check, or check GitHub Actions CI status (`gh run list`) to complete a task unless the user explicitly asks you to check a release or CI run.
+4. **Push-first release, skip local tests, and `@override` escape hatch (fire-and-forget)**:
+   - Immediately after making code edits, enqueue your scoped `release` request in `.dev-executor/requests/<id>.req`. Do **not** run `npm run check`, `npm run build`, `cargo build`, `cargo test`, or `git push` separately — let `release.sh` push immediately so CI runs tests while the local build runs concurrently.
+   - Only when the user explicitly allows it or a separate push/build/test is genuinely required, prefix the command with `@override` (e.g. `CMD=@override npm run build`, `CMD=@override git push origin main`, `CMD=@override cargo test --release ...`).
+   - If CI or the local build fails, fix the failure and immediately repeat the same `release` step.
+   - Once the `release` request is enqueued, you do **not** need to poll `.dev-executor/responses/<id>.{state,log}`, schedule a follow-up check, or poll GitHub Actions (`gh run list`) unless the user explicitly asks you to check a release or CI run.
 
 ---
 
@@ -107,10 +111,10 @@ Because agents still share the same working tree and `target/` directory, follow
 | --- | --- |
 | Check GitHub Actions CI (concurrent) | `.dev-executor/readonly/<id>.req`: `CWD=.` / `CMD=gh run list --limit 5` |
 | Inspect git status / log / diff (concurrent) | `.dev-executor/readonly/<id>.req`: `CWD=.` / `CMD=git status --short` |
-| Frontend typecheck & build | `.dev-executor/requests/<id>.req`: `CWD=.` / `CMD=npm run check` and `CMD=npm run build` |
+| Frontend typecheck & build (only if explicitly needed) | `.dev-executor/requests/<id>.req`: `CWD=.` / `CMD=@override npm run check` or `CMD=@override npm run build` (prefer `release`) |
 | Rust check (core + Tauri) | `.dev-executor/requests/<id>.req`: `CWD=.` / `CMD=cargo check --release -p media-shack-core -p media-shack --all-targets` |
-| Rust tests (core + Tauri) | `.dev-executor/requests/<id>.req`: `CWD=.` / `CMD=cargo test --release -p media-shack-core -p media-shack` |
-| GPUI local build | `.dev-executor/requests/<id>.req`: `CWD=.` / `CMD=cargo build --release -p media-shack-gpui` |
+| Rust tests (only if explicitly allowed; prefer CI) | `.dev-executor/requests/<id>.req`: `CWD=.` / `CMD=@override cargo test --release -p media-shack-core -p media-shack` |
+| GPUI local build (only if explicitly needed) | `.dev-executor/requests/<id>.req`: `CWD=.` / `CMD=@override cargo build --release -p media-shack-gpui` (prefer `release`) |
 | Launch / relaunch GPUI app (background, auto-restart) | `.dev-executor/background/gpui-dev.req`: `ID=gpui-dev` / `CWD=crates/media-shack-gpui` / `AUTO_RESTART=1` / `CMD=cargo run --release -p media-shack-gpui` |
 | Stop GPUI background app | `.dev-executor/background/gpui-dev.req`: `ID=gpui-dev` / `CMD=stop` |
 | Queue scoped release (auto-bumps patch, safe with concurrent agents) | `.dev-executor/requests/<id>.req`: `CWD=.` / `CMD=release -m "Concise summary" --files path/to/file1 path/to/file2` |

@@ -96,6 +96,7 @@ Request file format (.dev-executor/requests/<id>.req or .dev-executor/readonly/<
 
   Or key-value lines:
     ID=agentA-check-01
+    MODEL=gemini neon
     CWD=src-tauri
     CMD=cargo clippy --all-targets
 
@@ -552,6 +553,7 @@ process_request_file() {
   local req_id=""
   local req_cwd=""
   local req_cmd=""
+  local req_model=""
   local req_auto_restart=0
   local req_pre_build_ui=0
 
@@ -562,6 +564,9 @@ process_request_file() {
     case "$trimmed" in
       ID=*)
         req_id="$(trim "${trimmed#ID=}")"
+        ;;
+      MODEL=*)
+        req_model="$(trim "${trimmed#MODEL=}")"
         ;;
       CWD=*)
         req_cwd="$(trim "${trimmed#CWD=}")"
@@ -751,6 +756,27 @@ for p in parts:
             esac
           fi
         done
+        if [[ "$git_sub" == "commit" && -n "$req_model" ]]; then
+          local has_coauthor=0
+          for arg in "${argv[@]:2}"; do
+            if [[ "$arg" == *"Co-authored-by:"* ]]; then
+              has_coauthor=1
+              break
+            fi
+          done
+          if [[ "$has_coauthor" -eq 0 ]]; then
+            local trailer_val
+            if [[ "$req_model" == *"<"*">"* ]]; then
+              trailer_val="$req_model"
+            else
+              local model_slug
+              model_slug="$(printf '%s' "$req_model" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]/-/g; s/-\+/-/g; s/^-//; s/-$//')"
+              [[ -z "$model_slug" ]] && model_slug="agent"
+              trailer_val="${req_model} <${model_slug}@users.noreply.github.com>"
+            fi
+            argv+=(-m "Co-authored-by: ${trailer_val}")
+          fi
+        fi
         ;;
       dev-app)
         if [[ "$queue_mode" == "background" ]]; then
@@ -776,13 +802,25 @@ for p in parts:
           write_error_response "$req_id" "$req_cmd" "'release' is disabled. Restart with ./scripts/dev-executor.sh -a to allow releases." "$queue_mode"
           return 0
         fi
+        local has_model_flag=0
+        local r_arg
+        for r_arg in "${argv[@]:1}"; do
+          if [[ "$r_arg" == "--model" || "$r_arg" == "--co-author" ]]; then
+            has_model_flag=1
+            break
+          fi
+        done
+        local rel_args=("${argv[@]:1}")
+        if [[ -n "$req_model" && "$has_model_flag" -eq 0 ]]; then
+          rel_args=(--model "$req_model" "${rel_args[@]}")
+        fi
         if [[ -f "$ROOT_DIR/scripts/release.sh" && ! -x "$ROOT_DIR/scripts/release.sh" ]]; then
           chmod +x "$ROOT_DIR/scripts/release.sh" 2>/dev/null || true
         fi
         if [[ -x "$ROOT_DIR/scripts/release.sh" ]]; then
-          argv=("$ROOT_DIR/scripts/release.sh" "${argv[@]:1}")
+          argv=("$ROOT_DIR/scripts/release.sh" "${rel_args[@]}")
         else
-          argv=(bash "$ROOT_DIR/scripts/release.sh" "${argv[@]:1}")
+          argv=(bash "$ROOT_DIR/scripts/release.sh" "${rel_args[@]}")
         fi
         req_cwd="."
         ;;
@@ -831,6 +869,7 @@ for p in parts:
         [[ -z "$cand_trimmed" || "$cand_trimmed" == \#* ]] && continue
         case "$cand_trimmed" in
           ID=*) cand_id="$(trim "${cand_trimmed#ID=}")" ;;
+          MODEL=*) ;;
           CWD=*) cand_cwd="$(trim "${cand_trimmed#CWD=}")" ;;
           CMD=*) cand_cmd="$(trim "${cand_trimmed#CMD=}")" ;;
           AUTO_RESTART=*|PRE_BUILD_UI=*) ;;
