@@ -2111,6 +2111,95 @@ impl MediaShackApp {
                                 d.child(self.render_playground_sweep_controls(cx))
                             }),
                     )
+                    // 1b. Global Active Run Progress Banner
+                    .when(is_running || !pg.run_all_queue.is_empty(), |d| {
+                        let active_sess = pg.latest_session.as_ref().or(sess);
+                        let completed = active_sess.map(|s| s.completed_count).unwrap_or(0);
+                        let total = active_sess.map(|s| s.total_count).unwrap_or(0);
+                        let remaining = total.saturating_sub(completed);
+                        let enc_partial = active_sess
+                            .and_then(|s| {
+                                s.variants
+                                    .iter()
+                                    .find(|v| v.status == PlaygroundVariantStatus::Encoding)
+                                    .and_then(|v| v.progress_pct)
+                            })
+                            .unwrap_or(0.0)
+                            .clamp(0.0, 100.0)
+                            / 100.0;
+                        let global_pct = if total > 0 {
+                            (((completed as f64 + enc_partial) / total as f64) * 100.0)
+                                .clamp(0.0, 100.0)
+                        } else {
+                            0.0
+                        };
+                        let src_name = active_sess
+                            .map(|s| s.source_name.as_str())
+                            .unwrap_or("Playground");
+                        let status_msg = active_sess
+                            .map(|s| s.status_message.as_str())
+                            .unwrap_or("Encoding…");
+                        let queued_clips = pg.run_all_queue.len();
+                        let clips_suffix = if queued_clips > 0 {
+                            format!(
+                                " · +{queued_clips} {} queued",
+                                if queued_clips == 1 { "clip" } else { "clips" }
+                            )
+                        } else {
+                            String::new()
+                        };
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .p(px(10.0))
+                                .rounded(px(10.0))
+                                .bg(Palette::surface())
+                                .border_1()
+                                .border_color(Palette::accent_border())
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .text_xs()
+                                        .child(
+                                            div()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(Palette::text())
+                                                .truncate()
+                                                .child(format!("{src_name} · {status_msg}")),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_color(Palette::muted())
+                                                .child(format!(
+                                                    "{completed}/{total} done · {remaining} left{clips_suffix} ({global_pct:.0}%)"
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px(6.0))
+                                        .rounded_full()
+                                        .bg(Palette::canvas())
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .w(relative(
+                                                    ((global_pct / 100.0).clamp(0.03, 1.0)) as f32,
+                                                ))
+                                                .bg(Palette::accent())
+                                                .rounded_full(),
+                                        ),
+                                ),
+                        )
+                    })
                     // 2. Shared Master Transport Bar (Play All, Step, Drag-to-Seek Progress Bar, Loop, Outputs/Delta)
                     .when(sess.is_some() && ready_variants > 0, |d| {
                         d.child(self.render_playground_transport_bar(cx))
@@ -2212,25 +2301,29 @@ impl MediaShackApp {
                 let label = if value_count == 1 { "value" } else { "values" };
                 div().text_color(Palette::muted()).child(format!("{value_count} {label}"))
             };
-            let mode_pill = |mode: bool, label: &'static str, cx: &mut Context<Self>| {
-                div().w(px(116.0)).flex_shrink_0().child(choice_pill(
-                    SharedString::from(format!("pg-setting-{}-{kind:?}-{label}", codec.short_tag())),
-                    label,
-                    is_param == mode,
-                    cx.listener(move |this, _, _, cx| {
-                        this.playground_ui
-                            .edit_matrix_draft(codec, kind, |state| state.parameterized = mode);
-                        this.playground_save_config();
-                        cx.notify();
-                    }),
-                ))
-            };
+            let mode_group = group().w(px(153.0)).flex_shrink_0().children(
+                [(false, "Fixed"), (true, "Parameterized")].into_iter().map(|(mode, label)| {
+                    choice_pill(
+                        SharedString::from(format!(
+                            "pg-setting-{}-{kind:?}-{label}",
+                            codec.short_tag()
+                        )),
+                        label,
+                        is_param == mode,
+                        cx.listener(move |this, _, _, cx| {
+                            this.playground_ui
+                                .edit_matrix_draft(codec, kind, |state| state.parameterized = mode);
+                            this.playground_save_config();
+                            cx.notify();
+                        }),
+                    )
+                }),
+            );
 
             let right_col = if kind == PlaygroundAxisKind::Crf {
                 let (min, max) = codec.playground_crf_range();
                 let idx = codec_quality_index(codec);
-                let fixed_input = &pg.quality_inputs[idx][0];
-                let sweep_input = &pg.quality_inputs[idx][1];
+                let input = &pg.quality_inputs[idx][usize::from(is_param)];
                 let (strip_start, strip_end, lead_cols, band_spans, trail_cols): (
                     u32,
                     u32,
@@ -2262,25 +2355,15 @@ impl MediaShackApp {
                         1,
                     )
                 };
-                let fixed_row = group()
-                    .when(is_param, |d| d.opacity(0.62))
-                    .child(mode_pill(false, "Fixed", cx))
-                    .child(div().w(px(66.0)).child(Input::new(fixed_input)))
-                    .child(
-                        div()
-                            .text_color(Palette::muted())
-                            .child(format!("{min}–{max} · Lower generally means higher quality")),
-                    );
-                let param_row = group()
-                    .when(!is_param, |d| d.opacity(0.62))
-                    .child(mode_pill(true, "Parameterized", cx))
-                    .child(div().w(px(150.0)).child(Input::new(sweep_input)))
+                let hint = if is_param {
+                    format!("{min}–{max} · Comma-separated or click numbers below")
+                } else {
+                    format!("{min}–{max} · Lower generally means higher quality")
+                };
+                let input_row = group()
+                    .child(div().w(px(if is_param { 150.0 } else { 66.0 })).child(Input::new(input)))
                     .when(is_param, |row| row.child(count_label()))
-                    .child(
-                        div()
-                            .text_color(Palette::muted())
-                            .child(format!("{min}–{max} · Comma-separated or click numbers below")),
-                    );
+                    .child(div().text_color(Palette::muted()).child(hint));
                 let number_strip = div()
                     .flex()
                     .items_center()
@@ -2458,66 +2541,37 @@ impl MediaShackApp {
                     .gap(px(4.0))
                     .flex_1()
                     .min_w_0()
-                    .child(fixed_row)
-                    .child(param_row)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.0))
-                            .pl(px(120.0))
-                            .w_full()
-                            .child(number_strip)
-                            .child(markers_row),
-                    )
+                    .child(input_row)
+                    .child(number_strip)
+                    .child(markers_row)
             } else {
-                let fixed_row = group()
-                    .when(is_param, |d| d.opacity(0.62))
-                    .child(mode_pill(false, "Fixed", cx))
-                    .children(choices.iter().cloned().map(|(value, label)| {
-                        let active = !is_param && draft.fixed == value;
-                        let id_str = if !is_param {
-                            format!("pg-setting-{}-{kind:?}-value-{value}", codec.short_tag())
-                        } else {
-                            format!("pg-setting-{}-{kind:?}-alt-{value}", codec.short_tag())
-                        };
-                        choice_pill(
-                            SharedString::from(id_str),
-                            label,
-                            active,
-                            cx.listener(move |this, _, _, cx| {
-                                this.playground_ui.edit_matrix_draft(codec, kind, |state| {
-                                    state.parameterized = false;
-                                    state.fixed = value.clone();
-                                });
-                                this.playground_save_config();
-                                cx.notify();
-                            }),
-                        )
-                    }));
-                let param_row = group()
-                    .when(!is_param, |d| d.opacity(0.62))
-                    .child(mode_pill(true, "Parameterized", cx))
+                group()
+                    .flex_1()
                     .children(choices.into_iter().map(|(value, label)| {
-                        let active = is_param && draft.values.contains(&value);
-                        let id_str = if is_param {
-                            format!("pg-setting-{}-{kind:?}-value-{value}", codec.short_tag())
+                        let active = if is_param {
+                            draft.values.contains(&value)
                         } else {
-                            format!("pg-setting-{}-{kind:?}-alt-{value}", codec.short_tag())
+                            draft.fixed == value
                         };
                         choice_pill(
-                            SharedString::from(id_str),
+                            SharedString::from(format!(
+                                "pg-setting-{}-{kind:?}-value-{value}",
+                                codec.short_tag()
+                            )),
                             label,
                             active,
                             cx.listener(move |this, _, _, cx| {
                                 this.playground_ui.edit_matrix_draft(codec, kind, |state| {
-                                    state.parameterized = true;
-                                    if let Some(index) =
-                                        state.values.iter().position(|item| item == &value)
-                                    {
-                                        state.values.remove(index);
+                                    if state.parameterized {
+                                        if let Some(index) =
+                                            state.values.iter().position(|item| item == &value)
+                                        {
+                                            state.values.remove(index);
+                                        } else {
+                                            state.values.push(value.clone());
+                                        }
                                     } else {
-                                        state.values.push(value.clone());
+                                        state.fixed = value.clone();
                                     }
                                 });
                                 this.playground_save_config();
@@ -2525,15 +2579,7 @@ impl MediaShackApp {
                             }),
                         )
                     }))
-                    .when(is_param, |row| row.child(count_label()));
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .flex_1()
-                    .min_w_0()
-                    .child(fixed_row)
-                    .child(param_row)
+                    .when(is_param, |row| row.child(count_label()))
             };
 
             div()
@@ -2553,81 +2599,10 @@ impl MediaShackApp {
                         .text_color(Palette::muted())
                         .child(axis_label(kind)),
                 )
+                .child(mode_group)
                 .child(right_col)
         };
         let codec_is_param = pg.codec_parameterized;
-        let codec_fixed_row = group()
-            .when(codec_is_param, |d| d.opacity(0.62))
-            .child(div().w(px(116.0)).flex_shrink_0().child(choice_pill(
-                "pg-codec-mode-Fixed",
-                "Fixed",
-                !codec_is_param,
-                cx.listener(|this, _, _, cx| {
-                    this.playground_ui.codec_parameterized = false;
-                    this.playground_save_config();
-                    cx.notify();
-                }),
-            )))
-            .children([VideoCodec::Hevc, VideoCodec::Av1].into_iter().map(|codec| {
-                let id_str = if !codec_is_param {
-                    format!("pg-codec-{}", codec.short_tag())
-                } else {
-                    format!("pg-codec-alt-{}", codec.short_tag())
-                };
-                choice_pill(
-                    SharedString::from(id_str),
-                    codec.display_name(),
-                    !codec_is_param && pg.fixed_codec == codec,
-                    cx.listener(move |this, _, _, cx| {
-                        this.playground_ui.codec_parameterized = false;
-                        this.playground_ui.fixed_codec = codec;
-                        this.playground_save_config();
-                        cx.notify();
-                    }),
-                )
-            }));
-        let codec_param_row = group()
-            .when(!codec_is_param, |d| d.opacity(0.62))
-            .child(div().w(px(116.0)).flex_shrink_0().child(choice_pill(
-                "pg-codec-mode-Parameterized",
-                "Parameterized",
-                codec_is_param,
-                cx.listener(|this, _, _, cx| {
-                    this.playground_ui.codec_parameterized = true;
-                    this.playground_save_config();
-                    cx.notify();
-                }),
-            )))
-            .children([VideoCodec::Hevc, VideoCodec::Av1].into_iter().map(|codec| {
-                let id_str = if codec_is_param {
-                    format!("pg-codec-{}", codec.short_tag())
-                } else {
-                    format!("pg-codec-alt-{}", codec.short_tag())
-                };
-                choice_pill(
-                    SharedString::from(id_str),
-                    codec.display_name(),
-                    codec_is_param && pg.sweep_codecs.contains(&codec),
-                    cx.listener(move |this, _, _, cx| {
-                        let pg = &mut this.playground_ui;
-                        pg.codec_parameterized = true;
-                        if pg.sweep_codecs.contains(&codec) {
-                            pg.sweep_codecs.retain(|item| *item != codec);
-                        } else {
-                            pg.sweep_codecs.push(codec);
-                        }
-                        this.playground_save_config();
-                        cx.notify();
-                    }),
-                )
-            }))
-            .when(codec_is_param, |row| {
-                let count = pg.sweep_codecs.len();
-                row.child(div().text_color(Palette::muted()).child(format!(
-                    "{count} {}",
-                    if count == 1 { "encoder" } else { "encoders" }
-                )))
-            });
         div()
             .flex()
             .flex_col()
@@ -2667,15 +2642,51 @@ impl MediaShackApp {
                             .text_color(Palette::muted())
                             .child("Codec"),
                     )
+                    .child(group().w(px(153.0)).flex_shrink_0().children(
+                        [(false, "Fixed"), (true, "Parameterized")].into_iter().map(|(state, name)| {
+                            choice_pill(
+                                SharedString::from(format!("pg-codec-mode-{name}")),
+                                name,
+                                codec_is_param == state,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.playground_ui.codec_parameterized = state;
+                                    this.playground_save_config();
+                                    cx.notify();
+                                }),
+                            )
+                        }),
+                    ))
                     .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.0))
+                        group()
                             .flex_1()
-                            .min_w_0()
-                            .child(codec_fixed_row)
-                            .child(codec_param_row),
+                            .children([VideoCodec::Hevc, VideoCodec::Av1].into_iter().map(|codec| {
+                                choice_pill(
+                                    SharedString::from(format!("pg-codec-{}", codec.short_tag())),
+                                    codec.display_name(),
+                                    pg.matrix_codecs().contains(&codec),
+                                    cx.listener(move |this, _, _, cx| {
+                                        let pg = &mut this.playground_ui;
+                                        if pg.codec_parameterized {
+                                            if pg.sweep_codecs.contains(&codec) {
+                                                pg.sweep_codecs.retain(|item| *item != codec);
+                                            } else {
+                                                pg.sweep_codecs.push(codec);
+                                            }
+                                        } else {
+                                            pg.fixed_codec = codec;
+                                        }
+                                        this.playground_save_config();
+                                        cx.notify();
+                                    }),
+                                )
+                            }))
+                            .when(codec_is_param, |row| {
+                                let count = pg.sweep_codecs.len();
+                                row.child(div().text_color(Palette::muted()).child(format!(
+                                    "{count} {}",
+                                    if count == 1 { "encoder" } else { "encoders" }
+                                )))
+                            }),
                     ),
             )
             .child(
@@ -3408,12 +3419,16 @@ impl MediaShackApp {
             let vid_b = vid.clone();
             let v_apply = v.clone();
 
+            let enc_pct = v.progress_pct.map(|p| p.clamp(0.0, 100.0));
             let status_txt = match v.status {
-                PlaygroundVariantStatus::Queued => "Queued",
-                PlaygroundVariantStatus::Encoding => "Encoding…",
-                PlaygroundVariantStatus::Ready => "Ready",
-                PlaygroundVariantStatus::Failed => "Failed",
-                PlaygroundVariantStatus::Canceled => "Canceled",
+                PlaygroundVariantStatus::Queued => "Queued".to_string(),
+                PlaygroundVariantStatus::Encoding => match enc_pct {
+                    Some(p) => format!("Encoding {p:.0}%"),
+                    None => "Encoding…".to_string(),
+                },
+                PlaygroundVariantStatus::Ready => "Ready".to_string(),
+                PlaygroundVariantStatus::Failed => "Failed".to_string(),
+                PlaygroundVariantStatus::Canceled => "Canceled".to_string(),
             };
 
             let metrics_line = if v.status == PlaygroundVariantStatus::Ready {
@@ -3437,11 +3452,12 @@ impl MediaShackApp {
             } else if let Some(ref err) = v.error {
                 err.clone()
             } else {
-                status_txt.to_string()
+                status_txt.clone()
             };
 
             cards.push(
                 div()
+                    .relative()
                     .flex()
                     .flex_col()
                     .w(px(280.0))
@@ -3454,11 +3470,28 @@ impl MediaShackApp {
                     } else {
                         Palette::border()
                     })
+                    .when(v.status == PlaygroundVariantStatus::Encoding, |card| {
+                        let fill_ratio = (enc_pct.unwrap_or(4.0) / 100.0).clamp(0.04, 1.0) as f32;
+                        card.child(
+                            div()
+                                .absolute()
+                                .inset_y_0()
+                                .left_0()
+                                .w(relative(fill_ratio))
+                                .bg(Palette::accent().opacity(0.16))
+                                .border_r_2()
+                                .border_color(Palette::accent().opacity(0.45)),
+                        )
+                    })
                     .child(
                         div()
                             .w_full()
                             .h(px(158.0))
-                            .bg(Palette::canvas())
+                            .bg(if v.status == PlaygroundVariantStatus::Encoding {
+                                Palette::canvas().opacity(0.65)
+                            } else {
+                                Palette::canvas()
+                            })
                             .flex()
                             .items_center()
                             .justify_center()
@@ -3473,7 +3506,11 @@ impl MediaShackApp {
                                 b.child(
                                     div()
                                         .text_xs()
-                                        .text_color(Palette::muted())
+                                        .text_color(if v.status == PlaygroundVariantStatus::Encoding {
+                                            Palette::accent_text()
+                                        } else {
+                                            Palette::muted()
+                                        })
                                         .child(status_txt),
                                 )
                             }),

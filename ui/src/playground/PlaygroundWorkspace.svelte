@@ -1229,11 +1229,35 @@
   const scrubPct = $derived(
     scrubDuration > 0 ? Math.max(0, Math.min(100, (currentTime / scrubDuration) * 100)) : 0
   );
-  const runProgressPct = $derived(
-    latest && latest.total_count > 0
-      ? Math.round((latest.completed_count / latest.total_count) * 100)
-      : 0
+  const activeEncodingVariant = $derived(
+    latest?.variants.find((v) => v.status === "encoding") ?? null
   );
+  const runProgressPct = $derived.by(() => {
+    if (!latest || latest.total_count <= 0) return 0;
+    const partial = activeEncodingVariant?.progress_pct != null
+      ? Math.max(0, Math.min(100, activeEncodingVariant.progress_pct)) / 100
+      : 0;
+    return Math.min(100, Math.round(((latest.completed_count + partial) / latest.total_count) * 100));
+  });
+  const remainingVariants = $derived(
+    latest ? Math.max(0, latest.total_count - latest.completed_count) : 0
+  );
+
+  $effect(() => {
+    if (latest?.running || runAllQueue.length > 0) {
+      playgroundWorkspaceState.runningTask = {
+        sourceName: latest?.source_name || "Playground",
+        variantLabel: activeEncodingVariant?.label || latest?.status_message || "Encoding…",
+        completedCount: latest?.completed_count ?? 0,
+        totalCount: latest?.total_count ?? 0,
+        remainingCount: remainingVariants,
+        queuedClipsCount: runAllQueue.length,
+        pct: runProgressPct,
+      };
+    } else {
+      playgroundWorkspaceState.runningTask = null;
+    }
+  });
 </script>
 
 <svelte:window onkeydown={onWindowKeyDown} />
@@ -1247,20 +1271,41 @@
       {@const paramValues = parseAxisValues(draft.values)}
       <div class="pg-axis-box">
         <span class="pg-label pg-axis-name">{option.label}</span>
-        <div class="pg-axis-rows">
-          <!-- Row 1: Fixed -->
-          <div class="pg-mode-row" class:is-inactive={draft.parameterized}>
-            <button
-              type="button"
-              class="pg-mode-toggle"
-              class:active={!draft.parameterized}
-              aria-pressed={!draft.parameterized}
-              aria-label={name + " Fixed mode"}
-              onclick={() => editMatrixSetting(codec, option.kind, { parameterized: false })}
-            >
-              Fixed
-            </button>
-            <div class="pg-mode-control">
+        <div class="pg-mode-seg" role="group" aria-label={name + " mode"}>
+          <button
+            type="button"
+            class="pg-mode-toggle"
+            class:active={!draft.parameterized}
+            aria-pressed={!draft.parameterized}
+            onclick={() => editMatrixSetting(codec, option.kind, { parameterized: false })}
+          >
+            Fixed
+          </button>
+          <button
+            type="button"
+            class="pg-mode-toggle"
+            class:active={draft.parameterized}
+            aria-pressed={draft.parameterized}
+            onclick={() => editMatrixSetting(codec, option.kind, { parameterized: true })}
+          >
+            Parameterized
+          </button>
+        </div>
+        <div class="pg-axis-values">
+          <div class="pg-mode-control">
+            {#if draft.parameterized}
+              <input
+                type="text"
+                class="pg-input"
+                value={draft.values}
+                placeholder="Comma-separated values"
+                aria-label={name + " values"}
+                oninput={(e) => editMatrixSetting(codec, option.kind, { values: e.currentTarget.value })}
+              />
+              <span class="pg-axis-value-count muted tabular-nums" aria-label={name + " value count"}>
+                {paramValues.length} {paramValues.length === 1 ? "value" : "values"}
+              </span>
+            {:else}
               <input
                 type={option.kind === "crf" ? "number" : "text"}
                 class="pg-input"
@@ -1269,37 +1314,9 @@
                 step={option.kind === "crf" ? 1 : undefined}
                 value={draft.fixed}
                 aria-label={name + " fixed value"}
-                onfocus={() => { if (draft.parameterized) editMatrixSetting(codec, option.kind, { parameterized: false }); }}
-                oninput={(e) => editMatrixSetting(codec, option.kind, { parameterized: false, fixed: e.currentTarget.value })}
+                oninput={(e) => editMatrixSetting(codec, option.kind, { fixed: e.currentTarget.value })}
               />
-            </div>
-          </div>
-          <!-- Row 2: Parameterized -->
-          <div class="pg-mode-row" class:is-inactive={!draft.parameterized}>
-            <button
-              type="button"
-              class="pg-mode-toggle"
-              class:active={draft.parameterized}
-              aria-pressed={draft.parameterized}
-              aria-label={name + " Parameterized mode"}
-              onclick={() => editMatrixSetting(codec, option.kind, { parameterized: true })}
-            >
-              Parameterized
-            </button>
-            <div class="pg-mode-control pg-mode-control-param">
-              <input
-                type="text"
-                class="pg-input"
-                value={draft.values}
-                placeholder="Comma-separated values"
-                aria-label={name + " values"}
-                onfocus={() => { if (!draft.parameterized) editMatrixSetting(codec, option.kind, { parameterized: true }); }}
-                oninput={(e) => editMatrixSetting(codec, option.kind, { parameterized: true, values: e.currentTarget.value })}
-              />
-              <span class="pg-axis-value-count muted tabular-nums" aria-label={name + " value count"}>
-                {paramValues.length} {paramValues.length === 1 ? "value" : "values"}
-              </span>
-            </div>
+            {/if}
           </div>
           <small class="muted pg-axis-hint">{option.hint}</small>
           {#if option.kind === "crf"}
@@ -1649,53 +1666,53 @@
         </div>
         <div class="pg-axis-box">
           <span class="pg-label pg-axis-name">Codec</span>
-          <div class="pg-axis-rows">
-            <div class="pg-mode-row" class:is-inactive={codecParameterized}>
-              <button
-                type="button"
-                class="pg-mode-toggle"
-                class:active={!codecParameterized}
-                aria-pressed={!codecParameterized}
-                aria-label="Codec Fixed mode"
-                onclick={() => { codecParameterized = false; }}
-              >
-                Fixed
-              </button>
-              <div class="pg-mode-control">
-                <select class="pg-select" data-playground-select aria-label="Fixed encoder"
-                  value={fixedCodec}
-                  onfocus={() => { codecParameterized = false; }}
-                  onchange={(e) => { codecParameterized = false; fixedCodec = e.currentTarget.value as MatrixCodec; }}>
-                  <option value="hevc">HEVC</option>
-                  <option value="av1">AV1</option>
-                </select>
+          <div class="pg-mode-seg" role="group" aria-label="Codec mode">
+            <button
+              type="button"
+              class="pg-mode-toggle"
+              class:active={!codecParameterized}
+              aria-pressed={!codecParameterized}
+              onclick={() => { codecParameterized = false; }}
+            >
+              Fixed
+            </button>
+            <button
+              type="button"
+              class="pg-mode-toggle"
+              class:active={codecParameterized}
+              aria-pressed={codecParameterized}
+              onclick={() => { codecParameterized = true; }}
+            >
+              Parameterized
+            </button>
+          </div>
+          <div class="pg-axis-values">
+            <div class="pg-mode-control" role="group" aria-label={codecParameterized ? "Encoders to compare" : "Fixed encoder"}>
+              <div class="pg-codec-pills">
+                {#each (["hevc", "av1"] as const) as codec (codec)}
+                  {@const active = codecParameterized ? sweepCodecs.includes(codec) : fixedCodec === codec}
+                  <button
+                    type="button"
+                    class="pg-mode-toggle"
+                    class:active
+                    aria-pressed={active}
+                    onclick={() => {
+                      if (codecParameterized) {
+                        toggleSweepCodec(codec);
+                      } else {
+                        fixedCodec = codec;
+                      }
+                    }}
+                  >
+                    {codec.toUpperCase()}
+                  </button>
+                {/each}
               </div>
-            </div>
-            <div class="pg-mode-row" class:is-inactive={!codecParameterized}>
-              <button
-                type="button"
-                class="pg-mode-toggle"
-                class:active={codecParameterized}
-                aria-pressed={codecParameterized}
-                aria-label="Codec Parameterized mode"
-                onclick={() => { codecParameterized = true; }}
-              >
-                Parameterized
-              </button>
-              <div class="pg-mode-control pg-mode-control-param" role="group" aria-label="Encoders to compare">
-                <div class="pg-codec-checks">
-                  {#each (["hevc", "av1"] as const) as codec (codec)}
-                    <label class="pg-codec-check">
-                      <input type="checkbox" checked={sweepCodecs.includes(codec)}
-                        onchange={() => { codecParameterized = true; toggleSweepCodec(codec); }} />
-                      <span>{codec.toUpperCase()}</span>
-                    </label>
-                  {/each}
-                </div>
+              {#if codecParameterized}
                 <span class="pg-axis-value-count muted tabular-nums" aria-label="Codec value count">
                   {sweepCodecs.length} {sweepCodecs.length === 1 ? "encoder" : "encoders"}
                 </span>
-              </div>
+              {/if}
             </div>
           </div>
         </div>
@@ -1722,13 +1739,15 @@
   </section>
 
   <!-- Active Run Progress Banner -->
-  {#if latest?.running}
+  {#if latest?.running || runAllQueue.length > 0}
     <div class="pg-progress-banner">
       <div class="pg-progress-head">
-        <span>{latest.source_name} · {latest.status_message}</span>
-        <span class="tabular-nums muted">{latest.completed_count}/{latest.total_count} ({runProgressPct}%)</span>
+        <span>{latest?.source_name || "Playground"} · {latest?.status_message || "Encoding…"}</span>
+        <span class="tabular-nums muted">
+          {latest?.completed_count ?? 0}/{latest?.total_count ?? 0} done · {remainingVariants} left{#if runAllQueue.length > 0} · +{runAllQueue.length} {runAllQueue.length === 1 ? "clip" : "clips"} queued{/if} ({runProgressPct}%)
+        </span>
       </div>
-      <ProgressBar pct={Math.max(4, runProgressPct)} height={5} ariaLabel="Playground encode progress" />
+      <ProgressBar pct={Math.max(3, runProgressPct)} height={6} ariaLabel="Playground encode progress" />
     </div>
   {:else if session?.error && dismissedErrorKey !== errorBannerKey}
     <div class="pg-error-banner">
@@ -1994,21 +2013,30 @@
       {#each visibleVariants as variant (variant.id)}
         {@const mediaUrl = previewUrlForRelPath(variant.playback_rel_path)}
         {@const dStats = variantDeltaStats[variant.id]}
+        {@const encPct = variant.progress_pct != null ? Math.max(0, Math.min(100, Math.round(variant.progress_pct))) : null}
         <article
           class="pg-tile"
+          class:is-encoding={variant.status === "encoding"}
           class:is-pin-a={pinA === variant.id}
           class:is-pin-b={pinB === variant.id}
         >
+          {#if variant.status === "encoding"}
+            <div
+              class="pg-tile-progress-bg"
+              style:width={`${Math.max(4, encPct ?? 4)}%`}
+              aria-hidden="true"
+            ></div>
+          {/if}
           <header class="pg-tile-head">
             <div class="pg-tile-title-row">
               <strong class="truncate" title={variant.label}>{variant.label}</strong>
               <span
-                class="badge"
+                class="badge tabular-nums"
                 class:badge-ok={variant.status === "ready"}
                 class:badge-active={variant.status === "encoding"}
                 class:badge-err={variant.status === "failed"}
               >
-                {variant.status === "ready" ? "Ready" : variant.status === "encoding" ? "Encoding…" : variant.status === "failed" ? "Failed" : variant.status === "canceled" ? "Stopped" : "Queued"}
+                {variant.status === "ready" ? "Ready" : variant.status === "encoding" ? (encPct !== null ? `Encoding ${encPct}%` : "Encoding…") : variant.status === "failed" ? "Failed" : variant.status === "canceled" ? "Stopped" : "Queued"}
               </span>
             </div>
             {#if variant.status === "ready"}
@@ -2040,7 +2068,7 @@
             {:else if variant.status === "failed"}
               <div class="pg-tile-placeholder is-err">{variant.error || "Encode failed"}</div>
             {:else if variant.status === "encoding"}
-              <div class="pg-tile-placeholder">Encoding sample…</div>
+              <div class="pg-tile-placeholder tabular-nums">{encPct !== null ? `Encoding sample… ${encPct}%` : "Encoding sample…"}</div>
             {:else}
               <div class="pg-tile-placeholder muted">{variant.status === "canceled" ? "Stopped" : "Waiting in queue…"}</div>
             {/if}
@@ -2840,39 +2868,36 @@
 
   .pg-warning { color: var(--err); }
   .pg-base-select { min-width: min(180px, 100%); max-width: 100%; flex: 1 1 200px; }
-  .pg-axes-grid { display: flex; flex-direction: column; gap: 8px; }
+  .pg-axes-grid { display: flex; flex-direction: column; gap: 6px; }
   .pg-axis-box {
     display: grid;
-    grid-template-columns: minmax(7rem, 9rem) minmax(0, 1fr);
+    grid-template-columns: minmax(7.5rem, 9rem) 168px minmax(0, 1fr);
     align-items: start;
-    gap: 10px;
+    gap: 8px 10px;
     min-width: 0;
-    padding: 6px 0;
+    padding: 5px 0;
     border-bottom: 1px solid color-mix(in srgb, var(--border) 55%, transparent);
   }
   .pg-axis-box:last-child { border-bottom: none; }
   .pg-axis-name { align-self: start; padding-top: 6px; }
-  .pg-axis-rows { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
-  .pg-mode-row {
+  .pg-mode-seg {
     display: grid;
-    grid-template-columns: 112px minmax(0, 1fr);
+    grid-template-columns: auto 1fr;
+    gap: 4px;
     align-items: center;
-    gap: 8px;
-    min-width: 0;
-    transition: opacity 0.12s ease;
   }
-  .pg-mode-row.is-inactive { opacity: 0.62; }
-  .pg-mode-row.is-inactive:hover, .pg-mode-row.is-inactive:focus-within { opacity: 0.92; }
+  .pg-axis-values { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
   .pg-mode-toggle {
     height: 28px;
-    padding: 0 10px;
+    padding: 0 9px;
     border-radius: 6px;
     border: 1px solid var(--border);
     background: var(--bg);
     color: var(--muted);
     font-size: 11.5px;
     font-weight: 500;
-    text-align: left;
+    text-align: center;
+    white-space: nowrap;
     cursor: pointer;
     transition: border-color 0.12s ease, background 0.12s ease, color 0.12s ease;
   }
@@ -2883,10 +2908,8 @@
     font-weight: 600;
   }
   .pg-mode-control { display: flex; align-items: center; gap: 8px; min-width: 0; }
-  .pg-mode-control .pg-input, .pg-mode-control .pg-select { width: 100%; min-width: 0; }
-  .pg-mode-control-param { justify-content: space-between; }
-  .pg-codec-checks { display: flex; align-items: center; gap: 12px; font-size: 12px; }
-  .pg-codec-check { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+  .pg-mode-control .pg-input, .pg-mode-control .pg-select { flex: 1; min-width: 0; }
+  .pg-codec-pills { display: flex; align-items: center; gap: 6px; }
   .pg-axis-hint { font-size: 11px; }
   .pg-axis-value-count { font-size: 10.5px; white-space: nowrap; flex-shrink: 0; }
   .pg-crf-picker { display: flex; flex-direction: column; gap: 4px; margin-top: 2px; }
@@ -3211,6 +3234,8 @@
   }
 
   .pg-tile {
+    position: relative;
+    overflow: hidden;
     display: flex;
     flex-direction: column;
     gap: 8px;
@@ -3218,6 +3243,21 @@
     border-radius: 10px;
     background: var(--surface);
     border: 1px solid var(--border);
+  }
+
+  .pg-tile > :not(.pg-tile-progress-bg) {
+    position: relative;
+    z-index: 1;
+  }
+
+  .pg-tile-progress-bg {
+    position: absolute;
+    inset: 0 auto 0 0;
+    background: color-mix(in srgb, var(--accent-solid, #3b82f6) 15%, transparent);
+    border-right: 2px solid color-mix(in srgb, var(--accent-solid, #3b82f6) 45%, transparent);
+    pointer-events: none;
+    transition: width 160ms linear;
+    z-index: 0;
   }
 
   .pg-tile.is-pin-a {
