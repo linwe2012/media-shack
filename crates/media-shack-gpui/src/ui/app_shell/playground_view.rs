@@ -1664,7 +1664,7 @@ impl MediaShackApp {
         if targets.is_empty() {
             return None;
         }
-        Some((sess.id.clone(), sess.duration_secs.max(1.0), targets))
+        Some((sess.session_id.clone(), sess.duration_secs.max(1.0), targets))
     }
 
     pub(in crate::ui) fn playground_set_frame_cache_ram_pct(

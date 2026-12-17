@@ -1223,8 +1223,6 @@ impl MediaShackApp {
                 }
                 if count > 0 {
                     (count, first_name)
-                } else if tab.ready_count > 0 {
-                    (tab.ready_count, None)
                 } else if tab.waiting_reason.is_some() {
                     (1, None)
                 } else {
@@ -1248,15 +1246,11 @@ impl MediaShackApp {
                 }
                 if count > 0 {
                     (count, first_name)
-                } else if tab.ready_count > 0 {
-                    (tab.ready_count, None)
                 } else if tab.waiting_reason.is_some() {
                     (1, None)
                 } else {
                     (0, None)
                 }
-            } else if tab.ready_count > 0 {
-                (tab.ready_count, None)
             } else if tab.waiting_reason.is_some() {
                 (1, None)
             } else {

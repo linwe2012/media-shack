@@ -129,7 +129,7 @@ impl MediaShackApp {
         self.enqueue_navigation(NavigationWrite::Mode { id, mode }, cx);
     }
 
-    pub(super) fn select_resource_tab(
+    pub(in crate::ui) fn select_resource_tab(
         &mut self,
         id: &str,
         window: &mut Window,
