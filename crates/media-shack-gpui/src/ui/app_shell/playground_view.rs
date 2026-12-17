@@ -3420,11 +3420,11 @@ impl MediaShackApp {
         let cur_saved = 100.0 - cur_ratio;
         let cur_size_str = cur_v
             .measured_bytes
-            .map(format_size)
+            .map(format_bytes)
             .unwrap_or_else(|| "—".into());
         let min_size_str = min_v
             .measured_bytes
-            .map(format_size)
+            .map(format_bytes)
             .unwrap_or_else(|| "—".into());
         let max_saved_txt = if max_saved >= 0.0 {
             format!("{:.1}% saved", max_saved)
@@ -3481,7 +3481,7 @@ impl MediaShackApp {
                         .w(px(155.0))
                         .text_right()
                         .text_color(Palette::muted())
-                        .child(format!("100% · {}", format_size(sess.source_bytes))),
+                        .child(format!("100% · {}", format_bytes(sess.source_bytes))),
                 )
                 .into_any_element(),
         );
@@ -3493,7 +3493,7 @@ impl MediaShackApp {
             let is_min = rv.id == min_v.id;
             let is_cur = rv.id == cur_v.id;
             let vid = rv.id.clone();
-            let sz = rv.measured_bytes.map(format_size).unwrap_or_else(|| "—".into());
+            let sz = rv.measured_bytes.map(format_bytes).unwrap_or_else(|| "—".into());
             let saved_lbl = if saved >= 0.0 {
                 format!("(-{:.0}%)", saved)
             } else {
