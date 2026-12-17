@@ -16,20 +16,204 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use media_shack_core::mpv_decoder::MpvFrameDecoder;
 use media_shack_core::playground::{
-    normalize_recipe_for_codec, validate_playground_size,
-    PlaygroundAxis, PlaygroundAxisKind, PlaygroundPresetItem, PlaygroundRunMode,
+    compute_frame_cache_budget_bytes, normalize_recipe_for_codec, system_memory_info,
+    validate_playground_size, PlaygroundAxis, PlaygroundAxisKind, PlaygroundCodecMatrix,
+    PlaygroundFixedSetting, PlaygroundMemoryInfo, PlaygroundPresetItem, PlaygroundRunMode,
     PlaygroundRunRequest, PlaygroundSavedConfig, PlaygroundSavedSettingDraft, PlaygroundSession,
-    PlaygroundSourceInfo, PlaygroundVariant, PlaygroundVariantStatus, PlaygroundCodecMatrix,
-    PlaygroundFixedSetting, RECENT_PLAYGROUND_SESSIONS,
+    PlaygroundSourceInfo, PlaygroundVariant, PlaygroundVariantStatus,
+    DEFAULT_FRAME_CACHE_RAM_PCT, MAX_FRAME_CACHE_RAM_PCT, RECENT_PLAYGROUND_SESSIONS,
 };
+use rayon::prelude::*;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const ORIGINAL_KEY: &str = "__original__";
+const PLAYGROUND_FRAME_FPS: f64 = 8.0;
+const PLAYGROUND_FRAME_STEP_SECS: f64 = 1.0 / PLAYGROUND_FRAME_FPS;
+const PLAYGROUND_DECODE_WORKERS: usize = 6;
+const PLAYGROUND_TILE_MAX_WIDTH: u32 = 480;
+const FRAME_CACHE_RAM_PRESETS: &[(u8, &str)] = &[
+    (0, "Off"),
+    (25, "25%"),
+    (50, "50%"),
+    (75, "75%"),
+];
+
+fn playground_time_slot(secs: f64) -> usize {
+    (secs.max(0.0) * PLAYGROUND_FRAME_FPS).round() as usize
+}
+
+fn playground_slot_secs(slot: usize, duration: f64) -> f64 {
+    let max_t = (duration - 0.02).max(0.0);
+    (slot as f64 * PLAYGROUND_FRAME_STEP_SECS).min(max_t)
+}
+
+fn playground_slot_count(duration: f64) -> usize {
+    ((duration.max(0.1) * PLAYGROUND_FRAME_FPS).ceil() as usize).max(1)
+}
+
+#[derive(Clone)]
+struct CachedFrame {
+    bgra: Arc<image::RgbaImage>,
+    render: Arc<RenderImage>,
+    bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct FrameCacheSnapshot {
+    used_bytes: u64,
+    budget_bytes: u64,
+    frame_count: usize,
+    tile_count: usize,
+    total_slots_per_tile: usize,
+    budget_capped: bool,
+}
+
+struct PlaygroundFrameCache {
+    session_id: String,
+    duration_secs: f64,
+    budget_bytes: u64,
+    used_bytes: u64,
+    budget_capped: bool,
+    tiles: HashMap<String, HashMap<usize, CachedFrame>>,
+    tile_order: Vec<String>,
+}
+
+impl PlaygroundFrameCache {
+    fn new() -> Self {
+        Self {
+            session_id: String::new(),
+            duration_secs: 0.0,
+            budget_bytes: 0,
+            used_bytes: 0,
+            budget_capped: false,
+            tiles: HashMap::new(),
+            tile_order: Vec::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.tiles.clear();
+        self.tile_order.clear();
+        self.used_bytes = 0;
+        self.budget_capped = false;
+    }
+
+    fn reset_for_session(&mut self, session_id: &str, duration_secs: f64, budget_bytes: u64) {
+        if self.session_id != session_id || (self.duration_secs - duration_secs).abs() > 0.05 {
+            self.clear();
+            self.session_id = session_id.to_string();
+            self.duration_secs = duration_secs;
+        }
+        self.set_budget_and_evict(budget_bytes);
+    }
+
+    fn set_budget_and_evict(&mut self, budget_bytes: u64) {
+        self.budget_bytes = budget_bytes;
+        if budget_bytes == 0 {
+            self.clear();
+            return;
+        }
+        self.evict_to_budget();
+    }
+
+    fn evict_to_budget(&mut self) {
+        while self.used_bytes > self.budget_bytes {
+            let evict_idx = self
+                .tile_order
+                .iter()
+                .rposition(|k| k != ORIGINAL_KEY)
+                .or_else(|| if self.tile_order.is_empty() { None } else { Some(self.tile_order.len() - 1) });
+            let Some(idx) = evict_idx else {
+                break;
+            };
+            let key = self.tile_order.remove(idx);
+            if let Some(frames) = self.tiles.remove(&key) {
+                let freed: u64 = frames.values().map(|f| f.bytes).sum();
+                self.used_bytes = self.used_bytes.saturating_sub(freed);
+            }
+        }
+        if self.used_bytes < self.budget_bytes {
+            self.budget_capped = false;
+        }
+    }
+
+    fn get(&self, tile_key: &str, slot: usize) -> Option<(Arc<image::RgbaImage>, Arc<RenderImage>)> {
+        self.tiles
+            .get(tile_key)
+            .and_then(|slots| slots.get(&slot))
+            .map(|f| (f.bgra.clone(), f.render.clone()))
+    }
+
+    fn has_slot(&self, tile_key: &str, slot: usize) -> bool {
+        self.tiles
+            .get(tile_key)
+            .is_some_and(|slots| slots.contains_key(&slot))
+    }
+
+    fn insert_frame(
+        &mut self,
+        tile_key: &str,
+        slot: usize,
+        bgra: Arc<image::RgbaImage>,
+        render: Arc<RenderImage>,
+    ) -> bool {
+        if self.budget_bytes == 0 {
+            return false;
+        }
+        // Each CachedFrame holds both the decoded BGRA buffer and a GPUI RenderImage copy.
+        let frame_bytes = (bgra.as_raw().len() as u64).saturating_mul(2);
+        let existing_bytes = self
+            .tiles
+            .get(tile_key)
+            .and_then(|m| m.get(&slot))
+            .map(|f| f.bytes)
+            .unwrap_or(0);
+        let projected = self
+            .used_bytes
+            .saturating_sub(existing_bytes)
+            .saturating_add(frame_bytes);
+        if projected > self.budget_bytes {
+            self.budget_capped = true;
+            return false;
+        }
+        if !self.tiles.contains_key(tile_key) {
+            self.tile_order.push(tile_key.to_string());
+        }
+        self.tiles.entry(tile_key.to_string()).or_default().insert(
+            slot,
+            CachedFrame {
+                bgra,
+                render,
+                bytes: frame_bytes,
+            },
+        );
+        self.used_bytes = projected;
+        true
+    }
+
+    fn snapshot(&self) -> FrameCacheSnapshot {
+        let frame_count = self.tiles.values().map(|m| m.len()).sum();
+        let total_slots_per_tile = if self.duration_secs > 0.0 {
+            playground_slot_count(self.duration_secs)
+        } else {
+            0
+        };
+        FrameCacheSnapshot {
+            used_bytes: self.used_bytes,
+            budget_bytes: self.budget_bytes,
+            frame_count,
+            tile_count: self.tiles.len(),
+            total_slots_per_tile,
+            budget_capped: self.budget_capped,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::ui) enum PlaygroundGalleryMode {
@@ -364,8 +548,14 @@ pub(in crate::ui) struct PlaygroundUiState {
     pub(in crate::ui) seek_slider: Entity<MediaSlider>,
     pub(in crate::ui) playback_gen: u64,
     pub(in crate::ui) decode_gen: u64,
-    pub(in crate::ui) decoders: Arc<Mutex<HashMap<String, MpvFrameDecoder>>>,
-    pub(in crate::ui) decoded_bgra: HashMap<String, image::RgbaImage>,
+    pub(in crate::ui) frame_cache_ram_pct: u8,
+    pub(in crate::ui) system_memory: PlaygroundMemoryInfo,
+    pub(in crate::ui) frame_cache: Arc<Mutex<PlaygroundFrameCache>>,
+    pub(in crate::ui) preload_cancel: Arc<AtomicBool>,
+    pub(in crate::ui) preload_gen: u64,
+    pub(in crate::ui) preloading: bool,
+    pub(in crate::ui) decoders: Arc<Mutex<HashMap<String, Arc<MpvFrameDecoder>>>>,
+    pub(in crate::ui) decoded_bgra: HashMap<String, Arc<image::RgbaImage>>,
     pub(in crate::ui) output_images: HashMap<String, Arc<RenderImage>>,
     pub(in crate::ui) delta_images: HashMap<String, (Arc<RenderImage>, f64, f64)>,
     pub(in crate::ui) compare_wipe_image: Option<Arc<RenderImage>>,
@@ -452,6 +642,12 @@ impl PlaygroundUiState {
             seek_slider,
             playback_gen: 0,
             decode_gen: 0,
+            frame_cache_ram_pct: DEFAULT_FRAME_CACHE_RAM_PCT,
+            system_memory: system_memory_info(),
+            frame_cache: Arc::new(Mutex::new(PlaygroundFrameCache::new())),
+            preload_cancel: Arc::new(AtomicBool::new(false)),
+            preload_gen: 0,
+            preloading: false,
             decoders: Arc::new(Mutex::new(HashMap::new())),
             decoded_bgra: HashMap::new(),
             output_images: HashMap::new(),
@@ -623,21 +819,35 @@ impl PlaygroundUiState {
         };
         self.delta_images.clear();
         if let Some(orig) = self.decoded_bgra.get(ORIGINAL_KEY) {
-            for (k, frame) in &self.decoded_bgra {
-                if k == ORIGINAL_KEY {
-                    continue;
-                }
-                let delta = compute_frame_delta_bgra(orig, frame, self.delta_gain, mode);
-                self.delta_images.insert(k.clone(), delta);
-            }
+            let gain = self.delta_gain;
+            let pairs: Vec<(&String, &Arc<image::RgbaImage>)> = self
+                .decoded_bgra
+                .iter()
+                .filter(|(k, _)| k.as_str() != ORIGINAL_KEY)
+                .collect();
+            let computed: Vec<(String, (Arc<RenderImage>, f64, f64))> = pairs
+                .par_iter()
+                .map(|(k, frame)| {
+                    (
+                        (*k).clone(),
+                        compute_frame_delta_bgra(orig.as_ref(), frame.as_ref(), gain, mode),
+                    )
+                })
+                .collect();
+            self.delta_images.extend(computed);
         }
         self.compare_wipe_image = None;
         self.compare_delta_image = None;
         if let (Some(ref pa), Some(ref pb)) = (self.pin_a.clone(), self.pin_b.clone()) {
             if let (Some(fa), Some(fb)) = (self.decoded_bgra.get(pa), self.decoded_bgra.get(pb)) {
-                self.compare_wipe_image = Some(composite_wipe_bgra(fa, fb, self.wipe_ratio));
-                self.compare_delta_image =
-                    Some(compute_frame_delta_bgra(fa, fb, self.delta_gain, mode));
+                self.compare_wipe_image =
+                    Some(composite_wipe_bgra(fa.as_ref(), fb.as_ref(), self.wipe_ratio));
+                self.compare_delta_image = Some(compute_frame_delta_bgra(
+                    fa.as_ref(),
+                    fb.as_ref(),
+                    self.delta_gain,
+                    mode,
+                ));
             }
         }
     }
@@ -646,11 +856,18 @@ impl PlaygroundUiState {
         // Output keys (v-0, v-1, …) repeat between clips. Invalidate a
         // previous decode even if the destination clip has no output yet.
         self.decode_gen = self.decode_gen.wrapping_add(1);
+        self.preload_cancel.store(true, Ordering::Relaxed);
+        self.preload_cancel = Arc::new(AtomicBool::new(false));
+        self.preload_gen = self.preload_gen.wrapping_add(1);
+        self.preloading = false;
         self.decoded_bgra.clear();
         self.output_images.clear();
         self.delta_images.clear();
         self.compare_wipe_image = None;
         self.compare_delta_image = None;
+        if let Ok(mut cache) = self.frame_cache.lock() {
+            cache.clear();
+        }
         if let Ok(mut map) = self.decoders.lock() {
             for (_, dec) in map.drain() {
                 dec.release();
@@ -701,6 +918,7 @@ impl MediaShackApp {
             codec_parameterized: pg.codec_parameterized,
             sweep_codecs: pg.sweep_codecs.clone(),
             matrix_drafts,
+            frame_cache_ram_pct: Some(pg.frame_cache_ram_pct),
         };
         let _ = self.backend.playground_save_config(&cfg);
     }
@@ -719,6 +937,9 @@ impl MediaShackApp {
                 }
                 if let Some(dur) = cfg.duration_secs {
                     pg.clip_secs = dur.clamp(1.0, 15.0);
+                }
+                if let Some(ram_pct) = cfg.frame_cache_ram_pct {
+                    pg.frame_cache_ram_pct = ram_pct.min(MAX_FRAME_CACHE_RAM_PCT);
                 }
                 if !cfg.selected_preset_ids.is_empty() {
                     pg.selected_preset_ids = cfg.selected_preset_ids.into_iter().collect();
@@ -812,6 +1033,7 @@ impl MediaShackApp {
                     self.playground_ui.duration = dur;
                     self.playground_ui.current_time = 0.0;
                     self.playground_decode_all_at(0.0, cx);
+                    self.playground_start_preload(cx);
                 }
             }
         }
@@ -984,6 +1206,7 @@ impl MediaShackApp {
             });
             self.playground_ui.session = Some(cached);
             self.playground_decode_all_at(0.0, cx);
+            self.playground_start_preload(cx);
         } else if self
             .playground_ui
             .session
@@ -1289,6 +1512,7 @@ impl MediaShackApp {
                     if should_decode {
                         prev_ready_count = ready_count;
                         app.playground_decode_all_at(app.playground_ui.current_time, cx);
+                        app.playground_start_preload(cx);
                     }
                     if !running {
                         app.playground_ui.polling_session = false;
@@ -1414,20 +1638,21 @@ impl MediaShackApp {
         cx.notify();
     }
 
-    pub(in crate::ui) fn playground_decode_all_at(&mut self, secs: f64, cx: &mut Context<Self>) {
-        let Some(sess) = self.playground_ui.session.as_ref() else {
-            return;
-        };
+    fn playground_collect_active_targets(&self) -> Option<(String, f64, Vec<(String, PathBuf)>)> {
+        let sess = self.playground_ui.session.as_ref()?;
         let mut targets: Vec<(String, PathBuf)> = Vec::new();
         if let Some(ref orig_p) = sess.original_sample_path {
             targets.push((ORIGINAL_KEY.to_string(), PathBuf::from(orig_p)));
         }
-        let (start, end, _) = playground_result_page(self.playground_ui.result_page, sess.variants.len());
+        let (start, end, _) =
+            playground_result_page(self.playground_ui.result_page, sess.variants.len());
         let pg = &self.playground_ui;
         let pinned = [&pg.pin_a, &pg.pin_b].into_iter().filter_map(|pin| {
             let id = pin.as_deref()?;
             let index = id.strip_prefix("v-")?.parse::<usize>().ok()?;
-            sess.variants.get(index).filter(|v| v.id == id && !(start..end).contains(&index))
+            sess.variants
+                .get(index)
+                .filter(|v| v.id == id && !(start..end).contains(&index))
         });
         for v in sess.variants[start..end].iter().chain(pinned) {
             if v.status == PlaygroundVariantStatus::Ready {
@@ -1437,42 +1662,321 @@ impl MediaShackApp {
             }
         }
         if targets.is_empty() {
+            return None;
+        }
+        Some((sess.id.clone(), sess.duration_secs.max(1.0), targets))
+    }
+
+    pub(in crate::ui) fn playground_set_frame_cache_ram_pct(
+        &mut self,
+        pct: u8,
+        cx: &mut Context<Self>,
+    ) {
+        let clamped = pct.min(MAX_FRAME_CACHE_RAM_PCT);
+        self.playground_ui.frame_cache_ram_pct = clamped;
+        self.playground_ui.system_memory = system_memory_info();
+        let budget = compute_frame_cache_budget_bytes(clamped, self.playground_ui.system_memory);
+        if let Ok(mut cache) = self.playground_ui.frame_cache.lock() {
+            cache.set_budget_and_evict(budget);
+        }
+        self.playground_save_config();
+        if clamped == 0 {
+            self.playground_ui
+                .preload_cancel
+                .store(true, Ordering::Relaxed);
+            self.playground_ui.preload_cancel = Arc::new(AtomicBool::new(false));
+            self.playground_ui.preload_gen = self.playground_ui.preload_gen.wrapping_add(1);
+            self.playground_ui.preloading = false;
+        } else {
+            self.playground_start_preload(cx);
+        }
+        cx.notify();
+    }
+
+    pub(in crate::ui) fn playground_clear_ram_cache(&mut self, cx: &mut Context<Self>) {
+        self.playground_ui
+            .preload_cancel
+            .store(true, Ordering::Relaxed);
+        self.playground_ui.preload_cancel = Arc::new(AtomicBool::new(false));
+        self.playground_ui.preload_gen = self.playground_ui.preload_gen.wrapping_add(1);
+        self.playground_ui.preloading = false;
+        if let Ok(mut cache) = self.playground_ui.frame_cache.lock() {
+            cache.clear();
+        }
+        if let Ok(mut map) = self.playground_ui.decoders.lock() {
+            for (_, dec) in map.drain() {
+                dec.release();
+            }
+        }
+        cx.notify();
+    }
+
+    pub(in crate::ui) fn playground_start_preload(&mut self, cx: &mut Context<Self>) {
+        self.playground_ui
+            .preload_cancel
+            .store(true, Ordering::Relaxed);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.playground_ui.preload_cancel = cancel.clone();
+        self.playground_ui.preload_gen = self.playground_ui.preload_gen.wrapping_add(1);
+        let gen = self.playground_ui.preload_gen;
+
+        let ram_pct = self.playground_ui.frame_cache_ram_pct;
+        self.playground_ui.system_memory = system_memory_info();
+        let budget_bytes =
+            compute_frame_cache_budget_bytes(ram_pct, self.playground_ui.system_memory);
+        if ram_pct == 0 || budget_bytes == 0 {
+            if let Ok(mut cache) = self.playground_ui.frame_cache.lock() {
+                cache.set_budget_and_evict(0);
+            }
+            self.playground_ui.preloading = false;
+            cx.notify();
             return;
         }
-        self.playground_ui.decode_gen = self.playground_ui.decode_gen.wrapping_add(1);
-        let gen = self.playground_ui.decode_gen;
-        let decoders = self.playground_ui.decoders.clone();
+
+        let Some((session_id, duration_secs, targets)) = self.playground_collect_active_targets()
+        else {
+            self.playground_ui.preloading = false;
+            return;
+        };
+
+        let frame_cache = self.playground_ui.frame_cache.clone();
+        if let Ok(mut cache) = frame_cache.lock() {
+            cache.reset_for_session(&session_id, duration_secs, budget_bytes);
+        }
+
+        let total_slots = playground_slot_count(duration_secs);
+        let cur_slot = playground_time_slot(self.playground_ui.current_time).min(total_slots - 1);
+        let mut slots: Vec<usize> = Vec::with_capacity(total_slots);
+        for offset in 0..total_slots {
+            slots.push((cur_slot + offset) % total_slots);
+        }
+
+        self.playground_ui.preloading = true;
+        cx.notify();
+
         let backend = self.backend.clone();
+        let worker_count = targets.len().min(PLAYGROUND_DECODE_WORKERS).max(1);
+
+        // Periodic lightweight UI refresh while preloading so the sidebar RAM meter updates live.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let keep_going = this
+                    .update(cx, |app, cx| {
+                        if app.playground_ui.preload_gen != gen || !app.playground_ui.preloading {
+                            return false;
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
 
         cx.spawn(async move |this, cx| {
-            let decoded: Vec<(String, image::RgbaImage)> = cx
+            cx.background_executor()
+                .spawn(async move {
+                    let queue = Mutex::new(VecDeque::from(targets));
+                    let budget_hit = AtomicBool::new(false);
+                    std::thread::scope(|scope| {
+                        for _ in 0..worker_count {
+                            let queue = &queue;
+                            let slots = &slots;
+                            let cancel = &cancel;
+                            let budget_hit = &budget_hit;
+                            let frame_cache = &frame_cache;
+                            let backend = &backend;
+                            scope.spawn(move || loop {
+                                if cancel.load(Ordering::Relaxed)
+                                    || budget_hit.load(Ordering::Relaxed)
+                                {
+                                    break;
+                                }
+                                let item = queue.lock().ok().and_then(|mut q| q.pop_front());
+                                let Some((key, path)) = item else {
+                                    break;
+                                };
+                                let resolved = backend
+                                    .playground
+                                    .resolve_playback_path(&path)
+                                    .unwrap_or(path);
+                                let dec = MpvFrameDecoder::new_playground_pooled(2);
+                                for &slot in slots {
+                                    if cancel.load(Ordering::Relaxed)
+                                        || budget_hit.load(Ordering::Relaxed)
+                                    {
+                                        break;
+                                    }
+                                    let already_cached = frame_cache
+                                        .lock()
+                                        .ok()
+                                        .is_some_and(|c| c.has_slot(&key, slot));
+                                    if already_cached {
+                                        continue;
+                                    }
+                                    let ts = playground_slot_secs(slot, duration_secs);
+                                    if let Ok((img, _)) = dec.decode_frame_bgra_keep_open(
+                                        &resolved,
+                                        ts,
+                                        PLAYGROUND_TILE_MAX_WIDTH,
+                                    ) {
+                                        let rimg = render_image_from_bgra(img.clone());
+                                        let bgra = Arc::new(img);
+                                        let inserted = frame_cache
+                                            .lock()
+                                            .ok()
+                                            .is_some_and(|mut c| {
+                                                c.insert_frame(&key, slot, bgra, rimg)
+                                            });
+                                        if !inserted {
+                                            budget_hit.store(true, Ordering::Relaxed);
+                                            break;
+                                        }
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                dec.release();
+                            });
+                        }
+                    });
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.playground_ui.preload_gen != gen {
+                    return;
+                }
+                app.playground_ui.preloading = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(in crate::ui) fn playground_decode_all_at(&mut self, secs: f64, cx: &mut Context<Self>) {
+        let Some((session_id, duration_secs, targets)) = self.playground_collect_active_targets()
+        else {
+            return;
+        };
+        self.playground_ui.decode_gen = self.playground_ui.decode_gen.wrapping_add(1);
+        let gen = self.playground_ui.decode_gen;
+
+        let slot = playground_time_slot(secs);
+        let ram_pct = self.playground_ui.frame_cache_ram_pct;
+        let budget_bytes =
+            compute_frame_cache_budget_bytes(ram_pct, self.playground_ui.system_memory);
+        let frame_cache = self.playground_ui.frame_cache.clone();
+
+        let mut hits: Vec<(String, Arc<image::RgbaImage>, Arc<RenderImage>)> = Vec::new();
+        let mut misses: Vec<(String, PathBuf)> = Vec::new();
+        if ram_pct > 0 && budget_bytes > 0 {
+            if let Ok(mut cache) = frame_cache.lock() {
+                cache.reset_for_session(&session_id, duration_secs, budget_bytes);
+                for (key, path) in &targets {
+                    if let Some((bgra, rimg)) = cache.get(key, slot) {
+                        hits.push((key.clone(), bgra, rimg));
+                    } else {
+                        misses.push((key.clone(), path.clone()));
+                    }
+                }
+            } else {
+                misses = targets;
+            }
+        } else {
+            misses = targets;
+        }
+
+        if !hits.is_empty() {
+            for (key, bgra, rimg) in hits {
+                self.playground_ui.output_images.insert(key.clone(), rimg);
+                self.playground_ui.decoded_bgra.insert(key, bgra);
+            }
+            if misses.is_empty() {
+                self.playground_ui.recompute_derived_images();
+                cx.notify();
+                return;
+            }
+        }
+
+        let decoders = self.playground_ui.decoders.clone();
+        let backend = self.backend.clone();
+        let cache_on_decode = ram_pct > 0 && budget_bytes > 0;
+        let worker_count = misses.len().min(PLAYGROUND_DECODE_WORKERS).max(1);
+
+        cx.spawn(async move |this, cx| {
+            let decoded: Vec<(String, Arc<image::RgbaImage>, Arc<RenderImage>)> = cx
                 .background_executor()
                 .spawn(async move {
-                    let mut out = Vec::with_capacity(targets.len());
                     if let Ok(mut map) = decoders.lock() {
-                        map.retain(|key, _| targets.iter().any(|(wanted, _)| wanted == key));
-                        for (key, path) in targets {
-                            let resolved = backend
-                                .playground
-                                .resolve_playback_path(&path)
-                                .unwrap_or(path);
-                            let dec = map.entry(key.clone()).or_insert_with(MpvFrameDecoder::new);
-                            if let Ok((img, _)) =
-                                dec.decode_frame_bgra_keep_open(&resolved, secs, 480)
-                            {
-                                out.push((key, img));
-                            }
-                        }
+                        map.retain(|key, _| misses.iter().any(|(wanted, _)| wanted == key));
                     }
-                    out
+                    let queue = Mutex::new(VecDeque::from(misses));
+                    let results: Mutex<Vec<(String, Arc<image::RgbaImage>, Arc<RenderImage>)>> =
+                        Mutex::new(Vec::new());
+                    std::thread::scope(|scope| {
+                        for _ in 0..worker_count {
+                            let queue = &queue;
+                            let results = &results;
+                            let decoders = &decoders;
+                            let backend = &backend;
+                            let frame_cache = &frame_cache;
+                            scope.spawn(move || loop {
+                                let item = queue.lock().ok().and_then(|mut q| q.pop_front());
+                                let Some((key, path)) = item else {
+                                    break;
+                                };
+                                let resolved = backend
+                                    .playground
+                                    .resolve_playback_path(&path)
+                                    .unwrap_or(path);
+                                let dec = {
+                                    let Ok(mut map) = decoders.lock() else {
+                                        continue;
+                                    };
+                                    map.entry(key.clone())
+                                        .or_insert_with(|| {
+                                            Arc::new(MpvFrameDecoder::new_playground_pooled(2))
+                                        })
+                                        .clone()
+                                };
+                                if let Ok((img, _)) = dec.decode_frame_bgra_keep_open(
+                                    &resolved,
+                                    secs,
+                                    PLAYGROUND_TILE_MAX_WIDTH,
+                                ) {
+                                    let rimg = render_image_from_bgra(img.clone());
+                                    let bgra = Arc::new(img);
+                                    if cache_on_decode {
+                                        if let Ok(mut cache) = frame_cache.lock() {
+                                            let _ = cache.insert_frame(
+                                                &key,
+                                                slot,
+                                                bgra.clone(),
+                                                rimg.clone(),
+                                            );
+                                        }
+                                    }
+                                    if let Ok(mut out) = results.lock() {
+                                        out.push((key, bgra, rimg));
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    results.into_inner().unwrap_or_default()
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 if app.playground_ui.decode_gen != gen {
                     return;
                 }
-                for (key, bgra) in decoded {
-                    let rimg = render_image_from_bgra(bgra.clone());
+                for (key, bgra, rimg) in decoded {
                     app.playground_ui.output_images.insert(key.clone(), rimg);
                     app.playground_ui.decoded_bgra.insert(key, bgra);
                 }
@@ -1517,7 +2021,7 @@ impl MediaShackApp {
     pub(in crate::ui) fn render_playground_setup_panel(
         &self,
         el: Stateful<Div>,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let named_presets = self
             .meta
@@ -1530,6 +2034,69 @@ impl MediaShackApp {
             .as_ref()
             .map(|s| s.variants.len())
             .unwrap_or_else(|| self.playground_ui.planned_count(named_presets));
+
+        let pg = &self.playground_ui;
+        let ram_pct = pg.frame_cache_ram_pct;
+        let mem = pg.system_memory;
+        let snap = pg
+            .frame_cache
+            .lock()
+            .map(|c| c.snapshot())
+            .unwrap_or_default();
+        let effective_budget = if snap.budget_bytes > 0 {
+            snap.budget_bytes
+        } else {
+            compute_frame_cache_budget_bytes(ram_pct, mem)
+        };
+        let fill_ratio = if effective_budget > 0 {
+            (snap.used_bytes as f32 / effective_budget as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let (status_label, status_color) = if ram_pct == 0 {
+            ("Off", Palette::muted())
+        } else if pg.preloading {
+            ("Caching…", Palette::accent_text())
+        } else if snap.budget_capped {
+            ("Budget Cap", Palette::accent_text())
+        } else if snap.frame_count > 0 {
+            ("Cached", Palette::ok())
+        } else {
+            ("Idle", Palette::muted())
+        };
+        let can_clear_ram = snap.used_bytes > 0 || pg.preloading;
+        let usage_text = if ram_pct == 0 {
+            "Frame cache disabled — frames decode on demand across parallel workers.".to_string()
+        } else if effective_budget > 0 {
+            format!(
+                "{} / {} ({} frames across {} tiles)",
+                format_bytes(snap.used_bytes),
+                format_bytes(effective_budget),
+                snap.frame_count,
+                snap.tile_count,
+            )
+        } else {
+            "No available RAM budget detected.".to_string()
+        };
+        let detail_text = if mem.total_bytes > 0 {
+            if snap.total_slots_per_tile > 0 && ram_pct > 0 {
+                format!(
+                    "System RAM: {} total, {} available · {} slots/clip @ 8 fps",
+                    format_bytes(mem.total_bytes),
+                    format_bytes(mem.available_bytes),
+                    snap.total_slots_per_tile,
+                )
+            } else {
+                format!(
+                    "System RAM: {} total, {} available · capped by free RAM",
+                    format_bytes(mem.total_bytes),
+                    format_bytes(mem.available_bytes),
+                )
+            }
+        } else {
+            "Bounded by available system memory.".to_string()
+        };
+
         el.child(
             div()
                 .flex()
@@ -1564,6 +2131,122 @@ impl MediaShackApp {
                         .text_xs()
                         .text_color(Palette::muted())
                         .child("Use Play All to step all gallery outputs or live deltas simultaneously, drag the progress bar to scrub every tile together, and Pin A / Pin B for 2-video comparison."),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .p(px(12.0))
+                .rounded(px(10.0))
+                .bg(Palette::surface())
+                .border_1()
+                .border_color(Palette::border())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(Palette::text())
+                                .child(lucide_icon(
+                                    IconName::Layers,
+                                    13.0,
+                                    Palette::accent_text(),
+                                ))
+                                .child("Frame Cache (RAM)"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(status_color)
+                                .child(status_label),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(4.0))
+                        .children(FRAME_CACHE_RAM_PRESETS.iter().map(|&(pct, label)| {
+                            let active = ram_pct == pct;
+                            choice_pill(
+                                SharedString::from(format!("pg-ram-pct-{pct}")),
+                                label,
+                                active,
+                                cx.listener(move |app, _, _, cx| {
+                                    app.playground_set_frame_cache_ram_pct(pct, cx);
+                                }),
+                            )
+                        })),
+                )
+                .when(ram_pct > 0, |card| {
+                    card.child(
+                        div()
+                            .w_full()
+                            .h(px(5.0))
+                            .rounded(px(3.0))
+                            .bg(Palette::canvas())
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(fill_ratio))
+                                    .bg(Palette::accent()),
+                            ),
+                    )
+                })
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(Palette::text())
+                        .child(usage_text),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(Palette::muted())
+                        .child(detail_text),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .child(
+                            div()
+                                .id("pg-clear-ram-cache")
+                                .px(px(8.0))
+                                .py(px(4.0))
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(Palette::border())
+                                .bg(Palette::surface_elevated())
+                                .text_xs()
+                                .text_color(if can_clear_ram {
+                                    Palette::text()
+                                } else {
+                                    Palette::muted()
+                                })
+                                .when(can_clear_ram, |btn| {
+                                    btn.cursor_pointer()
+                                        .hover(|s| s.bg(Palette::hover_bg()))
+                                        .on_click(cx.listener(|app, _, _, cx| {
+                                            app.playground_clear_ram_cache(cx);
+                                        }))
+                                })
+                                .when(!can_clear_ram, |btn| btn.opacity(0.5))
+                                .child("Clear RAM"),
+                        ),
                 ),
         )
     }
@@ -4150,11 +4833,11 @@ impl MediaShackApp {
         div().flex().flex_col().gap(px(8.0))
             .when(pages > 1, |el| el.child(div().flex().items_center().gap(px(8.0))
                 .child(choice_pill("pg-results-prev", "Previous", false, cx.listener(move |app,_,_,cx| {
-                    if page > 0 { app.playground_ui.result_page = page - 1; app.playground_seek_to(app.playground_ui.current_time,cx); }
+                    if page > 0 { app.playground_ui.result_page = page - 1; app.playground_seek_to(app.playground_ui.current_time,cx); app.playground_start_preload(cx); }
                 })))
                 .child(format!("Results page {} of {pages}",page+1))
                 .child(choice_pill("pg-results-next", "Next", false, cx.listener(move |app,_,_,cx| {
-                    if page + 1 < pages { app.playground_ui.result_page = page + 1; app.playground_seek_to(app.playground_ui.current_time,cx); }
+                    if page + 1 < pages { app.playground_ui.result_page = page + 1; app.playground_seek_to(app.playground_ui.current_time,cx); app.playground_start_preload(cx); }
                 })))))
             .child(div().flex().flex_wrap().gap(px(10.0)).children(cards))
     }

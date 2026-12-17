@@ -271,6 +271,14 @@ impl Drop for MpvInstance {
 
 impl MpvInstance {
     fn open(no_audio: bool, disable_cache: bool) -> Result<(Self, String), (Option<String>, String)> {
+        Self::open_with_options(no_audio, disable_cache, 0)
+    }
+
+    fn open_with_options(
+        no_audio: bool,
+        disable_cache: bool,
+        lavc_threads: u32,
+    ) -> Result<(Self, String), (Option<String>, String)> {
         let api = load_mpv_api()?;
         let found_path = Some(api.library_path.clone());
         unsafe {
@@ -314,6 +322,19 @@ impl MpvInstance {
                 ] {
                     set_opt(key, val);
                 }
+            } else if no_audio {
+                for (key, val) in [
+                    ("cache", "yes"),
+                    ("demuxer-max-bytes", "64MiB"),
+                    ("demuxer-max-back-bytes", "32MiB"),
+                    ("hr-seek", "yes"),
+                ] {
+                    set_opt(key, val);
+                }
+            }
+            if lavc_threads > 0 {
+                let t = lavc_threads.to_string();
+                set_opt("vd-lavc-threads", &t);
             }
 
             let rc = (api.initialize)(handle);
@@ -474,8 +495,9 @@ struct DecoderCore {
 }
 
 impl DecoderCore {
-    fn open() -> Result<Self, String> {
-        let (mpv, _) = MpvInstance::open(true, true).map_err(|(_, e)| e)?;
+    fn open_with_options(disable_cache: bool, lavc_threads: u32) -> Result<Self, String> {
+        let (mpv, _) =
+            MpvInstance::open_with_options(true, disable_cache, lavc_threads).map_err(|(_, e)| e)?;
         Ok(Self {
             mpv,
             pixels: Vec::new(),
@@ -567,12 +589,12 @@ impl DecoderCore {
                         let cur_ts = self.mpv.property_double("time-pos").unwrap_or(-1.0);
                         if (cur_ts - target_ts).abs() < 0.08 {
                             let since = *settled_at.get_or_insert_with(Instant::now);
-                            if since.elapsed() >= Duration::from_millis(60) {
+                            if since.elapsed() >= Duration::from_millis(40) {
                                 break;
                             }
                         }
                     }
-                    std::thread::sleep(Duration::from_millis(6));
+                    std::thread::sleep(Duration::from_millis(2));
                 }
             }
         } else {
@@ -612,7 +634,7 @@ impl DecoderCore {
                 {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(8));
+                std::thread::sleep(Duration::from_millis(4));
             }
             if !got_frame {
                 self.stop_and_wait_idle();
@@ -901,7 +923,11 @@ impl MpvPlaybackEngine {
 
 /// Lazy, reusable in-process decoder. Its libmpv instance is created on demand
 /// and destroyed immediately when `release()` is called.
-pub struct MpvFrameDecoder(Mutex<Option<DecoderCore>>);
+pub struct MpvFrameDecoder {
+    core: Mutex<Option<DecoderCore>>,
+    disable_cache: bool,
+    lavc_threads: u32,
+}
 impl Default for MpvFrameDecoder {
     fn default() -> Self {
         Self::new()
@@ -1012,8 +1038,24 @@ impl MpvFramePairDecoder {
 
 impl MpvFrameDecoder {
     pub fn new() -> Self {
-        Self(Mutex::new(None))
+        Self {
+            core: Mutex::new(None),
+            disable_cache: true,
+            lavc_threads: 0,
+        }
     }
+
+    /// Pooled decoder configured for completed short Playground clips:
+    /// enables libmpv's in-memory demuxer cache and bounds per-instance lavc threads
+    /// so multiple decoder workers can run concurrently without thread oversubscription.
+    pub fn new_playground_pooled(lavc_threads: u32) -> Self {
+        Self {
+            core: Mutex::new(None),
+            disable_cache: false,
+            lavc_threads,
+        }
+    }
+
     /// Decodes a single RGBA frame and stops playback immediately (used by one-shot callers).
     pub fn decode_frame_at(
         &self,
@@ -1021,9 +1063,12 @@ impl MpvFrameDecoder {
         secs: f64,
         max_width: u32,
     ) -> Result<(RgbaImage, f64), String> {
-        let mut guard = self.0.lock().map_err(|_| "mpv decoder lock poisoned")?;
+        let mut guard = self.core.lock().map_err(|_| "mpv decoder lock poisoned")?;
         if guard.is_none() {
-            *guard = Some(DecoderCore::open()?);
+            *guard = Some(DecoderCore::open_with_options(
+                self.disable_cache,
+                self.lavc_threads,
+            )?);
         }
         guard
             .as_mut()
@@ -1036,9 +1081,12 @@ impl MpvFrameDecoder {
         secs: f64,
         max_width: u32,
     ) -> Result<(RgbaImage, f64), String> {
-        let mut guard = self.0.lock().map_err(|_| "mpv decoder lock poisoned")?;
+        let mut guard = self.core.lock().map_err(|_| "mpv decoder lock poisoned")?;
         if guard.is_none() {
-            *guard = Some(DecoderCore::open()?);
+            *guard = Some(DecoderCore::open_with_options(
+                self.disable_cache,
+                self.lavc_threads,
+            )?);
         }
         guard
             .as_mut()
@@ -1053,9 +1101,12 @@ impl MpvFrameDecoder {
         secs: f64,
         max_width: u32,
     ) -> Result<(RgbaImage, f64), String> {
-        let mut guard = self.0.lock().map_err(|_| "mpv decoder lock poisoned")?;
+        let mut guard = self.core.lock().map_err(|_| "mpv decoder lock poisoned")?;
         if guard.is_none() {
-            *guard = Some(DecoderCore::open()?);
+            *guard = Some(DecoderCore::open_with_options(
+                self.disable_cache,
+                self.lavc_threads,
+            )?);
         }
         guard
             .as_mut()
@@ -1069,9 +1120,12 @@ impl MpvFrameDecoder {
         secs: f64,
         max_width: u32,
     ) -> Result<(RgbaImage, f64), String> {
-        let mut guard = self.0.lock().map_err(|_| "mpv decoder lock poisoned")?;
+        let mut guard = self.core.lock().map_err(|_| "mpv decoder lock poisoned")?;
         if guard.is_none() {
-            *guard = Some(DecoderCore::open()?);
+            *guard = Some(DecoderCore::open_with_options(
+                self.disable_cache,
+                self.lavc_threads,
+            )?);
         }
         guard
             .as_mut()
@@ -1079,14 +1133,14 @@ impl MpvFrameDecoder {
             .decode_internal(path, secs, max_width, false, true)
     }
     pub fn set_paused(&self, paused: bool) {
-        if let Ok(guard) = self.0.lock() {
+        if let Ok(guard) = self.core.lock() {
             if let Some(core) = guard.as_ref() {
                 core.set_paused(paused);
             }
         }
     }
     pub fn seek_exact(&self, secs: f64) {
-        if let Ok(mut guard) = self.0.lock() {
+        if let Ok(mut guard) = self.core.lock() {
             if let Some(core) = guard.as_mut() {
                 core.seek_exact(secs);
             }
@@ -1097,19 +1151,22 @@ impl MpvFrameDecoder {
         max_width: u32,
         force_render: bool,
     ) -> Result<MpvPlaybackPoll, String> {
-        let mut guard = self.0.lock().map_err(|_| "mpv decoder lock poisoned")?;
+        let mut guard = self.core.lock().map_err(|_| "mpv decoder lock poisoned")?;
         let core = guard.as_mut().ok_or("libmpv decoder is not open")?;
         core.poll_playback_frame_bgra(max_width, force_render)
     }
     pub fn available(&self) -> Result<(), String> {
-        let mut guard = self.0.lock().map_err(|_| "mpv decoder lock poisoned")?;
+        let mut guard = self.core.lock().map_err(|_| "mpv decoder lock poisoned")?;
         if guard.is_none() {
-            *guard = Some(DecoderCore::open()?);
+            *guard = Some(DecoderCore::open_with_options(
+                self.disable_cache,
+                self.lavc_threads,
+            )?);
         }
         Ok(())
     }
     pub fn release(&self) {
-        if let Ok(mut guard) = self.0.lock() {
+        if let Ok(mut guard) = self.core.lock() {
             *guard = None;
         }
     }

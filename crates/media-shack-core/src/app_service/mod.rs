@@ -169,6 +169,18 @@ impl AppService {
         &self,
         config: &crate::playground::PlaygroundSavedConfig,
     ) -> Result<(), String> {
+        if config.frame_cache_ram_pct.is_none() {
+            if let Ok(existing) = self.playground_get_config() {
+                if existing.frame_cache_ram_pct.is_some() {
+                    let mut merged = config.clone();
+                    merged.frame_cache_ram_pct = existing.frame_cache_ram_pct;
+                    return self
+                        .scheduler
+                        .db
+                        .set_workspace_json("ws_playground_config", &merged);
+                }
+            }
+        }
         self.scheduler
             .db
             .set_workspace_json("ws_playground_config", config)

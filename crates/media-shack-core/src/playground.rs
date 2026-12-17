@@ -214,6 +214,160 @@ pub struct PlaygroundSavedSettingDraft {
     pub values: Vec<String>,
 }
 
+pub const DEFAULT_FRAME_CACHE_RAM_PCT: u8 = 50;
+pub const MAX_FRAME_CACHE_RAM_PCT: u8 = 80;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaygroundMemoryInfo {
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+}
+
+/// Queries physical total RAM and currently available RAM without adding external crates.
+pub fn system_memory_info() -> PlaygroundMemoryInfo {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CStr;
+        let mut total_bytes: u64 = 0;
+        let mut size = std::mem::size_of::<u64>();
+        let name = CStr::from_bytes_with_nul(b"hw.memsize\0").expect("valid cstr");
+        let rc = unsafe {
+            libc::sysctlbyname(
+                name.as_ptr(),
+                (&mut total_bytes as *mut u64).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 {
+            total_bytes = 0;
+        }
+
+        let mut available_bytes: u64 = 0;
+        unsafe {
+            let mut vm_stat: libc::vm_statistics64 = std::mem::zeroed();
+            let mut count = (std::mem::size_of::<libc::vm_statistics64>()
+                / std::mem::size_of::<libc::natural_t>())
+                as libc::mach_msg_type_number_t;
+            #[allow(deprecated)]
+            let host = libc::mach_host_self();
+            if libc::host_statistics64(
+                host,
+                libc::HOST_VM_INFO64,
+                (&mut vm_stat as *mut libc::vm_statistics64).cast(),
+                &mut count,
+            ) == libc::KERN_SUCCESS
+            {
+                let page_size = libc::sysconf(libc::_SC_PAGESIZE).max(4096) as u64;
+                let reclaimable_pages = (vm_stat.free_count as u64)
+                    .saturating_add(vm_stat.inactive_count as u64)
+                    .saturating_add(vm_stat.speculative_count as u64);
+                available_bytes = reclaimable_pages.saturating_mul(page_size);
+            }
+        }
+        if available_bytes == 0 && total_bytes > 0 {
+            available_bytes = total_bytes / 2;
+        }
+        return PlaygroundMemoryInfo {
+            total_bytes,
+            available_bytes: available_bytes.min(total_bytes),
+        };
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        #[repr(C)]
+        struct MemoryStatusEx {
+            dw_length: u32,
+            dw_memory_load: u32,
+            ull_total_phys: u64,
+            ull_avail_phys: u64,
+            ull_total_page_file: u64,
+            ull_avail_page_file: u64,
+            ull_total_virtual: u64,
+            ull_avail_virtual: u64,
+            ull_avail_extended_virtual: u64,
+        }
+        extern "system" {
+            fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+        }
+        let mut status = MemoryStatusEx {
+            dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+            dw_memory_load: 0,
+            ull_total_phys: 0,
+            ull_avail_phys: 0,
+            ull_total_page_file: 0,
+            ull_avail_page_file: 0,
+            ull_total_virtual: 0,
+            ull_avail_virtual: 0,
+            ull_avail_extended_virtual: 0,
+        };
+        if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 {
+            return PlaygroundMemoryInfo {
+                total_bytes: status.ull_total_phys,
+                available_bytes: status.ull_avail_phys.min(status.ull_total_phys),
+            };
+        }
+        return PlaygroundMemoryInfo::default();
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
+            let mut total_kb: u64 = 0;
+            let mut avail_kb: u64 = 0;
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix("MemTotal:") {
+                    total_kb = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(0);
+                } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                    avail_kb = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(0);
+                }
+            }
+            let total_bytes = total_kb.saturating_mul(1024);
+            let available_bytes = if avail_kb > 0 {
+                avail_kb.saturating_mul(1024).min(total_bytes)
+            } else {
+                total_bytes / 2
+            };
+            return PlaygroundMemoryInfo {
+                total_bytes,
+                available_bytes,
+            };
+        }
+        return PlaygroundMemoryInfo::default();
+    }
+
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        PlaygroundMemoryInfo::default()
+    }
+}
+
+/// Computes the effective Playground RAM frame-cache byte budget:
+/// `min(ram_pct% of total RAM, 85% of currently available RAM)` so the cache uses
+/// available memory up to the user's cap without pushing the OS into swap.
+pub fn compute_frame_cache_budget_bytes(ram_pct: u8, mem: PlaygroundMemoryInfo) -> u64 {
+    if ram_pct == 0 || mem.total_bytes == 0 {
+        return 0;
+    }
+    let clamped_pct = ram_pct.min(MAX_FRAME_CACHE_RAM_PCT) as u64;
+    let total_cap = mem.total_bytes.saturating_mul(clamped_pct) / 100;
+    if mem.available_bytes == 0 {
+        return total_cap;
+    }
+    let avail_cap = mem.available_bytes.saturating_mul(85) / 100;
+    total_cap.min(avail_cap)
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PlaygroundSavedConfig {
     #[serde(default)]
@@ -239,6 +393,10 @@ pub struct PlaygroundSavedConfig {
         String,
         std::collections::HashMap<String, PlaygroundSavedSettingDraft>,
     >,
+    /// Percentage of total system RAM allowed for Playground's decoded frame cache
+    /// (`None` => default 50%, `Some(0)` => disabled).
+    #[serde(default)]
+    pub frame_cache_ram_pct: Option<u8>,
 }
 
 /// Normalize an `EncodeRecipe` so codec-specific fields (CRF range, effort, grain/denoise)
