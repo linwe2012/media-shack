@@ -921,7 +921,7 @@ impl MediaShackApp {
                             item.reason.as_deref().unwrap_or("Blocked")
                         };
                         div()
-                            .id(("org-trash-file", i))
+                            .id(ElementId::Name(format!("org-trash-file:{}", item.path).into()))
                             .px(px(6.0))
                             .py(px(3.0))
                             .text_color(if item.eligible { Palette::text() } else { Palette::warn() })
@@ -1341,7 +1341,7 @@ impl MediaShackApp {
                         .child(format!("Skipped {} files while suggesting tags", skipped.len()))
                         .children(page.controls)
                         .children(page.rows.map(|i| {
-                            div().id(("tag-skip", i)).truncate()
+                            div().id(ElementId::Name(format!("tag-skip:{}", skipped[i]).into())).truncate()
                                 .tooltip(crate::ui::app_shell::shell_tooltip(skipped[i].clone()))
                                 .child(skipped[i].clone())
                         })),

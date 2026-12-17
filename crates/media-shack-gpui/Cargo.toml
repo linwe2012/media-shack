@@ -1,6 +1,6 @@
 [package]
 name = "media-shack-gpui"
-version = "0.6.44"
+version = "0.6.45"
 description = "Media Shack (GPUI) — native GPU-accelerated local video archiving, triage, and repair desktop app"
 authors = ["Media Shack Contributors"]
 edition = "2021"
@@ -10,6 +10,7 @@ default-run = "media-shack-gpui"
 [features]
 stress-tools = []
 queue-benchmark = ["gpui-kit/test-support"]
+driver = ["gpui-kit/driver"]
 
 [dependencies]
 media-shack-core = { path = "../media-shack-core" }
@@ -38,3 +39,6 @@ windows = { version = "0.58", features = [
 
 [target.'cfg(target_os = "windows")'.build-dependencies]
 tauri-winres = "0.3"
+
+[dev-dependencies]
+gpui-kit = { version = "1.0", features = ["test-support"] }

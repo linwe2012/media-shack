@@ -16,6 +16,8 @@ pub fn lucide_icon(name: IconName, sz: f32, color: Rgba) -> Icon {
 pub fn toolbar_control_btn(id: impl Into<ElementId>, active: bool) -> Stateful<Div> {
     div()
         .id(id)
+        .role(Role::Button)
+        .aria_toggled(active.into())
         .flex()
         .items_center()
         .justify_center()
@@ -62,9 +64,12 @@ pub fn modal_btn_when(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let id = id.into();
+    let label: SharedString = label.into();
     let button = div()
         .id(id.clone())
         .debug_selector(|| id.to_string())
+        .role(Role::Button)
+        .aria_label(label.clone())
         .flex_shrink_0()
         .whitespace_nowrap()
         .px(px(12.0))
@@ -88,7 +93,7 @@ pub fn modal_btn_when(
         } else {
             Palette::text()
         })
-        .child(label.into());
+        .child(label);
     if let Some(reason) = disabled_reason {
         return button
             .opacity(0.55)
@@ -107,8 +112,11 @@ pub fn detail_pill_btn(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let id = id.into();
+    let label: SharedString = label.into();
     let button = div()
         .id(id.clone())
+        .role(Role::Button)
+        .aria_label(label.clone())
         .flex()
         .items_center()
         .gap(px(4.0))
@@ -145,7 +153,7 @@ pub fn detail_pill_btn(
                 Palette::muted()
             },
         ))
-        .child(label.into());
+        .child(label);
     super::motion::PressFeedback(id, button)
 }
 
@@ -176,6 +184,8 @@ pub fn add_media_segmented_group(
         .child(
             div()
                 .id(files_id)
+                .role(Role::Button)
+                .aria_label("Add Files")
                 .flex()
                 .items_center()
                 .gap(px(5.0))
@@ -194,6 +204,8 @@ pub fn add_media_segmented_group(
         .child(
             div()
                 .id(folder_id)
+                .role(Role::Button)
+                .aria_label("Add Folder")
                 .flex()
                 .items_center()
                 .gap(px(5.0))

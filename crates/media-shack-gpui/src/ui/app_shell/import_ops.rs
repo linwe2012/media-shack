@@ -1505,7 +1505,7 @@ impl MediaShackApp {
                             let checked = state.selected_paths.contains(&item.source_path);
                             let sp = item.source_path.clone();
                             div()
-                                .id(("staged-imp-row", i))
+                                .id(ElementId::Name(format!("staged-imp-row:{sp}").into()))
                                 .tooltip(shell_tooltip(sp.clone()))
                                 .flex_shrink_0()
                                 .flex()

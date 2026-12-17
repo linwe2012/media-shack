@@ -72,7 +72,10 @@ pub fn seg_option(
     flex_fill: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    seg_option_base(id, active, flex_fill, on_click).child(label.into())
+    let label: SharedString = label.into();
+    seg_option_base(id, active, flex_fill, on_click)
+        .aria_label(label.clone())
+        .child(label)
 }
 
 /// Shared pressed/hover/focus treatment for labeled and icon+label options.
@@ -84,6 +87,8 @@ pub fn seg_option_base(
 ) -> Stateful<Div> {
     let mut d = div()
         .id(id)
+        .role(Role::Button)
+        .aria_toggled(active.into())
         .py(px(4.0))
         .rounded(px(5.0))
         .flex()

@@ -72,6 +72,8 @@ pub fn checkbox(
 ) -> Stateful<Div> {
     div()
         .id(id)
+        .role(Role::CheckBox)
+        .aria_toggled(checked.into())
         .w(px(15.0))
         .h(px(15.0))
         .rounded(px(4.0))
@@ -106,9 +108,13 @@ pub fn choice_pill(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let id = id.into();
+    let label: SharedString = label.into();
     div()
         .id(id.clone())
         .debug_selector(|| id.to_string())
+        .role(Role::Button)
+        .aria_label(label.clone())
+        .aria_toggled(active.into())
         .px(px(10.0))
         .py(px(4.0))
         .rounded(px(9.0))
@@ -133,7 +139,7 @@ pub fn choice_pill(
             el.hover(|s| s.bg(Palette::hover_bg()).text_color(Palette::text()))
         })
         .on_click(on_click)
-        .child(label.into())
+        .child(label)
 }
 
 /// Bordered toggle chip used for boolean option toggles (e.g. Repair options).

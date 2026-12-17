@@ -12,3 +12,6 @@ pub mod taskbar_progress;
 pub mod tasks_view;
 pub mod theme;
 pub mod typography;
+
+#[cfg(test)]
+mod gpui_integration_tests;

@@ -75,6 +75,11 @@ impl MediaSlider {
         self.dragging.get()
     }
 
+    #[cfg(test)]
+    pub fn value(&self) -> f32 {
+        self.value
+    }
+
     pub fn set_value(&mut self, value: f32, cx: &mut Context<Self>) {
         let clamped = value.clamp(self.min, self.max);
         if (self.value - clamped).abs() > f32::EPSILON {
