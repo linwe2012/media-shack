@@ -91,6 +91,17 @@ fn headless_root_and_shared_components_render_cleanly(cx: &mut TestAppContext) {
     let slider_val = vcx.read(|cx| harness.read(cx).slider.read(cx).value());
     assert!((slider_val - 100.0).abs() < 0.01);
 
+    // Verify programmatic set_value clamps below minimum and within range.
+    vcx.update(|_window, cx| {
+        harness.read(cx).slider.update(cx, |s, cx| s.set_value(-25.0, cx));
+    });
+    assert!((vcx.read(|cx| harness.read(cx).slider.read(cx).value()) - 0.0).abs() < 0.01);
+
+    vcx.update(|_window, cx| {
+        harness.read(cx).slider.update(cx, |s, cx| s.set_value(42.5, cx));
+    });
+    assert!((vcx.read(|cx| harness.read(cx).slider.read(cx).value()) - 42.5).abs() < 0.01);
+
     // Mount inside gpui_kit::component::Root as production main.rs does.
     let _root_win = cx.add_window(|window, cx| {
         let view = cx.new(ComponentHarness::new);

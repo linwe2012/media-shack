@@ -36,9 +36,6 @@ opt-level = 3
 [profile.dev.package.gpui_platform]
 opt-level = 3
 
-[profile.dev.package.rustybuzz]
-opt-level = 3
-
 [profile.dev.package.taffy]
 opt-level = 3
 

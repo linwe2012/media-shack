@@ -146,6 +146,8 @@ pub struct PreviewCompareState {
     sample_poll_task: Option<Task<()>>,
     live_seek_task: Option<Task<()>>,
     sample_fetch_task: Option<Task<()>>,
+    play_loop_task: Option<Task<()>>,
+    live_loop_task: Option<Task<()>>,
 }
 
 impl Default for PreviewCompareState {
@@ -184,11 +186,13 @@ impl Default for PreviewCompareState {
             sample_poll_task: None,
             live_seek_task: None,
             sample_fetch_task: None,
+            play_loop_task: None,
+            live_loop_task: None,
         }
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct InlinePreviewCompareState {
     pub job_id: Option<String>,
     pub job_status: Option<JobStatus>,
@@ -209,6 +213,8 @@ pub struct InlinePreviewCompareState {
     pub error: Option<String>,
     pub gen: u64,
     pub live_session_id: u64,
+    fetch_task: Option<Task<()>>,
+    live_loop_task: Option<Task<()>>,
 }
 
 impl Default for InlinePreviewCompareState {
@@ -233,6 +239,8 @@ impl Default for InlinePreviewCompareState {
             error: None,
             gen: 0,
             live_session_id: 0,
+            fetch_task: None,
+            live_loop_task: None,
         }
     }
 }
@@ -386,6 +394,8 @@ impl MediaShackApp {
             error: None,
             gen: next_gen,
             live_session_id: 0,
+            fetch_task: None,
+            live_loop_task: None,
         };
         self.sync_inline_compare_slider(cx);
     }
@@ -411,7 +421,7 @@ impl MediaShackApp {
             return;
         }
         let backend = self.backend.clone();
-        cx.spawn(async move |this, cx| {
+        self.preview.inline_compare.fetch_task = Some(cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
@@ -441,8 +451,7 @@ impl MediaShackApp {
                 }
                 cx.notify();
             });
-        })
-        .detach();
+        }));
     }
 
     fn start_inline_live_delta_loop(&mut self, job_id: &str, cx: &mut Context<Self>) {
@@ -459,7 +468,7 @@ impl MediaShackApp {
         self.preview.inline_compare.gen = gen;
         let jid_owned = job_id.to_string();
         let backend = self.backend.clone();
-        cx.spawn(async move |this, cx| loop {
+        self.preview.inline_compare.live_loop_task = Some(cx.spawn(async move |this, cx| loop {
             cx.background_executor()
                 .timer(Duration::from_millis(750))
                 .await;
@@ -535,8 +544,7 @@ impl MediaShackApp {
                 backend.stop_live_preview_if_session(session_id);
                 break;
             }
-        })
-        .detach();
+        }));
     }
 
     pub(super) fn render_inline_delta_mode_bar(
@@ -1111,6 +1119,8 @@ impl MediaShackApp {
             sample_poll_task: None,
             live_seek_task: None,
             sample_fetch_task: None,
+            play_loop_task: None,
+            live_loop_task: None,
         };
         if cs.encoded_path.is_none() && !cs.live_mode {
             if let Some(ref s) = cs.sample_state {
@@ -1143,6 +1153,7 @@ impl MediaShackApp {
     }
 
     fn stop_compare_playback(&mut self) {
+        self.preview.compare_state.play_loop_task = None;
         if self.preview.compare_state.playing {
             self.preview.compare_state.playing = false;
             self.preview.compare_state.play_gen = self.preview.compare_state.play_gen.wrapping_add(1);
@@ -1166,7 +1177,7 @@ impl MediaShackApp {
         self.backend.set_compare_pair_playing(true);
 
         let backend = self.backend.clone();
-        cx.spawn(async move |this, cx| loop {
+        self.preview.compare_state.play_loop_task = Some(cx.spawn(async move |this, cx| loop {
             cx.background_executor()
                 .timer(Duration::from_millis(33))
                 .await;
@@ -1275,8 +1286,7 @@ impl MediaShackApp {
                     });
                 }
             }
-        })
-        .detach();
+        }));
     }
 
     fn request_or_refresh_sample(&mut self, job: &JobRecord, cx: &mut Context<Self>) {
@@ -1351,6 +1361,8 @@ impl MediaShackApp {
         self.preview.compare_state.sample_poll_task = None;
         self.preview.compare_state.live_seek_task = None;
         self.preview.compare_state.sample_fetch_task = None;
+        self.preview.compare_state.play_loop_task = None;
+        self.preview.compare_state.live_loop_task = None;
         self.preview.compare_state.reads = FrameReads::default();
         self.preview.compare_state.loading = false;
         self.preview.compare_state.poll_gen = self.preview.compare_state.poll_gen.wrapping_add(1);
@@ -1381,7 +1393,7 @@ impl MediaShackApp {
         self.preview.compare_state.loading = false;
         let jid_owned = job_id.to_string();
         let backend = self.backend.clone();
-        cx.spawn(async move |this, cx| loop {
+        self.preview.compare_state.live_loop_task = Some(cx.spawn(async move |this, cx| loop {
             cx.background_executor()
                 .timer(Duration::from_millis(350))
                 .await;
@@ -1457,8 +1469,7 @@ impl MediaShackApp {
                 backend.stop_live_preview_if_session(session_id);
                 break;
             }
-        })
-        .detach();
+        }));
     }
 
     fn finish_compare_read(&mut self, owner: u64, ticket: u64, cx: &mut Context<Self>) -> bool {
