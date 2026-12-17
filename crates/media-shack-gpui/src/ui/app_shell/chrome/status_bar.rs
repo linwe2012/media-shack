@@ -170,6 +170,7 @@ impl MediaShackApp {
         };
 
         let running_encodes = self.ordered_running_encodes();
+        let waiting_queues = self.ordered_waiting_queues();
 
         div()
             .flex()
@@ -193,6 +194,7 @@ impl MediaShackApp {
                     .gap(px(10.0))
                     .child(if let Some(oldest) = running_encodes.first().cloned() {
                         let total_running = running_encodes.len();
+                        let waiting_cnt = waiting_queues.len();
                         let file_name = oldest.file_name;
                         let pct_opt = oldest.pct;
                         let extra = total_running.saturating_sub(1);
@@ -201,8 +203,16 @@ impl MediaShackApp {
                             JobStatus::Publishing => "Publishing",
                             _ => "Encoding",
                         };
+                        let wait_suffix = if waiting_cnt > 0 {
+                            let plural = if waiting_cnt == 1 { "" } else { "s" };
+                            format!(" · {waiting_cnt} tab{plural} next up")
+                        } else {
+                            String::new()
+                        };
                         let tip = if extra > 0 {
-                            format!("{verb} {file_name} (+{extra} more) — click to view all running tasks")
+                            format!("{verb} {file_name} (+{extra} more){wait_suffix} — click to view encode order")
+                        } else if waiting_cnt > 0 {
+                            format!("{verb} {file_name}{wait_suffix} — click to view encode order")
                         } else {
                             format!("{verb} {file_name} — click to inspect")
                         };
@@ -277,6 +287,95 @@ impl MediaShackApp {
                                         .py(px(0.0))
                                         .text_size(px(10.0))
                                         .font_weight(FontWeight::BOLD),
+                                )
+                            })
+                            .when(waiting_cnt > 0, |d| {
+                                d.child(
+                                    pill_badge(
+                                        format!("+{waiting_cnt} next"),
+                                        Palette::warn_soft(),
+                                        Palette::warn(),
+                                    )
+                                    .px(px(5.0))
+                                    .py(px(0.0))
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD),
+                                )
+                            })
+                            .into_any_element()
+                    } else if let Some(first_wait) = waiting_queues.first().cloned() {
+                        let extra_wait = waiting_queues.len().saturating_sub(1);
+                        let tip = if extra_wait > 0 {
+                            format!(
+                                "Next up: {} (+{extra_wait} more) — click to view encode order",
+                                first_wait.queue_name
+                            )
+                        } else {
+                            format!(
+                                "Next up: {} — click to view encode order",
+                                first_wait.queue_name
+                            )
+                        };
+                        div()
+                            .id("btn-status-running-encodes")
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap(px(6.0))
+                            .h(px(22.0))
+                            .px(px(6.0))
+                            .ml(px(-6.0))
+                            .rounded(px(6.0))
+                            .cursor_pointer()
+                            .bg(if self.transcode.running_encodes_popover_open {
+                                Palette::warn_soft()
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .border_1()
+                            .border_color(if self.transcode.running_encodes_popover_open {
+                                Palette::warn().opacity(0.45)
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .hover(|s| {
+                                s.bg(Palette::warn_soft())
+                                    .border_color(Palette::warn().opacity(0.45))
+                            })
+                            .text_size(px(11.5))
+                            .tooltip(shell_tooltip(tip))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.lineage_popover_open = false;
+                                this.transcode.running_encodes_popover_open = !this.transcode.running_encodes_popover_open;
+                                cx.notify();
+                            }))
+                            .child(status_dot(6.0, Palette::warn()))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::warn())
+                                    .flex_shrink_0()
+                                    .child("Next up"),
+                            )
+                            .child(
+                                div()
+                                    .max_w(px(160.0))
+                                    .truncate()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(Palette::text())
+                                    .child(first_wait.queue_name),
+                            )
+                            .when(extra_wait > 0, |d| {
+                                d.child(
+                                    pill_badge(
+                                        format!("+{extra_wait}"),
+                                        Palette::warn_soft(),
+                                        Palette::warn(),
+                                    )
+                                    .px(px(5.0))
+                                    .py(px(0.0))
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::BOLD),
                                 )
                             })
                             .into_any_element()

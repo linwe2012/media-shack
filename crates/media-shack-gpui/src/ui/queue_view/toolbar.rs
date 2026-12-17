@@ -621,6 +621,29 @@ impl MediaShackApp {
             .map(|(i, id)| (id.clone(), (i, waiting_ids.len())))
             .collect();
 
+        let tab_is_running = active_tab.as_ref().is_some_and(|t| t.is_running);
+        let blocking_encodes = self.cross_tab_blocking_encodes(&qid);
+        let waiting_reason = active_tab
+            .as_ref()
+            .and_then(|t| t.waiting_reason.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let cross_tab_wait_active = running_now_jobs.is_empty()
+            && tab_is_running
+            && !tab_is_paused
+            && !waiting_ids.is_empty()
+            && (!blocking_encodes.is_empty() || waiting_reason.is_some());
+        let next_up_blocking_tab: Arc<Option<String>> = Arc::new(if cross_tab_wait_active {
+            blocking_encodes
+                .first()
+                .map(|b| b.queue_name.clone())
+                .or_else(|| Some("another tab".to_string()))
+        } else {
+            None
+        });
+        let active_total_slots = self.ordered_running_encodes().len();
+
         let mut error_group_counts: HashMap<String, usize> = HashMap::new();
         for j in all_queued.iter() {
             if is_publish_recoverable(j) {
@@ -1073,6 +1096,126 @@ impl MediaShackApp {
                     cx,
                 ))
             })
+            .when(cross_tab_wait_active, |el| {
+                let primary_blocker = blocking_encodes.first().cloned();
+                let extra_blockers = blocking_encodes.len().saturating_sub(1);
+                let banner_headline = if let Some(ref blk) = primary_blocker {
+                    let pct_suffix = blk
+                        .pct
+                        .map(|p| format!(" ({p:.0}%)"))
+                        .unwrap_or_default();
+                    let more_suffix = if extra_blockers > 0 {
+                        format!(" (+{extra_blockers} more)")
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "Waiting for {} — {}{}{}",
+                        blk.queue_name, blk.file_name, pct_suffix, more_suffix
+                    )
+                } else if let Some(ref reason) = waiting_reason {
+                    reason.clone()
+                } else {
+                    "Waiting for an encode slot in another tab".to_string()
+                };
+                let wait_count = waiting_ids.len();
+                let slot_summary = format!(
+                    "{active_total_slots}/{cur_parallel} parallel slot{} in use · {wait_count} waiting here",
+                    if cur_parallel == 1 { "" } else { "s" }
+                );
+                el.child(
+                    div()
+                        .id("qp-cross-tab-wait-banner")
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .rounded(px(10.0))
+                        .bg(Palette::warn_soft())
+                        .border_1()
+                        .border_color(Palette::warn().opacity(0.45))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .flex_1()
+                                .min_w_0()
+                                .child(lucide_icon(IconName::Clock, 14.0, Palette::warn()))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(px(1.5))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(Palette::text())
+                                                .truncate()
+                                                .child(banner_headline),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(Palette::muted())
+                                                .truncate()
+                                                .child(slot_summary),
+                                        ),
+                                ),
+                        )
+                        .when_some(primary_blocker, |row, blk| {
+                            let target_qid = blk.queue_id.clone();
+                            let target_name = blk.queue_name.clone();
+                            row.child(
+                                div()
+                                    .id("qp-jump-blocking-tab")
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .px(px(9.0))
+                                    .py(px(4.5))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .flex_shrink_0()
+                                    .bg(Palette::surface())
+                                    .border_1()
+                                    .border_color(Palette::border_strong())
+                                    .hover(|s| s.bg(Palette::hover_bg()))
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(Palette::text())
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if target_qid == "__playground__" {
+                                            this.transcode.stats_view_active = false;
+                                            this.switch_active_tab_mode(
+                                                crate::models::TabType::Playground,
+                                                cx,
+                                            );
+                                        } else {
+                                            this.select_resource_tab(&target_qid, window, cx);
+                                            if !this.transcode.queue_view_active {
+                                                this.transcode.queue_view_active = true;
+                                                this.ensure_queue_jobs_loaded(&target_qid, true, cx);
+                                            }
+                                            this.transcode.stats_view_active = false;
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(format!("Jump to {target_name}"))
+                                    .child(lucide_icon(
+                                        IconName::ChevronRight,
+                                        11.5,
+                                        Palette::muted(),
+                                    )),
+                            )
+                        }),
+                )
+            })
             // 5. Batch Selection Bar
             .when(!checked_removable_ids.is_empty(), |el| {
                 let sel_cnt = checked_removable_ids.len();
@@ -1470,6 +1613,7 @@ impl MediaShackApp {
                 let duplicate_counts = Arc::new(duplicate_content_counts.clone());
                 let waiting_positions = Arc::new(waiting_pos_map.clone());
                 let error_counts = Arc::new(error_group_counts.clone());
+                let next_up_blocker = Arc::clone(&next_up_blocking_tab);
                 let rows = Arc::new(virtual_rows);
                 let sel_vis_header = Arc::clone(&sel_vis_arc);
                 let virtual_rows_list = list(
@@ -1499,7 +1643,7 @@ impl MediaShackApp {
                                     .collect();
                                 this.render_grouped_source_block(group_idx, &qid_for_rows, source_key, jobs,
                                     tab_is_paused, cols, vis, &ranks, &replaced, &sel_vis_arc,
-                                    &waiting_ids_arc, &waiting_positions, cx)
+                                    &waiting_ids_arc, &waiting_positions, next_up_blocker.as_deref(), cx)
                                     .into_any_element()
                             }
                             VirtualQueueRow::Job(job_index) => {
@@ -1512,7 +1656,7 @@ impl MediaShackApp {
                                 let dup_cnt = duplicate_counts.get(&job.id).copied().unwrap_or(1);
                                 this.render_queue_row(row_i, job, tab_is_paused, cols, vis, same_src_cnt,
                                     same_src_active, dup_cnt, replaced_sibling, &sel_vis_arc, &all_queued_arc,
-                                    &waiting_ids_arc, &waiting_positions, &error_counts, cx)
+                                    &waiting_ids_arc, &waiting_positions, &error_counts, next_up_blocker.as_deref(), cx)
                                     .into_any_element()
                             }
                         }

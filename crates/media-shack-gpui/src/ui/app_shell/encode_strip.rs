@@ -402,6 +402,20 @@ impl MediaShackApp {
             && active_tab.as_ref().is_some_and(|tab| !tab.is_running && !tab.is_paused)
             && self.filter.cached_ready_count > 0;
 
+        let strip_waiting_blocker: Option<(String, String)> = if !is_running
+            && waiting_count > 0
+            && active_tab
+                .as_ref()
+                .is_some_and(|tab| tab.is_running && !tab.is_paused)
+        {
+            self.cross_tab_blocking_encodes(&qid)
+                .into_iter()
+                .next()
+                .map(|b| (b.queue_id, b.queue_name))
+        } else {
+            None
+        };
+
         let (cur_pct, cur_stat, cur_color) = if let Some(ref aj) = active_row {
             if matches!(aj.status, JobStatus::Verifying | JobStatus::Publishing) {
                 (99.0f64, "99%".to_string(), Palette::accent())
@@ -685,6 +699,62 @@ impl MediaShackApp {
                                     .child("·"),
                             )
                         })
+                        .when_some(strip_waiting_blocker, |d, (blk_qid, blk_name)| {
+                            let tip_name = blk_name.clone();
+                            d.child(
+                                div()
+                                    .id("btn-strip-waiting-blocker")
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .px(px(7.0))
+                                    .py(px(2.0))
+                                    .rounded(px(6.0))
+                                    .bg(Palette::warn_soft())
+                                    .border_1()
+                                    .border_color(Palette::warn().opacity(0.45))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(Palette::warn().opacity(0.22)))
+                                    .flex_shrink_0()
+                                    .tooltip(shell_tooltip(format!(
+                                        "Waiting for {tip_name} to free an encode slot — click to jump"
+                                    )))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if blk_qid == "__playground__" {
+                                            this.transcode.stats_view_active = false;
+                                            this.switch_active_tab_mode(
+                                                crate::models::TabType::Playground,
+                                                cx,
+                                            );
+                                        } else {
+                                            this.select_resource_tab(&blk_qid, window, cx);
+                                            if !this.transcode.queue_view_active {
+                                                this.transcode.queue_view_active = true;
+                                                this.ensure_queue_jobs_loaded(&blk_qid, true, cx);
+                                            }
+                                            this.transcode.stats_view_active = false;
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(lucide_icon(IconName::Clock, 11.0, Palette::warn()))
+                                    .child(
+                                        div()
+                                            .max_w(px(170.0))
+                                            .truncate()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Palette::warn())
+                                            .child(format!("Waiting on {blk_name}")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_color(Palette::muted())
+                                    .opacity(0.55)
+                                    .flex_shrink_0()
+                                    .child("·"),
+                            )
+                        })
                         // Total queue progress bar
                         .child({
                             let tot_segs: Vec<(f64, Rgba)> = [
@@ -944,7 +1014,10 @@ impl MediaShackApp {
             self.transcode.encode_run_order.insert(id, self.transcode.next_encode_run_seq);
             self.transcode.next_encode_run_seq = self.transcode.next_encode_run_seq.saturating_add(1);
         }
-        if self.transcode.encode_run_order.is_empty() {
+        if self.transcode.encode_run_order.is_empty()
+            && self.playground_running_encode_display().is_none()
+            && self.ordered_waiting_queues().is_empty()
+        {
             self.transcode.running_encodes_popover_open = false;
         }
     }
@@ -1095,14 +1168,139 @@ impl MediaShackApp {
         })
     }
 
+    pub(in crate::ui) fn cross_tab_blocking_encodes(
+        &self,
+        exclude_queue_id: &str,
+    ) -> Vec<RunningEncodeDisplay> {
+        self.ordered_running_encodes()
+            .into_iter()
+            .filter(|e| e.queue_id != exclude_queue_id)
+            .collect()
+    }
+
+    pub(in crate::ui) fn ordered_waiting_queues(&self) -> Vec<WaitingQueueDisplay> {
+        let Some(meta) = self.meta.as_ref() else {
+            return Vec::new();
+        };
+        let n = meta.queues.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let running = self.ordered_running_encodes();
+        let running_qids: HashSet<&str> = running.iter().map(|e| e.queue_id.as_str()).collect();
+        let last_active_idx = running
+            .iter()
+            .rev()
+            .find(|e| e.queue_id != "__playground__")
+            .and_then(|e| meta.queues.iter().position(|q| q.id == e.queue_id));
+
+        let mut ranked: Vec<(usize, WaitingQueueDisplay)> = Vec::new();
+        for (idx, tab) in meta.queues.iter().enumerate() {
+            if tab.tab_type != crate::models::TabType::Encode
+                || !tab.is_running
+                || tab.is_paused
+                || running_qids.contains(tab.id.as_str())
+            {
+                continue;
+            }
+            let (waiting_count, next_file_name) = if let Some(jobs) =
+                self.queue_ui.queued_jobs_cache.get(&tab.id)
+            {
+                let mut count = 0usize;
+                let mut first_name: Option<String> = None;
+                for j in jobs.iter() {
+                    if matches!(j.status, JobStatus::Ready | JobStatus::Queued) {
+                        count += 1;
+                        if first_name.is_none() {
+                            first_name = Some(
+                                std::path::Path::new(&j.source_path)
+                                    .file_name()
+                                    .map(|s| s.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| j.source_path.clone()),
+                            );
+                        }
+                    }
+                }
+                if count > 0 {
+                    (count, first_name)
+                } else if tab.ready_count > 0 {
+                    (tab.ready_count, None)
+                } else if tab.waiting_reason.is_some() {
+                    (1, None)
+                } else {
+                    (0, None)
+                }
+            } else if let Some(rows) = self.tab_rows_cache.get(&tab.id) {
+                let mut count = 0usize;
+                let mut first_name: Option<String> = None;
+                for r in rows.iter() {
+                    if r.is_queued && matches!(r.status, JobStatus::Ready | JobStatus::Queued) {
+                        count += 1;
+                        if first_name.is_none() {
+                            first_name = Some(
+                                std::path::Path::new(&r.source_path)
+                                    .file_name()
+                                    .map(|s| s.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| r.source_path.clone()),
+                            );
+                        }
+                    }
+                }
+                if count > 0 {
+                    (count, first_name)
+                } else if tab.ready_count > 0 {
+                    (tab.ready_count, None)
+                } else if tab.waiting_reason.is_some() {
+                    (1, None)
+                } else {
+                    (0, None)
+                }
+            } else if tab.ready_count > 0 {
+                (tab.ready_count, None)
+            } else if tab.waiting_reason.is_some() {
+                (1, None)
+            } else {
+                (0, None)
+            };
+
+            if waiting_count == 0 {
+                continue;
+            }
+            let rank = last_active_idx
+                .map(|last| (idx + n - last) % n)
+                .unwrap_or(idx);
+            ranked.push((
+                rank,
+                WaitingQueueDisplay {
+                    queue_id: tab.id.clone(),
+                    queue_name: tab.name.clone(),
+                    waiting_count,
+                    next_file_name,
+                    waiting_reason: tab.waiting_reason.clone(),
+                },
+            ));
+        }
+        ranked.sort_by_key(|(rank, _)| *rank);
+        ranked.into_iter().map(|(_, item)| item).collect()
+    }
+
     pub(in crate::ui) fn render_running_encodes_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let items = self.ordered_running_encodes();
+        let waiting = self.ordered_waiting_queues();
         let multi_tab = self
             .meta
             .as_ref()
             .map(|m| m.queues.len() > 1)
             .unwrap_or(false);
+        let parallel_limit = self
+            .meta
+            .as_ref()
+            .map(|m| m.parallel_encode_limit.clamp(1, 8))
+            .unwrap_or(1);
         let count = items.len();
+        let waiting_total = waiting.len();
+        let has_running = !items.is_empty();
+        let has_waiting = !waiting.is_empty();
 
         popover_backdrop(
             "status-encode-popover-backdrop",
@@ -1112,7 +1310,7 @@ impl MediaShackApp {
             }),
                 div()
                     .id("status-encode-popover")
-                    .w(px(430.0))
+                    .w(px(440.0))
                     .max_w(relative(0.92))
                     .rounded(px(10.0))
                     .bg(Palette::surface())
@@ -1145,13 +1343,19 @@ impl MediaShackApp {
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(Palette::text())
-                                            .child("Running Encodes"),
+                                            .child("Encode Queue Order"),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
                                             .text_color(Palette::muted())
-                                            .child(format!("{count} active")),
+                                            .child(if waiting_total > 0 {
+                                                format!(
+                                                    "{count}/{parallel_limit} slots · {waiting_total} waiting"
+                                                )
+                                            } else {
+                                                format!("{count}/{parallel_limit} slots")
+                                            }),
                                     ),
                             ),
                     )
@@ -1162,8 +1366,20 @@ impl MediaShackApp {
                             .flex_col()
                             .gap(px(2.0))
                             .p(px(4.0))
-                            .max_h(px(280.0))
+                            .max_h(px(320.0))
                             .overflow_y_scroll()
+                            .when(has_running && has_waiting, |d| {
+                                d.child(
+                                    div()
+                                        .px(px(9.0))
+                                        .pt(px(3.0))
+                                        .pb(px(1.0))
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(Palette::muted())
+                                        .child("RUNNING"),
+                                )
+                            })
                             .children(items.into_iter().map(|item| {
                                 let jid = item.job_id;
                                 let qid = item.queue_id;
@@ -1264,7 +1480,117 @@ impl MediaShackApp {
                                         progress_bar(ratio, 4.0, Palette::accent())
                                             .bg(Palette::canvas()),
                                     )
-                            })),
+                            }))
+                            .when(has_waiting, |d| {
+                                d.when(has_running, |d2| {
+                                    d2.child(
+                                        div()
+                                            .my(px(4.0))
+                                            .mx(px(6.0))
+                                            .h(px(1.0))
+                                            .bg(Palette::border()),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .px(px(9.0))
+                                        .pt(px(2.0))
+                                        .pb(px(1.0))
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(Palette::warn())
+                                        .child("NEXT UP"),
+                                )
+                                .children(waiting.into_iter().enumerate().map(|(idx, w)| {
+                                    let qid_click = w.queue_id.clone();
+                                    let rank = idx + 1;
+                                    let sub_label = w
+                                        .next_file_name
+                                        .or(w.waiting_reason)
+                                        .unwrap_or_else(|| "Ready for next open slot".to_string());
+                                    let queued_badge = format!("{} queued", w.waiting_count);
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "waiting-queue-item-{}",
+                                            w.queue_id
+                                        )))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .px(px(9.0))
+                                        .py(px(6.0))
+                                        .rounded(px(7.0))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(Palette::hover_bg()))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.transcode.running_encodes_popover_open = false;
+                                            this.select_resource_tab(&qid_click, window, cx);
+                                            if !this.transcode.queue_view_active {
+                                                this.transcode.queue_view_active = true;
+                                                this.ensure_queue_jobs_loaded(&qid_click, true, cx);
+                                            }
+                                            this.transcode.stats_view_active = false;
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(7.0))
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .px(px(5.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(Palette::warn_soft())
+                                                        .text_size(px(10.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(Palette::warn())
+                                                        .flex_shrink_0()
+                                                        .child(format!("#{rank}")),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .gap(px(1.0))
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(Palette::text())
+                                                                .truncate()
+                                                                .child(w.queue_name),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(10.5))
+                                                                .text_color(Palette::muted())
+                                                                .truncate()
+                                                                .child(sub_label),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(6.0))
+                                                .py(px(1.5))
+                                                .rounded(px(4.0))
+                                                .bg(Palette::surface_elevated())
+                                                .border_1()
+                                                .border_color(Palette::border())
+                                                .text_size(px(10.0))
+                                                .text_color(Palette::muted())
+                                                .flex_shrink_0()
+                                                .child(queued_badge),
+                                        )
+                                }))
+                            }),
                     ),
         )
         .items_start()

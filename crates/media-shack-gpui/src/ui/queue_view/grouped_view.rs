@@ -26,6 +26,7 @@ impl MediaShackApp {
         sel_vis_arc: &Arc<Vec<String>>,
         waiting_ids_arc: &Arc<Vec<String>>,
         waiting_pos_map: &HashMap<String, (usize, usize)>,
+        next_up_blocking_tab: Option<&str>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         const VARIANT_ROW_H: f32 = 54.0;
@@ -960,43 +961,67 @@ impl MediaShackApp {
                     ((pct / 100.0) as f32, parts.join(" · "))
                 })
             };
-            let (st_lbl, st_bg, st_fg) = if job.status == JobStatus::Completed {
-                ("Done", Palette::ok_soft(), Palette::ok())
-            } else if is_suspended {
-                ("Suspended", Palette::warn_soft(), Palette::warn())
-            } else if is_busy {
-                (
-                    status_label_str(job.status),
-                    Palette::accent_soft(),
-                    Palette::accent_text(),
-                )
-            } else if is_waiting {
-                if tab_is_paused {
-                    ("Paused", Palette::warn_soft(), Palette::warn())
+            let waiting_blocker = (is_waiting
+                && !tab_is_paused
+                && wait_pos.is_some_and(|(pos, _)| pos == 0))
+                .then_some(next_up_blocking_tab)
+                .flatten();
+
+            let (st_lbl, st_bg, st_fg, st_tooltip): (SharedString, Rgba, Rgba, Option<String>) =
+                if job.status == JobStatus::Completed {
+                    ("Done".into(), Palette::ok_soft(), Palette::ok(), None)
+                } else if is_suspended {
+                    ("Suspended".into(), Palette::warn_soft(), Palette::warn(), None)
+                } else if is_busy {
+                    (
+                        status_label_str(job.status).into(),
+                        Palette::accent_soft(),
+                        Palette::accent_text(),
+                        None,
+                    )
+                } else if is_waiting {
+                    if tab_is_paused {
+                        ("Paused".into(), Palette::warn_soft(), Palette::warn(), None)
+                    } else if let Some(blocker) = waiting_blocker {
+                        (
+                            format!("Waiting · {blocker}").into(),
+                            Palette::warn_soft(),
+                            Palette::warn(),
+                            Some(format!(
+                                "Next up — waiting for {blocker} to finish its current file"
+                            )),
+                        )
+                    } else {
+                        (
+                            "Queued".into(),
+                            Palette::accent_soft(),
+                            Palette::accent_text(),
+                            None,
+                        )
+                    }
+                } else if job.status == JobStatus::Failed {
+                    ("Failed".into(), Palette::danger_soft(), Palette::danger(), None)
+                } else if matches!(
+                    job.status,
+                    JobStatus::NeedsAttention
+                        | JobStatus::Interrupted
+                        | JobStatus::BelowSavingsTarget
+                        | JobStatus::Canceled
+                ) {
+                    (
+                        status_label_str(job.status).into(),
+                        Palette::warn_soft(),
+                        Palette::warn(),
+                        None,
+                    )
                 } else {
-                    ("Queued", Palette::accent_soft(), Palette::accent_text())
-                }
-            } else if job.status == JobStatus::Failed {
-                ("Failed", Palette::danger_soft(), Palette::danger())
-            } else if matches!(
-                job.status,
-                JobStatus::NeedsAttention
-                    | JobStatus::Interrupted
-                    | JobStatus::BelowSavingsTarget
-                    | JobStatus::Canceled
-            ) {
-                (
-                    status_label_str(job.status),
-                    Palette::warn_soft(),
-                    Palette::warn(),
-                )
-            } else {
-                (
-                    status_label_str(job.status),
-                    Palette::surface_elevated(),
-                    Palette::muted(),
-                )
-            };
+                    (
+                        status_label_str(job.status).into(),
+                        Palette::surface_elevated(),
+                        Palette::muted(),
+                        None,
+                    )
+                };
 
             let can_delta_inline = !job.source_path.starts_with("mock://")
                 && (job.status == JobStatus::Encoding
@@ -1258,13 +1283,20 @@ impl MediaShackApp {
                                         .into_any_element()
                                 } else {
                                     div()
+                                        .id(SharedString::from(format!(
+                                            "qp-gst-{group_idx}-{v_idx}"
+                                        )))
+                                        .max_w_full()
                                         .px(px(7.0))
                                         .py(px(2.0))
                                         .rounded_full()
                                         .bg(st_bg)
                                         .text_xs()
                                         .text_color(st_fg)
-                                        .child(st_lbl)
+                                        .when_some(st_tooltip, |d, tip| {
+                                            d.tooltip(crate::ui::app_shell::shell_tooltip(tip))
+                                        })
+                                        .child(div().truncate().child(st_lbl))
                                         .into_any_element()
                                 }),
                         )

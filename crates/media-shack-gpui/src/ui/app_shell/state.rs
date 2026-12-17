@@ -24,14 +24,23 @@ pub(in crate::ui) enum SidebarTab {
 
 #[derive(Debug, Clone)]
 pub(in crate::ui) struct RunningEncodeDisplay {
-    pub(super) job_id: String,
-    pub(super) queue_id: String,
-    pub(super) queue_name: String,
-    pub(super) file_name: String,
-    pub(super) pct: Option<f64>,
-    pub(super) speed_label: String,
-    pub(super) eta_label: String,
-    pub(super) status: JobStatus,
+    pub(in crate::ui) job_id: String,
+    pub(in crate::ui) queue_id: String,
+    pub(in crate::ui) queue_name: String,
+    pub(in crate::ui) file_name: String,
+    pub(in crate::ui) pct: Option<f64>,
+    pub(in crate::ui) speed_label: String,
+    pub(in crate::ui) eta_label: String,
+    pub(in crate::ui) status: JobStatus,
+}
+
+#[derive(Debug, Clone)]
+pub(in crate::ui) struct WaitingQueueDisplay {
+    pub(in crate::ui) queue_id: String,
+    pub(in crate::ui) queue_name: String,
+    pub(in crate::ui) waiting_count: usize,
+    pub(in crate::ui) next_file_name: Option<String>,
+    pub(in crate::ui) waiting_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
