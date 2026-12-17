@@ -42,7 +42,6 @@ pub(in crate::ui) enum PlaygroundGalleryMode {
 pub(in crate::ui) enum PlaygroundCompareMode {
     SideBySide,
     Wipe,
-    Delta,
 }
 
 pub(in crate::ui) struct BuiltinPgPreset {
@@ -2208,7 +2207,12 @@ impl MediaShackApp {
                     .when(pg.pin_a.is_some() && pg.pin_b.is_some(), |d| {
                         d.child(self.render_playground_compare_panel(cx))
                     })
-                    // 4. Gallery Grid (Original + Encoded Variants)
+                    // 4. Space Saved & File Size Chart (when >= 1 variant is ready)
+                    .when_some(
+                        sess.and_then(|s| self.render_playground_savings_chart(s, cx)),
+                        |d, chart| d.child(chart),
+                    )
+                    // 5. Gallery Grid (Original + Encoded Variants)
                     .when_some(sess, |d, s| {
                         d.child(self.render_playground_gallery_grid(s, cx))
                     })
@@ -2874,7 +2878,7 @@ impl MediaShackApp {
                             )),
                     )
                     .when(
-                        is_delta || pg.compare_mode == PlaygroundCompareMode::Delta,
+                        is_delta || (pg.pin_a.is_some() && pg.pin_b.is_some()),
                         |d| {
                             d.child(
                                 div()
@@ -2992,30 +2996,21 @@ impl MediaShackApp {
                             .gap(px(5.0))
                             .child(choice_pill(
                                 "pg-cmp-sbs",
-                                "Side-by-Side",
+                                "Side-by-Side + Delta",
                                 pg.compare_mode == PlaygroundCompareMode::SideBySide,
                                 cx.listener(|this, _, _, cx| {
                                     this.playground_ui.compare_mode =
                                         PlaygroundCompareMode::SideBySide;
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(choice_pill(
-                                "pg-cmp-wipe",
-                                "Wipe",
-                                pg.compare_mode == PlaygroundCompareMode::Wipe,
-                                cx.listener(|this, _, _, cx| {
-                                    this.playground_ui.compare_mode = PlaygroundCompareMode::Wipe;
                                     this.playground_ui.recompute_derived_images();
                                     cx.notify();
                                 }),
                             ))
                             .child(choice_pill(
-                                "pg-cmp-delta",
-                                "A vs B Delta",
-                                pg.compare_mode == PlaygroundCompareMode::Delta,
+                                "pg-cmp-wipe",
+                                "Wipe + Delta",
+                                pg.compare_mode == PlaygroundCompareMode::Wipe,
                                 cx.listener(|this, _, _, cx| {
-                                    this.playground_ui.compare_mode = PlaygroundCompareMode::Delta;
+                                    this.playground_ui.compare_mode = PlaygroundCompareMode::Wipe;
                                     this.playground_ui.recompute_derived_images();
                                     cx.notify();
                                 }),
@@ -3046,12 +3041,20 @@ impl MediaShackApp {
                     ),
             )
             .when(pg.compare_mode == PlaygroundCompareMode::SideBySide, |d| {
+                let delta_sbs = delta_img.clone();
+                let delta_caption = delta_sbs
+                    .as_ref()
+                    .map(|(_, mae, psnr)| {
+                        format!("Δ {:.0}× · MAE {:.2}% · {:.1} dB", pg.delta_gain, mae, psnr)
+                    })
+                    .unwrap_or_else(|| format!("Δ Delta ({:.0}×)", pg.delta_gain));
                 d.child(
                     div()
                         .flex()
                         .gap(px(8.0))
                         .child(
                             div()
+                                .relative()
                                 .flex_1()
                                 .h(px(220.0))
                                 .rounded(px(8.0))
@@ -3068,10 +3071,25 @@ impl MediaShackApp {
                                             .size_full()
                                             .object_fit(ObjectFit::Contain),
                                     )
-                                }),
+                                })
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top(px(6.0))
+                                        .left(px(6.0))
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .bg(rgba(0x0F172ACC))
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xFFFFFF))
+                                        .child(format!("A: {label_a}")),
+                                ),
                         )
                         .child(
                             div()
+                                .relative()
                                 .flex_1()
                                 .h(px(220.0))
                                 .rounded(px(8.0))
@@ -3088,7 +3106,56 @@ impl MediaShackApp {
                                             .size_full()
                                             .object_fit(ObjectFit::Contain),
                                     )
-                                }),
+                                })
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top(px(6.0))
+                                        .left(px(6.0))
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .bg(rgba(0x0F172ACC))
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xFFFFFF))
+                                        .child(format!("B: {label_b}")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .relative()
+                                .flex_1()
+                                .h(px(220.0))
+                                .rounded(px(8.0))
+                                .overflow_hidden()
+                                .bg(Palette::canvas())
+                                .border_1()
+                                .border_color(Palette::border())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when_some(delta_sbs, |b, (im, _, _)| {
+                                    b.child(
+                                        img(ImageSource::Render(im))
+                                            .size_full()
+                                            .object_fit(ObjectFit::Contain),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top(px(6.0))
+                                        .left(px(6.0))
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .bg(rgba(0x581C87CC))
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xFFFFFF))
+                                        .child(delta_caption),
+                                ),
                         ),
                 )
             })
@@ -3182,90 +3249,22 @@ impl MediaShackApp {
                         .text_color(rgb(0xFFFFFF))
                         .child("↔"),
                 );
-                d.child(
-                    div()
-                        .relative()
-                        .w_full()
-                        .h(px(240.0))
-                        .rounded(px(8.0))
-                        .overflow_hidden()
-                        .bg(Palette::canvas())
-                        .border_1()
-                        .border_color(Palette::border())
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_col_resize()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
-                                drag_down.set(true);
-                                cx.stop_propagation();
-                                this.update_playground_wipe_from_x(ev.position.x, cx);
-                            }),
-                        )
-                        .when_some(wipe_img, |b, im| {
-                            b.child(
-                                img(ImageSource::Render(im))
-                                    .size_full()
-                                    .object_fit(ObjectFit::Contain),
-                            )
-                        })
-                        .when(has_wipe, |b| b.child(divider))
-                        .child(
-                            div()
-                                .absolute()
-                                .top(px(8.0))
-                                .left(px(8.0))
-                                .px(px(7.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .bg(rgba(0x0F172ACC))
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0xFFFFFF))
-                                .child(format!("A: {label_a} ({:.0}%)", ratio * 100.0)),
-                        )
-                        .child(
-                            div()
-                                .absolute()
-                                .top(px(8.0))
-                                .right(px(8.0))
-                                .px(px(7.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .bg(rgba(0x0F172ACC))
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0xFFFFFF))
-                                .child(format!("B: {label_b} ({:.0}%)", (1.0 - ratio) * 100.0)),
-                        )
-                        .child(
-                            div()
-                                .absolute()
-                                .bottom(px(8.0))
-                                .right(px(8.0))
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .bg(rgba(0x0F172AA8))
-                                .text_size(px(10.0))
-                                .text_color(rgba(0xE2E8F0EE))
-                                .child("Drag on image to wipe"),
-                        )
-                        .child(div().absolute().inset_0().child(drag_tracker)),
-                )
-            })
-            .when(pg.compare_mode == PlaygroundCompareMode::Delta, |d| {
+                let delta_wipe = delta_img.clone();
+                let delta_caption = delta_wipe
+                    .as_ref()
+                    .map(|(_, mae, psnr)| {
+                        format!("Live Δ ({:.0}×) · MAE {:.2}% · {:.1} dB", pg.delta_gain, mae, psnr)
+                    })
+                    .unwrap_or_else(|| format!("Live Δ ({:.0}×)", pg.delta_gain));
                 d.child(
                     div()
                         .flex()
-                        .flex_col()
-                        .gap(px(6.0))
+                        .gap(px(8.0))
                         .child(
                             div()
-                                .w_full()
-                                .h(px(240.0))
+                                .relative()
+                                .flex_1()
+                                .h(px(250.0))
                                 .rounded(px(8.0))
                                 .overflow_hidden()
                                 .bg(Palette::canvas())
@@ -3274,27 +3273,458 @@ impl MediaShackApp {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .when_some(delta_img.clone(), |b, (im, _, _)| {
+                                .cursor_col_resize()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                                        drag_down.set(true);
+                                        cx.stop_propagation();
+                                        this.update_playground_wipe_from_x(ev.position.x, cx);
+                                    }),
+                                )
+                                .when_some(wipe_img, |b, im| {
                                     b.child(
                                         img(ImageSource::Render(im))
                                             .size_full()
                                             .object_fit(ObjectFit::Contain),
                                     )
-                                }),
+                                })
+                                .when(has_wipe, |b| b.child(divider))
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top(px(8.0))
+                                        .left(px(8.0))
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .bg(rgba(0x0F172ACC))
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xFFFFFF))
+                                        .child(format!("A: {label_a} ({:.0}%)", ratio * 100.0)),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top(px(8.0))
+                                        .right(px(8.0))
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .bg(rgba(0x0F172ACC))
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xFFFFFF))
+                                        .child(format!("B: {label_b} ({:.0}%)", (1.0 - ratio) * 100.0)),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .bottom(px(8.0))
+                                        .right(px(8.0))
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .bg(rgba(0x0F172AA8))
+                                        .text_size(px(10.0))
+                                        .text_color(rgba(0xE2E8F0EE))
+                                        .child("Drag on image to wipe"),
+                                )
+                                .child(div().absolute().inset_0().child(drag_tracker)),
                         )
-                        .when_some(delta_img, |b, (_, mae, psnr)| {
-                            b.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(Palette::muted())
-                                    .child(format!(
-                                        "A vs B Delta ({:.0}× gain) · MAE {:.2}% · PSNR {:.1} dB",
-                                        pg.delta_gain, mae, psnr
-                                    )),
-                            )
-                        }),
+                        .child(
+                            div()
+                                .relative()
+                                .flex_1()
+                                .h(px(250.0))
+                                .rounded(px(8.0))
+                                .overflow_hidden()
+                                .bg(Palette::canvas())
+                                .border_1()
+                                .border_color(Palette::border())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when_some(delta_wipe, |b, (im, _, _)| {
+                                    b.child(
+                                        img(ImageSource::Render(im))
+                                            .size_full()
+                                            .object_fit(ObjectFit::Contain),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .bottom_0()
+                                        .left(relative(ratio as f32))
+                                        .w(px(1.5))
+                                        .bg(rgba(0xFFFFFFB8)),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top(px(8.0))
+                                        .left(px(8.0))
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .bg(rgba(0x581C87CC))
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xFFFFFF))
+                                        .child(delta_caption),
+                                ),
+                        ),
                 )
             })
+    }
+
+    fn render_playground_savings_chart(
+        &self,
+        sess: &PlaygroundSession,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let pg = &self.playground_ui;
+        let ready: Vec<&media_shack_core::playground::PlaygroundVariant> = sess
+            .variants
+            .iter()
+            .filter(|v| v.status == PlaygroundVariantStatus::Ready && v.size_ratio_pct.is_some())
+            .collect();
+        if ready.is_empty() {
+            return None;
+        }
+        let min_v = *ready
+            .iter()
+            .min_by(|a, b| {
+                a.size_ratio_pct
+                    .unwrap_or(f64::INFINITY)
+                    .total_cmp(&b.size_ratio_pct.unwrap_or(f64::INFINITY))
+            })?;
+        let cur_v = pg
+            .pin_b
+            .as_deref()
+            .and_then(|id| ready.iter().copied().find(|v| v.id == id))
+            .or_else(|| {
+                pg.pin_a
+                    .as_deref()
+                    .and_then(|id| ready.iter().copied().find(|v| v.id == id))
+            })
+            .unwrap_or(ready[0]);
+        let min_ratio = min_v.size_ratio_pct.unwrap_or(100.0).max(0.0);
+        let min_bar = (min_ratio / 100.0).clamp(0.02, 1.0) as f32;
+        let max_saved = 100.0 - min_ratio;
+        let cur_ratio = cur_v.size_ratio_pct.unwrap_or(100.0).max(0.0);
+        let cur_bar = (cur_ratio / 100.0).clamp(0.02, 1.0) as f32;
+        let cur_saved = 100.0 - cur_ratio;
+        let cur_size_str = cur_v
+            .measured_bytes
+            .map(format_size)
+            .unwrap_or_else(|| "—".into());
+        let min_size_str = min_v
+            .measured_bytes
+            .map(format_size)
+            .unwrap_or_else(|| "—".into());
+        let max_saved_txt = if max_saved >= 0.0 {
+            format!("{:.1}% saved", max_saved)
+        } else {
+            format!("+{:.1}% larger", max_saved.abs())
+        };
+        let cur_saved_txt = if cur_saved >= 0.0 {
+            format!("{:.1}% space saved vs original", cur_saved)
+        } else {
+            format!("+{:.1}% larger than original", cur_saved.abs())
+        };
+
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(ready.len() + 1);
+        rows.push(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .px(px(6.0))
+                .py(px(3.0))
+                .text_xs()
+                .child(
+                    div()
+                        .w(px(165.0))
+                        .text_color(Palette::muted())
+                        .child("Original"),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .h(px(14.0))
+                        .rounded(px(4.0))
+                        .overflow_hidden()
+                        .bg(Palette::border().opacity(0.3))
+                        .child(
+                            div()
+                                .h_full()
+                                .w_full()
+                                .bg(Palette::muted().opacity(0.28)),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left(relative(min_bar))
+                                .w(px(2.0))
+                                .bg(rgb(0x10B981)),
+                        ),
+                )
+                .child(
+                    div()
+                        .w(px(155.0))
+                        .text_right()
+                        .text_color(Palette::muted())
+                        .child(format!("100% · {}", format_size(sess.source_bytes))),
+                )
+                .into_any_element(),
+        );
+
+        for rv in &ready {
+            let ratio = rv.size_ratio_pct.unwrap_or(100.0).max(0.0);
+            let bar_w = (ratio / 100.0).clamp(0.02, 1.0) as f32;
+            let saved = 100.0 - ratio;
+            let is_min = rv.id == min_v.id;
+            let is_cur = rv.id == cur_v.id;
+            let vid = rv.id.clone();
+            let sz = rv.measured_bytes.map(format_size).unwrap_or_else(|| "—".into());
+            let saved_lbl = if saved >= 0.0 {
+                format!("(-{:.0}%)", saved)
+            } else {
+                format!("(+{:.0}%)", saved.abs())
+            };
+            let fill_color = if ratio >= 100.0 {
+                rgba(0xEF444455)
+            } else if is_min {
+                rgba(0x10B98170)
+            } else if is_cur {
+                rgba(0x3B82F666)
+            } else {
+                rgba(0x10B9814D)
+            };
+            let lbl_text = if is_min && is_cur {
+                format!("{} [Max · Cur]", rv.label)
+            } else if is_min {
+                format!("{} [Max saving]", rv.label)
+            } else if is_cur {
+                format!("{} [Current]", rv.label)
+            } else {
+                rv.label.clone()
+            };
+            rows.push(
+                div()
+                    .id(SharedString::from(format!("pg-chart-row-{}", rv.id)))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .px(px(6.0))
+                    .py(px(3.0))
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .when(is_cur, |r| {
+                        r.bg(Palette::accent().opacity(0.10))
+                            .border_1()
+                            .border_color(Palette::accent().opacity(0.45))
+                    })
+                    .text_xs()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.playground_ui.pin_b = Some(vid.clone());
+                        if this.playground_ui.pin_a.is_none() {
+                            this.playground_ui.pin_a = Some(ORIGINAL_KEY.to_owned());
+                        }
+                        this.playground_ui.recompute_derived_images();
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .w(px(165.0))
+                            .overflow_hidden()
+                            .text_color(if is_cur || is_min {
+                                Palette::text()
+                            } else {
+                                Palette::muted()
+                            })
+                            .font_weight(if is_cur || is_min {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .child(lbl_text),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .h(px(14.0))
+                            .rounded(px(4.0))
+                            .overflow_hidden()
+                            .bg(Palette::border().opacity(0.3))
+                            .child(div().h_full().w(relative(bar_w)).bg(fill_color))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .left(relative(min_bar))
+                                    .w(px(2.0))
+                                    .bg(rgb(0x10B981)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(px(155.0))
+                            .text_right()
+                            .text_color(if saved > 0.0 {
+                                rgb(0x10B981)
+                            } else {
+                                rgb(0xEF4444)
+                            })
+                            .child(format!("{sz} · {ratio:.0}% {saved_lbl}")),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .p(px(12.0))
+                .rounded(px(10.0))
+                .bg(Palette::surface())
+                .border_1()
+                .border_color(Palette::border())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .text_xs()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(Palette::text())
+                                        .child("Space Saved & File Size"),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(Palette::muted())
+                                        .child(format!(
+                                            "Max saving: {max_saved_txt} ({})",
+                                            min_v.label
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(10.0))
+                                .child(
+                                    div()
+                                        .text_color(rgb(0x10B981))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(format!(
+                                            "● Min file size / Max saving: {min_ratio:.0}% ({min_size_str})"
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(Palette::accent())
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(format!(
+                                            "● Current file size: {cur_ratio:.0}% ({cur_size_str})"
+                                        )),
+                                ),
+                        ),
+                )
+                // Hero background progress bar with Min File Size / Max Saving & Current markers
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .h(px(30.0))
+                        .rounded(px(8.0))
+                        .overflow_hidden()
+                        .bg(Palette::canvas())
+                        .border_1()
+                        .border_color(Palette::border())
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left_0()
+                                .w(relative(cur_bar))
+                                .bg(if cur_ratio >= 100.0 {
+                                    rgba(0xEF444438)
+                                } else {
+                                    rgba(0x3B82F638)
+                                })
+                                .border_r_2()
+                                .border_color(if cur_ratio >= 100.0 {
+                                    rgb(0xEF4444)
+                                } else {
+                                    rgb(0x3B82F6)
+                                }),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left(relative(min_bar))
+                                .w(px(2.5))
+                                .bg(rgb(0x10B981)),
+                        )
+                        .child(
+                            div()
+                                .relative()
+                                .w_full()
+                                .px(px(10.0))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(Palette::text())
+                                        .child(format!(
+                                            "Current: {} · {cur_size_str} ({cur_ratio:.0}%)",
+                                            cur_v.label
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(if cur_saved >= 0.0 {
+                                            rgb(0x10B981)
+                                        } else {
+                                            rgb(0xEF4444)
+                                        })
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(cur_saved_txt),
+                                ),
+                        ),
+                )
+                .child(div().flex().flex_col().gap(px(2.0)).children(rows))
+                .into_any_element(),
+        )
     }
 
     fn render_playground_gallery_grid(
@@ -3306,6 +3736,21 @@ impl MediaShackApp {
         let orig_img = pg.output_images.get(ORIGINAL_KEY).cloned();
         let orig_is_a = pg.pin_a.as_deref() == Some(ORIGINAL_KEY);
         let orig_is_b = pg.pin_b.as_deref() == Some(ORIGINAL_KEY);
+        let min_size_info: Option<(&str, f32)> = sess
+            .variants
+            .iter()
+            .filter(|v| v.status == PlaygroundVariantStatus::Ready && v.size_ratio_pct.is_some())
+            .min_by(|a, b| {
+                a.size_ratio_pct
+                    .unwrap_or(f64::INFINITY)
+                    .total_cmp(&b.size_ratio_pct.unwrap_or(f64::INFINITY))
+            })
+            .map(|v| {
+                (
+                    v.id.as_str(),
+                    (v.size_ratio_pct.unwrap_or(100.0).max(0.0) / 100.0).clamp(0.02, 1.0) as f32,
+                )
+            });
 
         // Build card list: Original first, then each variant
         let (start, end, pages) = playground_result_page(pg.result_page, sess.variants.len());
@@ -3438,7 +3883,14 @@ impl MediaShackApp {
                     .unwrap_or_else(|| "—".into());
                 let pct = v
                     .size_ratio_pct
-                    .map(|p| format!("{p:.0}%"))
+                    .map(|p| {
+                        let saved = 100.0 - p;
+                        if saved >= 0.0 {
+                            format!("{p:.0}% · -{saved:.0}% saved")
+                        } else {
+                            format!("{p:.0}% · +{:.0}%", saved.abs())
+                        }
+                    })
                     .unwrap_or_else(|| "—".into());
                 let br = v
                     .bitrate_kbps
@@ -3448,11 +3900,26 @@ impl MediaShackApp {
                     .elapsed_secs
                     .map(|s| format!("{s:.1}s"))
                     .unwrap_or_else(|| "—".into());
-                format!("{sz} ({pct}) · {br} · {enc}")
+                let max_tag = if min_size_info.map(|(id, _)| id == v.id).unwrap_or(false) {
+                    " · Max saving"
+                } else {
+                    ""
+                };
+                format!("{sz} ({pct}{max_tag}) · {br} · {enc}")
             } else if let Some(ref err) = v.error {
                 err.clone()
             } else {
                 status_txt.clone()
+            };
+            let ready_size_bar: Option<(f32, bool, bool)> = if v.status == PlaygroundVariantStatus::Ready {
+                v.size_ratio_pct.map(|ratio| {
+                    let r = ratio.max(0.0);
+                    let w = (r / 100.0).clamp(0.02, 1.0) as f32;
+                    let is_min = min_size_info.map(|(id, _)| id == v.id).unwrap_or(false);
+                    (w, r >= 100.0, is_min)
+                })
+            } else {
+                None
             };
 
             cards.push(
@@ -3483,6 +3950,44 @@ impl MediaShackApp {
                                 .border_r_2()
                                 .border_color(Palette::accent().opacity(0.45)),
                         )
+                    })
+                    .when_some(ready_size_bar, |card, (w, is_larger, is_min)| {
+                        let fill_bg = if is_larger {
+                            rgba(0xEF44441C)
+                        } else if is_min {
+                            rgba(0x10B98128)
+                        } else {
+                            rgba(0x10B9811B)
+                        };
+                        let edge_col = if is_larger {
+                            rgba(0xEF444475)
+                        } else if is_min {
+                            rgb(0x059669)
+                        } else {
+                            rgba(0x10B98170)
+                        };
+                        card.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left_0()
+                                .w(relative(w))
+                                .bg(fill_bg)
+                                .border_r_2()
+                                .border_color(edge_col),
+                        )
+                        .when_some(min_size_info, |c2, (_, min_bar)| {
+                            c2.child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .left(relative(min_bar))
+                                    .w(px(1.5))
+                                    .bg(rgba(0x10B981B0)),
+                            )
+                        })
                     })
                     .child(
                         div()
