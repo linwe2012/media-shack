@@ -536,7 +536,7 @@ fn main() {
                 app_data_dir
             };
             let mut lock_opt = Some(instance_lock);
-            cx.open_window(options, move |window, cx| {
+            let open_task = cx.open_window(options, move |window, cx| {
                 let lock = lock_opt
                     .take()
                     .expect("startup lock consumed once by primary window");
@@ -547,10 +547,14 @@ fn main() {
                 });
                 println!("[media-shack-gpui] window ready");
                 cx.new(|cx| Root::new(view, window, cx))
+            });
+            cx.spawn(async move |cx| {
+                if let Err(e) = open_task.await {
+                    fatal_exit("Failed to open Media Shack GPUI window", &e);
+                }
+                let _ = cx.update(|cx| cx.activate(true));
             })
-            .unwrap_or_else(|e| fatal_exit("Failed to open Media Shack GPUI window", &e));
-
-            cx.activate(true);
+            .detach();
         });
 }
 

@@ -21,7 +21,7 @@ split-debuginfo = "unpacked"
 [profile.dev.package."*"]
 debug = false
 
-[profile.dev.package.gpui-pre]
+[profile.dev.package.gpui]
 opt-level = 3
 
 [profile.dev.package.gpui-component]
@@ -33,7 +33,7 @@ opt-level = 3
 [profile.dev.package.gpui-kit-assets]
 opt-level = 3
 
-[profile.dev.package.gpui-pre-platform]
+[profile.dev.package.gpui_platform]
 opt-level = 3
 
 [profile.dev.package.rustybuzz]
