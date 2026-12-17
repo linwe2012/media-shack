@@ -425,6 +425,8 @@ pub fn run() {
             commands::start_queue,
             commands::enqueue_jobs,
             commands::dequeue_jobs,
+            commands::reassociate_orphaned_outputs,
+            commands::clean_empty_output_folders,
             commands::start_all_ready_queues,
             commands::pause_after_current,
             commands::cancel_current_file,

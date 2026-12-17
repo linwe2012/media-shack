@@ -2041,7 +2041,7 @@ impl MediaShackApp {
             .when(open, |el| {
                 el.child(
                     deferred(
-                        dropdown_menu_surface(184.0)
+                        dropdown_menu_surface(224.0)
                             .absolute()
                             .top(px(34.0))
                             .right_0()
@@ -2069,6 +2069,88 @@ impl MediaShackApp {
                                         }))
                                     })
                                     .child(format!("Clear Finished ({cnt})")),
+                            )
+                            .child(div().my(px(3.0)).h(px(1.0)).w_full().bg(Palette::border()))
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .pt(px(2.0))
+                                    .pb(px(2.0))
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::muted())
+                                    .child("TOOLBOX"),
+                            )
+                            .child(
+                                div()
+                                    .id("qp-recover-leaked-outputs-btn")
+                                    .px(px(8.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(Palette::text())
+                                    .hover(|s| s.bg(Palette::hover_bg()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.queue_ui.more_menu_open = false;
+                                        let qid = this.active_queue_id();
+                                        match this.backend.reassociate_orphaned_outputs(&qid) {
+                                            Ok(res) => {
+                                                if res.recovered_count > 0 {
+                                                    let plural = if res.recovered_count == 1 { "" } else { "s" };
+                                                    this.set_status(format!(
+                                                        "Recovered {} leaked output{} ({}) back into the Queue.",
+                                                        res.recovered_count,
+                                                        plural,
+                                                        crate::ui::app_shell::format_bytes_pub(res.total_bytes),
+                                                    ));
+                                                    this.reload_active_queue_data(cx);
+                                                } else {
+                                                    let plural = if res.scanned_count == 1 { "" } else { "s" };
+                                                    this.set_status(format!(
+                                                        "No leaked encoded outputs found (scanned {} listed item{}).",
+                                                        res.scanned_count,
+                                                        plural,
+                                                    ));
+                                                }
+                                            }
+                                            Err(e) => this.set_error(e),
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("Recover Leaked Outputs"),
+                            )
+                            .child(
+                                div()
+                                    .id("qp-clean-empty-folders-btn")
+                                    .px(px(8.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(Palette::text())
+                                    .hover(|s| s.bg(Palette::hover_bg()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.queue_ui.more_menu_open = false;
+                                        let qid = this.active_queue_id();
+                                        match this.backend.clean_empty_output_folders(&qid) {
+                                            Ok(res) => {
+                                                if res.removed_count > 0 {
+                                                    let plural = if res.removed_count == 1 { "" } else { "s" };
+                                                    this.set_status(format!(
+                                                        "Removed {} empty output folder{}.",
+                                                        res.removed_count,
+                                                        plural,
+                                                    ));
+                                                } else {
+                                                    this.set_status("No empty output folders found for this tab.");
+                                                }
+                                            }
+                                            Err(e) => this.set_error(e),
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("Clean Empty Output Folders"),
                             ),
                     )
                     .with_priority(2),

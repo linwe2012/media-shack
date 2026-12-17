@@ -213,6 +213,28 @@
             >
               Clear Finished ({v.finishedCount})
             </button>
+            <div class="enc-actions-menu-sep" role="separator"></div>
+            <div class="qp-perf-section-label">Toolbox</div>
+            <button
+              type="button"
+              id="qp-recover-leaked-outputs"
+              class="qp-row-menu-item"
+              role="menuitem"
+              title="Scan stored and legacy output paths for cleared jobs and re-associate existing encoded files back into the Queue"
+              onclick={() => { closeMenus(); v.onRecoverLeakedOutputs(); }}
+            >
+              Recover Leaked Outputs
+            </button>
+            <button
+              type="button"
+              id="qp-clean-empty-folders"
+              class="qp-row-menu-item"
+              role="menuitem"
+              title="Remove empty output directories left behind by this tab or previous output layouts (never touches source folders)"
+              onclick={() => { closeMenus(); v.onCleanEmptyOutputFolders(); }}
+            >
+              Clean Empty Output Folders
+            </button>
           </div>
         {/if}
       </div>

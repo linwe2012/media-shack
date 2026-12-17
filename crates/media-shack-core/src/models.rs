@@ -1703,3 +1703,16 @@ pub struct ImportScanResult {
     pub unreadable_count: usize,
     pub canceled: bool,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReassociateOutputsResult {
+    pub recovered_count: usize,
+    pub scanned_count: usize,
+    pub total_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CleanEmptyFoldersResult {
+    pub removed_count: usize,
+    pub scanned_count: usize,
+}

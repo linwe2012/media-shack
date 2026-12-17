@@ -1690,6 +1690,52 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
         qpBatchBusy = true;
         void ctx.confirmAndDequeueJobs(finishedJobs).finally(() => { qpBatchBusy = false; });
       },
+      onRecoverLeakedOutputs: () => {
+        if (!isCurrent()) return;
+        if (qpBatchBusy) return;
+        qpBatchBusy = true;
+        void ctx.invoke<{ recovered_count: number; scanned_count: number; total_bytes: number }>(
+          "reassociate_orphaned_outputs",
+          { queueId: q.id },
+        )
+          .then(async (res) => {
+            if (res.recovered_count > 0) {
+              showToast(
+                `Recovered ${res.recovered_count} leaked output${res.recovered_count === 1 ? "" : "s"} (${fmtBytes(res.total_bytes)}) back into the Queue.`,
+                "success",
+              );
+              await ctx.refreshSnapshot();
+            } else {
+              showToast(
+                `No leaked encoded outputs found (scanned ${res.scanned_count} listed item${res.scanned_count === 1 ? "" : "s"}).`,
+                "info",
+              );
+            }
+          })
+          .catch((error) => showToast(String(error), "warn"))
+          .finally(() => { qpBatchBusy = false; });
+      },
+      onCleanEmptyOutputFolders: () => {
+        if (!isCurrent()) return;
+        if (qpBatchBusy) return;
+        qpBatchBusy = true;
+        void ctx.invoke<{ removed_count: number; scanned_count: number }>(
+          "clean_empty_output_folders",
+          { queueId: q.id },
+        )
+          .then((res) => {
+            if (res.removed_count > 0) {
+              showToast(
+                `Removed ${res.removed_count} empty output folder${res.removed_count === 1 ? "" : "s"}.`,
+                "success",
+              );
+            } else {
+              showToast("No empty output folders found for this tab.", "info");
+            }
+          })
+          .catch((error) => showToast(String(error), "warn"))
+          .finally(() => { qpBatchBusy = false; });
+      },
       onSelectActionableSub: (nextSub) => {
         if (!isCurrent()) return;
         ctx.setQueuePageActionableSubFilter(nextSub);

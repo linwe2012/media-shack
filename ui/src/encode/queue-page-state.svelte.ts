@@ -149,6 +149,8 @@ export interface QueuePageViewModel {
   onResolveAll: () => void;
   onRetryAll: () => void;
   onClearFinished: () => void;
+  onRecoverLeakedOutputs: () => void;
+  onCleanEmptyOutputFolders: () => void;
   onSelectActionableSub: (sub: "undecided" | "multi_codec") => void;
   onCleanAllUnused: () => void;
   onToggleIncludeDecided: (checked: boolean) => void;

@@ -756,6 +756,28 @@ pub async fn dequeue_jobs(
     .map_err(|e| format!("dequeue_jobs task failed: {e}"))?
 }
 
+#[tauri::command]
+pub async fn reassociate_orphaned_outputs(
+    state: State<'_, AppState>,
+    queue_id: String,
+) -> Result<ReassociateOutputsResult, String> {
+    let svc = state.service.clone();
+    tokio::task::spawn_blocking(move || svc.reassociate_orphaned_outputs(&queue_id))
+        .await
+        .map_err(|e| format!("reassociate_orphaned_outputs task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn clean_empty_output_folders(
+    state: State<'_, AppState>,
+    queue_id: String,
+) -> Result<CleanEmptyFoldersResult, String> {
+    let svc = state.service.clone();
+    tokio::task::spawn_blocking(move || svc.clean_empty_output_folders(&queue_id))
+        .await
+        .map_err(|e| format!("clean_empty_output_folders task failed: {e}"))?
+}
+
 /// Resume processing for tabs that are paused with waiting/interrupted items in the Encode Queue.
 #[tauri::command]
 pub fn start_all_ready_queues(

@@ -1209,6 +1209,307 @@ impl AppService {
         Ok(removed)
     }
 
+    /// Scans `Listed` jobs in a tab for existing encoded output files on disk (for example,
+    /// outputs leaked by an earlier Clear Finished) and re-associates them back as `Completed`
+    /// queue items so the user can review, replace, or delete them.
+    ///
+    /// Strictly checks each job's already-stored `destination_path` first, and only falls back
+    /// to the legacy mirrored output layout (`evaluate_output_target_legacy`), never the new
+    /// flat per-tab default.
+    pub fn reassociate_orphaned_outputs(
+        &self,
+        queue_id: &str,
+    ) -> Result<ReassociateOutputsResult, String> {
+        let _guard = self.scheduler.cleanup_lock.lock();
+        let queue = self
+            .scheduler
+            .db
+            .get_queue(queue_id)?
+            .ok_or_else(|| "Queue not found".to_string())?;
+        let jobs = self.scheduler.db.list_jobs_for_queue(queue_id)?;
+        let mut active_dests: HashSet<String> = jobs
+            .iter()
+            .filter(|j| j.status != JobStatus::Listed && !j.destination_path.is_empty())
+            .map(|j| j.destination_path.to_ascii_lowercase())
+            .collect();
+
+        let now = Utc::now().timestamp();
+        let mut scanned_count = 0usize;
+        let mut recovered_count = 0usize;
+        let mut total_bytes = 0u64;
+        let mut updated: Vec<JobRecord> = Vec::new();
+
+        for mut job in jobs {
+            if job.status != JobStatus::Listed {
+                continue;
+            }
+            scanned_count += 1;
+
+            let src_path = PathBuf::from(&job.source_path);
+            let src_canon = src_path.canonicalize().ok();
+            let mut candidates: Vec<PathBuf> = Vec::new();
+
+            // 1. Always check the job's stored destination_path first (preserved verbatim by dequeue).
+            if !job.destination_path.trim().is_empty() && job.destination_path != job.source_path {
+                candidates.push(PathBuf::from(&job.destination_path));
+            }
+
+            // 2. Fallback: check the legacy output config layout (mirrored relDir or custom template),
+            // never the new flat per-tab default.
+            if let Some(dest_root_str) = queue.destination_root.as_deref().filter(|s| !s.trim().is_empty()) {
+                if let Ok((target_dir, base_name, ext)) = crate::planner::evaluate_output_target_legacy(
+                    &src_path,
+                    Path::new(&job.source_rel_path),
+                    Path::new(dest_root_str),
+                    &job.recipe,
+                    &queue.output_config,
+                ) {
+                    let legacy_base = target_dir.join(format!("{base_name}.{ext}"));
+                    if !candidates.contains(&legacy_base) {
+                        candidates.push(legacy_base);
+                    }
+                    for n in 1..=3u32 {
+                        let numbered = target_dir.join(format!("{base_name} ({n}).{ext}"));
+                        if !candidates.contains(&numbered) {
+                            candidates.push(numbered);
+                        }
+                    }
+                }
+            }
+
+            let mut matched: Option<(String, u64)> = None;
+            for cand in candidates {
+                let cand_str = cand.to_string_lossy().to_string();
+                if cand_str.is_empty() || cand_str == job.source_path {
+                    continue;
+                }
+                if active_dests.contains(&cand_str.to_ascii_lowercase()) {
+                    continue;
+                }
+                let Ok(meta) = std::fs::metadata(&cand) else {
+                    continue;
+                };
+                if !meta.is_file() || meta.len() == 0 {
+                    continue;
+                }
+                if let (Some(sc), Ok(cc)) = (src_canon.as_ref(), cand.canonicalize()) {
+                    if *sc == cc {
+                        continue;
+                    }
+                }
+                matched = Some((cand_str, meta.len()));
+                break;
+            }
+
+            if let Some((found_path, bytes)) = matched {
+                active_dests.insert(found_path.to_ascii_lowercase());
+                job.destination_path = found_path;
+                job.status = JobStatus::Completed;
+                job.output_bytes = Some(bytes);
+                job.cleanup_outcome = CleanupOutcome::None;
+                job.error_stage = None;
+                job.error_message = None;
+                job.status_reason = Some("Recovered encoded output on disk".to_string());
+                job.updated_at = now;
+                recovered_count += 1;
+                total_bytes = total_bytes.saturating_add(bytes);
+                updated.push(job);
+            }
+        }
+
+        if !updated.is_empty() {
+            self.scheduler.db.upsert_jobs_batch(&updated)?;
+            self.scheduler.emit_snapshot_changed();
+        }
+
+        Ok(ReassociateOutputsResult {
+            recovered_count,
+            scanned_count,
+            total_bytes,
+        })
+    }
+
+    /// Scans output directories associated with a tab (configured `destination_root`,
+    /// job `destination_path` parent folders, and legacy mirrored subfolders) and removes
+    /// empty output folders bottom-up. Never removes any source folder or ancestor of a
+    /// source file.
+    pub fn clean_empty_output_folders(
+        &self,
+        queue_id: &str,
+    ) -> Result<CleanEmptyFoldersResult, String> {
+        let _guard = self.scheduler.cleanup_lock.lock();
+        let queue = self
+            .scheduler
+            .db
+            .get_queue(queue_id)?
+            .ok_or_else(|| "Queue not found".to_string())?;
+        let jobs = self.scheduler.db.list_jobs_for_queue(queue_id)?;
+
+        // Never delete any source root, source parent folder, or ancestor of a source file.
+        let mut protected_dirs: HashSet<PathBuf> = HashSet::new();
+        let mut protect_with_ancestors = |dir: &Path| {
+            let resolved = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+            for anc in resolved.ancestors() {
+                if !protected_dirs.insert(anc.to_path_buf()) {
+                    break;
+                }
+            }
+        };
+        for job in &jobs {
+            if let Some(parent) = Path::new(&job.source_path).parent() {
+                if !parent.as_os_str().is_empty() {
+                    protect_with_ancestors(parent);
+                }
+            }
+            if let Some(sr) = job.source_root.as_deref().filter(|s| !s.trim().is_empty()) {
+                protect_with_ancestors(Path::new(sr));
+            }
+        }
+
+        // Collect candidate output roots: tab destination_root + every job's destination parent
+        // and derived legacy destination root.
+        let mut candidate_roots: Vec<PathBuf> = Vec::new();
+        let mut seen_roots: HashSet<PathBuf> = HashSet::new();
+        let mut push_candidate = |dir: &Path| {
+            if dir.as_os_str().is_empty() || !dir.is_dir() {
+                return;
+            }
+            let canon = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+            if protected_dirs.contains(&canon) {
+                return;
+            }
+            if seen_roots.insert(canon.clone()) {
+                candidate_roots.push(canon);
+            }
+        };
+
+        if let Some(dr) = queue
+            .destination_root
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            push_candidate(Path::new(dr));
+        }
+        for job in &jobs {
+            if job.destination_path.trim().is_empty() || job.destination_path == job.source_path {
+                continue;
+            }
+            let dest_p = Path::new(&job.destination_path);
+            if let Some(parent) = dest_p.parent() {
+                push_candidate(parent);
+            }
+            let derived =
+                derive_destination_root_from_job(dest_p, Path::new(&job.source_rel_path));
+            if !derived.as_os_str().is_empty() {
+                push_candidate(&derived);
+            }
+        }
+
+        fn is_ignorable_os_junk(name: &str) -> bool {
+            name.eq_ignore_ascii_case(".DS_Store")
+                || name.eq_ignore_ascii_case("Thumbs.db")
+                || name.eq_ignore_ascii_case("desktop.ini")
+        }
+
+        fn prune_dir_recursive(
+            dir: &Path,
+            protected: &HashSet<PathBuf>,
+            visited: &mut HashSet<PathBuf>,
+            scanned: &mut usize,
+            removed: &mut usize,
+            depth: usize,
+        ) -> bool {
+            if depth > 32 {
+                return false;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(dir) else {
+                return false;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return false;
+            }
+            let canon = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+            if !visited.insert(canon.clone()) {
+                return false;
+            }
+            *scanned += 1;
+
+            let Ok(entries) = std::fs::read_dir(&canon) else {
+                return false;
+            };
+            let mut junk_files: Vec<PathBuf> = Vec::new();
+            let mut has_real_content = false;
+
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let Ok(ft) = entry.file_type() else {
+                    has_real_content = true;
+                    continue;
+                };
+                if ft.is_symlink() {
+                    has_real_content = true;
+                } else if ft.is_dir() {
+                    let child_removed =
+                        prune_dir_recursive(&p, protected, visited, scanned, removed, depth + 1);
+                    if !child_removed {
+                        has_real_content = true;
+                    }
+                } else {
+                    let fname = entry.file_name().to_string_lossy().to_string();
+                    if is_ignorable_os_junk(&fname) {
+                        junk_files.push(p);
+                    } else {
+                        has_real_content = true;
+                    }
+                }
+            }
+
+            if has_real_content || protected.contains(&canon) {
+                return false;
+            }
+            for junk in junk_files {
+                let _ = std::fs::remove_file(junk);
+            }
+            if std::fs::remove_dir(&canon).is_ok() {
+                *removed += 1;
+                true
+            } else {
+                false
+            }
+        }
+
+        let mut visited: HashSet<PathBuf> = HashSet::new();
+        let mut scanned_count = 0usize;
+        let mut removed_count = 0usize;
+
+        // Prune deepest roots first so nested candidates don't race parent scans.
+        candidate_roots.sort_by(|a, b| {
+            b.components()
+                .count()
+                .cmp(&a.components().count())
+                .then_with(|| a.cmp(b))
+        });
+
+        for root in candidate_roots {
+            if !root.is_dir() {
+                continue;
+            }
+            prune_dir_recursive(
+                &root,
+                &protected_dirs,
+                &mut visited,
+                &mut scanned_count,
+                &mut removed_count,
+                0,
+            );
+        }
+
+        Ok(CleanEmptyFoldersResult {
+            removed_count,
+            scanned_count,
+        })
+    }
+
     pub fn check_rows_drive_status(rows: &[JobRowSummary]) -> TabDriveStatus {
         crate::platform::check_paths_drive_status_iter(rows.iter().map(|r| r.source_path.as_str()))
     }

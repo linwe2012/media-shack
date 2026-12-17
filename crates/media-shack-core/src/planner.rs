@@ -1794,6 +1794,44 @@ pub fn evaluate_output_target(
         return Ok((target_dir, final_stem, final_ext));
     }
 
+    // Default template-less layout: keep all outputs for a tab in one flat folder
+    // (`dest_root`) instead of mirroring every nested source subfolder.
+    let target_dir = dest_root.to_path_buf();
+    let base_name = format!("{safe_stem}.{tag}");
+    Ok((target_dir, base_name, ext))
+}
+
+/// Legacy destination target evaluator preserving the pre-flat mirrored subfolder
+/// (`dest_root.join(&sanitized_rel_dir)`). Used exclusively when re-associating
+/// previously encoded/leaked outputs created under the old default layout.
+pub fn evaluate_output_target_legacy(
+    input_path: &Path,
+    source_rel_path: &Path,
+    dest_root: &Path,
+    recipe: &EncodeRecipe,
+    output_config: &OutputConfig,
+) -> Result<(PathBuf, String, String), String> {
+    let tmpl = output_config.path_template.as_deref().unwrap_or("").trim();
+    if output_config.mode == OutputMode::ReplaceOriginal || !tmpl.is_empty() {
+        return evaluate_output_target(input_path, source_rel_path, dest_root, recipe, output_config);
+    }
+    let raw_stem = input_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "video".to_string());
+    let transformed_stem = apply_output_regex_to_stem(&raw_stem, output_config)?;
+    let safe_stem = sanitize_path_segment(&transformed_stem);
+    let ext = recipe.container.ext().to_string();
+    let tag = recipe.filename_tag();
+
+    let rel_parent = source_rel_path.parent().unwrap_or_else(|| Path::new(""));
+    let mut sanitized_rel_dir = PathBuf::new();
+    for comp in rel_parent.components() {
+        if let Component::Normal(seg) = comp {
+            sanitized_rel_dir.push(sanitize_path_segment(&seg.to_string_lossy()));
+        }
+    }
     let target_dir = dest_root.join(&sanitized_rel_dir);
     let base_name = format!("{safe_stem}.{tag}");
     Ok((target_dir, base_name, ext))

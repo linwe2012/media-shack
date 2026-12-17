@@ -608,6 +608,20 @@ impl Backend {
             .dequeue_jobs_with_progress(job_ids, delete_outputs, on_progress)
     }
 
+    pub fn reassociate_orphaned_outputs(
+        &self,
+        queue_id: &str,
+    ) -> Result<ReassociateOutputsResult, String> {
+        self.service.reassociate_orphaned_outputs(queue_id)
+    }
+
+    pub fn clean_empty_output_folders(
+        &self,
+        queue_id: &str,
+    ) -> Result<CleanEmptyFoldersResult, String> {
+        self.service.clean_empty_output_folders(queue_id)
+    }
+
     pub fn get_cleanup_candidates(&self, queue_id: &str) -> Result<Vec<CleanupCandidate>, String> {
         self.service.get_cleanup_candidates(queue_id)
     }
