@@ -1377,7 +1377,7 @@ impl MediaShackApp {
                                     .justify_between()
                                     .gap(px(8.0))
                                     .text_xs()
-                                    .text_color(Palette::text_secondary())
+                                    .text_color(Palette::text())
                                     .child(label)
                                     .when(!current_file.is_empty(), |r| {
                                         r.child(
@@ -1394,7 +1394,7 @@ impl MediaShackApp {
                                     .w_full()
                                     .h(px(4.0))
                                     .rounded(px(2.0))
-                                    .bg(Palette::surface_2())
+                                    .bg(Palette::border())
                                     .overflow_hidden()
                                     .child(
                                         div()
