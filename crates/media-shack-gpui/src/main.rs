@@ -489,6 +489,7 @@ fn main() {
         .run(move |cx| {
             gpui_kit::init(cx);
             apply_warm_charcoal_theme(cx);
+            crate::ui::app_shell::bind_app_keys(cx);
 
             set_app_icon_theme("auto");
 

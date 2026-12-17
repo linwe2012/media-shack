@@ -49,6 +49,7 @@ pub fn modal_backdrop(
 ) -> Stateful<Div> {
     div()
         .id(id)
+        .role(Role::Dialog)
         .absolute()
         .inset_0()
         .occlude()
@@ -112,8 +113,12 @@ pub fn dismissible_pill(
     fg: Rgba,
     on_dismiss: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
+    let label_str: SharedString = label.into();
     div()
         .id(id)
+        .role(Role::Button)
+        .aria_label(format!("Remove {label_str}"))
+        .tab_index(0)
         .flex()
         .items_center()
         .gap(px(4.0))
@@ -125,7 +130,7 @@ pub fn dismissible_pill(
         .text_xs()
         .text_color(fg)
         .on_click(on_dismiss)
-        .child(label.into())
+        .child(label_str)
         .child(lucide_icon(IconName::X, 10.0, fg))
 }
 

@@ -70,6 +70,21 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::collections::{HashMap, HashSet};
+
+gpui_kit::actions!(
+    media_shack,
+    [ToggleCommandPalette, OpenSettings, ToggleSidebar]
+);
+
+/// Registers application-wide GPUI keybindings for `MediaShack` key context.
+pub fn bind_app_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("cmd-p", ToggleCommandPalette, Some("MediaShack")),
+        KeyBinding::new("ctrl-p", ToggleCommandPalette, Some("MediaShack")),
+        KeyBinding::new("secondary-,", OpenSettings, Some("MediaShack")),
+        KeyBinding::new("secondary-\\", ToggleSidebar, Some("MediaShack")),
+    ]);
+}
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -1042,6 +1057,10 @@ impl MediaShackApp {
                 poster_warm_done: 0,
                 poster_retry_wake_at: None,
                 poster_retry_wake_gen: 0,
+                preview_frame_task: None,
+                preview_seek_task: None,
+                preview_playback_task: None,
+                storyboard_task: None,
             },
             settings: SettingsState {
                 settings_open: false,
@@ -2390,7 +2409,45 @@ impl Render for MediaShackApp {
             .flex()
             .flex_col()
             .size_full()
+            .key_context("MediaShack")
             .track_focus(&self.filter.filter_focus_handle)
+            .on_action(cx.listener(|this, _: &ToggleCommandPalette, window, cx| {
+                if this.forwarding.is_some()
+                    || this.forward_targets.is_some()
+                    || this.playground_ui.picker_open
+                {
+                    return;
+                }
+                if this.palette.palette_open {
+                    this.palette.palette_open = false;
+                    cx.notify();
+                } else {
+                    this.open_palette(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &OpenSettings, _window, cx| {
+                if this.forwarding.is_some()
+                    || this.forward_targets.is_some()
+                    || this.playground_ui.picker_open
+                {
+                    return;
+                }
+                if this.settings.settings_open {
+                    this.settings.settings_open = false;
+                    cx.notify();
+                } else {
+                    this.palette.palette_open = false;
+                    this.open_settings_and_refresh_review(cx);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _window, cx| {
+                if this.settings.settings_open || this.library_view_active {
+                    return;
+                }
+                this.sidebar_open = !this.sidebar_open;
+                cx.notify();
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {

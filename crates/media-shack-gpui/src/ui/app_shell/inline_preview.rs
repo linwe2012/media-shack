@@ -12,6 +12,9 @@ impl MediaShackApp {
     pub(in crate::ui) fn stop_inline_preview(&mut self) {
         self.preview.preview_playing = false;
         self.preview.preview_frame_loading = false;
+        self.preview.preview_playback_task = None;
+        self.preview.preview_seek_task = None;
+        self.preview.preview_frame_task = None;
         self.preview.preview_playback_gen = self.preview.preview_playback_gen.wrapping_add(1);
         self.preview.preview_seek_gen = self.preview.preview_seek_gen.wrapping_add(1);
         let sid = self.preview.inline_compare.live_session_id;
@@ -39,6 +42,10 @@ impl MediaShackApp {
     pub(in crate::ui) fn release_inline_preview_handles(&mut self) {
         self.preview.preview_playing = false;
         self.preview.preview_frame_loading = false;
+        self.preview.preview_playback_task = None;
+        self.preview.preview_seek_task = None;
+        self.preview.preview_frame_task = None;
+        self.preview.storyboard_task = None;
         self.preview.preview_playback_gen = self.preview.preview_playback_gen.wrapping_add(1);
         self.preview.preview_seek_gen = self.preview.preview_seek_gen.wrapping_add(1);
         self.preview.preview_job_id = None;
@@ -181,7 +188,7 @@ impl MediaShackApp {
         self.preview.preview_frame_loading = true;
         self.preview.preview_frame_error = None;
         let backend = self.backend.clone();
-        cx.spawn(async move |this, cx| {
+        self.preview.preview_frame_task = Some(cx.spawn(async move |this, cx| {
             let sp = source_path.clone();
             let res = cx
                 .background_executor()
@@ -219,8 +226,7 @@ impl MediaShackApp {
                 }
                 cx.notify();
             });
-        })
-        .detach();
+        }));
     }
 
     pub(in crate::ui) fn load_inline_preview_frame(
@@ -233,7 +239,7 @@ impl MediaShackApp {
         self.preview.preview_frame_loading = true;
         self.preview.preview_frame_error = None;
         let backend = self.backend.clone();
-        cx.spawn(async move |this, cx| {
+        self.preview.preview_frame_task = Some(cx.spawn(async move |this, cx| {
             let sp = source_path.clone();
             let res = cx
                 .background_executor()
@@ -255,8 +261,7 @@ impl MediaShackApp {
                 }
                 cx.notify();
             });
-        })
-        .detach();
+        }));
     }
 
     pub(in crate::ui) fn retry_inline_preview(
@@ -365,7 +370,7 @@ impl MediaShackApp {
                 let muted = self.preview.preview_muted;
                 self.preview.preview_seek_gen = self.preview.preview_seek_gen.wrapping_add(1);
                 let seek_gen = self.preview.preview_seek_gen;
-                cx.spawn(async move |this, cx| {
+                self.preview.preview_seek_task = Some(cx.spawn(async move |this, cx| {
                     let mpv_bg = mpv.clone();
                     let did_load = cx
                         .background_executor()
@@ -444,8 +449,7 @@ impl MediaShackApp {
                             break;
                         }
                     }
-                })
-                .detach();
+                }));
                 cx.notify();
                 return;
             }
@@ -495,7 +499,7 @@ impl MediaShackApp {
             let sp = source_path.clone();
             cx.notify();
 
-            cx.spawn(async move |this, cx| {
+            self.preview.preview_playback_task = Some(cx.spawn(async move |this, cx| {
                 let mpv_start = mpv.clone();
                 let sp_start = sp.clone();
                 let muted_start = this.update(cx, |app, _| app.preview.preview_muted).unwrap_or(false);
@@ -569,8 +573,7 @@ impl MediaShackApp {
                         .timer(Duration::from_millis(33))
                         .await;
                 }
-            })
-            .detach();
+            }));
             return;
         }
 
@@ -586,7 +589,7 @@ impl MediaShackApp {
         let mut cur_t = self.preview.preview_time_secs;
         let backend = self.backend.clone();
         cx.notify();
-        cx.spawn(async move |this, cx| loop {
+        self.preview.preview_playback_task = Some(cx.spawn(async move |this, cx| loop {
             let sp = source_path.clone();
             let t_req = cur_t;
             let backend_bg = backend.clone();
@@ -628,8 +631,7 @@ impl MediaShackApp {
             cx.background_executor()
                 .timer(Duration::from_millis(240))
                 .await;
-        })
-        .detach();
+        }));
     }
 
     pub(in crate::ui) fn render_inline_video_player_card(

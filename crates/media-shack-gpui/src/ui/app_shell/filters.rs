@@ -940,15 +940,6 @@ impl MediaShackApp {
             // shortcuts behind these two modal surfaces.
             return;
         }
-        if (ev.keystroke.modifiers.platform || ev.keystroke.modifiers.control) && key == "p" {
-            if self.palette.palette_open {
-                self.palette.palette_open = false;
-                cx.notify();
-            } else {
-                self.open_palette(window, cx);
-            }
-            return;
-        }
         if self.palette.palette_open {
             let queue_view_active = self.transcode.queue_view_active;
             match key {

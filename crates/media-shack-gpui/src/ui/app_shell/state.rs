@@ -11,7 +11,7 @@ use crate::ui::palette::{
 use crate::ui::preview_modal::{InlinePreviewCompareState, PreviewCompareState};
 use crate::ui::slider::MediaSlider;
 use gpui_kit::component::input::InputState;
-use gpui_kit::{Entity, FocusHandle, RenderImage, ScrollHandle, UniformListScrollHandle};
+use gpui_kit::{Entity, FocusHandle, RenderImage, ScrollHandle, Task, UniformListScrollHandle};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
@@ -382,6 +382,10 @@ pub(in crate::ui) struct PreviewState {
     pub(in crate::ui) poster_warm_done: usize,
     pub(in crate::ui) poster_retry_wake_at: Option<std::time::Instant>,
     pub(in crate::ui) poster_retry_wake_gen: u64,
+    pub(in crate::ui) preview_frame_task: Option<Task<()>>,
+    pub(in crate::ui) preview_seek_task: Option<Task<()>>,
+    pub(in crate::ui) preview_playback_task: Option<Task<()>>,
+    pub(in crate::ui) storyboard_task: Option<Task<()>>,
 }
 
 /// The review queue is fetched on entry/Refresh, never synchronously during a render.

@@ -24,6 +24,7 @@ pub(in crate::ui) struct CopyReviewPanel {
     error: Option<String>,
     busy: bool,
     scroll: ScrollHandle,
+    _load_task: Option<Task<()>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -250,18 +251,15 @@ fn storyboard_revision_key(job: &JobRecord) -> String {
 
 impl MediaShackApp {
     fn load_copy_review(&mut self, job_id: String, cx: &mut Context<Self>) {
-        self.transcode.copy_review = Some(CopyReviewPanel {
-            job_id: job_id.clone(), review: None, choices: Default::default(),
-            results: None, error: None, busy: true, scroll: ScrollHandle::new(),
-        });
         let backend = self.backend.clone();
-        cx.spawn(async move |app, cx| {
-            let request_job = job_id.clone();
+        let task_job_id = job_id.clone();
+        let load_task = cx.spawn(async move |app, cx| {
+            let request_job = task_job_id.clone();
             let outcome = cx.background_executor().spawn(async move {
                 backend.prepare_staged_copy_review(&request_job)
             }).await;
             let _ = app.update(cx, |this, cx| {
-                if let Some(panel) = this.transcode.copy_review.as_mut().filter(|p| p.job_id == job_id) {
+                if let Some(panel) = this.transcode.copy_review.as_mut().filter(|p| p.job_id == task_job_id) {
                     panel.busy = false;
                     match outcome {
                         Ok(Some(review)) => panel.review = Some(review),
@@ -271,7 +269,12 @@ impl MediaShackApp {
                     cx.notify();
                 }
             });
-        }).detach();
+        });
+        self.transcode.copy_review = Some(CopyReviewPanel {
+            job_id, review: None, choices: Default::default(),
+            results: None, error: None, busy: true, scroll: ScrollHandle::new(),
+            _load_task: Some(load_task),
+        });
         cx.notify();
     }
 
@@ -281,6 +284,7 @@ impl MediaShackApp {
         self.transcode.copy_review = Some(CopyReviewPanel {
             job_id, review: Some(review), choices: Default::default(), results: None,
             error: None, busy: false, scroll: ScrollHandle::new(),
+            _load_task: None,
         });
         cx.notify();
     }
@@ -642,7 +646,7 @@ impl MediaShackApp {
         self.preview.storyboard_loading = true;
         self.preview.storyboard_error = None;
         let backend = self.backend.clone();
-        cx.spawn(async move |this, cx| {
+        self.preview.storyboard_task = Some(cx.spawn(async move |this, cx| {
             let sp_bg = sp.clone();
             let res = cx
                 .background_executor()
@@ -662,8 +666,7 @@ impl MediaShackApp {
                 }
                 cx.notify();
             });
-        })
-        .detach();
+        }));
     }
 
     pub(super) fn run_enqueue_with_consent(
