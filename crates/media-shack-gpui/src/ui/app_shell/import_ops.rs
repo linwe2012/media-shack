@@ -830,8 +830,7 @@ impl MediaShackApp {
         let rows_generation = self.tab_rows_load_gen.get(&qid).copied();
         cx.notify();
         let backend = self.backend.clone();
-        let rescan_progress: Arc<Mutex<Option<media_shack_core::app_service::RescanProgressEvent>>> =
-            Arc::new(Mutex::new(None));
+        let rescan_progress: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let progress_writer = rescan_progress.clone();
         let rescan_done = Arc::new(AtomicBool::new(false));
         let done_reader = rescan_done.clone();
@@ -844,14 +843,7 @@ impl MediaShackApp {
                     break;
                 }
                 let latest = rescan_progress.lock().ok().and_then(|g| g.clone());
-                if let Some(ev) = latest {
-                    let text = if !ev.detail.is_empty() {
-                        ev.detail
-                    } else if !ev.stage.is_empty() {
-                        format!("{} ({}%)", ev.stage, ev.percent)
-                    } else {
-                        "Rescanning folder…".to_string()
-                    };
+                if let Some(text) = latest {
                     let ok = this.update(cx, |app, cx| {
                         if app.is_rescanning && app.rescan_progress_text.as_deref() != Some(text.as_str()) {
                             app.rescan_progress_text = Some(text);
@@ -877,8 +869,15 @@ impl MediaShackApp {
                         src_bg.as_deref(),
                         &cancel_bg,
                         move |ev| {
+                            let text = if !ev.detail.is_empty() {
+                                ev.detail.clone()
+                            } else if !ev.stage.is_empty() {
+                                format!("{} ({}%)", ev.stage, ev.percent)
+                            } else {
+                                "Rescanning folder…".to_string()
+                            };
                             if let Ok(mut slot) = progress_writer.lock() {
-                                *slot = Some(ev.clone());
+                                *slot = Some(text);
                             }
                         },
                     )?;

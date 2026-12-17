@@ -2472,7 +2472,7 @@ impl Render for MediaShackApp {
                     }, |el, caption| el.child(
                         div().debug_selector(|| "local-file-check".to_owned())
                             .flex_shrink_0().px(px(12.)).py(px(5.))
-                            .text_xs().text_color(Palette::muted()).child(caption),
+                            .text_xs().text_color(Palette::muted()).child(caption.to_string()),
                     ))
                     .when(self.workspace_refresh_issue.is_some(), |el| {
                         el.child(self.render_workspace_refresh_notice(cx))
