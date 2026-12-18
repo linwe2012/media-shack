@@ -2012,14 +2012,22 @@ export function createEncodeController(ctx: AppContext) {
       if (job) loadedSlice.push(job);
       else hasMissing = true;
     }
-    const visibleIds = new Set(loadedSlice.map((j) => j.id));
-    const builtRows = buildEncodeQueueRows(q, loadedSlice, loadedSlice, visibleIds, false);
+    const visibleSlice = dedupeVideoListJobs(loadedSlice);
+    const visibleIds = new Set(visibleSlice.map((j) => j.id));
+    const builtRows = buildEncodeQueueRows(q, loadedSlice, visibleSlice, visibleIds, false);
     const builtById = new Map<string, EncodeQueueRow>(builtRows.map((r) => [r.id, r]));
     const windowRows: EncodeQueueRow[] = [];
+    const seenSliceSources = new Set<string>();
     for (let i = start; i < end; i++) {
       const job = buf.jobsSlots[i];
       if (job) {
-        const r = builtById.get(job.id);
+        const src = (job.source_path || "").trim();
+        if (src) {
+          if (seenSliceSources.has(src)) continue;
+          seenSliceSources.add(src);
+        }
+        const rep = visibleSlice.find((v) => (src ? (v.source_path || "").trim() === src : v.id === job.id));
+        const r = rep ? builtById.get(rep.id) : builtById.get(job.id);
         if (r) windowRows.push(r);
       } else {
         windowRows.push(makeEncodePlaceholderRow(i));
@@ -2057,6 +2065,45 @@ export function createEncodeController(ctx: AppContext) {
     const finished = jobs.some((j) => ["completed", "below_savings_target", "canceled"].includes(j.status) && j.status_reason !== "Not selected");
     ctx.$("btn-retry-failed")?.classList.toggle("hidden", !incomplete && !retryable);
     ctx.$("btn-clear-completed")?.classList.toggle("hidden", !incomplete && !finished);
+  }
+
+  function videoListStatusRank(job: JobRecord): [number, number, number, number, string] {
+    let bucket = 5;
+    if (["encoding", "verifying", "publishing", "probing"].includes(job.status)) bucket = 0;
+    else if (["ready", "queued"].includes(job.status)) bucket = 1;
+    else if (["needs_attention", "failed", "interrupted", "below_savings_target"].includes(job.status)) bucket = 2;
+    else if (job.status === "completed") bucket = 3;
+    else if (job.status === "canceled") bucket = 4;
+    const notReplaced = job.cleanup_outcome === "trashed" ? 0 : 1;
+    return [bucket, notReplaced, job.position || 0, job.created_at || 0, job.id];
+  }
+
+  function compareRepRank(a: [number, number, number, number, string], b: [number, number, number, number, string]): number {
+    if (a[0] !== b[0]) return a[0] - b[0];
+    if (a[1] !== b[1]) return a[1] - b[1];
+    if (a[2] !== b[2]) return a[2] - b[2];
+    if (a[3] !== b[3]) return a[3] - b[3];
+    return a[4].localeCompare(b[4]);
+  }
+
+  function dedupeVideoListJobs(jobs: JobRecord[]): JobRecord[] {
+    const idxBySource = new Map<string, number>();
+    const out: JobRecord[] = [];
+    for (const job of jobs) {
+      const src = (job.source_path || "").trim();
+      if (!src) {
+        out.push(job);
+        continue;
+      }
+      const existingIdx = idxBySource.get(src);
+      if (existingIdx === undefined) {
+        idxBySource.set(src, out.length);
+        out.push(job);
+      } else if (compareRepRank(videoListStatusRank(job), videoListStatusRank(out[existingIdx])) < 0) {
+        out[existingIdx] = job;
+      }
+    }
+    return out;
   }
 
   function renderQueueList(q: QueueTab | null, allJobs: JobRecord[]): void {
@@ -2161,6 +2208,7 @@ export function createEncodeController(ctx: AppContext) {
       }
       allJobs = encodeCache.items;
     }
+    allJobs = dedupeVideoListJobs(allJobs);
     const searchMatcher = compileEncodeSearchMatcher();
     const useCompactList = allJobs.length >= 2500;
     const matchingJobs = allJobs.filter((job) => encodeFilterColumnMatch(job, searchMatcher));
@@ -2299,14 +2347,14 @@ export function createEncodeController(ctx: AppContext) {
       } else if (["ready", "queued"].includes(job.status)) {
         status = "In Queue";
         statusClass = "neutral";
-      } else if (["verifying", "publishing"].includes(job.status)) {
+      } else if (["probing", "verifying", "publishing"].includes(job.status)) {
         statusClass = "active";
       } else if (info.isPendingStats) status = "Computing stats…";
       else if (isSelectedStatus) {
         status = isChecked ? "Selected" : "Ready";
         statusClass = isChecked ? "active" : "";
       } else if (knownOut > 0 && (job.status === "completed" || job.status === "below_savings_target")) {
-        statusSummary = job.status === "below_savings_target" ? "Kept original" : status;
+        statusSummary = job.status === "below_savings_target" ? "Low Savings" : status;
         status = `${status} · ${fmtRatio(job.input_bytes, knownOut)} · ${fmtBytes(knownOut)}`;
       } else {
         const cls = statusBadgeClass(job.status);

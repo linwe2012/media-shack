@@ -80,21 +80,31 @@ pub fn cached_image_source(app_data_dir: &Path, path: PathBuf) -> ImageSource {
     if !media_shack_core::cache_crypto::is_encrypted_path(&path) {
         return ImageSource::from(path);
     }
-    static DECODED_ENC_IMAGES: OnceLock<Mutex<HashMap<PathBuf, Arc<RenderImage>>>> =
-        OnceLock::new();
-    let cache = DECODED_ENC_IMAGES.get_or_init(|| Mutex::new(HashMap::new()));
+    static DECODED_ENC_IMAGES: OnceLock<
+        Mutex<(HashMap<PathBuf, Arc<RenderImage>>, std::collections::VecDeque<PathBuf>)>,
+    > = OnceLock::new();
+    let cache = DECODED_ENC_IMAGES.get_or_init(|| {
+        Mutex::new((HashMap::new(), std::collections::VecDeque::new()))
+    });
     if let Ok(guard) = cache.lock() {
-        if let Some(existing) = guard.get(&path) {
+        if let Some(existing) = guard.0.get(&path) {
             return ImageSource::Render(existing.clone());
         }
     }
     if let Ok(bytes) = media_shack_core::cache_crypto::read_cache_file_bytes(app_data_dir, &path) {
         if let Some(rendered) = decode_image_bytes_to_render_image(&bytes) {
             if let Ok(mut guard) = cache.lock() {
-                if guard.len() >= 256 {
-                    guard.clear();
+                if !guard.0.contains_key(&path) {
+                    while guard.0.len() >= 512 {
+                        if let Some(oldest) = guard.1.pop_front() {
+                            guard.0.remove(&oldest);
+                        } else {
+                            break;
+                        }
+                    }
+                    guard.1.push_back(path.clone());
                 }
-                guard.insert(path, rendered.clone());
+                guard.0.insert(path, rendered.clone());
             }
             return ImageSource::Render(rendered);
         }

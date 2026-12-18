@@ -1,5 +1,5 @@
 use super::helpers::*;
-use super::{QueuePageColWidths, QueuePageVisibleCols};
+use super::{QueuePageColWidths, QueuePageVisibleCols, QueueRowDrag};
 use crate::models::{CleanupOutcome, JobRecord, JobStatus};
 use crate::ui::app_shell::{format_bytes_pub, MediaShackApp, SidebarTab};
 use crate::ui::components::{dropdown_menu_surface, lucide_icon};
@@ -637,9 +637,26 @@ impl MediaShackApp {
         let sel_vis_chk = Arc::clone(sel_vis_arc);
         let wait_ids_up = Arc::clone(waiting_ids_arc);
         let wait_ids_dn = Arc::clone(waiting_ids_arc);
+        let wait_ids_drop = Arc::clone(waiting_ids_arc);
+        let can_drag = is_waiting && waiting_ids_arc.len() > 1;
+        let drag_tab = self.active_queue_id();
+        let drag_source_jid = job.id.clone();
+        let drag_move_tab = drag_tab.clone();
+        let drag_move_jid = job.id.clone();
+        let drag_drop_tab = drag_tab.clone();
+        let drag_drop_jid = job.id.clone();
+        let drag_label = format!("#{} {}", row_i + 1, job_file_name(&job));
+        let drop_indicator = self
+            .queue_ui
+            .drag_drop_target
+            .as_ref()
+            .filter(|(id, _, _)| id == &job.id)
+            .map(|(_, before, _)| *before);
         let jid_rctx = job.id.clone();
 
         div()
+            .id(SharedString::from(format!("qp-row-wrap-{row_i}")))
+            .relative()
             .flex()
             .flex_col()
             .w_full()
@@ -650,6 +667,59 @@ impl MediaShackApp {
                 Palette::border()
             })
             .when(is_highlighted, |el| el.border_t_1().border_l_2())
+            .when(can_drag, |el| {
+                el.on_drag_move(cx.listener(
+                    move |this, ev: &DragMoveEvent<QueueRowDrag>, _, cx| {
+                        let (dt, dj) = {
+                            let d = ev.drag(cx);
+                            (d.tab.clone(), d.job_id.clone())
+                        };
+                        let mid_y = ev.bounds.origin.y + ev.bounds.size.height * 0.5;
+                        this.update_queue_drag_target(
+                            &dt,
+                            &dj,
+                            &drag_move_tab,
+                            &drag_move_jid,
+                            "row",
+                            ev.bounds.contains(&ev.event.position),
+                            ev.event.position.y < mid_y,
+                            cx,
+                        );
+                    },
+                ))
+                .on_drop(cx.listener(move |this, drag: &QueueRowDrag, _, cx| {
+                    this.drop_queue_drag_target(
+                        &drag.tab,
+                        &drag.job_id,
+                        &drag_drop_tab,
+                        &drag_drop_jid,
+                        &wait_ids_drop,
+                        cx,
+                    );
+                }))
+            })
+            .when(drop_indicator == Some(true), |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(2.0))
+                        .bg(Palette::accent()),
+                )
+            })
+            .when(drop_indicator == Some(false), |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(2.0))
+                        .bg(Palette::accent()),
+                )
+            })
             // Main Row
             .child(
                 div()
@@ -751,15 +821,26 @@ impl MediaShackApp {
                                     }),
                             ),
                     )
-                    // # Rank + Move Up/Down arrows
+                    // # Rank + Move Up/Down arrows (drag directly on this cell when waiting)
                     .when(vis.rank, |el| {
                         el.child(
                             div()
+                                .id(SharedString::from(format!("qp-rank-{row_i}")))
                                 .w(px(cols.rank))
                                 .flex_shrink_0()
                                 .flex()
                                 .items_center()
                                 .gap(px(2.0))
+                                .when(can_drag, |d| {
+                                    d.cursor(CursorStyle::OpenHand).on_drag(
+                                        QueueRowDrag {
+                                            tab: drag_tab,
+                                            job_id: drag_source_jid,
+                                            label: drag_label,
+                                        },
+                                        QueueRowDrag::preview,
+                                    )
+                                })
                                 .child(
                                     div()
                                         .w(px(22.0))
@@ -1171,12 +1252,14 @@ impl MediaShackApp {
                                                         .py(px(2.5))
                                                         .rounded(px(5.0))
                                                         .cursor_pointer()
-                                                        .bg(Palette::accent_soft())
-                                                        .border_1()
-                                                        .border_color(Palette::accent_border())
+                                                        .bg(rgba(0x00000000))
                                                         .text_size(px(10.5))
                                                         .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(Palette::accent_text())
+                                                        .text_color(Palette::muted())
+                                                        .hover(|s| {
+                                                            s.bg(Palette::text().opacity(0.12))
+                                                                .text_color(Palette::text())
+                                                        })
                                                         .on_click(cx.listener(move |this, _, _, cx| {
                                                             cx.stop_propagation();
                                                             this.open_preview_compare_for_job(&jid_delta, cx);
@@ -1312,14 +1395,12 @@ impl MediaShackApp {
                                                         } else {
                                                             Palette::surface_elevated()
                                                         })
-                                                        .border_1()
-                                                        .border_color(if is_suspended {
-                                                            Palette::warn()
-                                                        } else {
-                                                            Palette::border()
+                                                        .when(is_suspended, |el| {
+                                                            el.border_1().border_color(Palette::warn())
                                                         })
                                                         .hover(|s| s.bg(Palette::hover_bg()))
                                                         .text_size(px(10.5))
+                                                        .font_weight(FontWeight::MEDIUM)
                                                         .text_color(if is_suspended {
                                                             Palette::warn()
                                                         } else {
@@ -1351,11 +1432,14 @@ impl MediaShackApp {
                                                         .py(px(2.5))
                                                         .rounded(px(5.0))
                                                         .cursor_pointer()
-                                                        .bg(Palette::danger_soft())
-                                                        .border_1()
-                                                        .border_color(Palette::danger())
+                                                        .bg(rgba(0x00000000))
                                                         .text_size(px(10.5))
-                                                        .text_color(Palette::danger())
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(Palette::muted())
+                                                        .hover(|s| {
+                                                            s.bg(Palette::danger_soft())
+                                                                .text_color(Palette::danger())
+                                                        })
                                                         .on_click(cx.listener(move |this, _, _, cx| {
                                                             cx.stop_propagation();
                                                             if let Err(e) = this.backend.cancel_job_file(&jid_stop) {
@@ -1489,13 +1573,10 @@ impl MediaShackApp {
                                                         .bg(if is_larger_than_original {
                                                             Palette::warn().opacity(0.14)
                                                         } else {
-                                                            Palette::accent_soft()
+                                                            Palette::surface_elevated()
                                                         })
-                                                        .border_1()
-                                                        .border_color(if is_larger_than_original {
-                                                            Palette::warn().opacity(0.50)
-                                                        } else {
-                                                            Palette::accent_border()
+                                                        .when(is_larger_than_original, |el| {
+                                                            el.border_1().border_color(Palette::warn().opacity(0.50))
                                                         })
                                                         .hover(move |s| {
                                                             s.bg(if is_larger_than_original {
@@ -1509,7 +1590,7 @@ impl MediaShackApp {
                                                         .text_color(if is_larger_than_original {
                                                             Palette::warn()
                                                         } else {
-                                                            Palette::accent_text()
+                                                            Palette::text()
                                                         })
                                                         .on_click(cx.listener(move |this, _, _, cx| {
                                                             cx.stop_propagation();

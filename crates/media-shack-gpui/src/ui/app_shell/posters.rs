@@ -13,24 +13,38 @@ impl MediaShackApp {
         if self.preview.poster_error_by_source.is_empty() && self.preview.poster_cache_paths.is_empty() {
             return;
         }
-        let previous: std::collections::HashMap<_, _> = old.iter()
+        let previous_by_id: std::collections::HashMap<_, _> = old.iter()
             .filter(|row| self.preview.poster_error_by_source.contains_key(&row.source_path)
                 || self.preview.poster_cache_paths.contains_key(&row.source_path))
-            .map(|row| (row.source_path.as_str(), row))
+            .map(|row| (row.id.as_str(), row))
             .collect();
+        let old_sources: HashSet<&str> = old.iter().map(|r| r.source_path.as_str()).collect();
+        let mut saw_new_source = false;
         for row in rows {
-            let Some(prev) = previous.get(row.source_path.as_str()) else { continue };
-            if row.id != prev.id || row.input_bytes != prev.input_bytes || row.created_at != prev.created_at
-                || row.duration_secs != prev.duration_secs || row.needs_probe != prev.needs_probe
-            {
-                self.preview.poster_error_by_source.remove(&row.source_path);
-                self.preview.poster_retry_after.remove(&row.source_path);
-                self.preview.poster_cache_paths.remove(&row.source_path);
-                self.preview.poster_warmed_tabs.remove(qid);
-                if self.preview.preview_job_id.as_deref() == Some(row.id.as_str()) {
-                    self.preview.preview_job_id = None;
+            if let Some(prev) = previous_by_id.get(row.id.as_str()) {
+                if row.source_path != prev.source_path
+                    || row.input_bytes != prev.input_bytes
+                    || row.duration_secs != prev.duration_secs
+                    || row.is_replaced != prev.is_replaced
+                {
+                    self.preview.poster_error_by_source.remove(&row.source_path);
+                    self.preview.poster_retry_after.remove(&row.source_path);
+                    self.preview.poster_cache_paths.remove(&row.source_path);
+                    self.preview.poster_warmed_tabs.remove(qid);
+                    if self.preview.preview_job_id.as_deref() == Some(row.id.as_str()) {
+                        self.preview.preview_job_id = None;
+                    }
                 }
+            } else if !row.source_path.is_empty()
+                && !row.source_path.starts_with("mock://")
+                && !old_sources.contains(row.source_path.as_str())
+                && !self.preview.poster_cache_paths.contains_key(&row.source_path)
+            {
+                saw_new_source = true;
             }
+        }
+        if saw_new_source {
+            self.preview.poster_warmed_tabs.remove(qid);
         }
     }
 

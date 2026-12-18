@@ -68,5 +68,6 @@ export interface JobDetailsView {
   renameSource: () => void;
   deleteSource: () => void;
   chooseOutput: () => Promise<void>;
+  refreshSnapshot: () => Promise<void>;
   updatePendingJob: (patch: { recipe?: Record<string, any>; compat_overrides?: Record<string, any>; destination_path?: string }) => Promise<JobRecord>;
 }

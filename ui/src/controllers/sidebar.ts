@@ -375,6 +375,7 @@ export function createSidebarController(ctx: AppContext): SidebarController {
           await ctx.refreshSnapshot();
         }
       },
+      refreshSnapshot: () => ctx.refreshSnapshot(),
       updatePendingJob: async (patch) => {
         const updated = await ctx.invoke<JobRecord>("update_pending_job", { jobId: job.id, patch });
         await ctx.refreshSnapshot();

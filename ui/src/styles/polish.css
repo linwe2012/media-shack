@@ -1317,19 +1317,20 @@
   padding: 0 10px;
   gap: 5px;
   border-radius: 8px;
-  background: var(--surface-3);
-  border: 1px solid var(--border);
-  color: var(--text);
+  background: var(--accent);
+  border: 1px solid var(--accent);
+  color: var(--accent-fg);
   font-size: 12px;
-  font-weight: 550;
+  font-weight: 600;
   display: inline-flex;
   align-items: center;
   justify-content: center;
 }
 
 .status-lineage-rescan-btn:hover:not(:disabled) {
-  background: var(--seg-active-bg);
-  border-color: var(--border-strong);
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+  color: var(--accent-fg);
 }
 
 .status-bar-encode-wrap {

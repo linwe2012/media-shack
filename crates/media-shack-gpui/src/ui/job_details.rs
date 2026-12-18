@@ -245,8 +245,8 @@ pub(in crate::ui) fn issue_mentions_pix_fmt(iss: &CompatIssue) -> bool {
 }
 
 fn storyboard_revision_key(job: &JobRecord) -> String {
-    let fp = job.source_fingerprint.as_ref();
-    format!("{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}", job.source_path, job.input_bytes, fp.map(|f| f.size_bytes).unwrap_or(0), fp.map(|f| f.mtime_ns).unwrap_or(0), fp.map(|f| f.head_hash.as_str()).unwrap_or(""))
+    let replaced = job.cleanup_outcome == CleanupOutcome::Trashed || job.destination_path == job.source_path;
+    format!("{}\u{1f}{}\u{1f}{}", job.source_path, job.input_bytes, u8::from(replaced))
 }
 
 impl MediaShackApp {
@@ -542,8 +542,14 @@ impl MediaShackApp {
     }
 
     pub(in crate::ui) fn reload_detail_job(&mut self, job_id: &str, cx: &mut Context<Self>) {
-        self.transcode.detail_job_record = None;
-        self.ensure_detail_job_loaded(job_id, cx);
+        if self.transcode.detail_job_id.as_deref() != Some(job_id) {
+            self.transcode.detail_job_record = None;
+            self.ensure_detail_job_loaded(job_id, cx);
+            return;
+        }
+        if let Ok(fresh) = self.backend.get_job(job_id) {
+            self.transcode.detail_job_record = fresh;
+        }
     }
 
     pub(in crate::ui) fn open_job_recipe_modal(
@@ -642,11 +648,11 @@ impl MediaShackApp {
             JobStatus::Verifying => "Verifying",
             JobStatus::Publishing => "Publishing",
             JobStatus::Completed => "Done",
-            JobStatus::NeedsAttention => "Needs Attention",
+            JobStatus::NeedsAttention => "Needs Review",
             JobStatus::Failed => "Failed",
             JobStatus::Canceled => "Canceled",
             JobStatus::Interrupted => "Interrupted",
-            JobStatus::BelowSavingsTarget => "Below Savings",
+            JobStatus::BelowSavingsTarget => "Low Savings",
         }
         .to_string();
 
@@ -1737,6 +1743,24 @@ impl MediaShackApp {
         .flatten()
         .collect();
 
+        let quick_enqueue_expanded = self.settings.ui_settings.quick_enqueue_expanded;
+        let quick_presets: Vec<crate::models::NamedPreset> = self
+            .meta
+            .as_ref()
+            .map(|m| {
+                m.named_presets
+                    .iter()
+                    .filter(|p| !p.playground_only)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let quick_presets_count = quick_presets.len();
+        let quick_jid = job_id.clone();
+        let quick_qid = row.queue_id.clone();
+        let quick_is_listed = effective_status == JobStatus::Listed;
+        let show_quick_enqueue = !source_path.starts_with("mock://");
+
         cards.push(
             div()
                 .flex()
@@ -1774,6 +1798,152 @@ impl MediaShackApp {
                         .gap(px(8.0))
                         .children(action_groups),
                 )
+                .when(show_quick_enqueue, |card| {
+                    card.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .rounded(px(8.0))
+                            .bg(Palette::canvas())
+                            .border_1()
+                            .border_color(Palette::border())
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .id("jd-quick-enqueue-toggle")
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .px(px(9.0))
+                                    .py(px(6.0))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(Palette::hover_bg()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings.ui_settings.quick_enqueue_expanded =
+                                            !this.settings.ui_settings.quick_enqueue_expanded;
+                                        this.persist_settings();
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(lucide_icon(
+                                                if quick_enqueue_expanded {
+                                                    IconName::ChevronDown
+                                                } else {
+                                                    IconName::ChevronRight
+                                                },
+                                                12.5,
+                                                Palette::muted(),
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(Palette::text())
+                                                    .child("Quick Enqueue with Recipe"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(Palette::muted())
+                                            .child(if quick_presets_count == 0 {
+                                                "No presets".to_string()
+                                            } else {
+                                                format!("{quick_presets_count} preset{}", if quick_presets_count == 1 { "" } else { "s" })
+                                            }),
+                                    ),
+                            )
+                            .when(quick_enqueue_expanded, |box_el| {
+                                box_el.child(
+                                    div()
+                                        .px(px(9.0))
+                                        .py(px(8.0))
+                                        .border_t_1()
+                                        .border_color(Palette::border())
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap(px(5.0))
+                                        .when(quick_presets.is_empty(), |d| {
+                                            d.child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(Palette::muted())
+                                                    .child("No saved presets yet — save presets in Queue Setup."),
+                                            )
+                                        })
+                                        .children(quick_presets.into_iter().map(|pr| {
+                                            let jid_p = quick_jid.clone();
+                                            let qid_p = quick_qid.clone();
+                                            let pname = pr.name.clone();
+                                            let mut p_recipe = pr.recipe.clone();
+                                            p_recipe.preset_name = Some(pr.name.clone());
+                                            let p_ov = p_recipe.compat_overrides.clone();
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "jd-quick-preset-{}",
+                                                    pr.id
+                                                )))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .px(px(8.0))
+                                                .py(px(4.0))
+                                                .rounded(px(6.0))
+                                                .cursor_pointer()
+                                                .bg(Palette::surface())
+                                                .border_1()
+                                                .border_color(Palette::border())
+                                                .hover(|s| {
+                                                    s.bg(Palette::accent_soft())
+                                                        .border_color(Palette::accent_border())
+                                                })
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(Palette::text())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    match this.backend.requeue_job_with_recipe(
+                                                        &jid_p,
+                                                        p_recipe.clone(),
+                                                        Some(p_ov.clone()),
+                                                        None,
+                                                    ) {
+                                                        Ok(updated) => {
+                                                            this.reload_meta_only(cx);
+                                                            if !qid_p.is_empty() {
+                                                                this.ensure_tab_rows_loaded(&qid_p, true, cx);
+                                                                this.ensure_queue_jobs_loaded(&qid_p, true, cx);
+                                                            }
+                                                            if quick_is_listed {
+                                                                this.reload_detail_job(&updated.id, cx);
+                                                                this.set_status(format!(
+                                                                    "Queued with preset \"{pname}\"."
+                                                                ));
+                                                            } else {
+                                                                this.set_status(format!(
+                                                                    "Queued another copy with preset \"{pname}\"."
+                                                                ));
+                                                            }
+                                                        }
+                                                        Err(err) => this.set_error(err),
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .child(lucide_icon(
+                                                    IconName::Play,
+                                                    10.0,
+                                                    Palette::accent_text(),
+                                                ))
+                                                .child(pr.name)
+                                        })),
+                                )
+                            }),
+                    )
+                })
                 .when_some(full_job, |d, j| {
                     let display_dest = if effective_status == JobStatus::Listed {
                         self.active_tab()

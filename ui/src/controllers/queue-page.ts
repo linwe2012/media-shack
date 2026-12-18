@@ -1235,17 +1235,17 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
           ]
         : [];
       if (job.status === "encoding" || (job.status === "completed" && canOpenDelta) || (["canceled", "interrupted", "failed"].includes(job.status) && canOpenDelta)) {
-        actions.push({ id: "live", label: "Delta", title: "Open Delta Window (Original, Encoded & Delta)", className: "btn btn-sm btn-secondary" });
+        actions.push({ id: "live", label: "Delta", title: "Open Delta Window (Original, Encoded & Delta)", className: "btn btn-sm btn-row-ghost" });
       }
       if (job.status === "encoding") {
         actions.push({
           id: isSuspended ? "resume-encode" : "suspend-encode",
           label: isSuspended ? "Resume" : "Pause",
           title: isSuspended ? "Resume suspended FFmpeg transcode" : "Temporarily suspend FFmpeg transcode",
-          className: isSuspended ? "btn btn-sm btn-replace-warn" : "btn btn-sm btn-secondary",
+          className: isSuspended ? "btn btn-sm btn-replace-warn" : "btn btn-sm btn-row-soft",
         });
       }
-      if (isStoppable) actions.push({ id: "stop", label: "Stop", title: isBusy ? "Stop this active job" : "Stop and cancel this queued job", className: "btn btn-sm btn-danger-outline" });
+      if (isStoppable) actions.push({ id: "stop", label: "Stop", title: isBusy ? "Stop this active job" : "Stop and cancel this queued job", className: "btn btn-sm btn-stop-quiet" });
       if (job.status !== "completed" && job.status !== "below_savings_target" && job.status !== "listed") {
         overflowActions.push({ id: "requeue", label: "Re-queue with current setup", title: "Add this file back to the Queue with current setup", className: "btn btn-sm btn-secondary" });
       }
@@ -2465,6 +2465,24 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
               [ids[a], ids[b]] = [ids[b], ids[a]];
               await ctx.invoke("reorder_jobs", { queueId: job.queue_id, orderedJobIds: ids });
             }
+          }
+          if (action.startsWith("move-before:") || action.startsWith("move-after:")) {
+            const placeBefore = action.startsWith("move-before:");
+            const targetId = action.slice(placeBefore ? "move-before:".length : "move-after:".length);
+            if (!targetId || targetId === id) return;
+            const curSnap = ctx.getSnapshot();
+            const ids = (curSnap?.jobs || []).filter((candidate) => candidate.queue_id === job.queue_id).map((candidate) => candidate.id);
+            const waiting = (curSnap?.jobs || []).filter((candidate) => candidate.queue_id === job.queue_id && ["ready", "queued"].includes(candidate.status)).map((candidate) => candidate.id);
+            const waitingSet = new Set(waiting);
+            if (!waitingSet.has(id) || !waitingSet.has(targetId)) return;
+            const nextWaiting = waiting.filter((wid) => wid !== id);
+            const targetIdx = nextWaiting.indexOf(targetId);
+            if (targetIdx < 0) return;
+            nextWaiting.splice(placeBefore ? targetIdx : targetIdx + 1, 0, id);
+            if (nextWaiting.every((wid, i) => wid === waiting[i])) return;
+            let cursor = 0;
+            const nextOrdered = ids.map((jid) => (waitingSet.has(jid) ? nextWaiting[cursor++] : jid));
+            await ctx.invoke("reorder_jobs", { queueId: job.queue_id, orderedJobIds: nextOrdered });
           }
         },
         onMounted: (ctrl) => {

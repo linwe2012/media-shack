@@ -2695,9 +2695,13 @@ impl Render for MediaShackApp {
             .when(self.playground_ui.preset_modal_open, |el| {
                 el.child(self.render_playground_preset_modal(cx))
             })
-            .when(self.lineage_popover_open && self.settings.ui_settings.show_status_bar, |el| {
-                el.child(self.render_lineage_popover(cx))
-            })
+            .when(
+                self.lineage_popover_open
+                    && self.settings.ui_settings.show_status_bar
+                    && !self.settings.settings_open
+                    && !self.library_view_active,
+                |el| el.child(self.render_lineage_popover(cx)),
+            )
             .when(self.transcode.running_encodes_popover_open && self.settings.ui_settings.show_status_bar, |el| {
                 el.child(self.render_running_encodes_popover(cx))
             })

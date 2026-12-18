@@ -11,10 +11,95 @@ use self::helpers::{
 use crate::models::{CleanupOutcome, JobProgressEvent, JobRecord, JobStatus, SpeedSample};
 use crate::ui::app_shell::filters::prune_selection_to_visible;
 use crate::ui::app_shell::MediaShackApp;
+use crate::ui::theme::Palette;
 use gpui_kit::*;
 use std::collections::{HashMap, HashSet};
 use std::cell::RefCell;
 use std::sync::Arc;
+
+#[derive(Clone)]
+pub(super) struct QueueRowDrag {
+    pub tab: String,
+    pub job_id: String,
+    pub label: String,
+}
+
+pub(super) struct QueueRowDragPreview(String);
+
+impl Render for QueueRowDragPreview {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .rounded(px(6.0))
+            .px(px(8.0))
+            .py(px(4.0))
+            .bg(Palette::surface_elevated())
+            .border_1()
+            .border_color(Palette::accent())
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(Palette::text())
+            .shadow_md()
+            .child(self.0.clone())
+    }
+}
+
+impl QueueRowDrag {
+    pub(super) fn preview(
+        drag: &Self,
+        _: Point<Pixels>,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Entity<QueueRowDragPreview> {
+        cx.new(|_| QueueRowDragPreview(drag.label.clone()))
+    }
+}
+
+/// Computes the next full queue ordering when moving `source_id` before or after
+/// `target_id` within `waiting_ids`, keeping all non-waiting jobs pinned in place.
+/// Returns `None` if either ID is invalid or the ordering would not change.
+pub(super) fn reorder_waiting_queue_ids(
+    ordered: &[String],
+    waiting_ids: &[String],
+    source_id: &str,
+    target_id: &str,
+    place_before: bool,
+) -> Option<Vec<String>> {
+    if source_id == target_id || waiting_ids.len() < 2 {
+        return None;
+    }
+    let waiting_set: HashSet<&str> = waiting_ids.iter().map(String::as_str).collect();
+    if !waiting_set.contains(source_id) || !waiting_set.contains(target_id) {
+        return None;
+    }
+    if !ordered.iter().any(|id| id == source_id) || !ordered.iter().any(|id| id == target_id) {
+        return None;
+    }
+    let mut new_waiting: Vec<String> = waiting_ids
+        .iter()
+        .filter(|id| id.as_str() != source_id)
+        .cloned()
+        .collect();
+    let target_idx = new_waiting.iter().position(|id| id == target_id)?;
+    let insert_idx = if place_before {
+        target_idx
+    } else {
+        target_idx + 1
+    };
+    new_waiting.insert(insert_idx, source_id.to_string());
+    if new_waiting.as_slice() == waiting_ids {
+        return None;
+    }
+    let mut next_waiting = new_waiting.into_iter();
+    let mut next_ordered = Vec::with_capacity(ordered.len());
+    for id in ordered {
+        if waiting_set.contains(id.as_str()) {
+            next_ordered.push(next_waiting.next().unwrap_or_else(|| id.clone()));
+        } else {
+            next_ordered.push(id.clone());
+        }
+    }
+    Some(next_ordered)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TelemetryChartMetric {
@@ -147,6 +232,8 @@ pub(super) struct QueuePageState {
     pub virtual_list_keys: RefCell<Vec<u64>>,
     pub virtual_list_indices: RefCell<HashMap<String, usize>>,
     pub virtual_list_row_job_ids: RefCell<Vec<String>>,
+    /// `(target_job_id, place_before, zone_tag)` while dragging a waiting queue row.
+    pub drag_drop_target: Option<(String, bool, &'static str)>,
 }
 
 impl QueuePageState {
@@ -159,6 +246,7 @@ impl QueuePageState {
         self.actionable_subfilter_by_tab.remove(id);
         self.same_video_filter_by_tab.remove(id);
         self.queued_jobs_cache.remove(id);
+        self.drag_drop_target = None;
         if self.loading_queue_id.as_deref() == Some(id) {
             self.loading_queue_id = None;
         }
@@ -201,6 +289,7 @@ impl Default for QueuePageState {
             virtual_list_keys: RefCell::new(Vec::new()),
             virtual_list_indices: RefCell::new(HashMap::new()),
             virtual_list_row_job_ids: RefCell::new(Vec::new()),
+            drag_drop_target: None,
         }
     }
 }
@@ -810,6 +899,86 @@ impl MediaShackApp {
         }
         cx.notify();
     }
+
+    pub(in crate::ui) fn update_queue_drag_target(
+        &mut self,
+        drag_tab: &str,
+        drag_job_id: &str,
+        row_tab: &str,
+        target_job_id: &str,
+        zone: &'static str,
+        inside: bool,
+        place_before: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if inside && drag_tab == row_tab && drag_job_id != target_job_id {
+            let next = Some((target_job_id.to_string(), place_before, zone));
+            if self.queue_ui.drag_drop_target != next {
+                self.queue_ui.drag_drop_target = next;
+                cx.notify();
+            }
+        } else if self
+            .queue_ui
+            .drag_drop_target
+            .as_ref()
+            .is_some_and(|(id, _, z)| id == target_job_id && *z == zone)
+        {
+            self.queue_ui.drag_drop_target = None;
+            cx.notify();
+        }
+    }
+
+    pub(in crate::ui) fn drop_queue_drag_target(
+        &mut self,
+        drag_tab: &str,
+        drag_job_id: &str,
+        row_tab: &str,
+        target_job_id: &str,
+        waiting_ids: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        if drag_tab != row_tab || drag_job_id == target_job_id {
+            self.queue_ui.drag_drop_target = None;
+            cx.notify();
+            return;
+        }
+        let place_before = self
+            .queue_ui
+            .drag_drop_target
+            .as_ref()
+            .filter(|(id, _, _)| id == target_job_id)
+            .map(|(_, before, _)| *before)
+            .unwrap_or(true);
+        self.move_waiting_queue_job(drag_job_id, target_job_id, waiting_ids, place_before, cx);
+    }
+
+    pub(in crate::ui) fn move_waiting_queue_job(
+        &mut self,
+        source_id: &str,
+        target_id: &str,
+        waiting_ids: &[String],
+        place_before: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.queue_ui.drag_drop_target = None;
+        let qid = self.active_queue_id();
+        let Some(rows) = self.active_rows() else {
+            return;
+        };
+        let ordered: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+        let Some(next) =
+            reorder_waiting_queue_ids(&ordered, waiting_ids, source_id, target_id, place_before)
+        else {
+            cx.notify();
+            return;
+        };
+        if let Err(e) = self.backend.reorder_jobs(&qid, &next) {
+            self.set_error(e);
+        } else {
+            self.reload_active_queue_data(cx);
+        }
+        cx.notify();
+    }
 }
 
 #[cfg(test)]
@@ -1061,5 +1230,38 @@ mod tests {
         assert!(!summary.all_checked);
         assert!(summary.some_checked);
         assert_eq!(summary.selectable_ids.len(), 3);
+    }
+
+    #[test]
+    fn reorder_waiting_queue_ids_moves_waiting_jobs_with_non_waiting_pinned() {
+        let s = |v: &str| v.to_string();
+        let ordered = vec![s("enc"), s("w1"), s("done"), s("w2"), s("w3"), s("fail")];
+        let waiting = vec![s("w1"), s("w2"), s("w3")];
+
+        // Move w1 after w3
+        assert_eq!(
+            super::reorder_waiting_queue_ids(&ordered, &waiting, "w1", "w3", false),
+            Some(vec![s("enc"), s("w2"), s("done"), s("w3"), s("w1"), s("fail")])
+        );
+
+        // Move w3 before w1
+        assert_eq!(
+            super::reorder_waiting_queue_ids(&ordered, &waiting, "w3", "w1", true),
+            Some(vec![s("enc"), s("w3"), s("done"), s("w1"), s("w2"), s("fail")])
+        );
+
+        // No-op drops
+        assert_eq!(
+            super::reorder_waiting_queue_ids(&ordered, &waiting, "w1", "w2", true),
+            None
+        );
+        assert_eq!(
+            super::reorder_waiting_queue_ids(&ordered, &waiting, "w2", "w2", false),
+            None
+        );
+        assert_eq!(
+            super::reorder_waiting_queue_ids(&ordered, &waiting, "enc", "w2", true),
+            None
+        );
     }
 }

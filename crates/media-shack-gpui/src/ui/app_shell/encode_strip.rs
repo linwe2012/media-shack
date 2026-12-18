@@ -936,7 +936,16 @@ impl MediaShackApp {
                                         }
                                     }
                                 }))
-                                .child(lucide_icon(IconName::Pause, 12.0, Palette::muted()))
+                                .child(play_pause_icon(
+                                    "strip-pause-icon",
+                                    pause_scheduled,
+                                    12.0,
+                                    if pause_scheduled {
+                                        Palette::accent_text()
+                                    } else {
+                                        Palette::muted()
+                                    },
+                                ))
                                 .child(if pause_scheduled {
                                     "Cancel Pause"
                                 } else {
@@ -981,12 +990,14 @@ impl MediaShackApp {
                                 .px(px(10.0))
                                 .rounded(px(8.0))
                                 .cursor_pointer()
-                                .bg(Palette::danger_soft())
-                                .border_1()
-                                .border_color(Palette::danger())
+                                .bg(rgba(0x00000000))
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(Palette::danger())
+                                .text_color(Palette::muted())
+                                .hover(|s| {
+                                    s.bg(Palette::danger_soft())
+                                        .text_color(Palette::danger())
+                                })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if !qid_stop.is_empty() {
                                         match this.backend.stop_all_queue_jobs(&qid_stop) {
@@ -1004,7 +1015,7 @@ impl MediaShackApp {
                                         .w(px(8.0))
                                         .h(px(8.0))
                                         .rounded(px(1.5))
-                                        .bg(Palette::danger()),
+                                        .bg(Palette::muted()),
                                 )
                                 .child("Stop"),
                         )

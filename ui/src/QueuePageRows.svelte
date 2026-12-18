@@ -33,6 +33,65 @@
   let openMenuRowId = $state<string | null>(null);
   let openMenuTriggerEl: HTMLElement | null = null;
   let ctxMenu = $state<{ point: ContextMenuPoint; rowId: string; batchIds: string[] } | null>(null);
+  const QUEUE_ROW_DRAG_MIME = 'application/x-media-shack-queue-job';
+  let draggingRowId = $state<string | null>(null);
+  let dragTarget = $state<{ id: string; before: boolean } | null>(null);
+
+  function isRowReorderable(row: QueuePageRow): boolean {
+    return row.canMoveUp || row.canMoveDown;
+  }
+
+  function clearRowDrag(): void {
+    draggingRowId = null;
+    dragTarget = null;
+  }
+
+  function onRankDragStart(event: DragEvent, row: QueuePageRow): void {
+    if (!isRowReorderable(row)) {
+      event.preventDefault();
+      return;
+    }
+    event.stopPropagation();
+    draggingRowId = row.id;
+    dragTarget = null;
+    if (event.dataTransfer) {
+      event.dataTransfer.effectAllowed = 'move';
+      event.dataTransfer.setData(QUEUE_ROW_DRAG_MIME, row.id);
+      event.dataTransfer.setData('text/plain', row.id);
+    }
+  }
+
+  function onRowDragOver(event: DragEvent, row: QueuePageRow): void {
+    if (!draggingRowId || draggingRowId === row.id || !isRowReorderable(row)) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+    const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
+    const before = event.clientY < rect.top + rect.height / 2;
+    if (!dragTarget || dragTarget.id !== row.id || dragTarget.before !== before) {
+      dragTarget = { id: row.id, before };
+    }
+  }
+
+  function onRowDragLeave(event: DragEvent, row: QueuePageRow): void {
+    const related = event.relatedTarget as Node | null;
+    if (related && (event.currentTarget as HTMLElement).contains(related)) return;
+    if (dragTarget?.id === row.id) dragTarget = null;
+  }
+
+  function onRowDrop(event: DragEvent, row: QueuePageRow): void {
+    const sourceId = draggingRowId || event.dataTransfer?.getData(QUEUE_ROW_DRAG_MIME) || '';
+    const before = dragTarget?.id === row.id
+      ? dragTarget.before
+      : (() => {
+          const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
+          return event.clientY < rect.top + rect.height / 2;
+        })();
+    clearRowDrag();
+    if (!sourceId || sourceId === row.id || !isRowReorderable(row)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    props.onAction(sourceId, before ? `move-before:${row.id}` : `move-after:${row.id}`);
+  }
   const queueId = untrack(() => props.queueId);
   const openLogRowIds = untrack(() => props.rowsView?.logs) ?? new SvelteSet<string>();
   const collapsedGroupKeys = untrack(() => props.rowsView?.collapsed) ?? new SvelteSet<string>();
@@ -200,6 +259,8 @@
       for (const id of bitrateById.keys()) if (!ids.has(id)) bitrateById.delete(id);
       if ((openMenuRowId && !ids.has(openMenuRowId))
         || (ctxMenu && !next.rows.some((row) => row.id === ctxMenu?.rowId && row.visible))) closeMenu();
+      if (draggingRowId && !ids.has(draggingRowId)) clearRowDrag();
+      else if (dragTarget && !ids.has(dragTarget.id)) dragTarget = null;
     });
     applyColumnOrder();
   }
@@ -468,16 +529,23 @@
             {@const bitrateDiff = bitrateById.get(row.id) ?? row.bitrateDiff}
             {@const isLastInGroup = rowIdx === chunk.rows.length - 1}
             {@const logOpen = openLogRowIds.has(row.id)}
+            {@const reorderable = isRowReorderable(row)}
             <tr
               class="tc-row qp-group-variant-row"
               class:qp-group-first={rowIdx === 0}
               class:qp-group-last={isLastInGroup}
               class:selected={row.selected}
               class:qp-row-highlight={Boolean(row.highlighted)}
+              class:qp-is-dragging={draggingRowId === row.id}
+              class:qp-drop-before={dragTarget?.id === row.id && dragTarget.before}
+              class:qp-drop-after={dragTarget?.id === row.id && !dragTarget.before}
               class:menu-open={openMenuRowId === row.id || ctxMenu?.rowId === row.id}
               data-job-id={row.id}
               style="cursor:pointer;"
               tabindex="-1"
+              ondragover={(event) => onRowDragOver(event, row)}
+              ondragleave={(event) => onRowDragLeave(event, row)}
+              ondrop={(event) => onRowDrop(event, row)}
               onkeydown={(event) => { if (contextMenuKey(event)) openContextMenu(event, row); }}
               oncontextmenu={(event) => openContextMenu(event, row)}
               onclick={(event) => {
@@ -489,7 +557,7 @@
                 if (event.target instanceof Element && event.target.closest('input')) return;
                 if (!row.busy) props.onToggle(row.id, !row.checked);
               }}><input type="checkbox" class="qp-row-chk" checked={row.checked} disabled={row.busy} title={row.busy ? 'Cannot select while job is active' : `Select ${row.name}`} aria-label={`Select ${row.name}`} onchange={(event) => props.onToggle(row.id, event.currentTarget.checked)} /></td>
-              {#if visibleCols.rank}<td class="tabular-nums col-rank" data-column="rank"><div class="inline-row" style="gap:2px;"><span class="muted" style="min-width:16px;">{row.rank}</span>
+              {#if visibleCols.rank}<td class="tabular-nums col-rank" data-column="rank"><div class="inline-row" class:qp-rank-drag={reorderable} role={reorderable ? 'group' : undefined} aria-label={reorderable ? `Position ${row.rank}, drag to reorder ${row.name}` : undefined} style="gap:2px;" draggable={reorderable} title={reorderable ? 'Drag to reorder queued job' : undefined} ondragstart={(event) => onRankDragStart(event, row)} ondragend={clearRowDrag}><span class="muted" style="min-width:16px;">{row.rank}</span>
                 {#if row.canMoveUp}<button type="button" class="btn btn-ghost btn-sm qp-mv-up" title="Move earlier" aria-label={`Move ${row.name} earlier`} style="padding:0 3px;" onclick={() => props.onAction(row.id, 'move-up')}><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg></button>{/if}
                 {#if row.canMoveDown}<button type="button" class="btn btn-ghost btn-sm qp-mv-dn" title="Move later" aria-label={`Move ${row.name} later`} style="padding:0 3px;" onclick={() => props.onAction(row.id, 'move-down')}><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/></svg></button>{/if}
               </div></td>{/if}
@@ -628,11 +696,12 @@
       </tbody>
     {:else}
       {@const row = chunk.row}
+      {@const reorderable = isRowReorderable(row)}
       {@const progress = progressById.get(row.id) ?? row.progress}
       {@const compression = compressionById.get(row.id) ?? row.compression}
       {@const bitrateDiff = bitrateById.get(row.id) ?? row.bitrateDiff}
       <tbody>
-        <tr class="tc-row" class:selected={row.selected} class:qp-row-highlight={Boolean(row.highlighted)} class:menu-open={openMenuRowId === row.id || ctxMenu?.rowId === row.id} hidden={!row.visible} data-job-id={row.id} style="cursor:pointer;" tabindex="-1" onkeydown={(event) => { if (contextMenuKey(event)) openContextMenu(event, row); }} oncontextmenu={(event) => openContextMenu(event, row)} onclick={(event) => {
+        <tr class="tc-row" class:selected={row.selected} class:qp-row-highlight={Boolean(row.highlighted)} class:qp-is-dragging={draggingRowId === row.id} class:qp-drop-before={dragTarget?.id === row.id && dragTarget.before} class:qp-drop-after={dragTarget?.id === row.id && !dragTarget.before} class:menu-open={openMenuRowId === row.id || ctxMenu?.rowId === row.id} hidden={!row.visible} data-job-id={row.id} style="cursor:pointer;" tabindex="-1" ondragover={(event) => onRowDragOver(event, row)} ondragleave={(event) => onRowDragLeave(event, row)} ondrop={(event) => onRowDrop(event, row)} onkeydown={(event) => { if (contextMenuKey(event)) openContextMenu(event, row); }} oncontextmenu={(event) => openContextMenu(event, row)} onclick={(event) => {
           if (event.target instanceof Element && event.target.closest('button, input, a, .col-chk, .qp-row-menu-wrap, .tc-error-msg, .tc-tolerant-advice, .tc-error-log-wrap')) return;
           props.onSelect(row.id);
         }}>
@@ -640,7 +709,7 @@
             if (event.target instanceof Element && event.target.closest('input')) return;
             if (!row.busy) props.onToggle(row.id, !row.checked);
           }}><input type="checkbox" class="qp-row-chk" checked={row.checked} disabled={row.busy} title={row.busy ? 'Cannot select while job is active' : `Select ${row.name}`} aria-label={`Select ${row.name}`} onchange={(event) => props.onToggle(row.id, event.currentTarget.checked)} /></td>
-          {#if visibleCols.rank}<td class="tabular-nums col-rank" data-column="rank"><div class="inline-row" style="gap:2px;"><span class="muted" style="min-width:16px;">{row.rank}</span>
+          {#if visibleCols.rank}<td class="tabular-nums col-rank" data-column="rank"><div class="inline-row" class:qp-rank-drag={reorderable} role={reorderable ? 'group' : undefined} aria-label={reorderable ? `Position ${row.rank}, drag to reorder ${row.name}` : undefined} style="gap:2px;" draggable={reorderable} title={reorderable ? 'Drag to reorder queued job' : undefined} ondragstart={(event) => onRankDragStart(event, row)} ondragend={clearRowDrag}><span class="muted" style="min-width:16px;">{row.rank}</span>
             {#if row.canMoveUp}<button type="button" class="btn btn-ghost btn-sm qp-mv-up" title="Move earlier" aria-label={`Move ${row.name} earlier`} style="padding:0 3px;" onclick={() => props.onAction(row.id, 'move-up')}><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg></button>{/if}
             {#if row.canMoveDown}<button type="button" class="btn btn-ghost btn-sm qp-mv-dn" title="Move later" aria-label={`Move ${row.name} later`} style="padding:0 3px;" onclick={() => props.onAction(row.id, 'move-down')}><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/></svg></button>{/if}
           </div></td>{/if}
@@ -778,5 +847,20 @@
   }
   .qp-recipe-btn:hover {
     background: var(--hover-bg, rgba(255, 255, 255, 0.06));
+  }
+  .qp-rank-drag {
+    cursor: grab;
+  }
+  .qp-rank-drag:active {
+    cursor: grabbing;
+  }
+  .qp-is-dragging > td:not(.qp-merged-video-cell) {
+    opacity: 0.45;
+  }
+  .qp-drop-before > td:not(.qp-merged-video-cell) {
+    box-shadow: inset 0 2px 0 0 var(--accent);
+  }
+  .qp-drop-after > td:not(.qp-merged-video-cell) {
+    box-shadow: inset 0 -2px 0 0 var(--accent);
   }
 </style>

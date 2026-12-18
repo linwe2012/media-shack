@@ -2597,6 +2597,39 @@ fn requeue_job_with_recipe_preserves_completed_job_and_queues_edited_copy() {
 }
 
 #[test]
+fn requeue_job_with_recipe_enqueues_listed_job_in_place_without_duplicate() {
+    let dir = temp_test_dir("requeue_listed_in_place");
+    let db = Database::open(&dir).unwrap();
+    let sched = Scheduler::new(db.clone());
+    let q = seed_queue(&db, &dir);
+
+    let listed = seed_job(&db, &dir, &q.id, "listed_clip.mp4", JobStatus::Listed);
+    let mut preset_recipe = EncodeRecipe::archive_balanced_default();
+    preset_recipe.codec = VideoCodec::Av1;
+    preset_recipe.crf = 30;
+    preset_recipe.preset_name = Some("Compact AV1".to_string());
+
+    let queued = requeue_job_with_recipe_in_scheduler(
+        &sched,
+        &listed.id,
+        preset_recipe,
+        None,
+        None,
+    )
+    .expect("enqueue listed job with preset recipe");
+
+    assert_eq!(queued.id, listed.id, "Listed item must transition in place");
+    assert_eq!(queued.status, JobStatus::Ready);
+    assert_eq!(queued.recipe.codec, VideoCodec::Av1);
+    assert_eq!(queued.recipe.crf, 30);
+    assert_eq!(queued.status_reason.as_deref(), Some("Queued with preset \"Compact AV1\""));
+    let all_jobs = db.list_jobs_for_queue(&q.id).unwrap();
+    assert_eq!(all_jobs.len(), 1, "must not leave a duplicate Listed row behind");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn source_changes_never_enroll_a_missing_or_substituted_file() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();

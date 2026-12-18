@@ -39,6 +39,48 @@
   let quickFixBusy = $state(false);
 
   const setupPresets = $derived(chromeState.queueSetup?.presets ?? []);
+  let quickEnqueueExpanded = $state(
+    typeof localStorage !== 'undefined' && localStorage.getItem('ms_quick_enqueue_expanded') === 'true',
+  );
+  let quickEnqueueBusy = $state(false);
+  function toggleQuickEnqueueExpanded() {
+    quickEnqueueExpanded = !quickEnqueueExpanded;
+    try {
+      localStorage.setItem('ms_quick_enqueue_expanded', String(quickEnqueueExpanded));
+    } catch {
+      // Ignore storage failures
+    }
+  }
+  async function quickEnqueueWithPreset(preset: { id: string; name: string; recipe: EncodeRecipe }) {
+    if (!job || quickEnqueueBusy) return;
+    quickEnqueueBusy = true;
+    try {
+      const ov = normalizeCompatOverrides(preset.recipe.compat_overrides);
+      const nextRecipe: EncodeRecipe = {
+        ...JSON.parse(JSON.stringify(preset.recipe)),
+        preset_name: preset.name,
+        compat_overrides: ov,
+      };
+      const isListed = job.status === 'listed';
+      await window.__TAURI__.core.invoke('requeue_job_with_recipe', {
+        jobId: job.id,
+        recipe: nextRecipe,
+        compatOverrides: ov,
+        destinationPath: null,
+      });
+      showToast(
+        isListed
+          ? `Queued with preset "${preset.name}".`
+          : `Queued another copy with preset "${preset.name}".`,
+        'success',
+      );
+      await detail?.refreshSnapshot?.();
+    } catch (error) {
+      showToast(String(error), 'warn');
+    } finally {
+      quickEnqueueBusy = false;
+    }
+  }
   const editDirty = $derived(Boolean(
     editJobOpen && editInitialSnapshot && (
       JSON.stringify({ r: editRecipe, ov: editOverrides, dest: editDestPath.trim() }) !== editInitialSnapshot
@@ -385,7 +427,7 @@
     const jid = job?.id ?? null;
     const jStatus = job?.status ?? '';
     const inQ = Boolean(detail?.inQueueView);
-    const sourceKey = JSON.stringify([job?.source_path, job?.input_bytes, job?.source_fingerprint]);
+    const sourceKey = JSON.stringify([job?.source_path, job?.input_bytes, job?.cleanup_outcome === 'trashed']);
     const key = jid ? `${jid}:${jStatus}:${inQ ? 'q' : 'l'}:${showPreview ? '1' : '0'}` : null;
     const identityChanged = sourceKey !== lastPosterSource;
     lastPosterSource = sourceKey;
@@ -400,11 +442,11 @@
       posterUrl = null;
       posterLoading = false;
       posterError = null;
+      cmpAvail = null;
+      cmpFrames = null;
+      cmpError = '';
+      cmpLoading = false;
     }
-    cmpAvail = null;
-    cmpFrames = null;
-    cmpError = '';
-    cmpLoading = false;
     const reqVer = ++cmpReqVersion;
 
     if (!showPreview || !detail || !job || detail.isMock || detail.isImage) {
@@ -837,6 +879,45 @@
           {/if}
         </div>
         <div class="jd-action-groups">
+          <div class="jd-quick-enqueue-box">
+            <button
+              type="button"
+              id="jd-quick-enqueue-toggle"
+              class="jd-quick-enqueue-toggle"
+              aria-expanded={quickEnqueueExpanded}
+              onclick={toggleQuickEnqueueExpanded}
+            >
+              <span class="inline-row" style="gap:6px;">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  {#if quickEnqueueExpanded}
+                    <polyline points="6 9 12 15 18 9"/>
+                  {:else}
+                    <polyline points="9 18 15 12 9 6"/>
+                  {/if}
+                </svg>
+                <span>Quick Enqueue with Recipe</span>
+              </span>
+              <span class="muted" style="font-size:10.5px;">
+                {setupPresets.length === 0 ? 'No presets' : `${setupPresets.length} preset${setupPresets.length === 1 ? '' : 's'}`}
+              </span>
+            </button>
+            {#if quickEnqueueExpanded}
+              <div class="jd-quick-enqueue-body">
+                {#if setupPresets.length === 0}
+                  <span class="muted" style="font-size:11px;">No saved presets yet — save presets in Queue Setup.</span>
+                {:else}
+                  {#each setupPresets as preset (preset.id)}
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-secondary"
+                      disabled={quickEnqueueBusy}
+                      onclick={() => void quickEnqueueWithPreset(preset)}
+                    >{preset.name}</button>
+                  {/each}
+                {/if}
+              </div>
+            {/if}
+          </div>
           {#if detail.origReplaced}
             <div class="jd-action-group">
               <span class="jd-action-group-label">Files</span>
@@ -1233,5 +1314,35 @@
     font-weight: 600;
     color: var(--muted);
     letter-spacing: 0.02em;
+  }
+  .jd-quick-enqueue-box {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--canvas, var(--surface));
+    overflow: hidden;
+  }
+  .jd-quick-enqueue-toggle {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 6px 9px;
+    border: none;
+    background: transparent;
+    color: var(--text);
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .jd-quick-enqueue-toggle:hover {
+    background: var(--hover-bg, rgba(255, 255, 255, 0.06));
+  }
+  .jd-quick-enqueue-body {
+    padding: 8px 9px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
   }
 </style>

@@ -13,6 +13,7 @@
   import QueueSetup from './setup/QueueSetup.svelte';
   import AddMediaButtons from './components/AddMediaButtons.svelte';
   import StatusBarItem from './components/StatusBarItem.svelte';
+  import PlayPauseIcon from './components/PlayPauseIcon.svelte';
   import EmptyMediaActions from './components/EmptyMediaActions.svelte';
   import ProgressBar from './components/ProgressBar.svelte';
   import SegmentedControl from './components/SegmentedControl.svelte';
@@ -201,7 +202,7 @@
   }
 
   $effect(() => {
-    if (!chromeState.lineage || !settingsView.showStatusBar) {
+    if (!chromeState.lineage || !settingsView.showStatusBar || chromeState.settings?.active) {
       lineagePopoverOpen = false;
     }
   });
@@ -458,7 +459,7 @@
       <div class="ws-body">
         <main class="ws-main">
           <!-- Resource Bundle / Pipeline Lineage Strip (shown inline only when bottom status bar is hidden) -->
-          <div id="resource-lineage-bar" class="lineage-bar" class:hidden={!chromeState.lineage || settingsView.showStatusBar}>
+          <div id="resource-lineage-bar" class="lineage-bar" class:hidden={!chromeState.lineage || settingsView.showStatusBar || Boolean(chromeState.settings?.active)}>
             <div class="lineage-bar-row">
               <div class="lineage-left">
                 {#if chromeState.lineage && chromeState.lineage.sources.length > 0}
@@ -701,7 +702,7 @@
                       onclick={encodeStrip.pauseAfter}
                       title={encodeStrip.pauseScheduled ? 'Cancel pausing after the current file' : 'Pause queue after the current file finishes'}
                     >
-                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>
+                      <PlayPauseIcon showPlay={encodeStrip.pauseScheduled} size={12} />
                       <span>{encodeStrip.pauseScheduled ? 'Cancel Pause' : 'Pause After'}</span>
                     </button>
                   {:else if encodeStrip.hasPausedWaiting || encodeStrip.canStartStoppedQueue}
@@ -721,7 +722,7 @@
                     <button
                       id="btn-strip-stop"
                       type="button"
-                      class="btn btn-sm btn-danger-outline"
+                      class="btn btn-sm btn-stop-quiet"
                       onclick={encodeStrip.stopAll}
                       title="Stop all active and queued jobs in this tab"
                     >
@@ -1520,7 +1521,7 @@
           {/if}
         </div>
       </div>
-      {#if chromeState.lineage}
+      {#if chromeState.lineage && !chromeState.settings?.active}
         <div class="status-bar-center">
           <div class="status-bar-lineage-wrap">
             <StatusBarItem

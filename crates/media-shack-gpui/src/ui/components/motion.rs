@@ -1,10 +1,12 @@
 //! Paint-only feedback: final sizes, hitboxes and focus order from frame zero.
 //! gpui_kit::init follows the system preference; GPUI's one-shot animations
 //! finish immediately, without requesting frames, when App::reduce_motion is set.
+use gpui_kit::assets::IconName;
 use gpui_kit::base::animation::cubic_bezier;
 use gpui_kit::{
-    Animation, AnimationElement, AnimationExt, App, Div, ElementId, InteractiveElement,
-    IntoElement, MouseButton, RenderOnce, Stateful, Styled, Window,
+    div, px, Animation, AnimationElement, AnimationExt, App, Div, ElementId, InteractiveElement,
+    IntoElement, MouseButton, ParentElement, RenderOnce, Rgba, SharedString, Stateful, Styled,
+    Window,
 };
 use std::{
     cell::Cell,
@@ -85,6 +87,39 @@ impl RenderOnce for PressFeedback {
             window.refresh();
         })
     }
+}
+
+/// Animated Pause/Play icon swap using paint-only fade so hitboxes stay fixed
+/// and `App::reduce_motion()` completes immediately without extra frames.
+pub fn play_pause_icon(
+    id: impl Into<ElementId>,
+    show_play: bool,
+    size: f32,
+    color: Rgba,
+) -> impl IntoElement {
+    let base_id = id.into();
+    let anim_id = SharedString::from(format!("{base_id}-{}", if show_play { "play" } else { "pause" }));
+    div()
+        .w(px(size))
+        .h(px(size))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(super::buttons::lucide_icon(
+            if show_play {
+                IconName::Play
+            } else {
+                IconName::Pause
+            },
+            size,
+            color,
+        ))
+        .with_animation(
+            anim_id,
+            Animation::new(Motion::Notice.duration()).with_easing(ease),
+            move |el, progress| el.opacity(0.25 + 0.75 * progress),
+        )
 }
 
 #[cfg(test)]

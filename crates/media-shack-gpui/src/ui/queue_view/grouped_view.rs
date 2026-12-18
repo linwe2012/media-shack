@@ -1,5 +1,5 @@
 use super::helpers::*;
-use super::{QueuePageColWidths, QueuePageVisibleCols};
+use super::{QueuePageColWidths, QueuePageVisibleCols, QueueRowDrag};
 use crate::models::{CleanupOutcome, JobRecord, JobStatus};
 use crate::ui::app_shell::{format_bytes_pub, MediaShackApp, SidebarTab};
 use crate::ui::components::{dropdown_menu_surface, lucide_icon};
@@ -550,17 +550,80 @@ impl MediaShackApp {
             let sel_vis_chk = Arc::clone(sel_vis_arc);
             let wait_ids_up = Arc::clone(waiting_ids_arc);
             let wait_ids_dn = Arc::clone(waiting_ids_arc);
+            let wait_ids_drop_l = Arc::clone(waiting_ids_arc);
+            let wait_ids_drop_rec = Arc::clone(waiting_ids_arc);
+            let wait_ids_drop_r = Arc::clone(waiting_ids_arc);
+            let can_drag = is_waiting && waiting_ids_arc.len() > 1;
+            let drag_tab = qid.to_string();
+            let drag_source_jid = job.id.clone();
+            let drag_label = format!("#{} {}", row_i + 1, job_file_name(job));
+            let drop_indicator = self
+                .queue_ui
+                .drag_drop_target
+                .as_ref()
+                .filter(|(id, _, _)| id == &job.id)
+                .map(|(_, before, _)| *before);
+            let drag_move_tab_l = drag_tab.clone();
+            let drag_move_jid_l = job.id.clone();
+            let drag_drop_tab_l = drag_tab.clone();
+            let drag_drop_jid_l = job.id.clone();
+            let drag_move_tab_rec = drag_tab.clone();
+            let drag_move_jid_rec = job.id.clone();
+            let drag_drop_tab_rec = drag_tab.clone();
+            let drag_drop_jid_rec = job.id.clone();
+            let drag_move_tab_r = drag_tab.clone();
+            let drag_move_jid_r = job.id.clone();
+            let drag_drop_tab_r = drag_tab.clone();
+            let drag_drop_jid_r = job.id.clone();
 
             // Col 1 slot: checkbox + optional rank
             left_slots.push(
                 div()
                     .id(SharedString::from(format!("qp-gleft-{group_idx}-{v_idx}")))
+                    .relative()
                     .flex()
                     .items_center()
                     .h(px(VARIANT_ROW_H))
                     .gap(px(6.0))
                     .bg(slot_bg)
                     .when(!is_last, |d| d.border_b_1().border_color(Palette::border()))
+                    .when(can_drag, |el| {
+                        el.on_drag_move(cx.listener(
+                            move |this, ev: &DragMoveEvent<QueueRowDrag>, _, cx| {
+                                let (dt, dj) = {
+                                    let d = ev.drag(cx);
+                                    (d.tab.clone(), d.job_id.clone())
+                                };
+                                let mid_y = ev.bounds.origin.y + ev.bounds.size.height * 0.5;
+                                this.update_queue_drag_target(
+                                    &dt,
+                                    &dj,
+                                    &drag_move_tab_l,
+                                    &drag_move_jid_l,
+                                    "gleft",
+                                    ev.bounds.contains(&ev.event.position),
+                                    ev.event.position.y < mid_y,
+                                    cx,
+                                );
+                            },
+                        ))
+                        .on_drop(cx.listener(move |this, drag: &QueueRowDrag, _, cx| {
+                            this.drop_queue_drag_target(
+                                &drag.tab,
+                                &drag.job_id,
+                                &drag_drop_tab_l,
+                                &drag_drop_jid_l,
+                                &wait_ids_drop_l,
+                                cx,
+                            );
+                        }))
+                    })
+                    .when(drop_indicator == Some(true), |el| {
+                        el.child(div().absolute().top_0().left_0().right_0().h(px(2.0)).bg(Palette::accent()))
+                    })
+                    .when(drop_indicator == Some(false), |el| {
+                        el.child(div().absolute().bottom_0().left_0().right_0().h(px(2.0)).bg(Palette::accent()))
+                    })
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
@@ -622,11 +685,22 @@ impl MediaShackApp {
                     .when(vis.rank, |el| {
                         el.child(
                             div()
+                                .id(SharedString::from(format!("qp-grank-{group_idx}-{v_idx}")))
                                 .w(px(cols.rank))
                                 .flex_shrink_0()
                                 .flex()
                                 .items_center()
                                 .gap(px(2.0))
+                                .when(can_drag, |d| {
+                                    d.cursor(CursorStyle::OpenHand).on_drag(
+                                        QueueRowDrag {
+                                            tab: drag_tab,
+                                            job_id: drag_source_jid,
+                                            label: drag_label,
+                                        },
+                                        QueueRowDrag::preview,
+                                    )
+                                })
                                 .child(
                                     div()
                                         .w(px(22.0))
@@ -697,6 +771,7 @@ impl MediaShackApp {
                 recipe_slots.push(
                     div()
                         .id(SharedString::from(format!("qp-grec-{group_idx}-{v_idx}")))
+                        .relative()
                         .flex()
                         .items_center()
                         .gap(px(6.0))
@@ -707,6 +782,43 @@ impl MediaShackApp {
                         .hover(|s| s.bg(Palette::hover_bg()))
                         .cursor_pointer()
                         .when(!is_last, |d| d.border_b_1().border_color(Palette::border()))
+                        .when(can_drag, |el| {
+                            el.on_drag_move(cx.listener(
+                                move |this, ev: &DragMoveEvent<QueueRowDrag>, _, cx| {
+                                    let (dt, dj) = {
+                                        let d = ev.drag(cx);
+                                        (d.tab.clone(), d.job_id.clone())
+                                    };
+                                    let mid_y = ev.bounds.origin.y + ev.bounds.size.height * 0.5;
+                                    this.update_queue_drag_target(
+                                        &dt,
+                                        &dj,
+                                        &drag_move_tab_rec,
+                                        &drag_move_jid_rec,
+                                        "grec",
+                                        ev.bounds.contains(&ev.event.position),
+                                        ev.event.position.y < mid_y,
+                                        cx,
+                                    );
+                                },
+                            ))
+                            .on_drop(cx.listener(move |this, drag: &QueueRowDrag, _, cx| {
+                                this.drop_queue_drag_target(
+                                    &drag.tab,
+                                    &drag.job_id,
+                                    &drag_drop_tab_rec,
+                                    &drag_drop_jid_rec,
+                                    &wait_ids_drop_rec,
+                                    cx,
+                                );
+                            }))
+                        })
+                        .when(drop_indicator == Some(true), |el| {
+                            el.child(div().absolute().top_0().left_0().right_0().h(px(2.0)).bg(Palette::accent()))
+                        })
+                        .when(drop_indicator == Some(false), |el| {
+                            el.child(div().absolute().bottom_0().left_0().right_0().h(px(2.0)).bg(Palette::accent()))
+                        })
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
                             this.open_job_recipe_modal(&jid_sel_recipe, None, window, cx);
@@ -1067,6 +1179,7 @@ impl MediaShackApp {
             right_slots.push(
                 div()
                     .id(SharedString::from(format!("qp-gright-{group_idx}-{v_idx}")))
+                    .relative()
                     .flex()
                     .items_center()
                     .h(px(VARIANT_ROW_H))
@@ -1075,6 +1188,43 @@ impl MediaShackApp {
                     .hover(|s| s.bg(Palette::surface_elevated()))
                     .cursor_pointer()
                     .when(!is_last, |d| d.border_b_1().border_color(Palette::border()))
+                    .when(can_drag, |el| {
+                        el.on_drag_move(cx.listener(
+                            move |this, ev: &DragMoveEvent<QueueRowDrag>, _, cx| {
+                                let (dt, dj) = {
+                                    let d = ev.drag(cx);
+                                    (d.tab.clone(), d.job_id.clone())
+                                };
+                                let mid_y = ev.bounds.origin.y + ev.bounds.size.height * 0.5;
+                                this.update_queue_drag_target(
+                                    &dt,
+                                    &dj,
+                                    &drag_move_tab_r,
+                                    &drag_move_jid_r,
+                                    "gright",
+                                    ev.bounds.contains(&ev.event.position),
+                                    ev.event.position.y < mid_y,
+                                    cx,
+                                );
+                            },
+                        ))
+                        .on_drop(cx.listener(move |this, drag: &QueueRowDrag, _, cx| {
+                            this.drop_queue_drag_target(
+                                &drag.tab,
+                                &drag.job_id,
+                                &drag_drop_tab_r,
+                                &drag_drop_jid_r,
+                                &wait_ids_drop_r,
+                                cx,
+                            );
+                        }))
+                    })
+                    .when(drop_indicator == Some(true), |el| {
+                        el.child(div().absolute().top_0().left_0().right_0().h(px(2.0)).bg(Palette::accent()))
+                    })
+                    .when(drop_indicator == Some(false), |el| {
+                        el.child(div().absolute().bottom_0().left_0().right_0().h(px(2.0)).bg(Palette::accent()))
+                    })
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
@@ -1321,12 +1471,14 @@ impl MediaShackApp {
                                         .py(px(2.5))
                                         .rounded(px(5.0))
                                         .cursor_pointer()
-                                        .bg(Palette::accent_soft())
-                                        .border_1()
-                                        .border_color(Palette::accent_border())
+                                        .bg(rgba(0x00000000))
                                         .text_size(px(10.5))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(Palette::accent_text())
+                                        .text_color(Palette::muted())
+                                        .hover(|s| {
+                                            s.bg(Palette::text().opacity(0.12))
+                                                .text_color(Palette::text())
+                                        })
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
                                             this.open_preview_compare_for_job(&jid_delta, cx);
@@ -1368,11 +1520,14 @@ impl MediaShackApp {
                                         .py(px(2.5))
                                         .rounded(px(5.0))
                                         .cursor_pointer()
-                                        .bg(Palette::danger_soft())
-                                        .border_1()
-                                        .border_color(Palette::danger())
+                                        .bg(rgba(0x00000000))
                                         .text_size(px(10.5))
-                                        .text_color(Palette::danger())
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(Palette::muted())
+                                        .hover(|s| {
+                                            s.bg(Palette::danger_soft())
+                                                .text_color(Palette::danger())
+                                        })
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
                                             if let Err(e) = this.backend.cancel_job_file(&jid_stop)
@@ -1471,20 +1626,24 @@ impl MediaShackApp {
                                             .bg(if is_larger_than_original {
                                                 Palette::warn().opacity(0.14)
                                             } else {
-                                                Palette::accent_soft()
+                                                Palette::surface_elevated()
                                             })
-                                            .border_1()
-                                            .border_color(if is_larger_than_original {
-                                                Palette::warn().opacity(0.5)
-                                            } else {
-                                                Palette::accent_border()
+                                            .when(is_larger_than_original, |el| {
+                                                el.border_1().border_color(Palette::warn().opacity(0.5))
+                                            })
+                                            .hover(move |s| {
+                                                s.bg(if is_larger_than_original {
+                                                    Palette::warn().opacity(0.24)
+                                                } else {
+                                                    Palette::hover_bg()
+                                                })
                                             })
                                             .text_size(px(10.5))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(if is_larger_than_original {
                                                 Palette::warn()
                                             } else {
-                                                Palette::accent_text()
+                                                Palette::text()
                                             })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
@@ -2128,18 +2287,11 @@ impl MediaShackApp {
                                                 .cursor_pointer()
                                                 .bg(if is_larger {
                                                     Palette::warn().opacity(0.14)
-                                                } else if decided {
+                                                } else {
                                                     Palette::surface_elevated()
-                                                } else {
-                                                    Palette::accent_soft()
                                                 })
-                                                .border_1()
-                                                .border_color(if is_larger {
-                                                    Palette::warn().opacity(0.50)
-                                                } else if decided {
-                                                    Palette::border()
-                                                } else {
-                                                    Palette::accent_border()
+                                                .when(is_larger, |el| {
+                                                    el.border_1().border_color(Palette::warn().opacity(0.50))
                                                 })
                                                 .hover(move |s| {
                                                     s.bg(if is_larger {
@@ -2152,10 +2304,8 @@ impl MediaShackApp {
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(if is_larger {
                                                     Palette::warn()
-                                                } else if decided {
-                                                    Palette::text()
                                                 } else {
-                                                    Palette::accent_text()
+                                                    Palette::text()
                                                 })
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     cx.stop_propagation();

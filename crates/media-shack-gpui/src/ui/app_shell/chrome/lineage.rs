@@ -348,6 +348,9 @@ impl MediaShackApp {
         vw: f32,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        if self.settings.settings_open || self.library_view_active {
+            return None;
+        }
         let active_tab = self.active_tab()?;
         let qid = active_tab.id.clone();
         let meta_info = self.meta.as_ref().and_then(|s| s.tab_meta.get(&qid));
@@ -552,10 +555,23 @@ impl MediaShackApp {
                                         }),
                                     ))
                                     .child(
-                                        toolbar_control_btn("btn-pop-rescan-all", is_rescanning)
+                                        div()
+                                            .id("btn-pop-rescan-all")
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
                                             .gap(px(5.0))
+                                            .h(px(30.0))
                                             .px(px(10.0))
-                                            .hover(|s| s.bg(Palette::seg_active()))
+                                            .rounded(px(8.0))
+                                            .cursor_pointer()
+                                            .bg(Palette::accent())
+                                            .border_1()
+                                            .border_color(Palette::accent())
+                                            .hover(|s| s.opacity(0.9))
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Palette::accent_fg())
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 if this.is_rescanning {
                                                     this.cancel_delta_rescan(cx);
@@ -570,11 +586,7 @@ impl MediaShackApp {
                                                     IconName::RotateCcw
                                                 },
                                                 13.0,
-                                                if is_rescanning {
-                                                    Palette::accent_text()
-                                                } else {
-                                                    Palette::text()
-                                                },
+                                                Palette::accent_fg(),
                                             ))
                                             .child(if is_rescanning {
                                                 "Stop rescan"

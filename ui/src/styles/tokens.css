@@ -232,6 +232,35 @@ button:focus-visible, input:focus-visible, select:focus-visible, [tabindex]:focu
 .btn-ghost { border-color: transparent; background: transparent; }
 .btn-ghost:hover:not(:disabled) { background: var(--surface-2); }
 .btn-danger-outline { border-color: var(--err); color: var(--err); }
+.btn-stop-quiet {
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+}
+.btn-stop-quiet:hover:not(:disabled) {
+  border-color: transparent;
+  background: color-mix(in srgb, var(--err) 14%, transparent);
+  color: var(--err);
+}
+.btn-row-ghost {
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+}
+.btn-row-ghost:hover:not(:disabled) {
+  border-color: transparent;
+  background: color-mix(in srgb, var(--text) 12%, transparent);
+  color: var(--text);
+}
+.btn-row-soft {
+  border-color: transparent;
+  background: var(--surface-3, var(--surface-2));
+  color: var(--text);
+}
+.btn-row-soft:hover:not(:disabled) {
+  border-color: transparent;
+  background: color-mix(in srgb, var(--text) 14%, var(--surface-3, var(--surface-2)));
+}
 .btn-danger { background: var(--err); border-color: var(--err); color: #fff; }
 
 .toggle-inline {

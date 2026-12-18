@@ -674,6 +674,7 @@ fn clone_and_enqueue_job_with_recipe_in_scheduler(
         job.status,
         JobStatus::Probing | JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing
     );
+    let consume_listed_in_place = job.status == JobStatus::Listed;
 
     let ffprobe_opt = ffprobe_from_scheduler(sched);
     let mut reserved = sched.db.list_all_destination_paths()?;
@@ -683,24 +684,27 @@ fn clone_and_enqueue_job_with_recipe_in_scheduler(
         sched.cancel_active_job(Some(&job.id));
     }
 
-    // Always keep the existing job row and any old encoded output on disk intact,
-    // and insert a fresh job directly underneath at `job.position + 1`.
+    // For un-queued Listed items, transition the existing row in place so enqueueing with a
+    // recipe never leaves behind a duplicate Listed twin alongside the active queue job.
+    // Otherwise keep the existing job row intact and insert a fresh copy underneath.
     let mut updated = job.clone();
     clear_stale_job_attempt_state(&mut updated, compat_overrides.is_none());
     if let Some(ov) = compat_overrides {
         updated.compat_overrides = ov.clone();
         recipe.compat_overrides = ov;
     }
-    updated.id = Uuid::new_v4().to_string();
     updated.status = JobStatus::Listed;
-    updated.created_at = now;
     updated.updated_at = now;
     updated.completed_at = None;
     refresh_cloned_source_metadata(&mut updated, &resolved);
-    let normalized_position = sched
-        .db
-        .normalize_and_shift_positions_after_job(&job.queue_id, &job.id)?;
-    updated.position = normalized_position + 1;
+    if !consume_listed_in_place {
+        updated.id = Uuid::new_v4().to_string();
+        updated.created_at = now;
+        let normalized_position = sched
+            .db
+            .normalize_and_shift_positions_after_job(&job.queue_id, &job.id)?;
+        updated.position = normalized_position + 1;
+    }
 
     let safe_q = if resolved.protect_only_good_copy {
         Some(safe_queue_for_only_good_copy(&q))
@@ -716,7 +720,7 @@ fn clone_and_enqueue_job_with_recipe_in_scheduler(
         &mut reserved,
         ffprobe_opt.as_ref(),
         true,
-        true,
+        !consume_listed_in_place,
     )?;
     if resolved.protect_only_good_copy {
         updated.output_mode = OutputMode::TemplateFolder;
@@ -810,13 +814,30 @@ pub fn requeue_job_with_recipe_in_scheduler(
     compat_overrides: Option<CompatOverrides>,
     destination_path: Option<String>,
 ) -> Result<JobRecord, String> {
+    let is_listed = sched
+        .db
+        .get_job(job_id)?
+        .is_some_and(|j| j.status == JobStatus::Listed);
+    let reason = if is_listed {
+        match recipe
+            .preset_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(name) => format!("Queued with preset \"{name}\""),
+            None => "Queued with custom recipe".to_string(),
+        }
+    } else {
+        "Re-queued with custom recipe".to_string()
+    };
     clone_and_enqueue_job_with_recipe_in_scheduler(
         sched,
         job_id,
         recipe,
         compat_overrides,
         destination_path,
-        "Re-queued with custom recipe".to_string(),
+        reason,
         false,
     )
 }

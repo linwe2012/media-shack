@@ -37,6 +37,42 @@ thread_local! {
     static OPEN_COL_FILTER: RefCell<Option<ColFilterColumn>> = const { RefCell::new(None) };
 }
 
+fn video_list_rep_rank(row: &crate::db::JobRowSummary) -> (u8, bool, i64, i64, &str) {
+    let bucket = match row.status {
+        JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing | JobStatus::Probing => 0,
+        JobStatus::Ready | JobStatus::Queued => 1,
+        JobStatus::NeedsAttention
+        | JobStatus::Failed
+        | JobStatus::Interrupted
+        | JobStatus::BelowSavingsTarget => 2,
+        JobStatus::Completed => 3,
+        JobStatus::Canceled => 4,
+        JobStatus::Listed => 5,
+    };
+    (bucket, !row.is_replaced, row.position, row.created_at, row.id.as_str())
+}
+
+pub(in crate::ui) fn dedupe_video_list_row_indices(rows: &[crate::db::JobRowSummary]) -> Vec<usize> {
+    let mut best_by_source: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::with_capacity(rows.len());
+    let mut unique_row_indices: Vec<usize> = Vec::with_capacity(rows.len());
+    for (ix, j) in rows.iter().enumerate() {
+        let src = j.source_path.trim();
+        if src.is_empty() {
+            unique_row_indices.push(ix);
+        } else if let Some(slot) = best_by_source.get(src).copied() {
+            let prev_ix = unique_row_indices[slot];
+            if video_list_rep_rank(j) < video_list_rep_rank(&rows[prev_ix]) {
+                unique_row_indices[slot] = ix;
+            }
+        } else {
+            best_by_source.insert(src, unique_row_indices.len());
+            unique_row_indices.push(ix);
+        }
+    }
+    unique_row_indices
+}
+
 pub(in crate::ui) fn prune_selection_to_visible(
     selected_ids: &mut HashSet<String>,
     anchor: &mut Option<String>,
@@ -466,7 +502,7 @@ impl MediaShackApp {
     /// Recomputes filtered + sorted indices over the active tab's in-memory `Vec<JobRowSummary>`
     /// so `render()` and `uniform_list` are strictly O(visible_rows).
     pub(in crate::ui) fn rebuild_filtered_cache(&mut self) {
-        self.preview.poster_last_visible_range = 0..0;
+        let prev_filtered_len = self.filter.cached_filtered_indices.len();
         // A metadata refresh can select a different tab before its view is
         // attached. Never prune or persist the old tab's selection as the new one.
         if self.meta.as_ref().is_some_and(|m| m.active_queue_id != self.table_views.owner) {
@@ -549,6 +585,8 @@ impl MediaShackApp {
         let mut max_bitrate = 1.0f64;
         let mut max_duration = 1.0f64;
 
+        // Deduplicate Video List by original source path so multiple queue variants (or an older
+        // duplicate row) never render twice in the Video List; Queue Page still shows every variant.
         for (ix, j) in rows.iter().enumerate() {
             if sel_id == Some(j.id.as_str()) {
                 self.selected_job_index = Some(ix);
@@ -558,6 +596,14 @@ impl MediaShackApp {
             }
             if matches!(j.status, JobStatus::Ready | JobStatus::Queued) {
                 ready_count += 1;
+            }
+        }
+        let unique_row_indices = dedupe_video_list_row_indices(rows);
+        let unique_count = unique_row_indices.len();
+
+        for ix in unique_row_indices {
+            let j = &rows[ix];
+            if matches!(j.status, JobStatus::Ready | JobStatus::Queued) {
                 st_ready += 1;
             } else if j.status == JobStatus::Listed {
                 st_listed += 1;
@@ -846,7 +892,10 @@ impl MediaShackApp {
         }
 
         self.filter.cached_filtered_indices = indices;
-        self.filter.cached_active_count = rows.len();
+        if self.filter.cached_filtered_indices.len() != prev_filtered_len {
+            self.preview.poster_last_visible_range = 0..0;
+        }
+        self.filter.cached_active_count = unique_count;
         self.filter.cached_ready_count = ready_count;
         self.filter.cached_waiting_ids = std::sync::Arc::new(waiting_ids);
         self.filter.cached_modern_count = modern_count;
@@ -3945,5 +3994,44 @@ mod tests {
         assert!(!prune_selection_to_visible(&mut selected, &mut anchor, &unfiltered_visible));
         assert!(!selected.contains("a"));
         assert!(selected.contains("b"));
+    }
+
+    #[test]
+    fn video_list_dedup_keeps_one_row_per_source_preferring_active_and_queued() {
+        use super::dedupe_video_list_row_indices;
+        use crate::db::JobRowSummary;
+        use crate::models::JobStatus;
+
+        let make_row = |id: &str, src: &str, status: JobStatus, pos: i64| JobRowSummary {
+            id: id.to_string(),
+            queue_id: "q1".to_string(),
+            position: pos,
+            source_path: src.to_string(),
+            source_rel_path: src.to_string(),
+            status,
+            is_queued: status != JobStatus::Listed,
+            is_replaced: false,
+            needs_probe: false,
+            input_bytes: 1000,
+            output_bytes: None,
+            video_codec: "H264".to_string(),
+            video_width: Some(1920),
+            video_height: Some(1080),
+            duration_secs: Some(10.0),
+            bitrate_bps: Some(1_000_000),
+            created_at: pos,
+        };
+
+        let rows = vec![
+            make_row("listed-a", "/v/a.mp4", JobStatus::Listed, 0),
+            make_row("enc-a", "/v/a.mp4", JobStatus::Encoding, 1),
+            make_row("comp-b", "/v/b.mp4", JobStatus::Completed, 2),
+            make_row("ready-b", "/v/b.mp4", JobStatus::Ready, 3),
+            make_row("unique-c", "/v/c.mp4", JobStatus::Listed, 4),
+        ];
+
+        let kept = dedupe_video_list_row_indices(&rows);
+        let ids: Vec<&str> = kept.iter().map(|&ix| rows[ix].id.as_str()).collect();
+        assert_eq!(ids, vec!["enc-a", "ready-b", "unique-c"]);
     }
 }

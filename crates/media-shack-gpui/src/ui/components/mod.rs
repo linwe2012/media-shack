@@ -24,6 +24,7 @@ pub use buttons::{
 pub use menus::{
     dropdown_menu_header, dropdown_menu_item, dropdown_menu_surface, dropdown_menu_surface_base,
 };
+pub use motion::play_pause_icon;
 pub use progress::{progress_bar, progress_track};
 pub use segmented::{
     seg_grid_row, seg_option, seg_track, seg_track_bar, seg_track_grid, sidebar_seg_pair,
