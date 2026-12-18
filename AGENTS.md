@@ -8,7 +8,7 @@
 >
 > **Rescan, relocation and replacement:** Read the [content and location contract](./docs/rescan-contract.md) before changing how jobs, scans or file actions resolve paths.
 
-> **Sandboxed / Task-Mode Agents Only:** If your shell cannot run `cargo`, `gh`, or `git push` directly on the host, read [`task_mode.md`](./task_mode.md) for the sandboxed host-runner workflow and multi-agent coordination rules. If you already have direct host shell access (e.g., Antigravity or a local CLI agent), **skip `task_mode.md`** and run commands directly.
+> **Sandboxed / Task-Mode Agents Only:** Read [`task_mode.md`](./task_mode.md) if you are running as a desktop assistant or in a sandbox that restricts network and file access (e.g., connected-folder access, a separate agent `$HOME`, or approval prompts for network commands). If you have direct host shell access (e.g., Antigravity or a local CLI agent), **skip `task_mode.md`** and run commands directly.
 
 > **Before parity or deduplication changes:** check the [Intentional Design Differences registry](./UI_UX_GUIDELINES.md#intentional-design-differences-parity-exceptions). Preserve approved presentation differences while reusing behavioral logic and shared primitives.
 
