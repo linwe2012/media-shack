@@ -308,7 +308,7 @@ impl MediaShackApp {
         let jid_ui = jid.clone();
         let name = src_name.to_string();
         let review_token_bg = review_token;
-        let backup_scope_bg = backup_scope.clone();
+        let backup_scope_bg = backup_scope;
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
@@ -339,70 +339,22 @@ impl MediaShackApp {
                     Err(e) => {
                         if let Some(message) = e.strip_prefix("REPLACE_SHARE_REVIEW:") {
                             app.transcode.replace_larger_modal = Some(super::ReplaceLargerModalState {
-                                job_id: jid_ui, src_name: name, dest_name, input_bytes, output_bytes,
-                                permanent_delete: false, trash_supported: false,
-                                trash_note: Some(message.to_owned()), backup_scope_key: None,
-                                backup_scope_request: None, permanent_confirmation: None, dont_ask_again: false,
-                                scope_forever: false, close_detail_on_confirm: close_detail,
-                                keep_backup: true, review_token: None, review_reason: None, caps_error: None,
+                                job_id: jid_ui,
+                                src_name: name,
+                                dest_name,
+                                input_bytes,
+                                output_bytes,
+                                permanent_delete: false,
+                                trash_supported: false,
+                                trash_note: Some(message.to_owned()),
+                                backup_scope_key: None,
+                                permanent_confirmation: Some(ReplacePermanentConfirmation::Session),
+                                dont_ask_again: false,
+                                scope_forever: false,
+                                close_detail_on_confirm: close_detail,
+                                keep_backup: true,
+                                caps_error: None,
                             });
-                            cx.notify();
-                            return;
-                        }
-                        if let Some((token, reason)) = parse_replace_review_error(&e) {
-                            let resolved_dest = if !dest_name.is_empty() {
-                                dest_name
-                            } else {
-                                app.transcode
-                                    .detail_job_record
-                                    .as_ref()
-                                    .filter(|j| j.id == jid_ui)
-                                    .map(|j| {
-                                        std::path::Path::new(&j.destination_path)
-                                            .file_name()
-                                            .and_then(|s| s.to_str())
-                                            .unwrap_or(&j.destination_path)
-                                            .to_string()
-                                    })
-                                    .unwrap_or_else(|| "encoded output".to_string())
-                            };
-                            let (res_in, res_out) = if input_bytes > 0 || output_bytes > 0 {
-                                (input_bytes, output_bytes)
-                            } else {
-                                app.transcode
-                                    .detail_job_record
-                                    .as_ref()
-                                    .filter(|j| j.id == jid_ui)
-                                    .map(|j| {
-                                        (
-                                            j.input_bytes,
-                                            j.output_bytes.or(j.staged_bytes).unwrap_or(0),
-                                        )
-                                    })
-                                    .unwrap_or((0, 0))
-                            };
-                            app.transcode.replace_larger_modal = Some(
-                                super::ReplaceLargerModalState {
-                                    job_id: jid_ui,
-                                    src_name: name,
-                                    dest_name: resolved_dest,
-                                    input_bytes: res_in,
-                                    output_bytes: res_out,
-                                    permanent_delete,
-                                    trash_supported: !permanent_delete,
-                                    trash_note: None,
-                                    backup_scope_key: None,
-                                    backup_scope_request: backup_scope,
-                                    permanent_confirmation: None,
-                                    dont_ask_again: false,
-                                    scope_forever: false,
-                                    close_detail_on_confirm: close_detail,
-                                    keep_backup,
-                                    review_token: Some(token),
-                                    review_reason: Some(reason),
-                                    caps_error: None,
-                                },
-                            );
                             cx.notify();
                             return;
                         }
@@ -466,9 +418,35 @@ impl MediaShackApp {
                     Ok(None) => {}
                 }
                 let Some(caps_res) = caps_res else { return };
+                let permanent_delete_setting = app.settings.ui_settings.replace_original_permanent_delete;
+                let is_larger = input_bytes > 0 && output_bytes > input_bytes;
+                let skip_confirm = if is_larger {
+                    !app.settings.ui_settings.confirm_replace_larger
+                        || app.transcode.skip_confirm_replace_larger_session
+                } else {
+                    !app.settings.ui_settings.confirm_replace_original
+                        || app.transcode.skip_confirm_replace_original_session
+                };
                 let caps = match caps_res {
                     Ok(caps) => Some(caps),
                     Err(err) => {
+                        if skip_confirm {
+                            app.execute_replace_with_scoped_backup(
+                                &job_id,
+                                &src,
+                                dest_name,
+                                input_bytes,
+                                output_bytes,
+                                permanent_delete_setting,
+                                !permanent_delete_setting,
+                                None,
+                                None,
+                                close_detail_on_confirm,
+                                cx,
+                            );
+                            cx.notify();
+                            return;
+                        }
                         app.transcode.replace_larger_modal = Some(
                             super::ReplaceLargerModalState {
                                 job_id,
@@ -476,20 +454,17 @@ impl MediaShackApp {
                                 dest_name,
                                 input_bytes,
                                 output_bytes,
-                                permanent_delete: false,
+                                permanent_delete: permanent_delete_setting,
                                 trash_supported: false,
                                 trash_note: Some(format!(
                                     "Could not verify OS Trash support ({err}). Keep a backup, explicitly choose permanent deletion, retry check, or cancel."
                                 )),
                                 backup_scope_key: None,
-                                backup_scope_request: None,
-                                permanent_confirmation: None,
+                                permanent_confirmation: Some(ReplacePermanentConfirmation::Session),
                                 dont_ask_again: false,
                                 scope_forever: false,
                                 close_detail_on_confirm,
-                                keep_backup: true,
-                                review_token: None,
-                                review_reason: None,
+                                keep_backup: !permanent_delete_setting,
                                 caps_error: Some(err),
                             },
                         );
@@ -503,65 +478,70 @@ impl MediaShackApp {
                 let known_no_trash = !trash_supported && backup_scope_key.is_some();
                 let trash_note = (!trash_supported && !known_no_trash)
                     .then(|| "OS Trash is unavailable or couldn’t be verified. Keep a backup.".to_string());
-                let permanent_delete_setting = app.settings.ui_settings.replace_original_permanent_delete;
-                let is_larger = input_bytes > 0 && output_bytes > input_bytes;
-                if let Some(scope) = backup_scope.filter(|scope| known_no_trash && input_bytes > 0
-                    && output_bytes > 0 && scope.permanent_confirmation.is_some())
-                {
-                    app.execute_replace_with_scoped_backup(
-                        &job_id, &src, dest_name, input_bytes, output_bytes, true, false,
-                        None, Some(crate::models::ReplaceBackupRequest {
-                            key: scope.key, larger: is_larger, remember: false,
-                            permanent_confirmation: scope.permanent_confirmation,
-                        }), close_detail_on_confirm, cx,
-                    );
-                    return;
-                }
-                let skip_recoverable = if is_larger {
-                    !app.settings.ui_settings.confirm_replace_larger
-                        || app.transcode.skip_confirm_replace_larger_session
-                } else {
-                    !app.settings.ui_settings.confirm_replace_original
-                        || app.transcode.skip_confirm_replace_original_session
-                };
-                if !trash_supported || permanent_delete_setting || !skip_recoverable {
-                    app.transcode.replace_larger_modal = Some(
-                        super::ReplaceLargerModalState {
-                            job_id,
-                            src_name: src,
+                if known_no_trash {
+                    let saved_permanent = backup_scope.as_ref().and_then(|s| s.permanent_confirmation);
+                    if saved_permanent.is_some() || skip_confirm {
+                        let req = saved_permanent.and_then(|conf| {
+                            backup_scope_key.as_ref().map(|key| crate::models::ReplaceBackupRequest {
+                                key: key.clone(),
+                                larger: is_larger,
+                                remember: false,
+                                permanent_confirmation: Some(conf),
+                            })
+                        });
+                        app.execute_replace_with_scoped_backup(
+                            &job_id,
+                            &src,
                             dest_name,
                             input_bytes,
                             output_bytes,
-                            permanent_delete: known_no_trash || (trash_supported && permanent_delete_setting),
-                            trash_supported,
-                            trash_note,
-                            backup_scope_key,
-                            backup_scope_request: None,
-                            permanent_confirmation: known_no_trash.then_some(ReplacePermanentConfirmation::Session),
-                            dont_ask_again: false,
-                            scope_forever: false,
+                            true,
+                            false,
+                            None,
+                            req,
                             close_detail_on_confirm,
-                            keep_backup: !trash_supported && !known_no_trash,
-                            review_token: None,
-                            review_reason: None,
-                            caps_error: None,
-                        },
+                            cx,
+                        );
+                        cx.notify();
+                        return;
+                    }
+                }
+                if skip_confirm {
+                    let keep_backup = !trash_supported && !permanent_delete_setting;
+                    app.execute_replace_with_scoped_backup(
+                        &job_id,
+                        &src,
+                        dest_name,
+                        input_bytes,
+                        output_bytes,
+                        permanent_delete_setting,
+                        keep_backup,
+                        None,
+                        None,
+                        close_detail_on_confirm,
+                        cx,
                     );
                     cx.notify();
                     return;
                 }
-                let permanent_delete = permanent_delete_setting;
-                app.execute_replace_original_for_job_with_review(
-                    &job_id,
-                    &src,
-                    dest_name,
-                    input_bytes,
-                    output_bytes,
-                    permanent_delete,
-                    false,
-                    None,
-                    close_detail_on_confirm,
-                    cx,
+                app.transcode.replace_larger_modal = Some(
+                    super::ReplaceLargerModalState {
+                        job_id,
+                        src_name: src,
+                        dest_name,
+                        input_bytes,
+                        output_bytes,
+                        permanent_delete: known_no_trash || permanent_delete_setting,
+                        trash_supported,
+                        trash_note,
+                        backup_scope_key,
+                        permanent_confirmation: Some(ReplacePermanentConfirmation::Session),
+                        dont_ask_again: false,
+                        scope_forever: false,
+                        close_detail_on_confirm,
+                        keep_backup: !trash_supported && !known_no_trash && !permanent_delete_setting,
+                        caps_error: None,
+                    },
                 );
                 cx.notify();
             });
@@ -590,35 +570,25 @@ impl MediaShackApp {
         } else {
             0
         };
-        let is_review_mode = state.review_token.is_some();
         let is_caps_error_mode = state.caps_error.is_some();
-        let review_reason = state.review_reason.clone();
         let permanent_delete = state.permanent_delete;
-        let no_trash = !state.trash_supported && !is_review_mode;
+        let no_trash = !state.trash_supported;
         let locked_permanent = no_trash && state.backup_scope_key.is_some();
-        let can_remember = locked_permanent && permanent_delete && has_sizes;
         let permanent_scope = state.permanent_confirmation.unwrap_or(ReplacePermanentConfirmation::Session);
         let keep_backup = state.keep_backup;
         let trash_supported = state.trash_supported;
         let trash_note = state.trash_note.clone();
-        let dont_ask = state.dont_ask_again && (!permanent_delete || locked_permanent);
+        let dont_ask = state.dont_ask_again;
         let scope_forever = state.scope_forever;
 
-        let title = if is_review_mode {
-            "Review before replacing original?"
-        } else if is_caps_error_mode {
+        let title = if is_caps_error_mode {
             "Replacement check failed"
         } else if is_larger {
             "Replace with larger output?"
         } else {
             "Replace original file?"
         };
-        let subtitle = if is_review_mode {
-            format!(
-                "Replace original \"{}\" with the current output \"{}\"?",
-                state.src_name, state.dest_name
-            )
-        } else if is_larger {
+        let subtitle = if is_larger {
             format!(
                 "The encoded output \"{}\" is larger than the original file \"{}\".",
                 state.dest_name, state.src_name
@@ -633,7 +603,7 @@ impl MediaShackApp {
             "If you continue, a backup of the original file will be kept and this output will replace it in the original folder."
         } else if permanent_delete {
             "The original will be permanently deleted. Replace checks samples of the original, not every byte."
-        } else if is_larger && !is_review_mode {
+        } else if is_larger {
             "If you continue, the original file will be moved to OS Trash and replaced by this larger output in the original folder."
         } else {
             "The original file will be moved to OS Trash and this output will become the replacement in the original folder."
@@ -659,7 +629,7 @@ impl MediaShackApp {
                 .rounded(px(12.0))
                 .bg(Palette::surface())
                 .border_1()
-                .border_color(if is_larger || is_review_mode {
+                .border_color(if is_larger {
                     Palette::warn()
                 } else {
                     Palette::border_strong()
@@ -671,7 +641,7 @@ impl MediaShackApp {
                         .flex()
                         .items_center()
                         .gap(px(8.0))
-                        .child(if is_larger || is_review_mode {
+                        .child(if is_larger {
                             lucide_icon(IconName::TriangleAlert, 16.0, Palette::warn())
                         } else {
                             lucide_icon(IconName::Check, 16.0, Palette::accent_text())
@@ -685,21 +655,6 @@ impl MediaShackApp {
                         ),
                 )
                 .child(div().text_xs().text_color(Palette::text()).child(subtitle))
-                .when_some(review_reason, |d, reason| {
-                    d.child(
-                        div()
-                            .px(px(12.0))
-                            .py(px(8.0))
-                            .rounded(px(8.0))
-                            .bg(Palette::warn().opacity(0.12))
-                            .border_1()
-                            .border_color(Palette::warn().opacity(0.45))
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(Palette::warn())
-                            .child(reason),
-                    )
-                })
                 .when(has_sizes, |d| {
                     d.child(
                         div()
@@ -754,50 +709,68 @@ impl MediaShackApp {
                         .text_color(Palette::muted())
                         .child(consequence),
                 )
-                .when(no_trash, |d| d.child(
-                    div().id("replace-smb-dont-ask").text_xs().flex().flex_col().gap(px(3.))
-                        .when(locked_permanent, |d| d.child(
-                            div().text_color(Palette::text()).child("✓ Permanently delete original"),
-                        ))
-                        .child(if can_remember {
-                            modal_btn(
+                .when(no_trash, |d| {
+                    d.child(
+                        div()
+                            .id("replace-smb-dont-ask")
+                            .text_xs()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .when(locked_permanent, |d| {
+                                d.child(
+                                    div()
+                                        .text_color(Palette::text())
+                                        .child("✓ Permanently delete original"),
+                                )
+                            })
+                            .when_some(trash_note.clone(), |d, note| {
+                                d.child(div().text_size(px(11.0)).text_color(Palette::muted()).child(note))
+                            })
+                            .child(modal_btn(
                                 "replace-smb-remember",
-                                if dont_ask { "✓ Don't ask again for permanent replacement" }
-                                else { "Don't ask again for permanent replacement" },
+                                if dont_ask {
+                                    "✓ Don't ask again for permanent replacement"
+                                } else {
+                                    "Don't ask again for permanent replacement"
+                                },
                                 false,
                                 cx.listener(|this, _, _, cx| {
                                     if let Some(m) = this.transcode.replace_larger_modal.as_mut() {
-                                        if m.permanent_delete && !m.keep_backup && m.backup_scope_key.is_some() {
-                                            m.dont_ask_again = !m.dont_ask_again;
-                                        }
+                                        m.dont_ask_again = !m.dont_ask_again;
                                     }
                                     cx.notify();
                                 }),
-                            ).into_any_element()
-                        } else {
-                            div().text_color(Palette::muted())
-                                .child("Don't ask again for permanent replacement").into_any_element()
-                        })
-                        .when(can_remember && dont_ask, |d| {
-                            let labels = [
-                                ("This session", ReplacePermanentConfirmation::Session),
-                                ("Permanently", ReplacePermanentConfirmation::Permanently),
-                                ("On this share", ReplacePermanentConfirmation::Share),
-                            ];
-                            d.child(div().flex().flex_wrap().gap(px(4.0)).children(labels.map(|(label, scope)| {
-                                modal_btn(label, label, scope == permanent_scope, cx.listener(move |this, _, _, cx| {
-                                    if let Some(m) = this.transcode.replace_larger_modal.as_mut() {
-                                        m.permanent_confirmation = Some(scope);
-                                    }
-                                    cx.notify();
-                                }))
-                            })))
-                        })
-                        .when(!can_remember && no_trash, |d| d.child(
-                            div().text_color(Palette::muted()).child("This share or the file sizes couldn't be verified. Replace will still ask.")
-                        ))
-                ))
-                .when(!is_review_mode && !no_trash, |root| {
+                            ))
+                            .when(dont_ask, |d| {
+                                let mut labels: Vec<(&str, ReplacePermanentConfirmation)> = vec![
+                                    ("This session", ReplacePermanentConfirmation::Session),
+                                    ("Permanently", ReplacePermanentConfirmation::Permanently),
+                                ];
+                                if locked_permanent {
+                                    labels.push(("On this share", ReplacePermanentConfirmation::Share));
+                                }
+                                d.child(div().flex().flex_wrap().gap(px(4.0)).children(
+                                    labels.into_iter().map(|(label, scope)| {
+                                        modal_btn(
+                                            label,
+                                            label,
+                                            scope == permanent_scope,
+                                            cx.listener(move |this, _, _, cx| {
+                                                if let Some(m) =
+                                                    this.transcode.replace_larger_modal.as_mut()
+                                                {
+                                                    m.permanent_confirmation = Some(scope);
+                                                }
+                                                cx.notify();
+                                            }),
+                                        )
+                                    }),
+                                ))
+                            }),
+                    )
+                })
+                .when(!no_trash, |root| {
                     root.child(
                     div()
                         .pt(px(8.0))
@@ -869,7 +842,7 @@ impl MediaShackApp {
                                     .child(note),
                             )
                         })
-                        .when(!permanent_delete, |d| d.child(
+                        .child(
                             div()
                                 .id("replace-larger-dont-ask")
                                 .flex()
@@ -912,7 +885,7 @@ impl MediaShackApp {
                                         .text_color(Palette::text())
                                         .child(dont_ask_label),
                                 ),
-                        ))
+                        )
                         .when(dont_ask, |d| {
                             d.child(
                                 div()
@@ -1061,7 +1034,6 @@ impl MediaShackApp {
                                         if m.keep_backup {
                                             m.keep_backup = false;
                                             m.permanent_delete = true;
-                                            m.dont_ask_again = false;
                                         } else {
                                             m.keep_backup = true;
                                             m.permanent_delete = false;
@@ -1070,20 +1042,6 @@ impl MediaShackApp {
                                     cx.notify();
                                 }),
                             )))
-                        })
-                        .when(is_review_mode && permanent_delete && !keep_backup, |d| {
-                            d.child(modal_btn(
-                                "replace-review-keep-backup",
-                                "Keep Backup Instead",
-                                false,
-                                cx.listener(|this, _, _, cx| {
-                                    let Some(m) = this.transcode.replace_larger_modal.take() else { return; };
-                                    this.execute_replace_original_for_job_with_review(
-                                        &m.job_id, &m.src_name, m.dest_name, m.input_bytes, m.output_bytes,
-                                        false, true, None, m.close_detail_on_confirm, cx,
-                                    );
-                                }),
-                            ))
                         })
                         .child(if no_trash {
                             let btn_label = if keep_backup {
@@ -1118,16 +1076,73 @@ impl MediaShackApp {
                                     };
                                     let use_perm = !m.keep_backup && m.permanent_delete;
                                     let use_backup = m.keep_backup || !use_perm;
-                                    let scope = if use_perm && m.input_bytes > 0 && m.output_bytes > 0 {
-                                        m.backup_scope_key.map(|key| crate::models::ReplaceBackupRequest {
-                                            key, larger: m.output_bytes > m.input_bytes, remember: m.dont_ask_again,
-                                            permanent_confirmation: if m.dont_ask_again {
-                                                m.permanent_confirmation
-                                            } else {
-                                                Some(ReplacePermanentConfirmation::Once)
-                                            },
+                                    let is_larger_modal = m.output_bytes > 0
+                                        && m.input_bytes > 0
+                                        && m.output_bytes > m.input_bytes;
+                                    let chosen_scope = m
+                                        .permanent_confirmation
+                                        .unwrap_or(ReplacePermanentConfirmation::Session);
+                                    let has_share_key = m.backup_scope_key.is_some();
+                                    let scope = if use_perm {
+                                        m.backup_scope_key.map(|key| {
+                                            crate::models::ReplaceBackupRequest {
+                                                key,
+                                                larger: is_larger_modal,
+                                                remember: m.dont_ask_again,
+                                                permanent_confirmation: if m.dont_ask_again {
+                                                    Some(chosen_scope)
+                                                } else {
+                                                    Some(ReplacePermanentConfirmation::Once)
+                                                },
+                                            }
                                         })
-                                    } else { None };
+                                    } else {
+                                        None
+                                    };
+                                    let mut settings_dirty = false;
+                                    if !has_share_key
+                                        && this
+                                            .settings
+                                            .ui_settings
+                                            .replace_original_permanent_delete
+                                            != use_perm
+                                    {
+                                        this.settings
+                                            .ui_settings
+                                            .replace_original_permanent_delete = use_perm;
+                                        settings_dirty = true;
+                                    }
+                                    if m.dont_ask_again
+                                        && !(has_share_key
+                                            && chosen_scope == ReplacePermanentConfirmation::Share)
+                                    {
+                                        let save_forever =
+                                            chosen_scope == ReplacePermanentConfirmation::Permanently;
+                                        if is_larger_modal {
+                                            if save_forever {
+                                                this.settings.ui_settings.confirm_replace_larger =
+                                                    false;
+                                                this.transcode.skip_confirm_replace_larger_session =
+                                                    false;
+                                                settings_dirty = true;
+                                            } else {
+                                                this.transcode.skip_confirm_replace_larger_session =
+                                                    true;
+                                            }
+                                        } else if save_forever {
+                                            this.settings.ui_settings.confirm_replace_original =
+                                                false;
+                                            this.transcode.skip_confirm_replace_original_session =
+                                                false;
+                                            settings_dirty = true;
+                                        } else {
+                                            this.transcode.skip_confirm_replace_original_session =
+                                                true;
+                                        }
+                                    }
+                                    if settings_dirty {
+                                        this.persist_settings();
+                                    }
 
                                     this.execute_replace_with_scoped_backup(
                                         &m.job_id,
@@ -1144,48 +1159,6 @@ impl MediaShackApp {
                                     );
                                 }))
                                 .child(btn_label)
-                                .into_any_element()
-                        } else if is_review_mode {
-                            let btn_bg = if permanent_delete && !keep_backup {
-                                Palette::danger()
-                            } else {
-                                Palette::warn()
-                            };
-                            let btn_fg = if permanent_delete && !keep_backup {
-                                gpui::rgb(0xffffff)
-                            } else {
-                                gpui::rgb(0x141414)
-                            };
-                            div()
-                                .id("replace-review-confirm")
-                                .px(px(12.0))
-                                .py(px(6.0))
-                                .rounded(px(7.0))
-                                .cursor_pointer()
-                                .bg(btn_bg)
-                                .hover(|s| s.opacity(0.9))
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(btn_fg)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let Some(m) = this.transcode.replace_larger_modal.take() else {
-                                        return;
-                                    };
-                                    this.execute_replace_with_scoped_backup(
-                                        &m.job_id,
-                                        &m.src_name,
-                                        m.dest_name,
-                                        m.input_bytes,
-                                        m.output_bytes,
-                                        m.permanent_delete,
-                                        m.keep_backup,
-                                        m.review_token,
-                                        m.backup_scope_request,
-                                        m.close_detail_on_confirm,
-                                        cx,
-                                    );
-                                }))
-                                .child("Replace anyway")
                                 .into_any_element()
                         } else if is_larger {
                             let btn_label = if permanent_delete {
@@ -1232,7 +1205,7 @@ impl MediaShackApp {
                                             .replace_original_permanent_delete = m.permanent_delete;
                                         settings_dirty = true;
                                     }
-                                    if m.dont_ask_again && !effective_perm {
+                                    if m.dont_ask_again {
                                         if m.scope_forever {
                                             this.settings.ui_settings.confirm_replace_larger =
                                                 false;
@@ -1287,7 +1260,7 @@ impl MediaShackApp {
                                             .replace_original_permanent_delete = m.permanent_delete;
                                         settings_dirty = true;
                                     }
-                                    if m.dont_ask_again && !effective_perm {
+                                    if m.dont_ask_again {
                                         if m.scope_forever {
                                             this.settings.ui_settings.confirm_replace_original =
                                                 false;
@@ -1335,7 +1308,7 @@ impl MediaShackApp {
                                             .replace_original_permanent_delete = m.permanent_delete;
                                         settings_dirty = true;
                                     }
-                                    if m.dont_ask_again && !effective_perm {
+                                    if m.dont_ask_again {
                                         if m.scope_forever {
                                             this.settings.ui_settings.confirm_replace_original =
                                                 false;

@@ -37,15 +37,12 @@ pub struct ReplaceLargerModalState {
     pub trash_supported: bool,
     pub trash_note: Option<String>,
     pub backup_scope_key: Option<String>,
-    pub backup_scope_request: Option<crate::models::ReplaceBackupRequest>,
     pub permanent_confirmation: Option<crate::models::ReplacePermanentConfirmation>,
     pub dont_ask_again: bool,
     /// `false` = this session, `true` = forever (persisted in Settings).
     pub scope_forever: bool,
     pub close_detail_on_confirm: bool,
     pub keep_backup: bool,
-    pub review_token: Option<String>,
-    pub review_reason: Option<String>,
     pub caps_error: Option<String>,
 }
 
