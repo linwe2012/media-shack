@@ -619,7 +619,7 @@ impl MediaShackApp {
             .flex_col()
             .gap(if details_expanded { px(8.0) } else { px(0.0) })
             .px(px(10.0))
-            .py(if details_expanded { px(10.0) } else { px(6.0) })
+            .py(px(6.0))
             .rounded(px(10.0))
             .bg(Palette::surface())
             .border_1()

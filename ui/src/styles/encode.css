@@ -1545,7 +1545,7 @@
   border: 1px solid var(--border);
   background: var(--surface-1, var(--surface));
   border-radius: 10px;
-  padding: 9px 12px;
+  padding: 6px 10px;
   display: flex;
   flex-direction: column;
   gap: 8px;
