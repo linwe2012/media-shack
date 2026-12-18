@@ -1,8 +1,53 @@
 import type { ContainerFormat, JobRecord, QueueTab, VideoTransform } from "../app-domain";
 
-export type EditSubTool = "merge" | "rotate" | "chapters";
+export type EditSubTool = "merge" | "rotate" | "chapters" | "hls";
 export type MergeMode = "auto" | "seamless_ts" | "standard_concat";
 export type RotateMode = "lossless_metadata" | "bake_pixels";
+
+export interface HlsPlaylistCandidate {
+  path: string;
+  rel_path: string;
+  is_master: boolean;
+  segment_count: number;
+}
+
+export interface HlsMissingGap {
+  start_seq: number;
+  end_seq: number;
+  count: number;
+  estimated_secs: number;
+}
+
+export interface HlsInspection {
+  input_path: string;
+  playlist_path: string;
+  playlists: HlsPlaylistCandidate[];
+  total_segments: number;
+  present_segments: number;
+  missing_segments: number;
+  missing_gaps: HlsMissingGap[];
+  estimated_duration_secs: number;
+  present_duration_secs: number;
+  missing_duration_secs: number;
+  encryption_method: string | null;
+  key_uri_raw: string | null;
+  key_resolved_path: string | null;
+  video_codec: string | null;
+  audio_codec: string | null;
+  width: number | null;
+  height: number | null;
+  suggested_output_path: string;
+  warnings: string[];
+  blocking_errors: string[];
+}
+
+export interface HlsMergeRequest {
+  queue_id: string;
+  input_path: string;
+  selected_playlist: string | null;
+  output_path: string | null;
+  container: ContainerFormat;
+}
 
 export interface MergeClipInspection {
   path: string;
@@ -108,6 +153,8 @@ export interface EditWorkspaceHooks {
   saveDialog: (defaultPath?: string) => Promise<string | null>;
   selectJob: (jobId: string) => void;
   pickFiles: () => Promise<string[]>;
+  pickFolder: () => Promise<string | null>;
+  pickM3u8File: () => Promise<string | null>;
   targets: () => QueueTab[];
   refresh: () => Promise<void>;
 }
@@ -129,6 +176,8 @@ export const editWorkspaceState: {
   selectedJobId: string | null;
   activeTool: EditSubTool;
   progress: VideoOpProgress | null;
+  hlsDroppedPath: string | null;
+  hlsDropNonce: number;
   hooks: EditWorkspaceHooks | null;
 } = $state({
   queue: null,
@@ -139,8 +188,14 @@ export const editWorkspaceState: {
   selectedJobId: null,
   activeTool: "merge",
   progress: null,
+  hlsDroppedPath: null,
+  hlsDropNonce: 0,
   hooks: null,
 });
+
+export function isM3u8Path(path: string): boolean {
+  return /\.(m3u8|m3u)$/i.test(path);
+}
 
 export function isMpegTsPath(path: string): boolean {
   return /\.(m2ts|mts|ts|m2t)$/i.test(path);

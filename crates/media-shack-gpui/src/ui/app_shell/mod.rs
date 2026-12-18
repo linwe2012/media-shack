@@ -540,6 +540,10 @@ impl MediaShackApp {
                     let already_loading =
                         app.loading_tab_id.as_deref() == Some(active_qid.as_str());
                     let prev_summaries = app.meta.as_ref().map(|prev| &prev.tab_job_summaries);
+                    let prev_active_is_encoding = prev_summaries
+                        .and_then(|s| s.get(&active_qid))
+                        .map(|s| s.active_count > 0)
+                        .unwrap_or(false);
                     let summary_changed = tab_summary_changed(
                         prev_summaries.and_then(|s| s.get(&active_qid)),
                         m.tab_job_summaries.get(&active_qid),
@@ -606,9 +610,11 @@ impl MediaShackApp {
                     {
                         app.ensure_queue_jobs_loaded(&active_qid, true, cx);
                     }
-                    if !already_loading
-                        && (count_changed || active_is_encoding || summary_changed || rev_changed)
-                    {
+                    let need_row_reload = count_changed
+                        || summary_changed
+                        || rev_changed
+                        || (active_is_encoding && !prev_active_is_encoding);
+                    if !already_loading && need_row_reload {
                         app.ensure_tab_rows_loaded(&active_qid, true, cx);
                         if let Some(detail_id) = app.transcode.detail_job_id.clone() {
                             app.reload_detail_job(&detail_id, cx);
@@ -2177,9 +2183,6 @@ impl MediaShackApp {
         cx: &mut Context<Self>,
     ) {
         let qid = queue_id.to_string();
-        if force {
-            self.preview.poster_warmed_tabs.remove(queue_id);
-        }
         if !force && self.tab_rows_cache.contains_key(queue_id) {
             if self.active_queue_id() == queue_id && self.loading_tab_id.as_deref() != Some(queue_id) {
                 self.loading_tab_id = None;
@@ -2588,6 +2591,16 @@ impl Render for MediaShackApp {
                 }
                 let qid = this.active_queue_id();
                 if this.active_tab().is_some_and(|q| q.tab_type == TabType::Edit) {
+                    if this.edit_ui.sub_tool == edit_view::EditSubTool::Hls
+                        || (dropped.len() == 1
+                            && (dropped[0].is_dir()
+                                || media_shack_core::video_ops::is_m3u8_path(&dropped[0])))
+                    {
+                        this.edit_ui.sub_tool = edit_view::EditSubTool::Hls;
+                        let target = dropped[0].to_string_lossy().into_owned();
+                        this.inspect_edit_hls(target, None, cx);
+                        return;
+                    }
                     this.add_paths_to_edit(qid, dropped, cx);
                     return;
                 }

@@ -17,7 +17,7 @@ import type { AppSnapshot, QueueTab, JobRecord, JobProgressEvent, SpeedSample, P
 import { encodeState, type ColFilterPopoverView } from './encode/encode-state.svelte';
 import { queuePageState } from './encode/queue-page-state.svelte';
 import { beginDrag, endDrag, inspectDrag, takeDrag, type WorkspaceDrag } from './edit/workspace-drag';
-import { editWorkspaceState, type EditStep, type VideoOpProgress } from './edit/edit-workspace.svelte';
+import { editWorkspaceState, isM3u8Path, type EditStep, type VideoOpProgress } from './edit/edit-workspace.svelte';
 import {
   activatePlaygroundJobs,
   bindPlaygroundQueue,
@@ -2402,6 +2402,19 @@ export function startApp() {
           const result = await dialog.open({multiple:true});
           return result ? Array.isArray(result) ? result : [result] : [];
         },
+        pickFolder: async () => {
+          if (settingsView.isDevBuild && settingsView.devSandboxEnabled) return null;
+          const result = await dialog.open({ directory: true, multiple: false });
+          return result ? (Array.isArray(result) ? (result[0] ?? null) : result) : null;
+        },
+        pickM3u8File: async () => {
+          if (settingsView.isDevBuild && settingsView.devSandboxEnabled) return null;
+          const result = await dialog.open({
+            multiple: false,
+            filters: [{ name: "HLS Playlist", extensions: ["m3u8", "m3u"] }],
+          });
+          return result ? (Array.isArray(result) ? (result[0] ?? null) : result) : null;
+        },
         targets: () => snapshot?.queues.filter(tab=>tab.id!==q.id && activeMode(tab)==="edit") ?? [],
         refresh: () => refreshEdit(q.id),
       };
@@ -3424,9 +3437,17 @@ export function startApp() {
       const q = activeQueue();
       if (q && activeMode(q) === "edit") {
         const paths = ev.payload.paths;
-        void invoke("edit_add_local_clips", { queueId:q.id, paths }).then(() => {
-          if (activeQueue()?.id === q.id && activeMode(activeQueue()) === "edit") return refreshEdit(q.id);
-        }).catch(err => showToast(String(err),"warn"));
+        const singlePath = paths.length === 1 ? paths[0] : null;
+        const looksLikeFolder = singlePath !== null && !/\.[a-z0-9]{2,5}$/i.test(singlePath);
+        if (paths.length > 0 && (editWorkspaceState.activeTool === "hls" || (singlePath !== null && (isM3u8Path(singlePath) || looksLikeFolder)))) {
+          editWorkspaceState.activeTool = "hls";
+          editWorkspaceState.hlsDroppedPath = paths[0];
+          editWorkspaceState.hlsDropNonce += 1;
+        } else {
+          void invoke("edit_add_local_clips", { queueId:q.id, paths }).then(() => {
+            if (activeQueue()?.id === q.id && activeMode(activeQueue()) === "edit") return refreshEdit(q.id);
+          }).catch(err => showToast(String(err),"warn"));
+        }
       } else startImportFlow(ev.payload.paths);
     }
   });

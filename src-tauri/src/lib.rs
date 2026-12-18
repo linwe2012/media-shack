@@ -643,6 +643,8 @@ pub fn run() {
             commands::edit_queue_clear,
             commands::edit_inspect_chapters,
             commands::edit_write_chapters,
+            commands::edit_inspect_hls,
+            commands::edit_run_hls_merge,
             commands::edit_cancel_op,
             commands::playground_get_session,
             commands::playground_list_sessions,

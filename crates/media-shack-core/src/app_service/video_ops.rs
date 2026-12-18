@@ -2,9 +2,9 @@
 
 use super::AppService;
 use crate::video_ops::{
-    analyze_merge_inputs, inspect_video_chapters, run_chapters_operation, run_merge_operation,
-    ChaptersRequest, MergePreflightReport, MergeRequest,
-    VideoChaptersInspection, VideoOpProgress, VideoOpResult,
+    analyze_merge_inputs, inspect_hls_input, inspect_video_chapters, run_chapters_operation,
+    run_hls_merge_operation, run_merge_operation, ChaptersRequest, HlsInspection, HlsMergeRequest,
+    MergePreflightReport, MergeRequest, VideoChaptersInspection, VideoOpProgress, VideoOpResult,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -71,6 +71,34 @@ impl AppService {
         }
         let res =
             run_chapters_operation(&ffmpeg, &ffprobe, &op_id, &req, &cancel_flag, &on_progress);
+        if let Ok(mut map) = self.active_video_ops.lock() {
+            map.remove(&op_id);
+        }
+        res
+    }
+
+    pub fn edit_inspect_hls(
+        &self,
+        input_path: String,
+        selected_playlist: Option<String>,
+    ) -> Result<HlsInspection, String> {
+        let (_, ffprobe) = self.require_ffmpeg_and_ffprobe()?;
+        inspect_hls_input(&ffprobe, &input_path, selected_playlist.as_deref())
+    }
+
+    pub fn edit_run_hls_merge(
+        &self,
+        req: HlsMergeRequest,
+        on_progress: impl Fn(VideoOpProgress) + Send + Sync,
+    ) -> Result<VideoOpResult, String> {
+        let (ffmpeg, ffprobe) = self.require_ffmpeg_and_ffprobe()?;
+        let op_id = Uuid::new_v4().to_string();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        if let Ok(mut map) = self.active_video_ops.lock() {
+            map.insert(op_id.clone(), cancel_flag.clone());
+        }
+        let res =
+            run_hls_merge_operation(&ffmpeg, &ffprobe, &op_id, &req, &cancel_flag, &on_progress);
         if let Ok(mut map) = self.active_video_ops.lock() {
             map.remove(&op_id);
         }

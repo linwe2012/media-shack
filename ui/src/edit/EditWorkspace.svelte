@@ -18,6 +18,7 @@
     type EditClip,
     type EditWorkspaceHooks,
     type EditSubTool,
+    type HlsInspection,
     type MergeMode,
     type MergePreflightReport,
     type RotateMode,
@@ -75,6 +76,17 @@
   let chaptersImportText = $state("");
   let chaptersContainer = $state<ContainerFormat>("mkv");
   let chaptersOutputPath = $state("");
+
+  // M3U8 / HLS ephemeral scratch state (preserved across sub-tool switches, never persisted)
+  let hlsInputPath = $state("");
+  let hlsSelectedPlaylist = $state<string | null>(null);
+  let hlsInspection = $state<HlsInspection | null>(null);
+  let hlsLoading = $state(false);
+  let hlsInspectError = $state<string | null>(null);
+  let hlsContainer = $state<ContainerFormat>("mp4");
+  let hlsOutputPath = $state("");
+  let lastHlsDropNonce = $state(0);
+  let hlsInspectSeq = 0;
 
   // Shared execution state
   let runningKind = $state<EditSubTool | null>(null);
@@ -212,6 +224,15 @@
     if (!job || !hooks) return;
     if (job.source_path === lastInspectedChaptersPath) return;
     void inspectChaptersForPath(job.source_path);
+  });
+
+  $effect(() => {
+    const nonce = editWorkspaceState.hlsDropNonce;
+    const dropped = editWorkspaceState.hlsDroppedPath;
+    if (nonce !== lastHlsDropNonce && dropped) {
+      lastHlsDropNonce = nonce;
+      void inspectHlsSource(dropped, null);
+    }
   });
 
   async function runPreflightCheck(paths: string[], sig: string): Promise<void> {
@@ -569,6 +590,102 @@
     }
   }
 
+  async function inspectHlsSource(inputPath: string, selectedPlaylist: string | null): Promise<void> {
+    if (!hooks) return;
+    const seq = ++hlsInspectSeq;
+    hlsInputPath = inputPath;
+    hlsSelectedPlaylist = selectedPlaylist;
+    hlsLoading = true;
+    hlsInspectError = null;
+    hlsOutputPath = "";
+    try {
+      const insp = await hooks.invoke<HlsInspection>("edit_inspect_hls", {
+        inputPath,
+        selectedPlaylist,
+      });
+      if (seq !== hlsInspectSeq) return;
+      hlsInspection = insp;
+      hlsSelectedPlaylist = insp.playlist_path || null;
+    } catch (err) {
+      if (seq === hlsInspectSeq) {
+        hlsInspection = null;
+        hlsInspectError = String(err);
+      }
+    } finally {
+      if (seq === hlsInspectSeq) {
+        hlsLoading = false;
+      }
+    }
+  }
+
+  async function pickHlsFolder(): Promise<void> {
+    if (!hooks) return;
+    const picked = await hooks.pickFolder();
+    if (picked) void inspectHlsSource(picked, null);
+  }
+
+  async function pickHlsFile(): Promise<void> {
+    if (!hooks) return;
+    const picked = await hooks.pickM3u8File();
+    if (picked) void inspectHlsSource(picked, null);
+  }
+
+  function clearHlsScratch(): void {
+    hlsInspectSeq++;
+    hlsInputPath = "";
+    hlsSelectedPlaylist = null;
+    hlsInspection = null;
+    hlsLoading = false;
+    hlsInspectError = null;
+    hlsOutputPath = "";
+  }
+
+  async function browseHlsOutput(): Promise<void> {
+    if (!hooks) return;
+    const def = hlsOutputPath.trim() || hlsInspection?.suggested_output_path || `hls_merged.${hlsContainer}`;
+    const picked = await hooks.saveDialog(def);
+    if (picked) hlsOutputPath = picked;
+  }
+
+  async function startHlsMerge(): Promise<void> {
+    if (!hooks || !queue || !hlsInspection || runningKind || hlsLoading || hlsInspection.blocking_errors.length > 0 || queueActive || queueWaiting) return;
+    runningKind = "hls";
+    canceling = false;
+    lastResult = null;
+    lastError = null;
+    editWorkspaceState.progress = {
+      op_id: "",
+      queue_id: queue.id,
+      kind: "hls",
+      stage: "Preparing M3U8 merge…",
+      percent: 0,
+      out_time_secs: 0,
+      total_duration_secs: hlsInspection.present_duration_secs > 0 ? hlsInspection.present_duration_secs : null,
+      bytes_written: 0,
+    };
+    try {
+      const res = await hooks.invoke<VideoOpResult>("edit_run_hls_merge", {
+        req: {
+          queue_id: queue.id,
+          input_path: hlsInspection.input_path,
+          selected_playlist: hlsInspection.playlist_path || null,
+          output_path: hlsOutputPath.trim() ? hlsOutputPath.trim() : null,
+          container: hlsContainer,
+        },
+      });
+      lastResult = res;
+      showToast(`Merged HLS stream into ${fileNameOf(res.output_path)}`, "success");
+    } catch (err) {
+      const msg = String(err);
+      lastError = msg;
+      showToast(msg, msg.toLowerCase().includes("cancel") ? "info" : "warn");
+    } finally {
+      runningKind = null;
+      canceling = false;
+      editWorkspaceState.progress = null;
+    }
+  }
+
   function revealFile(path: string): void {
     void hooks?.invoke("reveal_output", { path }).catch((err) => showToast(String(err), "warn"));
   }
@@ -583,7 +700,7 @@
     <div>
       <h2 class="edit-ws-title">Edit Videos</h2>
       <p class="muted edit-ws-sub">
-        Merge clips, queue rotations and flips, or edit chapter markers. Originals stay unchanged.
+        Merge clips, queue rotations and flips, edit chapter markers, or merge local M3U8/HLS folders. Originals stay unchanged.
       </p>
     </div>
     <SegmentedControl
@@ -592,6 +709,7 @@
         { value: "merge", label: "Merge Clips" },
         { value: "rotate", label: "Rotate / Flip" },
         { value: "chapters", label: "Chapters" },
+        { value: "hls", label: "M3U8 Util" },
       ]}
       value={editWorkspaceState.activeTool}
       onchange={(v) => {
@@ -600,27 +718,29 @@
     />
   </div>
 
-  <div class="edit-row-between edit-workset-actions">
-    <button type="button" class="btn btn-sm btn-secondary" disabled={submitting} onclick={addClips}>Add Clips…</button>
-    {#if targets.length && editWorkspaceState.selectedJobId}
-      <div class="inline-row" style="gap:6px;">
-        <select class="full-input" data-native-select aria-label="Move clip to Edit tab" bind:value={moveTarget}>
-          <option value="">Move selected clip to…</option>
-          {#each targets as target (target.id)}<option value={target.id}>{target.name}</option>{/each}
-        </select>
-        <button type="button" class="btn btn-sm btn-secondary" disabled={!moveTarget || submitting} onclick={moveSelected}>Move</button>
-      </div>
-    {/if}
-  </div>
+  {#if editWorkspaceState.activeTool !== "hls"}
+    <div class="edit-row-between edit-workset-actions">
+      <button type="button" class="btn btn-sm btn-secondary" disabled={submitting} onclick={addClips}>Add Clips…</button>
+      {#if targets.length && editWorkspaceState.selectedJobId}
+        <div class="inline-row" style="gap:6px;">
+          <select class="full-input" data-native-select aria-label="Move clip to Edit tab" bind:value={moveTarget}>
+            <option value="">Move selected clip to…</option>
+            {#each targets as target (target.id)}<option value={target.id}>{target.name}</option>{/each}
+          </select>
+          <button type="button" class="btn btn-sm btn-secondary" disabled={!moveTarget || submitting} onclick={moveSelected}>Move</button>
+        </div>
+      {/if}
+    </div>
 
-  {#if editWorkspaceState.loading}
-    <p role="status">Loading Edit clips…</p>
-  {:else if editWorkspaceState.error}
-    <p role="alert">{editWorkspaceState.error}
-      <button type="button" class="btn btn-sm" onclick={() => void hooks?.refresh()}>Retry</button>
-    </p>
-  {:else if !jobs.length}
-    <p class="muted">Add clips here, or drag a video from Transcode onto an Edit tab.</p>
+    {#if editWorkspaceState.loading}
+      <p role="status">Loading Edit clips…</p>
+    {:else if editWorkspaceState.error}
+      <p role="alert">{editWorkspaceState.error}
+        <button type="button" class="btn btn-sm" onclick={() => void hooks?.refresh()}>Retry</button>
+      </p>
+    {:else if !jobs.length}
+      <p class="muted">Add clips here, or drag a video from Transcode onto an Edit tab.</p>
+    {/if}
   {/if}
   {#if worksetError}<p role="alert" class="edit-error-card">{worksetError}</p>{/if}
   {#if editWorkspaceState.steps.length}
@@ -732,7 +852,174 @@
     </div>
   {/if}
 
-  {#if !jobs.length}
+  {#if editWorkspaceState.activeTool === "hls"}
+    <div class="edit-grid">
+      <div class="edit-card edit-clips-card">
+        <div class="edit-row-between" style="gap:8px;flex-wrap:wrap;">
+          <span class="setup-kicker" style="margin:0;">M3U8 / HLS Scratch Source</span>
+          <div class="inline-row" style="gap:6px;">
+            <button type="button" class="btn btn-sm btn-secondary" disabled={hlsLoading || Boolean(runningKind)} onclick={() => { void pickHlsFolder(); }}>
+              Pick Folder…
+            </button>
+            <button type="button" class="btn btn-sm btn-secondary" disabled={hlsLoading || Boolean(runningKind)} onclick={() => { void pickHlsFile(); }}>
+              Pick .m3u8…
+            </button>
+            {#if hlsInputPath}
+              <button type="button" class="btn btn-sm btn-ghost" disabled={Boolean(runningKind)} onclick={clearHlsScratch}>
+                Clear
+              </button>
+            {/if}
+          </div>
+        </div>
+
+        {#if !hlsInputPath}
+          <div class="edit-empty-chapters muted">
+            Drop a local <code>.m3u8</code> playlist or segment folder anywhere on this window, or use <strong>Pick Folder…</strong> / <strong>Pick .m3u8…</strong> above. Temporary scratch state only — nothing is added to your Edit clip list.
+          </div>
+        {:else}
+          <div class="edit-target-pill">
+            <div class="truncate" style="font-weight:600;font-size:12px;">{fileNameOf(hlsInputPath)}</div>
+            <div class="mono muted truncate" style="font-size:11px;" title={hlsInputPath}>{hlsInputPath}</div>
+          </div>
+        {/if}
+
+        {#if hlsLoading}
+          <div class="muted" style="font-size:11.5px;" role="status">Inspecting offline HLS playlist and segments…</div>
+        {:else if hlsInspectError}
+          <div style="color:var(--err);font-size:11.5px;" role="alert">Inspection failed: {hlsInspectError}</div>
+        {:else if hlsInspection}
+          {#if hlsInspection.playlists.length > 1}
+            <div class="field-block">
+              <label class="field-label" for="edit-hls-playlist">Playlist ({hlsInspection.playlists.length} found)</label>
+              <select
+                id="edit-hls-playlist"
+                class="full-input"
+                data-native-select
+                value={hlsSelectedPlaylist ?? hlsInspection.playlist_path}
+                onchange={(e) => {
+                  const val = (e.currentTarget as HTMLSelectElement).value;
+                  if (val && hlsInputPath) void inspectHlsSource(hlsInputPath, val);
+                }}
+              >
+                {#each hlsInspection.playlists as cand (cand.path)}
+                  <option value={cand.path}>
+                    {cand.rel_path} {cand.is_master ? "(master)" : `(${cand.segment_count} segments)`}
+                  </option>
+                {/each}
+              </select>
+            </div>
+          {/if}
+
+          <div class="edit-preflight-summary">
+            <div class="inline-row" style="gap:8px;flex-wrap:wrap;font-size:11.5px;">
+              <span
+                class="badge"
+                class:badge-ok={hlsInspection.blocking_errors.length === 0 && hlsInspection.missing_segments === 0}
+                class:badge-warn={hlsInspection.blocking_errors.length === 0 && hlsInspection.missing_segments > 0}
+                class:badge-err={hlsInspection.blocking_errors.length > 0}
+              >
+                {#if hlsInspection.blocking_errors.length > 0}
+                  Blocked
+                {:else if hlsInspection.missing_segments > 0}
+                  {hlsInspection.present_segments} / {hlsInspection.total_segments} segments ({hlsInspection.missing_segments} missing)
+                {:else}
+                  {hlsInspection.present_segments} / {hlsInspection.total_segments} segments ready
+                {/if}
+              </span>
+              <span class="muted tabular-nums">
+                {#if hlsInspection.present_duration_secs > 0}
+                  {formatDuration(hlsInspection.present_duration_secs)}
+                  {#if hlsInspection.missing_duration_secs > 0}
+                    (+{formatDuration(hlsInspection.missing_duration_secs)} missing)
+                  {/if}
+                {/if}
+                {#if hlsInspection.video_codec} · {hlsInspection.video_codec.toUpperCase()}{/if}
+                {#if hlsInspection.width && hlsInspection.height} {hlsInspection.width}×{hlsInspection.height}{/if}
+                {#if hlsInspection.audio_codec} · {hlsInspection.audio_codec.toUpperCase()}{/if}
+              </span>
+            </div>
+            {#if hlsInspection.encryption_method}
+              <div class="muted" style="font-size:11px;">
+                Encryption: <strong>{hlsInspection.encryption_method}</strong>
+                {#if hlsInspection.key_resolved_path}
+                  · Local key resolved ({fileNameOf(hlsInspection.key_resolved_path)})
+                {:else if hlsInspection.encryption_method !== "NONE"}
+                  · Local key missing
+                {/if}
+              </div>
+            {/if}
+            {#if hlsInspection.blocking_errors.length > 0}
+              <ul class="edit-warning-list is-err">
+                {#each hlsInspection.blocking_errors as e}
+                  <li>{e}</li>
+                {/each}
+              </ul>
+            {/if}
+            {#if hlsInspection.warnings.length > 0}
+              <ul class="edit-warning-list">
+                {#each hlsInspection.warnings as w}
+                  <li>{w}</li>
+                {/each}
+              </ul>
+            {/if}
+          </div>
+        {/if}
+      </div>
+
+      <div class="edit-card edit-options-card">
+        <span class="setup-kicker" style="margin:0;">M3U8 Merge Settings</span>
+
+        <div class="field-block">
+          <span class="field-label">Output Container</span>
+          <SegmentedControl
+            variant="grid"
+            columns={2}
+            ariaLabel="M3U8 Output Container"
+            options={[
+              { value: "mp4", label: "MP4 (+faststart)" },
+              { value: "mkv", label: "MKV" },
+            ]}
+            value={hlsContainer}
+            onchange={(v) => { hlsContainer = v as ContainerFormat; }}
+          />
+          <span class="muted" style="font-size:11px;">
+            Lossless stream copy (<code>-c copy</code>) strictly offline. Missing segments are skipped with discontinuity markers.
+          </span>
+        </div>
+
+        <div class="field-block">
+          <label class="field-label" for="edit-hls-out">Output File (optional)</label>
+          <div class="inline-row" style="gap:6px;">
+            <input
+              id="edit-hls-out"
+              type="text"
+              class="full-input mono"
+              placeholder={hlsInspection?.suggested_output_path || "Auto-named beside folder or playlist"}
+              bind:value={hlsOutputPath}
+            />
+            <button type="button" class="btn btn-sm btn-secondary" disabled={!hlsInspection} onclick={() => { void browseHlsOutput(); }}>
+              Browse…
+            </button>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          class="btn btn-primary"
+          style="width:100%;justify-content:center;margin-top:4px;"
+          disabled={Boolean(runningKind) || !hlsInspection || hlsLoading || hlsInspection.blocking_errors.length > 0 || queueActive || queueWaiting}
+          onclick={() => { void startHlsMerge(); }}
+        >
+          {#if runningKind === "hls"}
+            Merging M3U8…
+          {:else}
+            Merge to {hlsContainer.toUpperCase()}
+          {/if}
+        </button>
+      </div>
+    </div>
+
+  {:else if !jobs.length}
     <!-- Workset must be explicitly populated. -->
   {:else if editWorkspaceState.activeTool === "merge"}
     <div class="edit-grid">

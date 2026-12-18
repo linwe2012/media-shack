@@ -6,6 +6,7 @@ pub mod catalog;
 pub mod cleanup;
 pub mod db;
 pub mod duplicates;
+pub mod hls_ops;
 pub mod integrity;
 pub mod intelligence;
 pub mod metadata_interop;

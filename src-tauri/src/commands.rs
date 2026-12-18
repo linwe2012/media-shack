@@ -3813,6 +3813,34 @@ pub async fn edit_write_chapters(
 }
 
 #[tauri::command]
+pub async fn edit_inspect_hls(
+    state: State<'_, AppState>,
+    input_path: String,
+    selected_playlist: Option<String>,
+) -> Result<crate::video_ops::HlsInspection, String> {
+    let svc = state.service.clone();
+    tokio::task::spawn_blocking(move || svc.edit_inspect_hls(input_path, selected_playlist))
+        .await
+        .map_err(|e| format!("edit_inspect_hls task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn edit_run_hls_merge(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    req: crate::video_ops::HlsMergeRequest,
+) -> Result<crate::video_ops::VideoOpResult, String> {
+    let svc = state.service.clone();
+    tokio::task::spawn_blocking(move || {
+        svc.edit_run_hls_merge(req, move |prog| {
+            let _ = app.emit("video_op_progress", prog);
+        })
+    })
+    .await
+    .map_err(|e| format!("edit_run_hls_merge task failed: {e}"))?
+}
+
+#[tauri::command]
 pub fn edit_cancel_op(state: State<'_, AppState>, op_id: Option<String>) -> bool {
     state.service.edit_cancel_op(op_id.as_deref())
 }

@@ -15,6 +15,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+pub use crate::hls_ops::{
+    build_hls_ffmpeg_argv, default_hls_output_path, inspect_hls_input, is_m3u8_path,
+    run_hls_merge_operation, HlsInspection, HlsMergeRequest, HlsMissingGap, HlsPlaylistCandidate,
+};
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MergeMode {
@@ -809,7 +814,7 @@ pub fn build_rotate_ffmpeg_argv(
     Ok((args, warnings))
 }
 
-fn validate_video_op_output_path(input_paths: &[&Path], final_path: &Path) -> Result<(), String> {
+pub(crate) fn validate_video_op_output_path(input_paths: &[&Path], final_path: &Path) -> Result<(), String> {
     if crate::platform::path_exists_no_follow(final_path).unwrap_or(false) {
         return Err(format!(
             "Output path already exists: {}. Choose a new path so existing media is not overwritten.",
@@ -841,7 +846,7 @@ fn validate_video_op_output_path(input_paths: &[&Path], final_path: &Path) -> Re
 }
 
 #[allow(clippy::too_many_arguments)]
-fn execute_ffmpeg_video_op(
+pub(crate) fn execute_ffmpeg_video_op(
     ffmpeg_path: &Path,
     args: &[String],
     op_id: &str,

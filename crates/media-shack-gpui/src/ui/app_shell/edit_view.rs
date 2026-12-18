@@ -11,11 +11,12 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use media_shack_core::app_service::edit_queue::EditQueueStep;
 use media_shack_core::video_ops::{
-    default_chapters_output_path, default_merge_output_path, default_rotate_output_path,
-    format_chapter_list_text, format_timestamp_hms, is_mpeg_ts_path, parse_chapter_list_text,
-    parse_timestamp_secs, sort_paths_naturally, ChapterMarker, ChaptersRequest, MergeMode,
-    MergePreflightReport, MergeRequest, RotateMode, RotateRequest, VideoChaptersInspection,
-    VideoOpProgress, VideoOpResult,
+    default_chapters_output_path, default_hls_output_path, default_merge_output_path,
+    default_rotate_output_path, format_chapter_list_text, format_timestamp_hms, is_mpeg_ts_path,
+    parse_chapter_list_text, parse_timestamp_secs, sort_paths_naturally, ChapterMarker,
+    ChaptersRequest, HlsInspection, HlsMergeRequest, MergeMode, MergePreflightReport,
+    MergeRequest, RotateMode, RotateRequest, VideoChaptersInspection, VideoOpProgress,
+    VideoOpResult,
 };
 use std::collections::HashSet;
 use std::path::Path;
@@ -29,6 +30,7 @@ pub(in crate::ui) enum EditSubTool {
     Merge,
     Rotate,
     Chapters,
+    Hls,
 }
 
 #[derive(Clone)]
@@ -98,6 +100,11 @@ pub(in crate::ui) struct EditUiState {
     pub chapter_time_input: Entity<InputState>,
     pub chapter_title_input: Entity<InputState>,
     pub chapter_import_input: Entity<InputState>,
+    pub hls_input_path: Option<String>,
+    pub hls_inspection: Option<HlsInspection>,
+    pub hls_loading: bool,
+    pub hls_inspect_gen: u64,
+    pub hls_container: ContainerFormat,
     pub op_busy: bool,
     pub op_progress: Option<VideoOpProgress>,
     pub op_result: Option<VideoOpResult>,
@@ -147,6 +154,11 @@ impl EditUiState {
             chapter_time_input,
             chapter_title_input,
             chapter_import_input,
+            hls_input_path: None,
+            hls_inspection: None,
+            hls_loading: false,
+            hls_inspect_gen: 0,
+            hls_container: ContainerFormat::Mp4,
             op_busy: false,
             op_progress: None,
             op_result: None,
@@ -850,6 +862,212 @@ impl MediaShackApp {
         }
     }
 
+    pub(super) fn pick_hls_folder(&mut self, cx: &mut Context<Self>) {
+        if self.block_test_file_access(cx) {
+            return;
+        }
+        if cfg!(debug_assertions) && !self.settings.ui_settings.allow_external_files {
+            self.edit_ui.op_error = Some("Disable Sandbox Mode to pick a local folder.".into());
+            cx.notify();
+            return;
+        }
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Select M3U8 / HLS Folder".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = picker.await {
+                if let Some(first) = paths.into_iter().next() {
+                    let target = first.to_string_lossy().into_owned();
+                    let _ = this.update(cx, |app, cx| {
+                        app.inspect_edit_hls(target, None, cx);
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn pick_hls_file(&mut self, cx: &mut Context<Self>) {
+        if self.block_test_file_access(cx) {
+            return;
+        }
+        if cfg!(debug_assertions) && !self.settings.ui_settings.allow_external_files {
+            self.edit_ui.op_error = Some("Disable Sandbox Mode to pick a local playlist.".into());
+            cx.notify();
+            return;
+        }
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select .m3u8 Playlist".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = picker.await {
+                if let Some(first) = paths.into_iter().next() {
+                    let target = first.to_string_lossy().into_owned();
+                    let _ = this.update(cx, |app, cx| {
+                        app.inspect_edit_hls(target, None, cx);
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(in crate::ui) fn inspect_edit_hls(
+        &mut self,
+        input_path: String,
+        selected_playlist: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit_ui.hls_inspect_gen = self.edit_ui.hls_inspect_gen.wrapping_add(1);
+        let gen = self.edit_ui.hls_inspect_gen;
+        self.edit_ui.hls_input_path = Some(input_path.clone());
+        self.edit_ui.hls_loading = true;
+        self.edit_ui.op_error = None;
+        cx.notify();
+
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    backend
+                        .service
+                        .edit_inspect_hls(input_path, selected_playlist)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.edit_ui.hls_inspect_gen != gen {
+                    return;
+                }
+                app.edit_ui.hls_loading = false;
+                match res {
+                    Ok(insp) => {
+                        app.edit_ui.hls_inspection = Some(insp);
+                    }
+                    Err(err) => {
+                        app.edit_ui.hls_inspection = None;
+                        app.edit_ui.op_error = Some(err.clone());
+                        app.set_error(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(in crate::ui) fn run_edit_hls_merge(&mut self, cx: &mut Context<Self>) {
+        if self.edit_ui.op_busy || self.edit_ui.hls_loading {
+            return;
+        }
+        let Some(insp) = self.edit_ui.hls_inspection.clone() else {
+            self.edit_ui.op_error = Some("Drop or select an M3U8 playlist or folder first.".into());
+            cx.notify();
+            return;
+        };
+        if !insp.blocking_errors.is_empty() {
+            self.edit_ui.op_error = Some(insp.blocking_errors.join(" "));
+            cx.notify();
+            return;
+        }
+        let req = HlsMergeRequest {
+            queue_id: self.active_queue_id(),
+            input_path: insp.input_path.clone(),
+            selected_playlist: if insp.playlist_path.is_empty() {
+                None
+            } else {
+                Some(insp.playlist_path.clone())
+            },
+            output_path: None,
+            container: self.edit_ui.hls_container,
+        };
+        self.edit_ui.op_busy = true;
+        self.edit_ui.op_error = None;
+        self.edit_ui.op_result = None;
+        self.edit_ui.op_progress = Some(VideoOpProgress {
+            op_id: String::new(),
+            queue_id: req.queue_id.clone(),
+            kind: "hls".to_string(),
+            stage: "Preparing M3U8 merge…".to_string(),
+            percent: 0.0,
+            out_time_secs: 0.0,
+            total_duration_secs: (insp.present_duration_secs > 0.0)
+                .then_some(insp.present_duration_secs),
+            bytes_written: 0,
+        });
+        cx.notify();
+
+        let progress_slot: Arc<Mutex<Option<VideoOpProgress>>> = Arc::new(Mutex::new(None));
+        let done_flag = Arc::new(AtomicBool::new(false));
+        let poll_slot = progress_slot.clone();
+        let poll_done = done_flag.clone();
+        cx.spawn(async move |this, cx| {
+            while !poll_done.load(Ordering::Acquire) {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let latest = poll_slot.lock().ok().and_then(|g| g.clone());
+                if let Some(prog) = latest {
+                    if this
+                        .update(cx, |app, cx| {
+                            if app.edit_ui.op_busy {
+                                app.edit_ui.op_progress = Some(prog);
+                                cx.notify();
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+
+        let backend = self.backend.clone();
+        let worker_slot = progress_slot;
+        let worker_done = done_flag;
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let out = backend.service.edit_run_hls_merge(req, move |prog| {
+                        if let Ok(mut g) = worker_slot.lock() {
+                            *g = Some(prog);
+                        }
+                    });
+                    worker_done.store(true, Ordering::Release);
+                    out
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.edit_ui.op_busy = false;
+                app.edit_ui.op_progress = None;
+                match res {
+                    Ok(result) => {
+                        app.set_status(format!(
+                            "Merged HLS stream to {}",
+                            short_name(&result.output_path)
+                        ));
+                        app.edit_ui.op_result = Some(result);
+                    }
+                    Err(err) => {
+                        app.edit_ui.op_error = Some(err.clone());
+                        app.set_error(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(in crate::ui) fn render_edit_workspace(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let sub_tool = self.edit_ui.sub_tool;
         let all_paths = self.effective_edit_merge_paths();
@@ -954,6 +1172,15 @@ impl MediaShackApp {
                                     }
                                     cx.notify();
                                 }),
+                            ))
+                            .child(choice_pill(
+                                "edit-subtool-hls",
+                                "M3U8 Util",
+                                sub_tool == EditSubTool::Hls,
+                                cx.listener(|this, _, _, cx| {
+                                    this.edit_ui.sub_tool = EditSubTool::Hls;
+                                    cx.notify();
+                                }),
                             )),
                     ),
             );
@@ -975,60 +1202,66 @@ impl MediaShackApp {
                 .steps
                 .iter()
                 .any(|step| matches!(step.status.as_str(), "failed" | "stopped"));
-        scroll_col = scroll_col.child(div().flex().items_center().gap(px(8.)).child(modal_btn(
-            "edit-add-clips",
-            "Add Clips…",
-            false,
-            cx.listener(|app, _, _, cx| app.pick_edit_clips(cx)),
-        )));
-        if !self.edit_ui.loaded {
-            scroll_col = scroll_col.child("Loading Edit clips…");
-        } else if all_paths.is_empty() {
-            scroll_col = scroll_col
-                .child("Add clips here, or drag a video from Transcode onto an Edit tab.");
-        }
-        if let Some(path) = self.effective_rotate_target() {
-            scroll_col = scroll_col.child(
-                div()
-                    .id("edit-active-clip-drag")
-                    .text_xs()
-                    .child(short_name(&path))
-                    .on_drag(
-                        WorkspaceDrag::EditClip {
-                            tab: queue_id.clone(),
-                            path: path.clone(),
-                        },
-                        WorkspaceDrag::preview,
-                    ),
-            );
-            let targets = self
-                .meta
-                .as_ref()
-                .map(|m| m.queues.as_slice())
-                .unwrap_or(&[]);
-            scroll_col = scroll_col.child(
-                div().flex().flex_wrap().gap(px(4.)).children(
-                    targets
-                        .iter()
-                        .filter(|q| q.tab_type == TabType::Edit && q.id != queue_id)
-                        .map(|q| {
-                            let (target, path) = (q.id.clone(), path.clone());
-                            modal_btn(
-                                format!("edit-move-{}", q.id),
-                                format!("Move clip to {}", q.name),
-                                false,
-                                cx.listener(move |app, _, _, cx| {
-                                    let (target, path) = (target.clone(), path.clone());
-                                    app.edit_action(
-                                        app.active_queue_id(),
-                                        move |svc, src| svc.edit_move_clip(&src, &target, &path),
-                                        cx,
-                                    );
-                                }),
-                            )
-                        }),
+        if sub_tool != EditSubTool::Hls {
+            scroll_col = scroll_col.child(div().flex().items_center().gap(px(8.)).child(
+                modal_btn(
+                    "edit-add-clips",
+                    "Add Clips…",
+                    false,
+                    cx.listener(|app, _, _, cx| app.pick_edit_clips(cx)),
                 ),
-            );
+            ));
+            if !self.edit_ui.loaded {
+                scroll_col = scroll_col.child("Loading Edit clips…");
+            } else if all_paths.is_empty() {
+                scroll_col = scroll_col
+                    .child("Add clips here, or drag a video from Transcode onto an Edit tab.");
+            }
+            if let Some(path) = self.effective_rotate_target() {
+                scroll_col = scroll_col.child(
+                    div()
+                        .id("edit-active-clip-drag")
+                        .text_xs()
+                        .child(short_name(&path))
+                        .on_drag(
+                            WorkspaceDrag::EditClip {
+                                tab: queue_id.clone(),
+                                path: path.clone(),
+                            },
+                            WorkspaceDrag::preview,
+                        ),
+                );
+                let targets = self
+                    .meta
+                    .as_ref()
+                    .map(|m| m.queues.as_slice())
+                    .unwrap_or(&[]);
+                scroll_col = scroll_col.child(
+                    div().flex().flex_wrap().gap(px(4.)).children(
+                        targets
+                            .iter()
+                            .filter(|q| q.tab_type == TabType::Edit && q.id != queue_id)
+                            .map(|q| {
+                                let (target, path) = (q.id.clone(), path.clone());
+                                modal_btn(
+                                    format!("edit-move-{}", q.id),
+                                    format!("Move clip to {}", q.name),
+                                    false,
+                                    cx.listener(move |app, _, _, cx| {
+                                        let (target, path) = (target.clone(), path.clone());
+                                        app.edit_action(
+                                            app.active_queue_id(),
+                                            move |svc, src| {
+                                                svc.edit_move_clip(&src, &target, &path)
+                                            },
+                                            cx,
+                                        );
+                                    }),
+                                )
+                            }),
+                    ),
+                );
+            }
         }
         if !self.edit_ui.steps.is_empty() {
             scroll_col = scroll_col.child(
@@ -1275,6 +1508,9 @@ impl MediaShackApp {
             }
             EditSubTool::Chapters => {
                 scroll_col = scroll_col.child(self.render_edit_chapters_panel(&all_paths, cx));
+            }
+            EditSubTool::Hls => {
+                scroll_col = scroll_col.child(self.render_edit_hls_panel(cx));
             }
         }
 
@@ -2522,6 +2758,359 @@ impl MediaShackApp {
             )
     }
 
+    fn render_edit_hls_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let insp = self.edit_ui.hls_inspection.as_ref();
+        let has_input = self.edit_ui.hls_input_path.is_some();
+        let suggested_out = insp
+            .map(|i| {
+                default_hls_output_path(
+                    Path::new(&i.input_path),
+                    Path::new(&i.playlist_path),
+                    self.edit_ui.hls_container,
+                )
+            })
+            .unwrap_or_else(|| "Auto-named beside dropped folder or playlist".to_string());
+        let can_run = insp.is_some_and(|i| i.blocking_errors.is_empty())
+            && !self.edit_ui.op_busy
+            && !self.edit_ui.hls_loading;
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            // 1. Scratch Source Card
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .p(px(14.0))
+                    .rounded(px(12.0))
+                    .bg(Palette::surface())
+                    .border_1()
+                    .border_color(Palette::border())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::text())
+                                    .child("M3U8 / HLS Scratch Source"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(modal_btn(
+                                        "edit-hls-pick-folder",
+                                        "Pick Folder…",
+                                        false,
+                                        cx.listener(|this, _, _, cx| this.pick_hls_folder(cx)),
+                                    ))
+                                    .child(modal_btn(
+                                        "edit-hls-pick-file",
+                                        "Pick .m3u8…",
+                                        false,
+                                        cx.listener(|this, _, _, cx| this.pick_hls_file(cx)),
+                                    ))
+                                    .when(has_input, |el| {
+                                        el.child(modal_btn(
+                                            "edit-hls-clear",
+                                            "Clear",
+                                            false,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.edit_ui.hls_inspect_gen =
+                                                    this.edit_ui.hls_inspect_gen.wrapping_add(1);
+                                                this.edit_ui.hls_input_path = None;
+                                                this.edit_ui.hls_inspection = None;
+                                                this.edit_ui.hls_loading = false;
+                                                this.edit_ui.op_error = None;
+                                                cx.notify();
+                                            }),
+                                        ))
+                                    }),
+                            ),
+                    )
+                    .when(!has_input, |el| {
+                        el.child(
+                            div()
+                                .p(px(12.0))
+                                .rounded(px(8.0))
+                                .bg(Palette::canvas())
+                                .border_1()
+                                .border_color(Palette::border())
+                                .text_xs()
+                                .text_color(Palette::muted())
+                                .child("Drop a local .m3u8 playlist or segment folder anywhere on this window, or use Pick Folder… / Pick .m3u8… above. Ephemeral scratch state only — nothing is added to your Edit clip list."),
+                        )
+                    })
+                    .when_some(self.edit_ui.hls_input_path.as_ref(), |el, path| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .p(px(8.0))
+                                .rounded(px(8.0))
+                                .bg(Palette::canvas())
+                                .border_1()
+                                .border_color(Palette::border())
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(Palette::text())
+                                        .truncate()
+                                        .child(short_name(path)),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(Palette::muted())
+                                        .truncate()
+                                        .child(path.clone()),
+                                ),
+                        )
+                    })
+                    .when(self.edit_ui.hls_loading, |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(Palette::muted())
+                                .child("Inspecting offline HLS playlist and segments…"),
+                        )
+                    })
+                    .when_some(insp, |el, report| {
+                        let input_for_switch = report.input_path.clone();
+                        let mut details = vec![format!(
+                            "{}/{} segments present",
+                            report.present_segments, report.total_segments
+                        )];
+                        if report.present_duration_secs > 0.0 {
+                            details.push(format_duration_pub(Some(report.present_duration_secs)));
+                        }
+                        if report.missing_duration_secs > 0.0 {
+                            details.push(format!(
+                                "{} missing",
+                                format_duration_pub(Some(report.missing_duration_secs))
+                            ));
+                        }
+                        if let Some(ref vc) = report.video_codec {
+                            details.push(vc.to_uppercase());
+                        }
+                        if let (Some(w), Some(h)) = (report.width, report.height) {
+                            details.push(format!("{w}×{h}"));
+                        }
+                        if let Some(ref ac) = report.audio_codec {
+                            details.push(ac.to_uppercase());
+                        }
+                        if let Some(ref enc) = report.encryption_method {
+                            let key_note = if let Some(ref kp) = report.key_resolved_path {
+                                format!("{enc} (key: {})", short_name(kp))
+                            } else if enc != "NONE" {
+                                format!("{enc} (key missing)")
+                            } else {
+                                enc.clone()
+                            };
+                            details.push(key_note);
+                        }
+
+                        el.when(report.playlists.len() > 1, |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Palette::muted())
+                                            .child(format!(
+                                                "Playlists ({})",
+                                                report.playlists.len()
+                                            )),
+                                    )
+                                    .child(
+                                        div().flex().flex_wrap().gap(px(6.0)).children(
+                                            report.playlists.iter().enumerate().map(|(i, c)| {
+                                                let is_sel = c.path == report.playlist_path;
+                                                let p_in = input_for_switch.clone();
+                                                let p_cand = c.path.clone();
+                                                let label = if c.is_master {
+                                                    format!("{} (master)", c.rel_path)
+                                                } else {
+                                                    format!("{} ({} seg)", c.rel_path, c.segment_count)
+                                                };
+                                                choice_pill(
+                                                    SharedString::from(format!("edit-hls-pl-{i}")),
+                                                    label,
+                                                    is_sel,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.inspect_edit_hls(
+                                                            p_in.clone(),
+                                                            Some(p_cand.clone()),
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )
+                                            }),
+                                        ),
+                                    ),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.0))
+                                .p(px(10.0))
+                                .rounded(px(8.0))
+                                .bg(if !report.blocking_errors.is_empty() {
+                                    Palette::danger_soft()
+                                } else if report.missing_segments > 0 {
+                                    Palette::warn_soft()
+                                } else {
+                                    Palette::ok_soft()
+                                })
+                                .border_1()
+                                .border_color(if !report.blocking_errors.is_empty() {
+                                    Palette::danger()
+                                } else if report.missing_segments > 0 {
+                                    Palette::warn()
+                                } else {
+                                    Palette::ok()
+                                })
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if !report.blocking_errors.is_empty() {
+                                            Palette::danger()
+                                        } else if report.missing_segments > 0 {
+                                            Palette::warn()
+                                        } else {
+                                            Palette::ok()
+                                        })
+                                        .child(details.join(" · ")),
+                                )
+                                .children(report.blocking_errors.iter().map(|e| {
+                                    div()
+                                        .text_xs()
+                                        .text_color(Palette::danger())
+                                        .child(format!("✕ {e}"))
+                                }))
+                                .children(report.warnings.iter().map(|w| {
+                                    div()
+                                        .text_xs()
+                                        .text_color(Palette::text())
+                                        .child(format!("• {w}"))
+                                })),
+                        )
+                    }),
+            )
+            // 2. Output Container & Single Primary CTA Card
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .p(px(14.0))
+                    .rounded(px(12.0))
+                    .bg(Palette::surface())
+                    .border_1()
+                    .border_color(Palette::border())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::muted())
+                                    .child("Output Container"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(4.0))
+                                    .child(choice_pill(
+                                        "edit-hls-c-mp4",
+                                        "MP4 (+faststart)",
+                                        self.edit_ui.hls_container == ContainerFormat::Mp4,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.edit_ui.hls_container = ContainerFormat::Mp4;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(choice_pill(
+                                        "edit-hls-c-mkv",
+                                        "MKV",
+                                        self.edit_ui.hls_container == ContainerFormat::Mkv,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.edit_ui.hls_container = ContainerFormat::Mkv;
+                                            cx.notify();
+                                        }),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(Palette::muted())
+                                    .child("Lossless stream copy (-c copy) strictly offline. Missing segments are omitted with discontinuity markers."),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .pt(px(4.0))
+                            .border_t_1()
+                            .border_color(Palette::border())
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(Palette::muted())
+                                    .truncate()
+                                    .child(format!("Output: {suggested_out}")),
+                            )
+                            .child(
+                                div()
+                                    .when(!can_run, |d| d.opacity(0.5))
+                                    .child(modal_btn(
+                                        "edit-run-hls-btn",
+                                        if self.edit_ui.op_busy {
+                                            "Merging M3U8…".to_string()
+                                        } else {
+                                            format!(
+                                                "Merge to {}",
+                                                self.edit_ui.hls_container.ext().to_uppercase()
+                                            )
+                                        },
+                                        true,
+                                        cx.listener(move |this, _, _, cx| {
+                                            if can_run {
+                                                this.run_edit_hls_merge(cx);
+                                            }
+                                        }),
+                                    )),
+                            ),
+                    ),
+            )
+    }
+
     pub(in crate::ui) fn render_edit_setup_panel(
         &self,
         el: Stateful<Div>,
@@ -2569,6 +3158,12 @@ impl MediaShackApp {
                         .text_xs()
                         .text_color(Palette::muted())
                         .child("• Chapters: Inspect, add, or import YouTube-style timestamp lists (00:00 Intro) and save chapter markers losslessly into MKV or MP4."),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(Palette::muted())
+                        .child("• M3U8 Util: Drop a local .m3u8 playlist or segment folder to inspect offline segments, tolerate missing parts with warnings, and remux losslessly to MP4 or MKV."),
                 )
                 .child(
                     div()
