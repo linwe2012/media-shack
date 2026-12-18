@@ -1197,7 +1197,7 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
         : active ? "Encoding"
           : ["encoding", "verifying", "publishing", "probing"].includes(job.status) ? statusLabel(job.status)
             : isWaiting ? (q.is_paused ? "Paused" : "In Queue") : statusLabel(job.status);
-      let statusClass = job.status === "completed" ? "ok" : isBusy ? "active" : isWaiting && !q.is_paused ? "neutral" : "";
+      let statusClass = job.status === "completed" ? "ok" : isBusy ? "active" : isWaiting ? (q.is_paused ? "warn" : "neutral") : "";
       if (!statusClass) {
         const badgeClass = statusBadgeClass(job.status);
         statusClass = badgeClass.includes("warn") ? "warn" : badgeClass.includes("err") ? "err" : badgeClass.includes("ok") ? "ok" : "";

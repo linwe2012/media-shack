@@ -1277,7 +1277,7 @@ impl MediaShackApp {
                                                 )
                                             })
                                             .when(active_mode != TabType::Explore, |el| {
-                                                if !job.is_replaced && status == JobStatus::Listed {
+                                                if !job.is_replaced && status == JobStatus::Listed && !is_checked {
                                                     el.child(
                                                         div()
                                                             .px(px(8.0))
@@ -1290,6 +1290,8 @@ impl MediaShackApp {
                                                 } else {
                                                     let (pill_bg, pill_fg, pill_text) = if job.is_replaced {
                                                         (Palette::ok_soft(), Palette::ok(), "Replaced")
+                                                    } else if status == JobStatus::Listed && is_checked {
+                                                        (Palette::accent(), Palette::accent_fg(), "Selected")
                                                     } else {
                                                         (status_bg(status), status_fg(status), status_label(status))
                                                     };
@@ -3251,6 +3253,32 @@ impl MediaShackApp {
                                                                     el.child(lucide_icon(IconName::Check, 11.0, Palette::accent_fg()))
                                                                 }),
                                                         )
+                                                        .when(active_mode != TabType::Explore, |el| {
+                                                            let g_status = job.status;
+                                                            let (pill_bg, pill_fg, pill_text) = if job.is_replaced {
+                                                                (Palette::ok_soft(), Palette::ok(), "Replaced")
+                                                            } else if g_status == JobStatus::Listed && is_checked {
+                                                                (Palette::accent(), Palette::accent_fg(), "Selected")
+                                                            } else if g_status == JobStatus::Listed {
+                                                                (rgba(0x0F1218BA), rgba(0xF8FAFCFF), "Ready")
+                                                            } else {
+                                                                (status_bg(g_status), status_fg(g_status), status_label(g_status))
+                                                            };
+                                                            el.child(
+                                                                div()
+                                                                    .absolute()
+                                                                    .top(px(6.0))
+                                                                    .right(px(6.0))
+                                                                    .px(px(7.0))
+                                                                    .py(px(2.0))
+                                                                    .rounded_full()
+                                                                    .bg(pill_bg)
+                                                                    .text_color(pill_fg)
+                                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                                    .text_size(px(10.5))
+                                                                    .child(pill_text),
+                                                            )
+                                                        })
                                                         .child(
                                                             div()
                                                                 .absolute()

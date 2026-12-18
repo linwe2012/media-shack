@@ -174,12 +174,12 @@ pub(super) fn status_label(status: JobStatus) -> &'static str {
         JobStatus::Queued => "In Queue",
         JobStatus::Probing => "Probing",
         JobStatus::Ready => "In Queue",
-        JobStatus::NeedsAttention => "Attention",
+        JobStatus::NeedsAttention => "Needs Review",
         JobStatus::Encoding => "Encoding",
         JobStatus::Verifying => "Verifying",
         JobStatus::Publishing => "Publishing",
-        JobStatus::Completed => "Completed",
-        JobStatus::BelowSavingsTarget => "Kept Orig",
+        JobStatus::Completed => "Done",
+        JobStatus::BelowSavingsTarget => "Kept Original",
         JobStatus::Failed => "Failed",
         JobStatus::Canceled => "Canceled",
         JobStatus::Interrupted => "Interrupted",
@@ -190,11 +190,11 @@ pub(super) fn status_bg(status: JobStatus) -> Rgba {
     match status {
         JobStatus::Completed => Palette::ok_soft(),
         JobStatus::Queued | JobStatus::Ready => Palette::neutral_pill_bg(),
-        JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing => {
-            Palette::accent_soft()
+        JobStatus::Probing | JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing => {
+            Palette::accent()
         }
-        JobStatus::Failed | JobStatus::NeedsAttention => Palette::danger_soft(),
-        JobStatus::BelowSavingsTarget | JobStatus::Canceled | JobStatus::Interrupted => {
+        JobStatus::Failed => Palette::danger_soft(),
+        JobStatus::NeedsAttention | JobStatus::BelowSavingsTarget | JobStatus::Interrupted => {
             Palette::warn_soft()
         }
         _ => Palette::surface_elevated(),
@@ -205,11 +205,11 @@ pub(super) fn status_fg(status: JobStatus) -> Rgba {
     match status {
         JobStatus::Completed => Palette::ok(),
         JobStatus::Queued | JobStatus::Ready => Palette::neutral_pill_fg(),
-        JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing => {
-            Palette::accent_text()
+        JobStatus::Probing | JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing => {
+            Palette::accent_fg()
         }
-        JobStatus::Failed | JobStatus::NeedsAttention => Palette::danger(),
-        JobStatus::BelowSavingsTarget | JobStatus::Canceled | JobStatus::Interrupted => {
+        JobStatus::Failed => Palette::danger(),
+        JobStatus::NeedsAttention | JobStatus::BelowSavingsTarget | JobStatus::Interrupted => {
             Palette::warn()
         }
         _ => Palette::muted(),

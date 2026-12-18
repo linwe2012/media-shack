@@ -426,8 +426,8 @@ impl MediaShackApp {
             } else if is_busy {
                 (
                     status_label_str(job.status).into(),
-                    Palette::accent_soft(),
-                    Palette::accent_text(),
+                    Palette::accent(),
+                    Palette::accent_fg(),
                     None,
                 )
             } else if is_waiting {

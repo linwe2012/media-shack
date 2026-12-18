@@ -231,15 +231,15 @@ export function previewCacheStreamUrl(relPath: string): string {
 export function statusLabel(st: string): string {
   return ({
     listed: "Ready",
-    queued: "Queued",
+    queued: "In Queue",
     probing: "Probing",
     ready: "In Queue",
-    needs_attention: "Needs review",
+    needs_attention: "Needs Review",
     encoding: "Encoding",
     verifying: "Verifying",
     publishing: "Publishing",
-    completed: "Verified",
-    below_savings_target: "Kept original (<savings)",
+    completed: "Done",
+    below_savings_target: "Kept Original",
     failed: "Failed",
     canceled: "Canceled",
     interrupted: "Interrupted",
@@ -248,7 +248,8 @@ export function statusLabel(st: string): string {
 
 export function statusBadgeClass(st: string): string {
   if (st === "completed") return "badge-ok";
-  if (["encoding", "verifying", "publishing"].includes(st)) return "badge-active";
+  if (["queued", "ready"].includes(st)) return "badge-neutral";
+  if (["probing", "encoding", "verifying", "publishing"].includes(st)) return "badge-active";
   if (st === "failed") return "badge-err";
   if (["needs_attention", "interrupted", "below_savings_target"].includes(st)) return "badge-warn";
   return "";
