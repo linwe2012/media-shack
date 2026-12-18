@@ -1,7 +1,6 @@
 use crate::backend::{AppUiSettings, OptionalToolsInfo};
 use crate::models::{
     CompatOverrides, EncodeRecipe, JobProgressEvent, JobRecord, JobStatus, QueuePreflightReport,
-    QueueTab,
 };
 use crate::mpv_player::{MpvPlayer, MpvStatus};
 use crate::ui::palette::{

@@ -240,7 +240,8 @@ impl TabSetupSync {
         queue_id: &str,
         write_fn: impl FnOnce() -> Result<T, String>,
     ) -> Result<T, String> {
-        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let write_lock = self.write_lock.clone();
+        let _guard = write_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.bump_seq(queue_id);
         self.pending_by_queue.remove(queue_id);
         self.in_flight_by_queue.remove(queue_id);
