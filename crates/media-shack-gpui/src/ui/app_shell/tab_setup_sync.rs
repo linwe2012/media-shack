@@ -141,7 +141,11 @@ impl TabSetupSync {
                 min_wait = Some(min_wait.map_or(d, |cur| cur.min(d)));
                 continue;
             }
-            match entry.debounce_until.and_then(|u| u.checked_duration_since(now)) {
+            match entry
+                .debounce_until
+                .and_then(|u| u.checked_duration_since(now))
+                .filter(|d| !d.is_zero())
+            {
                 None => return None, // At least one entry is ready immediately.
                 Some(d) => {
                     min_wait = Some(min_wait.map_or(d, |cur| cur.min(d)));
