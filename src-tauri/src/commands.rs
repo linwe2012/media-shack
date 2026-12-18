@@ -920,6 +920,50 @@ pub fn requeue_job_with_recipe(
 }
 
 #[tauri::command]
+pub fn preview_job_destination_path(
+    state: State<'_, AppState>,
+    job_id: String,
+    recipe: EncodeRecipe,
+) -> Result<String, String> {
+    let job = state
+        .scheduler
+        .db
+        .get_job(&job_id)?
+        .ok_or_else(|| format!("Job not found: {job_id}"))?;
+    let queues = state.scheduler.db.list_queues()?;
+    let tab = queues.iter().find(|q| q.id == job.queue_id);
+    let src_path = Path::new(&job.source_path);
+    let dest_root = tab
+        .and_then(|t| t.destination_root.as_deref())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let derived = crate::planner::derive_destination_root_from_job(
+                Path::new(&job.destination_path),
+                Path::new(&job.source_rel_path),
+            );
+            if derived.as_os_str().is_empty() {
+                src_path
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .to_path_buf()
+            } else {
+                derived
+            }
+        });
+    let output_cfg = tab.map(|t| t.output_config.clone()).unwrap_or_default();
+    let mut reserved = HashSet::new();
+    let resolved = crate::planner::resolve_destination_path_with_config(
+        src_path,
+        Path::new(&job.source_rel_path),
+        &dest_root,
+        &recipe,
+        &output_cfg,
+        &mut reserved,
+    )?;
+    Ok(resolved.to_string_lossy().to_string())
+}
+
+#[tauri::command]
 pub fn reveal_output(state: State<'_, AppState>, path: String) -> Result<(), String> {
     state.service.reveal_output(&path)
 }

@@ -608,7 +608,7 @@
 
 {#if layout === 'settings-cards'}
   <div class="rc-cards-stack" bind:this={modalCards}>
-    {#if onChoosePreset && presets.length > 0}
+    {#if onChoosePreset || onSavePreset}
       {@const collapsed = isSectionCollapsed('presets')}
       <section id={id('sec-presets')} class="rc-card">
         <button type="button" class="rc-card-head" aria-expanded={!collapsed} onclick={() => toggleSection('presets')}>
@@ -643,7 +643,7 @@
                       value={selectedNamedPreset}
                       onchange={(event) => {
                         const chosenId = event.currentTarget.value;
-                        if (chosenId) onChoosePreset(chosenId);
+                        if (chosenId && onChoosePreset) onChoosePreset(chosenId);
                       }}
                     >
                       <option value="">Load saved preset…</option>
@@ -1119,70 +1119,6 @@
                 {@render tolerantHelpBox()}
               </div>
 
-              <div class="rc-setting-row">
-                <div class="rc-row-main rc-row-align-top">
-                  <div class="rc-row-info">
-                    <div class="rc-row-title">
-                      <label for={id('inp-custom-flags')}>Custom FFmpeg Flags</label>
-                      {@render modalQuestion('custom_flags', 'help-custom-flags-box', 'How custom FFmpeg output flags work')}
-                      {#if recipe.custom_flags?.trim()}
-                        <button type="button" class="btn-link" style="font-size:10.5px;margin-left:4px;" onclick={() => setRecipe('custom_flags', null)}>Clear</button>
-                      {/if}
-                    </div>
-                    <div class="rc-row-desc">Extra output arguments appended to FFmpeg</div>
-                  </div>
-                  <div class="rc-row-ctrl rc-ctrl-wide rc-ctrl-stack">
-                    <input
-                      id={id('inp-custom-flags')}
-                      type="text"
-                      class="full-input mono"
-                      style="font-size:11px;"
-                      placeholder='e.g. -vf "scale=-2:1080" -c:a aac -b:a 128k'
-                      value={recipe.custom_flags ?? ''}
-                      onchange={(event) => {
-                        const cleaned = event.currentTarget.value.trim();
-                        setRecipe('custom_flags', cleaned ? cleaned : null);
-                      }}
-                    />
-                    <div class="rc-flags-tools">
-                      <div class="flag-chip-row" style="margin:0;">
-                        {#each QUICK_CUSTOM_FLAGS as item (item.flag)}
-                          {@const active = hasCustomFlag(item.flag)}
-                          <button
-                            type="button"
-                            class="flag-chip"
-                            class:active={active}
-                            onclick={() => toggleCustomFlag(item.flag)}
-                            title={item.flag}
-                          >
-                            {active ? '✓' : '+'} {item.label}
-                          </button>
-                        {/each}
-                      </div>
-                      <select
-                        id={id('sel-common-flags')}
-                        class="full-input"
-                        style="width:auto;min-width:140px;flex:1;"
-                        aria-label="Add common FFmpeg flag"
-                        value=""
-                        onchange={(event) => {
-                          const val = event.currentTarget.value;
-                          event.currentTarget.value = '';
-                          if (val) toggleCustomFlag(val);
-                        }}
-                      >
-                        <option value="">Add common flag…</option>
-                        {#each COMMON_CUSTOM_FLAGS as item (item.flag)}
-                          <option value={item.flag}>
-                            {hasCustomFlag(item.flag) ? '✓ ' : '+ '}{item.label} ({item.flag})
-                          </option>
-                        {/each}
-                      </select>
-                    </div>
-                  </div>
-                </div>
-                {@render customFlagsHelpBox()}
-              </div>
             {/if}
 
             <div class="rc-setting-row">
@@ -1283,6 +1219,73 @@
                   checked={compat.omit_incompatible_tracks}
                   onchange={(checked) => setCompat((ov) => { ov.omit_incompatible_tracks = checked; })}
                 />
+              </div>
+            {/if}
+
+            {#if recipe.family !== 'remux'}
+              <div class="rc-setting-row">
+                <div class="rc-row-main rc-row-align-top">
+                  <div class="rc-row-info">
+                    <div class="rc-row-title">
+                      <label for={id('inp-custom-flags')}>Custom FFmpeg Flags</label>
+                      {@render modalQuestion('custom_flags', 'help-custom-flags-box', 'How custom FFmpeg output flags work')}
+                      {#if recipe.custom_flags?.trim()}
+                        <button type="button" class="btn-link" style="font-size:10.5px;margin-left:4px;" onclick={() => setRecipe('custom_flags', null)}>Clear</button>
+                      {/if}
+                    </div>
+                    <div class="rc-row-desc">Extra output arguments appended to FFmpeg</div>
+                  </div>
+                  <div class="rc-row-ctrl rc-ctrl-wide rc-ctrl-stack">
+                    <input
+                      id={id('inp-custom-flags')}
+                      type="text"
+                      class="full-input mono"
+                      style="font-size:11px;"
+                      placeholder='e.g. -vf "scale=-2:1080" -c:a aac -b:a 128k'
+                      value={recipe.custom_flags ?? ''}
+                      onchange={(event) => {
+                        const cleaned = event.currentTarget.value.trim();
+                        setRecipe('custom_flags', cleaned ? cleaned : null);
+                      }}
+                    />
+                    <div class="rc-flags-tools">
+                      <div class="flag-chip-row" style="margin:0;">
+                        {#each QUICK_CUSTOM_FLAGS as item (item.flag)}
+                          {@const active = hasCustomFlag(item.flag)}
+                          <button
+                            type="button"
+                            class="flag-chip"
+                            class:active={active}
+                            onclick={() => toggleCustomFlag(item.flag)}
+                            title={item.flag}
+                          >
+                            {active ? '✓' : '+'} {item.label}
+                          </button>
+                        {/each}
+                      </div>
+                      <select
+                        id={id('sel-common-flags')}
+                        class="full-input"
+                        style="width:auto;min-width:140px;flex:1;"
+                        aria-label="Add common FFmpeg flag"
+                        value=""
+                        onchange={(event) => {
+                          const val = event.currentTarget.value;
+                          event.currentTarget.value = '';
+                          if (val) toggleCustomFlag(val);
+                        }}
+                      >
+                        <option value="">Add common flag…</option>
+                        {#each COMMON_CUSTOM_FLAGS as item (item.flag)}
+                          <option value={item.flag}>
+                            {hasCustomFlag(item.flag) ? '✓ ' : '+ '}{item.label} ({item.flag})
+                          </option>
+                        {/each}
+                      </select>
+                    </div>
+                  </div>
+                </div>
+                {@render customFlagsHelpBox()}
               </div>
             {/if}
           </div>
@@ -1805,7 +1808,7 @@
 {/if}
 
 <style>
-  .rc-modal-question { flex: none; min-width: 22px; min-height: 22px; margin-inline-start: 4px; }
+  .rc-modal-question { flex: none; width: 15px; height: 15px; min-width: 15px; min-height: 15px; font-size: 10px; line-height: 1; margin-inline-start: 4px; }
   .rc-denoise-comparison { width: 100%; table-layout: fixed; border-collapse: collapse; }
   .rc-denoise-comparison th, .rc-denoise-comparison td {
     padding: 6px 5px;

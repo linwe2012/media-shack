@@ -734,6 +734,8 @@ impl MediaShackApp {
             InputState::new(window, cx)
                 .placeholder(r#"e.g. -vf "scale=-2:1080" -c:a aac -b:a 128k"#)
         });
+        let job_edit_preset_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Preset name…"));
         let batch_resolve_dest_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Optional target folder override"));
         let text_rule_input = cx.new(|cx| {
@@ -1009,6 +1011,16 @@ impl MediaShackApp {
                 job_edit_can_apply: true,
                 job_edit_can_requeue: false,
                 job_edit_requeue_block_reason: None,
+                job_edit_is_listed: false,
+                job_edit_source_path: String::new(),
+                job_edit_source_rel_path: String::new(),
+                job_edit_auto_dest: true,
+                job_edit_confirm_dup_requeue: false,
+                job_edit_preset_name_input,
+                job_edit_preset_editor_open: false,
+                job_edit_preset_overwrite_id: None,
+                job_edit_confirm_delete_preset_id: None,
+                job_edit_custom_flags_menu_open: false,
                 job_edit_collapsed_sections: HashSet::new(),
                 job_edit_help: None,
                 job_edit_help_focus: std::array::from_fn(|_| cx.focus_handle()),

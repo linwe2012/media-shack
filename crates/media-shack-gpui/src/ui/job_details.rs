@@ -562,7 +562,8 @@ impl MediaShackApp {
         let Some(j) = job else {
             return;
         };
-        let mut recipe = if j.status == JobStatus::Listed {
+        let is_listed = j.status == JobStatus::Listed;
+        let mut recipe = if is_listed {
             self.active_tab()
                 .map(|t| t.recipe.clone())
                 .unwrap_or_else(|| j.recipe.clone())
@@ -572,7 +573,7 @@ impl MediaShackApp {
         let eff_ov = recipe.compat_overrides.merge_with(&j.compat_overrides);
         recipe.compat_overrides = eff_ov.clone();
         let custom_flags = recipe.custom_flags.clone().unwrap_or_default();
-        let can_apply = j.status.is_pending_editable();
+        let can_apply = j.status.accepts_waiting_settings();
         let is_mock = j.source_path.starts_with("mock://");
         let src_exists = !is_mock && std::path::Path::new(&j.source_path).is_file();
         let output_only = !is_mock
@@ -587,6 +588,45 @@ impl MediaShackApp {
             Some("No existing source file or completed output was found on disk.".to_string())
         } else {
             None
+        };
+        let initial_dest = if is_listed {
+            self.active_tab()
+                .map(|tab| {
+                    let src_path = std::path::Path::new(&j.source_path);
+                    let dest_root = tab
+                        .destination_root
+                        .as_deref()
+                        .map(std::path::PathBuf::from)
+                        .unwrap_or_else(|| {
+                            let derived =
+                                media_shack_core::planner::derive_destination_root_from_job(
+                                    std::path::Path::new(&j.destination_path),
+                                    std::path::Path::new(&j.source_rel_path),
+                                );
+                            if derived.as_os_str().is_empty() {
+                                src_path
+                                    .parent()
+                                    .unwrap_or_else(|| std::path::Path::new("."))
+                                    .to_path_buf()
+                            } else {
+                                derived
+                            }
+                        });
+                    let mut reserved = std::collections::HashSet::new();
+                    media_shack_core::planner::resolve_destination_path_with_config(
+                        src_path,
+                        std::path::Path::new(&j.source_rel_path),
+                        &dest_root,
+                        &recipe,
+                        &tab.output_config,
+                        &mut reserved,
+                    )
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|_| j.destination_path.clone())
+                })
+                .unwrap_or_else(|| j.destination_path.clone())
+        } else {
+            j.destination_path.clone()
         };
         let file_name = std::path::Path::new(&j.source_path)
             .file_name()
@@ -619,15 +659,27 @@ impl MediaShackApp {
         self.transcode.job_edit_compat_overrides = eff_ov;
         self.transcode.job_edit_file_name = file_name;
         self.transcode.job_edit_status_label = status_label;
-        self.transcode.job_edit_orig_dest = j.destination_path.clone();
+        self.transcode.job_edit_is_listed = is_listed;
+        self.transcode.job_edit_source_path = j.source_path.clone();
+        self.transcode.job_edit_source_rel_path = j.source_rel_path.clone();
+        self.transcode.job_edit_auto_dest = true;
+        self.transcode.job_edit_confirm_dup_requeue = false;
+        self.transcode.job_edit_preset_editor_open = false;
+        self.transcode.job_edit_preset_overwrite_id = None;
+        self.transcode.job_edit_confirm_delete_preset_id = None;
+        self.transcode.job_edit_custom_flags_menu_open = false;
+        self.transcode.job_edit_orig_dest = initial_dest.clone();
         self.transcode.job_edit_can_apply = can_apply;
         self.transcode.job_edit_can_requeue = can_requeue;
         self.transcode.job_edit_requeue_block_reason = requeue_block_reason;
         self.transcode.job_edit_dest_input.update(cx, |s, cx| {
-            s.set_value(j.destination_path.clone(), window, cx);
+            s.set_value(initial_dest, window, cx);
         });
         self.transcode.job_edit_custom_flags_input.update(cx, |s, cx| {
             s.set_value(custom_flags, window, cx);
+        });
+        self.transcode.job_edit_preset_name_input.update(cx, |s, cx| {
+            s.set_value(String::new(), window, cx);
         });
         cx.notify();
     }
@@ -1068,7 +1120,9 @@ impl MediaShackApp {
                 detail_pill_btn(
                     "jd-edit-job",
                     IconName::Pencil,
-                    if is_editable {
+                    if effective_status == JobStatus::Listed {
+                        "Enqueue with Recipe"
+                    } else if is_editable {
                         "Edit Recipe / Dest"
                     } else {
                         "View / Re-queue Recipe"

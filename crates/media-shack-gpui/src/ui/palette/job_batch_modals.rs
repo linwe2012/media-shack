@@ -5,13 +5,36 @@ use crate::models::{
     VideoTransform,
 };
 use crate::ui::app_shell::MediaShackApp;
-use crate::ui::components::{lucide_icon, modal_backdrop, modal_btn, modal_scroll_region, toggle_chip};
+use crate::ui::components::{lucide_icon, modal_backdrop, modal_btn, modal_scroll_region, render_toggle_pill};
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::{Sizable, Size as ComponentSize};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+
+const QUICK_CUSTOM_FLAGS: &[(&str, &str)] = &[
+    ("1080p", "-vf \"scale=-2:1080\""),
+    ("Deblock", "-x265-params \"deblock=-1,-1\""),
+    ("128k AAC", "-c:a aac -b:a 128k"),
+];
+
+const COMMON_CUSTOM_FLAGS: &[(&str, &str)] = &[
+    ("Scale to 1080p", "-vf \"scale=-2:1080\""),
+    ("Scale to 720p", "-vf \"scale=-2:720\""),
+    ("Cap FPS at 30", "-vf \"fps=30\""),
+    ("Deinterlace (yadif)", "-vf \"yadif\""),
+    ("Audio: 128k AAC", "-c:a aac -b:a 128k"),
+    ("Audio: 192k AAC", "-c:a aac -b:a 192k"),
+    ("Audio: 128k Opus", "-c:a libopus -b:a 128k"),
+    ("Downmix Stereo", "-ac 2"),
+    ("Strip Audio", "-an"),
+    ("Strip Subtitles", "-sn"),
+    ("Strip Metadata", "-map_metadata -1"),
+    ("HEVC Deblock (-1,-1)", "-x265-params \"deblock=-1,-1\""),
+    ("Keyframes every 2s (60f)", "-g 60"),
+    ("Limit CPU Threads (4)", "-threads 4"),
+];
 
 fn apply_recipe_codec_or_variant_defaults(recipe: &mut EncodeRecipe) {
     let mut base =
@@ -27,14 +50,113 @@ fn apply_recipe_codec_or_variant_defaults(recipe: &mut EncodeRecipe) {
 }
 
 impl MediaShackApp {
+    fn sync_job_edit_auto_dest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.transcode.job_edit_confirm_dup_requeue = false;
+        if !self.transcode.job_edit_auto_dest || self.transcode.job_edit_source_path.is_empty() {
+            return;
+        }
+        let current_val = self.transcode.job_edit_dest_input.read(cx).value().trim().to_string();
+        if current_val != self.transcode.job_edit_orig_dest.trim() {
+            self.transcode.job_edit_auto_dest = false;
+            return;
+        }
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let src_path = std::path::Path::new(&self.transcode.job_edit_source_path);
+        let dest_root = tab
+            .destination_root
+            .as_deref()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                let derived = media_shack_core::planner::derive_destination_root_from_job(
+                    std::path::Path::new(&self.transcode.job_edit_orig_dest),
+                    std::path::Path::new(&self.transcode.job_edit_source_rel_path),
+                );
+                if derived.as_os_str().is_empty() {
+                    src_path
+                        .parent()
+                        .unwrap_or_else(|| std::path::Path::new("."))
+                        .to_path_buf()
+                } else {
+                    derived
+                }
+            });
+        let mut reserved = std::collections::HashSet::new();
+        if let Ok(next_path) = media_shack_core::planner::resolve_destination_path_with_config(
+            src_path,
+            std::path::Path::new(&self.transcode.job_edit_source_rel_path),
+            &dest_root,
+            &self.transcode.job_edit_recipe,
+            &tab.output_config,
+            &mut reserved,
+        ) {
+            let next_str = next_path.to_string_lossy().to_string();
+            self.transcode.job_edit_orig_dest = next_str.clone();
+            self.transcode.job_edit_dest_input.update(cx, |s, cx| {
+                s.set_value(next_str, window, cx);
+            });
+        }
+    }
+
+    fn job_edit_has_duplicate_in_queue(&self, recipe: &EncodeRecipe) -> bool {
+        let qid = self.active_queue_id();
+        if qid.is_empty() || self.transcode.job_edit_source_path.is_empty() {
+            return false;
+        }
+        let Ok(jobs) = self.backend.scheduler.db.list_jobs_for_queue(&qid) else {
+            return false;
+        };
+        jobs.iter().any(|j| {
+            j.status != crate::models::JobStatus::Listed
+                && j.source_path == self.transcode.job_edit_source_path
+                && j.recipe.matches_settings(recipe)
+        })
+    }
+
+    fn toggle_job_edit_custom_flag(
+        &mut self,
+        flag: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.transcode.job_edit_confirm_dup_requeue = false;
+        let cur = self
+            .transcode
+            .job_edit_custom_flags_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let next = if cur.contains(flag) {
+            cur.replace(flag, "")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        } else if cur.is_empty() {
+            flag.to_string()
+        } else {
+            format!("{cur} {flag}")
+        };
+        self.transcode.job_edit_custom_flags_input.update(cx, |s, cx| {
+            s.set_value(next, window, cx);
+        });
+        cx.notify();
+    }
+
     pub(super) fn render_job_edit_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(job_id) = self.transcode.job_edit_id.clone() else {
             return div().into_any_element();
         };
         let r = self.transcode.job_edit_recipe.clone();
         let ov = self.transcode.job_edit_compat_overrides.clone();
+        let is_listed = self.transcode.job_edit_is_listed;
         let can_apply = self.transcode.job_edit_can_apply;
         let can_requeue = self.transcode.job_edit_can_requeue;
+        let confirm_dup_requeue = self.transcode.job_edit_confirm_dup_requeue;
+        let preset_editor_open = self.transcode.job_edit_preset_editor_open;
+        let confirm_delete_preset_id = self.transcode.job_edit_confirm_delete_preset_id.clone();
+        let custom_flags_menu_open = self.transcode.job_edit_custom_flags_menu_open;
         let file_name = self.transcode.job_edit_file_name.clone();
         let status_label = self.transcode.job_edit_status_label.clone();
         let orig_dest = self.transcode.job_edit_orig_dest.clone();
@@ -55,7 +177,7 @@ impl MediaShackApp {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        let has_presets = !named_presets.is_empty();
+        let has_presets = true;
 
         let mut cmp_recipe = r.clone();
         cmp_recipe.compat_overrides = ov.clone();
@@ -65,6 +187,7 @@ impl MediaShackApp {
         );
         let has_matched_preset = matched_preset.is_some();
         let matched_preset_id = matched_preset.map(|pr| pr.id.clone());
+        let matched_preset_name = matched_preset.map(|pr| pr.name.clone());
         let preset_badge: (String, bool) = if let Some(pr) = matched_preset {
             (format!("Matches saved preset \"{}\"", pr.name), true)
         } else if let Some(ref name) = r.preset_name {
@@ -430,7 +553,9 @@ impl MediaShackApp {
                                         .text_sm()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(Palette::text())
-                                        .child(if can_apply {
+                                        .child(if is_listed {
+                                            "Enqueue with Recipe"
+                                        } else if can_apply {
                                             "Edit Job Recipe & Destination"
                                         } else {
                                             "Job Recipe Details & Re-queue"
@@ -518,7 +643,7 @@ impl MediaShackApp {
                                             }),
                                     )
                                 })
-                                .when(!can_apply && can_requeue, |hdr| {
+                                .when(!can_apply && !is_listed && can_requeue, |hdr| {
                                     hdr.child(
                                         div()
                                             .px(px(9.0))
@@ -530,6 +655,24 @@ impl MediaShackApp {
                                             .text_xs()
                                             .text_color(Palette::accent_text())
                                             .child("Editing recipe settings here will not modify this job. Click \"Re-queue with Recipe\" to queue a new copy with your changes."),
+                                    )
+                                })
+                                .when(confirm_dup_requeue, |hdr| {
+                                    hdr.child(
+                                        div()
+                                            .px(px(9.0))
+                                            .py(px(6.0))
+                                            .rounded(px(7.0))
+                                            .bg(Palette::warn_soft())
+                                            .border_1()
+                                            .border_color(Palette::warn())
+                                            .text_xs()
+                                            .text_color(Palette::warn())
+                                            .child(if is_listed || can_apply {
+                                                "This video is already queued with the same recipe. Click \"Confirm Enqueue\" below to queue another copy, or \"Cancel\"."
+                                            } else {
+                                                "This video is already queued with the same recipe. Click \"Confirm Re-queue\" below to queue another copy, or \"Cancel\"."
+                                            }),
                                     )
                                 })
                                 .when_some(requeue_block_reason, |hdr, reason| {
@@ -604,8 +747,18 @@ impl MediaShackApp {
                                         )),
                                 ),
                         )
-                        // Card 1: Saved Presets (when non-empty)
+                        // Card 1: Saved Presets (always visible so users can save/update/delete presets inline)
                         .when(has_presets, |body| {
+                            let matched_name_for_update = matched_preset_name.clone();
+                            let matched_id_for_update = matched_preset_id.clone();
+                            let matched_id_for_delete = matched_preset_id.clone();
+                            let confirm_del_name = confirm_delete_preset_id.as_deref().and_then(|cid| {
+                                named_presets
+                                    .iter()
+                                    .find(|p| p.id == cid)
+                                    .map(|p| p.name.clone())
+                            });
+                            let has_any_presets = !named_presets.is_empty();
                             body.child(
                                 div()
                                     .flex()
@@ -632,78 +785,321 @@ impl MediaShackApp {
                                                 .border_t_1()
                                                 .border_color(Palette::border())
                                                 .flex()
-                                                .flex_wrap()
-                                                .gap(px(5.0))
-                                                .children(named_presets.into_iter().map(|pr| {
-                                                    let on = matched_preset_id.as_deref()
-                                                        == Some(pr.id.as_str());
-                                                    let pr_recipe = pr.recipe.clone();
-                                                    let pr_name = pr.name.clone();
+                                                .flex_col()
+                                                .gap(px(8.0))
+                                                .child(
                                                     div()
-                                                        .id(SharedString::from(format!(
-                                                            "je-preset-{}",
-                                                            pr.id
-                                                        )))
-                                                        .debug_selector(|| format!("je-preset-{}", pr.id))
                                                         .flex()
+                                                        .flex_wrap()
                                                         .items_center()
-                                                        .gap(px(4.0))
-                                                        .px(px(8.0))
-                                                        .py(px(3.5))
-                                                        .rounded(px(6.0))
-                                                        .cursor_pointer()
-                                                        .text_xs()
-                                                        .bg(if on {
-                                                            Palette::accent_soft()
-                                                        } else {
-                                                            Palette::surface()
+                                                        .gap(px(5.0))
+                                                        .when(!has_any_presets, |row| {
+                                                            row.child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(Palette::muted())
+                                                                    .child("No saved presets yet."),
+                                                            )
                                                         })
-                                                        .border_1()
-                                                        .border_color(if on {
-                                                            Palette::accent_border()
-                                                        } else {
-                                                            Palette::border()
-                                                        })
-                                                        .text_color(if on {
-                                                            Palette::accent_text()
-                                                        } else {
-                                                            Palette::text()
-                                                        })
-                                                        .on_click(cx.listener(
-                                                            move |this, _, window, cx| {
-                                                                let mut next = pr_recipe.clone();
-                                                                next.preset_name =
-                                                                    Some(pr_name.clone());
-                                                                let next_ov =
-                                                                    next.compat_overrides.clone();
-                                                                let flags = next
-                                                                    .custom_flags
-                                                                    .clone()
-                                                                    .unwrap_or_default();
-                                                                this.transcode.job_edit_recipe =
-                                                                    next;
-                                                                this.transcode
-                                                                    .job_edit_compat_overrides =
-                                                                    next_ov;
-                                                                this.transcode
-                                                                    .job_edit_custom_flags_input
-                                                                    .update(cx, |s, cx| {
-                                                                        s.set_value(
-                                                                            flags, window, cx,
+                                                        .children(named_presets.into_iter().map(|pr| {
+                                                            let on = matched_preset_id.as_deref()
+                                                                == Some(pr.id.as_str());
+                                                            let pr_recipe = pr.recipe.clone();
+                                                            let pr_name = pr.name.clone();
+                                                            div()
+                                                                .id(SharedString::from(format!(
+                                                                    "je-preset-{}",
+                                                                    pr.id
+                                                                )))
+                                                                .debug_selector(|| format!("je-preset-{}", pr.id))
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(px(4.0))
+                                                                .px(px(8.0))
+                                                                .py(px(3.5))
+                                                                .rounded(px(6.0))
+                                                                .cursor_pointer()
+                                                                .text_xs()
+                                                                .bg(if on {
+                                                                    Palette::accent_soft()
+                                                                } else {
+                                                                    Palette::surface()
+                                                                })
+                                                                .border_1()
+                                                                .border_color(if on {
+                                                                    Palette::accent_border()
+                                                                } else {
+                                                                    Palette::border()
+                                                                })
+                                                                .text_color(if on {
+                                                                    Palette::accent_text()
+                                                                } else {
+                                                                    Palette::text()
+                                                                })
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, window, cx| {
+                                                                        let mut next = pr_recipe.clone();
+                                                                        next.preset_name =
+                                                                            Some(pr_name.clone());
+                                                                        let next_ov =
+                                                                            next.compat_overrides.clone();
+                                                                        let flags = next
+                                                                            .custom_flags
+                                                                            .clone()
+                                                                            .unwrap_or_default();
+                                                                        this.transcode.job_edit_recipe =
+                                                                            next;
+                                                                        this.transcode
+                                                                            .job_edit_compat_overrides =
+                                                                            next_ov;
+                                                                        this.transcode
+                                                                            .job_edit_confirm_delete_preset_id =
+                                                                            None;
+                                                                        this.transcode
+                                                                            .job_edit_custom_flags_input
+                                                                            .update(cx, |s, cx| {
+                                                                                s.set_value(
+                                                                                    flags, window, cx,
+                                                                                );
+                                                                            });
+                                                                        this.sync_job_edit_auto_dest(
+                                                                            window, cx,
                                                                         );
-                                                                    });
-                                                                cx.notify();
-                                                            },
-                                                        ))
-                                                        .when(on, |b| {
-                                                            b.child(lucide_icon(
-                                                                IconName::Check,
-                                                                10.5,
-                                                                Palette::accent_text(),
-                                                            ))
+                                                                        cx.notify();
+                                                                    },
+                                                                ))
+                                                                .when(on, |b| {
+                                                                    b.child(lucide_icon(
+                                                                        IconName::Check,
+                                                                        10.5,
+                                                                        Palette::accent_text(),
+                                                                    ))
+                                                                })
+                                                                .child(pr.name)
+                                                        }))
+                                                        .child(
+                                                            div()
+                                                                .id("je-preset-save-new")
+                                                                .px(px(8.0))
+                                                                .py(px(3.5))
+                                                                .rounded(px(6.0))
+                                                                .cursor_pointer()
+                                                                .text_xs()
+                                                                .bg(Palette::surface())
+                                                                .border_1()
+                                                                .border_color(Palette::accent_border())
+                                                                .text_color(Palette::accent_text())
+                                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                                    this.transcode.job_edit_confirm_delete_preset_id = None;
+                                                                    this.transcode.job_edit_preset_overwrite_id = None;
+                                                                    this.transcode.job_edit_preset_editor_open = true;
+                                                                    let default_name = this
+                                                                        .transcode
+                                                                        .job_edit_recipe
+                                                                        .preset_name
+                                                                        .clone()
+                                                                        .unwrap_or_default();
+                                                                    this.transcode.job_edit_preset_name_input.update(
+                                                                        cx,
+                                                                        |s, cx| s.set_value(default_name, window, cx),
+                                                                    );
+                                                                    cx.notify();
+                                                                }))
+                                                                .child("+ Save New"),
+                                                        )
+                                                        .when_some(matched_id_for_update, |row, pid| {
+                                                            let pname = matched_name_for_update.unwrap_or_default();
+                                                            row.child(
+                                                                div()
+                                                                    .id("je-preset-update")
+                                                                    .px(px(8.0))
+                                                                    .py(px(3.5))
+                                                                    .rounded(px(6.0))
+                                                                    .cursor_pointer()
+                                                                    .text_xs()
+                                                                    .bg(Palette::surface())
+                                                                    .border_1()
+                                                                    .border_color(Palette::border())
+                                                                    .text_color(Palette::text())
+                                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                                        this.transcode.job_edit_confirm_delete_preset_id = None;
+                                                                        this.transcode.job_edit_preset_overwrite_id = Some(pid.clone());
+                                                                        this.transcode.job_edit_preset_editor_open = true;
+                                                                        this.transcode.job_edit_preset_name_input.update(
+                                                                            cx,
+                                                                            |s, cx| s.set_value(pname.clone(), window, cx),
+                                                                        );
+                                                                        cx.notify();
+                                                                    }))
+                                                                    .child("Update"),
+                                                            )
                                                         })
-                                                        .child(pr.name)
-                                                })),
+                                                        .when_some(matched_id_for_delete, |row, pid| {
+                                                            row.child(
+                                                                div()
+                                                                    .id("je-preset-delete")
+                                                                    .px(px(8.0))
+                                                                    .py(px(3.5))
+                                                                    .rounded(px(6.0))
+                                                                    .cursor_pointer()
+                                                                    .text_xs()
+                                                                    .bg(Palette::surface())
+                                                                    .border_1()
+                                                                    .border_color(Palette::border())
+                                                                    .text_color(Palette::danger())
+                                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                                        this.transcode.job_edit_preset_editor_open = false;
+                                                                        this.transcode.job_edit_confirm_delete_preset_id = Some(pid.clone());
+                                                                        cx.notify();
+                                                                    }))
+                                                                    .child("Delete"),
+                                                            )
+                                                        }),
+                                                )
+                                                .when(preset_editor_open, |box_el| {
+                                                    let is_updating = self
+                                                        .transcode
+                                                        .job_edit_preset_overwrite_id
+                                                        .is_some();
+                                                    box_el.child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(6.0))
+                                                            .p(px(7.0))
+                                                            .rounded(px(7.0))
+                                                            .bg(Palette::surface())
+                                                            .border_1()
+                                                            .border_color(Palette::accent_border())
+                                                            .child(
+                                                                div().flex_1().min_w_0().child(
+                                                                    Input::new(&self.transcode.job_edit_preset_name_input)
+                                                                        .with_size(ComponentSize::Small),
+                                                                ),
+                                                            )
+                                                            .child(modal_btn(
+                                                                "je-preset-save-confirm",
+                                                                if is_updating { "Update" } else { "Save" },
+                                                                true,
+                                                                cx.listener(|this, _, _, cx| {
+                                                                    let name = this
+                                                                        .transcode
+                                                                        .job_edit_preset_name_input
+                                                                        .read(cx)
+                                                                        .value()
+                                                                        .trim()
+                                                                        .to_string();
+                                                                    if name.is_empty() {
+                                                                        this.set_error("Enter a preset name.");
+                                                                        cx.notify();
+                                                                        return;
+                                                                    }
+                                                                    let flags_txt = this
+                                                                        .transcode
+                                                                        .job_edit_custom_flags_input
+                                                                        .read(cx)
+                                                                        .value()
+                                                                        .trim()
+                                                                        .to_string();
+                                                                    let mut recipe = this.transcode.job_edit_recipe.clone();
+                                                                    recipe.custom_flags = if flags_txt.is_empty() {
+                                                                        None
+                                                                    } else {
+                                                                        Some(flags_txt)
+                                                                    };
+                                                                    recipe.compat_overrides =
+                                                                        this.transcode.job_edit_compat_overrides.clone();
+                                                                    let overwrite_id =
+                                                                        this.transcode.job_edit_preset_overwrite_id.clone();
+                                                                    match this.backend.save_named_preset_with_options(
+                                                                        overwrite_id.as_deref(),
+                                                                        &name,
+                                                                        &recipe,
+                                                                        false,
+                                                                    ) {
+                                                                        Ok(saved) => {
+                                                                            this.transcode.job_edit_recipe.preset_name =
+                                                                                Some(saved.name.clone());
+                                                                            this.transcode.job_edit_preset_editor_open = false;
+                                                                            this.transcode.job_edit_preset_overwrite_id = None;
+                                                                            this.set_status(format!(
+                                                                                "Saved preset \"{}\".",
+                                                                                saved.name
+                                                                            ));
+                                                                            this.reload_meta_only(cx);
+                                                                        }
+                                                                        Err(err) => this.set_error(err),
+                                                                    }
+                                                                    cx.notify();
+                                                                }),
+                                                            ))
+                                                            .child(modal_btn(
+                                                                "je-preset-save-cancel",
+                                                                "Cancel",
+                                                                false,
+                                                                cx.listener(|this, _, _, cx| {
+                                                                    this.transcode.job_edit_preset_editor_open = false;
+                                                                    this.transcode.job_edit_preset_overwrite_id = None;
+                                                                    cx.notify();
+                                                                }),
+                                                            )),
+                                                    )
+                                                })
+                                                .when_some(confirm_delete_preset_id.clone(), |box_el, pid| {
+                                                    let label = confirm_del_name
+                                                        .map(|n| format!("Delete preset \"{n}\"?"))
+                                                        .unwrap_or_else(|| "Delete this preset?".to_string());
+                                                    box_el.child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap(px(8.0))
+                                                            .px(px(8.0))
+                                                            .py(px(6.0))
+                                                            .rounded(px(7.0))
+                                                            .bg(Palette::warn_soft())
+                                                            .border_1()
+                                                            .border_color(Palette::warn())
+                                                            .text_xs()
+                                                            .child(
+                                                                div()
+                                                                    .text_color(Palette::warn())
+                                                                    .child(label),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap(px(6.0))
+                                                                    .child(modal_btn(
+                                                                        "je-preset-del-confirm",
+                                                                        "Confirm Delete",
+                                                                        true,
+                                                                        cx.listener(move |this, _, _, cx| {
+                                                                            match this.backend.delete_named_preset(&pid) {
+                                                                                Ok(()) => {
+                                                                                    this.transcode.job_edit_confirm_delete_preset_id = None;
+                                                                                    this.set_status("Deleted saved preset.");
+                                                                                    this.reload_meta_only(cx);
+                                                                                }
+                                                                                Err(err) => this.set_error(err),
+                                                                            }
+                                                                            cx.notify();
+                                                                        }),
+                                                                    ))
+                                                                    .child(modal_btn(
+                                                                        "je-preset-del-cancel",
+                                                                        "Cancel",
+                                                                        false,
+                                                                        cx.listener(|this, _, _, cx| {
+                                                                            this.transcode.job_edit_confirm_delete_preset_id = None;
+                                                                            cx.notify();
+                                                                        }),
+                                                                    )),
+                                                            ),
+                                                    )
+                                                }),
                                         )
                                     }),
                             )
@@ -751,12 +1147,13 @@ impl MediaShackApp {
                                                                     "Archive",
                                                                     r.family == PresetFamily::Archive,
                                                                 )
-                                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                                .on_click(cx.listener(|this, _, window, cx| {
                                                                     this.transcode.job_edit_recipe.family =
                                                                         PresetFamily::Archive;
                                                                     apply_recipe_codec_or_variant_defaults(
                                                                         &mut this.transcode.job_edit_recipe,
                                                                     );
+                                                                    this.sync_job_edit_auto_dest(window, cx);
                                                                     cx.notify();
                                                                 })),
                                                             )
@@ -766,9 +1163,10 @@ impl MediaShackApp {
                                                                     "Remux",
                                                                     r.family == PresetFamily::Remux,
                                                                 )
-                                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                                .on_click(cx.listener(|this, _, window, cx| {
                                                                     this.transcode.job_edit_recipe.family =
                                                                         PresetFamily::Remux;
+                                                                    this.sync_job_edit_auto_dest(window, cx);
                                                                     cx.notify();
                                                                 })),
                                                             ),
@@ -791,12 +1189,13 @@ impl MediaShackApp {
                                                                         "HEVC",
                                                                         r.codec == VideoCodec::Hevc,
                                                                     )
-                                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                                    .on_click(cx.listener(|this, _, window, cx| {
                                                                         this.transcode.job_edit_recipe.codec =
                                                                             VideoCodec::Hevc;
                                                                         apply_recipe_codec_or_variant_defaults(
                                                                             &mut this.transcode.job_edit_recipe,
                                                                         );
+                                                                        this.sync_job_edit_auto_dest(window, cx);
                                                                         cx.notify();
                                                                     })),
                                                                 )
@@ -806,12 +1205,13 @@ impl MediaShackApp {
                                                                         "AV1",
                                                                         r.codec == VideoCodec::Av1,
                                                                     )
-                                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                                    .on_click(cx.listener(|this, _, window, cx| {
                                                                         this.transcode.job_edit_recipe.codec =
                                                                             VideoCodec::Av1;
                                                                         apply_recipe_codec_or_variant_defaults(
                                                                             &mut this.transcode.job_edit_recipe,
                                                                         );
+                                                                        this.sync_job_edit_auto_dest(window, cx);
                                                                         cx.notify();
                                                                     })),
                                                                 ),
@@ -834,9 +1234,10 @@ impl MediaShackApp {
                                                                     "MKV",
                                                                     r.container == ContainerFormat::Mkv,
                                                                 )
-                                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                                .on_click(cx.listener(|this, _, window, cx| {
                                                                     this.transcode.job_edit_recipe.container =
                                                                         ContainerFormat::Mkv;
+                                                                    this.sync_job_edit_auto_dest(window, cx);
                                                                     cx.notify();
                                                                 })),
                                                             )
@@ -846,9 +1247,10 @@ impl MediaShackApp {
                                                                     "MP4",
                                                                     r.container == ContainerFormat::Mp4,
                                                                 )
-                                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                                .on_click(cx.listener(|this, _, window, cx| {
                                                                     this.transcode.job_edit_recipe.container =
                                                                         ContainerFormat::Mp4;
+                                                                    this.sync_job_edit_auto_dest(window, cx);
                                                                     cx.notify();
                                                                 })),
                                                             ),
@@ -871,12 +1273,13 @@ impl MediaShackApp {
                                                                         "Balanced",
                                                                         r.variant == PresetVariant::Balanced,
                                                                     )
-                                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                                    .on_click(cx.listener(|this, _, window, cx| {
                                                                         this.transcode.job_edit_recipe.variant =
                                                                             PresetVariant::Balanced;
                                                                         apply_recipe_codec_or_variant_defaults(
                                                                             &mut this.transcode.job_edit_recipe,
                                                                         );
+                                                                        this.sync_job_edit_auto_dest(window, cx);
                                                                         cx.notify();
                                                                     })),
                                                                 )
@@ -886,12 +1289,13 @@ impl MediaShackApp {
                                                                         "Best",
                                                                         r.variant == PresetVariant::Best,
                                                                     )
-                                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                                    .on_click(cx.listener(|this, _, window, cx| {
                                                                         this.transcode.job_edit_recipe.variant =
                                                                             PresetVariant::Best;
                                                                         apply_recipe_codec_or_variant_defaults(
                                                                             &mut this.transcode.job_edit_recipe,
                                                                         );
+                                                                        this.sync_job_edit_auto_dest(window, cx);
                                                                         cx.notify();
                                                                     })),
                                                                 ),
@@ -916,6 +1320,7 @@ impl MediaShackApp {
                                                             "−5",
                                                             false,
                                                             cx.listener(move |this, _, _, cx| {
+                                                                this.transcode.job_edit_confirm_dup_requeue = false;
                                                                 this.transcode.job_edit_recipe.crf =
                                                                     this.transcode
                                                                         .job_edit_recipe
@@ -930,6 +1335,7 @@ impl MediaShackApp {
                                                             "−1",
                                                             false,
                                                             cx.listener(move |this, _, _, cx| {
+                                                                this.transcode.job_edit_confirm_dup_requeue = false;
                                                                 this.transcode.job_edit_recipe.crf =
                                                                     this.transcode
                                                                         .job_edit_recipe
@@ -954,6 +1360,7 @@ impl MediaShackApp {
                                                             "+1",
                                                             false,
                                                             cx.listener(move |this, _, _, cx| {
+                                                                this.transcode.job_edit_confirm_dup_requeue = false;
                                                                 this.transcode.job_edit_recipe.crf =
                                                                     (this.transcode.job_edit_recipe.crf + 1)
                                                                         .min(crf_max);
@@ -965,6 +1372,7 @@ impl MediaShackApp {
                                                             "+5",
                                                             false,
                                                             cx.listener(move |this, _, _, cx| {
+                                                                this.transcode.job_edit_confirm_dup_requeue = false;
                                                                 this.transcode.job_edit_recipe.crf =
                                                                     (this.transcode.job_edit_recipe.crf + 5)
                                                                         .min(crf_max);
@@ -989,6 +1397,7 @@ impl MediaShackApp {
                                                                     on,
                                                                 )
                                                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    this.transcode.job_edit_confirm_dup_requeue = false;
                                                                     this.transcode.job_edit_recipe.effort =
                                                                         key.to_string();
                                                                     cx.notify();
@@ -1053,9 +1462,10 @@ impl MediaShackApp {
                                                                     lbl,
                                                                     max_h == h,
                                                                 )
-                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                .on_click(cx.listener(move |this, _, window, cx| {
                                                                     this.transcode.job_edit_recipe.max_height =
                                                                         if h == 0 { None } else { Some(h) };
+                                                                    this.sync_job_edit_auto_dest(window, cx);
                                                                     cx.notify();
                                                                 }))
                                                             }),
@@ -1086,6 +1496,7 @@ impl MediaShackApp {
                                                                     r.video_transform == tr,
                                                                 )
                                                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    this.transcode.job_edit_confirm_dup_requeue = false;
                                                                     this.transcode.job_edit_recipe.video_transform = tr;
                                                                     cx.notify();
                                                                 }))
@@ -1119,6 +1530,7 @@ impl MediaShackApp {
                                                                         r.tune.as_deref() == val,
                                                                     )
                                                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                                                        this.transcode.job_edit_confirm_dup_requeue = false;
                                                                         this.transcode.job_edit_recipe.tune =
                                                                             val.map(str::to_string);
                                                                         cx.notify();
@@ -1139,6 +1551,7 @@ impl MediaShackApp {
                                                                         r.aq_mode == val,
                                                                     )
                                                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                                                        this.transcode.job_edit_confirm_dup_requeue = false;
                                                                         this.transcode.job_edit_recipe.aq_mode = val;
                                                                         cx.notify();
                                                                     }))
@@ -1168,6 +1581,7 @@ impl MediaShackApp {
                                                                         nr_val == val,
                                                                     )
                                                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                                                        this.transcode.job_edit_confirm_dup_requeue = false;
                                                                         this.transcode.job_edit_recipe.hevc_denoise =
                                                                             if val > 0 { Some(val) } else { None };
                                                                         cx.notify();
@@ -1210,6 +1624,7 @@ impl MediaShackApp {
                                                                         fg_val == val,
                                                                     )
                                                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                                                        this.transcode.job_edit_confirm_dup_requeue = false;
                                                                         this.transcode.job_edit_recipe.film_grain =
                                                                             if val > 0 { Some(val) } else { None };
                                                                         cx.notify();
@@ -1217,22 +1632,41 @@ impl MediaShackApp {
                                                                 }),
                                                             ))
                                                             .when(fg_val > 0, |fg_box| {
-                                                                fg_box.child(toggle_chip(
-                                                                    "je-fgs-denoise",
-                                                                    if pre_on {
-                                                                        "FGS Denoise (auto-off with Pre-Encode Denoise)"
-                                                                    } else {
-                                                                        "FGS Denoise before encoding"
-                                                                    },
-                                                                    !pre_on && r.film_grain_denoise,
-                                                                    cx.listener(move |this, _, _, cx| {
-                                                                        if !pre_on {
-                                                                            this.transcode.job_edit_recipe.film_grain_denoise =
-                                                                                !this.transcode.job_edit_recipe.film_grain_denoise;
-                                                                            cx.notify();
-                                                                        }
-                                                                    }),
-                                                                ))
+                                                                fg_box.child(
+                                                                    div()
+                                                                        .id("je-fgs-denoise")
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .justify_between()
+                                                                        .gap(px(8.0))
+                                                                        .px(px(6.0))
+                                                                        .py(px(4.0))
+                                                                        .rounded(px(6.0))
+                                                                        .bg(Palette::canvas())
+                                                                        .border_1()
+                                                                        .border_color(Palette::border())
+                                                                        .when(!pre_on, |el| el.cursor_pointer())
+                                                                        .when(pre_on, |el| el.opacity(0.65))
+                                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                                            if !pre_on {
+                                                                                this.transcode.job_edit_confirm_dup_requeue = false;
+                                                                                this.transcode.job_edit_recipe.film_grain_denoise =
+                                                                                    !this.transcode.job_edit_recipe.film_grain_denoise;
+                                                                                cx.notify();
+                                                                            }
+                                                                        }))
+                                                                        .child(
+                                                                            div()
+                                                                                .text_size(px(11.0))
+                                                                                .text_color(Palette::text())
+                                                                                .child(if pre_on {
+                                                                                    "FGS Denoise (auto-off with Pre-Encode)"
+                                                                                } else {
+                                                                                    "FGS Denoise before encoding"
+                                                                                }),
+                                                                        )
+                                                                        .child(render_toggle_pill(!pre_on && r.film_grain_denoise)),
+                                                                )
                                                             })
                                                             .into_any_element(),
                                                     ))
@@ -1259,6 +1693,7 @@ impl MediaShackApp {
                                                                     r.denoise_filter == val,
                                                                 )
                                                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    this.transcode.job_edit_confirm_dup_requeue = false;
                                                                     this.transcode.job_edit_recipe.denoise_filter = val;
                                                                     cx.notify();
                                                                 }))
@@ -1298,6 +1733,13 @@ impl MediaShackApp {
                                         } else {
                                             "gate"
                                         };
+                                        let cur_flags = self
+                                            .transcode
+                                            .job_edit_custom_flags_input
+                                            .read(cx)
+                                            .value()
+                                            .to_string();
+                                        let has_custom_flags = !cur_flags.trim().is_empty();
                                         card.child(
                                             div()
                                                 .px(px(12.0))
@@ -1311,45 +1753,36 @@ impl MediaShackApp {
                                                         "10-bit Color Depth".to_string(),
                                                         "Smoother gradients and less banding (HEVC Main 10 & AV1)",
                                                         true,
-                                                        toggle_chip(
-                                                            "je-tenbit",
-                                                            if r.ten_bit { "10-bit On" } else { "8-bit" },
-                                                            r.ten_bit,
-                                                            cx.listener(|this, _, _, cx| {
+                                                        div()
+                                                            .id("je-tenbit")
+                                                            .cursor_pointer()
+                                                            .flex()
+                                                            .items_center()
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.transcode.job_edit_confirm_dup_requeue = false;
                                                                 this.transcode.job_edit_recipe.ten_bit =
                                                                     !this.transcode.job_edit_recipe.ten_bit;
                                                                 cx.notify();
-                                                            }),
-                                                        )
-                                                        .into_any_element(),
+                                                            }))
+                                                            .child(render_toggle_pill(r.ten_bit))
+                                                            .into_any_element(),
                                                     ))
                                                     .child(setting_row(
                                                         "Tolerant Decode".to_string(),
                                                         "Skip corrupt input frames instead of aborting on damaged files",
                                                         false,
-                                                        toggle_chip(
-                                                            "je-tolerant",
-                                                            if r.tolerant_decode { "Enabled" } else { "Off" },
-                                                            r.tolerant_decode,
-                                                            cx.listener(|this, _, _, cx| {
+                                                        div()
+                                                            .id("je-tolerant")
+                                                            .cursor_pointer()
+                                                            .flex()
+                                                            .items_center()
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.transcode.job_edit_confirm_dup_requeue = false;
                                                                 this.transcode.job_edit_recipe.tolerant_decode =
                                                                     !this.transcode.job_edit_recipe.tolerant_decode;
                                                                 cx.notify();
-                                                            }),
-                                                        )
-                                                        .into_any_element(),
-                                                    ))
-                                                    .child(setting_row(
-                                                        "Custom FFmpeg Flags".to_string(),
-                                                        "Extra output arguments appended to FFmpeg",
-                                                        false,
-                                                        div()
-                                                            .w(px(330.0))
-                                                            .flex_shrink_0()
-                                                            .child(
-                                                                Input::new(&self.transcode.job_edit_custom_flags_input)
-                                                                    .with_size(ComponentSize::Small),
-                                                            )
+                                                            }))
+                                                            .child(render_toggle_pill(r.tolerant_decode))
                                                             .into_any_element(),
                                                     ))
                                                 })
@@ -1357,11 +1790,13 @@ impl MediaShackApp {
                                                     "Allow compatibility fallbacks".to_string(),
                                                     "May use the first angle, convert or omit tracks. Safety checks still apply.",
                                                     !show_encode,
-                                                    toggle_chip(
-                                                        "je-ov-force-override",
-                                                        if ov.force_override_gates { "Override All" } else { "Off" },
-                                                        ov.force_override_gates,
-                                                        cx.listener(|this, _, _, cx| {
+                                                    div()
+                                                        .id("je-ov-force-override")
+                                                        .cursor_pointer()
+                                                        .flex()
+                                                        .items_center()
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.transcode.job_edit_confirm_dup_requeue = false;
                                                             this.transcode
                                                                 .job_edit_compat_overrides
                                                                 .force_override_gates = !this
@@ -1369,20 +1804,22 @@ impl MediaShackApp {
                                                                 .job_edit_compat_overrides
                                                                 .force_override_gates;
                                                             cx.notify();
-                                                        }),
-                                                    )
-                                                    .into_any_element(),
+                                                        }))
+                                                        .child(render_toggle_pill(ov.force_override_gates))
+                                                        .into_any_element(),
                                                 ))
                                                 .when(show_encode, |rows| {
                                                     rows.child(setting_row(
                                                         "Allow Deinterlace (bwdif)".to_string(),
                                                         "Deinterlace interlaced sources first before scaling & denoise",
                                                         false,
-                                                        toggle_chip(
-                                                            "je-ov-deint",
-                                                            if ov.allow_deinterlace { "Allowed" } else { "Gate" },
-                                                            ov.allow_deinterlace,
-                                                            cx.listener(|this, _, _, cx| {
+                                                        div()
+                                                            .id("je-ov-deint")
+                                                            .cursor_pointer()
+                                                            .flex()
+                                                            .items_center()
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.transcode.job_edit_confirm_dup_requeue = false;
                                                                 this.transcode
                                                                     .job_edit_compat_overrides
                                                                     .allow_deinterlace = !this
@@ -1390,19 +1827,21 @@ impl MediaShackApp {
                                                                     .job_edit_compat_overrides
                                                                     .allow_deinterlace;
                                                                 cx.notify();
-                                                            }),
-                                                        )
-                                                        .into_any_element(),
+                                                            }))
+                                                            .child(render_toggle_pill(ov.allow_deinterlace))
+                                                            .into_any_element(),
                                                     ))
                                                     .child(setting_row(
                                                         "Convert Pixel Format → 4:2:0".to_string(),
                                                         "Allow 4:2:2 / 4:4:4 / legacy pixel formats",
                                                         false,
-                                                        toggle_chip(
-                                                            "je-ov-pixfmt",
-                                                            if ov.allow_pix_fmt_convert { "Convert" } else { "Gate" },
-                                                            ov.allow_pix_fmt_convert,
-                                                            cx.listener(|this, _, _, cx| {
+                                                        div()
+                                                            .id("je-ov-pixfmt")
+                                                            .cursor_pointer()
+                                                            .flex()
+                                                            .items_center()
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.transcode.job_edit_confirm_dup_requeue = false;
                                                                 this.transcode
                                                                     .job_edit_compat_overrides
                                                                     .allow_pix_fmt_convert = !this
@@ -1410,9 +1849,9 @@ impl MediaShackApp {
                                                                     .job_edit_compat_overrides
                                                                     .allow_pix_fmt_convert;
                                                                 cx.notify();
-                                                            }),
-                                                        )
-                                                        .into_any_element(),
+                                                            }))
+                                                            .child(render_toggle_pill(ov.allow_pix_fmt_convert))
+                                                            .into_any_element(),
                                                     ))
                                                     .child(setting_row(
                                                         "HDR Handling".to_string(),
@@ -1435,6 +1874,7 @@ impl MediaShackApp {
                                                                         hdr_mode == val,
                                                                     )
                                                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                                                        this.transcode.job_edit_confirm_dup_requeue = false;
                                                                         this.transcode
                                                                             .job_edit_compat_overrides
                                                                             .tonemap_hdr_to_sdr = val == "sdr";
@@ -1453,11 +1893,13 @@ impl MediaShackApp {
                                                         "MP4 Audio → AAC".to_string(),
                                                         "Transcode MP4-incompatible audio tracks to AAC",
                                                         false,
-                                                        toggle_chip(
-                                                            "je-ov-aac",
-                                                            if ov.allow_mp4_audio_aac_fallback { "Enabled" } else { "Off" },
-                                                            ov.allow_mp4_audio_aac_fallback,
-                                                            cx.listener(|this, _, _, cx| {
+                                                        div()
+                                                            .id("je-ov-aac")
+                                                            .cursor_pointer()
+                                                            .flex()
+                                                            .items_center()
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.transcode.job_edit_confirm_dup_requeue = false;
                                                                 this.transcode
                                                                     .job_edit_compat_overrides
                                                                     .allow_mp4_audio_aac_fallback = !this
@@ -1465,19 +1907,21 @@ impl MediaShackApp {
                                                                     .job_edit_compat_overrides
                                                                     .allow_mp4_audio_aac_fallback;
                                                                 cx.notify();
-                                                            }),
-                                                        )
-                                                        .into_any_element(),
+                                                            }))
+                                                            .child(render_toggle_pill(ov.allow_mp4_audio_aac_fallback))
+                                                            .into_any_element(),
                                                     ))
                                                     .child(setting_row(
                                                         "MP4 Subs → mov_text".to_string(),
                                                         "Convert text subtitles to MP4 mov_text",
                                                         false,
-                                                        toggle_chip(
-                                                            "je-ov-sub",
-                                                            if ov.allow_mp4_sub_mov_text_fallback { "Enabled" } else { "Off" },
-                                                            ov.allow_mp4_sub_mov_text_fallback,
-                                                            cx.listener(|this, _, _, cx| {
+                                                        div()
+                                                            .id("je-ov-sub")
+                                                            .cursor_pointer()
+                                                            .flex()
+                                                            .items_center()
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.transcode.job_edit_confirm_dup_requeue = false;
                                                                 this.transcode
                                                                     .job_edit_compat_overrides
                                                                     .allow_mp4_sub_mov_text_fallback = !this
@@ -1485,19 +1929,21 @@ impl MediaShackApp {
                                                                     .job_edit_compat_overrides
                                                                     .allow_mp4_sub_mov_text_fallback;
                                                                 cx.notify();
-                                                            }),
-                                                        )
-                                                        .into_any_element(),
+                                                            }))
+                                                            .child(render_toggle_pill(ov.allow_mp4_sub_mov_text_fallback))
+                                                            .into_any_element(),
                                                     ))
                                                     .child(setting_row(
                                                         "Omit Incompatible MP4 Tracks".to_string(),
                                                         "Drop tracks that cannot be muxed into MP4",
                                                         false,
-                                                        toggle_chip(
-                                                            "je-ov-omit",
-                                                            if ov.omit_incompatible_tracks { "Omit" } else { "Off" },
-                                                            ov.omit_incompatible_tracks,
-                                                            cx.listener(|this, _, _, cx| {
+                                                        div()
+                                                            .id("je-ov-omit")
+                                                            .cursor_pointer()
+                                                            .flex()
+                                                            .items_center()
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.transcode.job_edit_confirm_dup_requeue = false;
                                                                 this.transcode
                                                                     .job_edit_compat_overrides
                                                                     .omit_incompatible_tracks = !this
@@ -1505,9 +1951,171 @@ impl MediaShackApp {
                                                                     .job_edit_compat_overrides
                                                                     .omit_incompatible_tracks;
                                                                 cx.notify();
-                                                            }),
-                                                        )
-                                                        .into_any_element(),
+                                                            }))
+                                                            .child(render_toggle_pill(ov.omit_incompatible_tracks))
+                                                            .into_any_element(),
+                                                    ))
+                                                })
+                                                .when(show_encode, |rows| {
+                                                    let flags_for_quick = cur_flags.clone();
+                                                    let flags_for_menu = cur_flags.clone();
+                                                    rows.child(setting_row(
+                                                        "Custom FFmpeg Flags".to_string(),
+                                                        "Extra output arguments appended to FFmpeg",
+                                                        false,
+                                                        div()
+                                                            .w(px(330.0))
+                                                            .flex_shrink_0()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap(px(5.0))
+                                                            .child(
+                                                                div()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap(px(4.0))
+                                                                    .child(
+                                                                        div().flex_1().min_w_0().child(
+                                                                            Input::new(&self.transcode.job_edit_custom_flags_input)
+                                                                                .with_size(ComponentSize::Small),
+                                                                        ),
+                                                                    )
+                                                                    .when(has_custom_flags, |row| {
+                                                                        row.child(
+                                                                            div()
+                                                                                .id("je-flags-clear")
+                                                                                .px(px(6.0))
+                                                                                .py(px(3.0))
+                                                                                .rounded(px(5.0))
+                                                                                .cursor_pointer()
+                                                                                .text_size(px(10.5))
+                                                                                .text_color(Palette::muted())
+                                                                                .hover(|s| s.text_color(Palette::text()))
+                                                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                                                    this.transcode.job_edit_confirm_dup_requeue = false;
+                                                                                    this.transcode.job_edit_custom_flags_input.update(
+                                                                                        cx,
+                                                                                        |s, cx| s.set_value(String::new(), window, cx),
+                                                                                    );
+                                                                                    cx.notify();
+                                                                                }))
+                                                                                .child("Clear"),
+                                                                        )
+                                                                    }),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex()
+                                                                    .flex_wrap()
+                                                                    .items_center()
+                                                                    .gap(px(4.0))
+                                                                    .children(QUICK_CUSTOM_FLAGS.iter().enumerate().map(|(idx, &(lbl, flg))| {
+                                                                        let active = flags_for_quick.contains(flg);
+                                                                        div()
+                                                                            .id(SharedString::from(format!("je-qflag-{idx}")))
+                                                                            .px(px(6.0))
+                                                                            .py(px(2.0))
+                                                                            .rounded(px(5.0))
+                                                                            .cursor_pointer()
+                                                                            .text_size(px(10.5))
+                                                                            .bg(if active {
+                                                                                Palette::accent_soft()
+                                                                            } else {
+                                                                                Palette::surface()
+                                                                            })
+                                                                            .border_1()
+                                                                            .border_color(if active {
+                                                                                Palette::accent_border()
+                                                                            } else {
+                                                                                Palette::border()
+                                                                            })
+                                                                            .text_color(if active {
+                                                                                Palette::accent_text()
+                                                                            } else {
+                                                                                Palette::muted()
+                                                                            })
+                                                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                                                this.toggle_job_edit_custom_flag(flg, window, cx);
+                                                                            }))
+                                                                            .child(format!("{} {lbl}", if active { "✓" } else { "+" }))
+                                                                    }))
+                                                                    .child(
+                                                                        div()
+                                                                            .id("je-common-flags-toggle")
+                                                                            .px(px(7.0))
+                                                                            .py(px(2.0))
+                                                                            .rounded(px(5.0))
+                                                                            .cursor_pointer()
+                                                                            .text_size(px(10.5))
+                                                                            .bg(Palette::surface())
+                                                                            .border_1()
+                                                                            .border_color(Palette::border())
+                                                                            .text_color(Palette::text())
+                                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                                this.transcode.job_edit_custom_flags_menu_open =
+                                                                                    !this.transcode.job_edit_custom_flags_menu_open;
+                                                                                cx.notify();
+                                                                            }))
+                                                                            .child(if custom_flags_menu_open {
+                                                                                "Hide common flags ▴"
+                                                                            } else {
+                                                                                "Add common flag… ▾"
+                                                                            }),
+                                                                    ),
+                                                            )
+                                                            .when(custom_flags_menu_open, |col| {
+                                                                col.child(
+                                                                    div()
+                                                                        .flex()
+                                                                        .flex_col()
+                                                                        .gap(px(2.0))
+                                                                        .p(px(5.0))
+                                                                        .rounded(px(6.0))
+                                                                        .bg(Palette::canvas())
+                                                                        .border_1()
+                                                                        .border_color(Palette::border())
+                                                                        .children(COMMON_CUSTOM_FLAGS.iter().enumerate().map(|(idx, &(lbl, flg))| {
+                                                                            let active = flags_for_menu.contains(flg);
+                                                                            div()
+                                                                                .id(SharedString::from(format!("je-cflag-{idx}")))
+                                                                                .flex()
+                                                                                .items_center()
+                                                                                .justify_between()
+                                                                                .gap(px(6.0))
+                                                                                .px(px(6.0))
+                                                                                .py(px(3.0))
+                                                                                .rounded(px(4.0))
+                                                                                .cursor_pointer()
+                                                                                .text_size(px(10.5))
+                                                                                .bg(if active {
+                                                                                    Palette::accent_soft()
+                                                                                } else {
+                                                                                    rgba(0x00000000)
+                                                                                })
+                                                                                .hover(|s| s.bg(Palette::surface()))
+                                                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                                                    this.toggle_job_edit_custom_flag(flg, window, cx);
+                                                                                }))
+                                                                                .child(
+                                                                                    div()
+                                                                                        .text_color(if active {
+                                                                                            Palette::accent_text()
+                                                                                        } else {
+                                                                                            Palette::text()
+                                                                                        })
+                                                                                        .child(format!("{} {lbl}", if active { "✓" } else { "+" })),
+                                                                                )
+                                                                                .child(
+                                                                                    div()
+                                                                                        .text_size(px(9.5))
+                                                                                        .text_color(Palette::muted())
+                                                                                        .truncate()
+                                                                                        .child(flg),
+                                                                                )
+                                                                        })),
+                                                                )
+                                                            })
+                                                            .into_any_element(),
                                                     ))
                                                 }),
                                         )
@@ -1549,7 +2157,7 @@ impl MediaShackApp {
                                                     .text_xs()
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(Palette::muted())
-                                                    .child(if can_apply {
+                                                    .child(if is_listed || can_apply {
                                                         "Destination Path"
                                                     } else {
                                                         "Destination Path (optional — leave unchanged to auto-generate)"
@@ -1581,66 +2189,108 @@ impl MediaShackApp {
                             "Cancel",
                             false,
                             cx.listener(|this, _, _, cx| {
-                                this.transcode.job_edit_id = None;
+                                if this.transcode.job_edit_confirm_dup_requeue {
+                                    this.transcode.job_edit_confirm_dup_requeue = false;
+                                } else {
+                                    this.transcode.job_edit_id = None;
+                                }
                                 cx.notify();
                             }),
                         ))
                         .when(can_requeue, |footer| {
                             let jid_req = job_id.clone();
                             let orig_d = orig_dest.clone();
-                            footer.child(modal_btn(
-                                "je-requeue",
-                                "Re-queue with Recipe",
-                                !can_apply,
-                                cx.listener(move |this, _, _, cx| {
-                                    let dest_txt = this
-                                        .transcode
-                                        .job_edit_dest_input
-                                        .read(cx)
-                                        .value()
-                                        .trim()
-                                        .to_string();
-                                    let flags_txt = this
-                                        .transcode
-                                        .job_edit_custom_flags_input
-                                        .read(cx)
-                                        .value()
-                                        .trim()
-                                        .to_string();
-                                    let mut recipe = this.transcode.job_edit_recipe.clone();
-                                    recipe.custom_flags = if flags_txt.is_empty() {
-                                        None
-                                    } else {
-                                        Some(flags_txt)
-                                    };
-                                    recipe.compat_overrides =
-                                        this.transcode.job_edit_compat_overrides.clone();
-                                    recipe.is_custom = !recipe.matches_builtin_defaults();
-                                    let dest_opt = (!dest_txt.is_empty() && dest_txt != orig_d)
-                                        .then_some(dest_txt);
-                                    match this.backend.requeue_job_with_recipe(
-                                        &jid_req,
-                                        recipe,
-                                        Some(this.transcode.job_edit_compat_overrides.clone()),
-                                        dest_opt,
-                                    ) {
-                                        Ok(_) => {
-                                            this.transcode.job_edit_id = None;
-                                            this.reload_meta_only(cx);
-                                            let qid = this.active_queue_id();
-                                            if !qid.is_empty() {
-                                                this.ensure_tab_rows_loaded(&qid, true, cx);
-                                                this.ensure_queue_jobs_loaded(&qid, true, cx);
-                                            }
-                                            this.set_status(
-                                                "Queued a new copy with updated recipe.",
-                                            );
-                                        }
-                                        Err(err) => this.set_error(err),
-                                    }
+                            let req_label = if confirm_dup_requeue {
+                                if is_listed || can_apply {
+                                    "Confirm Enqueue"
+                                } else {
+                                    "Confirm Re-queue"
+                                }
+                            } else if is_listed || can_apply {
+                                "Enqueue with Recipe"
+                            } else {
+                                "Re-queue with Recipe"
+                            };
+                            let on_requeue = cx.listener(move |this, _, _, cx| {
+                                let dest_txt = this
+                                    .transcode
+                                    .job_edit_dest_input
+                                    .read(cx)
+                                    .value()
+                                    .trim()
+                                    .to_string();
+                                let flags_txt = this
+                                    .transcode
+                                    .job_edit_custom_flags_input
+                                    .read(cx)
+                                    .value()
+                                    .trim()
+                                    .to_string();
+                                let mut recipe = this.transcode.job_edit_recipe.clone();
+                                recipe.custom_flags = if flags_txt.is_empty() {
+                                    None
+                                } else {
+                                    Some(flags_txt)
+                                };
+                                recipe.compat_overrides =
+                                    this.transcode.job_edit_compat_overrides.clone();
+                                recipe.is_custom = !recipe.matches_builtin_defaults();
+                                if !this.transcode.job_edit_confirm_dup_requeue
+                                    && this.job_edit_has_duplicate_in_queue(&recipe)
+                                {
+                                    this.transcode.job_edit_confirm_dup_requeue = true;
                                     cx.notify();
-                                }),
-                            ))
+                                    return;
+                                }
+                                let dest_opt = (!dest_txt.is_empty() && dest_txt != orig_d)
+                                    .then_some(dest_txt);
+                                match this.backend.requeue_job_with_recipe(
+                                    &jid_req,
+                                    recipe,
+                                    Some(this.transcode.job_edit_compat_overrides.clone()),
+                                    dest_opt,
+                                ) {
+                                    Ok(_) => {
+                                        this.transcode.job_edit_confirm_dup_requeue = false;
+                                        this.transcode.job_edit_id = None;
+                                        this.reload_meta_only(cx);
+                                        let qid = this.active_queue_id();
+                                        if !qid.is_empty() {
+                                            this.ensure_tab_rows_loaded(&qid, true, cx);
+                                            this.ensure_queue_jobs_loaded(&qid, true, cx);
+                                        }
+                                        this.set_status(
+                                            "Queued a new copy with updated recipe.",
+                                        );
+                                    }
+                                    Err(err) => this.set_error(err),
+                                }
+                                cx.notify();
+                            });
+                            if confirm_dup_requeue {
+                                footer.child(
+                                    div()
+                                        .id("je-requeue")
+                                        .px(px(12.0))
+                                        .py(px(6.0))
+                                        .rounded(px(7.0))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .bg(Palette::warn())
+                                        .text_color(rgb(0x111111))
+                                        .hover(|s| s.opacity(0.9))
+                                        .on_click(on_requeue)
+                                        .child(req_label),
+                                )
+                            } else {
+                                footer.child(modal_btn(
+                                    "je-requeue",
+                                    req_label,
+                                    is_listed || !can_apply,
+                                    on_requeue,
+                                ))
+                            }
                         })
                         .when(can_apply, |footer| {
                             let jid_save = job_id.clone();

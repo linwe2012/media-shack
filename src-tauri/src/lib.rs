@@ -445,6 +445,7 @@ pub fn run() {
             commands::retry_jobs_tolerant,
             commands::retry_job_with_preset,
             commands::requeue_job_with_recipe,
+            commands::preview_job_destination_path,
             commands::reveal_output,
             commands::open_output_player,
             commands::set_volume_reserve,

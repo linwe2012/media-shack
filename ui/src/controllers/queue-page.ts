@@ -9,7 +9,8 @@ import type {
   QueueTab,
   SpeedSample,
 } from "../app-domain";
-import { chromeState, showToast, type JobRecipeModalState } from "../chrome/chrome.svelte";
+import { chromeState, showToast, type JobRecipeModalState, type ModalButton } from "../chrome/chrome.svelte";
+import { recipesMatchExactly } from "../setup/recipe";
 import type { StagedOutputInfo, StartQueueResponse } from "../file-commands";
 import { encodingProgressPct, formatBytes as fmtBytes, formatDuration as fmtDuration } from "../format-media";
 import { assessTolerantDecodeFromLogs } from "../tolerant-decode-advice";
@@ -768,14 +769,8 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
   }
 
   function openJobRecipeModal(job: JobRecord) {
-    const draftRecipe: EncodeRecipe = structuredClone(job.recipe);
-    const draftCompat: CompatOverrides = normalizeCompatOverrides(
-      job.recipe.compat_overrides,
-      job.compat_overrides,
-    );
-    draftRecipe.compat_overrides = { ...draftCompat };
+    const isListed = job.status === "listed";
     const isEditable = [
-      "listed",
       "ready",
       "queued",
       "needs_attention",
@@ -783,12 +778,21 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
       "canceled",
       "interrupted",
     ].includes(job.status);
+    const baseRecipe = isListed ? (ctx.activeQueue()?.recipe ?? job.recipe) : job.recipe;
+    const draftRecipe: EncodeRecipe = structuredClone(baseRecipe);
+    const draftCompat: CompatOverrides = normalizeCompatOverrides(
+      baseRecipe.compat_overrides,
+      job.compat_overrides,
+    );
+    draftRecipe.compat_overrides = { ...draftCompat };
     const isMock = String(job.source_path || "").startsWith("mock://");
     const canRequeue = !isMock;
     const requeueBlockedReason = isMock
       ? "Sample/mock items cannot be re-queued."
       : null;
     const origDest = job.destination_path || "";
+    let trackedAutoDest = origDest;
+    let destSeq = 0;
     const presets = (ctx.getSnapshot()?.named_presets || []).filter((p) => !p.playground_only);
 
     const getLiveModalState = (): JobRecipeModalState => {
@@ -797,12 +801,53 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
       return modalState;
     };
 
+    const refreshAutoDestination = (recipeForPath: EncodeRecipe) => {
+      const live = getLiveModalState();
+      const curDest = (live.destinationPath || "").trim();
+      const isAuto = !curDest || curDest === trackedAutoDest || curDest === origDest;
+      if (!isAuto) return;
+      const seq = ++destSeq;
+      void ctx
+        .invoke<string>("preview_job_destination_path", {
+          jobId: job.id,
+          recipe: recipeForPath,
+        })
+        .then((nextDest) => {
+          if (seq !== destSeq) return;
+          const curLive = getLiveModalState();
+          const nowDest = (curLive.destinationPath || "").trim();
+          if (!nowDest || nowDest === trackedAutoDest || nowDest === origDest) {
+            trackedAutoDest = nextDest;
+            curLive.destinationPath = nextDest;
+            modalState.destinationPath = nextDest;
+          }
+        })
+        .catch(() => {});
+    };
+
+    const hasDuplicateQueuedRecipe = (candidate: EncodeRecipe): boolean => {
+      const src = (job.source_path || "").trim();
+      if (!src) return false;
+      const jobsInQueue = ctx.activeQueueJobs();
+      return jobsInQueue.some((other) => {
+        if (other.status === "listed") return false;
+        if ((other.source_path || "").trim() !== src) return false;
+        const effOther: EncodeRecipe = {
+          ...other.recipe,
+          compat_overrides: normalizeCompatOverrides(other.recipe.compat_overrides, other.compat_overrides),
+        };
+        return recipesMatchExactly(effOther, candidate);
+      });
+    };
+
     const modalState: JobRecipeModalState = {
       fileName: jobFileName(job),
       statusLabel: statusLabel(job.status),
+      isListed,
       isEditable,
       canRequeue,
       requeueBlockedReason,
+      confirmDupRequeue: false,
       recipe: draftRecipe,
       compatOverrides: draftCompat,
       presets,
@@ -810,6 +855,7 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
       originalDestinationPath: origDest,
       onUpdateRecipe: (mutate) => {
         const live = getLiveModalState();
+        const prev = live.recipe;
         const nextRecipe: EncodeRecipe = {
           ...live.recipe,
           compat_overrides: { ...live.compatOverrides },
@@ -817,10 +863,21 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
         mutate(nextRecipe);
         const nextCompat: CompatOverrides = normalizeCompatOverrides(nextRecipe.compat_overrides);
         nextRecipe.compat_overrides = { ...nextCompat };
+        live.confirmDupRequeue = false;
         live.recipe = nextRecipe;
         live.compatOverrides = nextCompat;
+        modalState.confirmDupRequeue = false;
         modalState.recipe = nextRecipe;
         modalState.compatOverrides = nextCompat;
+        if (
+          prev.family !== nextRecipe.family ||
+          prev.codec !== nextRecipe.codec ||
+          prev.container !== nextRecipe.container ||
+          prev.variant !== nextRecipe.variant ||
+          prev.max_height !== nextRecipe.max_height
+        ) {
+          refreshAutoDestination(nextRecipe);
+        }
       },
       onUpdateCompat: (mutate) => {
         const live = getLiveModalState();
@@ -830,32 +887,99 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
           ...live.recipe,
           compat_overrides: { ...nextCompat },
         };
+        live.confirmDupRequeue = false;
         live.compatOverrides = nextCompat;
         live.recipe = nextRecipe;
+        modalState.confirmDupRequeue = false;
         modalState.compatOverrides = nextCompat;
         modalState.recipe = nextRecipe;
       },
       onChoosePreset: (presetId) => {
-        const found = presets.find((p) => p.id === presetId);
-        if (!found) return;
         const live = getLiveModalState();
+        const found = live.presets.find((p) => p.id === presetId);
+        if (!found) return;
         const nextRecipe: EncodeRecipe = structuredClone(found.recipe);
         nextRecipe.preset_name = found.name;
         const nextCompat: CompatOverrides = normalizeCompatOverrides(nextRecipe.compat_overrides);
+        nextRecipe.compat_overrides = { ...nextCompat };
+        live.confirmDupRequeue = false;
         live.recipe = nextRecipe;
         live.compatOverrides = nextCompat;
+        modalState.confirmDupRequeue = false;
         modalState.recipe = nextRecipe;
         modalState.compatOverrides = nextCompat;
+        refreshAutoDestination(nextRecipe);
+      },
+      onSavePreset: async (name, overwriteId) => {
+        const live = getLiveModalState();
+        const recipeToSave: EncodeRecipe = {
+          ...live.recipe,
+          compat_overrides: { ...live.compatOverrides },
+          preset_name: name,
+        };
+        try {
+          await ctx.invoke("save_named_preset", {
+            name,
+            recipe: recipeToSave,
+            id: overwriteId,
+            playgroundOnly: false,
+          });
+          await ctx.refreshSnapshot();
+          const updatedPresets = (ctx.getSnapshot()?.named_presets || []).filter((p) => !p.playground_only);
+          live.presets = updatedPresets;
+          live.recipe = { ...live.recipe, preset_name: name };
+          modalState.presets = updatedPresets;
+          modalState.recipe = live.recipe;
+          showToast(overwriteId ? `Updated preset "${name}".` : `Saved preset "${name}".`, "success");
+        } catch (error) {
+          showToast(String(error), "warn");
+          throw error;
+        }
+      },
+      onDeletePreset: async (presetId) => {
+        const live = getLiveModalState();
+        const target = live.presets.find((p) => p.id === presetId);
+        try {
+          await ctx.invoke("delete_named_preset", { id: presetId });
+          await ctx.refreshSnapshot();
+          const updatedPresets = (ctx.getSnapshot()?.named_presets || []).filter((p) => !p.playground_only);
+          live.presets = updatedPresets;
+          if (target && live.recipe.preset_name === target.name) {
+            live.recipe = { ...live.recipe, preset_name: null };
+          }
+          modalState.presets = updatedPresets;
+          modalState.recipe = live.recipe;
+          showToast(target ? `Deleted preset "${target.name}".` : "Deleted preset.", "info");
+        } catch (error) {
+          showToast(String(error), "warn");
+        }
       },
     };
 
-    const actions: Array<{ label: string; cls: string; onClick: () => void | Promise<void> }> = [
-      { label: "Cancel", cls: "btn btn-ghost", onClick: ctx.closeModal },
+    const actions: ModalButton[] = [
+      {
+        label: "Cancel",
+        cls: "btn btn-ghost",
+        onClick: () => {
+          const live = getLiveModalState();
+          if (live.confirmDupRequeue) {
+            live.confirmDupRequeue = false;
+            modalState.confirmDupRequeue = false;
+            return;
+          }
+          ctx.closeModal();
+        },
+      },
     ];
     if (canRequeue) {
+      const baseLabel = isListed || isEditable ? "Enqueue with Recipe" : "Re-queue with Recipe";
+      const confirmLabel = isListed || isEditable ? "Confirm Enqueue" : "Confirm Re-queue";
+      const baseCls = isEditable ? "btn btn-secondary" : "btn btn-primary";
       actions.push({
-        label: "Re-queue with Recipe",
-        cls: isEditable ? "btn btn-secondary" : "btn btn-primary",
+        label: baseLabel,
+        cls: baseCls,
+        getLabel: () => (getLiveModalState().confirmDupRequeue ? confirmLabel : baseLabel),
+        getCls: () => (getLiveModalState().confirmDupRequeue ? "btn btn-warn" : baseCls),
         onClick: async () => {
           const live = getLiveModalState();
           const finalCompat = { ...live.compatOverrides };
@@ -863,16 +987,25 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
             ...live.recipe,
             compat_overrides: finalCompat,
           };
+          if (!live.confirmDupRequeue && hasDuplicateQueuedRecipe(finalRecipe)) {
+            live.confirmDupRequeue = true;
+            modalState.confirmDupRequeue = true;
+            return;
+          }
           const trimmedDest = live.destinationPath.trim();
+          const destArg = trimmedDest && (isListed || trimmedDest !== origDest) ? trimmedDest : null;
           try {
             await ctx.invoke("requeue_job_with_recipe", {
               jobId: job.id,
               recipe: finalRecipe,
               compatOverrides: finalCompat,
-              destinationPath: trimmedDest && trimmedDest !== origDest ? trimmedDest : null,
+              destinationPath: destArg,
             });
             ctx.closeModal();
-            showToast("Queued a new copy with updated recipe.", "success");
+            showToast(
+              isListed || isEditable ? "Enqueued with updated recipe." : "Queued a new copy with updated recipe.",
+              "success",
+            );
             await ctx.refreshSnapshot();
           } catch (error) {
             showToast(String(error), "warn");
@@ -910,8 +1043,15 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
       });
     }
 
-    const title = isEditable ? "Edit Job Recipe & Destination" : "Job Recipe Details & Re-queue";
+    const title = isListed
+      ? "Enqueue with Recipe"
+      : isEditable
+        ? "Edit Job Recipe & Destination"
+        : "Job Recipe Details & Re-queue";
     ctx.openModalEl(title, { kind: "jobRecipe", state: modalState }, actions);
+    if (isListed) {
+      refreshAutoDestination(draftRecipe);
+    }
   }
 
   function openEnqueueConsentModal(q: QueueTab, resp: StartQueueResponse, jobIds: string[], startNow: boolean) {

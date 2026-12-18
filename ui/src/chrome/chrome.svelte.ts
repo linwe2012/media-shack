@@ -102,8 +102,6 @@ export interface ReplaceLargerModalState {
   dontAskAgain: boolean;
   scope: "session" | "forever" | "share";
   keepBackup?: boolean;
-  reviewToken?: string | null;
-  reviewReason?: string | null;
 }
 
 export interface RetryPresetModalState {
@@ -115,9 +113,11 @@ export interface RetryPresetModalState {
 export interface JobRecipeModalState {
   fileName: string;
   statusLabel: string;
+  isListed: boolean;
   isEditable: boolean;
   canRequeue: boolean;
   requeueBlockedReason: string | null;
+  confirmDupRequeue: boolean;
   originalDestinationPath: string;
   recipe: EncodeRecipe;
   compatOverrides: CompatOverrides;
@@ -126,6 +126,8 @@ export interface JobRecipeModalState {
   onUpdateRecipe: (mutate: (r: EncodeRecipe) => void) => void;
   onUpdateCompat: (mutate: (ov: CompatOverrides) => void) => void;
   onChoosePreset: (presetId: string) => void;
+  onSavePreset?: (name: string, overwriteId: string | null) => Promise<void>;
+  onDeletePreset?: (presetId: string) => Promise<void>;
 }
 
 export interface SavePresetModalState {

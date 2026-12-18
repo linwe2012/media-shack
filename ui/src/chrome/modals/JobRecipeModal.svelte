@@ -9,9 +9,55 @@
   let { state: modal }: Props = $props();
 
   let collapsed = $state<Record<string, boolean>>({});
+  let presetEditorOpen = $state(false);
+  let presetNameInput = $state("");
+  let presetSaving = $state(false);
+  let confirmDeletePresetId = $state<string | null>(null);
 
-  const hasPresets = $derived(modal.presets.length > 0);
+  const hasPresets = $derived(modal.presets.length > 0 || Boolean(modal.onSavePreset));
   const isEncode = $derived(modal.recipe.family !== "remux");
+
+  const matchingPresetByName = $derived.by(() => {
+    const trimmed = presetNameInput.trim().toLowerCase();
+    if (!trimmed) return null;
+    return modal.presets.find((p) => p.name.trim().toLowerCase() === trimmed) ?? null;
+  });
+
+  const confirmDeletePreset = $derived.by(() => {
+    if (!confirmDeletePresetId) return null;
+    return modal.presets.find((p) => p.id === confirmDeletePresetId) ?? null;
+  });
+
+  function openPresetEditor() {
+    confirmDeletePresetId = null;
+    presetNameInput = modal.recipe.preset_name ?? "";
+    presetEditorOpen = true;
+  }
+
+  async function saveInlinePreset() {
+    if (!modal.onSavePreset || presetSaving) return;
+    const name = presetNameInput.trim();
+    if (!name) return;
+    presetSaving = true;
+    try {
+      await modal.onSavePreset(name, matchingPresetByName?.id ?? null);
+      presetEditorOpen = false;
+      presetNameInput = "";
+    } finally {
+      presetSaving = false;
+    }
+  }
+
+  async function confirmDeletePresetAction() {
+    if (!modal.onDeletePreset || !confirmDeletePresetId || presetSaving) return;
+    presetSaving = true;
+    try {
+      await modal.onDeletePreset(confirmDeletePresetId);
+      confirmDeletePresetId = null;
+    } finally {
+      presetSaving = false;
+    }
+  }
 
   const jumpSections = $derived.by(() => {
     const items: Array<{ key: string; label: string; id: string }> = [];
@@ -59,7 +105,7 @@
     <span class="badge">{modal.statusLabel}</span>
   </div>
 
-  {#if !modal.isEditable}
+  {#if !modal.isEditable && !modal.isListed}
     <div class="banner-card info" style="font-size:12px;line-height:1.45;">
       <span>
         {#if modal.canRequeue}
@@ -72,6 +118,14 @@
   {:else if !modal.canRequeue && modal.requeueBlockedReason}
     <div class="banner-card warn" style="font-size:12px;line-height:1.45;">
       <span>{modal.requeueBlockedReason}</span>
+    </div>
+  {/if}
+
+  {#if modal.confirmDupRequeue}
+    <div class="banner-card warn" style="font-size:12px;line-height:1.45;">
+      <span>
+        This video is already queued with the same recipe. Click <strong>{modal.isListed || modal.isEditable ? "Confirm Enqueue" : "Confirm Re-queue"}</strong> below to queue another copy, or <strong>Cancel</strong>.
+      </span>
     </div>
   {/if}
 
@@ -93,6 +147,73 @@
   </nav>
 
   <div class="jrm-scroll-stack">
+    {#if presetEditorOpen && modal.onSavePreset}
+      <div class="jrm-inline-preset-box">
+        <div class="jrm-inline-preset-row">
+          <input
+            id="jrm-preset-name-input"
+            type="text"
+            class="full-input"
+            placeholder="Preset name…"
+            bind:value={presetNameInput}
+            onkeydown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                void saveInlinePreset();
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+                presetEditorOpen = false;
+              }
+            }}
+          />
+          <button
+            type="button"
+            class="btn btn-primary btn-sm"
+            disabled={presetSaving || !presetNameInput.trim()}
+            onclick={() => void saveInlinePreset()}
+          >
+            {matchingPresetByName ? "Update Preset" : "Save Preset"}
+          </button>
+          <button
+            type="button"
+            class="btn btn-ghost btn-sm"
+            disabled={presetSaving}
+            onclick={() => { presetEditorOpen = false; }}
+          >
+            Cancel
+          </button>
+        </div>
+        {#if matchingPresetByName}
+          <span class="muted" style="font-size:11px;">Will overwrite existing preset <strong>{matchingPresetByName.name}</strong>.</span>
+        {/if}
+      </div>
+    {/if}
+
+    {#if confirmDeletePreset && modal.onDeletePreset}
+      <div class="banner-card warn jrm-inline-preset-row" style="font-size:12px;justify-content:space-between;">
+        <span>Delete saved preset <strong>{confirmDeletePreset.name}</strong>?</span>
+        <span style="display:inline-flex;gap:6px;">
+          <button
+            type="button"
+            class="btn btn-danger btn-sm"
+            disabled={presetSaving}
+            onclick={() => void confirmDeletePresetAction()}
+          >
+            Confirm Delete
+          </button>
+          <button
+            type="button"
+            class="btn btn-ghost btn-sm"
+            disabled={presetSaving}
+            onclick={() => { confirmDeletePresetId = null; }}
+          >
+            Cancel
+          </button>
+        </span>
+      </div>
+    {/if}
+
     <RecipeControls
       layout="settings-cards"
       collapsedSections={collapsed}
@@ -104,6 +225,8 @@
       onUpdateRecipe={modal.onUpdateRecipe}
       onUpdateCompat={modal.onUpdateCompat}
       onChoosePreset={modal.onChoosePreset}
+      onSavePreset={modal.onSavePreset ? openPresetEditor : undefined}
+      onDeletePreset={modal.onDeletePreset ? (id) => { confirmDeletePresetId = id; presetEditorOpen = false; } : undefined}
     />
 
     <section id="jrm-sec-destination" class="jrm-dest-card">
@@ -135,7 +258,7 @@
         <div class="jrm-dest-body">
           <div class="field-block" style="gap:5px;">
             <label class="field-label" for="jrm-destination-path">
-              {modal.isEditable ? "Destination Path" : "Destination Path (optional for re-queue)"}
+              {modal.isListed || modal.isEditable ? "Destination Path" : "Destination Path (optional for re-queue)"}
             </label>
             <input
               id="jrm-destination-path"
@@ -143,9 +266,10 @@
               class="full-input mono"
               style="font-size:11.5px;"
               bind:value={modal.destinationPath}
+              oninput={() => { modal.confirmDupRequeue = false; }}
               placeholder="Leave unchanged to auto-generate a non-colliding output path"
             />
-            {#if !modal.isEditable}
+            {#if !modal.isEditable && !modal.isListed}
               <span class="muted" style="font-size:11px;">
                 Leave unchanged to automatically pick a new non-colliding filename for the re-queued copy.
               </span>
@@ -278,5 +402,19 @@
   .jrm-dest-body {
     border-top: 1px solid var(--border-subtle);
     padding: 10px 13px 12px;
+  }
+  .jrm-inline-preset-box {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding: 9px 12px;
+    border-radius: 9px;
+    border: 1px solid var(--accent-border);
+    background: var(--surface-2);
+  }
+  .jrm-inline-preset-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
   }
 </style>
