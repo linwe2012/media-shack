@@ -979,10 +979,10 @@ impl MediaShackApp {
         let req = HlsMergeRequest {
             queue_id: self.active_queue_id(),
             input_path: insp.input_path.clone(),
-            selected_playlist: if insp.playlist_path.is_empty() {
+            playlist_path: if insp.selected_playlist.is_empty() {
                 None
             } else {
-                Some(insp.playlist_path.clone())
+                Some(insp.selected_playlist.clone())
             },
             output_path: None,
             container: self.edit_ui.hls_container,
@@ -2762,13 +2762,7 @@ impl MediaShackApp {
         let insp = self.edit_ui.hls_inspection.as_ref();
         let has_input = self.edit_ui.hls_input_path.is_some();
         let suggested_out = insp
-            .map(|i| {
-                default_hls_output_path(
-                    Path::new(&i.input_path),
-                    Path::new(&i.playlist_path),
-                    self.edit_ui.hls_container,
-                )
-            })
+            .map(|i| default_hls_output_path(&i.input_path, self.edit_ui.hls_container))
             .unwrap_or_else(|| "Auto-named beside dropped folder or playlist".to_string());
         let can_run = insp.is_some_and(|i| i.blocking_errors.is_empty())
             && !self.edit_ui.op_busy
@@ -2911,8 +2905,10 @@ impl MediaShackApp {
                             details.push(ac.to_uppercase());
                         }
                         if let Some(ref enc) = report.encryption_method {
-                            let key_note = if let Some(ref kp) = report.key_resolved_path {
+                            let key_note = if let Some(ref kp) = report.key_path {
                                 format!("{enc} (key: {})", short_name(kp))
+                            } else if report.key_resolved {
+                                enc.clone()
                             } else if enc != "NONE" {
                                 format!("{enc} (key missing)")
                             } else {
@@ -2940,13 +2936,13 @@ impl MediaShackApp {
                                     .child(
                                         div().flex().flex_wrap().gap(px(6.0)).children(
                                             report.playlists.iter().enumerate().map(|(i, c)| {
-                                                let is_sel = c.path == report.playlist_path;
+                                                let is_sel = c.path == report.selected_playlist;
                                                 let p_in = input_for_switch.clone();
                                                 let p_cand = c.path.clone();
                                                 let label = if c.is_master {
-                                                    format!("{} (master)", c.rel_path)
+                                                    format!("{} (master)", c.file_name)
                                                 } else {
-                                                    format!("{} ({} seg)", c.rel_path, c.segment_count)
+                                                    format!("{} ({} seg)", c.file_name, c.segment_count)
                                                 };
                                                 choice_pill(
                                                     SharedString::from(format!("edit-hls-pl-{i}")),
