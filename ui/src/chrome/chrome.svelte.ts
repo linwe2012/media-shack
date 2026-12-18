@@ -102,6 +102,8 @@ export interface ReplaceLargerModalState {
   dontAskAgain: boolean;
   scope: "session" | "forever" | "share";
   keepBackup?: boolean;
+  reviewToken?: string | null;
+  reviewReason?: string | null;
 }
 
 export interface RetryPresetModalState {
