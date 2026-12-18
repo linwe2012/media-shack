@@ -96,7 +96,7 @@ Request file format (.dev-executor/requests/<id>.req or .dev-executor/readonly/<
 
   Or key-value lines:
     ID=agentA-check-01
-    MODEL=gemini neon
+    MODEL=Gemini <200291788+gemini-code-assist@users.noreply.github.com>
     CWD=src-tauri
     CMD=cargo clippy --all-targets
 
