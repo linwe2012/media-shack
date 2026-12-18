@@ -920,9 +920,10 @@ input[type="range"]:not(.lp-scrub-input):focus-visible::-webkit-slider-thumb {
   flex: 1 1 0;
   min-width: auto;
   justify-content: flex-start;
+  align-items: stretch;
   height: 100%;
-  padding: 0 12px;
-  gap: 10px;
+  padding: 0;
+  gap: 0;
   overflow: visible;
 }
 
@@ -954,6 +955,8 @@ input[type="range"]:not(.lp-scrub-input):focus-visible::-webkit-slider-thumb {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  height: 100%;
+  padding: 0 10px;
   min-width: 0;
 }
 
@@ -1016,7 +1019,7 @@ input[type="range"]:not(.lp-scrub-input):focus-visible::-webkit-slider-thumb {
   align-items: center;
   gap: 6px;
   height: 100%;
-  padding: 0 12px;
+  padding: 0 10px;
   margin: 0;
   border: none;
   border-radius: 0;
@@ -1044,34 +1047,15 @@ input[type="range"]:not(.lp-scrub-input):focus-visible::-webkit-slider-thumb {
   color: var(--text);
 }
 
-.status-bar-icon-btn {
-  display: inline-flex;
-  align-items: center;
+.status-bar-btn.is-icon-only {
   justify-content: center;
-  height: 100%;
   min-width: 36px;
-  padding: 0 12px;
-  margin: 0;
-  border: none;
-  border-radius: 0;
-  background: transparent;
+  padding: 0 10px;
   color: var(--muted);
-  cursor: pointer;
-  transition: background 120ms ease, color 120ms ease;
 }
 
-.status-bar-icon-btn:hover {
+.status-bar-btn.is-icon-only:hover,
+.status-bar-btn.is-icon-only.active {
   color: var(--text);
-  background: color-mix(in srgb, var(--text) 8%, transparent);
-}
-
-.status-bar-icon-btn.active {
-  color: var(--accent-text);
-  background: var(--accent-soft);
-}
-
-.status-bar-icon-btn.active:hover {
-  color: var(--accent-text);
-  background: color-mix(in srgb, var(--accent-solid) 20%, transparent);
 }
 

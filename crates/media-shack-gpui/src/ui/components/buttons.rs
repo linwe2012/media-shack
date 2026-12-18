@@ -3,10 +3,18 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable};
 use gpui_kit::*;
 
-pub const CTRL_BAR_HEIGHT: f32 = 30.0;
-pub const CTRL_BAR_RADIUS: f32 = 8.0;
-pub const CTRL_BAR_INNER_HEIGHT: f32 = 24.0;
-pub const CTRL_BAR_INNER_RADIUS: f32 = 6.0;
+/// Unified control height scale — all interactive controls (buttons, segmented tracks,
+/// inline actions, and download triggers) must pick from this scale instead of ad-hoc `py(...)`.
+pub const CTRL_H_SM: f32 = 24.0;
+pub const CTRL_H_MD: f32 = 30.0;
+pub const CTRL_H_LG: f32 = 34.0;
+pub const CTRL_RADIUS_SM: f32 = 6.0;
+pub const CTRL_RADIUS_MD: f32 = 8.0;
+
+pub const CTRL_BAR_HEIGHT: f32 = CTRL_H_MD;
+pub const CTRL_BAR_RADIUS: f32 = CTRL_RADIUS_MD;
+pub const CTRL_BAR_INNER_HEIGHT: f32 = CTRL_H_SM;
+pub const CTRL_BAR_INNER_RADIUS: f32 = CTRL_RADIUS_SM;
 
 pub fn lucide_icon(name: IconName, sz: f32, color: Rgba) -> Icon {
     Icon::new(name).with_size(px(sz)).text_color(color)
@@ -70,11 +78,14 @@ pub fn modal_btn_when(
         .debug_selector(|| id.to_string())
         .role(Role::Button)
         .aria_label(label.clone())
+        .flex()
+        .items_center()
+        .justify_center()
         .flex_shrink_0()
         .whitespace_nowrap()
+        .h(px(CTRL_BAR_HEIGHT))
         .px(px(12.0))
-        .py(px(6.0))
-        .rounded(px(7.0))
+        .rounded(px(CTRL_BAR_RADIUS))
         .text_xs()
         .font_weight(FontWeight::SEMIBOLD)
         .bg(if primary {
@@ -120,9 +131,9 @@ pub fn detail_pill_btn(
         .flex()
         .items_center()
         .gap(px(4.0))
+        .h(px(CTRL_H_SM))
         .px(px(8.0))
-        .py(px(4.0))
-        .rounded(px(6.0))
+        .rounded(px(CTRL_RADIUS_SM))
         .cursor_pointer()
         .text_xs()
         .font_weight(FontWeight::MEDIUM)
@@ -160,6 +171,45 @@ pub fn detail_pill_btn(
 /// Unified segmented `Files | Folder` add-media control shared by the Action Bar
 /// and the Status Bar Lineage Popover so both render with identical structure,
 /// icons, borders, and hover feedback.
+/// Shared bottom status bar interactive item: full bar height, flush against
+/// neighboring `status_bar_sep()` dividers, with unified hover and active fills.
+pub fn status_bar_btn(id: impl Into<ElementId>, active: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_toggled(active.into())
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap(px(6.0))
+        .h_full()
+        .px(px(10.0))
+        .cursor_pointer()
+        .text_size(px(11.5))
+        .text_color(Palette::text())
+        .bg(if active {
+            Palette::text().opacity(0.11)
+        } else {
+            rgba(0x00000000)
+        })
+        .hover(move |s| {
+            s.bg(if active {
+                Palette::text().opacity(0.16)
+            } else {
+                Palette::text().opacity(0.08)
+            })
+        })
+}
+
+/// Shared 1px × 12px vertical separator for the bottom status bar.
+pub fn status_bar_sep() -> Div {
+    div()
+        .w(px(1.0))
+        .h(px(12.0))
+        .flex_shrink_0()
+        .bg(Palette::border())
+}
+
 pub fn add_media_segmented_group(
     files_id: impl Into<ElementId>,
     folder_id: impl Into<ElementId>,
@@ -167,7 +217,7 @@ pub fn add_media_segmented_group(
     on_add_files: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_add_folder: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
-    let height = if compact { 26.0 } else { 28.0 };
+    let height = if compact { 26.0 } else { CTRL_BAR_HEIGHT };
     let radius = if compact { 7.0 } else { CTRL_BAR_RADIUS };
     let pad_x = if compact { 8.0 } else { 9.0 };
     let icon_sz = 13.0;
@@ -240,9 +290,9 @@ pub fn empty_media_actions(
                 .flex()
                 .items_center()
                 .gap(px(6.0))
+                .h(px(CTRL_H_LG))
                 .px(px(14.0))
-                .py(px(7.0))
-                .rounded(px(8.0))
+                .rounded(px(CTRL_RADIUS_MD))
                 .cursor_pointer()
                 .bg(Palette::accent())
                 .text_xs()
@@ -262,9 +312,9 @@ pub fn empty_media_actions(
                 .flex()
                 .items_center()
                 .gap(px(6.0))
+                .h(px(CTRL_H_LG))
                 .px(px(14.0))
-                .py(px(7.0))
-                .rounded(px(8.0))
+                .rounded(px(CTRL_RADIUS_MD))
                 .cursor_pointer()
                 .bg(Palette::surface_elevated())
                 .border_1()

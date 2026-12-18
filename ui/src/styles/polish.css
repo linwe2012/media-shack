@@ -1171,12 +1171,12 @@
 
 .status-bar-center {
   display: flex;
-  align-items: center;
+  align-items: stretch;
   justify-content: center;
   flex: 0 1 auto;
   min-width: 0;
   height: 100%;
-  padding: 0 8px;
+  padding: 0;
 }
 
 .status-bar-lineage-wrap {
@@ -1312,39 +1312,32 @@
   flex-shrink: 0;
 }
 
+.status-lineage-rescan-btn {
+  height: 30px;
+  padding: 0 10px;
+  gap: 5px;
+  border-radius: 8px;
+  background: var(--surface-3);
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 550;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.status-lineage-rescan-btn:hover:not(:disabled) {
+  background: var(--seg-active-bg);
+  border-color: var(--border-strong);
+}
+
 .status-bar-encode-wrap {
   position: relative;
   display: inline-flex;
-  align-items: center;
+  align-items: stretch;
+  height: 100%;
   min-width: 0;
-}
-
-.status-bar-status-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 22px;
-  padding: 0 7px 0 5px;
-  margin-left: -5px;
-  border-radius: 6px;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--text);
-  font-size: inherit;
-  cursor: pointer;
-  min-width: 0;
-  transition: background-color 120ms ease, border-color 120ms ease;
-}
-
-.status-bar-status-btn:hover,
-.status-bar-status-btn.active {
-  background: var(--accent-soft);
-  border-color: var(--accent-border, var(--border));
-}
-
-.status-bar-status-btn.active:hover {
-  background: color-mix(in srgb, var(--accent-solid) 20%, transparent);
-  border-color: var(--accent-border, var(--border));
 }
 
 .status-bar-encode-verb {

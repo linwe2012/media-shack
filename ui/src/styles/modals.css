@@ -1217,7 +1217,7 @@
 .action-bar .primary-cta-btn,
 .action-bar .pill-filter-btn,
 .action-bar .counts-pill {
-  height: 28px;
+  height: 30px;
   padding: 0 9px;
   border-radius: 8px;
   font-size: 12px;
@@ -1250,7 +1250,7 @@
 .btn-segmented-group {
   display: inline-flex;
   align-items: stretch;
-  height: 28px;
+  height: 30px;
   padding: 0;
   gap: 0;
   border-radius: 8px;
@@ -1298,8 +1298,8 @@
 }
 
 .action-bar .btn.action-icon-btn {
-  width: 28px;
-  height: 28px;
+  width: 30px;
+  height: 30px;
   padding: 0;
   border-color: transparent;
   background: transparent;

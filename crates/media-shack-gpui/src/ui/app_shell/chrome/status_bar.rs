@@ -177,8 +177,7 @@ impl MediaShackApp {
             .items_center()
             .justify_between()
             .h(px(26.0))
-            .pl(px(12.0))
-            .pr(px(0.0))
+            .px(px(0.0))
             .bg(Palette::tab_strip())
             .border_t_1()
             .border_color(Palette::border())
@@ -191,7 +190,7 @@ impl MediaShackApp {
                     .justify_start()
                     .flex_1()
                     .h_full()
-                    .gap(px(10.0))
+                    .gap(px(0.0))
                     .child(if let Some(oldest) = running_encodes.first().cloned() {
                         let total_running = running_encodes.len();
                         let waiting_cnt = waiting_queues.len();
@@ -216,33 +215,10 @@ impl MediaShackApp {
                         } else {
                             format!("{verb} {file_name} — click to inspect")
                         };
-                        div()
-                            .id("btn-status-running-encodes")
-                            .flex()
-                            .flex_shrink_0()
-                            .items_center()
-                            .gap(px(6.0))
-                            .h(px(22.0))
-                            .px(px(6.0))
-                            .ml(px(-6.0))
-                            .rounded(px(6.0))
-                            .cursor_pointer()
-                            .bg(if self.transcode.running_encodes_popover_open {
-                                Palette::accent_soft()
-                            } else {
-                                rgba(0x00000000)
-                            })
-                            .border_1()
-                            .border_color(if self.transcode.running_encodes_popover_open {
-                                Palette::accent_border()
-                            } else {
-                                rgba(0x00000000)
-                            })
-                            .hover(|s| {
-                                s.bg(Palette::accent_soft())
-                                    .border_color(Palette::accent_border())
-                            })
-                            .text_size(px(11.5))
+                        status_bar_btn(
+                            "btn-status-running-encodes",
+                            self.transcode.running_encodes_popover_open,
+                        )
                             .tooltip(shell_tooltip(tip))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.lineage_popover_open = false;
@@ -316,33 +292,10 @@ impl MediaShackApp {
                                 first_wait.queue_name
                             )
                         };
-                        div()
-                            .id("btn-status-running-encodes")
-                            .flex()
-                            .flex_shrink_0()
-                            .items_center()
-                            .gap(px(6.0))
-                            .h(px(22.0))
-                            .px(px(6.0))
-                            .ml(px(-6.0))
-                            .rounded(px(6.0))
-                            .cursor_pointer()
-                            .bg(if self.transcode.running_encodes_popover_open {
-                                Palette::warn_soft()
-                            } else {
-                                rgba(0x00000000)
-                            })
-                            .border_1()
-                            .border_color(if self.transcode.running_encodes_popover_open {
-                                Palette::warn().opacity(0.45)
-                            } else {
-                                rgba(0x00000000)
-                            })
-                            .hover(|s| {
-                                s.bg(Palette::warn_soft())
-                                    .border_color(Palette::warn().opacity(0.45))
-                            })
-                            .text_size(px(11.5))
+                        status_bar_btn(
+                            "btn-status-running-encodes",
+                            self.transcode.running_encodes_popover_open,
+                        )
                             .tooltip(shell_tooltip(tip))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.lineage_popover_open = false;
@@ -384,6 +337,8 @@ impl MediaShackApp {
                             .flex()
                             .items_center()
                             .gap(px(5.0))
+                            .h_full()
+                            .px(px(10.0))
                             .flex_shrink_0()
                             .child(status_dot(
                                 6.0,
@@ -402,35 +357,14 @@ impl MediaShackApp {
                             })
                             .into_any_element()
                     })
-
+                    .child(status_bar_sep())
                     .child({
                         let bg_open = self.settings.bg_tasks_popover_open;
                         let activity = self.background_activity();
                         let active_cnt = activity.running + activity.queued;
                         let summary = activity.summary;
-                        div()
+                        status_bar_btn("btn-status-bg-tasks", bg_open)
                             .debug_selector(|| "btn-status-bg-tasks".into())
-                            .id("btn-status-bg-tasks")
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .px(px(10.0))
-                            .h_full()
-                            .cursor_pointer()
-                            .border_l_1()
-                            .border_color(Palette::border())
-                            .bg(if bg_open {
-                                Palette::text().opacity(0.11)
-                            } else {
-                                rgba(0x00000000)
-                            })
-                            .hover(move |s| {
-                                s.bg(if bg_open {
-                                    Palette::text().opacity(0.16)
-                                } else {
-                                    Palette::text().opacity(0.08)
-                                })
-                            })
                             .tooltip(shell_tooltip(
                                 "View background work and manage available controls",
                             ))
@@ -483,15 +417,7 @@ impl MediaShackApp {
                     .when(cfg!(debug_assertions) && show_sandbox, |el| {
                         let sandbox_on = !self.settings.ui_settings.allow_external_files;
                         el.child(
-                            div()
-                                .id("btn-status-sandbox")
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .px(px(12.0))
-                                .h_full()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(Palette::text().opacity(0.08)))
+                            status_bar_btn("btn-status-sandbox", false)
                                 .text_color(if sandbox_on {
                                     Palette::accent_text()
                                 } else {
@@ -522,7 +448,7 @@ impl MediaShackApp {
                                     "Sandbox: Off"
                                 }),
                         )
-                        .child(div().w(px(1.0)).h(px(12.0)).bg(Palette::border()))
+                        .child(status_bar_sep())
                     })
                     .when(self.settings.ui_settings.show_cpu_usage && vw >= 640.0, |el| {
                         let cpu_pct = self.settings.cpu_usage_pct;
@@ -548,20 +474,11 @@ impl MediaShackApp {
                                 .child(status_dot(6.0, tone))
                                 .child(div().text_color(Palette::text()).child(lbl)),
                         )
-                        .child(div().w(px(1.0)).h(px(12.0)).bg(Palette::border()))
+                        .child(status_bar_sep())
                     })
                     .when(show_tools, |el| {
                         el.child(
-                            div()
-                                .id("btn-recheck-tools")
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .px(px(12.0))
-                                .h_full()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(Palette::text().opacity(0.08)))
-                                .text_color(Palette::text())
+                            status_bar_btn("btn-recheck-tools", self.settings.tools_modal_open)
                                 .tooltip(shell_tooltip(if tools_ok {
                                     "Inspect or locate FFmpeg and ffprobe"
                                 } else {
@@ -581,7 +498,7 @@ impl MediaShackApp {
                                 ))
                                 .child(tools_label),
                         )
-                        .child(div().w(px(1.0)).h(px(12.0)).bg(Palette::border()))
+                        .child(status_bar_sep())
                     })
                     .child({
                         let unread_total = self.message_history.iter().filter(|m| !m.read).count();
@@ -598,37 +515,12 @@ impl MediaShackApp {
                         } else {
                             Palette::muted().opacity(0.55)
                         };
-                        div()
-                            .id("btn-status-messages")
+                        status_bar_btn("btn-status-messages", msg_open)
                             .debug_selector(|| "btn-status-messages".into())
-                            .role(Role::Button)
                             .aria_label("Open Message Center")
                             .aria_expanded(msg_open)
                             .tab_index(0)
                             .focus_visible(|s| s.shadow(Palette::focus_ring()))
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .px(px(10.0))
-                            .h_full()
-                            .cursor_pointer()
-                            .bg(if msg_open {
-                                Palette::accent_soft()
-                            } else {
-                                rgba(0x00000000)
-                            })
-                            .hover(move |s| {
-                                s.bg(if msg_open {
-                                    Palette::accent().opacity(0.22)
-                                } else {
-                                    Palette::text().opacity(0.08)
-                                })
-                            })
-                            .text_color(if msg_open {
-                                Palette::accent_text()
-                            } else {
-                                Palette::text()
-                            })
                             .tooltip(shell_tooltip("Open Message Center"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if this.message_center_open {
@@ -662,33 +554,11 @@ impl MediaShackApp {
                                 )
                             })
                     })
-                    .child(div().w(px(1.0)).h(px(12.0)).bg(Palette::border()))
+                    .child(status_bar_sep())
                     .child(
-                        div()
-                            .id("btn-open-palette")
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .px(px(10.0))
-                            .h_full()
-                            .cursor_pointer()
-                            .bg(if self.palette.palette_open {
-                                Palette::accent_soft()
-                            } else {
-                                rgba(0x00000000)
-                            })
-                            .hover({
-                                let is_open = self.palette.palette_open;
-                                move |s| {
-                                    s.bg(if is_open {
-                                        Palette::accent().opacity(0.22)
-                                    } else {
-                                        Palette::text().opacity(0.08)
-                                    })
-                                }
-                            })
+                        status_bar_btn("btn-open-palette", self.palette.palette_open)
                             .text_color(if self.palette.palette_open {
-                                Palette::accent_text()
+                                Palette::text()
                             } else {
                                 Palette::muted()
                             })
@@ -700,38 +570,19 @@ impl MediaShackApp {
                                 IconName::Command,
                                 12.0,
                                 if self.palette.palette_open {
-                                    Palette::accent_text()
+                                    Palette::text()
                                 } else {
                                     Palette::muted()
                                 },
                             ))
                             .child("Command"),
                     )
-                    .child(div().w(px(1.0)).h(px(12.0)).bg(Palette::border()))
+                    .child(status_bar_sep())
                     .child(
-                        div()
-                            .id("btn-open-settings-tab")
-                            .flex()
-                            .items_center()
+                        status_bar_btn("btn-open-settings-tab", self.settings.settings_open)
                             .justify_center()
                             .w(px(36.0))
-                            .h_full()
-                            .cursor_pointer()
-                            .bg(if self.settings.settings_open {
-                                Palette::accent_soft()
-                            } else {
-                                rgba(0x00000000)
-                            })
-                            .hover({
-                                let is_open = self.settings.settings_open;
-                                move |s| {
-                                    s.bg(if is_open {
-                                        Palette::accent().opacity(0.22)
-                                    } else {
-                                        Palette::text().opacity(0.08)
-                                    })
-                                }
-                            })
+                            .px(px(0.0))
                             .tooltip(shell_tooltip("Open Settings Tab (Theme, Updates, FFmpeg, Privacy)"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.settings.settings_tab_mounted = true;
@@ -743,7 +594,7 @@ impl MediaShackApp {
                                 IconName::Settings,
                                 14.0,
                                 if self.settings.settings_open {
-                                    Palette::accent_text()
+                                    Palette::text()
                                 } else {
                                     Palette::muted()
                                 },
@@ -844,14 +695,18 @@ impl MediaShackApp {
                                         el.child(
                                             div()
                                                 .id("bg-pop-stop-all")
-                                                .px(px(8.0))
-                                                .py(px(3.0))
-                                                .rounded(px(6.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .h(px(CTRL_BAR_HEIGHT))
+                                                .px(px(12.0))
+                                                .rounded(px(CTRL_BAR_RADIUS))
                                                 .cursor_pointer()
                                                 .bg(Palette::danger_soft())
                                                 .border_1()
                                                 .border_color(Palette::danger())
                                                 .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(Palette::danger())
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     if let Some(cancel) = &this.import_cancel {
@@ -1265,8 +1120,9 @@ impl MediaShackApp {
                             .items_center()
                             .justify_between()
                             .gap(px(8.0))
-                            .px(px(12.0))
-                            .py(px(9.0))
+                            .px(px(14.0))
+                            .py(px(10.0))
+                            .bg(Palette::surface_elevated())
                             .border_b_1()
                             .border_color(Palette::border())
                             .child(
@@ -1277,7 +1133,7 @@ impl MediaShackApp {
                                     .child(
                                         div()
                                             .text_xs()
-                                            .font_weight(FontWeight::BOLD)
+                                            .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(Palette::text())
                                             .child("Message Center"),
                                     )

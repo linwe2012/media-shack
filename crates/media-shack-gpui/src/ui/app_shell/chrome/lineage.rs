@@ -396,7 +396,6 @@ impl MediaShackApp {
                 .flex_shrink(1.0)
                 .min_w_0()
                 .h_full()
-                .px(px(6.0))
                 .child(
                     div()
                         .flex()
@@ -406,27 +405,9 @@ impl MediaShackApp {
                         .min_w_0()
                         .child({
                             let lineage_open = self.lineage_popover_open;
-                            div()
-                                .id("btn-status-lineage")
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .h_full()
-                                .px(px(10.0))
+                            status_bar_btn("btn-status-lineage", lineage_open)
+                                .flex_shrink(1.0)
                                 .min_w_0()
-                                .cursor_pointer()
-                                .bg(if lineage_open {
-                                    Palette::text().opacity(0.11)
-                                } else {
-                                    rgba(0x00000000)
-                                })
-                                .hover(move |s| {
-                                    s.bg(if lineage_open {
-                                        Palette::text().opacity(0.16)
-                                    } else {
-                                        Palette::text().opacity(0.08)
-                                    })
-                                })
                                 .tooltip(shell_tooltip(tip_text))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.transcode.running_encodes_popover_open = false;
@@ -560,7 +541,7 @@ impl MediaShackApp {
                                     .child(add_media_segmented_group(
                                         "btn-pop-add-files",
                                         "btn-pop-add-folder",
-                                        true,
+                                        false,
                                         cx.listener(|this, _, _, cx| {
                                             this.lineage_popover_open = false;
                                             this.trigger_add_files(cx);
@@ -571,19 +552,10 @@ impl MediaShackApp {
                                         }),
                                     ))
                                     .child(
-                                        div()
-                                            .id("btn-pop-rescan-all")
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(4.0))
-                                            .h(px(26.0))
-                                            .px(px(9.0))
-                                            .rounded(px(6.0))
-                                            .cursor_pointer()
-                                            .bg(Palette::accent())
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(Palette::accent_fg())
+                                        toolbar_control_btn("btn-pop-rescan-all", is_rescanning)
+                                            .gap(px(5.0))
+                                            .px(px(10.0))
+                                            .hover(|s| s.bg(Palette::seg_active()))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 if this.is_rescanning {
                                                     this.cancel_delta_rescan(cx);
@@ -591,6 +563,19 @@ impl MediaShackApp {
                                                     this.start_delta_rescan(qid_rescan_all.clone(), None, cx);
                                                 }
                                             }))
+                                            .child(lucide_icon(
+                                                if is_rescanning {
+                                                    IconName::X
+                                                } else {
+                                                    IconName::RotateCcw
+                                                },
+                                                13.0,
+                                                if is_rescanning {
+                                                    Palette::accent_text()
+                                                } else {
+                                                    Palette::text()
+                                                },
+                                            ))
                                             .child(if is_rescanning {
                                                 "Stop rescan"
                                             } else {

@@ -12,6 +12,7 @@
   import JobDetails from './setup/JobDetails.svelte';
   import QueueSetup from './setup/QueueSetup.svelte';
   import AddMediaButtons from './components/AddMediaButtons.svelte';
+  import StatusBarItem from './components/StatusBarItem.svelte';
   import EmptyMediaActions from './components/EmptyMediaActions.svelte';
   import ProgressBar from './components/ProgressBar.svelte';
   import SegmentedControl from './components/SegmentedControl.svelte';
@@ -1282,13 +1283,12 @@
           {@const oldest = allRunningEncodes[0]}
           {@const verb = oldest.status === "verifying" ? "Verifying" : oldest.status === "publishing" ? "Publishing" : "Encoding"}
           <div class="status-bar-encode-wrap">
-            <button
+            <StatusBarItem
               id="btn-status-running-encodes"
-              type="button"
-              class="status-bar-status-btn tabular-nums"
-              class:active={runningEncodesPopoverOpen}
-              aria-expanded={runningEncodesPopoverOpen}
-              aria-haspopup="dialog"
+              className="tabular-nums"
+              active={runningEncodesPopoverOpen}
+              ariaExpanded={runningEncodesPopoverOpen}
+              ariaHaspopup="dialog"
               title={allRunningEncodes.length > 1 ? `${verb} ${oldest.fileName} (+${allRunningEncodes.length - 1} more) — click to view all running tasks` : `${verb} ${oldest.fileName} — click to inspect`}
               onclick={(e) => {
                 e.stopPropagation();
@@ -1312,7 +1312,7 @@
               {#if allRunningEncodes.length > 1}
                 <span class="status-bar-encode-more tabular-nums">+{allRunningEncodes.length - 1}</span>
               {/if}
-            </button>
+            </StatusBarItem>
             {#if runningEncodesPopoverOpen}
               <div
                 id="status-encode-popover"
@@ -1375,14 +1375,13 @@
           </span>
         {/if}
         <span class="status-bar-sep" aria-hidden="true"></span>
-        <div class="status-bar-encode-wrap" style="height:100%;">
-          <button
+        <div class="status-bar-encode-wrap">
+          <StatusBarItem
             id="btn-status-bg-tasks"
-            type="button"
-            class="status-bar-btn status-bar-bg-tasks-btn tabular-nums"
-            class:active={bgTasksPopoverOpen}
-            aria-expanded={bgTasksPopoverOpen}
-            aria-haspopup="dialog"
+            className="status-bar-bg-tasks-btn tabular-nums"
+            active={bgTasksPopoverOpen}
+            ariaExpanded={bgTasksPopoverOpen}
+            ariaHaspopup="dialog"
             title="View background work and control supported tasks"
             onclick={(e) => {
               e.stopPropagation();
@@ -1401,7 +1400,7 @@
             {/if}
             <span>Background Tasks</span>
             <span class="muted">· {bgSummaryLabel}</span>
-          </button>
+          </StatusBarItem>
           {#if bgTasksPopoverOpen}
             <div
               id="status-bg-tasks-popover"
@@ -1524,13 +1523,12 @@
       {#if chromeState.lineage}
         <div class="status-bar-center">
           <div class="status-bar-lineage-wrap">
-            <button
+            <StatusBarItem
               id="btn-status-lineage"
-              type="button"
-              class="status-bar-btn status-bar-lineage-btn"
-              class:active={lineagePopoverOpen}
-              aria-expanded={lineagePopoverOpen}
-              aria-haspopup="dialog"
+              className="status-bar-lineage-btn"
+              active={lineagePopoverOpen}
+              ariaExpanded={lineagePopoverOpen}
+              ariaHaspopup="dialog"
               title={`${chromeState.lineage.firstPath} · ${chromeState.lineage.totalBytesLabel} (Click to manage folders & rescan)`}
               onclick={(e) => { e.stopPropagation(); runningEncodesPopoverOpen = false; bgTasksPopoverOpen = false; lineagePopoverOpen = !lineagePopoverOpen; }}
             >
@@ -1540,7 +1538,7 @@
                 <span class="status-bar-lineage-more tabular-nums">+{chromeState.lineage.sources.length - 1}</span>
               {/if}
               <span class="status-bar-lineage-size tabular-nums">{chromeState.lineage.totalBytesLabel}</span>
-            </button>
+            </StatusBarItem>
             {#if lineagePopoverOpen}
               <div
                 id="status-lineage-popover"
@@ -1558,16 +1556,18 @@
                   </div>
                   <div class="status-lineage-pop-actions">
                     <AddMediaButtons
-                      compact={true}
                       onAddFiles={() => { lineagePopoverOpen = false; chromeState.lineage?.addFiles(); }}
                       onAddFolder={() => { lineagePopoverOpen = false; chromeState.lineage?.addFolder(); }}
                     />
                     <button
                       type="button"
-                      class="btn btn-sm btn-primary"
+                      class="btn btn-secondary status-lineage-rescan-btn"
                       disabled={chromeState.lineage.rescanning}
                       onclick={() => chromeState.lineage?.rescan()}
-                    >{chromeState.lineage.rescanning ? 'Rescanning…' : 'Rescan All'}</button>
+                    >
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36" /><polyline points="21 3 21 9 15 9" /></svg>
+                      <span>{chromeState.lineage.rescanning ? 'Rescanning…' : 'Rescan All'}</span>
+                    </button>
                   </div>
                 </div>
                 {#if chromeState.lineage.sources.length > 0}
@@ -1589,11 +1589,9 @@
           <span class="status-bar-sep status-bar-hidable-scheduler" aria-hidden="true"></span>
         {/if}
         {#if settingsView.isDevBuild}
-          <button
+          <StatusBarItem
             id="btn-status-sandbox"
-            class="status-bar-btn status-bar-hidable-sandbox"
-            class:sandbox-warn={!settingsView.devSandboxEnabled}
-            type="button"
+            className={`status-bar-hidable-sandbox${!settingsView.devSandboxEnabled ? ' sandbox-warn' : ''}`}
             title={settingsView.devSandboxEnabled ? "Sandbox Mode is ON (Dev) — click to allow external local files" : "Sandbox Mode is OFF (Dev: Local) — click to re-enable Dev Sandbox Mode"}
             onclick={() => emitAppEvent("ms-settings-dev-sandbox", { enabled: !settingsView.devSandboxEnabled })}
           >
@@ -1604,7 +1602,7 @@
               aria-hidden="true"
             ></span>
             <span>{settingsView.devSandboxEnabled ? "Sandbox" : "Dev: Local"}</span>
-          </button>
+          </StatusBarItem>
           <span class="status-bar-sep status-bar-hidable-sandbox" aria-hidden="true"></span>
         {/if}
         {#if settingsView.showCpuUsage && settingsView.showStatusBar}
@@ -1617,7 +1615,7 @@
           </span>
           <span class="status-bar-sep" aria-hidden="true"></span>
         {/if}
-        <button id="btn-tools-status" class="status-bar-btn status-bar-hidable-tools" type="button" title="Inspect or locate FFmpeg and ffprobe">
+        <StatusBarItem id="btn-tools-status" className="status-bar-hidable-tools" title="Inspect or locate FFmpeg and ffprobe">
           <span
             class="status-bar-dot"
             class:ok={chromeState.footer.toolsTone === "ok"}
@@ -1626,17 +1624,16 @@
             aria-hidden="true"
           ></span>
           <span id="tool-label">{chromeState.footer.toolsLabel}</span>
-        </button>
+        </StatusBarItem>
         {#if settingsView.showStatusBar}
           <span class="status-bar-sep status-bar-hidable-tools" aria-hidden="true"></span>
-          <div class="status-bar-encode-wrap" style="height:100%;">
-            <button
+          <div class="status-bar-encode-wrap">
+            <StatusBarItem
               id="btn-status-messages"
-              class="status-bar-btn tabular-nums"
-              class:active={messageCenterOpen}
-              type="button"
-              aria-expanded={messageCenterOpen}
-              aria-haspopup="dialog"
+              className="tabular-nums"
+              active={messageCenterOpen}
+              ariaExpanded={messageCenterOpen}
+              ariaHaspopup="dialog"
               title="Open Message Center"
               onclick={(e) => {
                 e.stopPropagation();
@@ -1655,37 +1652,34 @@
               {#if unreadMessagesCount > 0}
                 <span class="status-msg-badge">{unreadMessagesCount}</span>
               {/if}
-            </button>
+            </StatusBarItem>
             {#if messageCenterOpen}
               {@render messageCenterPanel()}
             {/if}
           </div>
           <span class="status-bar-sep" aria-hidden="true"></span>
-          <button
+          <StatusBarItem
             id="btn-open-palette"
-            class="status-bar-btn"
-            type="button"
             title="Open Command Palette (Cmd/Ctrl+P)"
-            aria-label="Open Command Palette"
+            ariaLabel="Open Command Palette"
             onclick={() => emitAppEvent("ms-open-command-palette")}
           >
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M15 6v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3V6a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3" />
             </svg>
             <span>Command</span>
-          </button>
+          </StatusBarItem>
           <span class="status-bar-sep" aria-hidden="true"></span>
-          <button
+          <StatusBarItem
             id="btn-open-settings-tab"
-            class="status-bar-icon-btn"
-            class:active={Boolean(chromeState.settings?.active)}
-            type="button"
+            iconOnly={true}
+            active={Boolean(chromeState.settings?.active)}
             title="Open Settings Tab (Theme, Accent, Updates, FFmpeg, Privacy)"
-            aria-label="Settings"
+            ariaLabel="Settings"
             onclick={openSettingsTab}
           >
             <SettingsIcon size={14} />
-          </button>
+          </StatusBarItem>
         {/if}
       </div>
     </footer>

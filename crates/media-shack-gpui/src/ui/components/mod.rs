@@ -16,9 +16,10 @@ pub mod surfaces;
 pub mod toggles;
 
 pub use buttons::{
-    add_media_segmented_group, detail_pill_btn, empty_media_actions, lucide_icon, modal_btn, modal_btn_when,
-    toolbar_control_btn, CTRL_BAR_HEIGHT, CTRL_BAR_INNER_HEIGHT, CTRL_BAR_INNER_RADIUS,
-    CTRL_BAR_RADIUS,
+    add_media_segmented_group, detail_pill_btn, empty_media_actions, lucide_icon, modal_btn,
+    modal_btn_when, status_bar_btn, status_bar_sep, toolbar_control_btn, CTRL_BAR_HEIGHT,
+    CTRL_BAR_INNER_HEIGHT, CTRL_BAR_INNER_RADIUS, CTRL_BAR_RADIUS, CTRL_H_LG, CTRL_H_MD,
+    CTRL_H_SM, CTRL_RADIUS_MD, CTRL_RADIUS_SM,
 };
 pub use menus::{
     dropdown_menu_header, dropdown_menu_item, dropdown_menu_surface, dropdown_menu_surface_base,
@@ -29,8 +30,9 @@ pub use segmented::{
     toolbar_seg_group,
 };
 pub use surfaces::{
-    dismissible_pill, metric_pill, modal_backdrop, modal_scroll_region, pill_badge, popover_backdrop, sidebar_card,
-    status_badge, status_dot, status_row,
+    dismissible_pill, metric_pill, modal_backdrop, modal_scroll_region, pill_badge,
+    popover_backdrop, settings_status_pill, sidebar_card, status_badge, status_dot, status_row,
+    SettingsPillTone,
 };
 pub use toggles::{
     checkbox, choice_pill, render_toggle_pill, sidebar_multi_select_chip, sidebar_multi_select_row,
