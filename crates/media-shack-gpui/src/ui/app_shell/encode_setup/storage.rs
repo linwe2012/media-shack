@@ -30,6 +30,9 @@ impl MediaShackApp {
         let help_tmpl = self.transcode.setup_help_open.contains("tmpl");
 
         div()
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .gap(px(9.0))

@@ -114,17 +114,7 @@ impl MediaShackApp {
                                     Palette::text()
                                 })
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    match this.backend.apply_named_preset_to_queue(&qid_p, &pid) {
-                                        Ok(_) => {
-                                            this.invalidate_pending_tab_update(Some(&qid_p));
-                                            this.reload_meta_only(cx);
-                                            this.sync_active_tab_setup_controls(window, cx);
-                                        }
-                                        Err(e) => {
-                                            this.set_error(e);
-                                            cx.notify();
-                                        }
-                                    }
+                                    this.apply_named_preset_serialized(&qid_p, &pid, window, cx);
                                 }))
                                 .when(on, |b| {
                                     b.child(lucide_icon(
@@ -249,11 +239,7 @@ impl MediaShackApp {
         let help_compat = self.transcode.setup_help_open.contains("compat");
         let is_mp4 = recipe.container == ContainerFormat::Mp4;
 
-        let tab_10bit = tab.clone();
-        let tab_tolerant = tab.clone();
-        let tab_fgs = tab.clone();
-        let tab_hevc_nr = tab.clone();
-        let tab_clr_flags = tab.clone();
+
 
         let flag_presets: [(&str, &str); 3] = [
             ("1080p", r#"-vf "scale=-2:1080""#),
@@ -305,7 +291,7 @@ impl MediaShackApp {
                     (25, "25"),
                     (40, "40"),
                 ];
-                let fgs_step_btn = |id: &'static str, delta: i16, label: &'static str, tab_s: QueueTab, cx: &mut Context<Self>| {
+                let fgs_step_btn = |id: &'static str, delta: i16, label: &'static str, cx: &mut Context<Self>| {
                     let target_val = (fg_val as i16 + delta).clamp(0, 50) as u8;
                     let disabled = target_val == fg_val;
                     div()
@@ -327,18 +313,20 @@ impl MediaShackApp {
                             el.cursor_pointer()
                                 .hover(|s| s.bg(Palette::hover_bg()))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    let mut next = tab_s.clone();
-                                    next.recipe.film_grain = if target_val > 0 {
-                                        Some(target_val)
-                                    } else {
-                                        None
-                                    };
-                                    this.update_active_tab_async(next, cx);
+                                    this.mutate_active_tab_async(false, cx, |next| {
+                                        let cur = next.recipe.film_grain.unwrap_or(0) as i16;
+                                        let clamped = (cur + delta).clamp(0, 50) as u8;
+                                        next.recipe.film_grain = if clamped > 0 {
+                                            Some(clamped)
+                                        } else {
+                                            None
+                                        };
+                                        next.recipe.preset_name = None;
+                                    });
                                 }))
                         })
                         .child(label)
                 };
-                let tab_fgs_toggle = tab_fgs.clone();
                 d.child(
                     div()
                         .flex()
@@ -371,8 +359,8 @@ impl MediaShackApp {
                                         .flex()
                                         .items_center()
                                         .gap(px(3.0))
-                                        .child(fgs_step_btn("fgs-dec-5", -5, "-5", tab_fgs.clone(), cx))
-                                        .child(fgs_step_btn("fgs-dec-1", -1, "-", tab_fgs.clone(), cx))
+                                        .child(fgs_step_btn("fgs-dec-5", -5, "-5", cx))
+                                        .child(fgs_step_btn("fgs-dec-1", -1, "-", cx))
                                         .child(
                                             div()
                                                 .min_w(px(46.0))
@@ -391,26 +379,26 @@ impl MediaShackApp {
                                                     "Off".to_string()
                                                 }),
                                         )
-                                        .child(fgs_step_btn("fgs-inc-1", 1, "+", tab_fgs.clone(), cx))
-                                        .child(fgs_step_btn("fgs-inc-5", 5, "+5", tab_fgs.clone(), cx)),
+                                        .child(fgs_step_btn("fgs-inc-1", 1, "+", cx))
+                                        .child(fgs_step_btn("fgs-inc-5", 5, "+5", cx)),
                                 ),
                         )
                         .child(seg_track().children(fgs_presets.into_iter().map(|(val, lbl)| {
                             let on = fg_val == val;
-                            let tab_fg = tab_fgs.clone();
                             seg_option(
                                 SharedString::from(format!("fgs-opt-{val}")),
                                 lbl,
                                 on,
                                 true,
                                 cx.listener(move |this, _, _, cx| {
-                                    let mut next = tab_fg.clone();
-                                    next.recipe.film_grain = if val > 0 {
-                                        Some(val)
-                                    } else {
-                                        None
-                                    };
-                                    this.update_active_tab_async(next, cx);
+                                    this.mutate_active_tab_async(false, cx, |next| {
+                                        next.recipe.film_grain = if val > 0 {
+                                            Some(val)
+                                        } else {
+                                            None
+                                        };
+                                        next.recipe.preset_name = None;
+                                    });
                                 }),
                             )
                         })))
@@ -419,23 +407,29 @@ impl MediaShackApp {
                             d.child(
                                 div()
                                     .id("toggle-fgs-denoise")
+                                    .w_full()
+                                    .min_w_0()
                                     .flex()
                                     .items_center()
                                     .justify_between()
+                                    .gap(px(10.0))
                                     .pt(px(2.0))
                                     .when(pre_denoise_active, |el| el.opacity(0.65))
                                     .when(!pre_denoise_active, |el| {
                                         el.cursor_pointer().on_click(cx.listener(
                                             move |this, _, _, cx| {
-                                                let mut next = tab_fgs_toggle.clone();
-                                                next.recipe.film_grain_denoise =
-                                                    !next.recipe.film_grain_denoise;
-                                                this.update_active_tab_async(next, cx);
+                                                this.mutate_active_tab_async(false, cx, |next| {
+                                                    next.recipe.film_grain_denoise =
+                                                        !next.recipe.film_grain_denoise;
+                                                    next.recipe.preset_name = None;
+                                                });
                                             },
                                         ))
                                     })
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
                                             .flex()
                                             .flex_col()
                                             .child(
@@ -555,20 +549,20 @@ impl MediaShackApp {
                         )
                         .child(seg_track().children(nr_presets.into_iter().map(|(val, lbl)| {
                             let on = nr_val == val;
-                            let tab_nr = tab_hevc_nr.clone();
                             seg_option(
                                 SharedString::from(format!("hevc-nr-opt-{val}")),
                                 lbl,
                                 on,
                                 true,
                                 cx.listener(move |this, _, _, cx| {
-                                    let mut next = tab_nr.clone();
-                                    next.recipe.hevc_denoise = if val > 0 {
-                                        Some(val)
-                                    } else {
-                                        None
-                                    };
-                                    this.update_active_tab_async(next, cx);
+                                    this.mutate_active_tab_async(false, cx, |next| {
+                                        next.recipe.hevc_denoise = if val > 0 {
+                                            Some(val)
+                                        } else {
+                                            None
+                                        };
+                                        next.recipe.preset_name = None;
+                                    });
                                 }),
                             )
                         })))
@@ -590,7 +584,6 @@ impl MediaShackApp {
             // Pre-Encode Video Denoise (-vf atadenoise / hqdn3d) — codec-agnostic
             .child({
                 use media_shack_core::models::DenoiseFilter;
-                let tab_vf = tab.clone();
                 let cur_vf = recipe.denoise_filter;
                 let row1: [(DenoiseFilter, &str, &str); 2] = [
                     (DenoiseFilter::Off, "off", "Off"),
@@ -630,16 +623,16 @@ impl MediaShackApp {
                         seg_track_grid().children([row1, row2].into_iter().map(|opts| {
                             seg_grid_row().children(opts.into_iter().map(|(val, key, lbl)| {
                                 let on = cur_vf == val;
-                                let tab_btn = tab_vf.clone();
                                 seg_option(
                                     SharedString::from(format!("vf-denoise-opt-{key}")),
                                     lbl,
                                     on,
                                     true,
                                     cx.listener(move |this, _, _, cx| {
-                                        let mut next = tab_btn.clone();
-                                        next.recipe.denoise_filter = val;
-                                        this.update_active_tab_async(next, cx);
+                                        this.mutate_active_tab_async(false, cx, |next| {
+                                            next.recipe.denoise_filter = val;
+                                            next.recipe.preset_name = None;
+                                        });
                                     }),
                                 )
                             }))
@@ -690,7 +683,6 @@ impl MediaShackApp {
             // Rotate / Flip (-vf transpose / hflip / vflip)
             .child({
                 use media_shack_core::models::VideoTransform;
-                let tab_tr = tab.clone();
                 let cur_tr = recipe.video_transform;
                 let row1: [(VideoTransform, &str, &str); 3] = [
                     (VideoTransform::None, "none", "Off"),
@@ -732,16 +724,16 @@ impl MediaShackApp {
                         seg_track_grid().children([row1, row2].into_iter().map(|opts| {
                             seg_grid_row().children(opts.into_iter().map(|(val, key, lbl)| {
                                 let on = cur_tr == val;
-                                let tab_btn = tab_tr.clone();
                                 seg_option(
                                     SharedString::from(format!("vf-transform-opt-{key}")),
                                     lbl,
                                     on,
                                     true,
                                     cx.listener(move |this, _, _, cx| {
-                                        let mut next = tab_btn.clone();
-                                        next.recipe.video_transform = val;
-                                        this.update_active_tab_async(next, cx);
+                                        this.mutate_active_tab_async(false, cx, |next| {
+                                            next.recipe.video_transform = val;
+                                            next.recipe.preset_name = None;
+                                        });
                                     }),
                                 )
                             }))
@@ -770,18 +762,24 @@ impl MediaShackApp {
                     .child(
                         div()
                             .id("toggle-10bit")
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(10.0))
                             .pt(px(2.0))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                let mut next = tab_10bit.clone();
-                                next.recipe.ten_bit = !next.recipe.ten_bit;
-                                this.update_active_tab_async(next, cx);
+                                this.mutate_active_tab_async(false, cx, |next| {
+                                    next.recipe.ten_bit = !next.recipe.ten_bit;
+                                    next.recipe.preset_name = None;
+                                });
                             }))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .child(
@@ -830,18 +828,24 @@ impl MediaShackApp {
                     .child(
                         div()
                             .id("toggle-tolerant-decode")
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(10.0))
                             .pt(px(2.0))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                let mut next = tab_tolerant.clone();
-                                next.recipe.tolerant_decode = !next.recipe.tolerant_decode;
-                                this.update_active_tab_async(next, cx);
+                                this.mutate_active_tab_async(false, cx, |next| {
+                                    next.recipe.tolerant_decode = !next.recipe.tolerant_decode;
+                                    next.recipe.preset_name = None;
+                                });
                             }))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .child(
@@ -921,13 +925,15 @@ impl MediaShackApp {
                                             .text_color(Palette::accent_text())
                                             .on_click(cx.listener(
                                                 move |this, _, window, cx| {
-                                                    let mut next =
-                                                        tab_clr_flags.clone();
-                                                    next.recipe.custom_flags = None;
+                                                    this.transcode.syncing_setup_controls = true;
                                                     this.transcode.custom_flags_input.update(cx, |s, cx| {
                                                         s.set_value(String::new(), window, cx);
                                                     });
-                                                    this.update_active_tab_async(next, cx);
+                                                    this.transcode.syncing_setup_controls = false;
+                                                    this.mutate_active_tab_async(false, cx, |next| {
+                                                        next.recipe.custom_flags = None;
+                                                        next.recipe.preset_name = None;
+                                                    });
                                                 },
                                             ))
                                             .child("Clear"),
@@ -948,7 +954,6 @@ impl MediaShackApp {
                                         .as_deref()
                                         .map(|s| s.contains(flg))
                                         .unwrap_or(false);
-                                    let tab_f = tab.clone();
                                     let flg_s = flg.to_string();
                                     div()
                                         .id(SharedString::from(format!(
@@ -977,14 +982,17 @@ impl MediaShackApp {
                                         })
                                         .on_click(cx.listener(
                                             move |this, _, window, cx| {
-                                                let mut next = tab_f.clone();
                                                 let cur = this.transcode.custom_flags_input.read(cx).value().to_string();
                                                 let updated = toggle_flag_snippet(Some(&cur), &flg_s);
+                                                this.transcode.syncing_setup_controls = true;
                                                 this.transcode.custom_flags_input.update(cx, |s, cx| {
                                                     s.set_value(updated.clone().unwrap_or_default(), window, cx);
                                                 });
-                                                next.recipe.custom_flags = updated;
-                                                this.update_active_tab_async(next, cx);
+                                                this.transcode.syncing_setup_controls = false;
+                                                this.mutate_active_tab_async(false, cx, |next| {
+                                                    next.recipe.custom_flags = updated;
+                                                    next.recipe.preset_name = None;
+                                                });
                                             },
                                         ))
                                         .child(format!("{} {lbl}", if on { "✓" } else { "+" }))
@@ -992,7 +1000,6 @@ impl MediaShackApp {
                             )),
                     )
                     .child({
-                        let tab_for_cflg = tab.clone();
                         let current_flags_str = recipe.custom_flags.clone().unwrap_or_default();
                         div()
                             .relative()
@@ -1055,7 +1062,6 @@ impl MediaShackApp {
                                         .gap(px(2.0))
                                         .children(common_flag_options.into_iter().enumerate().map(|(idx, (lbl, flg))| {
                                             let on = current_flags_str.contains(flg);
-                                            let tab_opt = tab_for_cflg.clone();
                                             let flg_s = flg.to_string();
                                             div()
                                                 .id(SharedString::from(format!("cflg-opt-{idx}")))
@@ -1072,15 +1078,17 @@ impl MediaShackApp {
                                                 .hover(|s| s.bg(Palette::hover_bg()))
                                                 .on_click(cx.listener(move |this, _, window, cx| {
                                                     this.transcode.custom_flags_menu_open = false;
-                                                    let mut next = tab_opt.clone();
                                                     let cur = this.transcode.custom_flags_input.read(cx).value().to_string();
                                                     let updated = toggle_flag_snippet(Some(&cur), &flg_s);
+                                                    this.transcode.syncing_setup_controls = true;
                                                     this.transcode.custom_flags_input.update(cx, |s, cx| {
                                                         s.set_value(updated.clone().unwrap_or_default(), window, cx);
                                                     });
-                                                    next.recipe.custom_flags = updated;
-                                                    this.update_active_tab_async(next, cx);
-                                                    cx.notify();
+                                                    this.transcode.syncing_setup_controls = false;
+                                                    this.mutate_active_tab_async(false, cx, |next| {
+                                                        next.recipe.custom_flags = updated;
+                                                        next.recipe.preset_name = None;
+                                                    });
                                                 }))
                                                 .child(
                                                     div()
@@ -1125,13 +1133,6 @@ impl MediaShackApp {
             // Gated Video & Compatibility (applies to all queued jobs & saved presets)
             .child({
                 let ov = recipe.compat_overrides.clone();
-                let tab_force = tab.clone();
-                let tab_deint = tab.clone();
-                let tab_pix = tab.clone();
-                let tab_hdr = tab.clone();
-                let tab_aac = tab.clone();
-                let tab_sub = tab.clone();
-                let tab_omit = tab.clone();
                 let hdr_mode: &str = if ov.tonemap_hdr_to_sdr {
                     "sdr"
                 } else if ov.allow_hdr_encode {
@@ -1140,6 +1141,8 @@ impl MediaShackApp {
                     "gate"
                 };
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .gap(px(5.0))
@@ -1157,19 +1160,25 @@ impl MediaShackApp {
                     .child(
                         div()
                             .id("toggle-compat-force-override")
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(10.0))
                             .pt(px(2.0))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                let mut next = tab_force.clone();
-                                next.recipe.compat_overrides.force_override_gates =
-                                    !next.recipe.compat_overrides.force_override_gates;
-                                this.update_active_tab_async(next, cx);
+                                this.mutate_active_tab_async(false, cx, |next| {
+                                    next.recipe.compat_overrides.force_override_gates =
+                                        !next.recipe.compat_overrides.force_override_gates;
+                                    next.recipe.preset_name = None;
+                                });
                             }))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .child(
@@ -1191,19 +1200,25 @@ impl MediaShackApp {
                     .child(
                         div()
                             .id("toggle-compat-deinterlace")
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(10.0))
                             .pt(px(2.0))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                let mut next = tab_deint.clone();
-                                next.recipe.compat_overrides.allow_deinterlace =
-                                    !next.recipe.compat_overrides.allow_deinterlace;
-                                this.update_active_tab_async(next, cx);
+                                this.mutate_active_tab_async(false, cx, |next| {
+                                    next.recipe.compat_overrides.allow_deinterlace =
+                                        !next.recipe.compat_overrides.allow_deinterlace;
+                                    next.recipe.preset_name = None;
+                                });
                             }))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .child(
@@ -1225,19 +1240,25 @@ impl MediaShackApp {
                     .child(
                         div()
                             .id("toggle-compat-pixfmt")
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(10.0))
                             .pt(px(2.0))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                let mut next = tab_pix.clone();
-                                next.recipe.compat_overrides.allow_pix_fmt_convert =
-                                    !next.recipe.compat_overrides.allow_pix_fmt_convert;
-                                this.update_active_tab_async(next, cx);
+                                this.mutate_active_tab_async(false, cx, |next| {
+                                    next.recipe.compat_overrides.allow_pix_fmt_convert =
+                                        !next.recipe.compat_overrides.allow_pix_fmt_convert;
+                                    next.recipe.preset_name = None;
+                                });
                             }))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .child(
@@ -1285,7 +1306,6 @@ impl MediaShackApp {
                                         .into_iter()
                                         .map(|(key, lbl)| {
                                             let on = hdr_mode == key;
-                                            let tab_h = tab_hdr.clone();
                                             div()
                                                 .id(SharedString::from(format!("compat-hdr-{key}")))
                                                 .flex_1()
@@ -1306,12 +1326,13 @@ impl MediaShackApp {
                                                     Palette::muted()
                                                 })
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    let mut next = tab_h.clone();
-                                                    next.recipe.compat_overrides.tonemap_hdr_to_sdr =
-                                                        key == "sdr";
-                                                    next.recipe.compat_overrides.allow_hdr_encode =
-                                                        key == "hdr";
-                                                    this.update_active_tab_async(next, cx);
+                                                    this.mutate_active_tab_async(false, cx, |next| {
+                                                        next.recipe.compat_overrides.tonemap_hdr_to_sdr =
+                                                            key == "sdr";
+                                                        next.recipe.compat_overrides.allow_hdr_encode =
+                                                            key == "hdr";
+                                                        next.recipe.preset_name = None;
+                                                    });
                                                 }))
                                                 .child(lbl)
                                         }),
@@ -1322,19 +1343,25 @@ impl MediaShackApp {
                         d.child(
                             div()
                                 .id("toggle-compat-mp4-aac")
+                                .w_full()
+                                .min_w_0()
                                 .flex()
                                 .items_center()
                                 .justify_between()
+                                .gap(px(10.0))
                                 .pt(px(2.0))
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    let mut next = tab_aac.clone();
-                                    next.recipe.compat_overrides.allow_mp4_audio_aac_fallback =
-                                        !next.recipe.compat_overrides.allow_mp4_audio_aac_fallback;
-                                    this.update_active_tab_async(next, cx);
+                                    this.mutate_active_tab_async(false, cx, |next| {
+                                        next.recipe.compat_overrides.allow_mp4_audio_aac_fallback =
+                                            !next.recipe.compat_overrides.allow_mp4_audio_aac_fallback;
+                                        next.recipe.preset_name = None;
+                                    });
                                 }))
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(Palette::text())
@@ -1345,19 +1372,25 @@ impl MediaShackApp {
                         .child(
                             div()
                                 .id("toggle-compat-mp4-sub")
+                                .w_full()
+                                .min_w_0()
                                 .flex()
                                 .items_center()
                                 .justify_between()
+                                .gap(px(10.0))
                                 .pt(px(2.0))
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    let mut next = tab_sub.clone();
-                                    next.recipe.compat_overrides.allow_mp4_sub_mov_text_fallback =
-                                        !next.recipe.compat_overrides.allow_mp4_sub_mov_text_fallback;
-                                    this.update_active_tab_async(next, cx);
+                                    this.mutate_active_tab_async(false, cx, |next| {
+                                        next.recipe.compat_overrides.allow_mp4_sub_mov_text_fallback =
+                                            !next.recipe.compat_overrides.allow_mp4_sub_mov_text_fallback;
+                                        next.recipe.preset_name = None;
+                                    });
                                 }))
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(Palette::text())
@@ -1368,19 +1401,25 @@ impl MediaShackApp {
                         .child(
                             div()
                                 .id("toggle-compat-mp4-omit")
+                                .w_full()
+                                .min_w_0()
                                 .flex()
                                 .items_center()
                                 .justify_between()
+                                .gap(px(10.0))
                                 .pt(px(2.0))
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    let mut next = tab_omit.clone();
-                                    next.recipe.compat_overrides.omit_incompatible_tracks =
-                                        !next.recipe.compat_overrides.omit_incompatible_tracks;
-                                    this.update_active_tab_async(next, cx);
+                                    this.mutate_active_tab_async(false, cx, |next| {
+                                        next.recipe.compat_overrides.omit_incompatible_tracks =
+                                            !next.recipe.compat_overrides.omit_incompatible_tracks;
+                                        next.recipe.preset_name = None;
+                                    });
                                 }))
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(Palette::text())

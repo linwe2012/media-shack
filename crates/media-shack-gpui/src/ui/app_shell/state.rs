@@ -14,7 +14,6 @@ use gpui_kit::component::input::InputState;
 use gpui_kit::{Entity, FocusHandle, RenderImage, ScrollHandle, Task, UniformListScrollHandle};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::ui) enum SidebarTab {
@@ -272,10 +271,9 @@ pub(in crate::ui) struct TranscodeState {
     pub(in crate::ui) scroll_handle: UniformListScrollHandle,
     pub(in crate::ui) gallery_scroll_handle: UniformListScrollHandle,
     pub(in crate::ui) crf_slider: Entity<MediaSlider>,
-    pub(in crate::ui) tab_commit_seq: u64,
-    pub(in crate::ui) pending_tab_update: Option<(String, QueueTab)>,
-    pub(in crate::ui) tab_writer_active: bool,
-    pub(in crate::ui) tab_writer_debounce_until: Option<Instant>,
+    pub(in crate::ui) tab_setup_sync: super::tab_setup_sync::TabSetupSync,
+    pub(in crate::ui) syncing_setup_controls: bool,
+    pub(in crate::ui) setup_inputs_queue_id: String,
     pub(in crate::ui) tune_menu_open: bool,
     pub(in crate::ui) aq_menu_open: bool,
     pub(in crate::ui) custom_flags_menu_open: bool,

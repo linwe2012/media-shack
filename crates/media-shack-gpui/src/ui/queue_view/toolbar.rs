@@ -2106,17 +2106,9 @@ impl MediaShackApp {
                                     .when(!active, |b| b.hover(|s| s.bg(Palette::hover_bg())))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.queue_ui.priority_menu_open = false;
-                                        if let Some(mut tab) = this.active_tab().cloned() {
-                                            tab.priority = prio;
-                                            match this.backend.update_queue_tab(&tab) {
-                                                Ok(_) => {
-                                                    this.invalidate_pending_tab_update(Some(&tab.id));
-                                                    this.reload_meta_only(cx);
-                                                }
-                                                Err(e) => this.set_error(e),
-                                            }
-                                        }
-                                        cx.notify();
+                                        this.mutate_active_tab_async(false, cx, |next| {
+                                            next.priority = prio;
+                                        });
                                     }))
                                     .child(lbl)
                                     .when(active, |b| {

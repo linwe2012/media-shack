@@ -2005,10 +2005,9 @@ impl MediaShackApp {
             return;
         };
         tab.recipe = variant.recipe.clone();
-        if let Err(err) = self.backend.update_queue_tab(&tab) {
+        if let Err(err) = self.save_tab_sync_serialized(&tab) {
             self.set_error(err);
         } else {
-            self.invalidate_pending_tab_update(Some(&tab.id));
             self.set_status(format!(
                 "Applied \"{}\" recipe to \"{}\".",
                 variant.label, tab.name

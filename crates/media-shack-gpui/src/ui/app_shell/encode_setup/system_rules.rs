@@ -200,9 +200,7 @@ impl MediaShackApp {
             }
         );
 
-        let tab_rec = tab.clone();
-        let tab_awake = tab.clone();
-        let tab_decode = tab.clone();
+
 
         div()
             .flex()
@@ -325,16 +323,15 @@ impl MediaShackApp {
                                 )
                                 .child(seg_track().children(prios.into_iter().map(|(pr, lbl)| {
                                     let on = tab.priority == pr;
-                                    let tab_pr = tab.clone();
                                     seg_option(
                                         SharedString::from(format!("prio-{pr:?}")),
                                         lbl,
                                         on,
                                         true,
                                         cx.listener(move |this, _, _, cx| {
-                                            let mut next = tab_pr.clone();
-                                            next.priority = pr;
-                                            this.update_active_tab_async(next, cx);
+                                            this.mutate_active_tab_async(false, cx, |next| {
+                                                next.priority = pr;
+                                            });
                                         }),
                                     )
                                 })))
@@ -353,16 +350,15 @@ impl MediaShackApp {
                                 )
                                 .child(seg_track().children(err_policies.into_iter().map(|(ep, lbl)| {
                                     let on = tab.error_policy == ep;
-                                    let tab_ep = tab.clone();
                                     seg_option(
                                         SharedString::from(format!("errpol-{ep:?}")),
                                         lbl,
                                         on,
                                         true,
                                         cx.listener(move |this, _, _, cx| {
-                                            let mut next = tab_ep.clone();
-                                            next.error_policy = ep;
-                                            this.update_active_tab_async(next, cx);
+                                            this.mutate_active_tab_async(false, cx, |next| {
+                                                next.error_policy = ep;
+                                            });
                                         }),
                                     )
                                 })))
@@ -371,17 +367,22 @@ impl MediaShackApp {
                         .child(
                             div()
                                 .id("tog-recursive-import")
+                                .w_full()
+                                .min_w_0()
                                 .flex()
                                 .items_center()
                                 .justify_between()
+                                .gap(px(10.0))
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    let mut next = tab_rec.clone();
-                                    next.recursive_import = !next.recursive_import;
-                                    this.update_active_tab_async(next, cx);
+                                    this.mutate_active_tab_async(false, cx, |next| {
+                                        next.recursive_import = !next.recursive_import;
+                                    });
                                 }))
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .text_xs()
                                         .text_color(Palette::text())
                                         .child("Include nested subfolders"),
@@ -391,17 +392,22 @@ impl MediaShackApp {
                         .child(
                             div()
                                 .id("tog-keep-awake")
+                                .w_full()
+                                .min_w_0()
                                 .flex()
                                 .items_center()
                                 .justify_between()
+                                .gap(px(10.0))
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    let mut next = tab_awake.clone();
-                                    next.keep_awake = !next.keep_awake;
-                                    this.update_active_tab_async(next, cx);
+                                    this.mutate_active_tab_async(false, cx, |next| {
+                                        next.keep_awake = !next.keep_awake;
+                                    });
                                 }))
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .text_xs()
                                         .text_color(Palette::text())
                                         .child("Keep computer awake"),
@@ -411,17 +417,22 @@ impl MediaShackApp {
                         .child(
                             div()
                                 .id("tog-full-decode")
+                                .w_full()
+                                .min_w_0()
                                 .flex()
                                 .items_center()
                                 .justify_between()
+                                .gap(px(10.0))
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    let mut next = tab_decode.clone();
-                                    next.full_decode_verify = !next.full_decode_verify;
-                                    this.update_active_tab_async(next, cx);
+                                    this.mutate_active_tab_async(false, cx, |next| {
+                                        next.full_decode_verify = !next.full_decode_verify;
+                                    });
                                 }))
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .text_xs()
                                         .text_color(Palette::text())
                                         .child("Full A/V decode verify"),

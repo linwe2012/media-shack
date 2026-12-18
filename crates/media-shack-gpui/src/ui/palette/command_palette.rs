@@ -634,11 +634,7 @@ impl MediaShackApp {
             return;
         }
         self.persist_workspace_mode(qid.clone(), mode, cx);
-        if let Some((ref p_qid, ref mut p_tab)) = self.transcode.pending_tab_update {
-            if p_qid == &qid {
-                p_tab.tab_type = mode;
-            }
-        }
+        self.transcode.tab_setup_sync.update_tab_type(&qid, mode);
         if let Some(meta) = self.meta.as_mut() {
             if let Some(tab) = meta.queues.iter_mut().find(|q| q.id == qid) {
                 tab.tab_type = mode;

@@ -226,20 +226,7 @@ impl MediaShackApp {
                                     .map(|p| p.id.as_str())
                             }
                         };
-                        match this
-                            .backend
-                            .apply_profile_to_queue(&qid_cycle_profile, next_pid)
-                        {
-                            Ok(_) => {
-                                this.invalidate_pending_tab_update(Some(&qid_cycle_profile));
-                                this.reload_meta_only(cx);
-                                this.sync_active_tab_setup_controls(window, cx);
-                            }
-                            Err(e) => {
-                                this.set_error(e);
-                                cx.notify();
-                            }
-                        }
+                        this.apply_profile_serialized(&qid_cycle_profile, next_pid, window, cx);
                     }))
                     .child(
                         tab.profile_name

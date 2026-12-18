@@ -826,14 +826,14 @@ impl MediaShackApp {
         cx.notify();
         let backend = self.backend.clone();
         let (queue_id, cfg, root) = inputs.clone();
-        let sequence = self.transcode.tab_commit_seq;
+        let sequence = self.transcode.tab_setup_sync.current_seq();
         cx.spawn(async move |this, cx| {
             let result = cx.background_executor().spawn(async move {
                 backend.check_queue_preflight(&queue_id, Some(cfg), root)
             }).await;
             let _ = this.update(cx, |app, cx| {
                 app.transcode.preflight_in_flight = false;
-                if app.transcode.tab_commit_seq != sequence
+                if app.transcode.tab_setup_sync.current_seq() != sequence
                     || app.current_preflight_inputs(cx).as_ref() != Some(&inputs)
                 {
                     cx.notify();

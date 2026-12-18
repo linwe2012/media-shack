@@ -22,20 +22,10 @@ impl MediaShackApp {
             CleanupPolicy::KeepOriginals => "Keeps source files untouched on disk",
         };
 
-        let tab_min_sav_tog = tab.clone();
-        let tab_pct_dec = tab.clone();
-        let tab_pct_inc = tab.clone();
-        let tab_mb_dec = tab.clone();
-        let tab_mb_inc = tab.clone();
-        let tab_sav_50 = tab.clone();
-        let tab_sav_5 = tab.clone();
-        let tab_ea_tog = tab.clone();
-        let tab_ea_chk_dec = tab.clone();
-        let tab_ea_chk_inc = tab.clone();
-        let tab_ea_min_dec = tab.clone();
-        let tab_ea_min_inc = tab.clone();
-
         div()
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .gap(px(8.0))
@@ -76,7 +66,6 @@ impl MediaShackApp {
                         )
                         .children(policies.into_iter().map(|(pol, lbl)| {
                             let on = tab.cleanup_policy == pol;
-                            let tab_p = tab.clone();
                             div()
                                 .id(SharedString::from(format!("clean-{pol:?}")))
                                 .px(px(8.0))
@@ -101,9 +90,9 @@ impl MediaShackApp {
                                     Palette::muted()
                                 })
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    let mut next = tab_p.clone();
-                                    next.cleanup_policy = pol;
-                                    this.update_active_tab_async(next, cx);
+                                    this.mutate_active_tab_async(false, cx, |next| {
+                                        next.cleanup_policy = pol;
+                                    });
                                 }))
                                 .child(lbl)
                         }))
@@ -124,17 +113,22 @@ impl MediaShackApp {
                     .child(
                         div()
                             .id("toggle-min-savings")
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(10.0))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                let mut next = tab_min_sav_tog.clone();
-                                next.min_savings_enabled = !next.min_savings_enabled;
-                                this.update_active_tab_async(next, cx);
+                                this.mutate_active_tab_async(false, cx, |next| {
+                                    next.min_savings_enabled = !next.min_savings_enabled;
+                                });
                             }))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .child(
@@ -181,11 +175,11 @@ impl MediaShackApp {
                                                 .text_color(Palette::text())
                                                 .on_click(cx.listener(
                                                     move |this, _, _, cx| {
-                                                        let mut next = tab_pct_dec.clone();
-                                                        next.min_savings_pct =
-                                                            (next.min_savings_pct - 1.0)
-                                                                .max(0.0);
-                                                        this.update_active_tab_async(next, cx);
+                                                        this.mutate_active_tab_async(false, cx, |next| {
+                                                            next.min_savings_pct =
+                                                                (next.min_savings_pct - 1.0)
+                                                                    .max(0.0);
+                                                        });
                                                     },
                                                 ))
                                                 .child("−"),
@@ -211,11 +205,11 @@ impl MediaShackApp {
                                                 .text_color(Palette::text())
                                                 .on_click(cx.listener(
                                                     move |this, _, _, cx| {
-                                                        let mut next = tab_pct_inc.clone();
-                                                        next.min_savings_pct =
-                                                            (next.min_savings_pct + 1.0)
-                                                                .min(95.0);
-                                                        this.update_active_tab_async(next, cx);
+                                                        this.mutate_active_tab_async(false, cx, |next| {
+                                                            next.min_savings_pct =
+                                                                (next.min_savings_pct + 1.0)
+                                                                    .min(95.0);
+                                                        });
                                                     },
                                                 ))
                                                 .child("+"),
@@ -239,11 +233,11 @@ impl MediaShackApp {
                                                 .text_color(Palette::text())
                                                 .on_click(cx.listener(
                                                     move |this, _, _, cx| {
-                                                        let mut next = tab_mb_dec.clone();
-                                                        next.min_savings_mb =
-                                                            (next.min_savings_mb - 5.0)
-                                                                .max(0.0);
-                                                        this.update_active_tab_async(next, cx);
+                                                        this.mutate_active_tab_async(false, cx, |next| {
+                                                            next.min_savings_mb =
+                                                                (next.min_savings_mb - 5.0)
+                                                                    .max(0.0);
+                                                        });
                                                     },
                                                 ))
                                                 .child("−"),
@@ -269,11 +263,11 @@ impl MediaShackApp {
                                                 .text_color(Palette::text())
                                                 .on_click(cx.listener(
                                                     move |this, _, _, cx| {
-                                                        let mut next = tab_mb_inc.clone();
-                                                        next.min_savings_mb =
-                                                            (next.min_savings_mb + 5.0)
-                                                                .min(50000.0);
-                                                        this.update_active_tab_async(next, cx);
+                                                        this.mutate_active_tab_async(false, cx, |next| {
+                                                            next.min_savings_mb =
+                                                                (next.min_savings_mb + 5.0)
+                                                                    .min(50000.0);
+                                                        });
                                                     },
                                                 ))
                                                 .child("+"),
@@ -314,11 +308,11 @@ impl MediaShackApp {
                                         Palette::muted()
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        let mut next = tab_sav_50.clone();
-                                        next.min_savings_enabled = true;
-                                        next.min_savings_pct = 5.0;
-                                        next.min_savings_mb = 50.0;
-                                        this.update_active_tab_async(next, cx);
+                                        this.mutate_active_tab_async(false, cx, |next| {
+                                            next.min_savings_enabled = true;
+                                            next.min_savings_pct = 5.0;
+                                            next.min_savings_mb = 50.0;
+                                        });
                                     }))
                                     .child("Preset: 5% & 50 MB")
                             })
@@ -350,11 +344,11 @@ impl MediaShackApp {
                                         Palette::muted()
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        let mut next = tab_sav_5.clone();
-                                        next.min_savings_enabled = true;
-                                        next.min_savings_pct = 5.0;
-                                        next.min_savings_mb = 5.0;
-                                        this.update_active_tab_async(next, cx);
+                                        this.mutate_active_tab_async(false, cx, |next| {
+                                            next.min_savings_enabled = true;
+                                            next.min_savings_pct = 5.0;
+                                            next.min_savings_mb = 5.0;
+                                        });
                                     }))
                                     .child("Preset: 5% & 5 MB")
                             }),
@@ -372,18 +366,23 @@ impl MediaShackApp {
                             .child(
                                 div()
                                     .id("toggle-early-abort")
+                                    .w_full()
+                                    .min_w_0()
                                     .flex()
                                     .items_center()
                                     .justify_between()
+                                    .gap(px(10.0))
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        let mut next = tab_ea_tog.clone();
-                                        next.output_config.early_abort_enabled =
-                                            !next.output_config.early_abort_enabled;
-                                        this.update_active_tab_async(next, cx);
+                                        this.mutate_active_tab_async(false, cx, |next| {
+                                            next.output_config.early_abort_enabled =
+                                                !next.output_config.early_abort_enabled;
+                                        });
                                     }))
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
                                             .flex()
                                             .flex_col()
                                             .child(
@@ -438,13 +437,13 @@ impl MediaShackApp {
                                                     .text_xs()
                                                     .text_color(Palette::text())
                                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                                        let mut next = tab_ea_chk_dec.clone();
-                                                        next.output_config.early_abort_check_pct = next
-                                                            .output_config
-                                                            .early_abort_check_pct
-                                                            .saturating_sub(5)
-                                                            .clamp(5, 90);
-                                                        this.update_active_tab_async(next, cx);
+                                                        this.mutate_active_tab_async(false, cx, |next| {
+                                                            next.output_config.early_abort_check_pct = next
+                                                                .output_config
+                                                                .early_abort_check_pct
+                                                                .saturating_sub(5)
+                                                                .clamp(5, 90);
+                                                        });
                                                     }))
                                                     .child("−"),
                                             )
@@ -471,13 +470,13 @@ impl MediaShackApp {
                                                     .text_xs()
                                                     .text_color(Palette::text())
                                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                                        let mut next = tab_ea_chk_inc.clone();
-                                                        next.output_config.early_abort_check_pct = next
-                                                            .output_config
-                                                            .early_abort_check_pct
-                                                            .saturating_add(5)
-                                                            .clamp(5, 90);
-                                                        this.update_active_tab_async(next, cx);
+                                                        this.mutate_active_tab_async(false, cx, |next| {
+                                                            next.output_config.early_abort_check_pct = next
+                                                                .output_config
+                                                                .early_abort_check_pct
+                                                                .saturating_add(5)
+                                                                .clamp(5, 90);
+                                                        });
                                                     }))
                                                     .child("+"),
                                             ),
@@ -506,13 +505,13 @@ impl MediaShackApp {
                                                     .text_xs()
                                                     .text_color(Palette::text())
                                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                                        let mut next = tab_ea_min_dec.clone();
-                                                        next.output_config.early_abort_min_savings_pct = next
-                                                            .output_config
-                                                            .early_abort_min_savings_pct
-                                                            .saturating_sub(5)
-                                                            .clamp(0, 95);
-                                                        this.update_active_tab_async(next, cx);
+                                                        this.mutate_active_tab_async(false, cx, |next| {
+                                                            next.output_config.early_abort_min_savings_pct = next
+                                                                .output_config
+                                                                .early_abort_min_savings_pct
+                                                                .saturating_sub(5)
+                                                                .clamp(0, 95);
+                                                        });
                                                     }))
                                                     .child("−"),
                                             )
@@ -539,13 +538,13 @@ impl MediaShackApp {
                                                     .text_xs()
                                                     .text_color(Palette::text())
                                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                                        let mut next = tab_ea_min_inc.clone();
-                                                        next.output_config.early_abort_min_savings_pct = next
-                                                            .output_config
-                                                            .early_abort_min_savings_pct
-                                                            .saturating_add(5)
-                                                            .clamp(0, 95);
-                                                        this.update_active_tab_async(next, cx);
+                                                        this.mutate_active_tab_async(false, cx, |next| {
+                                                            next.output_config.early_abort_min_savings_pct = next
+                                                                .output_config
+                                                                .early_abort_min_savings_pct
+                                                                .saturating_add(5)
+                                                                .clamp(0, 95);
+                                                        });
                                                     }))
                                                     .child("+"),
                                             ),

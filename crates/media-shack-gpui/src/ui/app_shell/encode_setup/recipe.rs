@@ -71,6 +71,9 @@ impl MediaShackApp {
         let help_tune = self.transcode.setup_help_open.contains("tune");
 
         div()
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .gap(px(10.0))
