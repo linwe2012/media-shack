@@ -1,19 +1,19 @@
 # Task Mode Handoff Guide (`task_mode.md`)
 
-This document is a quick-start operational guide for AI task agents working in `/Users/leon/src/math/ffmpeg-queue` (**Media Shack**). Read this alongside [AGENTS.md](./AGENTS.md) and [scripts/DEV_EXECUTOR.md](./scripts/DEV_EXECUTOR.md) before making edits or running commands.
+This document is a quick-start operational guide for sandboxed AI task agents working in `/Users/leon/src/math/ffmpeg-queue` (**Media Shack**). Read this alongside [AGENTS.md](./AGENTS.md) and [scripts/DEV_EXECUTOR.md](./scripts/DEV_EXECUTOR.md) before making edits or running commands.
 
 > **MANDATORY FIRST STEP — PULL AND MERGE BEFORE MAKING ANY CHANGES:**
 > Before editing any files, **always** fetch and pull/merge `origin/main` (via `.dev-executor/requests/<id>.req`: `CMD=git fetch origin` followed by `CMD=git merge --no-edit origin/main` or `CMD=git pull --no-edit origin main`). **NEVER ask the user whether to pull, sync, merge, commit, push, or release — ALWAYS do it automatically** and resolve any merge conflicts before making edits or cutting a release.
 >
-> **MANDATORY FINAL STEP — PUSH-FIRST RELEASE & CI-FAILURE CHECK:**
-> As soon as your code changes are written, **NEVER run `npm run check`, `npm run build`, `cargo build`, `cargo test`, or `git push` separately and NEVER ask whether to commit, push, or release**. Immediately enqueue a scoped release in `.dev-executor/requests/<id>.req`:
-> - **Normal release:** `CMD=release -m "<summary>" --files <your changed files>` (auto-compacts with other queued releases once remote CI finishes).
-> - **CI fix (auto-expedited):** `CMD=release --fix-ci -m "<summary>" --files <your changed files>` (cancels active local build & remote CI, runs isolated, pushes immediately).
-> - **Urgent bug fix (expedited):** `CMD=release --expedite -m "<summary>" --files <your changed files>` (cancels active local build & remote CI and pushes immediately).
+> **MANDATORY FINAL STEP — TOML RELEASE QUEUE & CI-FAILURE CHECK:**
+> As soon as your code changes are written, **NEVER run `npm run check`, `npm run build`, `cargo build`, `cargo test`, or `git push` separately and NEVER ask whether to commit, push, or release**. Immediately drop a TOML release manifest in **`.dev-executor/releases/<id>.toml`** (`CMD=release` in `.dev-executor/requests/` is no longer supported):
+> - **Normal release:** set `summary`, `model`, and `files = [...]` (auto-compacts with other queued releases once remote CI finishes).
+> - **CI fix (auto-expedited):** add `fix_ci = true` (cancels active local build & remote CI, runs isolated, pushes immediately).
+> - **Urgent bug fix (expedited):** add `expedite = true` (cancels active local build & remote CI, runs isolated, pushes immediately).
 >
-> **ALWAYS inspect `.dev-executor/responses/<id>.state` ~2s after submitting a `release`:** if it returns **`done id=<id> exit=75 ci_fix_assigned=1`**, read `.dev-executor/responses/<id>.log` — it contains a **previously failed remote CI run** assigned exclusively to you (45m lease). Check if your changes already fix it; if not, **fix the CI failure even if unrelated** and resubmit with `release --fix-ci`. If `.state` shows `running`, `queued ... waiting_for_ci=1`, or `exit=0`, you are done (fire-and-forget). Standalone `npm check`/`build`, `cargo build`/`test`, and `git push` are blocked unless prefixed with `@override`.
+> **ALWAYS inspect `.dev-executor/responses/<id>.state` ~2s after submitting a `.toml` release:** if it returns **`done id=<id> exit=75 ci_fix_assigned=1`**, read `.dev-executor/responses/<id>.log` — it contains a **previously failed remote CI run** assigned exclusively to you (45m lease). Check if your changes already fix it; if not, **fix the CI failure even if unrelated** and resubmit a new `.dev-executor/releases/<id>.toml` with `fix_ci = true`. If `.state` shows `running`, `queued ... waiting_for_ci=1`, or `exit=0`, you are done (fire-and-forget). Standalone `npm check`/`build`, `cargo build`/`test`, and `git push` are blocked unless prefixed with `@override`.
 >
-> **COMMIT CO-AUTHOR ATTRIBUTION (REQUIRED):** Always set `MODEL=<your model>` (e.g., `MODEL=Gemini <200291788+gemini-code-assist@users.noreply.github.com>`) in `.dev-executor/requests/<id>.req` — or pass `--model "<your model>"` to `release` (`CMD=release --model "Gemini <200291788+gemini-code-assist@users.noreply.github.com>" -m "<summary>" --files ...`). `dev-executor.sh` forwards `MODEL=` to `scripts/release.sh` and `git commit` so every commit automatically carries the `Co-authored-by:` trailer. For direct `git commit`, pass `-m "Co-authored-by: Gemini <200291788+gemini-code-assist@users.noreply.github.com>"`.
+> **COMMIT CO-AUTHOR ATTRIBUTION (REQUIRED):** Always set `model = "Gemini <200291788+gemini-code-assist@users.noreply.github.com>"` (or your agent's `Name <email>`) in `.dev-executor/releases/<id>.toml`, and `MODEL=...` in `.dev-executor/requests/<id>.req` when running `git commit`. `dev-executor.sh` forwards `model` / `MODEL=` to `scripts/release.sh` and `git commit` so every commit automatically carries the `Co-authored-by:` trailer.
 
 ---
 
@@ -27,8 +27,8 @@ Media Shack is a single Cargo workspace monorepo (`Cargo.toml` and `rust-toolcha
 | `src-tauri/` | Production Tauri 2 desktop app (`media-shack` + `video-recover` binaries) | Yes |
 | `ui/` | Svelte 5 (Runes mode) + TypeScript + Vite frontend for the Tauri app | Yes |
 | `crates/media-shack-gpui/` | Alpha native GPUI frontend (`media-shack-gpui`), excluded from `default-members` | Yes. GPUI packages ship for Apple Silicon and Windows x64. |
-| `scripts/dev-executor.sh` | Host-side allowlisted command runner for sandboxed agents | N/A |
-| `scripts/release.sh` | Local build, `/Applications/Media Shack.app` install, version bump, commit, tag, and push | N/A |
+| `scripts/dev-executor.sh` | Host-side allowlisted command runner & TOML release coordinator for sandboxed agents | N/A |
+| `scripts/release.sh` | Local build, `/Applications/Media Shack.app` + `Media Shack GPUI.app` install, version bump, commit, tag, and push | N/A |
 
 ### Key Implementation Conventions
 - **In-app updater version source**: `crates/media-shack-core/src/updater.rs` exposes `check_latest_release_for_version(current_version)`. Always pass `src-tauri`'s `env!("CARGO_PKG_VERSION")` (never `media-shack-core`'s version) so installed version checks stay accurate.
@@ -40,37 +40,79 @@ Media Shack is a single Cargo workspace monorepo (`Cargo.toml` and `rust-toolcha
 
 ## 2. Host-Side Dev Executor (`.dev-executor/`)
 
-Sandboxed agents run host commands (`cargo`, `npm`, `git`, `gh`, `dev-app`, `release`) via `.dev-executor/` (full allowlists and flags live in [scripts/DEV_EXECUTOR.md](./scripts/DEV_EXECUTOR.md)):
+Sandboxed agents run host commands (`cargo`, `npm`, `git`, `gh`, `dev-app`) and releases via `.dev-executor/` (full allowlists and flags live in [scripts/DEV_EXECUTOR.md](./scripts/DEV_EXECUTOR.md)):
 
 1. **Check liveness**: Verify `.dev-executor/heartbeat` is within ~10s (otherwise ask the user to run `./scripts/dev-executor.sh -a`).
-2. **Pick a queue** (write `<id>.req` with `ID=`, optional `MODEL=`, `CWD=`, `CMD=`):
-   - **`.dev-executor/readonly/<id>.req`** — concurrent read-only checks (`gh run list/view`, `git status/log/diff`, `df/du/ls`), runs in parallel with builds.
-   - **`.dev-executor/requests/<id>.req`** — sequential FIFO queue for writes, builds, `dev-app`, `release`, and ordered post-write reads.
+2. **Pick one of the four queues**:
+   - **`.dev-executor/releases/<id>.toml`** — dedicated **TOML release queue** (CI-gated, auto-compacting, supports `fix_ci = true` / `expedite = true` preemption). Always use this for releases; `CMD=release` in `requests/` is rejected.
+   - **`.dev-executor/readonly/<id>.req`** — concurrent read-only checks (`gh run list/view`, `git status/log/diff`, `df/du/ls`), runs in parallel with builds/releases.
+   - **`.dev-executor/requests/<id>.req`** — sequential FIFO queue for mutating commands (`git fetch/merge/pull/add/commit`, `cargo check/clippy`, `dev-app`) and ordered post-write reads.
    - **`.dev-executor/background/<id>.req`** — non-blocking GUI/dev apps (`AUTO_RESTART=1`, `CMD=stop` to terminate).
 3. **Read isolated output**: Poll `.dev-executor/responses/<id>.state` (`running` / `queued` / `done id=<id> exit=<code>`) and inspect `.dev-executor/responses/<id>.log`.
-4. **Constraints**: No shell metacharacters in `CMD=` (`;`, `|`, `&`, `` ` ``, `$(`, `>`, `<` — write `and` instead of `&` in messages; keep `<email>` in `MODEL=`, not `CMD=`). Default `CWD` is `src-tauri` for `cargo`, `.` otherwise.
+4. **Constraints for `.req` files**: No shell metacharacters in `CMD=` (`;`, `|`, `&`, `` ` ``, `$(`, `>`, `<` — keep `<email>` in `MODEL=`, not `CMD=`). Default `CWD` is `src-tauri` for `cargo`, `.` otherwise. (TOML `.dev-executor/releases/<id>.toml` files are parsed directly by Python `tomllib` into safe `argv` elements, so `summary` can safely contain `&`, quotes, etc.)
 
 ---
 
-## 3. Multi-Agent Releases, CI-Failure Handoff & Expedite
+## 3. Writing `.dev-executor/releases/<id>.toml` (Releases, CI-Failure Handoff & Expedite)
 
-1. **Always use unique IDs and scoped `--files`**: Omit version numbers (auto-incremented) and list only the files you changed so other agents' uncommitted work stays untouched:
-   ```text
-   ID=agentA-release-01
-   MODEL=Gemini <200291788+gemini-code-assist@users.noreply.github.com>
-   CWD=.
-   CMD=release -m "Add background poster caching" --files src-tauri/src/commands.rs ui/src/app.ts
-   ```
-2. **CI-gated compaction**: While remote GitHub Actions CI is running, `dev-executor.sh` defers new `release` (or `push-release`) requests without blocking non-release commands. Once remote CI finishes, all waiting releases compact into **one** commit, tag, and build (preempting any lagging local build).
+### TOML Schema & Fields
+
+Write a uniquely named `.toml` file to `.dev-executor/releases/<id>.toml`:
+
+```toml
+id = "agentA-release-01"          # optional; defaults to filename stem
+model = "Gemini <200291788+gemini-code-assist@users.noreply.github.com>" # required for agent commits
+summary = "Add background poster caching and fix queue status bar"       # required (unless local_only = true)
+files = [                          # changed files relative to repo root; omit or [] for full-tree release
+  "src-tauri/src/commands.rs",
+  "ui/src/app.ts",
+]
+```
+
+Optional boolean flags (all default to `false`):
+- `fix_ci = true` — **always use for CI fixes**; automatically expedited (cancels any active local release build and in-progress remote CI run, skips compacting unrelated queued releases, and pushes immediately).
+- `expedite = true` — use for urgent bug fixes / hotfixes when an in-flight release is corrupted (cancels active local build & remote CI, runs isolated, pushes immediately).
+- `now = true` — skips the remote-CI wait gate without canceling an active run.
+- `no_compact = true` — runs isolated without compacting other waiting `.toml` releases.
+- `relaunch = true` — relaunches installed macOS app bundles after the local build.
+- `install_dev_apps = true` — also refreshes `~/Applications/Media Shack Dev.app` and `Media Shack GPUI Dev.app`.
+- `local_only = true` — builds & installs locally without bumping version, committing, tagging, or pushing (`summary` optional).
+- `version = "0.7.0"` — optional explicit version override (rare; omit for automatic patch bump).
+
+### Examples
+
+**1. Standard scoped release (CI-gated, auto-compacts):**
+```toml
+# .dev-executor/releases/agentA-poster-cache-01.toml
+id = "agentA-poster-cache-01"
+model = "Gemini <200291788+gemini-code-assist@users.noreply.github.com>"
+summary = "Add background poster caching"
+files = [
+  "src-tauri/src/commands.rs",
+  "ui/src/app.ts",
+]
+```
+
+**2. Expedited CI fix (`fix_ci = true`):**
+```toml
+# .dev-executor/releases/agentA-fix-ci-01.toml
+id = "agentA-fix-ci-01"
+model = "Gemini <200291788+gemini-code-assist@users.noreply.github.com>"
+summary = "Fix Windows unused import warning in GPUI status bar"
+fix_ci = true
+files = [
+  "crates/media-shack-gpui/src/ui/status_bar.rs",
+]
+```
+
+### Multi-Agent Release Lifecycle
+1. **Always use unique filenames/IDs and scoped `files = [...]`**: Omit `version` (auto-incremented patch) and list only the files you changed so other agents' uncommitted work stays untouched.
+2. **CI-gated compaction**: While remote GitHub Actions CI is running, `dev-executor.sh` defers new `.dev-executor/releases/*.toml` manifests without blocking `.dev-executor/requests/` commands. Once remote CI finishes, all waiting releases compact into **one** commit, tag, and build (preempting any lagging local build).
 3. **Always check release output for failed CI (`exit=75 ci_fix_assigned=1`)**:
-   - Wait ~2 seconds after enqueueing a `release` and check `.dev-executor/responses/<id>.state`.
+   - Wait ~2 seconds after dropping `.dev-executor/releases/<id>.toml` and check `.dev-executor/responses/<id>.state`.
    - If it shows `running`, `queued ... waiting_for_ci=1`, or `exit=0`, stop there (fire-and-forget; don't poll CI unless the user asked).
-   - If it shows **`done id=<id> exit=75 ci_fix_assigned=1`**, read **`.dev-executor/responses/<id>.log`** — it contains the failing job and log tail from a previous remote CI failure, and grants you an **exclusive 45-minute fix claim** (other agents won't be alerted while you fix it). Fix the failure (even if unrelated to your task) and resubmit with **`release --fix-ci`**.
-4. **Expediting CI fixes and urgent bug fixes**:
-   - **`release --fix-ci -m "..." --files ...`** — **always use for CI fixes**; automatically expedited (cancels any active local release build and in-progress remote CI run, skips compacting unrelated queued releases, and pushes immediately).
-   - **`release --expedite -m "..." --files ...`** — use for urgent bug fixes / hotfixes when an in-flight release is corrupted (also cancels active local build & remote CI and runs isolated).
-   - **`release --now -m "..." --files ...`** — skips the remote-CI wait gate without canceling an active run.
-5. **Partition file ownership**: Avoid editing the same files simultaneously with another agent. Use `@override <cmd>` only when a standalone `npm`/`cargo`/`git push` is genuinely required.
+   - If it shows **`done id=<id> exit=75 ci_fix_assigned=1`**, read **`.dev-executor/responses/<id>.log`** — it contains the failing job and log tail from a previous remote CI failure, and grants you an **exclusive 45-minute fix claim** (other agents won't be alerted while you fix it). Fix the failure (even if unrelated to your task) and resubmit a new `.dev-executor/releases/<id>.toml` with **`fix_ci = true`**.
+4. **Partition file ownership**: Avoid editing the same files simultaneously with another agent. Use `@override <cmd>` in `.dev-executor/requests/` only when a standalone `npm`/`cargo`/`git push` is genuinely required.
 
 ---
 
@@ -84,9 +126,9 @@ Sandboxed agents run host commands (`cargo`, `npm`, `git`, `gh`, `dev-app`, `rel
 | Standalone build / test (only if explicitly needed) | `.dev-executor/requests/<id>.req`: `CMD=@override npm run build` or `CMD=@override cargo test --release ...` |
 | Launch / relaunch GPUI app (background) | `.dev-executor/background/gpui-dev.req`: `ID=gpui-dev` / `CWD=crates/media-shack-gpui` / `AUTO_RESTART=1` / `CMD=cargo run --release -p media-shack-gpui` |
 | Stop GPUI background app | `.dev-executor/background/gpui-dev.req`: `ID=gpui-dev` / `CMD=stop` |
-| Queue scoped release (CI-gated, auto-compacts) | `.dev-executor/requests/<id>.req`: `CWD=.` / `CMD=release -m "Concise summary" --files path/to/file1 path/to/file2` |
-| Push expedited CI fix (cancels active build & CI) | `.dev-executor/requests/<id>.req`: `CWD=.` / `CMD=release --fix-ci -m "Fix failing CI check" --files path/to/file1` |
-| Push expedited urgent bug fix (cancels active build & CI) | `.dev-executor/requests/<id>.req`: `CWD=.` / `CMD=release --expedite -m "Hotfix crash" --files path/to/file1` |
+| Queue scoped release (CI-gated, auto-compacts) | `.dev-executor/releases/<id>.toml`: `model = "..."`, `summary = "..."`, `files = [...]` |
+| Push expedited CI fix (cancels active build & CI) | `.dev-executor/releases/<id>.toml`: `fix_ci = true`, `model = "..."`, `summary = "..."`, `files = [...]` |
+| Push expedited urgent bug fix (cancels active build & CI) | `.dev-executor/releases/<id>.toml`: `expedite = true`, `model = "..."`, `summary = "..."`, `files = [...]` |
 | Wrap & launch dev app bundle (Tauri / GPUI) | `.dev-executor/requests/<id>.req`: `CWD=.` / `CMD=dev-app --release` or `CMD=dev-app --gpui --release` |
 
 ---

@@ -8,7 +8,7 @@
 >
 > **Rescan, relocation and replacement:** Read the [content and location contract](./docs/rescan-contract.md) before changing how jobs, scans or file actions resolve paths.
 
-> **Sandboxed / Task-Mode Agents Only:** If your shell cannot run `cargo`, `gh`, or `git push` directly on the host, read [`task_mode.md`](./task_mode.md) for the `.dev-executor` host-runner workflow and multi-agent coordination rules. If you already have direct host shell access (e.g., Antigravity or a local CLI agent), **skip `task_mode.md`** and run commands directly.
+> **Sandboxed / Task-Mode Agents Only:** If your shell cannot run `cargo`, `gh`, or `git push` directly on the host, read [`task_mode.md`](./task_mode.md) for the sandboxed host-runner workflow and multi-agent coordination rules. If you already have direct host shell access (e.g., Antigravity or a local CLI agent), **skip `task_mode.md`** and run commands directly.
 
 > **Before parity or deduplication changes:** check the [Intentional Design Differences registry](./UI_UX_GUIDELINES.md#intentional-design-differences-parity-exceptions). Preserve approved presentation differences while reusing behavioral logic and shared primitives.
 
@@ -17,7 +17,7 @@
 - **Supported Targets:** macOS (`aarch64-apple-darwin`, `x86_64-apple-darwin`) and Windows (`x86_64-pc-windows-msvc`).
 - **Window Chrome:** Cross-platform Chrome-style overlay titlebar via `tauri-plugin-decorum` (`titleBarStyle: Overlay` + `hiddenTitle: true` on macOS; frameless Snap Layout controls in `#window-controls-slot` on Windows).
 - **In-App Updates:** `crates/media-shack-core/src/updater.rs` (`check_latest_release_for_version`) queries GitHub Releases (`linwe2012/media-shack`), compares semver strictly against `src-tauri`'s `CARGO_PKG_VERSION`, skips drafts and prereleases, and downloads the matching `.dmg` / `-setup.exe` installer into `app_data_dir/updates/`.
-- **External Cargo Target Directory (macOS Local):** Local Rust build artifacts are stored outside the repo at `~/Library/Caches/media-shack/target` (via `CARGO_TARGET_DIR` in `scripts/release.sh`, `scripts/dev-executor.sh`, `.githooks/pre-commit`, and the gitignored local `.cargo/config.toml`) so the repository stays code-only and avoids bloating folder backups/snapshots. GitHub Actions CI does not use the gitignored `.cargo/config.toml` and continues building into `./target/`.
+- **External Cargo Target Directory (macOS Local):** Local Rust build artifacts are stored outside the repo at `~/Library/Caches/media-shack/target` (via `CARGO_TARGET_DIR` in `scripts/release.sh`, `.githooks/pre-commit`, and the gitignored local `.cargo/config.toml`) so the repository stays code-only and avoids bloating folder backups/snapshots. GitHub Actions CI does not use the gitignored `.cargo/config.toml` and continues building into `./target/`.
 
 ## Cross-Platform Rust & Compiler Warning Rules
 - Keep builds warning-free on **both** macOS and Windows:
@@ -59,13 +59,10 @@
 - Push and tag the cumulative candidate first, then run the local release build and tests alongside GitHub CI on the **same combined commit**, not as a pre-tag gate. Verify the version follows the rule above, confirm the commit and check for competing publication jobs before tagging or publishing. Record which local and CI checks actually ran.
 - If `origin/main` advances, fetch it, reconcile changes, and re-verify the integrated commit before pushing. Recheck the release target and active runs before any release step.
 - **Commit Co-Author Attribution (required):** Every agent-authored commit must identify which agent/model made the change using a standard `Co-authored-by:` trailer in the commit message (e.g., `Co-authored-by: Gemini <200291788+gemini-code-assist@users.noreply.github.com>`, `Co-authored-by: claude opus <claude-opus@users.noreply.github.com>`, `Co-authored-by: codex <codex@users.noreply.github.com>`).
-  - Via `.dev-executor`: set `MODEL=<model>` in your `.req` file (e.g., `MODEL=Gemini <200291788+gemini-code-assist@users.noreply.github.com>`) or pass `--model "<model>"` to `release` (`release --model "Gemini <200291788+gemini-code-assist@users.noreply.github.com>" -m "<summary>" --files ...`). `scripts/dev-executor.sh` forwards `MODEL=` to `scripts/release.sh` (and appends the trailer to `git commit` calls), and `scripts/release.sh` preserves explicit `Name <email>` values verbatim or otherwise appends `Co-authored-by: <model> <<slug>@users.noreply.github.com>`.
+  - Via `scripts/release.sh`: pass `--model "<model>"` (e.g., `./scripts/release.sh --model "Gemini <200291788+gemini-code-assist@users.noreply.github.com>" -m "<summary>" --files ...`). `scripts/release.sh` preserves explicit `Name <email>` values verbatim or otherwise appends `Co-authored-by: <model> <<slug>@users.noreply.github.com>`.
   - For direct `git commit`: pass a trailer paragraph (`git commit -m "<summary>" -m "Co-authored-by: Gemini <200291788+gemini-code-assist@users.noreply.github.com>"`).
 
-## Host-Side Dev Executor & Release Watcher
-- **Sandboxed agents only:** If `cargo` or `gh` is unavailable in your shell, use the host-side allowlisted executor (`scripts/dev-executor.sh`, or `./scripts/dev-executor.sh -a` to also allow `release`). See `task_mode.md` and `scripts/DEV_EXECUTOR.md` for the multi-agent queue directories (`.dev-executor/requests/<id>.req`, `.dev-executor/readonly/<id>.req`, `.dev-executor/background/<id>.req` → `.dev-executor/responses/<id>.{state,log}`).
-- **Launching / relaunching the GPUI app (preferred pattern):**
-  - Via `.dev-executor` (sandboxed agents): write `.dev-executor/background/gpui-dev.req` with `ID=gpui-dev`, `CWD=crates/media-shack-gpui`, `AUTO_RESTART=1`, and `CMD=cargo run --release -p media-shack-gpui`. Re-submitting the same `ID=gpui-dev` cleanly replaces the previous window; check `.dev-executor/responses/gpui-dev.state` (`running id=gpui-dev pid=...`) and `.dev-executor/responses/gpui-dev.log` for `[media-shack-gpui] window ready`. `AUTO_RESTART=1` automatically restarts the app after a clean `exit 0` window close, while stopping cleanly on compile errors or panics so it never spins in a crash loop. Send `CMD=stop` with `ID=gpui-dev` to stop it.
-  - Directly on host: run `cargo run --release -p media-shack-gpui` from `crates/media-shack-gpui` (or repo root).
+## Local Launch & Release Scripts
+- **Cutting a release directly on host:** Run `./scripts/release.sh --model "<your model>" -m "<summary>" --files <changed files>` (commits, tags, pushes immediately to trigger CI, then builds & installs both `Media Shack.app` and `Media Shack GPUI.app`).
+- **Launching the GPUI app directly on host:** Run `cargo run --release -p media-shack-gpui` from `crates/media-shack-gpui` (or repo root).
 - **Standalone release watcher (optional):** Write release notes to `.release-trigger` if `scripts/release-watch.sh` is running separately (logs to `.release-watch.log`).
-

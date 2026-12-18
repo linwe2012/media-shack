@@ -176,7 +176,7 @@ cleanup_release() {
     for cid in "${COMPACTED_REQ_IDS[@]}"; do
       {
         echo "REQUEST_ID=$cid"
-        echo "QUEUE=sequential"
+        echo "QUEUE=releases"
         echo "COMPACTED_INTO=${TAG:-release}"
         echo "FINISHED_AT=$finished_at"
         echo "--- OUTPUT ---"
@@ -199,170 +199,115 @@ cleanup_release() {
 }
 trap cleanup_release INT TERM EXIT
 
-# Compact any additional queued `release` requests in .dev-executor/requests/ into this
-# single release run, stacking their release notes and merging --files scopes.
+# Compact any additional queued TOML release manifests in .dev-executor/releases/ into this
+# single release run, stacking their summaries and merging files scopes & models.
 TAG_NOTES="$RELEASE_NOTES"
-if [[ "$LOCAL_ONLY" == false && "$COMPACT_QUEUE" == true && -z "$NEW_VERSION" && -d "$ROOT_DIR/.dev-executor/requests" ]]; then
-  COMPACT_JSON="$(node -e '
-    const fs = require("fs");
-    const path = require("path");
+if [[ "$LOCAL_ONLY" == false && "$COMPACT_QUEUE" == true && -z "$NEW_VERSION" && -d "$ROOT_DIR/.dev-executor/releases" ]]; then
+  COMPACT_JSON="$(python3 -c '
+import json, os, re, sys, tomllib
+from pathlib import Path
 
-    const rootDir = process.argv[1];
-    const baseNotes = process.argv[2];
-    const baseRelaunch = process.argv[3] === "true";
-    const baseInstallDev = process.argv[4] === "true";
-    const baseScoped = process.argv.slice(5);
+root_dir = Path(sys.argv[1])
+base_notes = sys.argv[2]
+base_relaunch = sys.argv[3] == "true"
+base_install_dev = sys.argv[4] == "true"
+base_scoped = sys.argv[5:]
 
-    const reqDir = path.join(rootDir, ".dev-executor/requests");
-    const respDir = path.join(rootDir, ".dev-executor/responses");
+rel_dir = root_dir / ".dev-executor" / "releases"
+resp_dir = root_dir / ".dev-executor" / "responses"
 
-    function tokenize(line) {
-      const out = [];
-      let cur = "";
-      let quote = null;
-      let esc = false;
-      for (let i = 0; i < line.length; i++) {
-        const ch = line[i];
-        if (esc) { cur += ch; esc = false; continue; }
-        if (ch === "\\" && quote !== "\x27") { esc = true; continue; }
-        if (quote) {
-          if (ch === quote) quote = null;
-          else cur += ch;
-          continue;
-        }
-        if (ch === "\"" || ch === "\x27") { quote = ch; continue; }
-        if (/\s/.test(ch)) {
-          if (cur.length) { out.push(cur); cur = ""; }
-          continue;
-        }
-        cur += ch;
-      }
-      if (cur.length) out.push(cur);
-      return out;
-    }
+def sanitize_id(raw, fallback):
+    clean = re.sub(r"[^A-Za-z0-9._-]", "_", raw).strip("_")
+    if not clean:
+        clean = re.sub(r"[^A-Za-z0-9._-]", "_", fallback).strip("_")
+    return clean or "release"
 
-    function extractCommand(text) {
-      const lines = text.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
-      for (const l of lines) {
-        if (l.startsWith("COMMAND=")) return l.slice(8).trim();
-        if (l.startsWith("CMD=")) return l.slice(4).trim();
-      }
-      for (const l of lines) {
-        if (/^[A-Z0-9_]+=/.test(l)) continue;
-        return l;
-      }
-      return "";
-    }
+entries = sorted(rel_dir.glob("*.toml"), key=lambda p: (p.stat().st_mtime, p.name))
+compacted_ids = []
+stacked_notes = [base_notes]
+relaunch = base_relaunch
+install_dev = base_install_dev
+unscoped = len(base_scoped) == 0
+merged_files = list(dict.fromkeys(base_scoped))
+merged_models = []
 
-    function extractModel(text) {
-      const lines = text.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
-      for (const l of lines) {
-        if (l.startsWith("MODEL=")) return l.slice(6).trim();
-      }
-      return "";
-    }
+for full in entries:
+    try:
+        data = tomllib.loads(full.read_bytes().decode("utf-8"))
+    except Exception:
+        continue
+    if not isinstance(data, dict):
+        continue
+    if data.get("local_only") or data.get("no_compact") or data.get("fix_ci") or data.get("expedite"):
+        continue
+    version = str(data.get("version") or "").strip()
+    summary = str(data.get("summary") or "").strip()
+    if version or not summary:
+        continue
+    raw_files = data.get("files", [])
+    if raw_files is None:
+        raw_files = []
+    if not isinstance(raw_files, list) or not all(isinstance(f, str) for f in raw_files):
+        continue
+    files = [f.strip() for f in raw_files if f.strip()]
+    try:
+        full.unlink()
+    except Exception:
+        continue
+    raw_id = str(data.get("id") or "").strip()
+    req_id = sanitize_id(raw_id, full.stem)
+    compacted_ids.append(req_id)
+    try:
+        resp_dir.mkdir(parents=True, exist_ok=True)
+        (resp_dir / f"{req_id}.state").write_text(f"running id={req_id} compacted=1\n", encoding="utf-8")
+    except Exception:
+        pass
+    if summary not in stacked_notes:
+        stacked_notes.append(summary)
+    if data.get("relaunch") is True:
+        relaunch = True
+    if data.get("install_dev_apps") is True:
+        install_dev = True
+    model = str(data.get("model") or "").strip()
+    if model and model not in merged_models:
+        merged_models.append(model)
+    if len(files) == 0:
+        unscoped = True
+    else:
+        for f in files:
+            if f not in merged_files:
+                merged_files.append(f)
 
-    function parseReleaseArgs(tokens) {
-      if (!tokens.length) return null;
-      if (tokens[0] === "@override") tokens = tokens.slice(1);
-      if (!tokens.length) return null;
-      const bin = tokens[0];
-      const isRelease = bin === "release" || bin === "push-release" || bin === "./scripts/release.sh" || bin === "scripts/release.sh" || bin.endsWith("/scripts/release.sh");
-      if (!isRelease) return null;
-      let notes = "";
-      let version = "";
-      let localOnly = false;
-      let noCompact = false;
-      let relaunch = false;
-      let installDev = false;
-      const files = [];
-      const models = [];
-      for (let i = 1; i < tokens.length; i++) {
-        const t = tokens[i];
-        if (t === "-m" || t === "--notes") { notes = tokens[++i] || ""; }
-        else if (t === "--local" || t === "--install-only") { localOnly = true; }
-        else if (t === "--no-compact" || t === "--fix-ci" || t === "--expedite") { noCompact = true; }
-        else if (t === "--now" || t === "--immediate") { /* handled by dev-executor CI gate */ }
-        else if (t === "--relaunch") { relaunch = true; }
-        else if (t === "--install-dev-apps") { installDev = true; }
-        else if (t === "--skip-dev-apps") { installDev = false; }
-        else if (t === "--model" || t === "--co-author") { if (tokens[i + 1]) models.push(tokens[++i]); }
-        else if (t === "--file") { if (tokens[i + 1]) files.push(tokens[++i]); }
-        else if (t === "--files") {
-          while (i + 1 < tokens.length && !tokens[i + 1].startsWith("-")) {
-            files.push(tokens[++i]);
-          }
-        } else if (!t.startsWith("-")) {
-          if (!version && /^v?[0-9]+\.[0-9]+\.[0-9]+$/.test(t)) version = t;
-          else if (!notes) notes = t;
-        }
-      }
-      notes = notes.trim();
-      if (localOnly || noCompact || version || !notes) return null;
-      return { notes, relaunch, installDev, files, models };
-    }
+print(json.dumps({
+    "compactedIds": compacted_ids,
+    "summary": "; ".join(stacked_notes),
+    "tagNotes": "\n".join(f"- {n}" for n in stacked_notes) if len(stacked_notes) > 1 else stacked_notes[0],
+    "relaunch": relaunch,
+    "installDev": install_dev,
+    "scopedFiles": [] if unscoped else merged_files,
+    "models": merged_models,
+}))
+' "$ROOT_DIR" "$RELEASE_NOTES" "$RELAUNCH" "$INSTALL_DEV_APPS" ${SCOPED_FILES[@]+"${SCOPED_FILES[@]}"})"
 
-    const entries = fs.readdirSync(reqDir).filter((f) => f.endsWith(".req")).sort();
-    const compactedIds = [];
-    const stackedNotes = [baseNotes];
-    let relaunch = baseRelaunch;
-    let installDev = baseInstallDev;
-    let unscoped = baseScoped.length === 0;
-    const mergedFiles = new Set(baseScoped);
-    const mergedModels = new Set();
-
-    for (const fname of entries) {
-      const full = path.join(reqDir, fname);
-      let raw;
-      try { raw = fs.readFileSync(full, "utf8"); } catch { continue; }
-      const cmd = extractCommand(raw);
-      if (!cmd) continue;
-      const parsed = parseReleaseArgs(tokenize(cmd));
-      if (!parsed) continue;
-      try { fs.unlinkSync(full); } catch { continue; }
-      const reqId = fname.slice(0, -4);
-      compactedIds.push(reqId);
-      try {
-        fs.mkdirSync(respDir, { recursive: true });
-        fs.writeFileSync(path.join(respDir, `${reqId}.state`), `running id=${reqId} compacted=1\n`);
-      } catch {}
-      if (!stackedNotes.includes(parsed.notes)) stackedNotes.push(parsed.notes);
-      if (parsed.relaunch) relaunch = true;
-      if (parsed.installDev) installDev = true;
-      const reqModel = extractModel(raw);
-      if (reqModel) mergedModels.add(reqModel);
-      for (const m of parsed.models) mergedModels.add(m);
-      if (parsed.files.length === 0) unscoped = true;
-      else for (const f of parsed.files) mergedFiles.add(f);
-    }
-
-    console.log(JSON.stringify({
-      compactedIds,
-      summary: stackedNotes.join("; "),
-      tagNotes: stackedNotes.length > 1 ? stackedNotes.map((n) => `- ${n}`).join("\n") : stackedNotes[0],
-      relaunch,
-      installDev,
-      scopedFiles: unscoped ? [] : Array.from(mergedFiles),
-      models: Array.from(mergedModels),
-    }));
-  ' "$ROOT_DIR" "$RELEASE_NOTES" "$RELAUNCH" "$INSTALL_DEV_APPS" ${SCOPED_FILES[@]+"${SCOPED_FILES[@]}"})"
-
-  COMPACTED_COUNT="$(printf '%s' "$COMPACT_JSON" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(d.compactedIds.length);')"
+  COMPACTED_COUNT="$(printf '%s' "$COMPACT_JSON" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["compactedIds"]))')"
   if (( COMPACTED_COUNT > 0 )); then
     while IFS= read -r cid; do
       [[ -n "$cid" ]] && COMPACTED_REQ_IDS+=("$cid")
-    done < <(printf '%s' "$COMPACT_JSON" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); for (const id of d.compactedIds) console.log(id);')
-    RELEASE_NOTES="$(printf '%s' "$COMPACT_JSON" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(d.summary);')"
-    TAG_NOTES="$(printf '%s' "$COMPACT_JSON" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(d.tagNotes);')"
-    RELAUNCH="$(printf '%s' "$COMPACT_JSON" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(d.relaunch ? "true" : "false");')"
-    INSTALL_DEV_APPS="$(printf '%s' "$COMPACT_JSON" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(d.installDev ? "true" : "false");')"
+    done < <(printf '%s' "$COMPACT_JSON" | python3 -c 'import json,sys
+for cid in json.load(sys.stdin)["compactedIds"]: print(cid)')
+    RELEASE_NOTES="$(printf '%s' "$COMPACT_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["summary"])')"
+    TAG_NOTES="$(printf '%s' "$COMPACT_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["tagNotes"])')"
+    RELAUNCH="$(printf '%s' "$COMPACT_JSON" | python3 -c 'import json,sys; print("true" if json.load(sys.stdin)["relaunch"] else "false")')"
+    INSTALL_DEV_APPS="$(printf '%s' "$COMPACT_JSON" | python3 -c 'import json,sys; print("true" if json.load(sys.stdin)["installDev"] else "false")')"
     SCOPED_FILES=()
     while IFS= read -r sf; do
       [[ -n "$sf" ]] && SCOPED_FILES+=("$sf")
-    done < <(printf '%s' "$COMPACT_JSON" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); for (const f of d.scopedFiles) console.log(f);')
+    done < <(printf '%s' "$COMPACT_JSON" | python3 -c 'import json,sys
+for f in json.load(sys.stdin)["scopedFiles"]: print(f)')
     while IFS= read -r cm; do
       [[ -n "$cm" ]] && CO_AUTHOR_MODELS+=("$cm")
-    done < <(printf '%s' "$COMPACT_JSON" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); for (const m of (d.models || [])) console.log(m);')
+    done < <(printf '%s' "$COMPACT_JSON" | python3 -c 'import json,sys
+for m in json.load(sys.stdin).get("models", []): print(m)')
     echo "Compacted ${COMPACTED_COUNT} queued release(s) into this release: ${COMPACTED_REQ_IDS[*]}"
   fi
 fi

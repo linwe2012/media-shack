@@ -1,26 +1,25 @@
 #!/usr/bin/env python3
-"""CI status watcher and release-gate coordinator for scripts/dev-executor.sh.
+"""CI status watcher and TOML release-gate coordinator for scripts/dev-executor.sh.
 
 Maintains `.dev-executor/ci-status.json` by polling GitHub Actions (`build.yml`)
-and decides for each queued release request whether to:
-  - dispatch   : run scripts/release.sh now (compacting any other waiting releases)
-  - defer      : keep the release .req in the queue while CI is running or a fix is in progress
-  - assign_fix : hand an unclaimed CI failure to this agent with an exclusive 45m claim lease
-
-Also supports:
-  - find-expedite-req : detect queued --expedite / --fix-ci release requests to preempt active builds
-  - cancel-active     : cancel in-progress GitHub Actions build.yml runs before an expedited push
-  - can-preempt-local : detect when remote CI for the currently-building release already finished
-                        and newer release requests are waiting in the queue
+and coordinates `.dev-executor/releases/<id>.toml` manifests:
+  - parse-release-toml    : validate & parse a release .toml manifest into JSON + release.sh argv
+  - release-argv          : emit NUL-delimited argv tokens for scripts/release.sh
+  - evaluate-release      : decide dispatch / defer / assign_fix / invalid for a .toml manifest
+  - find-expedite-release : detect queued fix_ci / expedite .toml releases to preempt active builds
+  - cancel-active         : cancel in-progress GitHub Actions build.yml runs before an expedited push
+  - can-preempt-local     : detect when remote CI for the currently-building release already finished
+                            and newer .toml releases are waiting in .dev-executor/releases/
 """
 
 import argparse
 import json
 import os
-import shlex
+import re
 import subprocess
 import sys
 import time
+import tomllib
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -32,6 +31,16 @@ FAILURE_LOG_MAX_BYTES = 4096
 
 IN_PROGRESS_STATUSES = {"queued", "in_progress", "waiting", "requested", "pending"}
 FAILED_CONCLUSIONS = {"failure", "timed_out"}
+
+BOOL_FIELDS = (
+    "fix_ci",
+    "expedite",
+    "now",
+    "no_compact",
+    "relaunch",
+    "install_dev_apps",
+    "local_only",
+)
 
 
 def atomic_write_json(path: Path, data: Dict[str, Any]) -> None:
@@ -51,74 +60,119 @@ def read_json(path: Path) -> Dict[str, Any]:
         return {}
 
 
-def parse_req_file(path: Path) -> Tuple[str, str, str]:
-    """Return (req_id, cmd, model) from a .req file."""
-    req_id = ""
-    cmd = ""
-    model = ""
+def sanitize_id(raw: str, fallback: str = "") -> str:
+    clean = re.sub(r"[^A-Za-z0-9._-]", "_", raw).strip("_")
+    if not clean:
+        clean = re.sub(r"[^A-Za-z0-9._-]", "_", fallback).strip("_")
+    if not clean:
+        clean = f"rel-{int(time.time())}"
+    return clean
+
+
+def parse_release_toml(path: Path) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Parse and validate a .dev-executor/releases/<id>.toml manifest."""
+    fallback_id = sanitize_id(path.stem)
     try:
-        raw = path.read_text(encoding="utf-8")
-    except Exception:
-        return "", "", ""
-    for line in raw.splitlines():
-        s = line.strip()
-        if not s or s.startswith("#"):
-            continue
-        if s.startswith("ID="):
-            req_id = s[3:].strip()
-        elif s.startswith("MODEL="):
-            model = s[6:].strip()
-        elif s.startswith("CMD="):
-            cmd = s[4:].strip()
-        elif s.startswith("COMMAND="):
-            cmd = s[8:].strip()
-        elif "=" in s and s.split("=", 1)[0].replace("_", "").isalnum() and s.split("=", 1)[0].isupper():
-            continue
-        elif not cmd:
-            cmd = s
-    if not req_id:
-        req_id = path.stem
-    return req_id, cmd, model
+        raw_bytes = path.read_bytes()
+    except Exception as exc:
+        return None, f"Failed to read release TOML '{path.name}': {exc}"
 
-
-def parse_release_cmd(cmd: str) -> Optional[Dict[str, Any]]:
-    """If cmd invokes release / push-release, return parsed flags; else None."""
-    if not cmd:
-        return None
     try:
-        tokens = shlex.split(cmd)
-    except ValueError:
-        return None
-    if not tokens:
-        return None
-    if tokens[0] == "@override":
-        tokens = tokens[1:]
-    if not tokens:
-        return None
-    bin_name = tokens[0]
-    if bin_name not in ("release", "push-release", "./scripts/release.sh", "scripts/release.sh") and not bin_name.endswith("/scripts/release.sh"):
-        return None
+        data = tomllib.loads(raw_bytes.decode("utf-8"))
+    except Exception as exc:
+        return None, f"Invalid TOML syntax in '{path.name}': {exc}"
 
-    flags = {
-        "local_only": False,
-        "fix_ci": False,
-        "expedite": False,
-        "now": False,
-        "no_compact": False,
+    if not isinstance(data, dict):
+        return None, f"Release TOML '{path.name}' must be a TOML table."
+
+    raw_id = data.get("id", "")
+    if raw_id is not None and not isinstance(raw_id, str):
+        return None, "Field 'id' must be a string."
+    req_id = sanitize_id(raw_id.strip() if isinstance(raw_id, str) else "", fallback_id)
+
+    raw_summary = data.get("summary", "")
+    if raw_summary is not None and not isinstance(raw_summary, str):
+        return None, "Field 'summary' must be a string."
+    summary = raw_summary.strip() if isinstance(raw_summary, str) else ""
+
+    raw_model = data.get("model", "")
+    if raw_model is not None and not isinstance(raw_model, str):
+        return None, "Field 'model' must be a string."
+    model = raw_model.strip() if isinstance(raw_model, str) else ""
+
+    raw_version = data.get("version", "")
+    if raw_version is not None and not isinstance(raw_version, str):
+        return None, "Field 'version' must be a string."
+    version = raw_version.strip().lstrip("v") if isinstance(raw_version, str) else ""
+
+    raw_files = data.get("files", [])
+    if raw_files is None:
+        raw_files = []
+    if not isinstance(raw_files, list) or not all(isinstance(f, str) for f in raw_files):
+        return None, "Field 'files' must be an array of file path strings."
+    files: List[str] = []
+    seen_files = set()
+    for f in raw_files:
+        f_clean = f.strip()
+        if f_clean and f_clean not in seen_files:
+            seen_files.add(f_clean)
+            files.append(f_clean)
+
+    flags: Dict[str, bool] = {}
+    for field in BOOL_FIELDS:
+        val = data.get(field, False)
+        if not isinstance(val, bool):
+            return None, f"Field '{field}' must be a boolean (true/false)."
+        flags[field] = val
+
+    if flags["fix_ci"]:
+        flags["expedite"] = True
+        flags["no_compact"] = True
+    elif flags["expedite"]:
+        flags["no_compact"] = True
+
+    if not flags["local_only"] and not summary:
+        return None, "Missing required non-empty 'summary' field in release TOML (required unless local_only = true)."
+
+    parsed: Dict[str, Any] = {
+        "req_id": req_id,
+        "summary": summary,
+        "model": model,
+        "version": version,
+        "files": files,
+        **flags,
     }
-    for tok in tokens[1:]:
-        if tok in ("--local", "--install-only"):
-            flags["local_only"] = True
-        elif tok == "--fix-ci":
-            flags["fix_ci"] = True
-            flags["expedite"] = True
-        elif tok == "--expedite":
-            flags["expedite"] = True
-        elif tok in ("--now", "--immediate"):
-            flags["now"] = True
-        elif tok == "--no-compact":
-            flags["no_compact"] = True
-    return flags
+    return parsed, None
+
+
+def build_release_argv(parsed: Dict[str, Any]) -> List[str]:
+    """Convert a parsed release TOML dict into scripts/release.sh CLI flags."""
+    argv: List[str] = []
+    if parsed.get("model"):
+        argv.extend(["--model", parsed["model"]])
+    if parsed.get("local_only"):
+        argv.append("--local")
+    if parsed.get("fix_ci"):
+        argv.append("--fix-ci")
+    elif parsed.get("expedite"):
+        argv.extend(["--expedite", "--no-compact"])
+    if parsed.get("now"):
+        argv.append("--now")
+    if parsed.get("no_compact") and "--no-compact" not in argv and "--fix-ci" not in argv:
+        argv.append("--no-compact")
+    if parsed.get("relaunch"):
+        argv.append("--relaunch")
+    if parsed.get("install_dev_apps"):
+        argv.append("--install-dev-apps")
+    if parsed.get("version"):
+        argv.append(parsed["version"])
+    if parsed.get("summary"):
+        argv.extend(["-m", parsed["summary"]])
+    files = parsed.get("files") or []
+    if files:
+        argv.append("--files")
+        argv.extend(files)
+    return argv
 
 
 def run_gh(args: List[str], cwd: Path) -> Tuple[int, str, str]:
@@ -344,7 +398,6 @@ def cmd_cancel_active(args: argparse.Namespace) -> int:
                     if c_rc == 0:
                         canceled.append(f"{rid}({r.get('headBranch') or ''})")
 
-    # Clear active_run_id in cached ci-status.json so the expedited push proceeds cleanly.
     state = read_json(status_path)
     if state:
         state["active_run_id"] = 0
@@ -360,9 +413,9 @@ def cmd_cancel_active(args: argparse.Namespace) -> int:
 
 def cmd_can_preempt_local(args: argparse.Namespace) -> int:
     """Exit 0 if the currently-building local release already finished remote CI
-    and there is at least one waiting release request in requests_dir."""
+    and there is at least one waiting non-local release manifest in releases_dir."""
     state_dir = Path(args.state_dir)
-    requests_dir = Path(args.requests_dir)
+    releases_dir = Path(args.releases_dir)
     status_path = state_dir / "ci-status.json"
     pushed_path = state_dir / "last-pushed-release.json"
 
@@ -375,7 +428,6 @@ def cmd_can_preempt_local(args: argparse.Namespace) -> int:
     if bool(pushed.get("local_failed", False)):
         return 1
 
-    # Only preempt once remote CI has actually completed for THIS pushed tag/commit.
     if str(state.get("status") or "") == "running":
         return 1
     latest_tag = str(state.get("latest_tag") or "")
@@ -386,30 +438,56 @@ def cmd_can_preempt_local(args: argparse.Namespace) -> int:
     if not ((pushed_sha and latest_sha == pushed_sha) or (pushed_tag and latest_tag == pushed_tag)):
         return 1
 
-    # Check whether there is at least one waiting release request in the queue.
-    if not requests_dir.is_dir():
+    if not releases_dir.is_dir():
         return 1
-    for p in sorted(requests_dir.glob("*.req"), key=lambda x: x.stat().st_mtime):
-        _, cmd, _ = parse_req_file(p)
-        parsed = parse_release_cmd(cmd)
-        if parsed is not None and not parsed["local_only"]:
+    for p in sorted(releases_dir.glob("*.toml"), key=lambda x: x.stat().st_mtime):
+        parsed, err = parse_release_toml(p)
+        if err is None and parsed is not None and not parsed["local_only"]:
             print(pushed_tag or pushed_sha[:7])
             return 0
     return 1
 
 
-def cmd_find_expedite_req(args: argparse.Namespace) -> int:
-    """Print the oldest queued --expedite / --fix-ci release .req path, or exit 1."""
-    requests_dir = Path(args.requests_dir)
-    if not requests_dir.is_dir():
+def cmd_find_expedite_release(args: argparse.Namespace) -> int:
+    """Print the oldest queued expedite / fix_ci release .toml path, or exit 1."""
+    releases_dir = Path(args.releases_dir)
+    if not releases_dir.is_dir():
         return 1
-    for p in sorted(requests_dir.glob("*.req"), key=lambda x: x.stat().st_mtime):
-        _, cmd, _ = parse_req_file(p)
-        parsed = parse_release_cmd(cmd)
-        if parsed is not None and not parsed["local_only"] and parsed["expedite"]:
+    for p in sorted(releases_dir.glob("*.toml"), key=lambda x: x.stat().st_mtime):
+        parsed, err = parse_release_toml(p)
+        if err is None and parsed is not None and not parsed["local_only"] and parsed["expedite"]:
             print(str(p))
             return 0
     return 1
+
+
+def cmd_parse_release_toml(args: argparse.Namespace) -> int:
+    path = Path(args.file)
+    parsed, err = parse_release_toml(path)
+    if err is not None or parsed is None:
+        print(json.dumps({
+            "ok": False,
+            "req_id": sanitize_id(path.stem),
+            "error": err or "Invalid release TOML.",
+        }))
+        return 1
+    print(json.dumps({
+        "ok": True,
+        "release": parsed,
+        "argv": build_release_argv(parsed),
+    }))
+    return 0
+
+
+def cmd_release_argv(args: argparse.Namespace) -> int:
+    path = Path(args.file)
+    parsed, err = parse_release_toml(path)
+    if err is not None or parsed is None:
+        sys.stderr.write((err or "Invalid release TOML.") + "\n")
+        return 1
+    for tok in build_release_argv(parsed):
+        sys.stdout.write(tok + "\0")
+    return 0
 
 
 def cmd_evaluate(args: argparse.Namespace) -> int:
@@ -419,13 +497,27 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
     claim_ttl = int(args.claim_ttl or DEFAULT_CLAIM_TTL_SEC)
     now = int(time.time())
 
-    parsed = parse_release_cmd(args.cmd)
-    if parsed is None:
-        print(json.dumps({"action": "dispatch", "extra_args": [], "expedite": False, "reason": "not_release"}))
+    path = Path(args.file)
+    parsed, err = parse_release_toml(path)
+    if err is not None or parsed is None:
+        print(json.dumps({
+            "action": "invalid",
+            "req_id": sanitize_id(path.stem),
+            "error": err or "Invalid release TOML.",
+        }))
         return 0
 
+    req_id = parsed["req_id"]
+    summary = parsed["summary"]
+
     if parsed["local_only"]:
-        print(json.dumps({"action": "dispatch", "extra_args": [], "expedite": False, "reason": "local_only"}))
+        print(json.dumps({
+            "action": "dispatch",
+            "req_id": req_id,
+            "summary": summary,
+            "expedite": False,
+            "reason": "local_only",
+        }))
         return 0
 
     state = read_json(status_path)
@@ -433,27 +525,31 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
     normalize_claim(state, now)
 
     if parsed["fix_ci"] or parsed["expedite"]:
-        # Expedited / CI bug-fix release: bypass CI gate, cancel any active CI run,
-        # mark claim as 'fixing' (if --fix-ci), and run isolated (--no-compact).
         if parsed["fix_ci"]:
             state["claim_state"] = "fixing"
-            state["claimed_by"] = args.req_id
+            state["claimed_by"] = req_id
             state["claimed_at"] = now
             state["claim_expires_at"] = now + claim_ttl
             if state.get("failed_run_id"):
                 state["claim_run_id"] = int(state["failed_run_id"])
             atomic_write_json(status_path, state)
-        extra = [] if parsed["no_compact"] else ["--no-compact"]
         print(json.dumps({
             "action": "dispatch",
-            "extra_args": extra,
+            "req_id": req_id,
+            "summary": summary,
             "expedite": True,
             "reason": "fix_ci" if parsed["fix_ci"] else "expedite",
         }))
         return 0
 
     if parsed["now"]:
-        print(json.dumps({"action": "dispatch", "extra_args": [], "expedite": False, "reason": "now_override"}))
+        print(json.dumps({
+            "action": "dispatch",
+            "req_id": req_id,
+            "summary": summary,
+            "expedite": False,
+            "reason": "now_override",
+        }))
         return 0
 
     pushed_tag = str(pushed.get("tag") or "")
@@ -468,6 +564,8 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
     ):
         print(json.dumps({
             "action": "defer",
+            "req_id": req_id,
+            "summary": summary,
             "reason": "ci_running",
             "detail": f"Waiting for newly pushed release {pushed_tag} to finish remote CI.",
         }))
@@ -479,7 +577,13 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
         active_tag = state.get("active_tag") or "latest release"
         active_id = state.get("active_run_id") or ""
         detail = f"Remote CI is currently running for {active_tag}" + (f" (run {active_id})" if active_id else "") + "."
-        print(json.dumps({"action": "defer", "reason": "ci_running", "detail": detail}))
+        print(json.dumps({
+            "action": "defer",
+            "req_id": req_id,
+            "summary": summary,
+            "reason": "ci_running",
+            "detail": detail,
+        }))
         return 0
 
     if ci_status == "failed":
@@ -489,6 +593,8 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
             remaining_min = max(1, (int(state.get("claim_expires_at") or now) - now + 59) // 60)
             print(json.dumps({
                 "action": "defer",
+                "req_id": req_id,
+                "summary": summary,
                 "reason": "ci_fix_in_progress",
                 "detail": f"CI failure is already claimed by {claimed_by} (~{remaining_min}m remaining on lease). Waiting silently until CI turns green.",
             }))
@@ -496,7 +602,7 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
 
         failed_run_id = int(state.get("failed_run_id") or 0)
         state["claim_state"] = "claimed"
-        state["claimed_by"] = args.req_id
+        state["claimed_by"] = req_id
         state["claimed_at"] = now
         state["claim_expires_at"] = now + claim_ttl
         state["claim_run_id"] = failed_run_id
@@ -504,30 +610,29 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
 
         print(json.dumps({
             "action": "assign_fix",
+            "req_id": req_id,
+            "summary": summary,
             "reason": "ci_failed_unclaimed",
             "run_id": failed_run_id,
             "tag": str(state.get("failed_tag") or ""),
             "url": str(state.get("failed_url") or ""),
             "claim_ttl_min": max(1, claim_ttl // 60),
-            "summary": str(state.get("failure_summary") or ""),
+            "failure_summary": str(state.get("failure_summary") or ""),
         }))
         return 0
 
-    print(json.dumps({"action": "dispatch", "extra_args": [], "expedite": False, "reason": ci_status}))
-    return 0
-
-
-def cmd_is_release_req(args: argparse.Namespace) -> int:
-    req_id, cmd, _ = parse_req_file(Path(args.file))
-    parsed = parse_release_cmd(cmd)
-    if parsed is None:
-        return 1
-    print(json.dumps({"req_id": req_id, "cmd": cmd, **parsed}))
+    print(json.dumps({
+        "action": "dispatch",
+        "req_id": req_id,
+        "summary": summary,
+        "expedite": False,
+        "reason": ci_status,
+    }))
     return 0
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="CI watcher & release gate helper for dev-executor")
+    parser = argparse.ArgumentParser(description="CI watcher & TOML release gate helper for dev-executor")
     sub = parser.add_subparsers(dest="subcmd", required=True)
 
     p_poll = sub.add_parser("poll")
@@ -536,16 +641,19 @@ def main() -> int:
     p_poll.add_argument("--claim-ttl", type=int, default=DEFAULT_CLAIM_TTL_SEC)
     p_poll.set_defaults(func=cmd_poll)
 
+    p_parse = sub.add_parser("parse-release-toml")
+    p_parse.add_argument("--file", required=True)
+    p_parse.set_defaults(func=cmd_parse_release_toml)
+
+    p_argv = sub.add_parser("release-argv")
+    p_argv.add_argument("--file", required=True)
+    p_argv.set_defaults(func=cmd_release_argv)
+
     p_eval = sub.add_parser("evaluate-release")
     p_eval.add_argument("--state-dir", required=True)
-    p_eval.add_argument("--req-id", required=True)
-    p_eval.add_argument("--cmd", required=True)
+    p_eval.add_argument("--file", required=True)
     p_eval.add_argument("--claim-ttl", type=int, default=DEFAULT_CLAIM_TTL_SEC)
     p_eval.set_defaults(func=cmd_evaluate)
-
-    p_is = sub.add_parser("is-release-req")
-    p_is.add_argument("--file", required=True)
-    p_is.set_defaults(func=cmd_is_release_req)
 
     p_cancel = sub.add_parser("cancel-active")
     p_cancel.add_argument("--state-dir", required=True)
@@ -554,12 +662,12 @@ def main() -> int:
 
     p_preempt = sub.add_parser("can-preempt-local")
     p_preempt.add_argument("--state-dir", required=True)
-    p_preempt.add_argument("--requests-dir", required=True)
+    p_preempt.add_argument("--releases-dir", required=True)
     p_preempt.set_defaults(func=cmd_can_preempt_local)
 
-    p_exp = sub.add_parser("find-expedite-req")
-    p_exp.add_argument("--requests-dir", required=True)
-    p_exp.set_defaults(func=cmd_find_expedite_req)
+    p_exp = sub.add_parser("find-expedite-release")
+    p_exp.add_argument("--releases-dir", required=True)
+    p_exp.set_defaults(func=cmd_find_expedite_release)
 
     args = parser.parse_args()
     return args.func(args)
