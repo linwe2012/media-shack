@@ -1191,13 +1191,15 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
       const isBusy = ["probing", "encoding", "verifying", "publishing"].includes(job.status);
       const isWaiting = ["ready", "queued"].includes(job.status);
       const isStoppable = isBusy || isWaiting;
+      const isSuspended = job.status === "encoding" && Boolean(snapshot?.suspended_job_ids?.includes(job.id));
       const active = ctx.findActiveJobProgress(job.id) || (progress?.job_id === job.id ? progress : null);
       const status = job.status === "completed"
         ? "Done"
-        : active ? "Encoding"
-          : ["encoding", "verifying", "publishing", "probing"].includes(job.status) ? statusLabel(job.status)
-            : isWaiting ? (q.is_paused ? "Paused" : "In Queue") : statusLabel(job.status);
-      let statusClass = job.status === "completed" ? "ok" : isBusy ? "active" : isWaiting ? (q.is_paused ? "warn" : "neutral") : "";
+        : isSuspended ? "Paused"
+          : active ? "Encoding"
+            : ["encoding", "verifying", "publishing", "probing"].includes(job.status) ? statusLabel(job.status)
+              : isWaiting ? (q.is_paused ? "Paused" : "In Queue") : statusLabel(job.status);
+      let statusClass = job.status === "completed" ? "ok" : isSuspended ? "warn" : isBusy ? "active" : isWaiting ? (q.is_paused ? "warn" : "neutral") : "";
       if (!statusClass) {
         const badgeClass = statusBadgeClass(job.status);
         statusClass = badgeClass.includes("warn") ? "warn" : badgeClass.includes("err") ? "err" : badgeClass.includes("ok") ? "ok" : "";
@@ -1232,7 +1234,6 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
             })),
           ]
         : [];
-      const isSuspended = job.status === "encoding" && Boolean(snapshot?.suspended_job_ids?.includes(job.id));
       if (job.status === "encoding" || (job.status === "completed" && canOpenDelta) || (["canceled", "interrupted", "failed"].includes(job.status) && canOpenDelta)) {
         actions.push({ id: "live", label: "Delta", title: "Open Delta Window (Original, Encoded & Delta)", className: "btn btn-sm btn-secondary" });
       }

@@ -439,7 +439,7 @@ select, input[type="number"], input[type="text"] {
 .badge-ok { background: var(--ok-bg); color: var(--ok); }
 .badge-warn { background: var(--warn-bg); color: var(--warn); }
 .badge-err { background: var(--err-bg); color: var(--err); }
-.badge-active { background: var(--accent); color: var(--accent-fg); }
+.badge-active { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent-text, var(--accent)); }
 .badge-neutral { background: var(--neutral-pill-bg); color: var(--neutral-pill-fg); }
 
 .progress-wrap {

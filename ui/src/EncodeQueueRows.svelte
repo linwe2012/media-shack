@@ -518,14 +518,16 @@
                 <label class="tc-card-chk" title={row.selectable ? `Select ${row.name}` : 'Already queued'}>
                   <input type="checkbox" class="job-chk" checked={state.checked} disabled={!row.selectable} onclick={(event) => { lastCheckboxShiftKey = event.shiftKey; }} onchange={(event) => { const shift = lastCheckboxShiftKey; lastCheckboxShiftKey = false; props.onToggleSelection(row.id, event.currentTarget.checked, shift); }} />
                 </label>
-                <span class="badge tc-card-status"
-                  class:badge-active={row.selectionBadge ? state.checked : row.statusClass === 'active'}
-                  class:badge-neutral={!row.selectionBadge && row.statusClass === 'neutral'}
-                  class:badge-ok={row.statusClass === 'ok'}
-                  class:badge-warn={row.statusClass === 'warn'}
-                  class:badge-err={row.statusClass === 'err'}
-                  title={badgeLabel}
-                >{badgeLabel}</span>
+                {#if !row.selectionBadge || state.checked}
+                  <span class="badge tc-card-status"
+                    class:badge-active={row.selectionBadge ? state.checked : row.statusClass === 'active'}
+                    class:badge-neutral={!row.selectionBadge && row.statusClass === 'neutral'}
+                    class:badge-ok={row.statusClass === 'ok'}
+                    class:badge-warn={row.statusClass === 'warn'}
+                    class:badge-err={row.statusClass === 'err'}
+                    title={badgeLabel}
+                  >{badgeLabel}</span>
+                {/if}
                 <div class="tc-gallery-thumb-meta">
                   <span class="tc-thumb-pill" class:is-warn={row.modernCodec}>{row.codec}</span>
                   {#if row.resolution && row.resolution !== '—'}<span class="tc-thumb-pill">{row.resolution}</span>{/if}

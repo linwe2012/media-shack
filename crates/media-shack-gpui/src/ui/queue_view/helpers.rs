@@ -233,7 +233,7 @@ pub(super) fn status_label_str(status: JobStatus) -> &'static str {
         JobStatus::Verifying => "Verifying",
         JobStatus::Publishing => "Publishing",
         JobStatus::Completed => "Done",
-        JobStatus::BelowSavingsTarget => "Kept Original",
+        JobStatus::BelowSavingsTarget => "Low Savings",
         JobStatus::NeedsAttention => "Needs Review",
         JobStatus::Failed => "Failed",
         JobStatus::Canceled => "Canceled",

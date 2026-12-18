@@ -239,7 +239,7 @@ export function statusLabel(st: string): string {
     verifying: "Verifying",
     publishing: "Publishing",
     completed: "Done",
-    below_savings_target: "Kept Original",
+    below_savings_target: "Low Savings",
     failed: "Failed",
     canceled: "Canceled",
     interrupted: "Interrupted",

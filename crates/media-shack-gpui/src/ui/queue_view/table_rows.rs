@@ -422,12 +422,12 @@ impl MediaShackApp {
             if job.status == JobStatus::Completed {
                 ("Done".into(), Palette::ok_soft(), Palette::ok(), None)
             } else if is_suspended {
-                ("Suspended".into(), Palette::warn_soft(), Palette::warn(), None)
+                ("Paused".into(), Palette::warn_soft(), Palette::warn(), None)
             } else if is_busy {
                 (
                     status_label_str(job.status).into(),
-                    Palette::accent(),
-                    Palette::accent_fg(),
+                    Palette::accent_soft(),
+                    Palette::accent_text(),
                     None,
                 )
             } else if is_waiting {

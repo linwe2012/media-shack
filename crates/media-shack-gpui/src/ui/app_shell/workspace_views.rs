@@ -1291,7 +1291,7 @@ impl MediaShackApp {
                                                     let (pill_bg, pill_fg, pill_text) = if job.is_replaced {
                                                         (Palette::ok_soft(), Palette::ok(), "Replaced")
                                                     } else if status == JobStatus::Listed && is_checked {
-                                                        (Palette::accent(), Palette::accent_fg(), "Selected")
+                                                        (Palette::accent_soft(), Palette::accent_text(), "Selected")
                                                     } else {
                                                         (status_bg(status), status_fg(status), status_label(status))
                                                     };
@@ -3253,14 +3253,17 @@ impl MediaShackApp {
                                                                     el.child(lucide_icon(IconName::Check, 11.0, Palette::accent_fg()))
                                                                 }),
                                                         )
-                                                        .when(active_mode != TabType::Explore, |el| {
+                                                        .when(
+                                                            active_mode != TabType::Explore
+                                                                && (job.is_replaced
+                                                                    || job.status != JobStatus::Listed
+                                                                    || is_checked),
+                                                            |el| {
                                                             let g_status = job.status;
                                                             let (pill_bg, pill_fg, pill_text) = if job.is_replaced {
                                                                 (Palette::ok_soft(), Palette::ok(), "Replaced")
                                                             } else if g_status == JobStatus::Listed && is_checked {
-                                                                (Palette::accent(), Palette::accent_fg(), "Selected")
-                                                            } else if g_status == JobStatus::Listed {
-                                                                (rgba(0x0F1218BA), rgba(0xF8FAFCFF), "Ready")
+                                                                (Palette::accent_soft(), Palette::accent_text(), "Selected")
                                                             } else {
                                                                 (status_bg(g_status), status_fg(g_status), status_label(g_status))
                                                             };
