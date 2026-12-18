@@ -6,45 +6,53 @@ export type RotateMode = "lossless_metadata" | "bake_pixels";
 
 export interface HlsPlaylistCandidate {
   path: string;
-  rel_path: string;
+  file_name: string;
   is_master: boolean;
   segment_count: number;
+  missing_count: number;
+  duration_secs: number;
 }
 
 export interface HlsMissingGap {
-  start_seq: number;
-  end_seq: number;
-  count: number;
-  estimated_secs: number;
+  start_index: number;
+  end_index: number;
+  missing_count: number;
+  missing_duration_secs: number;
+  first_uri: string;
 }
 
 export interface HlsInspection {
   input_path: string;
-  playlist_path: string;
+  is_directory: boolean;
+  source_label: string;
   playlists: HlsPlaylistCandidate[];
+  selected_playlist: string;
   total_segments: number;
   present_segments: number;
   missing_segments: number;
   missing_gaps: HlsMissingGap[];
-  estimated_duration_secs: number;
+  total_duration_secs: number;
   present_duration_secs: number;
   missing_duration_secs: number;
+  present_bytes: number;
   encryption_method: string | null;
-  key_uri_raw: string | null;
-  key_resolved_path: string | null;
+  key_resolved: boolean;
+  key_path: string | null;
   video_codec: string | null;
-  audio_codec: string | null;
   width: number | null;
   height: number | null;
+  audio_codec: string | null;
+  recommended_container: ContainerFormat;
   suggested_output_path: string;
   warnings: string[];
   blocking_errors: string[];
+  can_merge: boolean;
 }
 
 export interface HlsMergeRequest {
   queue_id: string;
   input_path: string;
-  selected_playlist: string | null;
+  playlist_path: string | null;
   output_path: string | null;
   container: ContainerFormat;
 }

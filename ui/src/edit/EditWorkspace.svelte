@@ -605,7 +605,7 @@
       });
       if (seq !== hlsInspectSeq) return;
       hlsInspection = insp;
-      hlsSelectedPlaylist = insp.playlist_path || null;
+      hlsSelectedPlaylist = insp.selected_playlist || null;
     } catch (err) {
       if (seq === hlsInspectSeq) {
         hlsInspection = null;
@@ -668,7 +668,7 @@
         req: {
           queue_id: queue.id,
           input_path: hlsInspection.input_path,
-          selected_playlist: hlsInspection.playlist_path || null,
+          playlist_path: hlsInspection.selected_playlist || null,
           output_path: hlsOutputPath.trim() ? hlsOutputPath.trim() : null,
           container: hlsContainer,
         },
@@ -895,7 +895,7 @@
                 id="edit-hls-playlist"
                 class="full-input"
                 data-native-select
-                value={hlsSelectedPlaylist ?? hlsInspection.playlist_path}
+                value={hlsSelectedPlaylist ?? hlsInspection.selected_playlist}
                 onchange={(e) => {
                   const val = (e.currentTarget as HTMLSelectElement).value;
                   if (val && hlsInputPath) void inspectHlsSource(hlsInputPath, val);
@@ -903,7 +903,7 @@
               >
                 {#each hlsInspection.playlists as cand (cand.path)}
                   <option value={cand.path}>
-                    {cand.rel_path} {cand.is_master ? "(master)" : `(${cand.segment_count} segments)`}
+                    {cand.file_name} {cand.is_master ? "(master)" : `(${cand.segment_count} segments)`}
                   </option>
                 {/each}
               </select>
@@ -941,8 +941,10 @@
             {#if hlsInspection.encryption_method}
               <div class="muted" style="font-size:11px;">
                 Encryption: <strong>{hlsInspection.encryption_method}</strong>
-                {#if hlsInspection.key_resolved_path}
-                  · Local key resolved ({fileNameOf(hlsInspection.key_resolved_path)})
+                {#if hlsInspection.key_path}
+                  · Local key resolved ({fileNameOf(hlsInspection.key_path)})
+                {:else if hlsInspection.key_resolved}
+                  · Local key resolved
                 {:else if hlsInspection.encryption_method !== "NONE"}
                   · Local key missing
                 {/if}
