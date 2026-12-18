@@ -19,8 +19,10 @@ Open a terminal in the repo root and run:
 Leave it running while working with an agent. Press `Ctrl+C` to stop.
 
 Optional flags:
-- `-a, --allow-release` — allow the `release` command (invokes `./scripts/release.sh`, sequential queue only)
+- `-a, --allow-release` — allow `release` / `push-release` (invokes `./scripts/release.sh`, sequential queue only, with CI-gated compaction and CI-failure handoff)
 - `-s, --start-apps` — auto-launch both GPUI (`cargo run --release -p media-shack-gpui`) and Tauri (`npm run build` + `cargo run --release -p media-shack`) in the background queue with `AUTO_RESTART=1` (can be combined as `-as` / `-sa`)
+- `--claim-ttl <sec>` — exclusive CI-failure fix claim lease TTL in seconds (default: `2700` = 45 minutes)
+- `--no-ci-watch` — disable remote CI gating and failure handoff for releases
 - `-i, --interval <sec>` — poll interval in seconds (default: `1`)
 - `-j, --max-readonly <n>` — max concurrent read-only jobs (default: `6`)
 - `-n, --dry-run` — validate requests without running commands
@@ -108,7 +110,12 @@ EXIT_CODE=0
 ## Allowed Commands & Security Guardrails
 
 ### Sequential Queue (`.dev-executor/requests/`)
-- **Allowlisted executables:** `cargo`, `npm`, `gh`, safe `git` subcommands, `ffmpeg`, `dev-app` (runs `./scripts/dev-app.sh`), `df`, `du`, `ls`, `ffprobe`, plus `release` (only when started with `-a` / `--allow-release`). Any other command is rejected with `EXIT_CODE=126`.
+- **Allowlisted executables:** `cargo`, `npm`, `gh`, safe `git` subcommands, `ffmpeg`, `dev-app` (runs `./scripts/dev-app.sh`), `df`, `du`, `ls`, `ffprobe`, plus `release` / `push-release` (only when started with `-a` / `--allow-release`). Any other command is rejected with `EXIT_CODE=126`.
+- **CI-gated release compaction & failure handoff (`scripts/dev-executor-ci.py`):**
+  - Polls GitHub Actions `build.yml` in the background (`.dev-executor/ci-status.json`).
+  - While remote CI is running, incoming `release` / `push-release` requests stay deferred (`waiting_for_ci=1`) without blocking non-release sequential commands; once remote CI finishes, all waiting releases compact into one combined commit/tag/build (preempting any lagging local build if remote CI already completed).
+  - If remote CI failed and is unclaimed, the next incoming `release` receives `exit=75` (`ci_fix_assigned=1`) with an exclusive 45-minute fix claim lease and cached failure logs; other agents' releases wait silently until the fix passes CI.
+  - `--fix-ci` (auto-expedited) and `--expedite` cancel any active local release build and in-progress remote CI run, skip compaction (`--no-compact`), and push immediately. `--now` / `--immediate` bypasses the wait gate without canceling an active run.
 - **Safe `git` subcommands:** `status`, `log`, `diff`, `show`, `branch`, `rev-parse`, `describe`, `remote`, `ls-files`, `shortlog`, `blame`, `cat-file`, `ls-tree`, `rev-list`, `merge-base`, `fetch`, `add`, `commit`, `pull`, `push`, `tag`, `stash`, `merge`, `rebase`, `cherry-pick`, `restore`, `switch`, `checkout`.
   - Destructive flags are blocked: force/delete pushes (`push -f`, `--force`, `--force-with-lease`, `--delete`, `:ref`), tag deletion (`tag -d` / `--delete`), force branch deletion (`branch -D`), and destructive commands (`reset`, `clean`, `filter-branch`, `config`, `gc`).
 
@@ -121,6 +128,7 @@ Enforces a strict read-only allowlist (mutating or build commands are rejected w
 - **Read-only `gh`:** `status`, `auth status`, `search`, `run list|view`, `release list|view`, `workflow list|view`, `pr list|view|checks|diff|status`, `issue list|view|status`, `repo list|view`, and GET-only `gh api` (blocks `-X`/`--method` other than `GET` and `-f`/`-F`/`--field`/`--raw-field`/`--input`).
 
 ### Shared Guardrails
+- **Release-first workflow & `@override` prefix:** `npm check`, `npm run check`, `npm build`, `npm run build`, `git push`, `cargo build`, and `cargo test` are rejected by default with a recommendation to use `release -m "<summary>" --files <files>` (so `release.sh` pushes immediately for CI to run tests while building locally concurrently). When the user explicitly allows it or a separate run/push is genuinely needed, prefix the command with `@override` (e.g., `@override npm run build`, `@override git push origin main`, `@override cargo test --release ...`).
 - **No shell interpretation:** Commands are parsed into an `argv` array and executed directly (`"${argv[@]}"`), never via `eval` or `sh -c`.
 - **Blocked metacharacters:** Requests containing `;`, `|`, `&`, `` ` ``, `$(`, `>`, or `<` are rejected.
 - **Confined working directory:** `CWD` is canonicalized and rejected if it resolves outside the repository root.
@@ -141,4 +149,6 @@ Enforces a strict read-only allowlist (mutating or build commands are rejected w
 | Pull/rebase from remote | `.dev-executor/requests/<id>.req` | `git pull --rebase origin main` |
 | Launch/relaunch GPUI app in background | `.dev-executor/background/gpui-dev.req` | `ID=gpui-dev` + `CWD=crates/media-shack-gpui` + `AUTO_RESTART=1` + `CMD=cargo run -p media-shack-gpui` |
 | Stop a running background task | `.dev-executor/background/gpui-dev.req` | `CMD=stop` |
-| Cut & push a scoped patch release (`-a` only) | `.dev-executor/requests/<id>.req` | `release -m "Fix Windows CI build" --files path/to/file.rs` |
+| Cut & push a scoped patch release (`-a` only, CI-gated) | `.dev-executor/requests/<id>.req` | `release -m "Fix Windows CI build" --files path/to/file.rs` |
+| Push an expedited CI bug-fix release (cancels active build/CI) | `.dev-executor/requests/<id>.req` | `release --fix-ci -m "Fix broken CI test" --files path/to/file.rs` |
+| Push an expedited urgent hotfix (cancels active build/CI) | `.dev-executor/requests/<id>.req` | `release --expedite -m "Hotfix crash" --files path/to/file.rs` |

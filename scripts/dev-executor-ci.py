@@ -1,0 +1,569 @@
+#!/usr/bin/env python3
+"""CI status watcher and release-gate coordinator for scripts/dev-executor.sh.
+
+Maintains `.dev-executor/ci-status.json` by polling GitHub Actions (`build.yml`)
+and decides for each queued release request whether to:
+  - dispatch   : run scripts/release.sh now (compacting any other waiting releases)
+  - defer      : keep the release .req in the queue while CI is running or a fix is in progress
+  - assign_fix : hand an unclaimed CI failure to this agent with an exclusive 45m claim lease
+
+Also supports:
+  - find-expedite-req : detect queued --expedite / --fix-ci release requests to preempt active builds
+  - cancel-active     : cancel in-progress GitHub Actions build.yml runs before an expedited push
+  - can-preempt-local : detect when remote CI for the currently-building release already finished
+                        and newer release requests are waiting in the queue
+"""
+
+import argparse
+import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+DEFAULT_CLAIM_TTL_SEC = 2700  # 45 minutes
+PUSH_GRACE_SEC = 180          # 3 minutes for GitHub Actions to register a newly pushed tag
+GH_TIMEOUT_SEC = 15
+FAILURE_LOG_MAX_LINES = 60
+FAILURE_LOG_MAX_BYTES = 4096
+
+IN_PROGRESS_STATUSES = {"queued", "in_progress", "waiting", "requested", "pending"}
+FAILED_CONCLUSIONS = {"failure", "timed_out"}
+
+
+def atomic_write_json(path: Path, data: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def read_json(path: Path) -> Dict[str, Any]:
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def parse_req_file(path: Path) -> Tuple[str, str, str]:
+    """Return (req_id, cmd, model) from a .req file."""
+    req_id = ""
+    cmd = ""
+    model = ""
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except Exception:
+        return "", "", ""
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith("ID="):
+            req_id = s[3:].strip()
+        elif s.startswith("MODEL="):
+            model = s[6:].strip()
+        elif s.startswith("CMD="):
+            cmd = s[4:].strip()
+        elif s.startswith("COMMAND="):
+            cmd = s[8:].strip()
+        elif "=" in s and s.split("=", 1)[0].replace("_", "").isalnum() and s.split("=", 1)[0].isupper():
+            continue
+        elif not cmd:
+            cmd = s
+    if not req_id:
+        req_id = path.stem
+    return req_id, cmd, model
+
+
+def parse_release_cmd(cmd: str) -> Optional[Dict[str, Any]]:
+    """If cmd invokes release / push-release, return parsed flags; else None."""
+    if not cmd:
+        return None
+    try:
+        tokens = shlex.split(cmd)
+    except ValueError:
+        return None
+    if not tokens:
+        return None
+    if tokens[0] == "@override":
+        tokens = tokens[1:]
+    if not tokens:
+        return None
+    bin_name = tokens[0]
+    if bin_name not in ("release", "push-release", "./scripts/release.sh", "scripts/release.sh") and not bin_name.endswith("/scripts/release.sh"):
+        return None
+
+    flags = {
+        "local_only": False,
+        "fix_ci": False,
+        "expedite": False,
+        "now": False,
+        "no_compact": False,
+    }
+    for tok in tokens[1:]:
+        if tok in ("--local", "--install-only"):
+            flags["local_only"] = True
+        elif tok == "--fix-ci":
+            flags["fix_ci"] = True
+            flags["expedite"] = True
+        elif tok == "--expedite":
+            flags["expedite"] = True
+        elif tok in ("--now", "--immediate"):
+            flags["now"] = True
+        elif tok == "--no-compact":
+            flags["no_compact"] = True
+    return flags
+
+
+def run_gh(args: List[str], cwd: Path) -> Tuple[int, str, str]:
+    try:
+        proc = subprocess.run(
+            ["gh", *args],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            timeout=GH_TIMEOUT_SEC,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+    except Exception as exc:
+        return 1, "", str(exc)
+
+
+def fetch_failure_summary(run_id: int, cwd: Path) -> str:
+    lines: List[str] = []
+    rc, out, _ = run_gh(["run", "view", str(run_id), "--json", "jobs"], cwd)
+    if rc == 0 and out.strip():
+        try:
+            data = json.loads(out)
+            failed_jobs = [
+                j.get("name", "unknown")
+                for j in data.get("jobs", [])
+                if j.get("conclusion") in ("failure", "timed_out", "cancelled")
+            ]
+            if failed_jobs:
+                lines.append("Failing job(s): " + ", ".join(failed_jobs))
+        except Exception:
+            pass
+
+    rc2, log_out, _ = run_gh(["run", "view", str(run_id), "--log-failed"], cwd)
+    if rc2 == 0 and log_out.strip():
+        tail_lines = log_out.strip().splitlines()[-FAILURE_LOG_MAX_LINES:]
+        snippet = "\n".join(tail_lines)
+        if len(snippet.encode("utf-8")) > FAILURE_LOG_MAX_BYTES:
+            snippet = snippet.encode("utf-8")[-FAILURE_LOG_MAX_BYTES:].decode("utf-8", errors="ignore")
+        lines.append("--- Failed log tail ---")
+        lines.append(snippet)
+    return "\n".join(lines).strip()
+
+
+def normalize_claim(state: Dict[str, Any], now: int) -> None:
+    """Clear expired claims in-place."""
+    claim_state = state.get("claim_state") or "unclaimed"
+    expires_at = int(state.get("claim_expires_at") or 0)
+    if claim_state in ("claimed", "fixing") and expires_at > 0 and now >= expires_at:
+        state["claim_state"] = "unclaimed"
+        state["claimed_by"] = ""
+        state["claimed_at"] = 0
+        state["claim_expires_at"] = 0
+        state["claim_run_id"] = 0
+
+
+def cmd_poll(args: argparse.Namespace) -> int:
+    state_dir = Path(args.state_dir)
+    repo_root = Path(args.repo_root)
+    status_path = state_dir / "ci-status.json"
+    pushed_path = state_dir / "last-pushed-release.json"
+    now = int(time.time())
+
+    prev = read_json(status_path)
+    pushed = read_json(pushed_path)
+
+    rc, out, err = run_gh(
+        [
+            "run",
+            "list",
+            "--workflow",
+            "build.yml",
+            "--limit",
+            "10",
+            "--json",
+            "databaseId,status,conclusion,headBranch,headSha,event,url,createdAt,updatedAt",
+        ],
+        repo_root,
+    )
+
+    if rc != 0:
+        next_state = dict(prev)
+        next_state["status"] = "unknown"
+        next_state["polled_at"] = now
+        next_state["poll_error"] = (err or "gh run list failed").strip()[:300]
+        normalize_claim(next_state, now)
+        atomic_write_json(status_path, next_state)
+        print("unknown")
+        return 0
+
+    try:
+        runs = json.loads(out) if out.strip() else []
+    except Exception:
+        runs = []
+
+    tag_runs = [
+        r for r in runs
+        if r.get("event") == "push" and str(r.get("headBranch") or "").startswith("v")
+    ]
+    relevant_runs = tag_runs if tag_runs else [r for r in runs if r.get("event") == "push"]
+
+    latest = relevant_runs[0] if relevant_runs else None
+    active = next(
+        (r for r in relevant_runs if str(r.get("status") or "").lower() in IN_PROGRESS_STATUSES),
+        None,
+    )
+
+    pushed_tag = str(pushed.get("tag") or "")
+    pushed_sha = str(pushed.get("commit") or "")
+    pushed_at = int(pushed.get("pushed_at") or 0)
+    pushed_local_failed = bool(pushed.get("local_failed", False))
+    pushed_is_fix = bool(pushed.get("is_fix_ci", False))
+    pushed_seen = False
+    if pushed_tag or pushed_sha:
+        for r in relevant_runs:
+            if (pushed_sha and r.get("headSha") == pushed_sha) or (pushed_tag and r.get("headBranch") == pushed_tag):
+                pushed_seen = True
+                break
+
+    pending_new_push = (
+        bool(pushed_tag)
+        and not pushed_local_failed
+        and not pushed_seen
+        and pushed_at > 0
+        and (now - pushed_at) < PUSH_GRACE_SEC
+    )
+
+    next_state: Dict[str, Any] = {
+        "status": "green",
+        "polled_at": now,
+        "poll_error": "",
+        "latest_run_id": int(latest.get("databaseId") or 0) if latest else 0,
+        "latest_tag": str(latest.get("headBranch") or "") if latest else "",
+        "latest_sha": str(latest.get("headSha") or "") if latest else "",
+        "latest_url": str(latest.get("url") or "") if latest else "",
+        "latest_status": str(latest.get("status") or "") if latest else "",
+        "latest_conclusion": str(latest.get("conclusion") or "") if latest else "",
+        "active_run_id": int(active.get("databaseId") or 0) if active else 0,
+        "active_tag": str(active.get("headBranch") or "") if active else (pushed_tag if pending_new_push else ""),
+        "active_url": str(active.get("url") or "") if active else "",
+        "claim_state": str(prev.get("claim_state") or "unclaimed"),
+        "claimed_by": str(prev.get("claimed_by") or ""),
+        "claimed_at": int(prev.get("claimed_at") or 0),
+        "claim_expires_at": int(prev.get("claim_expires_at") or 0),
+        "claim_run_id": int(prev.get("claim_run_id") or 0),
+        "failed_run_id": int(prev.get("failed_run_id") or 0),
+        "failed_tag": str(prev.get("failed_tag") or ""),
+        "failed_url": str(prev.get("failed_url") or ""),
+        "failure_summary": str(prev.get("failure_summary") or ""),
+    }
+
+    if active is not None or pending_new_push:
+        next_state["status"] = "running"
+        active_sha = str(active.get("headSha") or "") if active else pushed_sha
+        active_branch = str(active.get("headBranch") or "") if active else pushed_tag
+        if pushed_is_fix and ((pushed_sha and active_sha == pushed_sha) or (pushed_tag and active_branch == pushed_tag)):
+            next_state["claim_state"] = "fixing"
+    elif latest is not None:
+        conclusion = str(latest.get("conclusion") or "").lower()
+        latest_id = int(latest.get("databaseId") or 0)
+        if conclusion in FAILED_CONCLUSIONS:
+            next_state["status"] = "failed"
+            next_state["failed_run_id"] = latest_id
+            next_state["failed_tag"] = str(latest.get("headBranch") or "")
+            next_state["failed_url"] = str(latest.get("url") or "")
+            if int(prev.get("failed_run_id") or 0) != latest_id or not prev.get("failure_summary"):
+                next_state["failure_summary"] = fetch_failure_summary(latest_id, repo_root)
+            if int(prev.get("claim_run_id") or 0) != latest_id:
+                next_state["claim_state"] = "unclaimed"
+                next_state["claimed_by"] = ""
+                next_state["claimed_at"] = 0
+                next_state["claim_expires_at"] = 0
+                next_state["claim_run_id"] = 0
+        else:
+            next_state["status"] = "green"
+            next_state["claim_state"] = "unclaimed"
+            next_state["claimed_by"] = ""
+            next_state["claimed_at"] = 0
+            next_state["claim_expires_at"] = 0
+            next_state["claim_run_id"] = 0
+            next_state["failed_run_id"] = 0
+            next_state["failed_tag"] = ""
+            next_state["failed_url"] = ""
+            next_state["failure_summary"] = ""
+    else:
+        next_state["status"] = "green"
+
+    normalize_claim(next_state, now)
+    atomic_write_json(status_path, next_state)
+    print(next_state["status"])
+    return 0
+
+
+def cmd_cancel_active(args: argparse.Namespace) -> int:
+    """Cancel any in-progress remote GitHub Actions build.yml runs."""
+    state_dir = Path(args.state_dir)
+    repo_root = Path(args.repo_root)
+    status_path = state_dir / "ci-status.json"
+
+    rc, out, _ = run_gh(
+        [
+            "run",
+            "list",
+            "--workflow",
+            "build.yml",
+            "--limit",
+            "10",
+            "--json",
+            "databaseId,status,headBranch",
+        ],
+        repo_root,
+    )
+    canceled: List[str] = []
+    if rc == 0 and out.strip():
+        try:
+            runs = json.loads(out)
+        except Exception:
+            runs = []
+        for r in runs:
+            if str(r.get("status") or "").lower() in IN_PROGRESS_STATUSES:
+                rid = str(r.get("databaseId") or "")
+                if rid:
+                    c_rc, _, _ = run_gh(["run", "cancel", rid], repo_root)
+                    if c_rc == 0:
+                        canceled.append(f"{rid}({r.get('headBranch') or ''})")
+
+    # Clear active_run_id in cached ci-status.json so the expedited push proceeds cleanly.
+    state = read_json(status_path)
+    if state:
+        state["active_run_id"] = 0
+        state["active_tag"] = ""
+        state["active_url"] = ""
+        if state.get("status") == "running":
+            state["status"] = "green"
+        atomic_write_json(status_path, state)
+
+    print(" ".join(canceled))
+    return 0
+
+
+def cmd_can_preempt_local(args: argparse.Namespace) -> int:
+    """Exit 0 if the currently-building local release already finished remote CI
+    and there is at least one waiting release request in requests_dir."""
+    state_dir = Path(args.state_dir)
+    requests_dir = Path(args.requests_dir)
+    status_path = state_dir / "ci-status.json"
+    pushed_path = state_dir / "last-pushed-release.json"
+
+    pushed = read_json(pushed_path)
+    state = read_json(status_path)
+    pushed_tag = str(pushed.get("tag") or "")
+    pushed_sha = str(pushed.get("commit") or "")
+    if not pushed_tag and not pushed_sha:
+        return 1
+    if bool(pushed.get("local_failed", False)):
+        return 1
+
+    # Only preempt once remote CI has actually completed for THIS pushed tag/commit.
+    if str(state.get("status") or "") == "running":
+        return 1
+    latest_tag = str(state.get("latest_tag") or "")
+    latest_sha = str(state.get("latest_sha") or "")
+    latest_status = str(state.get("latest_status") or "").lower()
+    if latest_status != "completed":
+        return 1
+    if not ((pushed_sha and latest_sha == pushed_sha) or (pushed_tag and latest_tag == pushed_tag)):
+        return 1
+
+    # Check whether there is at least one waiting release request in the queue.
+    if not requests_dir.is_dir():
+        return 1
+    for p in sorted(requests_dir.glob("*.req"), key=lambda x: x.stat().st_mtime):
+        _, cmd, _ = parse_req_file(p)
+        parsed = parse_release_cmd(cmd)
+        if parsed is not None and not parsed["local_only"]:
+            print(pushed_tag or pushed_sha[:7])
+            return 0
+    return 1
+
+
+def cmd_find_expedite_req(args: argparse.Namespace) -> int:
+    """Print the oldest queued --expedite / --fix-ci release .req path, or exit 1."""
+    requests_dir = Path(args.requests_dir)
+    if not requests_dir.is_dir():
+        return 1
+    for p in sorted(requests_dir.glob("*.req"), key=lambda x: x.stat().st_mtime):
+        _, cmd, _ = parse_req_file(p)
+        parsed = parse_release_cmd(cmd)
+        if parsed is not None and not parsed["local_only"] and parsed["expedite"]:
+            print(str(p))
+            return 0
+    return 1
+
+
+def cmd_evaluate(args: argparse.Namespace) -> int:
+    state_dir = Path(args.state_dir)
+    status_path = state_dir / "ci-status.json"
+    pushed_path = state_dir / "last-pushed-release.json"
+    claim_ttl = int(args.claim_ttl or DEFAULT_CLAIM_TTL_SEC)
+    now = int(time.time())
+
+    parsed = parse_release_cmd(args.cmd)
+    if parsed is None:
+        print(json.dumps({"action": "dispatch", "extra_args": [], "expedite": False, "reason": "not_release"}))
+        return 0
+
+    if parsed["local_only"]:
+        print(json.dumps({"action": "dispatch", "extra_args": [], "expedite": False, "reason": "local_only"}))
+        return 0
+
+    state = read_json(status_path)
+    pushed = read_json(pushed_path)
+    normalize_claim(state, now)
+
+    if parsed["fix_ci"] or parsed["expedite"]:
+        # Expedited / CI bug-fix release: bypass CI gate, cancel any active CI run,
+        # mark claim as 'fixing' (if --fix-ci), and run isolated (--no-compact).
+        if parsed["fix_ci"]:
+            state["claim_state"] = "fixing"
+            state["claimed_by"] = args.req_id
+            state["claimed_at"] = now
+            state["claim_expires_at"] = now + claim_ttl
+            if state.get("failed_run_id"):
+                state["claim_run_id"] = int(state["failed_run_id"])
+            atomic_write_json(status_path, state)
+        extra = [] if parsed["no_compact"] else ["--no-compact"]
+        print(json.dumps({
+            "action": "dispatch",
+            "extra_args": extra,
+            "expedite": True,
+            "reason": "fix_ci" if parsed["fix_ci"] else "expedite",
+        }))
+        return 0
+
+    if parsed["now"]:
+        print(json.dumps({"action": "dispatch", "extra_args": [], "expedite": False, "reason": "now_override"}))
+        return 0
+
+    pushed_tag = str(pushed.get("tag") or "")
+    pushed_at = int(pushed.get("pushed_at") or 0)
+    pushed_local_failed = bool(pushed.get("local_failed", False))
+    polled_at = int(state.get("polled_at") or 0)
+    if (
+        pushed_tag
+        and not pushed_local_failed
+        and pushed_at > polled_at
+        and (now - pushed_at) < PUSH_GRACE_SEC
+    ):
+        print(json.dumps({
+            "action": "defer",
+            "reason": "ci_running",
+            "detail": f"Waiting for newly pushed release {pushed_tag} to finish remote CI.",
+        }))
+        return 0
+
+    ci_status = str(state.get("status") or "unknown")
+
+    if ci_status == "running":
+        active_tag = state.get("active_tag") or "latest release"
+        active_id = state.get("active_run_id") or ""
+        detail = f"Remote CI is currently running for {active_tag}" + (f" (run {active_id})" if active_id else "") + "."
+        print(json.dumps({"action": "defer", "reason": "ci_running", "detail": detail}))
+        return 0
+
+    if ci_status == "failed":
+        claim_state = str(state.get("claim_state") or "unclaimed")
+        if claim_state in ("claimed", "fixing"):
+            claimed_by = state.get("claimed_by") or "another agent"
+            remaining_min = max(1, (int(state.get("claim_expires_at") or now) - now + 59) // 60)
+            print(json.dumps({
+                "action": "defer",
+                "reason": "ci_fix_in_progress",
+                "detail": f"CI failure is already claimed by {claimed_by} (~{remaining_min}m remaining on lease). Waiting silently until CI turns green.",
+            }))
+            return 0
+
+        failed_run_id = int(state.get("failed_run_id") or 0)
+        state["claim_state"] = "claimed"
+        state["claimed_by"] = args.req_id
+        state["claimed_at"] = now
+        state["claim_expires_at"] = now + claim_ttl
+        state["claim_run_id"] = failed_run_id
+        atomic_write_json(status_path, state)
+
+        print(json.dumps({
+            "action": "assign_fix",
+            "reason": "ci_failed_unclaimed",
+            "run_id": failed_run_id,
+            "tag": str(state.get("failed_tag") or ""),
+            "url": str(state.get("failed_url") or ""),
+            "claim_ttl_min": max(1, claim_ttl // 60),
+            "summary": str(state.get("failure_summary") or ""),
+        }))
+        return 0
+
+    print(json.dumps({"action": "dispatch", "extra_args": [], "expedite": False, "reason": ci_status}))
+    return 0
+
+
+def cmd_is_release_req(args: argparse.Namespace) -> int:
+    req_id, cmd, _ = parse_req_file(Path(args.file))
+    parsed = parse_release_cmd(cmd)
+    if parsed is None:
+        return 1
+    print(json.dumps({"req_id": req_id, "cmd": cmd, **parsed}))
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="CI watcher & release gate helper for dev-executor")
+    sub = parser.add_subparsers(dest="subcmd", required=True)
+
+    p_poll = sub.add_parser("poll")
+    p_poll.add_argument("--state-dir", required=True)
+    p_poll.add_argument("--repo-root", required=True)
+    p_poll.add_argument("--claim-ttl", type=int, default=DEFAULT_CLAIM_TTL_SEC)
+    p_poll.set_defaults(func=cmd_poll)
+
+    p_eval = sub.add_parser("evaluate-release")
+    p_eval.add_argument("--state-dir", required=True)
+    p_eval.add_argument("--req-id", required=True)
+    p_eval.add_argument("--cmd", required=True)
+    p_eval.add_argument("--claim-ttl", type=int, default=DEFAULT_CLAIM_TTL_SEC)
+    p_eval.set_defaults(func=cmd_evaluate)
+
+    p_is = sub.add_parser("is-release-req")
+    p_is.add_argument("--file", required=True)
+    p_is.set_defaults(func=cmd_is_release_req)
+
+    p_cancel = sub.add_parser("cancel-active")
+    p_cancel.add_argument("--state-dir", required=True)
+    p_cancel.add_argument("--repo-root", required=True)
+    p_cancel.set_defaults(func=cmd_cancel_active)
+
+    p_preempt = sub.add_parser("can-preempt-local")
+    p_preempt.add_argument("--state-dir", required=True)
+    p_preempt.add_argument("--requests-dir", required=True)
+    p_preempt.set_defaults(func=cmd_can_preempt_local)
+
+    p_exp = sub.add_parser("find-expedite-req")
+    p_exp.add_argument("--requests-dir", required=True)
+    p_exp.set_defaults(func=cmd_find_expedite_req)
+
+    args = parser.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

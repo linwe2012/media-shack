@@ -24,10 +24,12 @@ LOCAL_ONLY=false
 RELAUNCH=false
 INSTALL_DEV_APPS=false
 COMPACT_QUEUE=true
+FIX_CI=false
 SCOPED_FILES=()
 COMPACTED_REQ_IDS=()
 CO_AUTHOR_MODELS=()
 TAG=""
+PUSHED_COMMIT=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -53,6 +55,15 @@ while [[ $# -gt 0 ]]; do
       ;;
     --no-compact)
       COMPACT_QUEUE=false
+      shift
+      ;;
+    --fix-ci)
+      FIX_CI=true
+      COMPACT_QUEUE=false
+      shift
+      ;;
+    --now|--immediate|--expedite)
+      # Handled by dev-executor.sh CI gate / expedite preempt; no-op inside release.sh
       shift
       ;;
     --model|--co-author)
@@ -129,9 +140,33 @@ except Exception: print(0)' "$LOCK_DIR" 2>/dev/null || echo 0)"
 done
 printf '%s\n' "$$" > "$LOCK_DIR/pid"
 
+record_pushed_release() {
+  local tag="$1"
+  local commit="$2"
+  local local_failed="${3:-false}"
+  local state_dir="$ROOT_DIR/.dev-executor"
+  [[ -d "$state_dir" ]] || return 0
+  local now_epoch
+  now_epoch="$(date '+%s')"
+  local tmp_file="$state_dir/last-pushed-release.json.tmp.$$"
+  cat > "$tmp_file" <<EOF
+{
+  "tag": "${tag}",
+  "commit": "${commit}",
+  "pushed_at": ${now_epoch},
+  "is_fix_ci": ${FIX_CI},
+  "local_failed": ${local_failed}
+}
+EOF
+  mv -f "$tmp_file" "$state_dir/last-pushed-release.json" 2>/dev/null || rm -f "$tmp_file"
+}
+
 WT_DIR=""
 cleanup_release() {
   local rc=$?
+  if (( rc != 0 )) && [[ -n "$PUSHED_COMMIT" && -n "$TAG" ]]; then
+    record_pushed_release "$TAG" "$PUSHED_COMMIT" true
+  fi
   if (( ${#COMPACTED_REQ_IDS[@]} > 0 )); then
     local resp_dir="$ROOT_DIR/.dev-executor/responses"
     local finished_at
@@ -229,8 +264,10 @@ if [[ "$LOCAL_ONLY" == false && "$COMPACT_QUEUE" == true && -z "$NEW_VERSION" &&
 
     function parseReleaseArgs(tokens) {
       if (!tokens.length) return null;
+      if (tokens[0] === "@override") tokens = tokens.slice(1);
+      if (!tokens.length) return null;
       const bin = tokens[0];
-      const isRelease = bin === "release" || bin === "./scripts/release.sh" || bin === "scripts/release.sh" || bin.endsWith("/scripts/release.sh");
+      const isRelease = bin === "release" || bin === "push-release" || bin === "./scripts/release.sh" || bin === "scripts/release.sh" || bin.endsWith("/scripts/release.sh");
       if (!isRelease) return null;
       let notes = "";
       let version = "";
@@ -244,7 +281,8 @@ if [[ "$LOCAL_ONLY" == false && "$COMPACT_QUEUE" == true && -z "$NEW_VERSION" &&
         const t = tokens[i];
         if (t === "-m" || t === "--notes") { notes = tokens[++i] || ""; }
         else if (t === "--local" || t === "--install-only") { localOnly = true; }
-        else if (t === "--no-compact") { noCompact = true; }
+        else if (t === "--no-compact" || t === "--fix-ci" || t === "--expedite") { noCompact = true; }
+        else if (t === "--now" || t === "--immediate") { /* handled by dev-executor CI gate */ }
         else if (t === "--relaunch") { relaunch = true; }
         else if (t === "--install-dev-apps") { installDev = true; }
         else if (t === "--skip-dev-apps") { installDev = false; }
@@ -917,6 +955,8 @@ if (( ${#SCOPED_FILES[@]} > 0 )); then
 
   git -C "$WT_DIR" push origin "${NEW_COMMIT}:refs/heads/main"
   git -C "$WT_DIR" push origin "$TAG"
+  PUSHED_COMMIT="$NEW_COMMIT"
+  record_pushed_release "$TAG" "$NEW_COMMIT" false
 
   # Advance local main ref to match origin/main and refresh index without clobbering
   # other agents' uncommitted working-tree edits.
@@ -998,6 +1038,8 @@ verify_commit_version "$ROOT_DIR" "$NEW_COMMIT" "$NEW_VERSION"
 git tag -af "$TAG" -m "$TAG_NOTES"
 git push origin main
 git push origin "$TAG"
+PUSHED_COMMIT="$NEW_COMMIT"
+record_pushed_release "$TAG" "$NEW_COMMIT" false
 
 echo "Pushed ${TAG} (${NEW_COMMIT:0:7}) and triggered CI; starting local build..."
 prune_cargo_artifacts "$NEW_VERSION"

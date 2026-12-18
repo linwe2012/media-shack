@@ -95,13 +95,21 @@ Because agents still share the same working tree and `target/` directory, follow
      CMD=release -m "Add background poster caching" --files src-tauri/src/commands.rs src-tauri/src/lib.rs ui/src/app.ts
      ```
    - `scripts/release.sh` acquires an atomic release lock (`.git/media-shack-release.lock`), spins up a temporary detached `git worktree` from `HEAD`, copies **only** your `--files` into it, bumps the version, commits, tags, and **pushes to `origin main` FIRST** to kick off remote CI immediately, then runs `npm run check`, `npm run build`, and `cargo tauri build --bundles app` (reusing `node_modules` and `target/`) and installs `/Applications/Media Shack.app` and `/Applications/Media Shack GPUI.app` locally while CI runs concurrently — leaving other agents' uncommitted files untouched.
-   - Multiple agents can enqueue scoped `release -m "..." --files ...` requests back-to-back; `dev-executor.sh` executes them FIFO and each automatically gets the next patch version (`v0.3.61`, `v0.3.62`, …).
-3. **Partition file ownership**: Avoid editing the exact same files simultaneously. If two agents need to edit the same file, coordinate or use a dedicated `git worktree`.
-4. **Push-first release, skip local tests, and `@override` escape hatch (fire-and-forget)**:
+   - Multiple agents can enqueue scoped `release -m "..." --files ...` (or `push-release -m "..." --files ...`) requests back-to-back. When remote GitHub Actions CI is running, `dev-executor.sh` defers new `release` requests (without blocking non-release sequential commands) and, once remote CI finishes, automatically compacts all waiting releases into **one** combined commit, version bump, tag, and build (preempting any lagging local build if remote CI already finished).
+3. **CI-failure handoff & expedited bug fixes (`--fix-ci`, `--expedite`, `--now`)**:
+   - `dev-executor.sh` watches GitHub Actions `build.yml` in the background (`.dev-executor/ci-status.json`).
+   - Right after enqueueing a `release` request, wait ~2 seconds and check `.dev-executor/responses/<id>.state`:
+     - If it shows `running`, `queued ... waiting_for_ci=1`, or `done ... exit=0`, you are done (fire-and-forget).
+     - If it shows **`done id=<id> exit=75 ci_fix_assigned=1`**, remote CI failed on the previous release and **you have been assigned the exclusive 45-minute CI fix claim** (other agents will not be alerted while you fix it). Read `.dev-executor/responses/<id>.log` for the failing job and log tail, verify whether your changes already fix it, fix the CI failure even if unrelated, and resubmit with **`CMD=release --fix-ci -m "<summary>" --files <your files>`**.
+   - **`--fix-ci`** (automatically expedited): cancels any active local release build and any in-progress remote CI run, skips compacting unrelated queued releases (`--no-compact`), and pushes immediately. Other waiting releases stay queued until the fix passes CI.
+   - **`--expedite`**: use for any urgent hotfix when an active release/CI is corrupted—cancels the active local build and in-progress remote CI run, runs isolated, and pushes immediately.
+   - **`--now`** / **`--immediate`**: bypasses the remote-CI wait gate without canceling an active run.
+4. **Partition file ownership**: Avoid editing the exact same files simultaneously. If two agents need to edit the same file, coordinate or use a dedicated `git worktree`.
+5. **Push-first release, skip local tests, and `@override` escape hatch (fire-and-forget)**:
    - Immediately after making code edits, enqueue your scoped `release` request in `.dev-executor/requests/<id>.req`. Do **not** run `npm run check`, `npm run build`, `cargo build`, `cargo test`, or `git push` separately — let `release.sh` push immediately so CI runs tests while the local build runs concurrently.
    - Only when the user explicitly allows it or a separate push/build/test is genuinely required, prefix the command with `@override` (e.g. `CMD=@override npm run build`, `CMD=@override git push origin main`, `CMD=@override cargo test --release ...`).
-   - If CI or the local build fails, fix the failure and immediately repeat the same `release` step.
-   - Once the `release` request is enqueued, you do **not** need to poll `.dev-executor/responses/<id>.{state,log}`, schedule a follow-up check, or poll GitHub Actions (`gh run list`) unless the user explicitly asks you to check a release or CI run.
+   - If CI or the local build fails, fix the failure and immediately repeat the same `release` step (using `--fix-ci` when fixing a failed remote CI run).
+   - Once the `release` request is accepted (`running` or `queued ... waiting_for_ci=1`), you do **not** need to poll `.dev-executor/responses/<id>.{state,log}`, schedule a follow-up check, or poll GitHub Actions (`gh run list`) unless the user explicitly asks you to check a release or CI run.
 
 ---
 

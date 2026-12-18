@@ -27,15 +27,24 @@ STATE_FILE="$STATE_DIR/state"
 HEARTBEAT_FILE="$STATE_DIR/heartbeat"
 PID_FILE="$STATE_DIR/pid"
 CAPABILITIES_FILE="$STATE_DIR/capabilities"
+CI_HELPER="$ROOT_DIR/scripts/dev-executor-ci.py"
+CI_STATUS_FILE="$STATE_DIR/ci-status.json"
 
 POLL_INTERVAL=1
 DRY_RUN=0
 ALLOW_RELEASE=0
 START_APPS=0
+CI_WATCH_ENABLED=1
+CI_FIX_CLAIM_TTL_SEC="${CI_FIX_CLAIM_TTL_SEC:-2700}"
+CI_POLL_INTERVAL_IDLE=30
+CI_POLL_INTERVAL_ACTIVE=15
 MAX_READONLY_JOBS=6
 MAX_BG_JOBS=4
 
 SEQ_PID=""
+SEQ_WAS_RELEASE=0
+CI_POLL_PID=""
+LAST_CI_POLL_EPOCH=0
 RO_PIDS=()
 BG_PIDS=()
 
@@ -69,7 +78,8 @@ Allowed executables (sequential queue):
     grep, rg, ps, pgrep, lsof, uptime, uname, sw_vers, mount (no args),
     smbutil (statshares|status), ffprobe
   - dev-app    (runs ./scripts/dev-app.sh; manages/removes ~/Applications/Media Shack{, GPUI} Dev.app)
-  - release    (runs ./scripts/release.sh; requires -a / --allow-release)
+  - release / push-release (runs ./scripts/release.sh; requires -a / --allow-release;
+               CI-gated compaction, 45m CI-failure claim handoff, --fix-ci / --expedite / --now)
 
 Allowed executables (concurrent read-only queue):
   - Filesystem & text: df, du, ls, stat, file, wc, head, tail (non-follow), grep, rg
@@ -101,8 +111,10 @@ Request file format (.dev-executor/requests/<id>.req or .dev-executor/readonly/<
     CMD=cargo clippy --all-targets
 
 Options:
-  -a, --allow-release      Allow 'release' command (runs ./scripts/release.sh)
+  -a, --allow-release      Allow 'release' / 'push-release' command (runs ./scripts/release.sh)
   -s, --start-apps         Build & launch Media Shack Dev.app + Media Shack GPUI Dev.app (--release)
+  --claim-ttl <sec>        CI-failure fix claim lease TTL in seconds (default: 2700 = 45m)
+  --no-ci-watch            Disable remote CI gating and failure handoff for releases
   -i, --interval <sec>     Poll interval in seconds (default: 1)
   -j, --max-readonly <n>   Max concurrent read-only jobs (default: 6)
   -n, --dry-run            Validate and print commands without executing
@@ -123,6 +135,18 @@ while [[ $# -gt 0 ]]; do
     -as|-sa)
       ALLOW_RELEASE=1
       START_APPS=1
+      shift
+      ;;
+    --claim-ttl)
+      CI_FIX_CLAIM_TTL_SEC="${2:-2700}"
+      if ! [[ "$CI_FIX_CLAIM_TTL_SEC" =~ ^[1-9][0-9]*$ ]]; then
+        echo "Invalid --claim-ttl value: $CI_FIX_CLAIM_TTL_SEC (must be a positive integer)" >&2
+        exit 1
+      fi
+      shift 2
+      ;;
+    --no-ci-watch)
+      CI_WATCH_ENABLED=0
       shift
       ;;
     -i|--interval)
@@ -793,13 +817,13 @@ for p in parts:
         fi
         req_cwd="."
         ;;
-      release)
+      release|push-release)
         if [[ "$queue_mode" == "background" ]]; then
-          write_error_response "$req_id" "$req_cmd" "'release' must be submitted to the sequential queue (.dev-executor/requests/), not the background queue." "$queue_mode"
+          write_error_response "$req_id" "$req_cmd" "'$bin' must be submitted to the sequential queue (.dev-executor/requests/), not the background queue." "$queue_mode"
           return 0
         fi
         if [[ "$ALLOW_RELEASE" -ne 1 ]]; then
-          write_error_response "$req_id" "$req_cmd" "'release' is disabled. Restart with ./scripts/dev-executor.sh -a to allow releases." "$queue_mode"
+          write_error_response "$req_id" "$req_cmd" "'$bin' is disabled. Restart with ./scripts/dev-executor.sh -a to allow releases." "$queue_mode"
           return 0
         fi
         local has_model_flag=0
@@ -826,7 +850,7 @@ for p in parts:
         ;;
       *)
         local allowed_list="cargo, npm, gh, git, ffmpeg, dev-app, read-only diagnostics (df/du/ls/stat/file/wc/head/tail/grep/rg/ps/pgrep/lsof/uptime/uname/sw_vers/mount/smbutil/ffprobe)"
-        [[ "$ALLOW_RELEASE" -eq 1 ]] && allowed_list="$allowed_list, release"
+        [[ "$ALLOW_RELEASE" -eq 1 ]] && allowed_list="$allowed_list, release, push-release"
         write_error_response "$req_id" "$req_cmd" "Executable '$bin' is not on the allowlist (allowed: $allowed_list)." "$queue_mode"
         return 0
         ;;
@@ -1062,13 +1086,102 @@ for p in parts:
   echo "[$finished_at] [$queue_mode:$req_id] Finished with exit code $status."
 }
 
+maybe_poll_ci() {
+  local force="${1:-0}"
+  if [[ "$ALLOW_RELEASE" -ne 1 || "$CI_WATCH_ENABLED" -ne 1 || "$DRY_RUN" -ne 0 ]]; then
+    return 0
+  fi
+  [[ -f "$CI_HELPER" ]] || return 0
+  command -v python3 >/dev/null 2>&1 || return 0
+
+  if [[ -n "$CI_POLL_PID" ]]; then
+    if kill -0 "$CI_POLL_PID" 2>/dev/null; then
+      return 0
+    fi
+    wait "$CI_POLL_PID" 2>/dev/null || true
+    CI_POLL_PID=""
+  fi
+
+  local now interval
+  now="$(date '+%s')"
+  interval="$CI_POLL_INTERVAL_IDLE"
+  if [[ -f "$CI_STATUS_FILE" ]] && grep -q '"status": "running"' "$CI_STATUS_FILE" 2>/dev/null; then
+    interval="$CI_POLL_INTERVAL_ACTIVE"
+  elif compgen -G "$REQUESTS_DIR/*.req" >/dev/null 2>&1; then
+    interval="$CI_POLL_INTERVAL_ACTIVE"
+  fi
+
+  if [[ "$force" -eq 1 ]] || (( now - LAST_CI_POLL_EPOCH >= interval )); then
+    LAST_CI_POLL_EPOCH="$now"
+    python3 "$CI_HELPER" poll --state-dir "$STATE_DIR" --repo-root "$ROOT_DIR" --claim-ttl "$CI_FIX_CLAIM_TTL_SEC" >/dev/null 2>&1 &
+    CI_POLL_PID=$!
+  fi
+}
+
+write_ci_fix_assigned_response() {
+  local req_id="$1"
+  local cmd_str="$2"
+  local run_id="$3"
+  local tag="$4"
+  local url="$5"
+  local ttl_min="$6"
+  local summary="$7"
+  local ts
+  ts="$(date '+%Y-%m-%d %H:%M:%S')"
+  local per_log="$RESPONSES_DIR/${req_id}.log"
+  {
+    echo "REQUEST_ID=$req_id"
+    echo "QUEUE=sequential"
+    echo "COMMAND=$cmd_str"
+    echo "CI_FIX_ASSIGNED=1"
+    echo "FAILED_RUN_ID=$run_id"
+    echo "FAILED_TAG=$tag"
+    echo "FAILED_URL=$url"
+    echo "CLAIM_TTL_MINUTES=$ttl_min"
+    echo "STARTED_AT=$ts"
+    echo "FINISHED_AT=$ts"
+    echo "--- OUTPUT ---"
+    echo "CI_FIX_ASSIGNED: Remote GitHub Actions CI failed on ${tag:-latest release} (run ${run_id})."
+    [[ -n "$url" ]] && echo "Run URL: $url"
+    echo ""
+    echo "You have been assigned the exclusive ${ttl_min}-minute CI fix claim (claimed_by=${req_id})."
+    echo "Other agents will NOT be notified of this failure while you work on it."
+    echo ""
+    echo "Next steps:"
+    echo "  1. Check whether your current changes already fix the failure below."
+    echo "  2. If not, fix the CI failure even if it was not caused by your changes (you are the active fixer)."
+    [[ -n "$run_id" ]] && echo "     (For full logs, run: gh run view ${run_id} --log-failed via .dev-executor/readonly/)"
+    echo "  3. Resubmit your release with --fix-ci (auto-expedited: cancels any active build/CI and runs isolated):"
+    echo "     CMD=release --fix-ci -m \"<summary including CI fix>\" --files <your files>"
+    if [[ -n "$summary" ]]; then
+      echo ""
+      echo "$summary"
+    fi
+    echo "--- END ---"
+    echo "EXIT_CODE=75"
+  } > "$per_log"
+  cp "$per_log" "$RESPONSE_FILE"
+  write_state_files "$req_id" "done id=$req_id exit=75 ci_fix_assigned=1" "sequential"
+  echo "[$ts] [seq:$req_id] Assigned exclusive ${ttl_min}m CI fix claim for ${tag:-latest} (run ${run_id})."
+}
+
 reap_workers() {
   local reaped=0
+  if [[ -n "$CI_POLL_PID" ]]; then
+    if ! kill -0 "$CI_POLL_PID" 2>/dev/null; then
+      wait "$CI_POLL_PID" 2>/dev/null || true
+      CI_POLL_PID=""
+    fi
+  fi
   if [[ -n "$SEQ_PID" ]]; then
     if ! kill -0 "$SEQ_PID" 2>/dev/null; then
       wait "$SEQ_PID" 2>/dev/null || true
       SEQ_PID=""
       reaped=1
+      if [[ "$SEQ_WAS_RELEASE" -eq 1 ]]; then
+        SEQ_WAS_RELEASE=0
+        maybe_poll_ci 1
+      fi
     fi
   fi
 
@@ -1114,6 +1227,9 @@ reap_workers() {
 }
 
 cleanup() {
+  if [[ -n "$CI_POLL_PID" ]] && kill -0 "$CI_POLL_PID" 2>/dev/null; then
+    kill "$CI_POLL_PID" 2>/dev/null || true
+  fi
   if [[ -n "$SEQ_PID" ]] && kill -0 "$SEQ_PID" 2>/dev/null; then
     kill "$SEQ_PID" 2>/dev/null || true
   fi
@@ -1161,13 +1277,19 @@ printf 'idle\n' > "$STATE_FILE"
   printf 'REQUEST_COALESCING=1\n'
   printf 'CANCEL_SEQ_SUPPORTED=1\n'
   printf 'OVERRIDE_PREFIX_SUPPORTED=1\n'
+  printf 'CI_GATED_RELEASE=%s\n' "$((ALLOW_RELEASE == 1 && CI_WATCH_ENABLED == 1 ? 1 : 0))"
+  printf 'CI_FAILURE_HANDOFF=%s\n' "$((ALLOW_RELEASE == 1 && CI_WATCH_ENABLED == 1 ? 1 : 0))"
+  printf 'CI_EXPEDITE_PREEMPT=%s\n' "$((ALLOW_RELEASE == 1 && CI_WATCH_ENABLED == 1 ? 1 : 0))"
+  printf 'CI_FIX_CLAIM_TTL_SEC=%s\n' "$CI_FIX_CLAIM_TTL_SEC"
+  printf 'PUSH_RELEASE_ALIAS=1\n'
   printf 'MAX_READONLY_JOBS=%s\n' "$MAX_READONLY_JOBS"
   printf 'MAX_BG_JOBS=%s\n' "$MAX_BG_JOBS"
 } > "$CAPABILITIES_FILE"
 date '+%s' > "$HEARTBEAT_FILE"
+maybe_poll_ci 1
 
 ALLOWED_DISPLAY="cargo, npm, gh, git, ffmpeg, dev-app, read-only diagnostics"
-[[ "$ALLOW_RELEASE" -eq 1 ]] && ALLOWED_DISPLAY="cargo, npm, gh, git, ffmpeg, dev-app, read-only diagnostics, release"
+[[ "$ALLOW_RELEASE" -eq 1 ]] && ALLOWED_DISPLAY="cargo, npm, gh, git, ffmpeg, dev-app, read-only diagnostics, release, push-release"
 
 echo "Media Shack dev-executor started (PID $$)"
 echo "  Sequential queue : $REQUESTS_DIR/<id>.req ($ALLOWED_DISPLAY)"
@@ -1219,9 +1341,33 @@ kill_process_tree() {
   kill "-$sig" "$root_pid" 2>/dev/null || true
 }
 
+preempt_active_seq_release() {
+  local reason="$1"
+  local state_flag="$2"
+  if [[ -n "$SEQ_PID" ]] && kill -0 "$SEQ_PID" 2>/dev/null; then
+    local p_ts
+    p_ts="$(date '+%Y-%m-%d %H:%M:%S')"
+    echo "[$p_ts] [seq:${SEQ_REQ_ID:-active}] Preempting active local release build (${reason}; PID $SEQ_PID)..."
+    kill_process_tree "$SEQ_PID" TERM
+    sleep 1
+    if kill -0 "$SEQ_PID" 2>/dev/null; then
+      kill_process_tree "$SEQ_PID" KILL
+    fi
+    wait "$SEQ_PID" 2>/dev/null || true
+    if [[ -n "$SEQ_REQ_ID" ]]; then
+      printf 'done id=%s exit=130 %s=1\n' "$SEQ_REQ_ID" "$state_flag" > "$RESPONSES_DIR/${SEQ_REQ_ID}.state"
+    fi
+    printf 'idle\n' > "$STATE_FILE"
+    SEQ_PID=""
+    SEQ_REQ_ID=""
+    SEQ_WAS_RELEASE=0
+  fi
+}
+
 while true; do
   date '+%s' > "$HEARTBEAT_FILE"
   reap_workers
+  maybe_poll_ci 0
   if [[ -z "$SEQ_PID" ]]; then
     SEQ_REQ_ID=""
   fi
@@ -1229,25 +1375,24 @@ while true; do
   # 0. Support interrupting the active sequential build without stopping dev-executor
   if [[ -e "$CANCEL_SEQ_FILE" ]]; then
     rm -f "$CANCEL_SEQ_FILE" 2>/dev/null || true
-    if [[ -n "$SEQ_PID" ]] && kill -0 "$SEQ_PID" 2>/dev/null; then
-      cancel_ts="$(date '+%Y-%m-%d %H:%M:%S')"
-      echo "[$cancel_ts] [seq:${SEQ_REQ_ID:-active}] Cancel requested via .dev-executor/cancel-seq; interrupting build (PID $SEQ_PID)..."
-      kill_process_tree "$SEQ_PID" TERM
-      sleep 1
-      if kill -0 "$SEQ_PID" 2>/dev/null; then
-        kill_process_tree "$SEQ_PID" KILL
-      fi
-      wait "$SEQ_PID" 2>/dev/null || true
-      if [[ -n "$SEQ_REQ_ID" ]]; then
-        printf 'done id=%s exit=130 canceled=1\n' "$SEQ_REQ_ID" > "$RESPONSES_DIR/${SEQ_REQ_ID}.state"
-      fi
-      printf 'idle\n' > "$STATE_FILE"
-      SEQ_PID=""
-      SEQ_REQ_ID=""
+    preempt_active_seq_release "cancel-seq requested" "canceled"
+  fi
+
+  # 0b. Preemption while a local release build is still running:
+  #     (a) An expedited / --fix-ci release is queued -> kill active local release build now.
+  #     (b) Remote CI for the currently-building tag already finished AND newer release(s) are waiting
+  #         -> kill lagging local build so queued releases compact and start fresh CI immediately.
+  if [[ -n "$SEQ_PID" && "$SEQ_WAS_RELEASE" -eq 1 && "$ALLOW_RELEASE" -eq 1 && "$CI_WATCH_ENABLED" -eq 1 && "$DRY_RUN" -eq 0 && -f "$CI_HELPER" ]] && command -v python3 >/dev/null 2>&1; then
+    if python3 "$CI_HELPER" find-expedite-req --requests-dir "$REQUESTS_DIR" >/dev/null 2>&1; then
+      preempt_active_seq_release "expedited/--fix-ci release queued" "preempted_by_expedite"
+    elif preempt_tag="$(python3 "$CI_HELPER" can-preempt-local --state-dir "$STATE_DIR" --requests-dir "$REQUESTS_DIR" 2>/dev/null)"; then
+      preempt_active_seq_release "remote CI already finished for ${preempt_tag} with newer release queued" "preempted_by_ci_done"
     fi
   fi
 
   # 1. Dispatch at most ONE sequential job at a time (legacy request first, then FIFO .req files)
+  #    Release requests are CI-gated (deferred while remote CI is running or a CI fix is claimed)
+  #    without blocking non-release sequential commands behind them.
   if [[ -z "$SEQ_PID" ]]; then
     if [[ -e "$REQUEST_FILE" ]]; then
       sleep 0.2
@@ -1255,17 +1400,81 @@ while true; do
       inflight_file="$INFLIGHT_DIR/seq-${INFLIGHT_SEQ}.req"
       if mv "$REQUEST_FILE" "$inflight_file" 2>/dev/null; then
         SEQ_REQ_ID="legacy"
+        SEQ_WAS_RELEASE=0
         process_request_file "$inflight_file" "" "sequential" &
         SEQ_PID=$!
       fi
     else
-      # Pick oldest .req file in REQUESTS_DIR for FIFO ordering
+      # Prioritize any queued --expedite / --fix-ci release ahead of normal queued requests
       next_seq=""
-      while IFS= read -r candidate; do
-        [[ -n "$candidate" && -e "$candidate" ]] || continue
-        next_seq="$candidate"
-        break
-      done < <(ls -1tr "$REQUESTS_DIR"/*.req 2>/dev/null || true)
+      next_is_release=0
+      next_is_expedite=0
+      if [[ "$ALLOW_RELEASE" -eq 1 && "$CI_WATCH_ENABLED" -eq 1 && "$DRY_RUN" -eq 0 && -f "$CI_HELPER" ]] && command -v python3 >/dev/null 2>&1; then
+        exp_candidate="$(python3 "$CI_HELPER" find-expedite-req --requests-dir "$REQUESTS_DIR" 2>/dev/null || true)"
+        if [[ -n "$exp_candidate" && -e "$exp_candidate" ]]; then
+          rel_meta="$(python3 "$CI_HELPER" is-release-req --file "$exp_candidate" 2>/dev/null || true)"
+          if [[ -n "$rel_meta" ]]; then
+            cand_req_id="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d.get("req_id",""))' "$rel_meta")"
+            cand_cmd="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d.get("cmd",""))' "$rel_meta")"
+            cand_req_id="$(sanitize_id "${cand_req_id:-$(basename "$exp_candidate" .req)}")"
+            python3 "$CI_HELPER" evaluate-release --state-dir "$STATE_DIR" --req-id "$cand_req_id" --cmd "$cand_cmd" --claim-ttl "$CI_FIX_CLAIM_TTL_SEC" >/dev/null 2>&1 || true
+            canceled_runs="$(python3 "$CI_HELPER" cancel-active --state-dir "$STATE_DIR" --repo-root "$ROOT_DIR" 2>/dev/null || true)"
+            if [[ -n "$canceled_runs" ]]; then
+              exp_ts="$(date '+%Y-%m-%d %H:%M:%S')"
+              echo "[$exp_ts] [seq:$cand_req_id] Expedited release canceled in-progress remote CI run(s): ${canceled_runs}"
+            fi
+            next_seq="$exp_candidate"
+            next_is_release=1
+            next_is_expedite=1
+          fi
+        fi
+      fi
+
+      if [[ -z "$next_seq" ]]; then
+        # Pick oldest dispatchable .req file in REQUESTS_DIR (skipping CI-deferred releases)
+        while IFS= read -r candidate; do
+          [[ -n "$candidate" && -e "$candidate" ]] || continue
+          if [[ "$ALLOW_RELEASE" -eq 1 && "$CI_WATCH_ENABLED" -eq 1 && "$DRY_RUN" -eq 0 && -f "$CI_HELPER" ]] && command -v python3 >/dev/null 2>&1; then
+            rel_meta=""
+            if rel_meta="$(python3 "$CI_HELPER" is-release-req --file "$candidate" 2>/dev/null)"; then
+              cand_req_id="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d.get("req_id",""))' "$rel_meta")"
+              cand_cmd="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d.get("cmd",""))' "$rel_meta")"
+              cand_req_id="$(sanitize_id "${cand_req_id:-$(basename "$candidate" .req)}")"
+              eval_json="$(python3 "$CI_HELPER" evaluate-release --state-dir "$STATE_DIR" --req-id "$cand_req_id" --cmd "$cand_cmd" --claim-ttl "$CI_FIX_CLAIM_TTL_SEC" 2>/dev/null || echo '{"action":"dispatch"}')"
+              eval_action="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("action","dispatch"))' "$eval_json")"
+              if [[ "$eval_action" == "defer" ]]; then
+                eval_reason="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("reason","ci_running"))' "$eval_json")"
+                eval_detail="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("detail",""))' "$eval_json")"
+                desired_state="queued id=${cand_req_id} waiting_for_ci=1 reason=${eval_reason}"
+                cur_state="$(cat "$RESPONSES_DIR/${cand_req_id}.state" 2>/dev/null || true)"
+                if [[ "$cur_state" != "$desired_state" ]]; then
+                  printf '%s\n' "$desired_state" > "$RESPONSES_DIR/${cand_req_id}.state"
+                  defer_ts="$(date '+%Y-%m-%d %H:%M:%S')"
+                  echo "[$defer_ts] [seq:$cand_req_id] Deferred release (${eval_reason}): ${eval_detail}"
+                fi
+                continue
+              elif [[ "$eval_action" == "assign_fix" ]]; then
+                if rm -f "$candidate" 2>/dev/null; then
+                  f_run_id="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("run_id",""))' "$eval_json")"
+                  f_tag="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("tag",""))' "$eval_json")"
+                  f_url="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("url",""))' "$eval_json")"
+                  f_ttl="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("claim_ttl_min",45))' "$eval_json")"
+                  f_summary="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("summary",""))' "$eval_json")"
+                  write_ci_fix_assigned_response "$cand_req_id" "$cand_cmd" "$f_run_id" "$f_tag" "$f_url" "$f_ttl" "$f_summary"
+                fi
+                continue
+              else
+                next_seq="$candidate"
+                next_is_release=1
+                break
+              fi
+            fi
+          fi
+          next_seq="$candidate"
+          next_is_release=0
+          break
+        done < <(ls -1tr "$REQUESTS_DIR"/*.req 2>/dev/null || true)
+      fi
 
       if [[ -n "$next_seq" ]]; then
         sleep 0.05
@@ -1274,6 +1483,7 @@ while true; do
         inflight_file="$INFLIGHT_DIR/seq-${INFLIGHT_SEQ}-${base_name}.req"
         if mv "$next_seq" "$inflight_file" 2>/dev/null; then
           SEQ_REQ_ID="$(sanitize_id "$base_name")"
+          SEQ_WAS_RELEASE="$next_is_release"
           process_request_file "$inflight_file" "$base_name" "sequential" &
           SEQ_PID=$!
         fi
