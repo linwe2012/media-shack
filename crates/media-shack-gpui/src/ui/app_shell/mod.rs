@@ -81,8 +81,10 @@ pub fn bind_app_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-p", ToggleCommandPalette, Some("MediaShack")),
         KeyBinding::new("ctrl-p", ToggleCommandPalette, Some("MediaShack")),
-        KeyBinding::new("secondary-,", OpenSettings, Some("MediaShack")),
-        KeyBinding::new("secondary-\\", ToggleSidebar, Some("MediaShack")),
+        KeyBinding::new("cmd-,", OpenSettings, Some("MediaShack")),
+        KeyBinding::new("ctrl-,", OpenSettings, Some("MediaShack")),
+        KeyBinding::new("cmd-\\", ToggleSidebar, Some("MediaShack")),
+        KeyBinding::new("ctrl-\\", ToggleSidebar, Some("MediaShack")),
     ]);
 }
 use std::sync::atomic::{AtomicBool, Ordering};
