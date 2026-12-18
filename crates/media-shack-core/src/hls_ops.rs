@@ -15,11 +15,12 @@ use crate::video_ops::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -656,6 +657,52 @@ fn build_sanitized_m3u8(parsed: &ParsedMediaPlaylist, max_segments: Option<usize
     out
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HlsDemuxerCaps {
+    pub allowed_segment_extensions: bool,
+    pub extension_picky: bool,
+}
+
+static HLS_DEMUXER_CAPS_CACHE: OnceLock<Mutex<HashMap<PathBuf, HlsDemuxerCaps>>> = OnceLock::new();
+
+fn detect_hls_demuxer_caps(tool_path: &Path) -> HlsDemuxerCaps {
+    let cache = HLS_DEMUXER_CAPS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(&caps) = guard.get(tool_path) {
+            return caps;
+        }
+    }
+
+    let mut cmd = Command::new(tool_path);
+    cmd.args(["-hide_banner", "-h", "demuxer=hls"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let caps = match cmd.output() {
+        Ok(out) => {
+            let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+            text.push_str(&String::from_utf8_lossy(&out.stderr));
+            HlsDemuxerCaps {
+                allowed_segment_extensions: text.contains("allowed_segment_extensions"),
+                extension_picky: text.contains("extension_picky"),
+            }
+        }
+        Err(_) => HlsDemuxerCaps::default(),
+    };
+
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(tool_path.to_path_buf(), caps);
+    }
+    caps
+}
+
 #[derive(Debug, Default)]
 struct HlsStreamProbe {
     video_codec: Option<String>,
@@ -675,12 +722,16 @@ fn probe_hls_sample_segment(ffprobe_path: &Path, parsed: &ParsedMediaPlaylist) -
         return HlsStreamProbe::default();
     }
 
+    let caps = detect_hls_demuxer_caps(ffprobe_path);
     let mut cmd = Command::new(ffprobe_path);
+    cmd.args(["-v", "error", "-allowed_extensions", "ALL"]);
+    if caps.allowed_segment_extensions {
+        cmd.args(["-allowed_segment_extensions", "ALL"]);
+    }
+    if caps.extension_picky {
+        cmd.args(["-extension_picky", "0"]);
+    }
     cmd.args([
-        "-v",
-        "error",
-        "-allowed_extensions",
-        "ALL",
         "-protocol_whitelist",
         "file,crypto,data,pipe",
         "-show_streams",
@@ -871,7 +922,7 @@ pub fn inspect_hls_input(
     }
     if !parsed.disguised_extensions.is_empty() {
         warnings.push(format!(
-            "Non-standard segment extension(s) detected (.{}): FFmpeg will read them locally via -allowed_extensions ALL.",
+            "Non-standard segment extension(s) detected (.{}): FFmpeg will read them locally with HLS extension checks relaxed.",
             parsed.disguised_extensions.join(", .")
         ));
     }
@@ -926,6 +977,25 @@ pub fn build_hls_ffmpeg_argv(
     container: ContainerFormat,
     needs_aac_adtstoasc: bool,
 ) -> Vec<String> {
+    build_hls_ffmpeg_argv_with_caps(
+        sanitized_playlist_path,
+        output_partial_path,
+        container,
+        needs_aac_adtstoasc,
+        HlsDemuxerCaps {
+            allowed_segment_extensions: true,
+            extension_picky: true,
+        },
+    )
+}
+
+pub fn build_hls_ffmpeg_argv_with_caps(
+    sanitized_playlist_path: &Path,
+    output_partial_path: &Path,
+    container: ContainerFormat,
+    needs_aac_adtstoasc: bool,
+    caps: HlsDemuxerCaps,
+) -> Vec<String> {
     let mut args = vec![
         "-hide_banner".to_string(),
         "-y".to_string(),
@@ -934,6 +1004,17 @@ pub fn build_hls_ffmpeg_argv(
         "pipe:1".to_string(),
         "-allowed_extensions".to_string(),
         "ALL".to_string(),
+    ];
+    if caps.allowed_segment_extensions {
+        args.extend([
+            "-allowed_segment_extensions".to_string(),
+            "ALL".to_string(),
+        ]);
+    }
+    if caps.extension_picky {
+        args.extend(["-extension_picky".to_string(), "0".to_string()]);
+    }
+    args.extend([
         "-protocol_whitelist".to_string(),
         "file,crypto,data,pipe".to_string(),
         "-fflags".to_string(),
@@ -944,7 +1025,7 @@ pub fn build_hls_ffmpeg_argv(
         "0:v?".to_string(),
         "-map".to_string(),
         "0:a?".to_string(),
-    ];
+    ]);
 
     if container == ContainerFormat::Mkv {
         args.extend(["-map".to_string(), "0:s?".to_string()]);
@@ -1018,11 +1099,13 @@ pub fn run_hls_merge_operation(
             .as_deref()
             .is_some_and(|a| a.eq_ignore_ascii_case("aac"));
 
-    let argv = build_hls_ffmpeg_argv(
+    let caps = detect_hls_demuxer_caps(ffmpeg_path);
+    let argv = build_hls_ffmpeg_argv_with_caps(
         &sanitized_path,
         &partial_path,
         req.container,
         needs_aac_adtstoasc,
+        caps,
     );
 
     let stage = if inspection.missing_segments > 0 {
@@ -1157,11 +1240,28 @@ mod tests {
         );
         let ae = argv.iter().position(|a| a == "-allowed_extensions").unwrap();
         assert_eq!(argv[ae + 1], "ALL");
+        let ase = argv
+            .iter()
+            .position(|a| a == "-allowed_segment_extensions")
+            .unwrap();
+        assert_eq!(argv[ase + 1], "ALL");
+        let ep = argv.iter().position(|a| a == "-extension_picky").unwrap();
+        assert_eq!(argv[ep + 1], "0");
         let wl = argv.iter().position(|a| a == "-protocol_whitelist").unwrap();
         assert_eq!(argv[wl + 1], "file,crypto,data,pipe");
         assert!(!argv[wl + 1].contains("http"));
         assert!(argv.contains(&"aac_adtstoasc".to_string()));
         assert!(argv.contains(&"+faststart".to_string()));
+
+        let legacy = build_hls_ffmpeg_argv_with_caps(
+            Path::new("/tmp/ms-hls-test.m3u8"),
+            Path::new("/out/video.mp4.ms-part-1"),
+            ContainerFormat::Mp4,
+            false,
+            HlsDemuxerCaps::default(),
+        );
+        assert!(!legacy.contains(&"-allowed_segment_extensions".to_string()));
+        assert!(!legacy.contains(&"-extension_picky".to_string()));
     }
 
     #[test]
